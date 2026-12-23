@@ -36,7 +36,10 @@ const VERSION: u32 = 1;
 /// The most notes that a database keeps. Beyond that, the engine joins notes into wider ones.
 pub const MAX_GAPS: usize = 10_000;
 /// Longest file that is read, which bounds the memory that this can use.
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// The longest file of notes. [`Gap::stored_bytes`] says how much of it a note takes.
+pub const MAX_GAPS_BYTES: u64 = 64 * 1024 * 1024;
+/// What the file has besides its notes: the header, the generation, and the checksum.
+pub const GAPS_FILE_BYTES: u64 = HEADER_BYTES as u64 + 8 + 4;
 const UNKNOWN_BLOCK: u64 = u64::MAX;
 
 /// Points of a segment that can't be read.
@@ -119,7 +122,7 @@ pub fn load_gaps(directory: &Path) -> Result<(u64, Vec<Gap>), StorageError> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, Vec::new())),
         Err(error) => return Err(StorageError::io(&path, error)),
     };
-    if len > MAX_FILE_BYTES {
+    if len > MAX_GAPS_BYTES {
         return Err(StorageError::damaged(&path, "file is too long"));
     }
     let bytes = fs::read(&path).map_err(|error| StorageError::io(&path, error))?;
@@ -141,13 +144,30 @@ pub fn store_gaps(directory: &Path, generation: u64, gaps: &[Gap]) -> Result<(),
         ));
     }
     let bytes = encode(generation, gaps)
-        .filter(|bytes| bytes.len() as u64 <= MAX_FILE_BYTES)
+        .filter(|bytes| bytes.len() as u64 <= MAX_GAPS_BYTES)
         .ok_or(StorageError::InvalidInput(
             "the notes of gaps are too large",
         ))?;
     let mut file = UnpublishedFile::create(gaps_path(directory))?;
     file.write(&bytes)?;
     file.publish()
+}
+
+impl Gap {
+    /// Returns how many bytes the note takes in the file.
+    #[must_use]
+    pub fn stored_bytes(&self) -> u64 {
+        let text = |text: &str| 4 + text.len() as u64;
+        let series = self.series.as_ref().map_or(0, |series| {
+            let labels = series
+                .labels
+                .iter()
+                .map(|(name, value)| text(name) + text(value));
+            text(series.metric.as_str()) + 4 + labels.sum::<u64>()
+        });
+        let summary = if self.summary.is_some() { 40 } else { 0 };
+        8 + 8 + 1 + 1 + series + 16 + 8 + 8 + 1 + summary
+    }
 }
 
 /// Returns where the notes of a database are.
@@ -325,6 +345,14 @@ mod tests {
                 summary: None,
             },
         ]
+    }
+
+    #[test]
+    fn a_note_knows_how_much_of_the_file_it_takes() {
+        let notes = gaps();
+        let stored: u64 = notes.iter().map(Gap::stored_bytes).sum();
+        let bytes = super::encode(1, &notes).unwrap();
+        assert_eq!(bytes.len() as u64, super::GAPS_FILE_BYTES + stored);
     }
 
     #[test]

@@ -13,9 +13,9 @@ use std::{
 };
 
 use nova_storage::{
-    Backup, BackupState, BackupWriter, Gap, GapFault, MAX_GAPS, RequiredFiles,
-    Segment as DiskSegment, SegmentFile, StorageError, StoredDeletion, StoredRules,
-    UnusableSegment, disk_space, is_backup_name,
+    Backup, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, Segment as DiskSegment,
+    SegmentFile, StorageError, StoredDeletion, StoredRules, UnusableSegment, disk_space,
+    is_backup_name,
 };
 use tracing::{info, warn};
 
@@ -23,7 +23,7 @@ use crate::{
     Engine, EngineError, Shared, UtcTime,
     checkpoint::{MAX_CHECKPOINT_RETRY, Stage},
     files::{Bytes, at},
-    logs,
+    gaps, logs,
     retention::Cutoffs,
 };
 
@@ -570,9 +570,9 @@ impl Shared {
                 error = %unusable.error,
                 "a segment can't be read, so the backup doesn't have its points, and notes say which ones they were"
             );
-            let room = MAX_GAPS.saturating_sub(gaps.len());
-            gaps.extend(left_out_notes(unusable, timestamp, room));
+            gaps.extend(left_out_notes(unusable, timestamp));
         }
+        let gaps = gaps::fit(gaps);
         let rules = self.rules.get();
         let deletions = self.deletions();
         let descriptions = self.descriptions.len();
@@ -722,9 +722,20 @@ impl Drop for NoRecords<'_> {
 }
 
 /// Turns the error of a step that only writes to the backup into one that can't be taken for a full database.
+fn on_backup_disk(error: StorageError) -> EngineError {
+    let error = EngineError::from(error);
+    if error.is_disk_full() {
+        return EngineError::BackupDiskFull(format!(
+            "the backup was given up and removed: {error}. Delete old backups, or make room"
+        ));
+    }
+    error
+}
+
 /// Returns notes about the points of a segment that can't be read: one for each of its series if the copy of its index
-/// says what they are and there is room for that many, or else one for the whole segment.
-fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64, room: usize) -> Vec<Gap> {
+/// says what they are, or else one for the whole segment. Nothing else that can be read says when its points were, so
+/// that note is for all time, as the server says while it has the segment.
+fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
     let note = |series, start, end, points| Gap {
         segment: segment.number,
         block: None,
@@ -749,28 +760,19 @@ fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64, room: usize) -> Ve
         }
         (points > 0).then(|| note(Some(series.key().clone()), start, end, points))
     });
-    let notes: Vec<_> = series.collect();
-    if notes.len() <= room {
-        return notes;
+    // So many would be joined into one anyway.
+    if index.series().nth(gaps::MAX_WIDE).is_none() {
+        return series.collect();
     }
-    let start = notes
-        .iter()
-        .map(|note| note.start)
-        .min()
-        .unwrap_or(i64::MIN);
-    let end = notes.iter().map(|note| note.end).max().unwrap_or(i64::MAX);
-    let points = notes.iter().map(|note| note.points).sum();
+    let (start, end, points) =
+        series.fold((i64::MAX, i64::MIN, 0_u64), |(start, end, points), note| {
+            (
+                start.min(note.start),
+                end.max(note.end),
+                points.saturating_add(note.points),
+            )
+        });
     vec![note(None, start, end, points)]
-}
-
-fn on_backup_disk(error: StorageError) -> EngineError {
-    let error = EngineError::from(error);
-    if error.is_disk_full() {
-        return EngineError::BackupDiskFull(format!(
-            "the backup was given up and removed: {error}. Delete old backups, or make room"
-        ));
-    }
-    error
 }
 
 /// Returns the name of a backup that started at some time in Unix milliseconds, such as `2026-12-14T021500Z`. The names

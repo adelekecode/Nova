@@ -59,7 +59,14 @@ pub fn restore(path: &Path, config: &ServerConfig, keep_expired: bool) -> anyhow
     print_backup(&report.backup);
     print_points(&report);
     println!();
-    println!("The database is complete. Before you start the server:");
+    if report.gaps == 0 {
+        println!("The database is complete. Before you start the server:");
+    } else {
+        println!(
+            "The database has everything that the backup could read, and lacks only the points of the notes\nabove. \
+             Before you start the server:"
+        );
+    }
     println!(
         "- Settings, passwords, and certificates aren't part of a backup. Check that you have them."
     );
@@ -110,10 +117,10 @@ fn print_points(report: &RestoreReport) {
 fn print_gaps(gaps: usize) {
     if gaps > 0 {
         println!(
-            "Lost points     {}, of blocks or segments that couldn't be read when the backup was made. Queries
-                             say which points they miss",
+            "Lost points     {}, of blocks or segments that couldn't be read when the backup",
             counted(gaps as u64, "note")
         );
+        println!("                was made. Queries say which points they miss");
     }
 }
 

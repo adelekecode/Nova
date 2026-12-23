@@ -8,8 +8,11 @@ use std::{
 };
 
 use nova_query::{Cancellation, Limits, Operation, Query, TimeRange};
-use nova_storage::{RequiredFiles, SegmentStore, check_backup, load_rules, segment_number};
-use nova_types::{Point, Retention};
+use nova_storage::{
+    Gap, GapFault, MAX_GAPS, RequiredFiles, SegmentStore, check_backup, load_rules, segment_number,
+    store_gaps,
+};
+use nova_types::{LabelSet, MetricName, Point, Retention, SeriesKey};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
@@ -20,7 +23,9 @@ use crate::{
         Stage,
         tests::{damage_block, remove_both},
     },
-    find_missing, inspect_segments,
+    find_missing,
+    gaps::MAX_WIDE,
+    inspect_segments,
     required::LimitFile,
     retention::tests::{
         DAY, HOUR, START, Setup, files, key, key_selector, read, wait_until, write,
@@ -118,6 +123,74 @@ fn lacked(engine: &Engine) -> Vec<(i64, i64)> {
 /// Returns what the manifest of a database or backup requires.
 fn required(directory: &Path) -> RequiredFiles {
     SegmentStore::read_required_files(&directory.join("segments")).unwrap()
+}
+
+/// A database whose notes fill `GAPS` already, with several segments that can't be read, one of them without the copy
+/// of its index: the backup joins notes until they fit, keeps half of the room free, and says the same.
+#[test]
+fn a_backup_with_more_notes_than_fit_joins_them() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    for first in [10, 20, 30, 40] {
+        write_segment(&engine, "cpu", &[first, first + 1, first + 2, first + 3]);
+    }
+    let disk = engine.shared.read_memory().disk().to_vec();
+    for segment in &disk {
+        wait_until("the copy of its index", || segment.has_index_copy());
+    }
+    let paths: Vec<_> = disk[1..3]
+        .iter()
+        .map(|segment| segment.path().to_owned())
+        .collect();
+    drop((disk, engine));
+    for path in &paths {
+        fs::remove_file(path).unwrap();
+    }
+    // Nothing says what the last of them had.
+    fs::remove_file(paths[1].with_extension("index")).unwrap();
+    // Notes of a database that this one was restored from, before it had a limit for them.
+    let earlier: Vec<_> = (0..MAX_GAPS as u64)
+        .map(|n| Gap {
+            segment: 1_000_000 + n,
+            block: None,
+            fault: GapFault::Unusable,
+            series: Some(SeriesKey::new(
+                MetricName::new(format!("m{n}")).unwrap(),
+                LabelSet::default(),
+            )),
+            start: 1_000 + i64::try_from(n).unwrap(),
+            end: 1_000 + i64::try_from(n).unwrap(),
+            points: 1,
+            noticed_ms: 0,
+            summary: None,
+        })
+        .collect();
+    store_gaps(&places.data(), 1, &earlier).unwrap();
+    let engine = setup.open(&places.data());
+    assert_eq!(engine.status().unusable_segments, 2);
+
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    let checked = check_backup(&backup.path).unwrap();
+    assert!(checked.is_intact(), "{:?}", checked.faults);
+    assert!(checked.gaps <= MAX_WIDE, "{}", checked.gaps);
+    try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    let restored = setup.open(&places.restored());
+    assert_eq!(read(&restored, "cpu"), [10, 11, 12, 13, 40, 41, 42, 43]);
+    let wide = restored.shared.gaps.wide();
+    assert_eq!(wide.len(), checked.gaps);
+    // The segment without a copy of its index may have had points at any time.
+    assert_eq!(lacked(&restored), [(i64::MIN, i64::MAX)]);
+    for note in [&earlier[0], &earlier[MAX_GAPS - 1]] {
+        let series = note.series.as_ref().unwrap();
+        let lacks = restored
+            .shared
+            .read_memory()
+            .left_out()
+            .missing(series, note.start, note.end)
+            .count();
+        assert!(lacks > 0, "{series}");
+    }
 }
 
 /// A backup is written as earlier builds read it, unless it has to say that it lacks points.
