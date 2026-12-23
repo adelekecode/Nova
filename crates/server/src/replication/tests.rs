@@ -2792,7 +2792,7 @@ async fn a_replica_forced_while_it_receives_a_copy_goes_on_with_its_old_data() {
         let answer = &ask(old.address, &["REPLICA PROMOTE FORCE"]).await[0];
         let expected = format!(
             "OK this server goes on with its own data, up to position 6 of term 1. It lacks what {} confirmed after \
-             position 2, in term 2, up to at least position 3 at ",
+             position 2, in term 2, up to at least position 3, 1 change, at ",
             new.address
         );
         assert!(answer.starts_with(&expected), "{answer}");
@@ -2980,7 +2980,7 @@ async fn the_voters_elect_a_forced_replica_with_its_old_data_and_the_other_follo
     let answer = &ask(first.address, &["REPLICA PROMOTE FORCE"]).await[0];
     let expected = format!(
         "OK this server goes on with its own data, up to position 6 of term 1. It lacks what {} confirmed after \
-         position 3, in term 2, up to at least position 4 at ",
+         position 3, in term 2, up to at least position 4, 1 change, at ",
         addresses[1]
     );
     assert!(answer.starts_with(&expected), "{answer}");
@@ -3027,4 +3027,165 @@ async fn the_voters_elect_a_forced_replica_with_its_old_data_and_the_other_follo
     second.stop().await;
     first.stop().await;
     witness.stop().await;
+}
+
+/// The file that asks for a copy keeps every name that it has, and names only files of changes in `replaced`. A file
+/// that is marked restored never replaces another.
+#[tokio::test]
+async fn copy_wanted_keeps_its_names_and_renames_only_files_of_changes() {
+    let directory = data_directory();
+    let (_engine, hub) = idle_replica(directory.path());
+    let directory = directory.path();
+    let (first, second) = ("1-20261216T104500Z.changes", "1-20261216T104500Z-2.changes");
+    hub.ask_for_copy(&[first]).unwrap();
+    hub.ask_for_copy(&[]).unwrap();
+    hub.ask_for_copy(&[second]).unwrap();
+    assert!(hub.lacks_data());
+    let wanted = directory.join(super::rejoin::COPY_WANTED_NAME);
+    assert_eq!(
+        std::fs::read_to_string(&wanted).unwrap(),
+        format!("{first}\n{second}\n")
+    );
+    // Lines that aren't such a name are ignored, also one that a crash tore.
+    let mut names = std::fs::read_to_string(&wanted).unwrap();
+    names.push_str("../VOTES\nreplaced/x.changes\n1-20261216T1045");
+    std::fs::write(&wanted, names).unwrap();
+    let replaced = directory.join(super::aside::REPLACED_DIRECTORY);
+    std::fs::create_dir_all(&replaced).unwrap();
+    for (name, content) in [
+        (first, "first"),
+        (second, "second"),
+        ("1-20261216T104500Z.restored", "restored before"),
+    ] {
+        std::fs::write(replaced.join(name), content).unwrap();
+    }
+    std::fs::write(directory.join("VOTES"), "votes").unwrap();
+
+    super::rejoin::forget_copy(directory, &mut |_| Ok(())).unwrap();
+    assert!(!wanted.exists());
+    assert!(directory.join("VOTES").exists());
+    let read = |name: &str| std::fs::read_to_string(replaced.join(name)).unwrap();
+    assert_eq!(
+        set_aside_files(directory),
+        [
+            "1-20261216T104500Z-2-2.restored",
+            "1-20261216T104500Z-2.restored",
+            "1-20261216T104500Z.restored",
+        ]
+    );
+    assert_eq!(read("1-20261216T104500Z.restored"), "restored before");
+    assert_eq!(read("1-20261216T104500Z-2.restored"), "first");
+    assert_eq!(read("1-20261216T104500Z-2-2.restored"), "second");
+}
+
+/// A replica that is only behind, and gets a copy for that, goes on with its old data when a person forces it, and the
+/// answer says how many changes it lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_is_only_behind_goes_on_with_its_old_data() {
+    let primary_directory = data_directory();
+    let settings = ReplicationSettings {
+        log_bytes: Some(0),
+        ..primary_settings()
+    };
+    let small_segments = || {
+        let mut options = EngineOptions::default();
+        options.limits.memory.segment_points = 2;
+        options
+    };
+    let primary = Server::start_with(primary_directory.path(), &settings, small_segments()).await;
+    // The replica follows from the first change, since the primary keeps no logs for a replica that isn't there.
+    let replica_directory = data_directory();
+    let following = replica_settings(&primary);
+    let replica = Server::start(replica_directory.path(), &following).await;
+    wait_until("the replica is connected", || {
+        replica.hub.as_ref().unwrap().following().connected
+    })
+    .await;
+    write(primary.address, "cpu", 1..=2).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 2
+    })
+    .await;
+    replica.stop().await;
+    write(primary.address, "cpu", 3..=9).await;
+    wait_until(
+        "the changes that the replica lacks are gone from the logs",
+        || primary.engine.find_change(2).unwrap().is_none(),
+    )
+    .await;
+    // The primary is away while the replica starts, so that the copy is held from its beginning.
+    let address = primary.address;
+    primary.stop().await;
+    let replica = Server::start(replica_directory.path(), &following).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.copy_held_at.store(3, Ordering::Relaxed);
+    let primary = Server::start_on(
+        bind_again(address).await,
+        primary_directory.path(),
+        &settings,
+        small_segments(),
+    );
+    wait_until("the copy has begun", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 3
+    })
+    .await;
+    assert!(!hub.lacks_data());
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    let expected = format!(
+        "OK this server goes on with its own data, up to position 2 of term 1. It lacks what {address} confirmed after \
+         position 2, in term 1, up to at least position 9, 7 changes, at "
+    );
+    assert!(answer.starts_with(&expected), "{answer}");
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    assert_eq!(hub.role(), Role::Primary);
+    drop(hub);
+    wait_until("the copy is deleted", || {
+        !replica_directory
+            .path()
+            .join(super::copy::PARTIAL_NAME)
+            .exists()
+    })
+    .await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2]);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica that asks for a copy with nothing set aside, as one that can't store a change does, goes on with its old
+/// data when a person forces it, and can't say how much it lacks before the copy begins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_asks_for_a_copy_with_nothing_set_aside_goes_on_with_its_old_data() {
+    let primary_directory = data_directory();
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let address = primary.address;
+    write(address, "cpu", 1..=3).await;
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 3
+    })
+    .await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.cut_from_primary.store(true, Ordering::Relaxed);
+    hub.ask_for_copy(&[]).unwrap();
+    assert!(hub.lacks_data());
+    let answer = &ask(replica.address, &["REPLICA PROMOTE"]).await[0];
+    assert!(answer.starts_with("ERR COPY_INCOMPLETE "), "{answer}");
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    let expected = format!(
+        "OK this server goes on with its own data, up to position 3 of term 1. It lacks what {address} confirmed after \
+         this server's last change, or after their histories split, and can't say how much"
+    );
+    assert!(answer.starts_with(&expected), "{answer}");
+    assert_eq!(hub.role(), Role::Primary);
+    assert!(
+        !replica_directory
+            .path()
+            .join(super::rejoin::COPY_WANTED_NAME)
+            .exists()
+    );
+    drop(hub);
+    write(replica.address, "cpu", 4..=4).await;
+    replica.stop().await;
+    primary.stop().await;
 }

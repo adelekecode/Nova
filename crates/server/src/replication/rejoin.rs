@@ -204,8 +204,7 @@ impl Hub {
                 "the history of this server split from that of {address} after its last change, so it gets a new copy"
             )
         };
-        want_copy(directory, file_name.as_deref())?;
-        self.wants_copy.store(true, Ordering::Relaxed);
+        self.ask_for_copy(file_name.as_deref().as_slice())?;
         *self.lock_copying_from() = Some(CopyingFrom {
             address: address.to_owned(),
             terms: terms.clone(),
@@ -240,28 +239,81 @@ impl Hub {
     }
 }
 
-/// Writes the file that has the replica ask for a new copy, and adds the name of the file in `replaced` that was just
-/// written, if there is one, to those that it names already.
-fn want_copy(directory: &Path, set_aside: Option<&str>) -> anyhow::Result<()> {
-    let wanted = directory.join(COPY_WANTED_NAME);
-    let write = || -> std::io::Result<()> {
-        let mut names = match fs::read_to_string(&wanted) {
-            Ok(names) => names,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error),
+impl Hub {
+    /// Has this replica ask for a new copy at its next `JOIN`, until one is in place, and adds the names of files in
+    /// `replaced` that were just written, which can be none, to those that the file asking for it names already. It
+    /// never drops a name. A crash leaves the old content or the new one, since the new one is written to a file of its
+    /// own that replaces the old one once it is durable. Writes files, so it runs on a thread for blocking work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read or written.
+    pub(super) fn ask_for_copy(&self, set_aside: &[&str]) -> anyhow::Result<()> {
+        let directory = self.directory();
+        let wanted = directory.join(COPY_WANTED_NAME);
+        let write = || -> io::Result<()> {
+            let mut names = match fs::read_to_string(&wanted) {
+                Ok(names) => names,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error),
+            };
+            if !names.is_empty() && !names.ends_with('\n') {
+                names.push('\n');
+            }
+            for name in set_aside {
+                names.push_str(name);
+                names.push('\n');
+            }
+            let temporary = wanted.with_extension("new");
+            let mut file = File::create(&temporary)?;
+            file.write_all(names.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&temporary, &wanted)?;
+            File::open(directory)?.sync_all()
         };
-        if let Some(name) = set_aside {
-            names.push_str(name);
-            names.push('\n');
-        }
-        let temporary = wanted.with_extension("new");
-        let mut file = File::create(&temporary)?;
-        file.write_all(names.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, &wanted)?;
-        File::open(directory)?.sync_all()
+        write().with_context(|| format!("failed to write {}", wanted.display()))?;
+        self.wants_copy.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Returns whether `name` is that of a file of changes that [`aside::set_aside`] writes: `<term>-<time>.changes`, with
+/// the time such as `20261216T104500Z`, and `-<count>` after it for a second file in the same second.
+fn is_set_aside_name(name: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let Some((term, rest)) = name
+        .strip_suffix(".changes")
+        .and_then(|stem| stem.split_once('-'))
+    else {
+        return false;
     };
-    write().with_context(|| format!("failed to write {}", wanted.display()))
+    let (time, count) = match rest.split_once('-') {
+        Some((time, count)) => (time, Some(count)),
+        None => (rest, None),
+    };
+    let time_is_right = time.len() == 16
+        && time.is_ascii()
+        && digits(&time[..8])
+        && &time[8..9] == "T"
+        && digits(&time[9..15])
+        && time.ends_with('Z');
+    digits(term) && time_is_right && count.is_none_or(digits)
+}
+
+/// Returns a name for the file of changes at `path` once its changes are part of the data again, which no file in
+/// `replaced` has yet.
+fn restored_path(path: &Path) -> std::path::PathBuf {
+    let mut restored = path.with_extension(RESTORED_EXTENSION);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut count = 1;
+    while restored.exists() {
+        count += 1;
+        restored = path.with_file_name(format!("{stem}-{count}.{RESTORED_EXTENSION}"));
+    }
+    restored
 }
 
 /// Returns whether a replica asks for a new copy, since its own changes were set aside. It does until it has one, which
@@ -302,13 +354,22 @@ pub(super) fn forget_copy(
     step(0)?;
     let replaced = directory.join(aside::REPLACED_DIRECTORY);
     let mut renamed = false;
-    // Only plain names of files in `replaced` count.
-    for name in names
-        .lines()
-        .filter(|name| !name.is_empty() && !name.contains(['/', '\\']) && !name.starts_with('.'))
-    {
+    for name in names.lines().filter(|name| !name.is_empty()) {
+        // Only the name of a file of changes in `replaced` counts, never a path.
+        if !is_set_aside_name(name) {
+            warn!(
+                line = name,
+                file = COPY_WANTED_NAME,
+                "a line that doesn't name a file of changes that were set aside is ignored"
+            );
+            continue;
+        }
         let path = replaced.join(name);
-        match fs::rename(&path, path.with_extension(RESTORED_EXTENSION)) {
+        if !path.exists() {
+            // Renamed before a crash.
+            continue;
+        }
+        match fs::rename(&path, restored_path(&path)) {
             Ok(()) => {
                 renamed = true;
                 info!(
@@ -316,7 +377,6 @@ pub(super) fn forget_copy(
                     "the data still has the changes that were set aside in this file, so it is marked restored"
                 );
             }
-            // Renamed before a crash.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to rename {}", path.display()));
@@ -351,4 +411,34 @@ fn refuse_role(role: Role, stopped: bool) -> Result<(), Refusal> {
         Role::Witness => "this server is a witness, which has no data",
     };
     Err(Refusal::new("NOT_REPLICA", text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_set_aside_name;
+
+    #[test]
+    fn only_names_of_files_of_changes_count() {
+        for name in [
+            "1-20261216T104500Z.changes",
+            "12-20261216T104500Z-2.changes",
+        ] {
+            assert!(is_set_aside_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "1-20261216T104500Z.restored",
+            "../1-20261216T104500Z.changes",
+            "replaced/1-20261216T104500Z.changes",
+            "x-20261216T104500Z.changes",
+            "1-2026121T104500Z.changes",
+            "1-20261216X104500Z.changes",
+            "1-20261216T104500Z-.changes",
+            "1-20261216T104500Z-2a.changes",
+            "1-20261216T1045ÿZ.changes",
+            "1-20261216T104500Z.changes\r",
+        ] {
+            assert!(!is_set_aside_name(name), "{name:?}");
+        }
+    }
 }
