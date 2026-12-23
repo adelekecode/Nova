@@ -736,7 +736,10 @@ impl Shared {
         }
         for &number in &removed {
             let mut files = self.settled_files()?;
-            self.with_reserve(|| Ok(files.store.remove_rollup(number)?))?;
+            self.with_reserve(|| {
+                let _waiting = self.busy.on_disk();
+                Ok(files.store.remove_rollup(number)?)
+            })?;
         }
         self.change_rules(
             |_, rollups| {

@@ -66,7 +66,7 @@ use descriptions::Descriptions;
 pub use discovery::{MemoryUse, Names};
 pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
-use durability::{Busy, Unsynced, Waiter};
+use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
@@ -1326,6 +1326,7 @@ impl Engine {
     pub fn flush(&self) -> Result<(), EngineError> {
         let mut log = self.shared.lock_log();
         self.shared.sync_log(&mut log)?;
+        let _waiting = self.shared.busy.on_disk();
         log.wal.flush()?;
         Ok(())
     }
@@ -1653,7 +1654,9 @@ impl Shared {
             limit.map(|_| series.clone())
         });
         let limited: Vec<_> = limited.collect();
-        let results = self.descriptions.add(series, &has_points, &has_room);
+        let results = self
+            .descriptions
+            .add(series, &has_points, &has_room, &self.busy);
         let mut memory = self.write_memory();
         memory.description_bytes = self.descriptions.bytes();
         memory.warn_of_series();
@@ -2219,7 +2222,9 @@ impl Shared {
         let number = log.number + 1;
         // The mark says that nothing follows. A new log proves that the old one was durable, so its mark has to be too.
         if !log.is_suspect {
+            let waiting = self.busy.on_disk();
             log.wal.end()?;
+            drop(waiting);
             self.add_unsynced(Instant::now());
         }
         self.sync_contents(log)?;
@@ -2228,9 +2233,16 @@ impl Shared {
             .get()
             .and_then(|replication| replication.new_position(log));
         let path = logs::path(&self.directory, number);
-        let wal = self.with_reserve(|| Ok(Wal::create_at(&path, position.as_ref())?))?;
+        let wal = self.with_reserve(|| {
+            let _waiting = self.busy.on_disk();
+            #[cfg(test)]
+            self.reach(Stage::LogCreating)?;
+            Ok(Wal::create_at(&path, position.as_ref())?)
+        })?;
         self.reach(Stage::LogCreated)?;
+        let waiting = self.busy.on_disk();
         let bytes = wal.file_bytes()?;
+        drop(waiting);
         // Nothing can be written while the log is locked.
         let closed = self.now().wall;
         let position = position.map(|position| position.position);
@@ -2354,10 +2366,17 @@ impl Shared {
             self.reach(Stage::SpaceNeeded)?;
             step()
         };
-        let was_kept = self.reserve.exists();
+        let was_kept = {
+            let _waiting = self.busy.on_disk();
+            self.reserve.exists()
+        };
+        let release = || {
+            let _waiting = self.busy.on_disk();
+            self.reserve.release()
+        };
         match attempt() {
             // Another step can have given it up in the meantime, which made room for this one too.
-            Err(error) if error.is_disk_full() && (self.reserve.release() || was_kept) => attempt(),
+            Err(error) if error.is_disk_full() && (release() || was_kept) => attempt(),
             result => result,
         }
     }
@@ -2369,7 +2388,10 @@ impl Shared {
         log: impl FnOnce() -> Result<(), EngineError>,
     ) -> Result<bool, EngineError> {
         let store = |rules: &StoredRules| {
-            let store = || Ok(store_rules(&self.directory, rules)?);
+            let store = || {
+                let _waiting = self.busy.on_disk();
+                Ok(store_rules(&self.directory, rules)?)
+            };
             self.with_reserve(store)
         };
         let is_changed = self.rules.change(store, change, log)?;
@@ -2384,7 +2406,11 @@ impl Shared {
     /// Records that the database can't be opened anymore without a file, which is durable already. Something that has
     /// just been stored counts even if this fails, so it doesn't report an error.
     fn require(&self, files: RequiredFiles) {
-        let require = || Ok(self.lock_files().store.require(files)?);
+        let require = || {
+            let mut locked = self.lock_files();
+            let _waiting = self.busy.on_disk();
+            Ok(locked.store.require(files)?)
+        };
         if let Err(error) = self.with_reserve(require) {
             warn!(%error, "losing the file of limits would not be noticed until the manifest can be written");
         }
@@ -2426,15 +2452,17 @@ impl Shared {
     // A poisoned lock is safe to reuse. The log rolls back an unfinished append before the next
     // one, and points reach memory only once they are stored.
 
-    fn lock_log(&self) -> MutexGuard<'_, ActiveLog> {
-        self.log.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_log(&self) -> LockedLog<'_> {
+        LockedLog::new(self.log.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Returns `None` if another thread holds the log.
-    fn try_lock_log(&self) -> Option<MutexGuard<'_, ActiveLog>> {
+    fn try_lock_log(&self) -> Option<LockedLog<'_>> {
         match self.log.try_lock() {
-            Ok(log) => Some(log),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Ok(log) => Some(LockedLog::new(log)),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                Some(LockedLog::new(poisoned.into_inner()))
+            }
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }

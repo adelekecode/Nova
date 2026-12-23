@@ -666,7 +666,8 @@ fn a_hung_disk_shows_how_long_it_has_kept_the_log_waiting() {
         wait_until("the first write stays unsynchronized", || {
             engine.status().unsynced_for.is_zero()
         });
-        assert_eq!(engine.disk_waited(), Duration::ZERO, "{durability}");
+        // The background thread notes in the log that the write is durable, which takes a moment on the disk too.
+        wait_until("nothing waits", || engine.disk_waited().is_zero());
         hung.store(true, SeqCst);
         let writer = Arc::clone(&engine);
         let writing = thread::spawn(move || write(&writer, 1));
@@ -791,4 +792,35 @@ fn a_write_that_hangs_after_a_synchronization_ended_still_shows() {
     writing.join().unwrap().unwrap();
     wait_until("the end of the wait", || engine.disk_waited().is_zero());
     assert_eq!(timestamps(&engine), [0, 1]);
+}
+
+/// A new log is created while the log is locked, so every write waits while the disk hangs there. That shows as well.
+#[test]
+fn a_hung_disk_shows_while_a_new_log_is_created() {
+    let directory = tempdir().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let hung = Arc::new(AtomicBool::new(false));
+    let is_hung = Arc::clone(&hung);
+    let hanging = hook(move |stage| {
+        if stage == Stage::LogCreating && is_hung.load(SeqCst) {
+            let _ = held.lock().unwrap().recv();
+        }
+        Ok(())
+    });
+    let options = options(Durability::Group, 100, NEVER);
+    let engine = Arc::new(Engine::open_with_hook(directory.path(), options, hanging).unwrap());
+    write(&engine, 0).unwrap();
+    hung.store(true, SeqCst);
+    // A deletion begins a new log.
+    let deleter = Arc::clone(&engine);
+    let deleting = thread::spawn(move || deleter.delete_series(series(), i64::MIN, i64::MAX));
+    wait_until("the wait for the new log", || {
+        engine.disk_waited() >= Duration::from_millis(50)
+    });
+    hung.store(false, SeqCst);
+    drop(release);
+    deleting.join().unwrap().unwrap();
+    assert!(engine.disk_waited().is_zero());
+    assert_eq!(timestamps(&engine), []);
 }
