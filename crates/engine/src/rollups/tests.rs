@@ -532,6 +532,64 @@ fn delete(engine: &Engine, range: (i64, i64)) -> Result<(), EngineError> {
     engine.delete_series(key("cpu"), range.0, range.1)
 }
 
+/// A replica checks a primary's change against what it has itself. A rollup whose names its own series use already, and
+/// a deletion that cuts a period whose points are gone here, can never be stored, but a new copy, which has the change,
+/// helps.
+#[test]
+fn a_replica_needs_a_copy_for_a_rollup_or_deletion_that_its_own_data_refuses() {
+    use crate::replication::tests::changes_after;
+
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let (on_primary, on_replica) = (Setup::default(), Setup::default());
+    let primary = on_primary.open_replicated(primary_directory.path());
+    let replica = on_replica.open_replicated(replica_directory.path());
+
+    // Series on the replica have the name of the rollup's values.
+    write(&replica, "cpu:1h:sum", [START]);
+    let before = primary.replication_position().unwrap();
+    primary.set_rollup(rollup("cpu", HOUR)).unwrap();
+    let error = replica
+        .apply_changes(&changes_after(&primary, before))
+        .unwrap_err();
+    assert_eq!(error.code(), "ROLLUP_NAME", "{error}");
+    assert!(error.needs_copy());
+
+    // The points of the replica are gone, while the primary has them still.
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let (on_primary, on_replica) = (Setup::default(), Setup::default());
+    let primary = on_primary.open_replicated(primary_directory.path());
+    let replica = on_replica.open_replicated(replica_directory.path());
+    for (setup, engine) in [(&on_primary, &primary), (&on_replica, &replica)] {
+        engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+        let day = Rollup {
+            name: "daily".into(),
+            ..rollup("cpu", 2 * HOUR)
+        };
+        engine.set_rollup(day).unwrap();
+        write(engine, "cpu", (0..8).map(|point| START + point * HOUR / 2));
+        settle(setup, engine);
+    }
+    on_replica.clock.advance(3 * DAY);
+    write(&replica, "other", [on_replica.clock.now().wall]);
+    wait_until("the points to go", || {
+        roll(&replica);
+        replica
+            .rollups()
+            .iter()
+            .all(|rollup| rollup.frozen.is_some())
+    });
+    let before = primary.replication_position().unwrap();
+    delete(&primary, (START + HOUR, START + 2 * HOUR)).unwrap();
+    let error = replica
+        .apply_changes(&changes_after(&primary, before))
+        .unwrap_err();
+    assert_eq!(error.code(), "ROLLUP_FROZEN", "{error}");
+    assert!(error.needs_copy());
+
+    // A failing disk is no reason for a copy.
+    assert!(!EngineError::DiskFull(0).needs_copy());
+}
+
 #[test]
 fn deleted_points_leave_the_values_too() {
     let directory = tempdir().unwrap();

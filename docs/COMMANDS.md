@@ -350,6 +350,12 @@ primary's by more than a minute, or its default `retention` from the primary's; 
 `replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. The last failure, if any, comes at
 the end. It needs the right `admin`.
 
+A replica can refuse a change of its primary that it can't store with what it has, such as a rollup whose name its own
+series use already. It then gets a new copy, which has the change, by itself, and the failure says which change it
+refused and why. If the same happens again after that copy, it waits before the next one: a minute, doubling up to an
+hour, and the failure says when the next copy comes. Meanwhile it keeps its data and answers reads. Nothing needs doing;
+the note goes once the replica follows past that change.
+
 ### What a client sees on a replica
 
 The primary confirms a write before any replica has it, as Redis does. So what a client reads depends on where it reads:

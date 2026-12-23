@@ -585,6 +585,14 @@ impl Hub {
             self.wants_copy
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             *self.lock_copying_from() = None;
+            // A change that it refused belongs to the old primary.
+            match super::refused::Refused::remove(self.directory()) {
+                Ok(()) => self.note_following(|following| following.refused = None),
+                Err(error) => warn!(
+                    error = format!("{error:#}"),
+                    "can't delete the note of a change that this server refused. It tries again"
+                ),
+            }
         }
         let start = self.engine.start_term(term.number, term.id.to_bytes())?;
         ensure!(

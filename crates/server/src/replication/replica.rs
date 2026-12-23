@@ -22,6 +22,7 @@ use super::{
     BEAT, Hub, PRIMARY_SILENCE, copy,
     frames::{Messages, send},
     promote::{Answer, Promotion, TAKE_OVER_TIME, promoted_message},
+    refused::{self, Refused},
 };
 use crate::commands::Refusal;
 
@@ -41,7 +42,20 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         return;
     };
     let mut retarget = hub.retarget.subscribe();
+    let directory = hub.directory().to_owned();
+    match tokio::task::spawn_blocking(move || Refused::read(&directory)).await {
+        Ok(Ok(refused)) => hub.note_following(|following| following.refused = refused),
+        Ok(Err(error)) => warn!(
+            error = format!("{error:#}"),
+            "can't read which change this replica refused"
+        ),
+        Err(error) => warn!(%error, "can't read which change this replica refused"),
+    }
     loop {
+        // A server that was promoted refused nothing of a primary. If it follows one again later, it starts afresh.
+        if hub.role() != Role::Replica {
+            forget_refusal(&hub, "this server isn't a replica").await;
+        }
         while hub.follow_options().is_none() || hub.role() != Role::Replica {
             tokio::select! {
                 changed = retarget.changed() => {
@@ -100,6 +114,14 @@ async fn follow_while_replica(
             return;
         };
         retarget.mark_unchanged();
+        // After a refusal that came back after a copy, the next copy waits, and so does joining, which would only bring
+        // the change again.
+        if let Some(wait) = copy_after_refusal(hub).await {
+            if !pause_unless_stopped(hub, wait, promotions, retarget, shutdown).await {
+                return;
+            }
+            continue;
+        }
         let result = tokio::select! {
             result = follow_once(hub, &options, promotions, retarget) => result,
             _ = shutdown.changed() => return,
@@ -108,46 +130,186 @@ async fn follow_while_replica(
         if hub.has_copy() {
             return;
         }
+        let mut is_refused = false;
         match result {
             Ok(None) => pause = FIRST_PAUSE,
             Ok(Some(promotion)) => {
                 promote_now(hub, promotion).await;
             }
             Err(error) => {
+                let refused = error.downcast_ref::<RefusedChange>().cloned();
                 let error = format!("{error:#}");
                 warn!(%error, "can't follow the primary");
                 hub.note_following(|following| following.failure = Some(error));
+                if let Some(refused) = refused {
+                    note_refusal(hub, refused).await;
+                    is_refused = true;
+                }
             }
         }
         if hub.role() != Role::Replica {
             return;
         }
-        // The voters chose another primary: it is likely there already.
-        if retarget.has_changed().unwrap_or(false) {
+        // The voters chose another primary: it is likely there already. After a refusal, joining again asks for a copy,
+        // or waits until one is due.
+        if is_refused || retarget.has_changed().unwrap_or(false) {
             pause = FIRST_PAUSE;
             continue;
         }
-        let paused = sleep(pause);
-        tokio::pin!(paused);
-        loop {
-            tokio::select! {
-                () = &mut paused => break,
-                Some(promotion) = promotions.recv() => {
-                    // Not connected: only a forced promotion can happen.
-                    if promotion.force {
-                        promote_now(hub, promotion).await;
-                        if hub.role() != Role::Replica {
-                            return;
-                        }
-                    } else {
-                        promotion.into_answer().send(Err(hub.unreachable()));
-                    }
-                }
-                _ = retarget.changed() => break,
-                _ = shutdown.changed() => return,
-            }
+        if !pause_unless_stopped(hub, pause, promotions, retarget, shutdown).await {
+            return;
         }
         pause = (pause * 2).min(MAX_PAUSE);
+    }
+}
+
+/// Waits for `pause` while not connected. Returns `false` once the server shuts down or isn't a replica anymore.
+async fn pause_unless_stopped(
+    hub: &Arc<Hub>,
+    pause: Duration,
+    promotions: &mut mpsc::Receiver<Promotion>,
+    retarget: &mut watch::Receiver<u64>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    let paused = sleep(pause);
+    tokio::pin!(paused);
+    loop {
+        tokio::select! {
+            () = &mut paused => return true,
+            Some(promotion) = promotions.recv() => {
+                // Not connected: only a forced promotion can happen.
+                if promotion.force {
+                    promote_now(hub, promotion).await;
+                    if hub.role() != Role::Replica {
+                        return false;
+                    }
+                } else {
+                    promotion.into_answer().send(Err(hub.unreachable()));
+                }
+            }
+            _ = retarget.changed() => return true,
+            _ = shutdown.changed() => return false,
+        }
+    }
+}
+
+/// A change of the primary that the engine refused, so that storing it again can never work.
+#[derive(Clone, Debug)]
+struct RefusedChange {
+    /// The position before it, as far as the replica got.
+    after: u64,
+    code: &'static str,
+    text: String,
+}
+
+impl std::fmt::Display for RefusedChange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the change after position {} is refused with {}: {}",
+            self.after, self.code, self.text
+        )
+    }
+}
+
+impl std::error::Error for RefusedChange {}
+
+/// Keeps what was refused, and counts the copy that it costs, in a file that outlives the copy and a restart.
+async fn note_refusal(hub: &Arc<Hub>, refused: RefusedChange) {
+    let previous = hub.lock_following().refused.clone();
+    let next = Refused::after_refusal(
+        previous.as_ref(),
+        &hub.primary_address(),
+        refused.after,
+        refused.code,
+        &refused.text,
+        refused::now_ms(),
+    );
+    // In memory first, so that what REPLICA says is never older than the file.
+    hub.note_following(|following| following.refused = Some(next.clone()));
+    let directory = hub.directory().to_owned();
+    let stored = next.clone();
+    let written = tokio::task::spawn_blocking(move || stored.write(&directory)).await;
+    if let Err(error) = written
+        .map_err(anyhow::Error::from)
+        .and_then(|written| written)
+    {
+        // Kept in memory all the same: it counts until the next start.
+        warn!(
+            error = format!("{error:#}"),
+            "can't store which change this replica refused"
+        );
+    }
+    warn!(
+        after = next.after,
+        code = next.code,
+        copies = next.copies,
+        "this replica refused a change of the primary, so it gets a new copy, which has the change"
+    );
+}
+
+/// Asks for a copy once one is due after a refusal. Returns how long that is still to wait, if it is.
+async fn copy_after_refusal(hub: &Arc<Hub>) -> Option<Duration> {
+    let mut refused = hub.lock_following().refused.clone()?;
+    // Another primary may not have the change at all, so this replica joins it now. The count stays, for the case that
+    // it sends the same change.
+    if refused.primary != hub.primary_address() {
+        return None;
+    }
+    let now = refused::now_ms();
+    if refused.correct_clock(now) {
+        warn!(
+            copies = refused.copies,
+            "the clock went back since this replica refused a change, so it asks for the next copy earlier"
+        );
+        hub.note_following(|following| following.refused = Some(refused.clone()));
+        let directory = hub.directory().to_owned();
+        let stored = refused.clone();
+        let written = tokio::task::spawn_blocking(move || stored.write(&directory)).await;
+        if let Err(error) = written
+            .map_err(anyhow::Error::from)
+            .and_then(|written| written)
+        {
+            // The next start corrects it again.
+            warn!(
+                error = format!("{error:#}"),
+                "can't store which change this replica refused"
+            );
+        }
+    }
+    if let Some(wait) = refused.wait(now) {
+        return (!wait.is_zero()).then_some(wait);
+    }
+    let asked = Refused {
+        asked: true,
+        ..refused
+    };
+    let storing = Arc::clone(hub);
+    let stored = asked.clone();
+    // The file that asks for the copy first: a crash in between then asks once more, and counts no copy too many.
+    let marked = tokio::task::spawn_blocking(move || {
+        storing.ask_for_copy(&[])?;
+        stored.write(storing.directory())
+    })
+    .await;
+    match marked
+        .map_err(anyhow::Error::from)
+        .and_then(|marked| marked)
+    {
+        Ok(()) => {
+            info!(
+                copies = asked.copies,
+                "this replica asks for a new copy, since it refused a change of the primary"
+            );
+            hub.note_following(|following| following.refused = Some(asked));
+            None
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            warn!(%error, "can't ask for a new copy");
+            hub.note_following(|following| following.failure = Some(error));
+            Some(MAX_PAUSE)
+        }
     }
 }
 
@@ -662,11 +824,32 @@ async fn store_all(
             std::thread::sleep(Duration::from_millis(
                 storing.store_delay_ms.load(Ordering::Relaxed),
             ));
-            storing.engine.apply_changes(&payloads)
+            #[cfg(test)]
+            let failed = match storing.store_fails.load(Ordering::Relaxed) {
+                1 => Some(nova_engine::EngineError::RuleLimit),
+                2 => Some(nova_engine::EngineError::DiskFull(0)),
+                _ => None,
+            };
+            #[cfg(not(test))]
+            let failed = None;
+            let stored = failed.map_or_else(|| storing.engine.apply_changes(&payloads), Err);
+            stored.map_err(|error| {
+                if error.needs_copy() {
+                    let after = storing.engine.replication_position().unwrap_or(0);
+                    anyhow::Error::new(RefusedChange {
+                        after,
+                        code: error.code(),
+                        text: error.to_string(),
+                    })
+                } else {
+                    anyhow::Error::new(error)
+                }
+            })
         })
         .await?;
         let position = stored.context("can't store what the primary sent")?;
         confirmed.store(position, Ordering::Relaxed);
+        forget_refusal_before(&hub, position).await;
         if outgoing
             .send(Message::Confirm(Position::new(position)))
             .await
@@ -676,6 +859,41 @@ async fn store_all(
         }
     }
     Ok(())
+}
+
+/// Forgets a refused change once the replica stored one after it: the next refusal asks for a copy at once again.
+async fn forget_refusal_before(hub: &Arc<Hub>, position: u64) {
+    let is_past = hub
+        .lock_following()
+        .refused
+        .as_ref()
+        .is_some_and(|refused| position > refused.after);
+    if is_past {
+        forget_refusal(hub, "this replica follows past the change that it refused").await;
+    }
+}
+
+/// Deletes the note of a refused change, if there is one.
+async fn forget_refusal(hub: &Arc<Hub>, why: &'static str) {
+    if hub.lock_following().refused.is_none() {
+        return;
+    }
+    let directory = hub.directory().to_owned();
+    let removed = tokio::task::spawn_blocking(move || Refused::remove(&directory)).await;
+    match removed
+        .map_err(anyhow::Error::from)
+        .and_then(|removed| removed)
+    {
+        Ok(()) => {
+            info!("{why}, so it forgets the change that it refused");
+            hub.note_following(|following| following.refused = None);
+        }
+        // It is tried again with the next change, or at the next start.
+        Err(error) => warn!(
+            error = format!("{error:#}"),
+            "can't delete the note of a refused change"
+        ),
+    }
 }
 
 /// Sends messages to the primary, and says every second how far this replica has stored the changes.
