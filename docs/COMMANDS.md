@@ -424,7 +424,13 @@ an error.
   copied before a forced promotion, it writes them to a file of their own in the directory `replaced` of its data
   directory, such as `replaced/3-20261216T104500Z.changes`, and gets a new copy of the other server's data. The answer
   is `OK`, then how many changes and points there are, over which time, and the name of the file. The log says the
-  same. Until the copy is in place, which needs a restart as for any replica, this server can't be promoted.
+  same. Until the copy is in place, which needs a restart as for any replica, this server doesn't stand by itself, and
+  `REPLICA PROMOTE` is refused. `REPLICA PROMOTE FORCE` or `ALONE` makes it the primary with the data that it has, also
+  while it receives the copy: the copy is dropped, and the file of changes is renamed to end in `.restored`, since the
+  data has them again. The answer says what is lost, such as `OK this server goes on with its own data, up to position
+  48215 of term 3. It lacks what 10.0.0.6:7422 confirmed after position 48210, in term 4, up to at least position
+  51377 at 2026-12-16 10:47:12 UTC. 10.0.0.6:7422 keeps those changes, and sets them aside when it follows this
+  server`. Once the copy is complete, the answer is `COPY_INCOMPLETE`, and the copy goes in place at once.
 - **If its logs don't have all of those changes anymore,** they can't be set aside, and the answer is `CHANGES_LOST`.
   Nothing changed. Keep the data directory if they matter, and start a new replica with an empty one.
 - **If the other server doesn't answer or refuses,** the answer is `PRIMARY_UNREACHABLE`.
@@ -442,6 +448,9 @@ WRITE cpu{host="a"} 1797417900000 0.42
 DELETE cpu{host="b"} 1797417000000 1797417900000
 # 2 changes with 1 point from 2026-12-16 10:45:00 UTC to 2026-12-16 10:45:00 UTC
 ```
+
+A file whose name ends in `.restored` has changes that the server's data has again, since it was promoted before its
+copy was in place: nobody needs to send them.
 
 With failover on, a primary can't follow another server, since the voters choose the primary; a server that the voters
 replaced can. It needs the right `admin`.
@@ -593,7 +602,7 @@ identifier that a client can match on without parsing the human-readable message
 | `CHANGES_LOST` | `REPLICA OF`: this server has changes that the other one lacks, and its logs don't have all of them anymore, so they can't be set aside. Nothing changed |
 | `REPLICA_OF_FAILED` | `REPLICA OF` couldn't set changes aside or store the new role. The message says why |
 | `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is. For `REPLICA OF`, the other server doesn't answer or refuses |
-| `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted |
+| `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted: it has none yet, or a copy that is complete goes in place now. Without `FORCE`, also while it waits for a copy |
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |

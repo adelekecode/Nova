@@ -499,6 +499,10 @@ async fn start(
         tokio::select! {
             received = &mut receiving => return received.map(|()| Started::Ended(None)),
             Some(promotion) = promotions.recv() => {
+                // A person may go on with the old data, which the copy doesn't replace meanwhile. The copy ends here.
+                if promotion.old_data {
+                    return Ok(Started::Ended(Some(promotion)));
+                }
                 promotion.into_answer().send(Err(Refusal::new(
                     "COPY_INCOMPLETE",
                     "this replica is receiving a new copy of the data, and can't be promoted until it is complete",

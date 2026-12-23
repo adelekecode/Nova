@@ -9,13 +9,13 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, PoisonError},
 };
 
 use anyhow::{Context, bail, ensure};
 use nova_engine::{ReplicaCopy, file_checksum};
 use nova_replication::{
-    CopiedFile, Message, Position, Refusal, ReplicationState, StreamId, StreamState, Terms,
+    CopiedFile, Message, Position, Refusal, ReplicationState, Role, StreamId, StreamState, Terms,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -26,14 +26,14 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    BEAT, Hub, PRIMARY_SILENCE, REPLICA_SILENCE,
+    BEAT, CopyingFrom, Hub, PRIMARY_SILENCE, REPLICA_SILENCE,
     frames::{Messages, send},
     primary::{now_ms, refuse},
     save,
 };
 
 /// Where a replica receives a copy, in its data directory.
-const PARTIAL_NAME: &str = "incoming.partial";
+pub const PARTIAL_NAME: &str = "incoming.partial";
 /// The same directory once all of the copy is there and durable.
 pub const INCOMING_NAME: &str = "incoming";
 /// The files of the copy, in [`INCOMING_NAME`].
@@ -161,6 +161,17 @@ pub fn install(
     nova_engine::install_copy(directory, &incoming.join(FILES_NAME), &keep)
         .context("failed to put the copy from the primary in place")?;
     Ok(Some(about.position))
+}
+
+/// Deletes what a copy from the primary left, complete or not, for a server that isn't a replica: only a replica puts
+/// a copy in place.
+///
+/// # Errors
+///
+/// Returns an error if it can't be deleted.
+pub fn remove_received(directory: &Path) -> anyhow::Result<()> {
+    remove_all(&directory.join(PARTIAL_NAME))?;
+    remove_all(&directory.join(INCOMING_NAME))
 }
 
 fn remove_all(path: &Path) -> anyhow::Result<()> {
@@ -390,6 +401,7 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     for file in &files {
         relative_path(&file.path)?;
     }
+    hub.note_copy(&about);
     info!(
         position = %about.position,
         files = files.len(),
@@ -397,7 +409,15 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
         "receiving a copy of the database from the primary"
     );
     let (parts, received) = mpsc::channel(WAITING_PARTS);
-    let writing = task::spawn_blocking(move || write_copy(&directory, &about, &files, received));
+    let writer = Arc::clone(hub);
+    let writing = task::spawn_blocking(move || {
+        let written = write_copy(&writer, &directory, &about, &files, received);
+        // A server that became the primary meanwhile goes on with its old data.
+        if written.is_err() && writer.role() != Role::Replica {
+            remove_received(&directory)?;
+        }
+        written
+    });
     let result = async {
         loop {
             let message = timeout(PRIMARY_SILENCE, messages.next())
@@ -433,6 +453,31 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     Ok(())
 }
 
+impl Hub {
+    /// Notes where a copy from the primary that begins ends, and the primary's history, for what a promotion with the
+    /// old data lacks.
+    fn note_copy(&self, about: &About) {
+        let address = self.primary_address();
+        *self.lock_copying_from() = Some(CopyingFrom {
+            address,
+            terms: about.terms.clone(),
+            copy: Some((about.position, now_ms())),
+        });
+    }
+
+    /// Holds a copy that is being written at the step `at`, while tests ask for that, for 20 seconds at most, so that a
+    /// test that fails meanwhile ends.
+    #[cfg(test)]
+    fn hold_copy(&self, at: u8) {
+        use std::sync::atomic::Ordering;
+        self.copy_reached.store(at, Ordering::Relaxed);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while self.copy_held_at.load(Ordering::Relaxed) == at && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
 /// Returns a path of a copy as one in the data directory, if it stays in there.
 fn relative_path(path: &str) -> anyhow::Result<PathBuf> {
     let relative = PathBuf::from(path);
@@ -445,6 +490,7 @@ fn relative_path(path: &str) -> anyhow::Result<PathBuf> {
 }
 
 fn write_copy(
+    hub: &Hub,
     directory: &Path,
     about: &About,
     files: &[CopiedFile],
@@ -460,6 +506,14 @@ fn write_copy(
         let Some(part) = parts.blocking_recv() else {
             bail!("the copy ended early");
         };
+        ensure!(
+            hub.role() == Role::Replica,
+            "this server isn't a replica anymore, so it drops the copy"
+        );
+        #[cfg(test)]
+        if open.is_none() {
+            hub.hold_copy(3);
+        }
         let (number, offset, bytes) = match part {
             Received::Done => break,
             Received::Part {
@@ -514,10 +568,26 @@ fn write_copy(
     }
     sync_directories(&root)?;
     write_durably(&partial.join(ABOUT_NAME), &about.encode())?;
+    #[cfg(test)]
+    hub.hold_copy(1);
+    // Once it is renamed, the server puts it in place: not while a person promotes it with its old data, and not once
+    // it is the primary.
+    let gate = hub.lock_gate();
+    let gate = hub
+        .copy_gate_opened
+        .wait_while(gate, |closed| *closed)
+        .unwrap_or_else(PoisonError::into_inner);
+    ensure!(
+        hub.role() == Role::Replica,
+        "this server became the primary, so it drops the copy"
+    );
     let incoming = directory.join(INCOMING_NAME);
     fs::rename(&partial, &incoming)
         .and_then(|()| sync_parent(&incoming))
         .with_context(|| format!("failed to rename {}", partial.display()))?;
+    drop(gate);
+    #[cfg(test)]
+    hub.hold_copy(2);
     Ok(())
 }
 
