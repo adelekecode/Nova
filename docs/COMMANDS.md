@@ -429,8 +429,8 @@ an error.
   while it receives the copy: the copy is dropped, and the file of changes is renamed to end in `.restored`, since the
   data has them again. The answer says what is lost, such as `OK this server goes on with its own data, up to position
   48215 of term 3. It lacks what 10.0.0.6:7422 confirmed after position 48210, in term 4, up to at least position
-  51377 at 2026-12-16 10:47:12 UTC. 10.0.0.6:7422 keeps those changes, and sets them aside when it follows this
-  server`. Once the copy is complete, the answer is `COPY_INCOMPLETE`, and the copy goes in place at once.
+  51377, 3167 changes, at 2026-12-16 10:47:12 UTC. 10.0.0.6:7422 keeps those changes, and sets them aside when it
+  follows this server`. Once the copy is complete, the answer is `COPY_INCOMPLETE`, and the copy goes in place at once.
 - **If its logs don't have all of those changes anymore,** they can't be set aside, and the answer is `CHANGES_LOST`.
   Nothing changed. Keep the data directory if they matter, and start a new replica with an empty one.
 - **If the other server doesn't answer or refuses,** the answer is `PRIMARY_UNREACHABLE`.
@@ -449,8 +449,8 @@ DELETE cpu{host="b"} 1797417000000 1797417900000
 # 2 changes with 1 point from 2026-12-16 10:45:00 UTC to 2026-12-16 10:45:00 UTC
 ```
 
-A file whose name ends in `.restored` has changes that the server's data has again, since it was promoted before its
-copy was in place: nobody needs to send them.
+A file whose name ends in `.restored` has changes that are part of the server's data again, since it was promoted
+before its copy was in place: nobody needs to send them, and `nova-server changes` says so.
 
 With failover on, a primary can't follow another server, since the voters choose the primary; a server that the voters
 replaced can. It needs the right `admin`.

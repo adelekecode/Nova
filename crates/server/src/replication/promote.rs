@@ -367,13 +367,21 @@ impl Hub {
         else {
             write!(
                 text,
-                " It lacks what {address} confirmed after the two histories split, and can't say how much, since it \
-                 hasn't heard from it since it started"
+                " It lacks what {address} confirmed after this server's last change, or after their histories split, \
+                 and can't say how much, since no copy from it has begun since this server started"
             )
             .ok()?;
             return Some(text);
         };
-        let from = own_terms.shared_with(&terms).min(own);
+        // Where this server's history leaves the other's: at its own last change if the other has that, as for a
+        // replica that is only behind.
+        let last = own_terms.last();
+        let end = copy.map_or(Position::new(u64::MAX), |(to, _)| to);
+        let from = if terms.contains(last.number, last.id, own, end) {
+            own
+        } else {
+            own_terms.shared_with(&terms).min(own)
+        };
         write!(
             text,
             " It lacks what {address} confirmed after position {from}, in term {}",
@@ -383,7 +391,8 @@ impl Hub {
         if let Some((to, began)) = copy.filter(|(to, _)| *to > from) {
             write!(
                 text,
-                ", up to at least position {to} at {}",
+                ", up to at least position {to}, {}, at {}",
+                super::aside::counted(to.get() - from.get(), "change"),
                 UtcTime::from_millis(began)
             )
             .ok()?;

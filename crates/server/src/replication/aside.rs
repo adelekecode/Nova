@@ -198,6 +198,16 @@ pub fn print_changes(path: &Path, out: &mut impl Write) -> anyhow::Result<Summar
          itself: somebody may have written a newer value since.",
         summary.after
     )?;
+    if path
+        .extension()
+        .is_some_and(|extension| extension == super::rejoin::RESTORED_EXTENSION)
+    {
+        writeln!(
+            out,
+            "# These changes are part of this server's data again: it was promoted with its own data before a new copy \
+             was in place. Nobody needs to send them."
+        )?;
+    }
     while !input.is_empty() {
         let position = summary.after + summary.changes + 1;
         let damaged = || format!("{} is damaged at change {position}", path.display());
@@ -222,7 +232,7 @@ pub fn print_changes(path: &Path, out: &mut impl Write) -> anyhow::Result<Summar
     Ok(summary)
 }
 
-fn counted(count: u64, what: &str) -> String {
+pub(super) fn counted(count: u64, what: &str) -> String {
     if count == 1 {
         format!("1 {what}")
     } else {
