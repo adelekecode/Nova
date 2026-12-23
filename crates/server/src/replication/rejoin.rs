@@ -7,7 +7,8 @@
 //! task that follows connects again.
 
 use std::{
-    fs::File,
+    fs::{self, File},
+    io::{self, Write as _},
     path::Path,
     sync::{Arc, PoisonError, atomic::Ordering},
 };
@@ -17,15 +18,20 @@ use nova_replication::{Position, Role, Terms};
 use tracing::{info, warn};
 
 use super::{
-    Hub,
+    CopyingFrom, Hub,
     aside::{self, NotSetAside},
-    replica, save,
+    copy, replica, save,
 };
 use crate::commands::Refusal;
 
 /// The file, in the data directory, that has a replica ask for a new copy, since its own changes were set aside. The
-/// copy deletes it with the old data.
+/// copy deletes it with the old data. It names each file in `replaced` that has changes that are still in the data, one
+/// on each line, so that a server that goes on with its old data can mark them restored.
 pub const COPY_WANTED_NAME: &str = "COPY_WANTED";
+
+/// What a file of changes that were set aside is renamed to once the server goes on with the data that has them, so
+/// that nobody sends them again. `nova-server changes` still lists it.
+pub const RESTORED_EXTENSION: &str = "restored";
 
 impl Hub {
     /// Follows the primary at `address`, for `REPLICA OF`. Returns what the log says, and what the answer adds to `OK`
@@ -168,9 +174,14 @@ impl Hub {
             .context("failed to read the logs")?
             .unwrap_or(0);
         let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let mut file_name = None;
         let text = if last > shared.get() {
             let (path, summary) =
                 aside::set_aside(&self.engine, directory, term, shared.get(), last)?;
+            file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
             let name = path
                 .strip_prefix(directory)
                 .unwrap_or(&path)
@@ -193,13 +204,13 @@ impl Hub {
                 "the history of this server split from that of {address} after its last change, so it gets a new copy"
             )
         };
-        let wanted = directory.join(COPY_WANTED_NAME);
-        let mark = || -> std::io::Result<()> {
-            File::create(&wanted)?.sync_all()?;
-            File::open(directory)?.sync_all()
-        };
-        mark().with_context(|| format!("failed to write {}", wanted.display()))?;
+        want_copy(directory, file_name.as_deref())?;
         self.wants_copy.store(true, Ordering::Relaxed);
+        *self.lock_copying_from() = Some(CopyingFrom {
+            address: address.to_owned(),
+            terms: terms.clone(),
+            copy: None,
+        });
         Ok(text)
     }
 
@@ -229,22 +240,102 @@ impl Hub {
     }
 }
 
+/// Writes the file that has the replica ask for a new copy, and adds the name of the file in `replaced` that was just
+/// written, if there is one, to those that it names already.
+fn want_copy(directory: &Path, set_aside: Option<&str>) -> anyhow::Result<()> {
+    let wanted = directory.join(COPY_WANTED_NAME);
+    let write = || -> std::io::Result<()> {
+        let mut names = match fs::read_to_string(&wanted) {
+            Ok(names) => names,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        if let Some(name) = set_aside {
+            names.push_str(name);
+            names.push('\n');
+        }
+        let temporary = wanted.with_extension("new");
+        let mut file = File::create(&temporary)?;
+        file.write_all(names.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, &wanted)?;
+        File::open(directory)?.sync_all()
+    };
+    write().with_context(|| format!("failed to write {}", wanted.display()))
+}
+
 /// Returns whether a replica asks for a new copy, since its own changes were set aside. It does until it has one, which
-/// deletes the file that says so. A server that didn't become a replica deletes that file.
+/// deletes the file that says so. A server that isn't a replica, because it was promoted with its old data or didn't
+/// become one, goes on with that data: see [`forget_copy`].
 ///
 /// # Errors
 ///
-/// Returns an error if the file can't be deleted.
+/// Returns an error if a file can't be renamed or deleted.
 pub(super) fn wants_copy(directory: &Path, role: Role) -> anyhow::Result<bool> {
-    let wanted = directory.join(COPY_WANTED_NAME);
     if role == Role::Replica {
-        return Ok(wanted.exists());
+        return Ok(directory.join(COPY_WANTED_NAME).exists());
     }
-    match std::fs::remove_file(&wanted) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+    forget_copy(directory, &mut |_| Ok(()))?;
+    Ok(false)
+}
+
+/// Gives up a copy for a server that goes on with its old data, in an order that a crash at any step leaves a server
+/// that finishes it at its next start: the files of changes that the data still has are renamed, so that nobody sends
+/// them again, then what a copy left is deleted, and last the file that asks for a copy and names those files. Calls
+/// `step` before each of the three, for tests.
+///
+/// # Errors
+///
+/// Returns an error if a file can't be read, renamed or deleted.
+pub(super) fn forget_copy(
+    directory: &Path,
+    step: &mut dyn FnMut(u8) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let wanted = directory.join(COPY_WANTED_NAME);
+    let names = match fs::read_to_string(&wanted) {
+        Ok(names) => names,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", wanted.display()));
+        }
+    };
+    step(0)?;
+    let replaced = directory.join(aside::REPLACED_DIRECTORY);
+    let mut renamed = false;
+    // Only plain names of files in `replaced` count.
+    for name in names
+        .lines()
+        .filter(|name| !name.is_empty() && !name.contains(['/', '\\']) && !name.starts_with('.'))
+    {
+        let path = replaced.join(name);
+        match fs::rename(&path, path.with_extension(RESTORED_EXTENSION)) {
+            Ok(()) => {
+                renamed = true;
+                info!(
+                    file = name,
+                    "the data still has the changes that were set aside in this file, so it is marked restored"
+                );
+            }
+            // Renamed before a crash.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to rename {}", path.display()));
+            }
+        }
+    }
+    if renamed {
+        File::open(&replaced)
+            .and_then(|opened| opened.sync_all())
+            .with_context(|| format!("failed to write {}", replaced.display()))?;
+    }
+    step(1)?;
+    copy::remove_received(directory)?;
+    step(2)?;
+    match fs::remove_file(&wanted) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(error).with_context(|| format!("failed to delete {}", wanted.display()))
         }
-        _ => Ok(false),
+        _ => Ok(()),
     }
 }
 

@@ -26,7 +26,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -406,6 +406,17 @@ pub struct Connected {
     pub behind_ms: u64,
 }
 
+/// The primary that a replica gets a copy from, or set its changes aside for: what a person who promotes it with its
+/// old data loses.
+#[derive(Clone, Debug)]
+struct CopyingFrom {
+    address: String,
+    /// Its history, as it said when the two split or when its copy began.
+    terms: Terms,
+    /// Where its copy ends, and when that copy began, by this server's clock.
+    copy: Option<(Position, i64)>,
+}
+
 /// What every connection and task of replication shares.
 pub struct Hub {
     engine: SharedEngine,
@@ -444,6 +455,22 @@ pub struct Hub {
     connect: Connect,
     /// Set once this replica's own changes were set aside, until it has a new copy.
     wants_copy: AtomicBool,
+    /// Closed while a person promotes this replica with its old data: a copy from the primary that completes meanwhile
+    /// isn't put in place. Whoever renames the copy or makes the server the primary holds it.
+    copy_gate: Mutex<bool>,
+    /// Wakes a copy that waits for the gate.
+    copy_gate_opened: Condvar,
+    /// What this replica knows of the primary that it gets a copy from, for what a promotion with its old data lacks.
+    copying_from: Mutex<Option<CopyingFrom>>,
+    /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
+    #[cfg(test)]
+    pub(super) copy_held_at: std::sync::atomic::AtomicU8,
+    /// Where the copy that tests hold has arrived.
+    #[cfg(test)]
+    pub(super) copy_reached: std::sync::atomic::AtomicU8,
+    /// After which step tests make a promotion with the old data end, as if the server crashed there.
+    #[cfg(test)]
+    pub(super) promotion_crashes_after: std::sync::atomic::AtomicU8,
     /// Whether tests keep this replica from storing what its primary sends, as a disk that is slow.
     #[cfg(test)]
     pub(super) store_paused: AtomicBool,
@@ -512,6 +539,15 @@ impl Hub {
             voting: failover.map(failover::Voting::new),
             connect,
             wants_copy: AtomicBool::new(wants_copy),
+            copy_gate: Mutex::new(false),
+            copy_gate_opened: Condvar::new(),
+            copying_from: Mutex::default(),
+            #[cfg(test)]
+            copy_held_at: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            copy_reached: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            promotion_crashes_after: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             store_paused: AtomicBool::new(false),
             #[cfg(test)]
@@ -551,6 +587,18 @@ impl Hub {
 
     fn lock_replicas(&self) -> MutexGuard<'_, Vec<Connected>> {
         self.replicas.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_gate(&self) -> MutexGuard<'_, bool> {
+        self.copy_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_copying_from(&self) -> MutexGuard<'_, Option<CopyingFrom>> {
+        self.copying_from
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_following(&self) -> MutexGuard<'_, Following> {
@@ -972,6 +1020,8 @@ impl Hub {
             state.terms = terms;
             save(&self.path, &state)?;
         }
+        // It follows from where it is, so it gets no copy.
+        *self.lock_copying_from() = None;
         if position.is_none() {
             let options = options_for(stream, &state.terms, self.keep_log_bytes);
             self.engine.start_replication(options)?;
