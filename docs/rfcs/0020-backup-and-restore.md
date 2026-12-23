@@ -173,7 +173,7 @@ backup.
 | The index or the length of a segment | An intact one, written from memory. The file on the disk couldn't be opened anymore: **after a restart, this server wouldn't start, and `repair` couldn't help.** The warning says so, and that the server must not be stopped before this backup is complete |
 | The same, but the segment was replaced meanwhile | Its index isn't in memory anymore. The backup starts again, once. The segment isn't needed then |
 | `RULES`, `DELETIONS`, or `DESCRIPTIONS` | An intact one from memory |
-| A segment that the server couldn't open at its start, or since | Not the segment, which can't be read. **`GAPS` says what it had**: one note for each of its series, with their times and how many points, if the copy of its index can still be read, or else one note for the whole segment. The backup also has the notes that the database has already, about blocks that can't be read |
+| A segment that the server couldn't open at its start, or since | Not the segment, which can't be read. **`GAPS` says what it had**: one note for each of its series, with their times and how many points, if the copy of its index can still be read, or else one note for the whole segment, for all time, since nothing else that can be read says when its points were. The backup also has the notes that the database has already, about blocks that can't be read. If they don't fit into `GAPS`, the notes of the segments with the most are joined into one for each segment, and then notes of neighboring segments into one, until notes without a block take at most half of the 10,000 notes and half of the 64 MiB that `GAPS` may have. A note of a block that doesn't fit into the other half loses its block and is joined in the same way. Joined notes say that more points may be missing than were, never fewer, and the restored database keeps half of the room for damage that it finds itself |
 
 As for `nova-server repair`, blocks in which everything has expired don't count. Otherwise, there would be a
 warning every night for something that nobody misses.
@@ -546,5 +546,7 @@ The owner decided these on 14 December 2026:
 
 ## Open questions
 
+- When notes of segments that a restored database never got should leave `GAPS`. Queries stop reporting them once
+  their points would have expired, but the notes stay, and take room, until something removes them.
 - Whether `nova-server repair` should take damaged blocks from a backup, if it has the same segment.
 - Whether `nova-server` should also make a backup of a stopped database. Copying the directory does the same.

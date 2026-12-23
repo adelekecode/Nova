@@ -2,14 +2,14 @@
 //! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque, btree_map},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     fmt,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_storage::{Gap, GapFault, Segment as DiskSegment, SegmentStore, WalRecord};
+use nova_storage::{Gap, Segment as DiskSegment, SegmentStore, WalRecord};
 use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
@@ -97,7 +97,7 @@ pub struct Memory {
     /// Live segments that can't be read, oldest first.
     unusable: Arc<Vec<Unusable>>,
     /// What segments had that this database never got.
-    left_out: Arc<Vec<LeftOut>>,
+    left_out: Arc<LeftOut>,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
     /// add theirs while others read, which is why this has a lock of its own.
     storing: Mutex<Vec<SeriesId>>,
@@ -205,49 +205,81 @@ impl Unusable {
     }
 }
 
-/// Points of a segment that this database never got, since the backup or copy that it came from couldn't read it. Only
-/// a note in `GAPS` says what they were.
-pub struct LeftOut(Gap);
+/// Points of segments that this database never got, since the backup or copy that it came from couldn't read them.
+/// Only notes in `GAPS` say what they were. Reads look them up by series, and in a short list for notes of every
+/// series, since a query reads many series.
+#[derive(Default)]
+pub struct LeftOut {
+    series: HashMap<SeriesKey, TimeRanges>,
+    every: TimeRanges,
+}
 
-impl LeftOut {
-    /// Returns the notes among these that are of such segments: they say that a whole segment, or all of one series in
-    /// it, can't be read, and the segment isn't live. Their numbers stay unused, so that the notes never apply to a
-    /// segment of this database.
-    pub fn among(notes: Vec<Gap>, store: &mut SegmentStore) -> Vec<Self> {
-        let unusable = store.unusable().iter().map(|segment| segment.number);
-        let live: HashSet<u64> = store.numbers().into_iter().chain(unusable).collect();
-        let left_out: Vec<_> = notes
-            .into_iter()
-            .filter(|note| {
-                note.fault == GapFault::Unusable
-                    && note.block.is_none()
-                    && !live.contains(&note.segment)
-            })
-            .map(Self)
-            .collect();
-        if let Some(highest) = left_out.iter().map(|note| note.0.segment).max() {
-            store.skip_segments_before(highest.saturating_add(1));
+/// Times in which points may be missing, sorted, without overlaps, and with how many at most, if that is known.
+#[derive(Default)]
+struct TimeRanges(Vec<(i64, i64, Option<u64>)>);
+
+impl TimeRanges {
+    fn new(mut ranges: Vec<(i64, i64, Option<u64>)>) -> Self {
+        ranges.sort_unstable_by_key(|&(start, ..)| start);
+        let mut joined: Vec<(i64, i64, Option<u64>)> = Vec::with_capacity(ranges.len());
+        for (start, end, points) in ranges {
+            match joined.last_mut() {
+                Some(last) if start <= last.1 => {
+                    last.1 = last.1.max(end);
+                    last.2 = last.2.zip(points).map(|(a, b)| a.saturating_add(b));
+                }
+                _ => joined.push((start, end, points)),
+            }
         }
-        left_out
+        Self(joined)
     }
 
-    /// Returns the time in which it may have had points of a series within a range, and how many at most, if that is
-    /// known.
+    /// Returns those within a range, cut to it.
+    fn within(&self, start: i64, end: i64) -> impl Iterator<Item = ((i64, i64), Option<u64>)> + '_ {
+        let first = self.0.partition_point(|&(_, last, _)| last < start);
+        let ranges = self.0[first..]
+            .iter()
+            .take_while(move |&&(first, ..)| first <= end);
+        ranges.map(move |&(first, last, points)| ((first.max(start), last.min(end)), points))
+    }
+}
+
+impl LeftOut {
+    /// Learns the notes of whole segments, or of all points of a series in a segment. Their numbers stay unused, so
+    /// that the notes never apply to a segment of this database.
+    pub fn new(notes: Vec<Gap>, store: &mut SegmentStore) -> Self {
+        if let Some(highest) = notes.iter().map(|note| note.segment).max() {
+            store.skip_segments_before(highest.saturating_add(1));
+        }
+        let mut series: HashMap<SeriesKey, Vec<_>> = HashMap::new();
+        let mut every = Vec::new();
+        for note in notes {
+            let points = (note.points != u64::MAX).then_some(note.points);
+            let range = (note.start, note.end, points);
+            match note.series {
+                Some(key) => series.entry(key).or_default().push(range),
+                None => every.push(range),
+            }
+        }
+        Self {
+            series: series
+                .into_iter()
+                .map(|(key, ranges)| (key, TimeRanges::new(ranges)))
+                .collect(),
+            every: TimeRanges::new(every),
+        }
+    }
+
+    /// Returns the times in which a series may lack points within a range, and how many at most, if that is known.
     pub fn missing(
         &self,
         key: &SeriesKey,
         start: i64,
         end: i64,
-    ) -> Option<((i64, i64), Option<u64>)> {
-        let note = &self.0;
-        if note.series.as_ref().is_some_and(|series| series != key)
-            || note.end < start
-            || note.start > end
-        {
-            return None;
-        }
-        let points = (note.points != u64::MAX).then_some(note.points);
-        Some(((note.start.max(start), note.end.min(end)), points))
+    ) -> impl Iterator<Item = ((i64, i64), Option<u64>)> + '_ {
+        let series = self.series.get(key).into_iter();
+        let series = series.flat_map(move |ranges| ranges.within(start, end));
+        series.chain(self.every.within(start, end))
     }
 }
 
@@ -294,16 +326,16 @@ impl Memory {
 
     /// Learns what the store has at a start: the segments on disk, those that can't be read, and what notes say that
     /// segments had which this database never got.
-    pub fn learn_store(&mut self, store: &mut SegmentStore, notes: Vec<Gap>) {
+    pub fn learn_store(&mut self, store: &mut SegmentStore, left_out: Vec<Gap>) {
         for segment in store.segments() {
             self.add_disk_segment(Arc::clone(segment));
         }
         self.set_unusable(store);
-        self.left_out = Arc::new(LeftOut::among(notes, store));
+        self.left_out = Arc::new(LeftOut::new(left_out, store));
     }
 
     /// Returns what segments had that this database never got.
-    pub fn left_out(&self) -> Arc<Vec<LeftOut>> {
+    pub fn left_out(&self) -> Arc<LeftOut> {
         Arc::clone(&self.left_out)
     }
 

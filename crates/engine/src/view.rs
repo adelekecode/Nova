@@ -39,7 +39,7 @@ pub struct View {
     /// Live segments that can't be read.
     unusable: Arc<Vec<Unusable>>,
     /// What segments had that this database never got.
-    left_out: Arc<Vec<LeftOut>>,
+    left_out: Arc<LeftOut>,
     /// Oldest first, and later than those on disk.
     memory: Vec<Arc<Segment>>,
 }
@@ -322,9 +322,7 @@ impl<'a> Source for Reader<'a> {
         let (start, end) = (range.start(), range.end());
         let unusable = self.view.unusable.iter();
         let missing = unusable.filter_map(|segment| segment.missing(&series.key, start, end));
-        let left_out = self.view.left_out.iter();
-        let missing =
-            missing.chain(left_out.filter_map(|segment| segment.missing(&series.key, start, end)));
+        let missing = missing.chain(self.view.left_out.missing(&series.key, start, end));
         let ranges = missing
             .filter_map(|((start, end), points)| Some((TimeRange::new(start, end).ok()?, points)));
         ranges.collect()
