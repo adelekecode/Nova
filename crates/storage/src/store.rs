@@ -537,7 +537,7 @@ impl SegmentStore {
         {
             // If this fails, they are orphans that the next start removes.
             if !segment.is_released {
-                let _ = fs::remove_file(&segment.path);
+                let _ = crate::watch::on_disk(|| fs::remove_file(&segment.path));
             }
             index_copy::remove(&segment.path);
         }
@@ -779,7 +779,7 @@ impl SegmentStore {
     /// Returns an error if a file cannot be deleted. The files that are left stay listed.
     pub fn remove_orphans(&mut self) -> Result<(), StorageError> {
         while let Some(path) = self.orphans.last() {
-            match fs::remove_file(path) {
+            match crate::watch::on_disk(|| fs::remove_file(path)) {
                 Err(error) if error.kind() != ErrorKind::NotFound => {
                     return Err(StorageError::io(path, error));
                 }

@@ -112,29 +112,38 @@ impl Unsynced {
 /// Since when the log's disk has kept a write or a synchronization waiting, so that automatic failover notices a disk
 /// that hangs (RFC 0026). Read without a lock, since a voter asks twice a second.
 ///
-/// Two waits can overlap, since the background thread synchronizes without keeping the log locked. Each kind has a
-/// time of its own, so that one that ends never hides the other.
+/// Waits can overlap, since the threads that use the disk don't all keep the log locked. Each kind has a time of its
+/// own, so that one that ends never hides another.
+///
+/// The background threads' work on the disk keeps writes waiting only while the thread that holds the log waits for
+/// them, so it counts only then, and only from the later of the two starts.
 #[derive(Debug)]
 pub struct Busy {
     base: Instant,
     /// For each [`Waiter`], microseconds after `base`, plus 1, when its wait began. 0 while it doesn't wait.
-    since: [AtomicU64; 2],
+    since: [AtomicU64; 5],
 }
 
-/// Who waits for the disk. Each waits at most once at a time.
+/// Who waits. Each waits at most once at a time.
 #[derive(Clone, Copy, Debug)]
 pub enum Waiter {
     /// A store or synchronization of the log while it is locked.
     Log,
     /// The background thread's synchronization, which doesn't keep the log locked.
     Syncer,
+    /// The thread that holds the log, for another thread, such as for room in memory.
+    Blocked,
+    /// A single operation of the thread that moves points to disk and merges segments.
+    Checkpoint,
+    /// A single operation of the thread that rolls points up.
+    Rollup,
 }
 
 impl Default for Busy {
     fn default() -> Self {
         Self {
             base: Instant::now(),
-            since: [AtomicU64::new(0), AtomicU64::new(0)],
+            since: Default::default(),
         }
     }
 }
@@ -142,17 +151,42 @@ impl Default for Busy {
 impl Busy {
     /// Notes that a wait for the disk begins. It ends when the result is dropped.
     pub fn wait(&self, waiter: Waiter) -> Waiting<'_> {
+        self.begin(waiter);
+        Waiting {
+            since: &self.since[waiter as usize],
+        }
+    }
+
+    /// Notes that a wait begins, which [`Busy::end`] ends.
+    pub fn begin(&self, waiter: Waiter) {
         let micros = u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX - 1);
         let since = &self.since[waiter as usize];
         debug_assert_eq!(since.load(Ordering::Acquire), 0, "{waiter:?} waits twice");
         since.store(micros + 1, Ordering::Release);
-        Waiting { since }
     }
 
-    /// Returns for how long the oldest wait that hasn't ended has lasted.
+    pub fn end(&self, waiter: Waiter) {
+        self.since[waiter as usize].store(0, Ordering::Release);
+    }
+
+    /// Returns for how long the oldest wait that keeps writes waiting has lasted, and hasn't ended.
     pub fn waited(&self) -> Duration {
-        let begun = self.since.iter().map(|since| since.load(Ordering::Acquire));
-        match begun.filter(|&since| since != 0).min() {
+        let begun = |waiter: Waiter| match self.since[waiter as usize].load(Ordering::Acquire) {
+            0 => None,
+            since => Some(since),
+        };
+        let log = [Waiter::Log, Waiter::Syncer]
+            .into_iter()
+            .filter_map(begun)
+            .min();
+        let background = [Waiter::Checkpoint, Waiter::Rollup]
+            .into_iter()
+            .filter_map(begun)
+            .min();
+        let blocked = begun(Waiter::Blocked)
+            .zip(background)
+            .map(|(blocked, disk)| blocked.max(disk));
+        match log.into_iter().chain(blocked).min() {
             None => Duration::ZERO,
             Some(since) => self
                 .base
@@ -168,6 +202,11 @@ impl Busy {
     /// its own.
     pub fn on_disk(&self) -> Option<Waiting<'_>> {
         HOLDS_LOG.get().then(|| self.wait(Waiter::Log))
+    }
+
+    /// Notes that this thread waits for another one, if it holds the log. It ends when the result is dropped.
+    pub fn on_others(&self) -> Option<Waiting<'_>> {
+        HOLDS_LOG.get().then(|| self.wait(Waiter::Blocked))
     }
 }
 
@@ -203,6 +242,26 @@ impl DerefMut for LockedLog<'_> {
 impl Drop for LockedLog<'_> {
     fn drop(&mut self) {
         HOLDS_LOG.set(false);
+    }
+}
+
+/// Notes each single operation of a background thread on the disk.
+pub struct BackgroundWatch {
+    pub shared: Arc<Shared>,
+    pub waiter: Waiter,
+}
+
+impl nova_storage::OperationWatch for BackgroundWatch {
+    fn begin(&self) {
+        self.shared.busy.begin(self.waiter);
+        #[cfg(test)]
+        if let Some(call) = &self.shared.hook.background_disk {
+            call(self.waiter);
+        }
+    }
+
+    fn end(&self) {
+        self.shared.busy.end(self.waiter);
     }
 }
 
