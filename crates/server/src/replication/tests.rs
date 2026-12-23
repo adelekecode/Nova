@@ -433,6 +433,88 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
     primary.stop().await;
 }
 
+/// Returns the oldest segment in a directory of segments, if there is one.
+fn oldest_segment(segments: &Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(segments).ok()?;
+    let mut found: Vec<_> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "seg"))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// Returns the times that a query of all points of `cpu` says it lacks.
+fn lacked(engine: &Engine) -> Vec<(i64, i64)> {
+    use nova_query::{Cancellation, Limits, Operation, Query, TimeRange};
+    let range = TimeRange::new(i64::MIN, i64::MAX).unwrap();
+    let selector: nova_types::Selector = "cpu".parse().unwrap();
+    let query = Query::new(selector, range, Operation::Points).unwrap();
+    let result = engine
+        .query(&query, &Limits::default(), &Cancellation::new())
+        .unwrap();
+    let ranges = result.incomplete.iter();
+    ranges
+        .map(|lacked| (lacked.range.start(), lacked.range.end()))
+        .collect()
+}
+
+/// A primary that can't read a segment gives a replica a copy without it, and with notes that say what it had. The
+/// replica's answers lack the same points, and say so, as those of the primary do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_says_what_its_copy_lacks_as_the_primary_does() {
+    let primary_directory = data_directory();
+    let settings = ReplicationSettings {
+        log_bytes: Some(0),
+        ..primary_settings()
+    };
+    let options = || {
+        let mut options = EngineOptions::default();
+        options.limits.memory.segment_points = 2;
+        options
+    };
+    let primary = Server::start_with(primary_directory.path(), &settings, options()).await;
+    write(primary.address, "cpu", 1..=7).await;
+    let segments = primary_directory.path().join("segments");
+    wait_until("the oldest segment has a copy of its index", || {
+        oldest_segment(&segments).is_some_and(|path| path.with_extension("index").exists())
+    })
+    .await;
+    wait_until("the first changes are gone from the logs", || {
+        primary.engine.find_change(0).unwrap().is_none()
+    })
+    .await;
+    primary.stop().await;
+    // The copy of its index still says what it had.
+    std::fs::remove_file(oldest_segment(&segments).unwrap()).unwrap();
+    let primary = Server::start_with(primary_directory.path(), &settings, options()).await;
+    let lacked_on_primary = lacked(&primary.engine);
+    assert!(!lacked_on_primary.is_empty());
+
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    let on_primary = primary.timestamps("cpu");
+    assert!(on_primary.len() < 7, "{on_primary:?}");
+    wait_until("the replica has the copy", || {
+        replica.timestamps("cpu") == on_primary
+    })
+    .await;
+    assert_eq!(lacked(&replica.engine), lacked_on_primary);
+    replica.stop().await;
+    primary.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_promoted_after_a_copy_is_ready_as_the_primary() {
     let primary_directory = data_directory();

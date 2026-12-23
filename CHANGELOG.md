@@ -290,6 +290,12 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A backup or a replica's copy lost the points of a segment that couldn't be read, without saying so.** The backup
+  now has notes that say which series and times that segment held, and `check-backup` and `restore` show how many. The
+  restored database, and a replica that got such a copy, say in their answers which points they lack, as the server
+  did. **Breaking** only for such backups: they are written in version 2 of `BACKUP`, which earlier builds refuse as
+  newer, so restore them with this version or a later one. Every other backup stays as before.
+  [RFC 0020](docs/rfcs/0020-backup-and-restore.md#damage)
 - **nova-cli left the terminal without echo when it was ended with `kill`** or its terminal closed, during a live
   view, at the prompt or while it asked for a password. It now puts the terminal back first, and ends with 128 and
   the number of the signal. A Linux CI job checks this in a pseudo-terminal.

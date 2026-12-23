@@ -934,10 +934,7 @@ impl Engine {
         let last_deletion = deletions.last_log();
         memory.description_bytes = descriptions.bytes();
         memory.set_deletions(Arc::new(deletions));
-        for segment in store.segments() {
-            memory.add_disk_segment(Arc::clone(segment));
-        }
-        memory.set_unusable(&store);
+        memory.learn_store(&mut store, gaps.notes());
         let first_log = store.first_log();
         let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
         let bytes = wal.file_bytes()?;

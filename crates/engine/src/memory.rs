@@ -9,7 +9,7 @@ use std::{
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_storage::{Segment as DiskSegment, SegmentStore, WalRecord};
+use nova_storage::{Gap, GapFault, Segment as DiskSegment, SegmentStore, WalRecord};
 use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
@@ -96,6 +96,8 @@ pub struct Memory {
     deletions: Arc<Deletions>,
     /// Live segments that can't be read, oldest first.
     unusable: Arc<Vec<Unusable>>,
+    /// What segments had that this database never got.
+    left_out: Arc<Vec<LeftOut>>,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
     /// add theirs while others read, which is why this has a lock of its own.
     storing: Mutex<Vec<SeriesId>>,
@@ -203,6 +205,52 @@ impl Unusable {
     }
 }
 
+/// Points of a segment that this database never got, since the backup or copy that it came from couldn't read it. Only
+/// a note in `GAPS` says what they were.
+pub struct LeftOut(Gap);
+
+impl LeftOut {
+    /// Returns the notes among these that are of such segments: they say that a whole segment, or all of one series in
+    /// it, can't be read, and the segment isn't live. Their numbers stay unused, so that the notes never apply to a
+    /// segment of this database.
+    pub fn among(notes: Vec<Gap>, store: &mut SegmentStore) -> Vec<Self> {
+        let unusable = store.unusable().iter().map(|segment| segment.number);
+        let live: HashSet<u64> = store.numbers().into_iter().chain(unusable).collect();
+        let left_out: Vec<_> = notes
+            .into_iter()
+            .filter(|note| {
+                note.fault == GapFault::Unusable
+                    && note.block.is_none()
+                    && !live.contains(&note.segment)
+            })
+            .map(Self)
+            .collect();
+        if let Some(highest) = left_out.iter().map(|note| note.0.segment).max() {
+            store.skip_segments_before(highest.saturating_add(1));
+        }
+        left_out
+    }
+
+    /// Returns the time in which it may have had points of a series within a range, and how many at most, if that is
+    /// known.
+    pub fn missing(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> Option<((i64, i64), Option<u64>)> {
+        let note = &self.0;
+        if note.series.as_ref().is_some_and(|series| series != key)
+            || note.end < start
+            || note.start > end
+        {
+            return None;
+        }
+        let points = (note.points != u64::MAX).then_some(note.points);
+        Some(((note.start.max(start), note.end.min(end)), points))
+    }
+}
+
 impl Memory {
     /// Creates an empty memory that accepts any number of series.
     pub fn new(limits: MemoryLimits) -> Self {
@@ -220,6 +268,7 @@ impl Memory {
             description_bytes: 0,
             deletions: Arc::default(),
             unusable: Arc::default(),
+            left_out: Arc::default(),
             storing: Mutex::default(),
             warned: None,
             limits_series: false,
@@ -241,6 +290,21 @@ impl Memory {
     /// Returns the live segments that can't be read.
     pub fn unusable(&self) -> Arc<Vec<Unusable>> {
         Arc::clone(&self.unusable)
+    }
+
+    /// Learns what the store has at a start: the segments on disk, those that can't be read, and what notes say that
+    /// segments had which this database never got.
+    pub fn learn_store(&mut self, store: &mut SegmentStore, notes: Vec<Gap>) {
+        for segment in store.segments() {
+            self.add_disk_segment(Arc::clone(segment));
+        }
+        self.set_unusable(store);
+        self.left_out = Arc::new(LeftOut::among(notes, store));
+    }
+
+    /// Returns what segments had that this database never got.
+    pub fn left_out(&self) -> Arc<Vec<LeftOut>> {
+        Arc::clone(&self.left_out)
     }
 
     /// Returns whether a live segment can't be read.
