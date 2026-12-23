@@ -462,6 +462,10 @@ pub struct Hub {
     copy_gate_opened: Condvar,
     /// What this replica knows of the primary that it gets a copy from, for what a promotion with its old data lacks.
     copying_from: Mutex<Option<CopyingFrom>>,
+    /// Held by whoever writes a copy, so that a copy that begins after a promotion failed waits for the one before.
+    copy_writer: Mutex<()>,
+    /// Held while the file that asks for a copy is written or deleted, so that nobody drops another's names.
+    copy_mark: Mutex<()>,
     /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
     #[cfg(test)]
     pub(super) copy_held_at: std::sync::atomic::AtomicU8,
@@ -483,6 +487,9 @@ pub struct Hub {
     /// Whether tests make promotions fail.
     #[cfg(test)]
     pub(super) promotion_fails: AtomicBool,
+    /// Whether tests make writing a copy fail, as a disk that is full.
+    #[cfg(test)]
+    pub(super) copy_disk_full: AtomicBool,
     /// How often a handover ended without the replica taking over, for tests.
     #[cfg(test)]
     pub(super) handovers_failed: AtomicU64,
@@ -542,6 +549,8 @@ impl Hub {
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
             copying_from: Mutex::default(),
+            copy_writer: Mutex::default(),
+            copy_mark: Mutex::default(),
             #[cfg(test)]
             copy_held_at: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
@@ -556,6 +565,8 @@ impl Hub {
             cut_from_primary: AtomicBool::new(false),
             #[cfg(test)]
             promotion_fails: AtomicBool::new(false),
+            #[cfg(test)]
+            copy_disk_full: AtomicBool::new(false),
             #[cfg(test)]
             handovers_failed: AtomicU64::new(0),
             #[cfg(test)]
