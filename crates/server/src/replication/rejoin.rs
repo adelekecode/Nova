@@ -256,21 +256,22 @@ impl Hub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let write = || -> io::Result<()> {
-            let mut names = match fs::read_to_string(&wanted) {
+            // Bytes, so that a line that isn't text doesn't keep it from adding names: it is ignored when read.
+            let mut names = match fs::read(&wanted) {
                 Ok(names) => names,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
                 Err(error) => return Err(error),
             };
-            if !names.is_empty() && !names.ends_with('\n') {
-                names.push('\n');
+            if names.last().is_some_and(|last| *last != b'\n') {
+                names.push(b'\n');
             }
             for name in set_aside {
-                names.push_str(name);
-                names.push('\n');
+                names.extend_from_slice(name.as_bytes());
+                names.push(b'\n');
             }
             let temporary = wanted.with_extension("new");
             let mut file = File::create(&temporary)?;
-            file.write_all(names.as_bytes())?;
+            file.write_all(&names)?;
             file.sync_all()?;
             fs::rename(&temporary, &wanted)?;
             File::open(directory)?.sync_all()
@@ -348,33 +349,41 @@ pub(super) fn forget_copy(
     step: &mut dyn FnMut(u8) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let wanted = directory.join(COPY_WANTED_NAME);
-    // What it can't read or rename doesn't keep a server that is fine from starting: those files of changes stay as
-    // they are, for a person.
-    let names = match fs::read_to_string(&wanted) {
+    // What it can't read or rename doesn't keep a server that is fine from starting. The file stays then, so that the
+    // next start tries again.
+    let mut keep_wanted = false;
+    let names = match fs::read(&wanted) {
         Ok(names) => names,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
             warn!(
                 error = %error,
                 file = COPY_WANTED_NAME,
-                "can't read which files of changes the data has again, so they stay as they are"
+                "can't read which files of changes the data has again. The next start tries again"
             );
-            String::new()
+            keep_wanted = true;
+            Vec::new()
         }
     };
     step(0)?;
     let replaced = directory.join(aside::REPLACED_DIRECTORY);
     let mut renamed = false;
-    for name in names.lines().filter(|name| !name.is_empty()) {
-        // Only the name of a file of changes in `replaced` counts, never a path.
-        if !is_set_aside_name(name) {
+    for line in names
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        // Only the name of a file of changes in `replaced` counts, never a path or a line that isn't text.
+        let Some(name) = std::str::from_utf8(line)
+            .ok()
+            .filter(|name| is_set_aside_name(name))
+        else {
             warn!(
-                line = name,
+                line = %String::from_utf8_lossy(line),
                 file = COPY_WANTED_NAME,
                 "a line that doesn't name a file of changes that were set aside is ignored"
             );
             continue;
-        }
+        };
         let path = replaced.join(name);
         if !path.exists() {
             // Renamed before a crash.
@@ -389,11 +398,15 @@ pub(super) fn forget_copy(
                 );
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => warn!(
-                error = %error,
-                file = name,
-                "can't mark the file restored, although the data has these changes again"
-            ),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    file = name,
+                    "can't mark the file restored, although the data has these changes again. The next start tries \
+                     again"
+                );
+                keep_wanted = true;
+            }
         }
     }
     if renamed && let Err(error) = File::open(&replaced).and_then(|opened| opened.sync_all()) {
@@ -406,6 +419,9 @@ pub(super) fn forget_copy(
     step(1)?;
     copy::remove_received(directory)?;
     step(2)?;
+    if keep_wanted {
+        return Ok(());
+    }
     match fs::remove_file(&wanted) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(error).with_context(|| format!("failed to delete {}", wanted.display()))

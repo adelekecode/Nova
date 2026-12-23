@@ -3268,32 +3268,56 @@ async fn a_copy_that_fails_for_lack_of_room_leaves_nothing_behind() {
     new.stop().await;
 }
 
-/// A file asking for a copy that can't be read, or files of changes that can't be renamed, don't keep a server from
-/// starting: the files of changes stay as they are.
+/// A line of the file asking for a copy that isn't text is ignored like any other that names no file of changes, and
+/// files of changes that can't be renamed don't keep a server from starting: the file stays, for the next start.
 #[cfg(unix)]
-#[test]
-fn what_a_copy_left_that_cant_be_read_or_renamed_doesnt_stop_a_start() {
+#[tokio::test]
+async fn what_a_copy_left_that_cant_be_read_or_renamed_doesnt_stop_a_start() {
     use std::os::unix::fs::PermissionsExt;
     let directory = data_directory();
+    let (_engine, hub) = idle_replica(directory.path());
     let directory = directory.path();
     let wanted = directory.join(super::rejoin::COPY_WANTED_NAME);
-    std::fs::write(&wanted, [0xff, 0xfe, b'\n']).unwrap();
-    assert!(!super::rejoin::wants_copy(directory, Role::Primary).unwrap());
-    assert!(!wanted.exists());
-
     let replaced = directory.join(super::aside::REPLACED_DIRECTORY);
     std::fs::create_dir_all(&replaced).unwrap();
-    let name = "1-20261216T104500Z.changes";
-    std::fs::write(replaced.join(name), "changes").unwrap();
-    std::fs::write(&wanted, format!("{name}\n")).unwrap();
+    let (first, second) = ("1-20261216T104500Z.changes", "1-20261216T104500Z-2.changes");
+    for name in [first, second] {
+        std::fs::write(replaced.join(name), name).unwrap();
+    }
+    // A damaged file still takes names.
+    std::fs::write(&wanted, [0xff, 0xfe, b'\n', 0xc3]).unwrap();
+    hub.ask_for_copy(&[first]).unwrap();
+    assert!(!super::rejoin::wants_copy(directory, Role::Primary).unwrap());
+    assert!(!wanted.exists());
+    assert_eq!(
+        set_aside_files(directory),
+        [
+            "1-20261216T104500Z-2.changes",
+            "1-20261216T104500Z.restored"
+        ]
+    );
+
+    hub.ask_for_copy(&[second]).unwrap();
     std::fs::set_permissions(&replaced, std::fs::Permissions::from_mode(0o555)).unwrap();
     // Someone who may write every directory can't test this.
     let can_rename = std::fs::write(replaced.join("test"), "").is_ok();
     let started = super::rejoin::wants_copy(directory, Role::Primary);
     std::fs::set_permissions(&replaced, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(!started.unwrap());
-    assert!(!wanted.exists());
     if !can_rename {
-        assert_eq!(set_aside_files(directory), [name]);
+        assert!(wanted.exists());
+        assert!(
+            set_aside_files(directory).contains(&second.to_owned()),
+            "{:?}",
+            set_aside_files(directory)
+        );
+        // The next start renames it.
+        assert!(!super::rejoin::wants_copy(directory, Role::Primary).unwrap());
     }
+    assert!(!wanted.exists());
+    assert!(
+        !set_aside_files(directory).contains(&second.to_owned()),
+        "{:?}",
+        set_aside_files(directory)
+    );
 }
