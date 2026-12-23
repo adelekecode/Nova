@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
     thread,
@@ -18,7 +18,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::{Busy, Durability, MARK_PERIOD, Unsynced, Waiter, Waiting};
 use crate::{
-    Description, Engine, EngineOptions, MAX_LOG_BYTES, PreparedWrite,
+    Description, Engine, EngineOptions, Hook, MAX_LOG_BYTES, PreparedWrite,
     checkpoint::{
         Stage,
         tests::{copy_at_one_moment, hook, limits},
@@ -823,4 +823,222 @@ fn a_hung_disk_shows_while_a_new_log_is_created() {
     deleting.join().unwrap().unwrap();
     assert!(engine.disk_waited().is_zero());
     assert_eq!(timestamps(&engine), []);
+}
+
+/// The background threads' operations on the disk count only while the thread that holds the log waits for another
+/// one, and only from the later of the two starts. Each operation counts on its own, so many short ones never add up.
+#[test]
+fn background_work_counts_only_while_the_log_waits_for_it() {
+    for background in [Waiter::Checkpoint, Waiter::Rollup] {
+        let case = format!("{background:?}");
+        let busy = Busy::default();
+        // Without a wait of the log, nothing counts.
+        let disk = begin(&busy, background);
+        assert_waited(&busy, None, &case);
+        // From the start of the log's wait, which is the later one.
+        let blocked = begin(&busy, Waiter::Blocked);
+        assert_waited(&busy, Some(&blocked), &case);
+        drop(disk.waiting);
+        assert_waited(&busy, None, &case);
+        // From the start of the operation, which is now the later one.
+        let disk = begin(&busy, background);
+        assert_waited(&busy, Some(&disk), &case);
+        drop(disk.waiting);
+        // Many short operations while the log waits.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(200) {
+            let _operation = busy.wait(background);
+            thread::sleep(Duration::from_millis(1));
+            assert!(
+                busy.waited() < Duration::from_millis(100),
+                "{case}: short operations add up"
+            );
+        }
+        drop(blocked.waiting);
+        assert_waited(&busy, None, &case);
+        // A wait of the log for the disk itself still counts from its own start, also when it is older.
+        let log = begin(&busy, Waiter::Log);
+        let blocked = begin(&busy, Waiter::Blocked);
+        let disk = begin(&busy, background);
+        assert_waited(&busy, Some(&log), &case);
+        drop(log.waiting);
+        assert_waited(&busy, Some(&disk), &case);
+        drop((blocked.waiting, disk.waiting));
+        assert_waited(&busy, None, &case);
+    }
+}
+
+/// An engine whose background threads' operations on the disk go through `operation` first.
+fn with_background_disk(
+    directory: &Path,
+    options: EngineOptions,
+    operation: impl Fn(Waiter) + Send + Sync + 'static,
+) -> Arc<Engine> {
+    let hook = Hook {
+        background_disk: Some(Box::new(operation)),
+        ..Hook::default()
+    };
+    Arc::new(Engine::open_with_hook(directory, options, hook).unwrap())
+}
+
+/// Options with little memory, which writes soon fill while the background thread is slow.
+fn little_memory() -> EngineOptions {
+    let mut options = options(Durability::Fast, 100, NEVER);
+    options.limits.memory.total_bytes = 64 * 1024;
+    options.limits.memory.segment_bytes = 8 * 1024;
+    options
+}
+
+/// Writes in a loop until told to stop.
+struct Writing {
+    thread: thread::JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+    /// When the write under way began, in microseconds after `base`, plus 1. 0 between writes.
+    since: Arc<AtomicU64>,
+    base: Instant,
+}
+
+impl Writing {
+    fn start(engine: &Arc<Engine>) -> Self {
+        let (stop, since, base) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Instant::now(),
+        );
+        let (writer, is_stopped, write_since) =
+            (Arc::clone(engine), Arc::clone(&stop), Arc::clone(&since));
+        let thread = thread::spawn(move || {
+            for time in 0.. {
+                if is_stopped.load(SeqCst) {
+                    break;
+                }
+                write_since.store(
+                    u64::try_from(base.elapsed().as_micros()).unwrap() + 1,
+                    SeqCst,
+                );
+                // Never refused: the writes wait for the segments to reach the disk.
+                write(&writer, time).unwrap();
+                write_since.store(0, SeqCst);
+            }
+        });
+        Self {
+            thread,
+            stop,
+            since,
+            base,
+        }
+    }
+
+    /// How long the write under way has lasted.
+    fn current(&self) -> Duration {
+        match self.since.load(SeqCst) {
+            0 => Duration::ZERO,
+            since => self
+                .base
+                .elapsed()
+                .saturating_sub(Duration::from_micros(since - 1)),
+        }
+    }
+
+    fn finish(self) {
+        self.stop.store(true, SeqCst);
+        self.thread.join().unwrap();
+    }
+}
+
+/// A disk that hangs while the background thread writes a segment keeps writes waiting once memory is full. That
+/// shows, but only from then on.
+#[test]
+fn a_hung_segment_shows_once_writes_wait_for_room() {
+    let directory = tempdir().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let hung = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let (is_hung, is_entered) = (Arc::clone(&hung), Arc::clone(&entered));
+    let engine = with_background_disk(directory.path(), little_memory(), move |waiter| {
+        if matches!(waiter, Waiter::Checkpoint) && is_hung.load(SeqCst) {
+            is_entered.store(true, SeqCst);
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    hung.store(true, SeqCst);
+    let writing = Writing::start(&engine);
+    wait_until("the background thread's hang", || entered.load(SeqCst));
+    wait_until("the wait for room", || {
+        engine.disk_waited() >= Duration::from_millis(50)
+    });
+    hung.store(false, SeqCst);
+    drop(release);
+    writing.finish();
+    wait_until("the end of the wait", || engine.disk_waited().is_zero());
+}
+
+/// The same hang doesn't show while there is room in memory, since no write waits for it.
+#[test]
+fn a_hung_segment_doesnt_show_while_there_is_room() {
+    let directory = tempdir().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let entered = Arc::new(AtomicBool::new(false));
+    let is_entered = Arc::clone(&entered);
+    let options = options(Durability::Fast, 100, NEVER);
+    let engine = with_background_disk(directory.path(), options, move |waiter| {
+        if matches!(waiter, Waiter::Checkpoint) {
+            is_entered.store(true, SeqCst);
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    let mut time = 0;
+    while !entered.load(SeqCst) {
+        write(&engine, time).unwrap();
+        time += 1;
+    }
+    let started = Instant::now();
+    let mut most = Duration::ZERO;
+    while started.elapsed() < Duration::from_millis(300) {
+        write(&engine, time).unwrap();
+        time += 1;
+        most = most.max(engine.disk_waited());
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Before the check, since the engine waits for the background thread when it closes.
+    drop(release);
+    assert!(most < Duration::from_millis(50), "the hang shows: {most:?}");
+}
+
+/// A slow background thread that keeps writes waiting for room, with many short operations, as a long merge has,
+/// shows only as long as each operation lasts.
+#[test]
+fn many_short_operations_dont_add_up() {
+    let directory = tempdir().unwrap();
+    let slow = Arc::new(AtomicBool::new(true));
+    let is_slow = Arc::clone(&slow);
+    let engine = with_background_disk(directory.path(), little_memory(), move |waiter| {
+        if matches!(waiter, Waiter::Checkpoint) && is_slow.load(SeqCst) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let writing = Writing::start(&engine);
+    let started = Instant::now();
+    let mut most = Duration::ZERO;
+    // Until a write has waited for much longer than an operation lasts, however long it takes to fill the memory.
+    while writing.current() < Duration::from_millis(600)
+        && started.elapsed() < Duration::from_secs(30)
+    {
+        most = most.max(engine.disk_waited());
+        thread::sleep(Duration::from_millis(1));
+    }
+    let longest = writing.current();
+    slow.store(false, SeqCst);
+    writing.finish();
+    // Otherwise the test would show nothing.
+    assert!(
+        longest >= Duration::from_millis(600),
+        "no write waited long: {longest:?}"
+    );
+    assert!(
+        most < Duration::from_millis(200),
+        "short operations added up to {most:?}"
+    );
 }

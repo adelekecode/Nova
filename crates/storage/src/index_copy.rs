@@ -170,7 +170,7 @@ pub fn read(segment: &Path) -> Result<Image, StorageError> {
 /// Removes the copy of a segment's index, if there is one.
 pub fn remove(segment: &Path) {
     // If this fails, the copy is an orphan that the next start removes.
-    let _ = fs::remove_file(copy_path(segment));
+    let _ = crate::watch::on_disk(|| fs::remove_file(copy_path(segment)));
 }
 
 #[cfg(test)]

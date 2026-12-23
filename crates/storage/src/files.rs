@@ -9,7 +9,10 @@ use std::{
 
 use nova_wal::sync;
 
-use crate::StorageError;
+use crate::{
+    StorageError,
+    watch::{Watched, on_disk},
+};
 
 /// Suffix of files that were never completed. Nothing reads them.
 pub const TEMPORARY_SUFFIX: &str = ".tmp";
@@ -22,18 +25,19 @@ pub const TEMPORARY_SUFFIX: &str = ".tmp";
 pub struct UnpublishedFile {
     path: PathBuf,
     temporary: PathBuf,
-    output: BufWriter<File>,
+    output: BufWriter<Watched<File>>,
     renamed: bool,
 }
 
 impl UnpublishedFile {
     pub fn create(path: PathBuf) -> Result<Self, StorageError> {
         let temporary = with_suffix(&path, TEMPORARY_SUFFIX);
-        let file = File::create(&temporary).map_err(|error| StorageError::io(&temporary, error))?;
+        let file = on_disk(|| File::create(&temporary))
+            .map_err(|error| StorageError::io(&temporary, error))?;
         Ok(Self {
             path,
             temporary,
-            output: BufWriter::new(file),
+            output: BufWriter::new(Watched(file)),
             renamed: false,
         })
     }
@@ -69,10 +73,10 @@ impl UnpublishedFile {
     pub fn publish_noting(mut self, may_be_in_place: &mut bool) -> Result<(), StorageError> {
         self.output
             .flush()
-            .and_then(|()| sync::file(self.output.get_ref()))
+            .and_then(|()| on_disk(|| sync::file(&self.output.get_ref().0)))
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         *may_be_in_place = true;
-        fs::rename(&self.temporary, &self.path)
+        on_disk(|| fs::rename(&self.temporary, &self.path))
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         self.renamed = true;
         sync_parent(&self.path)
@@ -83,7 +87,7 @@ impl Drop for UnpublishedFile {
     fn drop(&mut self) {
         if !self.renamed {
             // A leftover is harmless, so there is nothing to report.
-            let _ = fs::remove_file(&self.temporary);
+            let _ = on_disk(|| fs::remove_file(&self.temporary));
         }
     }
 }
@@ -126,7 +130,7 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
 
 /// Makes new names in a file's directory durable.
 pub fn sync_parent(path: &Path) -> Result<(), StorageError> {
-    sync::parent(path).map_err(|error| StorageError::io(path, error))
+    on_disk(|| sync::parent(path)).map_err(|error| StorageError::io(path, error))
 }
 
 /// How much space a disk has.
@@ -171,12 +175,13 @@ pub fn disk_space(_: &Path) -> io::Result<DiskSpace> {
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
+    on_disk(|| std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset))
 }
 
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
 #[cfg(windows)]
 pub fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    let _operation = crate::watch::operation();
     while !buffer.is_empty() {
         match std::os::windows::fs::FileExt::seek_read(file, buffer, offset) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),

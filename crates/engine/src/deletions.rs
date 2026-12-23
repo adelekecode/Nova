@@ -671,7 +671,9 @@ impl Shared {
             of_values: Vec::new(),
         };
         let is_crowded = || self.read_memory().sealed_count() >= MAX_WAITING_SEGMENTS;
+        let blocked = self.busy.on_others();
         self.signals.wait_for_progress(|_| !is_crowded());
+        drop(blocked);
         // Nobody else adds one while the log is locked, and neither a rollup nor values.
         let values = self.values_of(&target, start, end);
         let has_room = || {
