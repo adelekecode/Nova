@@ -24,6 +24,10 @@ use tracing::warn;
 
 use crate::EngineError;
 
+mod fit;
+
+pub use fit::{MAX_WIDE, fit};
+
 /// When the background thread reads a block that may be lost again, after it was found and after the last attempt.
 pub const CHECKS: [Duration; 2] = if cfg!(test) {
     [Duration::from_millis(10); 2]
@@ -38,7 +42,7 @@ type Columns = (Vec<i64>, Vec<f64>);
 #[derive(Default)]
 pub struct GapBook {
     state: Mutex<State>,
-    /// Notes and blocks that may be lost, so that reads without any don't have to lock.
+    /// Notes of blocks and blocks that may be lost, so that reads without any don't have to lock.
     count: AtomicUsize,
     /// Whether reads found a block that may be lost since the background thread was last told.
     is_new: AtomicBool,
@@ -48,8 +52,11 @@ pub struct GapBook {
 
 #[derive(Default)]
 struct State {
-    /// What `GAPS` has.
+    /// What `GAPS` has about blocks.
     notes: Vec<Gap>,
+    /// What `GAPS` has about segments that this database never got, which reads look up in [`crate::memory::LeftOut`]
+    /// instead.
+    wide: Vec<Gap>,
     /// Blocks that were found damaged, but have no note yet.
     suspects: Vec<Suspect>,
 }
@@ -76,10 +83,15 @@ impl GapBook {
     /// Reads the notes of a database.
     pub fn load(directory: &Path) -> Result<Self, EngineError> {
         let (generation, notes) = load_gaps(directory)?;
+        let (notes, wide) = notes.into_iter().partition(|note| note.block.is_some());
         let book = Self::default();
         book.generation.store(generation, Ordering::Relaxed);
-        book.count.store(notes.len(), Ordering::Relaxed);
-        book.lock().notes = notes;
+        book.count.store(Vec::len(&notes), Ordering::Relaxed);
+        *book.lock() = State {
+            notes,
+            wide,
+            suspects: Vec::new(),
+        };
         Ok(book)
     }
 
@@ -93,7 +105,7 @@ impl GapBook {
         self.generation.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Returns whether there is any note or block that may be lost.
+    /// Returns whether there is any note of a block, or block that may be lost.
     pub fn has_any(&self) -> bool {
         self.count.load(Ordering::Relaxed) > 0
     }
@@ -157,7 +169,8 @@ impl GapBook {
     }
 
     /// Notes that a block is still damaged. Returns the notes to store if it gets one now. It doesn't if there are as
-    /// many as can be stored, and then stays lost until the next start.
+    /// many as can be stored, and then stays lost until the next start. Notes of segments that this database never got
+    /// take at most half of the room.
     pub fn still_damaged(&self, segment: u64, offset: u64) -> Option<Vec<Gap>> {
         let mut state = self.lock();
         let is =
@@ -169,7 +182,7 @@ impl GapBook {
             suspect.due = Instant::now() + *pause;
             return None;
         }
-        if state.notes.len() >= MAX_GAPS {
+        if state.notes.len() + state.wide.len() >= MAX_GAPS {
             // It isn't read again before the next start.
             state.suspects[position].due =
                 Instant::now() + Duration::from_secs(u64::from(u32::MAX));
@@ -177,12 +190,17 @@ impl GapBook {
         }
         let suspect = state.suspects.swap_remove(position);
         state.notes.push(suspect.gap);
-        Some(state.notes.clone())
+        Some(state.all())
     }
 
     /// Returns the notes.
     pub fn notes(&self) -> Vec<Gap> {
-        self.lock().notes.clone()
+        self.lock().all()
+    }
+
+    /// Returns the notes of segments that this database never got.
+    pub fn wide(&self) -> Vec<Gap> {
+        self.lock().wide.clone()
     }
 
     /// Returns how many notes and blocks that may be lost there are, and how many points they can have at most.
@@ -191,6 +209,7 @@ impl GapBook {
         let gaps = state
             .notes
             .iter()
+            .chain(&state.wide)
             .chain(state.suspects.iter().map(|suspect| &suspect.gap));
         let points = gaps
             .clone()
@@ -200,6 +219,13 @@ impl GapBook {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    /// Returns every note, as `GAPS` has them.
+    fn all(&self) -> Vec<Gap> {
+        self.notes.iter().chain(&self.wide).cloned().collect()
     }
 }
 
