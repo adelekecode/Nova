@@ -1,6 +1,7 @@
 # RFC 0026: Automatic failover
 
-- Status: built, and off by default. The weekly test that cuts the network between real processes is missing. It builds on
+- Status: built, and off by default, but **not ready to be relied on yet**: the weekly test that cuts the network
+  between real processes has passed once, and an old primary doesn't follow the new one by itself. It builds on
   [RFC 0021](0021-replication.md). The owner hasn't answered the [questions](#questions-for-the-owner) at the end yet, and
   the code follows their recommendations
 - Roadmap: Milestone 11, "Automated failover design and failure model" and "Split-brain prevention", and Milestone 12,
@@ -298,8 +299,17 @@ The same as an [unplanned promotion](0021-replication.md#what-can-be-lost), and 
 | `always`, `group` | What the primary confirmed and the replica didn't have yet: usually below a second, at most `max_failover_lag_ms` |
 | `fast`, the default | The same, and up to `max_unsynced_ms` more |
 
+**After the network cuts the primary off, more is lost.** It goes on confirming writes alone until its lease runs out,
+up to `failover_lease_ms` (4 seconds by default), and no replica gets them. In the weekly network test that passed on 22
+December 2026, these were 600 to 760 writes per takeover, about 5.5 in 100 of all the writes that were confirmed. After
+a crash it is far less: after `kill -9`, the server's own tests lose the last 30 to 40 milliseconds of writes.
+
 **If the old primary comes back with its disk,** it learns of the new term from the first voter that it reaches, and
 keeps those changes in its `replaced/<term>-<time>.changes` file. `nova-server changes` lists them, as in RFC 0021.
+Nothing disappears, but a client that reads from the new primary doesn't see them until a person sends them again.
+
+**Failover isn't ready to be relied on yet.** The network test has passed once, and an old primary that comes back
+doesn't follow the new one by itself: a person sends it `REPLICA OF`.
 
 What `failover` adds is that this happens without a person. So the documentation says plainly: a primary that dies can
 lose its last second of writes, and nobody is asked first. Who can't accept that keeps `failover` off, or waits for
@@ -428,8 +438,8 @@ It starts after step 6 of RFC 0021, since it needs promotion and terms. Step 1 c
 
 ## Changes while building it
 
-Steps 1 to 4 of the rollout are built. The weekly test with a cut network passed on 22 December 2026, with a witness and with
-three data servers ([run 51200619779](https://github.com/adelekecode/Nova/actions/runs/51200619779)):
+Steps 1 to 4 of the rollout are built. The weekly test with a cut network passed on 22 December 2026, with a witness
+and with three data servers ([run 51200619779](https://github.com/adelekecode/Nova/actions/runs/51200619779)):
 `crates/replication/src/failover` holds the votes and leases without a network, and a simulation checks them, and the
 server votes with them in `failover = "observe"` or `"on"`. These came up, and the code follows them:
 
