@@ -173,6 +173,7 @@ backup.
 | The index or the length of a segment | An intact one, written from memory. The file on the disk couldn't be opened anymore: **after a restart, this server wouldn't start, and `repair` couldn't help.** The warning says so, and that the server must not be stopped before this backup is complete |
 | The same, but the segment was replaced meanwhile | Its index isn't in memory anymore. The backup starts again, once. The segment isn't needed then |
 | `RULES`, `DELETIONS`, or `DESCRIPTIONS` | An intact one from memory |
+| A segment that the server couldn't open at its start, or since | Not the segment, which can't be read. **`GAPS` says what it had**: one note for each of its series, with their times and how many points, if the copy of its index can still be read, or else one note for the whole segment. The backup also has the notes that the database has already, about blocks that can't be read |
 
 As for `nova-server repair`, blocks in which everything has expired don't count. Otherwise, there would be a
 warning every night for something that nobody misses.
@@ -220,7 +221,7 @@ The conventions are those of [RFC 0001](0001-segment-storage.md#conventions).
 
 | Part | Contents |
 | --- | --- |
-| Header, 12 bytes | `NVBK`, the version 1, and the checksum of both |
+| Header, 12 bytes | `NVBK`, the version 1 or 2, and the checksum of both |
 | 8 | When step 1 happened, in Unix milliseconds, `i64` |
 | 8 | The default limit for expiry that was in effect, `u64`, where 0 means forever |
 | `text` | Nova's version |
@@ -228,6 +229,11 @@ The conventions are those of [RFC 0001](0001-segment-storage.md#conventions).
 | 4 | Number of files, `u32` |
 | For each file | Its path as `text`, its length as `u64`, the checksum of its contents, and the number of damaged blocks as a `u32` |
 | End, 4 bytes | Checksum of everything after the header |
+
+**Version 2 is only for a backup with notes about lost points.** It lists `GAPS`, and its manifest requires that file,
+so a server never opens the restored database without them. A backup with nothing missing stays version 1, byte for
+byte, and earlier builds restore it as before. They refuse version 2 as newer, rather than restore a database that
+lacks points without saying so. A version 1 that lists `GAPS`, or a version 2 that doesn't, counts as damaged.
 
 Paths are relative, and only the names shown above are valid. Otherwise, a prepared backup could write outside of
 the directory. The file is at most 64 MiB long, which is enough for as many segments as a manifest can have.
@@ -241,7 +247,7 @@ the directory. The file is at most 64 MiB long, which is enough for as many segm
 2. Create the directory with an empty file `RESTORING`. A server refuses to open a directory that has it, and says
    that the restore didn't finish.
 3. Copy the segments, and [leave out what has expired](#points-that-have-expired).
-4. Write `RULES`, `DELETIONS`, `DESCRIPTIONS`, the marker that replaces log 0, an empty log with the number that
+4. Write `RULES`, `DELETIONS`, `DESCRIPTIONS`, `GAPS`, the marker that replaces log 0, an empty log with the number that
    the manifest expects, and the manifest last. Earlier builds don't know `RESTORING`, but refuse segments without
    a manifest.
 5. Synchronize everything, and remove `RESTORING`.
@@ -418,6 +424,10 @@ This needs its own details before it is built, above all together with replicati
 - A segment that is written again without expired points gets the version that merges write at that time, so a
   build before that can't open the restored database. The backup itself stays as it is.
 - Nothing changes for databases without `backup_dir`. Their files stay the same.
+- A backup with notes about lost points has version 2 of `BACKUP`, which earlier builds refuse as newer. Every other
+  backup keeps version 1. The restored database has the notes in `GAPS`, and its queries say which points they lack,
+  as those of the original did. New segments there get numbers above those of the notes, so that a note never applies
+  to another segment. A replica gets its copy the same way, so it says the same.
 - The restored `RULES` holds the default limit as entry of kind 3, after the kinds 1 and 2 of [RFC
   0019](0019-rollups.md#rules-next-version). This needs the same next version of that file. If backups are built
   first, they add that version. An earlier build refuses it. If the default limit was `forever`, nothing is stored,

@@ -528,6 +528,11 @@ If the index of a file is damaged, the database can't be opened again once the s
 works. The backup has the index intact, because the server has it in memory. **Don't stop the server before you have
 checked this backup.** Then restore it.
 
+A file that the server can't read at all, not even from memory, can't be in a backup either. The backup has notes
+instead that say which series and times it held. `check-backup` and `restore` show how many notes there are, and queries
+of the restored database say which points they lack, as those of the server did. A replica that gets its copy from such
+a server says the same. Earlier versions of Nova refuse such a backup as one of a newer version.
+
 If a backup was damaged later, it isn't restored, and nothing is written. The message names the files. Try another one.
 
 ### Other ways to copy a database

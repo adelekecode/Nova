@@ -11,7 +11,7 @@ use std::{
 use crate::{
     Backup, BackupEntry, BackupFile, Segment, StorageError,
     backup::{FILE_NAME, SEGMENTS_DIRECTORY, has_all},
-    load_deletions, load_rules,
+    load_deletions, load_gaps, load_rules,
     manifest::Manifest,
     read_descriptions,
 };
@@ -32,6 +32,8 @@ pub struct CheckedBackup {
     pub deletions: usize,
     /// How many descriptions of series it has.
     pub descriptions: usize,
+    /// How many notes it has about points that can't be read, also of segments that it lacks for that reason.
+    pub gaps: usize,
     /// The files that are not as they were when the backup was made, or that this build can't use. With any of
     /// them, a restore is refused.
     ///
@@ -117,6 +119,7 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
         rollups: 0,
         deletions: 0,
         descriptions: 0,
+        gaps: 0,
         faults: Vec::new(),
     };
     let mut buffer = vec![0; PART_BYTES];
@@ -137,6 +140,7 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
                 BackupFile::Descriptions => {
                     checked.descriptions = read_descriptions(directory)?.len();
                 }
+                BackupFile::Gaps => checked.gaps = load_gaps(directory)?.1.len(),
                 BackupFile::Manifest => {
                     manifest = Manifest::load(&directory.join(SEGMENTS_DIRECTORY))?;
                 }

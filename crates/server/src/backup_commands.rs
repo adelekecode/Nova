@@ -35,6 +35,7 @@ pub fn check(path: &Path) -> anyhow::Result<ExitCode> {
     println!("Other limits    {}", checked.rules);
     println!("Deletions       {}", checked.deletions);
     println!("Descriptions    {}", checked.descriptions);
+    print_gaps(checked.gaps);
     println!();
     println!("Every file is as it was when the backup was made, so it can be restored.");
     Ok(warn_of_damage(&checked.backup))
@@ -102,6 +103,18 @@ fn print_points(report: &RestoreReport) {
     println!("Default limit   {}", report.default_retention);
     println!("Other limits    {}", report.rules);
     println!("Descriptions    {}", report.descriptions);
+    print_gaps(report.gaps);
+}
+
+/// Says that some points of the database couldn't be read when the backup was made.
+fn print_gaps(gaps: usize) {
+    if gaps > 0 {
+        println!(
+            "Lost points     {}, of blocks or segments that couldn't be read when the backup was made. Queries
+                             say which points they miss",
+            counted(gaps as u64, "note")
+        );
+    }
 }
 
 /// Says which points are in the database and hidden, and how to keep them if somebody wants that.

@@ -13,7 +13,7 @@ use std::{
 use nova_storage::{
     Backup, BackupEntry, BackupFault, BackupFile, CheckedBackup, RestoreWriter,
     Segment as DiskSegment, StorageError, StoredRules, Wal, WalError, check_backup, disk_space,
-    load_rules, store_rules, sync,
+    load_gaps, load_rules, store_rules, sync,
 };
 use nova_types::{Retention, Selector, SeriesKey};
 
@@ -62,6 +62,9 @@ pub struct RestoreReport {
     pub rules: usize,
     /// How many descriptions of series it has.
     pub descriptions: usize,
+    /// How many notes it has about points that can't be read, also of segments that it lacks for that reason. Queries
+    /// of the new database say that they miss those points.
+    pub gaps: usize,
 }
 
 /// Points of a new database that have expired.
@@ -297,9 +300,17 @@ impl<'a> Restore<'a> {
         let default = Retention::from_millis(contents.retention_ms);
         let rules = SharedRules::load(backup, Some(default), descriptions)?;
 
-        let mut writer = RestoreWriter::start(backup, directory, deletions.next_segment())?;
+        // Notes can be of segments that the backup lacks. New segments get other numbers, so that they don't apply to
+        // those.
+        let noted = load_gaps(backup)?.1.iter().map(|note| note.segment).max();
+        let next_segment = noted.map_or(0, |number| number.saturating_add(1));
+        let next_segment = next_segment.max(deletions.next_segment());
+        let mut writer = RestoreWriter::start(backup, directory, next_segment)?;
         for entry in &contents.files {
-            if matches!(entry.file, BackupFile::Deletions | BackupFile::Descriptions) {
+            if matches!(
+                entry.file,
+                BackupFile::Deletions | BackupFile::Descriptions | BackupFile::Gaps
+            ) {
                 writer.copy(entry)?;
             }
         }
@@ -344,6 +355,7 @@ impl<'a> Restore<'a> {
                 default_retention: default,
                 rules: checked.rules,
                 descriptions: checked.descriptions,
+                gaps: checked.gaps,
             },
         })
     }
