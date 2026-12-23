@@ -3,10 +3,12 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
-use nova_storage::{RequiredFiles, SegmentStore, load_rules};
+use nova_query::{Cancellation, Limits, Operation, Query, TimeRange};
+use nova_storage::{RequiredFiles, SegmentStore, check_backup, load_rules, segment_number};
 use nova_types::{Point, Retention};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
@@ -98,6 +100,99 @@ fn damage(engine: &Engine, position: usize) {
         .path()
         .to_owned();
     damage_block(&path, 0);
+}
+
+/// Returns the times that a query of all points of `cpu` says it lacks.
+fn lacked(engine: &Engine) -> Vec<(i64, i64)> {
+    let range = TimeRange::new(i64::MIN, i64::MAX).unwrap();
+    let query = Query::new(key_selector("cpu"), range, Operation::Points).unwrap();
+    let result = engine
+        .query(&query, &Limits::default(), &Cancellation::new())
+        .unwrap();
+    let ranges = result.incomplete.iter();
+    ranges
+        .map(|lacked| (lacked.range.start(), lacked.range.end()))
+        .collect()
+}
+
+/// Returns what the manifest of a database or backup requires.
+fn required(directory: &Path) -> RequiredFiles {
+    SegmentStore::read_required_files(&directory.join("segments")).unwrap()
+}
+
+/// A backup is written as earlier builds read it, unless it has to say that it lacks points.
+#[test]
+fn a_backup_without_lost_points_stays_one_of_version_1() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    write_segment(&engine, "cpu", &[10, 11, 12, 13]);
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    assert!(!backup.contents.has_gaps());
+    let bytes = fs::read(backup.path.join("BACKUP")).unwrap();
+    assert_eq!(&bytes[..8], b"NVBK\x01\0\0\0");
+    assert!(!backup.path.join("GAPS").exists());
+    assert!(!required(&backup.path).contains(RequiredFiles::GAPS));
+    let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    assert_eq!(report.gaps, 0);
+    assert!(!places.restored().join("GAPS").exists());
+}
+
+/// A segment that can't be read can't be in a backup either. Notes say what it had, which makes the backup one of
+/// version 2, and its manifest requires them. Queries of the restored database say what they lack, as before.
+#[test]
+fn a_backup_notes_what_a_segment_had_that_it_lacks() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    write_segment(&engine, "cpu", &[10, 11, 12, 13]);
+    write_segment(&engine, "cpu", &[20, 21, 22, 23]);
+    // The newest, whose number a new segment would get next.
+    let segment = Arc::clone(&engine.shared.read_memory().disk()[1]);
+    wait_until("the copy of its index", || segment.has_index_copy());
+    let path = segment.path().to_owned();
+    let number = segment_number(&segment).unwrap();
+    drop((segment, engine));
+    // The copy of its index still says what it had.
+    fs::remove_file(&path).unwrap();
+    let engine = setup.open(&places.data());
+    assert_eq!(engine.status().unusable_segments, 1);
+    assert_eq!(lacked(&engine), [(20, 23)]);
+
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    assert!(backup.contents.has_gaps());
+    let bytes = fs::read(backup.path.join("BACKUP")).unwrap();
+    assert_eq!(&bytes[..8], b"NVBK\x02\0\0\0");
+    assert!(required(&backup.path).contains(RequiredFiles::GAPS));
+    let checked = check_backup(&backup.path).unwrap();
+    assert!(checked.is_intact(), "{:?}", checked.faults);
+    assert_eq!(checked.gaps, 1);
+
+    let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    assert_eq!(report.gaps, 1);
+    assert!(required(&places.restored()).contains(RequiredFiles::GAPS));
+    let restored = setup.open(&places.restored());
+    assert_eq!(restored.status().unusable_segments, 0);
+    assert_eq!(read(&restored, "cpu"), [10, 11, 12, 13]);
+    assert_eq!(lacked(&restored), [(20, 23)]);
+    // New segments get other numbers than the one that it lacks, so the note never applies to them.
+    write_segment(&restored, "cpu", &[30, 31, 32, 33]);
+    let numbers: Vec<_> = restored
+        .shared
+        .read_memory()
+        .disk()
+        .iter()
+        .map(|segment| segment_number(segment).unwrap())
+        .collect();
+    assert!(!numbers.contains(&number), "{numbers:?}");
+    assert_eq!(lacked(&restored), [(20, 23)]);
+
+    // A backup of it says so as well.
+    let again = restored.back_up(&places.backups(), Some("again")).unwrap();
+    assert_eq!(check_backup(&again.path).unwrap().gaps, 1);
+    drop(restored);
+    let restored = setup.open(&places.restored());
+    assert_eq!(lacked(&restored), [(20, 23)]);
 }
 
 #[test]

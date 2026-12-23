@@ -11,6 +11,7 @@ use crate::{
     StorageError, deletions, descriptions,
     files::UnpublishedFile,
     format::{self, ByteReader, HEADER_BYTES},
+    gaps,
     index::{decode_text, encode_text},
     manifest::{self, RequiredFiles},
     rules, store,
@@ -19,7 +20,11 @@ use crate::{
 pub const FILE_NAME: &str = "BACKUP";
 pub const SEGMENTS_DIRECTORY: &str = "segments";
 const MAGIC: [u8; 4] = *b"NVBK";
+/// The version of a backup without notes about lost points. One that has them is written in [`VERSION_WITH_GAPS`],
+/// which earlier builds refuse as newer, since without the notes they would read the lost points as if they never
+/// existed. Every other backup stays in this version, so that earlier builds can still restore it.
 const VERSION: u32 = 1;
+const VERSION_WITH_GAPS: u32 = 2;
 /// Longest file that is read, which bounds the memory that this can use. It is enough for as many segments as a
 /// manifest can have.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -33,6 +38,9 @@ pub enum BackupFile {
     Deletions,
     /// The descriptions of series.
     Descriptions,
+    /// The notes about points that can't be read, also of segments that the backup lacks for that reason. Only a
+    /// backup of version 2 has it.
+    Gaps,
     /// The list of live segments. Every backup has one.
     Manifest,
     /// The segment with this number.
@@ -56,6 +64,7 @@ impl BackupFile {
                 rules::FILE_NAME => Self::Rules,
                 deletions::FILE_NAME => Self::Deletions,
                 descriptions::FILE_NAME => Self::Descriptions,
+                gaps::FILE_NAME => Self::Gaps,
                 _ => return None,
             },
         };
@@ -71,6 +80,7 @@ impl fmt::Display for BackupFile {
             Self::Rules => rules::FILE_NAME.to_owned(),
             Self::Deletions => deletions::FILE_NAME.to_owned(),
             Self::Descriptions => descriptions::FILE_NAME.to_owned(),
+            Self::Gaps => gaps::FILE_NAME.to_owned(),
             Self::Manifest => in_segments(manifest::FILE_NAME),
             Self::Segment(number) => in_segments(&store::segment_name(*number)),
         })
@@ -165,6 +175,14 @@ impl Backup {
         blocks.map(|entry| u64::from(entry.damaged_blocks)).sum()
     }
 
+    /// Returns whether the backup has notes about points that can't be read.
+    #[must_use]
+    pub fn has_gaps(&self) -> bool {
+        self.files
+            .iter()
+            .any(|entry| entry.file == BackupFile::Gaps)
+    }
+
     /// Returns why this can't be the list of a backup, or `None` if it can.
     fn problem(&self) -> Option<&'static str> {
         // People see it at their terminal.
@@ -184,7 +202,12 @@ impl Backup {
     }
 
     fn encode(&self) -> Option<Vec<u8>> {
-        let mut bytes = format::header(MAGIC, VERSION).to_vec();
+        let version = if self.has_gaps() {
+            VERSION_WITH_GAPS
+        } else {
+            VERSION
+        };
+        let mut bytes = format::header(MAGIC, version).to_vec();
         bytes.extend_from_slice(&self.timestamp.to_le_bytes());
         bytes.extend_from_slice(&self.retention_ms.to_le_bytes());
         encode_text(&mut bytes, &self.version)?;
@@ -215,7 +238,7 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Backup, StorageError> {
     let (header, rest) = bytes
         .split_first_chunk::<HEADER_BYTES>()
         .ok_or_else(|| damaged("file is too short to list a backup"))?;
-    format::check_header(path, *header, MAGIC, &[VERSION])?;
+    let version = format::check_header(path, *header, MAGIC, &[VERSION, VERSION_WITH_GAPS])?;
     let (body, checksum) = rest
         .split_last_chunk::<4>()
         .ok_or_else(|| damaged("file is too short to list a backup"))?;
@@ -223,6 +246,12 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Backup, StorageError> {
         return Err(damaged("checksum mismatch"));
     }
     let backup = decode_body(body).map_err(damaged)?;
+    // Each version is written for one case only, so the other is damage.
+    if backup.has_gaps() != (version == VERSION_WITH_GAPS) {
+        return Err(damaged(
+            "the version doesn't fit whether the backup has notes of gaps",
+        ));
+    }
     match backup.problem() {
         Some(problem) => Err(damaged(problem)),
         None => Ok(backup),
@@ -260,7 +289,11 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{Backup, BackupEntry, BackupFile, FILE_NAME};
+    use super::{Backup, BackupEntry, BackupFile, FILE_NAME, MAGIC, VERSION, VERSION_WITH_GAPS};
+    use crate::{
+        StorageError,
+        format::{self, HEADER_BYTES},
+    };
 
     fn entry(file: BackupFile) -> BackupEntry {
         BackupEntry {
@@ -298,12 +331,49 @@ mod tests {
         assert_eq!(&bytes[12..bytes.len() - 4], fields.concat());
     }
 
+    /// Only a backup with notes about lost points has another version, which an earlier build refuses as newer rather
+    /// than restore it without them. Every other backup stays as `the_layout_is_fixed` says.
+    #[test]
+    fn notes_of_gaps_make_a_backup_of_version_2() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        let without = backup(&[BackupFile::Manifest, BackupFile::Segment(42)]);
+        without.store(directory.path()).unwrap();
+        let bytes_without = fs::read(&path).unwrap();
+        assert_eq!(&bytes_without[..8], b"NVBK\x01\0\0\0");
+        assert!(!Backup::load(directory.path()).unwrap().has_gaps());
+
+        let with = backup(&[
+            BackupFile::Manifest,
+            BackupFile::Gaps,
+            BackupFile::Segment(42),
+        ]);
+        with.store(directory.path()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"NVBK\x02\0\0\0");
+        assert_eq!(Backup::load(directory.path()).unwrap(), with);
+        // An earlier build checks the header against the only version it knows.
+        let header = *bytes.first_chunk::<HEADER_BYTES>().unwrap();
+        let error = format::check_header(&path, header, MAGIC, &[VERSION]).unwrap_err();
+        assert_eq!(error.code(), "UNSUPPORTED_VERSION", "{error}");
+
+        // Each version fits only its own case.
+        for (version, other) in [(VERSION, &bytes), (VERSION_WITH_GAPS, &bytes_without)] {
+            let mut bytes = other.clone();
+            bytes[..HEADER_BYTES].copy_from_slice(&format::header(MAGIC, version));
+            fs::write(&path, bytes).unwrap();
+            let error = Backup::load(directory.path()).unwrap_err();
+            assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
+        }
+    }
+
     #[test]
     fn only_known_paths_are_valid() {
         let files = [
             (BackupFile::Rules, "RULES"),
             (BackupFile::Deletions, "DELETIONS"),
             (BackupFile::Descriptions, "DESCRIPTIONS"),
+            (BackupFile::Gaps, "GAPS"),
             (BackupFile::Manifest, "segments/MANIFEST"),
             (
                 BackupFile::Segment(u64::MAX),

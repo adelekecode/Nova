@@ -13,8 +13,9 @@ use std::{
 };
 
 use nova_storage::{
-    Backup, BackupState, BackupWriter, RequiredFiles, Segment as DiskSegment, SegmentFile,
-    StorageError, StoredDeletion, StoredRules, disk_space, is_backup_name,
+    Backup, BackupState, BackupWriter, Gap, GapFault, MAX_GAPS, RequiredFiles,
+    Segment as DiskSegment, SegmentFile, StorageError, StoredDeletion, StoredRules,
+    UnusableSegment, disk_space, is_backup_name,
 };
 use tracing::{info, warn};
 
@@ -198,6 +199,9 @@ struct Captured {
     deletions: Option<Vec<StoredDeletion>>,
     /// The first ones that were added.
     descriptions: Option<usize>,
+    /// Notes about points that can't be read, also of segments that the backup lacks for that reason. Without any,
+    /// the backup has no file for them, and keeps the version that earlier builds read.
+    gaps: Vec<Gap>,
     /// What has expired. Damage to it doesn't count.
     cutoffs: Cutoffs,
 }
@@ -432,22 +436,7 @@ impl Shared {
         drop(no_records);
         self.reach(Stage::BackupCaptured)?;
 
-        if let Some(rules) = &captured.rules {
-            writer.add_rules(rules).map_err(on_backup_disk)?;
-        }
-        if let Some(deletions) = &captured.deletions {
-            writer.add_deletions(deletions).map_err(on_backup_disk)?;
-        }
-        if let Some(count) = captured.descriptions {
-            // Also if there are none.
-            writer.add_descriptions(&[]).map_err(on_backup_disk)?;
-            for first in (0..count).step_by(DESCRIPTIONS_PER_PART) {
-                let part = first..count.min(first + DESCRIPTIONS_PER_PART);
-                let part = self.descriptions.stored(part);
-                writer.add_descriptions(&part).map_err(on_backup_disk)?;
-                self.check_backup_is_wanted()?;
-            }
-        }
+        self.add_small_files(&mut writer, &captured)?;
 
         let bytes = captured.segments.iter().map(|segment| segment.file.bytes());
         let bytes = bytes.sum();
@@ -507,6 +496,37 @@ impl Shared {
         }))
     }
 
+    /// Adds the files other than segments that the backup has.
+    fn add_small_files(
+        &self,
+        writer: &mut BackupWriter,
+        captured: &Captured,
+    ) -> Result<(), EngineError> {
+        if let Some(rules) = &captured.rules {
+            writer.add_rules(rules).map_err(on_backup_disk)?;
+        }
+        if let Some(deletions) = &captured.deletions {
+            writer.add_deletions(deletions).map_err(on_backup_disk)?;
+        }
+        if let Some(count) = captured.descriptions {
+            // Also if there are none.
+            writer.add_descriptions(&[]).map_err(on_backup_disk)?;
+            for first in (0..count).step_by(DESCRIPTIONS_PER_PART) {
+                let part = first..count.min(first + DESCRIPTIONS_PER_PART);
+                let part = self.descriptions.stored(part);
+                writer.add_descriptions(&part).map_err(on_backup_disk)?;
+                self.check_backup_is_wanted()?;
+            }
+        }
+        if !captured.gaps.is_empty() {
+            let generation = self.gaps.next_generation();
+            writer
+                .add_gaps(generation, &captured.gaps)
+                .map_err(on_backup_disk)?;
+        }
+        Ok(())
+    }
+
     /// Waits until all logs before one have moved to segments.
     fn wait_for_segments(&self, log: u64) -> Result<(), EngineError> {
         let mut failing_since = None;
@@ -537,8 +557,9 @@ impl Shared {
         let _same_rules = self.rules.hold();
         let files = self.settled_files()?;
         let store = &files.store;
-        // They keep their place in the database, but the backup can only have what can be read. One whose file was
-        // deleted to make room has only points that expired.
+        // They keep their place in the database, but the backup can only have what can be read, and notes say what it
+        // lacks. One whose file was deleted to make room has only points that expired.
+        let mut gaps = self.gaps.notes();
         for unusable in store
             .unusable()
             .iter()
@@ -547,8 +568,10 @@ impl Shared {
             warn!(
                 path = %unusable.path.display(),
                 error = %unusable.error,
-                "a segment can't be read, so the backup doesn't have its points"
+                "a segment can't be read, so the backup doesn't have its points, and notes say which ones they were"
             );
+            let room = MAX_GAPS.saturating_sub(gaps.len());
+            gaps.extend(left_out_notes(unusable, timestamp, room));
         }
         let rules = self.rules.get();
         let deletions = self.deletions();
@@ -567,6 +590,7 @@ impl Shared {
                 .then(|| deletions.to_stored()),
             descriptions: (descriptions > 0 || needs(RequiredFiles::DESCRIPTIONS))
                 .then_some(descriptions),
+            gaps,
             state: BackupState {
                 timestamp,
                 retention_ms: rules
@@ -601,6 +625,9 @@ impl Shared {
                 "DESCRIPTIONS",
             ),
         ];
+        if !captured.gaps.is_empty() {
+            captured.state.required = captured.state.required.with(RequiredFiles::GAPS);
+        }
         let existing = RequiredFiles::existing(&self.directory)?;
         for (_, file, name) in files.into_iter().filter(|(has_file, ..)| *has_file) {
             captured.state.required = captured.state.required.with(file);
@@ -695,6 +722,47 @@ impl Drop for NoRecords<'_> {
 }
 
 /// Turns the error of a step that only writes to the backup into one that can't be taken for a full database.
+/// Returns notes about the points of a segment that can't be read: one for each of its series if the copy of its index
+/// says what they are and there is room for that many, or else one for the whole segment.
+fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64, room: usize) -> Vec<Gap> {
+    let note = |series, start, end, points| Gap {
+        segment: segment.number,
+        block: None,
+        fault: GapFault::Unusable,
+        series,
+        start,
+        end,
+        points,
+        noticed_ms,
+        summary: None,
+    };
+    let Some(index) = &segment.index else {
+        return vec![note(None, i64::MIN, i64::MAX, u64::MAX)];
+    };
+    let series = index.series().filter_map(|series| {
+        let (mut start, mut end, mut points) = (i64::MAX, i64::MIN, 0_u64);
+        for block in series.blocks(i64::MIN, i64::MAX) {
+            let stats = block.stats();
+            start = start.min(stats.start);
+            end = end.max(stats.end);
+            points += u64::from(stats.count);
+        }
+        (points > 0).then(|| note(Some(series.key().clone()), start, end, points))
+    });
+    let notes: Vec<_> = series.collect();
+    if notes.len() <= room {
+        return notes;
+    }
+    let start = notes
+        .iter()
+        .map(|note| note.start)
+        .min()
+        .unwrap_or(i64::MIN);
+    let end = notes.iter().map(|note| note.end).max().unwrap_or(i64::MAX);
+    let points = notes.iter().map(|note| note.points).sum();
+    vec![note(None, start, end, points)]
+}
+
 fn on_backup_disk(error: StorageError) -> EngineError {
     let error = EngineError::from(error);
     if error.is_disk_full() {
