@@ -3189,3 +3189,111 @@ async fn a_replica_that_asks_for_a_copy_with_nothing_set_aside_goes_on_with_its_
     replica.stop().await;
     primary.stop().await;
 }
+
+/// A complete copy that waited while a person's promotion with the old data failed goes in place by itself, also
+/// though the promotion ended the receiving of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_completes_after_a_promotion_failed_goes_in_place_by_itself() {
+    let Rejoining {
+        old_directory,
+        _new_directory,
+        old,
+        new,
+    } = rejoining(1, false).await;
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    hub.promotion_fails.store(true, Ordering::Relaxed);
+    let answer = &ask(old.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(
+        answer.contains("a test makes the promotion fail"),
+        "{answer}"
+    );
+    hub.promotion_fails.store(false, Ordering::Relaxed);
+    assert_eq!(hub.role(), Role::Replica);
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    wait_until("the copy is ready", || hub.has_copy()).await;
+    assert!(
+        old_directory
+            .path()
+            .join(super::copy::INCOMING_NAME)
+            .exists()
+    );
+    drop(hub);
+    let monitor = Arc::clone(&old.monitor);
+    old.stop().await;
+    let old = Server::start_again(old_directory.path(), &primary_settings(), monitor).await;
+    assert_eq!(old.timestamps("cpu"), [1, 2, 10]);
+    old.stop().await;
+    new.stop().await;
+}
+
+/// A copy that fails for lack of room leaves nothing behind, and a person can then promote the replica with its old
+/// data. A promotion without `FORCE` says that this exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_fails_for_lack_of_room_leaves_nothing_behind() {
+    let Rejoining {
+        old_directory,
+        _new_directory,
+        old,
+        new,
+    } = rejoining(3, false).await;
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    hub.copy_disk_full.store(true, Ordering::Relaxed);
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    let partial = old_directory.path().join(super::copy::PARTIAL_NAME);
+    wait_until("the copy failed, and left nothing", || {
+        hub.following()
+            .failure
+            .is_some_and(|failure| failure.contains("failed to write"))
+            && !partial.exists()
+    })
+    .await;
+    assert_eq!(hub.role(), Role::Replica);
+    let refused = &ask(old.address, &["REPLICA PROMOTE"]).await[0];
+    assert!(
+        refused.starts_with(
+            "ERR COPY_INCOMPLETE this replica doesn't have the data of its primary yet, so it can't be promoted. \
+             REPLICA PROMOTE FORCE promotes it with the data that it has, and says what it lacks"
+        ),
+        "{refused}"
+    );
+    let answer = &ask(old.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(
+        answer.starts_with("OK this server goes on with its own data"),
+        "{answer}"
+    );
+    hub.copy_disk_full.store(false, Ordering::Relaxed);
+    drop(hub);
+    check_goes_on_with_old_data(old_directory.path(), &old).await;
+    old.stop().await;
+    new.stop().await;
+}
+
+/// A file asking for a copy that can't be read, or files of changes that can't be renamed, don't keep a server from
+/// starting: the files of changes stay as they are.
+#[cfg(unix)]
+#[test]
+fn what_a_copy_left_that_cant_be_read_or_renamed_doesnt_stop_a_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = data_directory();
+    let directory = directory.path();
+    let wanted = directory.join(super::rejoin::COPY_WANTED_NAME);
+    std::fs::write(&wanted, [0xff, 0xfe, b'\n']).unwrap();
+    assert!(!super::rejoin::wants_copy(directory, Role::Primary).unwrap());
+    assert!(!wanted.exists());
+
+    let replaced = directory.join(super::aside::REPLACED_DIRECTORY);
+    std::fs::create_dir_all(&replaced).unwrap();
+    let name = "1-20261216T104500Z.changes";
+    std::fs::write(replaced.join(name), "changes").unwrap();
+    std::fs::write(&wanted, format!("{name}\n")).unwrap();
+    std::fs::set_permissions(&replaced, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Someone who may write every directory can't test this.
+    let can_rename = std::fs::write(replaced.join("test"), "").is_ok();
+    let started = super::rejoin::wants_copy(directory, Role::Primary);
+    std::fs::set_permissions(&replaced, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!started.unwrap());
+    assert!(!wanted.exists());
+    if !can_rename {
+        assert_eq!(set_aside_files(directory), [name]);
+    }
+}

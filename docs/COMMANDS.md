@@ -602,7 +602,7 @@ identifier that a client can match on without parsing the human-readable message
 | `CHANGES_LOST` | `REPLICA OF`: this server has changes that the other one lacks, and its logs don't have all of them anymore, so they can't be set aside. Nothing changed |
 | `REPLICA_OF_FAILED` | `REPLICA OF` couldn't set changes aside or store the new role. The message says why |
 | `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is. For `REPLICA OF`, the other server doesn't answer or refuses |
-| `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted: it has none yet, or a copy that is complete goes in place now. Without `FORCE`, also while it waits for a copy |
+| `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted: it has none yet, or a copy that is complete goes in place now. Without `FORCE`, also while it waits for a copy: the answer then says that `REPLICA PROMOTE FORCE` promotes it with the data that it has, and says what it lacks |
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |

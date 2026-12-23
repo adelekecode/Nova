@@ -238,7 +238,7 @@ impl Hub {
         let held = match held {
             Some(held) => Some(held),
             None if force => Some(self.hold_old_data()?),
-            None if self.lacks_data() => return Err(copy_incomplete()),
+            None if self.lacks_data() => return Err(self.copy_incomplete_without_force()),
             None => None,
         };
         let old_data = held.is_some();
@@ -558,6 +558,10 @@ impl Hub {
         if was == Role::Replica {
             // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data. A
             // crash leaves what the next start finishes.
+            let mark = self
+                .copy_mark
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let forgotten = super::rejoin::forget_copy(self.directory(), &mut |step| {
                 #[cfg(test)]
                 self.crash_at(step + 2)?;
@@ -577,6 +581,7 @@ impl Hub {
                     "can't delete what a copy from the old primary left. The next start does"
                 );
             }
+            drop(mark);
             self.wants_copy
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             *self.lock_copying_from() = None;
@@ -833,6 +838,24 @@ impl Hub {
             .load(std::sync::atomic::Ordering::Relaxed);
         anyhow::ensure!(crashes != point, CRASH);
         Ok(())
+    }
+}
+
+impl Hub {
+    /// What a promotion without `FORCE` answers a replica that lacks data: that `FORCE` goes on with its old data, if
+    /// it has data of the stream and no complete copy.
+    fn copy_incomplete_without_force(&self) -> Refusal {
+        let has_old_data = !self.lock_state().stream.is_none()
+            && !self.has_copy()
+            && !self.directory().join(super::copy::INCOMING_NAME).exists();
+        if !has_old_data {
+            return copy_incomplete();
+        }
+        Refusal::new(
+            "COPY_INCOMPLETE",
+            "this replica doesn't have the data of its primary yet, so it can't be promoted. REPLICA PROMOTE FORCE \
+             promotes it with the data that it has, and says what it lacks",
+        )
     }
 }
 

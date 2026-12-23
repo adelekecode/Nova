@@ -411,10 +411,22 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     let (parts, received) = mpsc::channel(WAITING_PARTS);
     let writer = Arc::clone(hub);
     let writing = task::spawn_blocking(move || {
+        // A copy that began before a promotion that failed may still be written.
+        let _writer = writer
+            .copy_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let written = write_copy(&writer, &directory, &about, &files, received);
-        // A server that became the primary meanwhile goes on with its old data.
-        if written.is_err() && writer.role() != Role::Replica {
-            remove_received(&directory)?;
+        // A copy that wasn't renamed takes no room: the next one begins from nothing, and a disk that is full may
+        // have room again for a promotion. Nor does one that the server dropped once it became the primary.
+        if written.is_err()
+            && !writer.has_copy()
+            && let Err(error) = remove_received(&directory)
+        {
+            warn!(
+                error = format!("{error:#}"),
+                "can't delete what a copy that failed left. The next copy or start does"
+            );
         }
         written
     });
@@ -447,10 +459,7 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     drop(parts);
     let written = writing.await?;
     result?;
-    written?;
-    info!("the copy is complete, and goes in place of the data at the next start");
-    hub.copy_is_ready();
-    Ok(())
+    written
 }
 
 impl Hub {
@@ -496,6 +505,10 @@ fn write_copy(
     files: &[CopiedFile],
     mut parts: mpsc::Receiver<Received>,
 ) -> anyhow::Result<()> {
+    ensure!(
+        !hub.has_copy(),
+        "a copy that is complete goes in place already"
+    );
     let partial = directory.join(PARTIAL_NAME);
     remove_all(&partial)?;
     remove_all(&directory.join(INCOMING_NAME))?;
@@ -543,12 +556,32 @@ fn write_copy(
             "the primary sent a part of {} at the wrong place",
             file.path
         );
+        #[cfg(test)]
+        if hub
+            .copy_disk_full
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(io::Error::from(io::ErrorKind::StorageFull))
+                .context(format!("failed to write {}", file.path));
+        }
         opened.write_all(&bytes)?;
         *written += bytes.len() as u64;
     }
     if let Some((_, done, _)) = open {
         done.sync_all()?;
     }
+    finish_copy(hub, directory, about, files)
+}
+
+/// Checks every file of a copy that was written, and renames it, so that it goes in place.
+fn finish_copy(
+    hub: &Hub,
+    directory: &Path,
+    about: &About,
+    files: &[CopiedFile],
+) -> anyhow::Result<()> {
+    let partial = directory.join(PARTIAL_NAME);
+    let root = partial.join(FILES_NAME);
     for file in files {
         let path = root.join(relative_path(&file.path)?);
         let (len, checksum) = match file_checksum(&path) {
@@ -588,6 +621,9 @@ fn write_copy(
     drop(gate);
     #[cfg(test)]
     hub.hold_copy(2);
+    // Here, and not where the copy was received: a promotion that held the old data and failed may have ended that.
+    info!("the copy is complete, and goes in place of the data at the next start");
+    hub.copy_is_ready();
     Ok(())
 }
 

@@ -251,6 +251,10 @@ impl Hub {
     pub(super) fn ask_for_copy(&self, set_aside: &[&str]) -> anyhow::Result<()> {
         let directory = self.directory();
         let wanted = directory.join(COPY_WANTED_NAME);
+        let _mark = self
+            .copy_mark
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let write = || -> io::Result<()> {
             let mut names = match fs::read_to_string(&wanted) {
                 Ok(names) => names,
@@ -344,11 +348,18 @@ pub(super) fn forget_copy(
     step: &mut dyn FnMut(u8) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let wanted = directory.join(COPY_WANTED_NAME);
+    // What it can't read or rename doesn't keep a server that is fine from starting: those files of changes stay as
+    // they are, for a person.
     let names = match fs::read_to_string(&wanted) {
         Ok(names) => names,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", wanted.display()));
+            warn!(
+                error = %error,
+                file = COPY_WANTED_NAME,
+                "can't read which files of changes the data has again, so they stay as they are"
+            );
+            String::new()
         }
     };
     step(0)?;
@@ -378,15 +389,19 @@ pub(super) fn forget_copy(
                 );
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to rename {}", path.display()));
-            }
+            Err(error) => warn!(
+                error = %error,
+                file = name,
+                "can't mark the file restored, although the data has these changes again"
+            ),
         }
     }
-    if renamed {
-        File::open(&replaced)
-            .and_then(|opened| opened.sync_all())
-            .with_context(|| format!("failed to write {}", replaced.display()))?;
+    if renamed && let Err(error) = File::open(&replaced).and_then(|opened| opened.sync_all()) {
+        warn!(
+            error = %error,
+            directory = %replaced.display(),
+            "can't make the files marked restored durable"
+        );
     }
     step(1)?;
     copy::remove_received(directory)?;
