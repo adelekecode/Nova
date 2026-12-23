@@ -701,7 +701,10 @@ impl Shared {
         {
             // In this order, because a database that requires the file can't be opened without it.
             self.store_deletions(&current)?;
-            self.with_reserve(|| Ok(files.store.require(RequiredFiles::DELETIONS)?))?;
+            self.with_reserve(|| {
+                let _waiting = self.busy.on_disk();
+                Ok(files.store.require(RequiredFiles::DELETIONS)?)
+            })?;
             self.reach(Stage::DeletionsRequired)?;
         }
         let deletion = deletion(log.number, files.store.next_segment(), values.to_stored());
@@ -763,7 +766,10 @@ impl Shared {
     /// Deletions make room, so they can use the space that is kept for that.
     fn store_deletions(&self, deletions: &Deletions) -> Result<(), EngineError> {
         let stored = deletions.to_stored();
-        self.with_reserve(|| Ok(store_deletions(&self.directory, &stored)?))
+        self.with_reserve(|| {
+            let _waiting = self.busy.on_disk();
+            Ok(store_deletions(&self.directory, &stored)?)
+        })
     }
 
     /// Returns all deletions that reads have to consider.
