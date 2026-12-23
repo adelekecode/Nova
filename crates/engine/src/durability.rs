@@ -3,10 +3,12 @@
 //! RFC 0007 describes what each mode guarantees.
 
 use std::{
+    cell::Cell,
     fmt, io,
+    ops::{Deref, DerefMut},
     str::FromStr,
     sync::{
-        Arc,
+        Arc, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -160,6 +162,50 @@ impl Busy {
     }
 }
 
+impl Busy {
+    /// Notes a wait for the disk if this thread holds the log, since every write waits then. It ends when the result is
+    /// dropped. Only around a single operation on the disk, never one that waits for another thread or notes a wait of
+    /// its own.
+    pub fn on_disk(&self) -> Option<Waiting<'_>> {
+        HOLDS_LOG.get().then(|| self.wait(Waiter::Log))
+    }
+}
+
+thread_local! {
+    /// Whether this thread holds the log.
+    static HOLDS_LOG: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The locked log. While it is held, [`Busy::on_disk`] counts what this thread does on the disk.
+pub(crate) struct LockedLog<'a>(MutexGuard<'a, ActiveLog>);
+
+impl<'a> LockedLog<'a> {
+    pub(crate) fn new(log: MutexGuard<'a, ActiveLog>) -> Self {
+        HOLDS_LOG.set(true);
+        Self(log)
+    }
+}
+
+impl Deref for LockedLog<'_> {
+    type Target = ActiveLog;
+
+    fn deref(&self) -> &ActiveLog {
+        &self.0
+    }
+}
+
+impl DerefMut for LockedLog<'_> {
+    fn deref_mut(&mut self) -> &mut ActiveLog {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedLog<'_> {
+    fn drop(&mut self) {
+        HOLDS_LOG.set(false);
+    }
+}
+
 /// A wait for the disk, which ends when this is dropped.
 pub struct Waiting<'a> {
     since: &'a AtomicU64,
@@ -264,7 +310,10 @@ impl Shared {
             return;
         }
         let before = log.wal.bytes();
-        if let Err(error) = log.wal.mark() {
+        let waiting = self.busy.on_disk();
+        let marked = log.wal.mark();
+        drop(waiting);
+        if let Err(error) = marked {
             warn!(%error, "failed to note in the log how far it was synchronized");
         }
         let bytes = log.wal.bytes() - before;
@@ -276,7 +325,9 @@ impl Shared {
     pub fn sync_after_start(&self) {
         let mut log = self.lock_log();
         // Reading the log can have removed an unfinished write from its end.
+        let waiting = self.busy.on_disk();
         let result = log.wal.reread_length().and_then(|()| log.wal.flush());
+        drop(waiting);
         log.bytes = log.wal.bytes();
         match result {
             Ok(()) => self.mark_log(&mut log),

@@ -24,7 +24,7 @@ use nova_types::{
 };
 use tracing::warn;
 
-use crate::EngineError;
+use crate::{EngineError, durability::Busy};
 
 /// What a client said about one series.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -213,6 +213,7 @@ impl Descriptions {
         series: Vec<(SeriesKey, Description)>,
         has_points: &dyn Fn(&SeriesKey) -> bool,
         has_room: &dyn Fn(usize) -> Result<(), EngineError>,
+        busy: &Busy,
     ) -> Vec<Result<(), EngineError>> {
         let request = Arc::new(Request {
             series: Mutex::new(series),
@@ -227,7 +228,7 @@ impl Descriptions {
         // Nobody has taken this request yet, so it is among these.
         let requests = std::mem::take(&mut *lock(&self.waiting));
         let file = file.as_mut().expect("the database is open");
-        self.store(file, &requests, has_points, has_room);
+        self.store(file, &requests, has_points, has_room, busy);
         let results = lock(&request.results).take();
         results.unwrap_or_default()
     }
@@ -239,6 +240,7 @@ impl Descriptions {
         requests: &[Arc<Request>],
         has_points: &dyn Fn(&SeriesKey) -> bool,
         has_room: &dyn Fn(usize) -> Result<(), EngineError>,
+        busy: &Busy,
     ) {
         let (count, mut bytes) = {
             let state = self.read();
@@ -281,7 +283,10 @@ impl Descriptions {
         let mut accepted = accepted.into_iter();
         let mut next = 0;
         while next < stored.len() {
-            match file.add(&stored[next..]) {
+            let waiting = busy.on_disk();
+            let added = file.add(&stored[next..]);
+            drop(waiting);
+            match added {
                 Ok(count) => {
                     let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
                     for (_, series, description) in accepted.by_ref().take(count) {
