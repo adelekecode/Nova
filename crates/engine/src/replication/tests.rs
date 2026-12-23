@@ -641,11 +641,13 @@ fn writes_wait_for_the_log_of_a_new_term() {
             .write(key("cpu"), &Point::new(timestamp, 1.0))
             .unwrap();
     }
-    failures.store(1, Ordering::SeqCst);
+    // Storing fails until the engine is gone, so that the thread that synchronizes can't carry the deletion out first.
+    failures.store(usize::MAX, Ordering::SeqCst);
     assert_eq!(
         engine.delete_series(key("cpu"), 1, 1).unwrap_err().code(),
         "IO"
     );
+    assert!(engine.shared.lock_log().unfinished.is_some());
     drop(engine);
 
     // The start fails to store the deletion. Carrying it out later works, but then the new log fails once.
