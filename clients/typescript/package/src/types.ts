@@ -94,3 +94,13 @@ export interface Retention {
   /** Other limits, for what matches a selector such as `temperature{room="kitchen"}`. */
   rules: { selector: string; limit: string }[];
 }
+
+/** What a server says about itself. */
+export interface Hello {
+  /** The version of Nova. Look for a feature instead of comparing it. */
+  version: string;
+  /** The version of Nova's own commands and answers. */
+  protocol: number;
+  /** What the server can do. COMMANDS.md in Nova's repository lists the names, and a newer server can have others. */
+  features: string[];
+}

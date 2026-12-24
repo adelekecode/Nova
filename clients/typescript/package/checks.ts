@@ -230,6 +230,13 @@ await check("makes backups", async () => {
   await rejects(nova.backup(`${run}-backup`), ServerError);
 });
 
+await check("says what the server can do", async () => {
+  const hello = await nova.hello();
+  ok(hello?.version, JSON.stringify(hello));
+  strictEqual(hello.protocol, 1);
+  for (const feature of ["batch", "query", "rollups"]) ok(hello.features.includes(feature), JSON.stringify(hello));
+});
+
 await check("reports points that the server refuses, and stores the others", async () => {
   // The server of these checks allows 2,000 series for a metric. See check.py.
   const metric = `${run}.limit`;

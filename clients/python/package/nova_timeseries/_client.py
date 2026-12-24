@@ -8,6 +8,7 @@ from collections.abc import Iterable
 
 from ._answers import (
     Backup,
+    Hello,
     MalformedAnswer,
     Point,
     QueryAnswer,
@@ -17,6 +18,7 @@ from ._answers import (
     is_ok,
     parse_backup,
     parse_backup_status,
+    parse_hello,
     parse_list,
     parse_points,
     parse_query,
@@ -26,6 +28,26 @@ from ._answers import (
     to_text,
 )
 from ._writer import Writer
+
+# What a server has to be able to do for a command, if not all servers can. COMMANDS.md lists the features.
+_FEATURES = {
+    "QUERY": "query",
+    "LIST": "lists",
+    "RETENTION": "retention",
+    "ROLLUP": "rollups",
+    "BACKUP": "backup",
+}
+
+
+class MissingFeature(redis.ResponseError):
+    """The server doesn't know a command, because it is older than this package or was built without a part of Nova."""
+
+    def __init__(self, feature: str, version: str) -> None:
+        super().__init__(f"this needs a server with {feature}; this one has version {version}")
+        self.feature = feature
+        """What the server lacks, such as ``rollups``."""
+        self.version = version
+        """The version of Nova that the server has."""
 
 
 class Nova:
@@ -58,9 +80,14 @@ class Nova:
             timeout=timeout,
         )
 
+    def hello(self) -> Hello | None:
+        """Returns which version of Nova the server has and what it can do, or ``None`` if it is older than this
+        question: ``"rollups" in nova.hello().features``. Another server can answer after the connection was lost."""
+        return parse_hello(self._redis.execute_command("HELLO"))
+
     def range(self, series: str, start: int, end: int) -> list[Point]:
         """Returns the points of one series. There are none if it doesn't exist."""
-        return parse_points(self._redis.execute_command("RANGE", series, start, end))
+        return parse_points(self._ask("RANGE", series, start, end))
 
     def query(self, selector: str, start: int, end: int, *operation: str | int) -> QueryAnswer:
         """Returns every series that matches, or what the operation makes of them. If points that the answer needs
@@ -69,7 +96,7 @@ class Nova:
         The operation is written as in COMMANDS.md, with each word as an argument:
         ``query("temperature", start, end, "MAX", "EVERY", 60_000, "BY", "room")``.
         """
-        return parse_query(self._redis.execute_command("QUERY", selector, start, end, *operation))
+        return parse_query(self._ask("QUERY", selector, start, end, *operation))
 
     def metrics(self) -> list[str]:
         """Returns the names of all metrics."""
@@ -89,11 +116,11 @@ class Nova:
 
     def retention(self) -> Retention:
         """Returns how long points are kept."""
-        return parse_retention(self._redis.execute_command("RETENTION"))
+        return parse_retention(self._ask("RETENTION"))
 
     def rollups(self) -> list[Rollup]:
         """Returns every rollup, and how far it is."""
-        return parse_rollups(self._redis.execute_command("ROLLUP"))
+        return parse_rollups(self._ask("ROLLUP"))
 
     def set_rollup(
         self,
@@ -117,11 +144,11 @@ class Nova:
             words += ["KEEP", keep]
         if name is not None:
             words += ["AS", name]
-        self._expect_ok(self._redis.execute_command(*words))
+        self._expect_ok(self._ask(*words))
 
     def remove_rollup(self, name: str) -> None:
         """Stops a rollup. Its values stay, as ordinary series. Needs the right ``admin``."""
-        self._expect_ok(self._redis.execute_command("ROLLUP", "REMOVE", name))
+        self._expect_ok(self._ask("ROLLUP", "REMOVE", name))
 
     def backup(self, name: str) -> Backup:
         """Makes a backup with this name in the server's directory for backups. Needs the right ``admin``.
@@ -130,12 +157,28 @@ class Nova:
         long enough, or ``None``. If the connection is lost, the backup goes on, and ``backup_status()`` tells how it
         ended. Since it has a name, a command that redis-py sends again can't make a second backup: it is refused.
         """
-        return parse_backup(self._redis.execute_command("BACKUP", "START", name))
+        return parse_backup(self._ask("BACKUP", "START", name))
 
     def backup_status(self) -> dict[str, str]:
         """Returns whether a backup is being made, how the last one ended, and which is the newest, with the fields
         that COMMANDS.md lists. Needs the right ``admin``."""
-        return parse_backup_status(self._redis.execute_command("BACKUP", "STATUS"))
+        return parse_backup_status(self._ask("BACKUP", "STATUS"))
+
+    def _ask(self, name: str, *words: str | int) -> object:
+        """Sends a command. If the server doesn't know it, this finds out what it lacks."""
+        try:
+            return self._redis.execute_command(name, *words)
+        except redis.ResponseError as error:
+            feature = _FEATURES.get(name)
+            if feature is None or not str(error).startswith("unknown command"):
+                raise
+            try:
+                hello = self.hello()
+            except (redis.RedisError, MalformedAnswer):
+                hello = None
+            if hello is None or feature in hello.features:
+                raise
+            raise MissingFeature(feature, hello.version) from error
 
     @staticmethod
     def _expect_ok(answer: object) -> None:
@@ -144,10 +187,10 @@ class Nova:
 
     def _list(self, *words: str, quote: bool = True) -> list[str]:
         """Reads a list to its end, in as many parts as the server makes of it."""
-        names, has_more = parse_list(self._redis.execute_command("LIST", *words))
+        names, has_more = parse_list(self._ask("LIST", *words))
         while has_more:
             after = quoted(names[-1]) if quote else names[-1]
-            more, has_more = parse_list(self._redis.execute_command("LIST", *words, "AFTER", after))
+            more, has_more = parse_list(self._ask("LIST", *words, "AFTER", after))
             # A list without an end would otherwise be read forever.
             has_more = has_more and bool(more)
             names += more

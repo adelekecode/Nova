@@ -160,6 +160,9 @@ connection is lost, the backup goes on, and `backup_status()` tells how it ended
 - The order counts: if you write two values for the same series and time, the second one stays.
 - A batch is stored completely or not at all. Several batches aren't.
 - The writer has a thread of its own, and threads can share it. After `os.fork()`, create a new one.
+- **An older server** may not know every command. `MissingFeature`, which is a `redis.ResponseError`, says what it lacks.
+  To know before, look for one of the [features](../../../docs/COMMANDS.md#asking-what-a-server-can-do) in
+  `nova.hello().features`. A server from before `HELLO` had them gives `None` for `nova.hello()`.
 - An error of the server while reading is a `redis.ResponseError`, and a lost connection a `redis.ConnectionError`.
 - There is no version for `asyncio` yet.
 

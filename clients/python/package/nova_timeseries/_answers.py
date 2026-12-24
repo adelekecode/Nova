@@ -10,6 +10,17 @@ class MalformedAnswer(Exception):
     """The server sent something that Nova doesn't answer to this command."""
 
 
+class Hello(NamedTuple):
+    """What a server says about itself."""
+
+    version: str
+    """The version of Nova. Look for a feature instead of comparing it."""
+    protocol: int
+    """The version of Nova's own commands and answers."""
+    features: frozenset[str]
+    """What the server can do. COMMANDS.md lists the names, and a newer server can have others."""
+
+
 class Point(NamedTuple):
     """A value at a time, which is in milliseconds since 1970."""
 
@@ -289,6 +300,26 @@ def parse_rollups(answer: object) -> list[Rollup]:
 
 def _time(word: str) -> int | None:
     return None if word == "-" else int(word)
+
+
+def parse_hello(answer: object) -> Hello | None:
+    """Reads the answer to ``HELLO``, or returns ``None`` if the server can't say yet what it can do."""
+    if isinstance(answer, dict):
+        entries = list(answer.items())
+    elif isinstance(answer, (list, tuple)):
+        # Version 2 of the Redis protocol has no other form for it.
+        entries = list(zip(answer[::2], answer[1::2]))
+    else:
+        raise _malformed(answer)
+    # The other entries are those of Redis, and not all of them are texts.
+    fields = {to_text(name): value for name, value in entries if isinstance(name, (bytes, str))}
+    if "nova_features" not in fields:
+        return None
+    try:
+        names = to_text(fields["nova_features"]).split(",")
+        return Hello(to_text(fields["version"]), int(fields["nova_protocol"]), frozenset(filter(None, names)))
+    except (KeyError, TypeError, ValueError):
+        raise _malformed(answer) from None
 
 
 def parse_backup(answer: object) -> Backup:

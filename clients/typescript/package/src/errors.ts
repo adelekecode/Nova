@@ -29,6 +29,24 @@ export class ServerError extends NovaError {
   }
 }
 
+/** The server doesn't know a command, because it is older than this package or was built without a part of Nova. */
+export class MissingFeature extends ServerError {
+  static {
+    this.prototype.name = "MissingFeature";
+  }
+
+  /** What the server lacks, such as `rollups`. */
+  readonly feature: string;
+  /** The version of Nova that the server has. */
+  readonly version: string;
+
+  constructor(feature: string, version: string) {
+    super("UNKNOWN_COMMAND", `this needs a server with ${feature}; this one has version ${version}`);
+    this.feature = feature;
+    this.version = version;
+  }
+}
+
 /** The server answered with something that Nova doesn't answer, or that JavaScript can't represent. */
 export class UnexpectedAnswer extends NovaError {
   static {

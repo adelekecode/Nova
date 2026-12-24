@@ -2,7 +2,7 @@
 
 import { UnexpectedAnswer } from "./errors.ts";
 import { MAX_TIME, readSeries, shown, unquoted } from "./names.ts";
-import type { Backup, Missing, Point, QueryAnswer, Retention, Rollup, Series, SeriesName } from "./types.ts";
+import type { Backup, Hello, Missing, Point, QueryAnswer, Retention, Rollup, Series, SeriesName } from "./types.ts";
 
 /** How many times with missing points an answer lists at most. */
 const MAX_INCOMPLETE = 100;
@@ -69,6 +69,17 @@ export function readSeriesName(word: string): SeriesName {
   const name = readSeries(word);
   if (!name) throw unexpected(word);
   return name;
+}
+
+/** Reads the answer to `HELLO`, or returns nothing if the server can't say yet what it can do. */
+export function readHello(answer: string): Hello | undefined {
+  const [kind, ...fields] = answer.split(" ");
+  if (kind !== "HELLO") throw unexpected(answer);
+  const find = (name: string) => fields.find((field) => field.startsWith(`${name}=`))?.slice(name.length + 1);
+  const [version, protocol, features] = [find("version"), find("protocol"), find("features")];
+  if (features === undefined) return undefined;
+  if (version === undefined) throw unexpected(answer);
+  return { version, protocol: count(protocol, answer), features: features.split(",").filter((name) => name !== "") };
 }
 
 /** Reads the answer to `RETENTION`. */

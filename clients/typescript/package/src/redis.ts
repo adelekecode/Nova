@@ -76,6 +76,7 @@ class RedisConnection implements Connection {
           const answer: unknown = await this.#client.sendCommand(command, { timeout: undefined });
           timer.refresh();
           if (typeof answer === "number") return String(answer);
+          if (command[0] === "HELLO") return helloText(answer);
           return typeof answer === "string" ? answer : unexpected(answer);
         } catch (error) {
           if (error instanceof ErrorReply) {
@@ -110,6 +111,17 @@ class RedisConnection implements Connection {
     const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
     return code === undefined ? new NotConnected(message + otherwise) : new NotConnected(`${message} (${code})`, { cause: error });
   }
+}
+
+/** Writes the answer to `HELLO` as Nova's own protocol does. Redis has a map for it, and in its version 2 a list. */
+function helloText(answer: unknown): string {
+  const list: unknown[] = Array.isArray(answer) ? answer : Object.entries(answer ?? {}).flat();
+  const words = ["HELLO"];
+  for (let index = 0; index < list.length; index += 2) {
+    const name = String(list[index]).replace("nova_", "");
+    if (["version", "protocol", "features"].includes(name)) words.push(`${name}=${String(list[index + 1])}`);
+  }
+  return words.join(" ");
 }
 
 /** Nova's errors are a code and a text. */

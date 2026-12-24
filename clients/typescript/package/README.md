@@ -297,5 +297,8 @@ the commands. Times are in milliseconds here: only `nova-cli` understands `-1h` 
   `RangeError` or a `TypeError`, before anything is sent.
 - Names and values of labels can have any text, as in `{ "http route": "/cart" }`. A series has at most 256 labels, and its
   name and labels at most 12,288 bytes together, where each label counts two more.
+- An older server may not know everything. The error is a `MissingFeature` then, which is also a `ServerError`, and says what is
+  missing. To know before, look for one of the [features](../../../docs/COMMANDS.md#asking-what-a-server-can-do) in
+  `(await nova.hello())?.features`.
 - Labels with very many values, such as the id of a request, need much memory. Nova stops at 100,000 series for a name.
 - Nova also understands the [usual client for Redis](../README.md). This package is easier if you only need time series.
