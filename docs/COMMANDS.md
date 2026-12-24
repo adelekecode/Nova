@@ -236,9 +236,11 @@ return, except for these:
   in the range are one value.
 - Each stored sum was rounded once, so the last bits of a sum or an average can differ, by at most 3 × 2⁻⁵² times the
   sum of the absolute values. A sum that passes about 1.8 × 10³⁰⁸ can be infinite in one answer and finite in the other.
-- The periods that the rollup doesn't have yet are calculated from the points, so nothing is missing or late. A late
+- The periods that the rollup doesn't have yet are calculated from the points, so nothing is missing or late. That
+  includes points that have expired, but are still kept because the rollup doesn't have them yet. A late
   point that corrects an earlier period appears with the next round, within a period and a few minutes.
 - The values stay after their points have expired.
+- If a stored sum or count can't be read, an average leaves out the periods of both, and says what it lacks.
 
 Points, `FIRST`, `LAST`, `RATE`, and a function that the rollup doesn't keep are refused with `NOT_IN_ROLLUP`, which
 names what it keeps. The values of each function can also be read one by one, such as `cpu:1m:max`.
