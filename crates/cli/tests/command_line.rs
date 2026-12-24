@@ -5,7 +5,7 @@ mod support;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 
@@ -192,6 +192,35 @@ fn the_exit_status_says_how_a_backup_ended() {
     assert_eq!(run(address, &["BACKUP", "START"]).0, Some(1));
 }
 
+/// The script that deletes old backups must stop at one that lacks points, since only older ones may have them.
+#[test]
+fn a_backup_that_lacks_a_segment_ends_with_3() {
+    let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let server = Server::start_with_backups(directory.path(), backups.path());
+    let run = |address, arguments: &[&str]| {
+        let result = nova_cli(address).args(arguments).output().unwrap();
+        let error = String::from_utf8(result.stderr).unwrap();
+        (result.status.code(), error)
+    };
+    run(server.address, &["WRITE", "cpu", "1", "2"]);
+    // It waits until the point is in a segment.
+    assert_eq!(run(server.address, &["BACKUP", "START", "a"]).0, Some(0));
+    server.stop();
+    fs::remove_file(first_segment(&directory.path().join("segments"))).unwrap();
+
+    let server = Server::start_with_backups(directory.path(), backups.path());
+    let (status, error) = run(server.address, &["BACKUP", "START", "b"]);
+    assert_eq!(status, Some(3), "{error}");
+    for expected in [
+        "lacks the points of 1 segment ",
+        "couldn't read",
+        "Keep your older backups",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+    server.stop();
+}
+
 /// Programs that read the output depend on its form, and a person who redirects it doesn't see it.
 #[test]
 fn notes_are_only_for_a_person_at_a_terminal() {
@@ -227,12 +256,17 @@ fn says_what_is_wrong_with_the_command_line() {
 /// version 2 of the format, the first block starts right after the header of 88 bytes.
 fn damage_first_block(segments: &Path) {
     const FIRST_BLOCK: usize = 88;
-    let path = fs::read_dir(segments)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "seg"))
-        .unwrap();
+    let path = first_segment(segments);
     let mut contents = fs::read(&path).unwrap();
     contents[FIRST_BLOCK] ^= 1;
     fs::write(&path, contents).unwrap();
+}
+
+/// Returns the path of a segment in a directory.
+fn first_segment(segments: &Path) -> PathBuf {
+    fs::read_dir(segments)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "seg"))
+        .unwrap()
 }

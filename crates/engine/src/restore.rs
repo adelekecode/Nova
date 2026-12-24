@@ -65,6 +65,8 @@ pub struct RestoreReport {
     /// How many notes it has about points that can't be read, also of segments that it lacks for that reason. Queries
     /// of the new database say that they miss those points.
     pub gaps: usize,
+    /// How many of those say that the backup lacks a whole segment, or all points of a series in one.
+    pub segment_gaps: usize,
 }
 
 /// Points of a new database that have expired.
@@ -356,6 +358,7 @@ impl<'a> Restore<'a> {
                 rules: checked.rules,
                 descriptions: checked.descriptions,
                 gaps: checked.gaps,
+                segment_gaps: checked.segment_gaps,
             },
         })
     }

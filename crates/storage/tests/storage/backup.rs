@@ -32,6 +32,7 @@ fn list(directory: &Path, files: &[(BackupFile, u32)]) -> Backup {
         version: "0.1.0".to_owned(),
         points: 9,
         files: files.collect(),
+        left_out_segments: 0,
     };
     backup.store(directory).unwrap();
     backup
@@ -379,12 +380,15 @@ fn any_backup() -> impl Strategy<Value = Backup> {
             let mut seen = BTreeSet::new();
             files.retain(|entry| seen.insert(entry.file.to_string()));
             files.insert(position.index(files.len() + 1), manifest);
+            // Only a backup with notes can lack segments.
+            let has_gaps = files.iter().any(|entry| entry.file == BackupFile::Gaps);
             Backup {
                 timestamp,
                 retention_ms,
                 version,
                 points,
                 files,
+                left_out_segments: if has_gaps { points % 7 } else { 0 },
             }
         },
     )

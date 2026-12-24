@@ -303,6 +303,9 @@ Nova has not had a release yet.
   where it is, and the primary compares the terms.
 - **A backup or a replica's copy lost the points of a segment that couldn't be read, without saying so.** The backup
   now has notes that say which series and times that segment held, and `check-backup` and `restore` show how many. The
+  answer to `BACKUP START` has a sixth number, how many segments the backup lacks, and `BACKUP STATUS`, `/status` and
+  `nova_backup_left_out_segments` say the same of the newest backup. `nova-cli` then warns to keep older backups and
+  exits with 3, as `check-backup` and `restore` do for any note of a missing segment or series. The
   restored database, and a replica that got such a copy, say in their answers which points they lack, as the server
   did. **Breaking** only for such backups: they are written in version 2 of `BACKUP`, which earlier builds refuse as
   newer, so restore them with this version or a later one. Every other backup stays as before.

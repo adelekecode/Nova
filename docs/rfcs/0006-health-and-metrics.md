@@ -92,8 +92,9 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_deletions_total` | counter | [Deletions](0013-deleting-points.md) that were accepted |
 | `nova_deletions_waiting` | gauge | Deletions whose points may still be in a file |
 | `nova_points_deleted_total`, `nova_series_deleted_total` | counter | Points that were removed because they were deleted, and series without any points left |
-| `nova_backup_last_success_timestamp_seconds` | gauge | Time of the newest complete [backup](0020-backup-and-restore.md), or 0 if there is none. This and the next four are only there if the server has a directory for backups |
+| `nova_backup_last_success_timestamp_seconds` | gauge | Time of the newest complete [backup](0020-backup-and-restore.md), or 0 if there is none. This and the next five are only there if the server has a directory for backups |
 | `nova_backup_damaged_blocks` | gauge | Blocks in it that were damaged in the database |
+| `nova_backup_left_out_segments` | gauge | Segments of the database that it lacks, because they couldn't be read |
 | `nova_backup_duration_seconds` | gauge | How long the last one took. Missing after a restart, or if it failed |
 | `nova_backup_bytes_total` | counter | Bytes of complete backups |
 | `nova_backup_failures_total` | counter | Backups that failed |

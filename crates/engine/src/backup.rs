@@ -84,6 +84,8 @@ pub struct BackupSummary {
     pub bytes: u64,
     /// How many blocks were already damaged in the database.
     pub damaged_blocks: u64,
+    /// How many segments it lacks, because they couldn't be read, see [`Backup::left_out_segments`].
+    pub left_out_segments: u64,
 }
 
 impl BackupSummary {
@@ -94,6 +96,7 @@ impl BackupSummary {
             points: contents.points,
             bytes: contents.bytes(),
             damaged_blocks: contents.damaged_blocks(),
+            left_out_segments: contents.left_out_segments,
         }
     }
 }
@@ -202,6 +205,8 @@ struct Captured {
     /// Notes about points that can't be read, also of segments that the backup lacks for that reason. Without any,
     /// the backup has no file for them, and keeps the version that earlier builds read.
     gaps: Vec<Gap>,
+    /// How many segments the backup lacks, see [`Backup::left_out_segments`].
+    left_out: u64,
     /// What has expired. Damage to it doesn't count.
     cutoffs: Cutoffs,
 }
@@ -521,7 +526,7 @@ impl Shared {
         if !captured.gaps.is_empty() {
             let generation = self.gaps.next_generation();
             writer
-                .add_gaps(generation, &captured.gaps)
+                .add_gaps(generation, &captured.gaps, captured.left_out)
                 .map_err(on_backup_disk)?;
         }
         Ok(())
@@ -557,23 +562,45 @@ impl Shared {
         let _same_rules = self.rules.hold();
         let files = self.settled_files()?;
         let store = &files.store;
+        let rules = self.rules.get();
+        let cutoffs = Cutoffs::new(
+            Arc::clone(&rules),
+            self.newest()
+                .map_or(timestamp, |newest| newest.min(timestamp)),
+        );
+        // As for damaged blocks, a note of points that have all expired doesn't count, and isn't needed anymore.
+        let lasts = |note: &Gap| {
+            note.block.is_some()
+                || note
+                    .series
+                    .as_ref()
+                    .is_none_or(|key| note.end >= cutoffs.of(key))
+        };
+        let mut gaps: Vec<_> = self.gaps.notes().into_iter().filter(lasts).collect();
         // They keep their place in the database, but the backup can only have what can be read, and notes say what it
         // lacks. One whose file was deleted to make room has only points that expired.
-        let mut gaps = self.gaps.notes();
+        let mut left_out = 0_u64;
         for unusable in store
             .unusable()
             .iter()
             .filter(|segment| !segment.is_released)
         {
+            let notes: Vec<_> = left_out_notes(unusable, timestamp)
+                .into_iter()
+                .filter(lasts)
+                .collect();
+            if notes.is_empty() {
+                continue;
+            }
             warn!(
                 path = %unusable.path.display(),
                 error = %unusable.error,
                 "a segment can't be read, so the backup doesn't have its points, and notes say which ones they were"
             );
-            gaps.extend(left_out_notes(unusable, timestamp));
+            left_out += 1;
+            gaps.extend(notes);
         }
         let gaps = gaps::fit(gaps);
-        let rules = self.rules.get();
         let deletions = self.deletions();
         let descriptions = self.descriptions.len();
         let segments = store.segments().iter().map(|segment| CapturedSegment {
@@ -591,6 +618,7 @@ impl Shared {
             descriptions: (descriptions > 0 || needs(RequiredFiles::DESCRIPTIONS))
                 .then_some(descriptions),
             gaps,
+            left_out,
             state: BackupState {
                 timestamp,
                 retention_ms: rules
@@ -604,11 +632,7 @@ impl Shared {
                 required: RequiredFiles::default(),
                 rollups: store.readable_rollups(),
             },
-            cutoffs: Cutoffs::new(
-                rules,
-                self.newest()
-                    .map_or(timestamp, |newest| newest.min(timestamp)),
-            ),
+            cutoffs,
         };
         drop(files);
         // Its manifest names all files that the backup has, even if that of the database doesn't yet.

@@ -198,6 +198,7 @@ pub fn backup_fields(answer: &str) -> Option<Vec<(&str, &str)>> {
         "bytes",
         "damaged_blocks",
         "unusable_segments",
+        "left_out_segments",
     ];
     let words = answer.split_ascii_whitespace().skip(1);
     Some(names.into_iter().zip(words).collect())
@@ -404,6 +405,11 @@ mod tests {
                 Some(
                     "name,value\nname,20261214\npoints,5\nbytes,60\ndamaged_blocks,0\nunusable_segments,1",
                 ),
+            ),
+            (
+                "BACKUP 20261214 5 60 0 0 2",
+                r#"{"name":"20261214","points":5,"bytes":60,"damaged_blocks":0,"unusable_segments":0,"left_out_segments":2}"#,
+                None,
             ),
             (
                 "BACKUPS running=none last=1 last_result=IO message=no disk, at all",

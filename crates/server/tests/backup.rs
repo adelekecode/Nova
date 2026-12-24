@@ -243,7 +243,7 @@ fn damage_in_the_database_is_told_apart_from_a_broken_backup() {
     let (_server, mut client) = places.serve(&places.data());
     let answer = client.send("BACKUP START damaged");
     assert!(
-        answer.starts_with("BACKUP damaged 1 ") && answer.ends_with(" 1 0"),
+        answer.starts_with("BACKUP damaged 1 ") && answer.ends_with(" 1 0 0"),
         "{answer}"
     );
     let backup = places.backups().join("damaged");
@@ -254,6 +254,70 @@ fn damage_in_the_database_is_told_apart_from_a_broken_backup() {
     }
     let (code, output) = run(&["repair", "--data-dir", restored.to_str().unwrap()]);
     assert_eq!(code, Some(2), "{output}");
+}
+
+/// A segment that can't be read isn't in a backup, and the script that deletes old ones must stop at it. So the backup
+/// says how many it lacks, also once the server has restarted.
+#[test]
+fn a_backup_says_how_many_segments_it_lacks() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    client.send("WRITE cpu 1 2");
+    client.send("BACKUP START intact");
+    server.kill();
+    let segments = places.data().join("segments");
+    fs::remove_file(damage_first_block(&segments)).unwrap();
+
+    let (mut server, mut client) = places.serve(&places.data());
+    let answer = client.send("BACKUP START lacking");
+    assert!(
+        answer.starts_with("BACKUP lacking 0 ") && answer.ends_with(" 0 0 1"),
+        "{answer}"
+    );
+    let backup = places.backups().join("lacking");
+    let restored = places.0.path().join("new");
+    for (code, output) in [check(&backup), restore(&backup, &restored, &[])] {
+        assert_eq!(code, Some(3), "{output}");
+        assert!(
+            output.contains("WARNING: this backup lacks points"),
+            "{output}"
+        );
+    }
+    server.kill();
+
+    // The number comes from the backup itself.
+    let backups = places.backups();
+    let mut server = ServerProcess::spawn_with(
+        &places.data(),
+        &[
+            "--backup-dir",
+            backups.to_str().unwrap(),
+            "--status-listen",
+            "127.0.0.1:0",
+        ],
+    );
+    let status = server.wait_for_status_address();
+    let mut client = Client::open(server.wait_until_ready());
+    let started = Instant::now();
+    while field(&client.send("BACKUP STATUS"), "newest") == "none" {
+        assert!(started.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let answer = client.send("BACKUP STATUS");
+    assert_eq!(field(&answer, "newest"), "lacking");
+    assert_eq!(field(&answer, "newest_left_out_segments"), "1");
+    let metrics = get(status, "/metrics");
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line == "nova_backup_left_out_segments 1"),
+        "{metrics}"
+    );
+    let text = get(status, "/status");
+    assert!(
+        text.contains("the newest backup lacks the points of 1 segment of"),
+        "{text}"
+    );
 }
 
 /// The limit that a server was given isn't stored in its database, so a backup has it.

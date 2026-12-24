@@ -237,12 +237,13 @@ fn a_backup_notes_what_a_segment_had_that_it_lacks() {
     let bytes = fs::read(backup.path.join("BACKUP")).unwrap();
     assert_eq!(&bytes[..8], b"NVBK\x02\0\0\0");
     assert!(required(&backup.path).contains(RequiredFiles::GAPS));
+    assert_eq!(backup.contents.left_out_segments, 1);
     let checked = check_backup(&backup.path).unwrap();
     assert!(checked.is_intact(), "{:?}", checked.faults);
-    assert_eq!(checked.gaps, 1);
+    assert_eq!((checked.gaps, checked.segment_gaps), (1, 1));
 
     let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
-    assert_eq!(report.gaps, 1);
+    assert_eq!((report.gaps, report.segment_gaps), (1, 1));
     assert!(required(&places.restored()).contains(RequiredFiles::GAPS));
     let restored = setup.open(&places.restored());
     assert_eq!(restored.status().unusable_segments, 0);
@@ -260,12 +261,27 @@ fn a_backup_notes_what_a_segment_had_that_it_lacks() {
     assert!(!numbers.contains(&number), "{numbers:?}");
     assert_eq!(lacked(&restored), [(20, 23)]);
 
-    // A backup of it says so as well.
+    // A backup of it says so as well, but it left out no segment of its own: nothing could ever remove the note, so
+    // every later backup would count it.
     let again = restored.back_up(&places.backups(), Some("again")).unwrap();
-    assert_eq!(check_backup(&again.path).unwrap().gaps, 1);
+    assert_eq!(again.contents.left_out_segments, 0);
+    let checked = check_backup(&again.path).unwrap();
+    assert_eq!((checked.gaps, checked.segment_gaps), (1, 1));
     drop(restored);
     let restored = setup.open(&places.restored());
     assert_eq!(lacked(&restored), [(20, 23)]);
+
+    // A note of points that have all expired isn't copied, as damaged blocks that have don't count. Points expire by
+    // the newest one.
+    restored
+        .set_retention(key_selector("cpu"), "1d".parse().unwrap())
+        .unwrap();
+    write(&restored, "mem", [3 * DAY]);
+    let expired = restored
+        .back_up(&places.backups(), Some("expired"))
+        .unwrap();
+    assert!(!expired.contents.has_gaps());
+    assert_eq!(check_backup(&expired.path).unwrap().gaps, 0);
 }
 
 #[test]

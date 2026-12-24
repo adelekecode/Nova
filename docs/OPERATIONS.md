@@ -458,7 +458,7 @@ find "$backups" -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' -mtime +7 -exec r
 | Exit status | Meaning |
 | --- | --- |
 | 0 | The backup is complete and has no damage |
-| 3 | It is complete, and [something is damaged](#damage-in-a-backup) |
+| 3 | It is complete, and [something is damaged](#damage-in-a-backup), or it lacks points that the server couldn't read |
 | 1 | There is no backup, or the connection was lost. Then `BACKUP STATUS` shows how it ended |
 
 Backups that stop working are rarely noticed. So **alert on `nova_backup_last_success_timestamp_seconds`**, the time
@@ -529,9 +529,12 @@ works. The backup has the index intact, because the server has it in memory. **D
 checked this backup.** Then restore it.
 
 A file that the server can't read at all, not even from memory, can't be in a backup either. The backup has notes
-instead that say which series and times it held. `check-backup` and `restore` show how many notes there are, and queries
-of the restored database say which points they lack, as those of the server did. A replica that gets its copy from such
-a server says the same. Earlier versions of Nova refuse such a backup as one of a newer version.
+instead that say which series and times it held. `nova-cli` says how many segments the backup lacks, and exits with 3,
+as `/status` warns. **Keep your older backups** then too, since they may have these points. `check-backup` and
+`restore` show how many notes there are, and exit with 3 if any note says that whole segments or series are missing,
+also one that the database brought along from an earlier restore. Queries of the restored database say which points
+they lack, as those of the server did. A replica that gets its copy from such a server says the same. Earlier versions
+of Nova refuse such a backup as one of a newer version.
 
 If a backup was damaged later, it isn't restored, and nothing is written. The message names the files. Try another one.
 

@@ -109,7 +109,8 @@ enum Command {
     /// Read every byte of a backup, and say whether it can be restored.
     ///
     /// Nothing is changed, and no setting is needed. Exits with 0 if it can be restored, with 3 if it can and has
-    /// damaged blocks that were already in the database, and with 1 if it can't.
+    /// damaged blocks that were already in the database or lacks points that couldn't be read then, and with 1 if
+    /// it can't.
     CheckBackup {
         /// The directory with the backup, which has a file BACKUP.
         path: PathBuf,
@@ -118,7 +119,7 @@ enum Command {
     ///
     /// Give the same settings as to the server, above all --data-dir. The backup is checked first and stays as it
     /// is. Exits with 0 if it was restored, with 3 if it was and has damaged blocks that were already in the
-    /// database, and with 1 if it wasn't.
+    /// database or lacks points that couldn't be read then, and with 1 if it wasn't.
     Restore {
         /// The directory with the backup, which has a file BACKUP.
         path: PathBuf,
