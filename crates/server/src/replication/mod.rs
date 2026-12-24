@@ -1017,6 +1017,7 @@ impl Hub {
         }
     }
 
+    #[allow(clippy::unused_self, reason = "tests lower it on the hub")]
     fn newest_record(&self) -> u8 {
         #[cfg(test)]
         return self.newest_record.load(Ordering::Relaxed);
