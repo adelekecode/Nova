@@ -297,6 +297,7 @@ fn a_restored_database_knows_the_series_that_it_lacks() {
                 warn_free_bytes: Some(0),
                 min_free_bytes: Some(0),
             },
+            allow_damage: None,
         };
         restore(&backup.path, &restored, options).unwrap();
         let engine = setup.open(&restored);
