@@ -474,6 +474,10 @@ Nova has not had a release yet.
   got points since the last round are calculated from the points, also when a point comes late, and only the points of
   the source decide which period has ended, as in Redis. A replica still has old points in a rollup only once the
   primary has sent the values.
+- **Answers from the totals of a damaged block say that its points are missing.** `COUNT`, `MIN`, `MAX`, `SUM`, and
+  `AVG` over whole blocks come from totals that a segment keeps of each block, without reading it. Once a read had found
+  a block damaged, `RANGE` and a query of all points said that its points were missing, but these answers still counted
+  them. Now every command, with and without periods, `TS.INFO`, and PromQL say so, or refuse with `INCOMPLETE`.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also

@@ -782,6 +782,82 @@ fn the_longest_names_survive_a_restart_and_a_backup() {
     assert_eq!(questions.map(|question| client.send(&question)), before);
 }
 
+/// A block that a read found damaged counts on no path. Many answers come from the totals that a segment keeps of each
+/// block, without reading it, and they say that points are missing as those that read it do, with and without buckets.
+/// Before anything read the block, nobody can know.
+#[test]
+fn a_damaged_block_counts_on_no_path_once_a_read_found_it() {
+    const CPU: &str = "cpu{host=\"a\"}";
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    for timestamp in [10, 20, 30, 40] {
+        assert_eq!(client.send(&format!("WRITE {CPU} {timestamp} 2")), "OK");
+    }
+    // A backup moves the points to a segment first.
+    client.send("BACKUP START intact");
+    server.kill();
+    damage_first_block(&places.data().join("segments"));
+
+    let arguments = [
+        "--status-listen",
+        "127.0.0.1:0",
+        "--http-listen",
+        "127.0.0.1:0",
+        "--incomplete-answers",
+        "refuse",
+    ];
+    let mut server = ServerProcess::spawn_with(&places.data(), &arguments);
+    let http = server.wait_for_http_address();
+    let mut client = Client::open(server.wait_until_ready());
+    // Nothing has read the block, so the totals of its points stand.
+    assert_eq!(
+        client.send("QUERY cpu 0 100 COUNT"),
+        format!("SERIES 1 {CPU} 1 0 4")
+    );
+    let answer = client.send(&format!("RANGE {CPU} 0 100"));
+    assert!(answer.starts_with("ERR INCOMPLETE "), "{answer}");
+
+    let native = [
+        "QUERY cpu 0 100 COUNT",
+        "QUERY cpu 0 100 SUM",
+        "QUERY cpu 0 100 MIN",
+        "QUERY cpu 0 100 MAX",
+        "QUERY cpu 0 100 AVG",
+        "QUERY cpu 0 100 COUNT EVERY 1000",
+        "QUERY cpu 0 100 COUNT EVERY 5",
+        "QUERY cpu 0 100 COUNT COMBINED",
+        "QUERY cpu 0 100 LAST 1",
+    ];
+    for command in native {
+        let answer = client.send(command);
+        assert!(answer.starts_with("ERR INCOMPLETE "), "{command}: {answer}");
+    }
+    let mut redis_client = Client::open(client.0.get_ref().peer_addr().unwrap());
+    let redis = [
+        "TS.RANGE cpu{host=\"a\"} - + AGGREGATION count 1000",
+        "TS.RANGE cpu{host=\"a\"} - + AGGREGATION sum 1000",
+        "TS.RANGE cpu{host=\"a\"} - + AGGREGATION max 1000",
+        "TS.RANGE cpu{host=\"a\"} - + AGGREGATION count 5",
+        "TS.MRANGE - + AGGREGATION count 1000 FILTER host=a",
+        "TS.INFO cpu{host=\"a\"}",
+    ];
+    for command in redis {
+        let answer = ask_as_redis(&mut redis_client, command);
+        assert!(answer.starts_with("-INCOMPLETE "), "{command}: {answer}");
+    }
+    let paths = [
+        "/v1/query?q=cpu%200%20100%20COUNT",
+        "/prometheus/api/v1/query?query=count_over_time(cpu%5B1s%5D)&time=0.1",
+        "/prometheus/api/v1/query?query=sum_over_time(cpu%5B1s%5D)&time=0.1",
+        "/prometheus/api/v1/query_range?query=count_over_time(cpu%5B1s%5D)&start=0.1&end=0.2&step=0.1",
+    ];
+    for path in paths {
+        let answer = get_once(http, path);
+        assert!(!answer.starts_with("HTTP/1.1 200 "), "{path}: {answer}");
+        assert!(answer.contains("INCOMPLETE"), "{path}: {answer}");
+    }
+}
+
 fn get(address: SocketAddr, path: &str) -> String {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
