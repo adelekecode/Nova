@@ -94,7 +94,18 @@ impl UnpublishedFile {
         self.publish_noting(&mut false)
     }
 
-    /// Does the same, and sets `may_be_in_place` once the new file can be under its final name, which is from the
+    /// Gives the file its final name without waiting for the disk. After a loss of power, the file can be the one from
+    /// before, or have anything in it. Only for one that says whether it is intact, and that can be missing.
+    pub fn publish_without_sync(mut self) -> Result<(), StorageError> {
+        self.output
+            .flush()
+            .and_then(|()| on_disk(|| fs::rename(&self.temporary, &self.path)))
+            .map_err(|error| StorageError::io(&self.temporary, error))?;
+        self.renamed = true;
+        Ok(())
+    }
+
+    /// Does the same as [`UnpublishedFile::publish`], and sets `may_be_in_place` once the new file can be under its final name, which is from the
     /// moment the rename is tried. Nothing changes it before, also if this fails.
     pub fn publish_noting(mut self, may_be_in_place: &mut bool) -> Result<(), StorageError> {
         self.output
@@ -127,9 +138,14 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Durably gives a file a second name that is not in use yet and that nothing reads or deletes, and
 /// returns it. The file is copied only where the filesystem doesn't support that.
 pub fn keep_original(path: &Path) -> Result<PathBuf, StorageError> {
+    keep_as(path, "damaged")
+}
+
+/// Does the same as [`keep_original`], with another word at the end of the name.
+pub fn keep_as(path: &Path, word: &str) -> Result<PathBuf, StorageError> {
     let mut number = 1;
     loop {
-        let backup = with_suffix(path, &format!(".damaged-{number}"));
+        let backup = with_suffix(path, &format!(".{word}-{number}"));
         let is_used = backup
             .try_exists()
             .map_err(|error| StorageError::io(&backup, error))?;

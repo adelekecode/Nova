@@ -443,6 +443,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "TOO_MANY_CONNECTIONS",
             "USER_CONNECTION_LIMIT",
             "DISK_FULL",
+            "MEMORY_SHORT",
             "DELETION_LIMIT",
             "BACKUP_RUNNING",
             "BACKUP_DISK_FULL",
@@ -570,8 +571,9 @@ impl<'a> Session<'a> {
                 HeaderValue::from_static("Basic realm=\"nova\", charset=\"UTF-8\""),
             )),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-                let is_disk = matches!(refusal.code, "DISK_FULL" | "IO");
-                let seconds = if is_disk { "5" } else { "1" };
+                // These take a while to pass.
+                let is_slow = matches!(refusal.code, "DISK_FULL" | "IO" | "MEMORY_SHORT");
+                let seconds = if is_slow { "5" } else { "1" };
                 Some((header::RETRY_AFTER, HeaderValue::from_static(seconds)))
             }
             _ => None,

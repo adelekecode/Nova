@@ -590,13 +590,7 @@ impl Shared {
                 .map_or(timestamp, |newest| newest.min(timestamp)),
         );
         // As for damaged blocks, a note of points that have all expired doesn't count, and isn't needed anymore.
-        let lasts = |note: &Gap| {
-            note.block.is_some()
-                || note
-                    .series
-                    .as_ref()
-                    .is_none_or(|key| note.end >= cutoffs.of(key))
-        };
+        let lasts = |note: &Gap| note.block.is_some() || !cutoffs.include(note);
         let mut gaps: Vec<_> = self.gaps.notes().into_iter().filter(lasts).collect();
         // They keep their place in the database, but the backup can only have what can be read, and notes say what it
         // lacks. One whose file was deleted to make room has only points that expired.
@@ -778,9 +772,9 @@ fn on_backup_disk(error: StorageError) -> EngineError {
 }
 
 /// Returns notes about the points of a segment that can't be read: one for each of its series if the copy of its index
-/// says what they are, or else one for the whole segment. Nothing else that can be read says when its points were, so
-/// that note is for all time, as the server says while it has the segment.
-fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
+/// says what they are, or else one for the whole segment. That one is for all time if nothing says when its points were,
+/// as the server says while it has the segment.
+pub(crate) fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
     let note = |series, start, end, points| Gap {
         segment: segment.number,
         block: None,
@@ -793,7 +787,12 @@ fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
         summary: None,
     };
     let Some(index) = &segment.index else {
-        return vec![note(None, i64::MIN, i64::MAX, u64::MAX)];
+        let (start, end, points) = segment
+            .times
+            .map_or((i64::MIN, i64::MAX, u64::MAX), |times| {
+                (times.first, times.last, times.points)
+            });
+        return vec![note(None, start, end, points)];
     };
     let series = index.series().filter_map(|series| {
         let (mut start, mut end, mut points) = (i64::MAX, i64::MIN, 0_u64);

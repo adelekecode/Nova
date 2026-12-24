@@ -122,6 +122,9 @@ pub struct Busy {
     base: Instant,
     /// For each [`Waiter`], microseconds after `base`, plus 1, when its wait began. 0 while it doesn't wait.
     since: [AtomicU64; 5],
+    /// How long the longest wait lasted that [`Busy::waited`] reports by itself, in microseconds.
+    #[cfg(test)]
+    longest: AtomicU64,
 }
 
 /// Who waits. Each waits at most once at a time.
@@ -144,6 +147,8 @@ impl Default for Busy {
         Self {
             base: Instant::now(),
             since: Default::default(),
+            #[cfg(test)]
+            longest: AtomicU64::new(0),
         }
     }
 }
@@ -152,9 +157,7 @@ impl Busy {
     /// Notes that a wait for the disk begins. It ends when the result is dropped.
     pub fn wait(&self, waiter: Waiter) -> Waiting<'_> {
         self.begin(waiter);
-        Waiting {
-            since: &self.since[waiter as usize],
-        }
+        Waiting { busy: self, waiter }
     }
 
     /// Notes that a wait begins, which [`Busy::end`] ends.
@@ -166,7 +169,27 @@ impl Busy {
     }
 
     pub fn end(&self, waiter: Waiter) {
+        #[cfg(test)]
+        self.note_longest(waiter);
         self.since[waiter as usize].store(0, Ordering::Release);
+    }
+
+    /// Notes how long a wait lasted that ends now, if it is the longest. A wait for another thread counts only while
+    /// that thread waits for the disk, so it isn't noted.
+    #[cfg(test)]
+    fn note_longest(&self, waiter: Waiter) {
+        let since = self.since[waiter as usize].load(Ordering::Acquire);
+        if since != 0 && !matches!(waiter, Waiter::Blocked) {
+            let now = u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.longest
+                .fetch_max(now.saturating_sub(since - 1), Ordering::Relaxed);
+        }
+    }
+
+    /// Returns how long the longest wait lasted that [`Busy::waited`] reports by itself.
+    #[cfg(test)]
+    pub fn longest(&self) -> Duration {
+        Duration::from_micros(self.longest.load(Ordering::Relaxed))
     }
 
     /// Returns for how long the oldest wait that keeps writes waiting has lasted, and hasn't ended.
@@ -267,12 +290,13 @@ impl nova_storage::OperationWatch for BackgroundWatch {
 
 /// A wait for the disk, which ends when this is dropped.
 pub struct Waiting<'a> {
-    since: &'a AtomicU64,
+    busy: &'a Busy,
+    waiter: Waiter,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.since.store(0, Ordering::Release);
+        self.busy.end(self.waiter);
     }
 }
 

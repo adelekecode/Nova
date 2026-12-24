@@ -1,19 +1,23 @@
 //! What answers say about points of whole segments that can't be read, above all of series that only those had.
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use nova_query::{
     Aggregation, Cancellation, Execution, Function, Incomplete, Limits, Operation, Query,
     Selection, SystemClock, TimeRange,
 };
-use nova_storage::{Gap, GapFault, check_backup, store_gaps};
+use nova_storage::{Gap, GapFault, check_backup, load_gaps, store_gaps};
 use nova_types::{LabelFilter, SeriesKey};
 use tempfile::{TempDir, tempdir};
 
 use crate::{
     Description, DiskLimits, Engine, Hint, Reading, RestoreOptions, Rollup, RollupFunctions,
     SeriesFilter, restore,
-    retention::tests::{DAY, Setup, key, key_selector, read, wait_until, write},
+    retention::tests::{DAY, START, Setup, key, key_selector, let_it_run, read, wait_until, write},
 };
 
 const ALL: (i64, i64) = (i64::MIN, i64::MAX);
@@ -43,6 +47,11 @@ fn create(setup: &Setup) -> (TempDir, PathBuf) {
     write(&engine, "cpu", [20, 21, 22, 23]);
     wait_until("the second segment", || engine.disk_segment_count() == 2);
     (directory, segment.path().to_owned())
+}
+
+/// Removes the file with the times of all segments, which databases of earlier builds don't have.
+fn forget_times(directory: &Path) {
+    fs::remove_file(directory.join("segments/TIMES")).unwrap();
 }
 
 /// Cuts off the end of a file, where the index of a segment is.
@@ -123,8 +132,9 @@ fn missing(series: &str, (start, end): (i64, i64)) -> Vec<Lacked> {
     vec![(series.to_owned(), start, end, None)]
 }
 
-/// Neither the segment nor the copy of its index can be read at the start, whether they are damaged or gone. Nothing
-/// knows of `mem` then, and every way to ask for it says that something may be missing.
+/// Neither the segment nor the copy of its index can be read at the start, whether they are damaged or gone, and nothing
+/// says when its points were. Nothing knows of `mem` then, and every way to ask for it says that something may be
+/// missing.
 #[test]
 fn answers_lack_series_that_nobody_knows() {
     let series = r#"mem{host="a"}"#;
@@ -140,6 +150,7 @@ fn answers_lack_series_that_nobody_knows() {
             }
             (path, contents)
         });
+        forget_times(directory.path());
         let engine = setup.open(directory.path());
         let status = engine.status();
         let segments = (status.unusable_segments, status.missing_segments);
@@ -211,6 +222,47 @@ fn answers_lack_series_that_nobody_knows() {
     }
 }
 
+/// Nobody knows which series the segment had, but the file with the times of all segments says when its points were. Then
+/// only reads of that time say that something may be missing, also in a backup of the database.
+#[test]
+fn only_reads_of_the_time_of_a_segment_lack_something() {
+    let series = r#"mem{host="a"}"#;
+    let setup = setup();
+    let (directory, path) = create(&setup);
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(path.with_extension("index")).unwrap();
+    let engine = setup.open(directory.path());
+    let places = tempdir().unwrap();
+    let backup = engine.back_up(places.path(), None).unwrap();
+    let restored = places.path().join("restored");
+    let options = RestoreOptions {
+        keep_expired: true,
+        disk: DiskLimits {
+            warn_free_bytes: Some(0),
+            min_free_bytes: Some(0),
+        },
+        allow_damage: None,
+    };
+    restore(&backup.path, &restored, options).unwrap();
+    for engine in [engine, setup.open(&restored)] {
+        assert!(!engine.has_series(&key(series)));
+        for (metric, name) in [("mem", series), ("cpu", "cpu")] {
+            let within = |name: &str, start, end| vec![(name.to_owned(), start, end, Some(4))];
+            assert_eq!(lacked(&engine, metric, ALL), within(metric, 10, 13));
+            assert_eq!(range_lacks(&engine, name, (12, 90)), within(name, 12, 13));
+            for range in [(0, 9), (14, 90)] {
+                assert_eq!(lacked(&engine, metric, range), []);
+                assert_eq!(range_lacks(&engine, name, range), []);
+            }
+        }
+        assert!(engine.lacks_series(times((0, 10))));
+        assert!(!engine.lacks_series(times((14, 90))));
+        // It can't have had a later point than this one.
+        assert_eq!(latest_lacks(&engine, "cpu"), []);
+        assert_ne!(latest_lacks(&engine, series), []);
+    }
+}
+
 /// With the copy of the index, only what the segment had is missing, and it has its names.
 #[test]
 fn answers_name_the_series_of_a_segment_with_a_copy_of_its_index() {
@@ -258,6 +310,7 @@ fn expired_points_of_unknown_series_are_not_missing() {
     let (directory, path) = create(&setup);
     fs::remove_file(&path).unwrap();
     fs::remove_file(path.with_extension("index")).unwrap();
+    forget_times(directory.path());
     let engine = setup.open(directory.path());
     engine
         .set_retention(key_selector("mem"), "1d".parse().unwrap())
@@ -285,6 +338,7 @@ fn a_restored_database_knows_the_series_that_it_lacks() {
         fs::remove_file(&path).unwrap();
         if !has_copy {
             fs::remove_file(path.with_extension("index")).unwrap();
+            forget_times(directory.path());
         }
         let engine = setup.open(directory.path());
         let places = tempdir().unwrap();
@@ -324,18 +378,7 @@ fn only_reads_of_the_time_that_a_note_names_lack_something() {
     let setup = setup();
     let directory = tempdir().unwrap();
     drop(setup.open(directory.path()));
-    let note = Gap {
-        segment: 1_000_000,
-        block: None,
-        fault: GapFault::Unusable,
-        series: None,
-        start: 100,
-        end: 200,
-        points: 7,
-        noticed_ms: 0,
-        summary: None,
-    };
-    store_gaps(directory.path(), 1, &[note]).unwrap();
+    store_gaps(directory.path(), 1, &[note(None, (100, 200))]).unwrap();
     let engine = setup.open(directory.path());
     write(&engine, "cpu", [50, 150, 250]);
     let within = |series: &str, start, end| vec![(series.to_owned(), start, end, Some(7))];
@@ -400,5 +443,173 @@ fn the_destination_of_a_rule_lacks_what_its_source_does() {
     assert!(!lacks(&setup.open(directory.path())));
     fs::remove_file(&path).unwrap();
     fs::remove_file(path.with_extension("index")).unwrap();
+    forget_times(directory.path());
     assert!(lacks(&setup.open(directory.path())));
+}
+
+/// A note about points of a series, or of any series, from a segment that this database never got.
+fn note(series: Option<&str>, (start, end): (i64, i64)) -> Gap {
+    Gap {
+        segment: 1_000_000,
+        block: None,
+        fault: GapFault::Unusable,
+        series: series.map(key),
+        start,
+        end,
+        points: 7,
+        noticed_ms: 0,
+        summary: None,
+    }
+}
+
+/// Returns the notes that a database has on disk: which series they are about, and when.
+fn stored(directory: &Path) -> Vec<(Option<String>, i64, i64)> {
+    let (_, notes) = load_gaps(directory).unwrap();
+    let notes = notes.into_iter().map(|note| {
+        let series = note.series.map(|series| series.to_string());
+        (series, note.start, note.end)
+    });
+    notes.collect()
+}
+
+/// A note ends once all of its points would have expired, for every series that it can be about. One that doesn't say
+/// when its points were stays.
+#[test]
+fn notes_end_once_their_points_would_have_expired() {
+    let setup = Setup::default();
+    let directory = tempdir().unwrap();
+    drop(setup.open(directory.path()));
+    let notes = [
+        note(Some("mem"), (100, 200)),
+        note(None, (100, 300)),
+        note(None, ALL),
+    ];
+    store_gaps(directory.path(), 1, &notes).unwrap();
+    let engine = setup.open(directory.path());
+    engine
+        .set_retention(key_selector("disk"), "30d".parse().unwrap())
+        .unwrap();
+    assert!(engine.has_series(&key("mem")));
+
+    // The limit of `mem` is a day, but the second note can be about `disk` too.
+    write(&engine, "cpu", [10 * DAY]);
+    let left = [(None, 100, 300), (None, i64::MIN, i64::MAX)];
+    wait_until("the first note to end", || stored(directory.path()) == left);
+    wait_until("its series to go", || !engine.has_series(&key("mem")));
+    let_it_run(&engine);
+    assert_eq!(stored(directory.path()), left);
+    assert_eq!(engine.status().gaps, 2);
+
+    write(&engine, "cpu", [40 * DAY]);
+    let left = [(None, i64::MIN, i64::MAX)];
+    wait_until("the second note to end", || {
+        stored(directory.path()) == left
+    });
+    let_it_run(&engine);
+    assert_eq!(engine.status().gaps, 1);
+    assert!(engine.lacks_series(times((40 * DAY, 41 * DAY))));
+    drop(engine);
+    let engine = setup.open(directory.path());
+    let_it_run(&engine);
+    assert_eq!(stored(directory.path()), left);
+    assert_eq!(engine.status().gaps, 1);
+}
+
+/// Nobody misses points that were deleted. A note learns of each deletion before that is forgotten, so several of them
+/// can end it together, also with a restart in between.
+#[test]
+fn notes_end_once_all_of_their_time_was_deleted() {
+    let setup = setup();
+    let directory = tempdir().unwrap();
+    drop(setup.open(directory.path()));
+    let series = r#"mem{host="a"}"#;
+    let notes = [note(Some(series), (100, 200)), note(None, (100, 200))];
+    store_gaps(directory.path(), 1, &notes).unwrap();
+    let left = |start, end| vec![(Some(series.to_owned()), start, end), (None, 100, 200)];
+    // Its points are on disk, so that nothing but the note could still need the deletion.
+    let forget = |engine: &Engine, time| {
+        write(engine, "cpu", [time, time + 1, time + 2, time + 3]);
+        wait_until("the deletion to be forgotten", || {
+            engine.shared.deletions().is_empty()
+        });
+    };
+    let engine = setup.open(directory.path());
+    // One in the middle, and one of another series, change nothing.
+    engine.delete_series(key(series), 150, 160).unwrap();
+    engine
+        .delete_series(key(r#"mem{host="b"}"#), 0, 500)
+        .unwrap();
+    forget(&engine, 1000);
+    assert_eq!(stored(directory.path()), left(100, 200));
+    engine.delete_series(key(series), 0, 149).unwrap();
+    forget(&engine, 2000);
+    assert_eq!(stored(directory.path()), left(150, 200));
+    assert_eq!(
+        range_lacks(&engine, series, (0, 120)),
+        vec![(series.to_owned(), 100, 120, Some(7))],
+        "from the other note"
+    );
+    drop(engine);
+
+    let engine = setup.open(directory.path());
+    assert!(engine.has_series(&key(series)));
+    engine
+        .delete_matching(key_selector("mem"), 150, 1000)
+        .unwrap();
+    forget(&engine, 3000);
+    assert_eq!(stored(directory.path()), [(None, 100, 200)]);
+    assert!(!engine.has_series(&key(series)));
+    assert_eq!(engine.status().gaps, 1);
+}
+
+/// A deletion isn't forgotten while the notes can't be stored that have to learn of it.
+#[test]
+fn a_note_that_cant_be_stored_ends_later() {
+    let setup = setup();
+    let directory = tempdir().unwrap();
+    drop(setup.open(directory.path()));
+    store_gaps(directory.path(), 1, &[note(Some("mem"), (100, 200))]).unwrap();
+    let engine = setup.open(directory.path());
+    let path = directory.path().join("GAPS");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir_all(path.join("in the way")).unwrap();
+    engine.delete_series(key("mem"), 0, 500).unwrap();
+    write(&engine, "cpu", [1, 2, 3, 4]);
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+    let_it_run(&engine);
+    assert!(!engine.shared.deletions().is_empty());
+    assert_eq!(engine.status().gaps, 1);
+    fs::remove_dir_all(&path).unwrap();
+    wait_until("the deletion to be forgotten", || {
+        engine.shared.deletions().is_empty()
+    });
+    assert_eq!(engine.status().gaps, 0);
+    assert_eq!(stored(directory.path()), []);
+}
+
+/// The index keeps a series that only a note names, or a query by metric would no longer say what is missing.
+#[test]
+fn a_series_stays_known_while_a_note_names_it() {
+    let setup = Setup::default();
+    // Reads leave out what has expired by the clock.
+    setup.clock.jump(9 * DAY + 10 - START);
+    let directory = tempdir().unwrap();
+    drop(setup.open(directory.path()));
+    let lost = (9 * DAY, 9 * DAY + 5);
+    store_gaps(directory.path(), 1, &[note(Some("mem"), lost)]).unwrap();
+    let engine = setup.open(directory.path());
+    write(&engine, "mem", [DAY, DAY + 1, DAY + 2, DAY + 3]);
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+    write(&engine, "cpu", [9 * DAY + 10]);
+    wait_until("its points to expire", || engine.disk_segment_count() == 0);
+    let_it_run(&engine);
+    assert!(engine.has_series(&key("mem")));
+    let expected = vec![("mem".to_owned(), lost.0, lost.1, Some(7))];
+    assert_eq!(lacked(&engine, "mem", ALL), expected);
+
+    setup.clock.advance(11 * DAY);
+    write(&engine, "cpu", [20 * DAY]);
+    wait_until("the note to end", || stored(directory.path()).is_empty());
+    wait_until("its series to go", || !engine.has_series(&key("mem")));
+    assert_eq!(lacked(&engine, "mem", ALL), []);
 }

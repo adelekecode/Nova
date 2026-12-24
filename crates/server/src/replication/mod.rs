@@ -136,14 +136,7 @@ pub fn prepare(
     settings: &ReplicationSettings,
 ) -> anyhow::Result<Option<Prepared>> {
     let path = directory.join(STATE_FILE_NAME);
-    let stored = match fs::read(&path) {
-        Ok(bytes) => Some(
-            ReplicationState::decode(&bytes)
-                .with_context(|| format!("{} is damaged", path.display()))?,
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
-    };
+    let stored = read_state(&path)?;
     let witness = settings.failover.witness;
     let mut state = match stored {
         Some(state) if (state.role == Role::Witness) != witness => {
@@ -236,6 +229,31 @@ pub fn prepare(
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
     }))
+}
+
+/// Returns the address of the primary that a data directory follows, or `None` if it isn't one of a replica. Nothing is
+/// changed.
+///
+/// # Errors
+///
+/// Returns an error if the file `REPLICATION` is damaged or can't be read.
+pub fn primary_of(directory: &Path) -> anyhow::Result<Option<String>> {
+    let state = read_state(&directory.join(STATE_FILE_NAME))?;
+    let replica = state.filter(|state| state.role == Role::Replica);
+    Ok(replica.map(|state| state.address))
+}
+
+fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let state = ReplicationState::decode(&bytes);
+            Ok(Some(state.with_context(|| {
+                format!("{} is damaged", path.display())
+            })?))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context(format!("failed to read {}", path.display())),
+    }
 }
 
 /// Replication is off, which failover needs.

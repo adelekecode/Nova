@@ -1,7 +1,7 @@
 //! Writes the directory of a backup, which has its name only once everything in it is complete and durable.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io, mem,
     path::{Path, PathBuf},
@@ -19,6 +19,7 @@ use crate::{
     gaps,
     manifest::{self, Manifest, RequiredFiles},
     needs, rules, store, store_deletions, store_gaps, store_no_descriptions, store_rules,
+    times::{self, SegmentTimes, Times},
 };
 
 /// Ends the name of a directory that is not a complete backup.
@@ -57,6 +58,7 @@ pub struct BackupWriter {
     partial: PathBuf,
     files: Vec<BackupEntry>,
     points: u64,
+    times: BTreeMap<u64, SegmentTimes>,
     left_out_segments: u64,
     descriptions: Option<DescriptionFile>,
     leftovers: Vec<PathBuf>,
@@ -100,6 +102,7 @@ impl BackupWriter {
             partial,
             files: Vec::new(),
             points: 0,
+            times: BTreeMap::new(),
             left_out_segments: 0,
             descriptions: None,
             leftovers,
@@ -136,6 +139,8 @@ impl BackupWriter {
         if let Some(copied) = &copied {
             self.files.push(copied.entry.clone());
             self.points += segment.points();
+            let number = store::segment_number(segment);
+            self.times.extend(number.zip(SegmentTimes::of(segment)));
         }
         Ok(copied)
     }
@@ -260,6 +265,17 @@ impl BackupWriter {
             rollups: state.rollups,
         };
         let segments = self.partial.join(SEGMENTS_DIRECTORY);
+        // Not in the list of files, like the note of the version. A backup is intact without it.
+        let times = Times {
+            generation: manifest.generation,
+            next_number: manifest
+                .segments
+                .iter()
+                .max()
+                .map_or(0, |number| number.saturating_add(1)),
+            segments: mem::take(&mut self.times),
+        };
+        times.store_durably(&segments)?;
         manifest.store(&segments)?;
         without_second(&segments.join(manifest::FILE_NAME))?;
         self.list(BackupFile::Manifest)?;
@@ -381,6 +397,8 @@ fn remove_partial(partial: &Path) -> io::Result<bool> {
                 rules::FILE_NAME,
                 deletions::FILE_NAME,
                 descriptions::FILE_NAME,
+                gaps::FILE_NAME,
+                needs::FILE_NAME,
             ];
             name == backup::FILE_NAME || others.contains(&name)
         })? {
@@ -393,7 +411,9 @@ fn remove_partial(partial: &Path) -> io::Result<bool> {
         for entry in fs::read_dir(&segments)? {
             let entry = entry?;
             let is_ours = |name: &str| {
-                name == manifest::FILE_NAME || store::parse_segment_name(name).is_some()
+                name == manifest::FILE_NAME
+                    || name == times::FILE_NAME
+                    || store::parse_segment_name(name).is_some()
             };
             if !is_file_of(&entry, is_ours)? {
                 return Ok(false);

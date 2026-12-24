@@ -36,7 +36,7 @@ groups:
       - alert: NovaRefusesNewSeries
         expr: >-
           sum by (instance, code) (increase(nova_errors_total{command=~"write|batch|http_write",
-          code=~"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT"}[10m])) > 0
+          code=~"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT|MEMORY_SHORT"}[10m])) > 0
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.instance }} refuses writes with new series: {{ $labels.code }}."

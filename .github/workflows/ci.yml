@@ -465,12 +465,15 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - run: cargo llvm-cov --workspace --all-features --no-fail-fast --lcov --output-path lcov.info
+      # Some tests kill a server, which can be while it writes what it ran, so a file that can't be read is left out.
+      # That can only lower the figures below.
+      - run: >-
+          cargo llvm-cov --failure-mode all --workspace --all-features --no-fail-fast --lcov --output-path lcov.info
       - name: Summarize
         run: |
           {
             echo '```text'
-            cargo llvm-cov report --summary-only
+            cargo llvm-cov report --failure-mode all --summary-only
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

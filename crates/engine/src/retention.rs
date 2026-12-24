@@ -8,7 +8,7 @@ use std::{
 };
 
 use nova_index::Matcher;
-use nova_storage::{Segment, StoredRule, StoredRules, load_rules};
+use nova_storage::{Gap, Segment, StoredRule, StoredRules, load_rules};
 use nova_types::{LabelSet, MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
 
 use crate::{
@@ -152,6 +152,15 @@ impl Rules {
     fn shortest(&self) -> Retention {
         let own = self.shortest.min(self.descriptions.shortest());
         own.min(self.rollups.shortest())
+    }
+
+    /// Returns the longest limit that any series can have.
+    fn longest(&self) -> Retention {
+        let rules = self.by_metric.values().flatten();
+        let own = rules.map(|(_, retention)| *retention).max();
+        let other = self.descriptions.longest().max(self.rollups.longest());
+        own.max(other)
+            .map_or(self.default, |limit| limit.max(self.default))
     }
 
     /// Returns the rules in a fixed order.
@@ -388,6 +397,17 @@ impl Cutoffs {
             return i64::MIN;
         }
         self.of(&SeriesKey::new(metric.clone(), LabelSet::default()))
+    }
+
+    /// Returns a timestamp before which every point of every series has expired, whatever the series is.
+    pub fn earliest(&self) -> i64 {
+        self.rules.longest().cutoff(self.now)
+    }
+
+    /// Returns whether every point that a note is about has expired, of whatever series it can be.
+    pub fn include(&self, note: &Gap) -> bool {
+        let key = note.series.as_ref();
+        note.end < key.map_or_else(|| self.earliest(), |key| self.of(key))
     }
 
     /// Returns a timestamp from which no point of any series has expired. Nothing from then on is ever removed.

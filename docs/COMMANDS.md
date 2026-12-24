@@ -93,8 +93,8 @@ SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 
 **A metric without labels there can stand for series that Nova doesn't know.** If a segment is damaged so badly that
 nothing says which series it had, any answer about a metric may lack some of them. Usually nothing says when its points
 were either, so every query of points says so, whatever its range, until the segment can be read again. After a backup
-that lacks such a segment was restored, the notes in it can name the time. Then only queries of that time say so. For a
-query of `cpu.usage{region="oslo"}`:
+that lacks such a segment was restored, the notes in it can name the time. Then only queries of that time say so, until
+the points would have expired. For a query of `cpu.usage{region="oslo"}`:
 
 ```text
 SERIES 0 INCOMPLETE 1 cpu.usage -9223372036854775808 9223372036854775807 -
@@ -531,8 +531,9 @@ The primary confirms a write before any replica has it, as Redis does. So what a
   other connections.
 - **A replica shows it a little later,** once the change has reached it and is stored. How long that takes depends on
   the network and the load. `REPLICA`, `/status`, and the metrics `nova_replica_lag_changes` and
-  `nova_replica_lag_seconds` say how far behind a replica is. Until it has the change, a read on the replica answers
-  without it, and doesn't say so.
+  `nova_replica_lag_seconds` say how far behind a replica is. If the link stalls, only the primary knows the number of
+  changes, but the distance in seconds grows on both. Until it has the change, a read on the replica answers without
+  it, and doesn't say so.
 - **A replica shows changes in the order in which the primary made them.** Once it shows a write, it also shows every
   change that the primary made before it.
 - **A replica without its primary still answers reads,** from what it has, however old that gets. `REPLICA` then says
@@ -824,7 +825,8 @@ identifier that a client can match on without parsing the human-readable message
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_EXISTS` | A series that should be created exists already |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
-| `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points, or memory is [short on the machine](OPERATIONS.md#when-memory-gets-short); nothing was written |
+| `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points; nothing was written |
+| `MEMORY_SHORT` | The write would create a series, and memory is [short on the machine](OPERATIONS.md#when-memory-gets-short); nothing was written. This passes by itself, so the same write works later. Writes to existing series work all the time |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `NO_BACKUP_DIRECTORY` | The server has no [`backup_dir`](OPERATIONS.md#backups), so there are no backups |
 | `INVALID_INPUT` | A [backup](#backups) can't have this name |

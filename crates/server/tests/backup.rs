@@ -383,6 +383,8 @@ fn answers_lack_series_of_a_segment_that_is_damaged_at_the_start() {
         let contents = fs::read(&path).unwrap();
         fs::write(&path, &contents[..contents.len() / 2]).unwrap();
     }
+    // Earlier builds don't write down when the points of each segment were, which would narrow down what is missing.
+    fs::remove_file(places.data().join("segments/TIMES")).unwrap();
 
     let serve = |incomplete_answers: &str| {
         let arguments = [
