@@ -8,6 +8,13 @@ Nova has not had a release yet.
 
 ### Added
 
+- **Restore to a moment: `nova-server restore <backup> --logs <old data directory> --until <time>`.** With
+  `log_archive_max_bytes`, the server keeps its logs in `kept-logs/` after their points are in segments, up to that many
+  bytes. A restore then carries out every change after the backup, as a replica would, up to the moment, a place that a
+  restore printed (`--until-position`), or the end of the logs. It refuses, and writes nothing, if a log is missing,
+  damaged or of another history, and names the last moment that it can reach. It says between which marks it stopped,
+  and the place in front of the last mark before the moment, which has nothing from after it. The restored database
+  begins a history of its own. [Restoring to a chosen moment](docs/OPERATIONS.md#restoring-to-a-chosen-moment)
 - **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
   stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
   closed to make room for another, and how often an answer found no room or was given up, for all clients and for
@@ -297,6 +304,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Kept logs go before the disk reaches the limit for writes.** Once free space is below halfway from
+  `warn_free_disk_bytes` to `min_free_disk_bytes`, the server deletes the oldest logs in `kept-logs/` until it is back
+  there, also those kept for replicas on a server without an archive. Before, they went only when writes were about to
+  be refused. A replica that was away for long may then need a new copy sooner.
 - **A write that would create a series while the machine is short of memory gets `MEMORY_SHORT`**, and over HTTP the
   status 503 instead of 422, because the same write works once there is memory again. Before, it got
   `SERIES_MEMORY_LIMIT`, which now only says that the series there are fill `max_memory_bytes`. Points of existing series

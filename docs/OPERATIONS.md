@@ -735,10 +735,18 @@ Someone deleted `cpu.usage` on 14 December at about 14:00, and the nightly backu
    Stopped at      12:81234, which --until-position 12:81234 reaches again
    Between marks   2026-12-14 13:59:11 UTC and 2026-12-14 13:59:12 UTC, 1000 ms apart. Writes between them may be from
                    either side of the moment
+   To be sure      that nothing after 2026-12-14 13:59:11 UTC is in it, restore with --until-position 12:80770, in front
+                   of that mark
    ```
 
    The restore carries out every change after the backup, in order, as a replica would: writes, and also deletions and
    changed limits. That takes about as long as a replica that catches up.
+
+   **Compare the second time of "Between marks" with the time of the mistake.** The restore has every write up to the
+   first mark after the moment, so if that time is later than the mistake, the mistake may be in it: with marks at
+   13:59:11 and 13:59:14 on a slow disk, `--until 13:59:11` brings back the `DELETE` of 13:59:12. Then restore again into
+   an empty directory, with the `--until-position` of the line "To be sure", or with a moment at or before the first of
+   the two times.
 
 4. **Check it, then start the server there.** Queries show `cpu.usage` as it was. Writes after the moment are missing: everything after
    13:59:11 isn't in the restored database. To keep them, [export](COMMANDS.md#import-and-export) them from the old
@@ -762,9 +770,12 @@ can be further apart, and so are the places where a restore can stop. That is wh
   restore then says when the last write was.
 - **`--until-position LOG:BYTE`** stops at an exact place that an earlier restore printed, such as to restore once more
   to the same place.
-- **If the clock went back or jumped,** the first mark later than the moment still ends it, so it never restores more
-  than you asked for, but it may restore less. The restore warns when marks after the place where it stopped went back
-  or jumped by more than a minute.
+- **What it restores reaches up to the first mark after the moment,** so it can have writes from a little after it, as
+  far as the distance of the marks. The line "To be sure" names the place in front of the last mark before the moment:
+  `--until-position` there has nothing from after it.
+- **If the clock went back or jumped,** the first mark later than the moment still ends it, but that can be well before
+  the moment, so it may restore less. The restore warns when marks after the place where it stopped went back or jumped
+  by more than a minute.
 
 It refuses, and writes nothing, if the backup was made without the archive, if a log that it needs was deleted to make
 room or belongs to another database, or if a log is damaged before the moment. The message names the last moment that

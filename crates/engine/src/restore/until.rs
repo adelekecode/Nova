@@ -4,7 +4,11 @@
 //! where the restore stops. Deletions, limits, rollups and created series are commands in the logs, so they come back
 //! in their order.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{File, OpenOptions, TryLockError},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use nova_storage::{
     Change, LogPosition, Moment, MomentsEnd, WalError,
@@ -47,6 +51,9 @@ pub struct Stopped {
     /// there are.
     pub mark_before: Option<i64>,
     pub mark_after: Option<i64>,
+    /// The log and the byte in front of the last mark before the place where it stopped. A restore that stops there
+    /// has nothing that was written after that mark's time.
+    pub mark_before_at: Option<(u64, u64)>,
     /// Whether it stopped at the end of the live log of the old directory, which was intact.
     pub is_end: bool,
     /// Whether it stopped at the chosen moment or place, and not at the end of the logs.
@@ -54,6 +61,8 @@ pub struct Stopped {
     /// Marks after the place where it stopped, in the same log, that went back or jumped by more than a minute: the
     /// times before and after.
     pub jumps: Vec<(i64, i64)>,
+    /// Whether the old data directory couldn't be written, and was read without a lock.
+    pub is_unlocked: bool,
 }
 
 /// A log to copy, and where it ends.
@@ -88,10 +97,13 @@ pub(super) fn plan(
     if !old.is_dir() {
         return refuse(format!("{} isn't a data directory", old.display()));
     }
-    let _lock = crate::lock_data_directory(old)?;
+    let lock = lock_old(old)?;
     let live = logs::list(old).map_err(WalError::from)?.last().copied();
     let mut parts = Vec::new();
-    let mut stopped = Stopped::default();
+    let mut stopped = Stopped {
+        is_unlocked: lock.is_none(),
+        ..Stopped::default()
+    };
     let mut expected = start.position;
     let mut is_stopped = false;
     let mut number = first_log;
@@ -117,8 +129,15 @@ pub(super) fn plan(
         };
         // A log that doesn't fit adds nothing to the moment that a refusal names.
         let before = stopped.clone();
-        let (mut read, end) =
-            read_log(&path, number, options.until, &mut stopped, &mut is_stopped)?;
+        let (mut read, end) = read_log(&path, number, options.until, &mut stopped, &mut is_stopped)
+            .map_err(|error| {
+                // Such as one of an earlier version, without positions.
+                refusal(format!(
+                    "{} can't be read: {error}. {}",
+                    path.display(),
+                    last_moment(&before, backup_ms)
+                ))
+            })?;
         // The first frame says where the log begins, and it must be where the logs before it end.
         let at = read.position.filter(|at| at.stream == start.stream);
         let Some(at) = at else {
@@ -182,7 +201,7 @@ fn read_log(
     until: Until,
     stopped: &mut Stopped,
     is_stopped: &mut bool,
-) -> Result<(Read, MomentsEnd), EngineError> {
+) -> Result<(Read, MomentsEnd), WalError> {
     let mut read = Read::default();
     let mut last_mark = stopped.mark_before;
     let end = read_moments(path, |before, moment| {
@@ -213,14 +232,49 @@ fn read_log(
                     stopped.mark_after.get_or_insert(time);
                 } else {
                     stopped.mark_before = Some(time);
+                    stopped.mark_before_at = Some((number, before));
                 }
                 last_mark = Some(time);
             }
         }
         true
-    })
-    .map_err(|error| refusal(format!("{} can't be read: {error}", path.display())))?;
+    })?;
     Ok((read, end))
+}
+
+/// Locks the old data directory, so that no server starts there while the restore reads it, and the restore doesn't
+/// start while one runs. It is never changed, but for a lock file that is created if it can be. A copy that can't be
+/// written, such as a mounted snapshot, has no server either: it is read without a lock.
+fn lock_old(old: &Path) -> Result<Option<File>, EngineError> {
+    super::refuse_unusable(old)?;
+    let this = nova_storage::needs::Version::this();
+    nova_storage::needs::check(old, this).map_err(EngineError::NeedsNewerVersion)?;
+    let path = old.join(crate::LOCK_FILE_NAME);
+    let opened = match OpenOptions::new().read(true).open(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path),
+        opened => opened,
+    };
+    let file = match opened {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(WalError::from(error).into()),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Err(EngineError::DataDirectoryLocked(old.to_path_buf())),
+        Err(TryLockError::Error(error)) => Err(WalError::from(error).into()),
+    }
 }
 
 /// Refuses a moment before the backup or in the future.
@@ -679,6 +733,116 @@ mod tests {
             // And it stays so.
             drop(Engine::open(&restored).unwrap());
             assert_eq!(stored(&restored), expected, "{name}");
+        }
+    }
+
+    /// Marks far apart, with a deletion after the moment between them. The restore to the moment has the deletion, and
+    /// the place of the mark before, which the restore prints, leaves it out.
+    #[test]
+    fn the_place_of_the_mark_before_leaves_out_what_came_after_the_moment() {
+        let (old, backups, places) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        // No mark while nothing is written.
+        let hook = crate::Hook {
+            mark_period: Some(Duration::from_secs(3600)),
+            ..crate::Hook::default()
+        };
+        let engine = Engine::open_with_hook(old.path(), engine_options(7), hook).unwrap();
+        write(&engine, 1..=3);
+        let backup = engine.back_up(backups.path(), Some("a")).unwrap().path;
+        write(&engine, 4..=4);
+        // The old log ends with a mark, and the first change of the new one has none in front of it.
+        engine.move_logs_to_segments().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let moment = system_time();
+        thread::sleep(Duration::from_millis(20));
+        engine.delete_series("cpu".parse().unwrap(), 1, 5).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        write(&engine, 5..=5);
+        drop(engine);
+
+        let logs = |until| RestoreLogs {
+            directory: old.path().to_owned(),
+            until,
+        };
+        let options = RestoreOptions::default();
+        let restored = places.path().join("moment");
+        let stopped = restore_with_logs(&backup, &restored, options, &logs(Until::Time(moment)))
+            .unwrap()
+            .logs
+            .unwrap();
+        assert!(timestamps(&restored).is_empty(), "the deletion is in it");
+        let (before, after) = (stopped.mark_before.unwrap(), stopped.mark_after.unwrap());
+        assert!(
+            before <= moment && after > moment && after - before >= 40,
+            "{stopped:?}"
+        );
+
+        let (log, byte) = stopped.mark_before_at.unwrap();
+        assert_ne!((log, byte), (stopped.log, stopped.byte));
+        let restored = places.path().join("sure");
+        let until = Until::Position { log, byte };
+        let stopped = restore_with_logs(&backup, &restored, options, &logs(until))
+            .unwrap()
+            .logs
+            .unwrap();
+        assert_eq!(timestamps(&restored), [1, 2, 3, 4]);
+        assert!(
+            stopped.mark_before.is_none_or(|time| time <= moment),
+            "{stopped:?}"
+        );
+    }
+
+    /// An old data directory that can't be written is read as it is: with its lock file, locked, and without one, such
+    /// as a copy of only the logs, without a lock. Nothing in it changes.
+    #[test]
+    fn an_old_directory_that_cant_be_written_is_read_as_it_is() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let (old, backups, places) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        old_database(old.path(), backups.path());
+        let backup = backups.path().join("a");
+        let kept = crate::logs::KEPT_DIRECTORY_NAME;
+        // Only the logs, archived and live, as rsync would copy them.
+        let copy = places.path().join("copy");
+        fs::create_dir_all(copy.join(kept)).unwrap();
+        for entry in fs::read_dir(old.path().join(kept)).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, copy.join(kept).join(path.file_name().unwrap())).unwrap();
+        }
+        for entry in fs::read_dir(old.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "wal") {
+                fs::copy(&path, copy.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let set_mode = |directory: &Path, mode| {
+            for path in [directory.join(kept), directory.to_owned()] {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let listed = |directory: &Path| {
+            let mut names: Vec<_> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        for (directory, is_unlocked) in [(old.path().to_owned(), false), (copy, true)] {
+            set_mode(&directory, 0o555);
+            let before = listed(&directory);
+            let restored = places.path().join(format!("restored-{is_unlocked}"));
+            let logs = RestoreLogs {
+                directory: directory.clone(),
+                until: Until::End,
+            };
+            let result = restore_with_logs(&backup, &restored, RestoreOptions::default(), &logs);
+            let after = listed(&directory);
+            set_mode(&directory, 0o755);
+            let stopped = result.unwrap().logs.unwrap();
+            assert_eq!(stopped.is_unlocked, is_unlocked);
+            assert_eq!(after, before);
+            assert_eq!(timestamps(&restored), [6, 7]);
         }
     }
 }

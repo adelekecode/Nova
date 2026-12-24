@@ -130,6 +130,12 @@ fn lost(report: &RestoreReport) -> Vec<String> {
 
 /// Says where a restore with logs stopped, so that another one can stop at the same place.
 fn print_stopped(stopped: &Stopped) {
+    if stopped.is_unlocked {
+        println!(
+            "Not locked      the old data directory can't be written, so it was read without its lock. No server may \
+             run there"
+        );
+    }
     println!(
         "Carried out     {} from the logs, as a replica would",
         counted(stopped.changes, "change")
@@ -163,6 +169,15 @@ fn print_stopped(stopped: &Stopped) {
             UtcTime::from_millis(after)
         ),
         _ => {}
+    }
+    if let (Some(before), Some((log, byte))) = (stopped.mark_before, stopped.mark_before_at)
+        && (log, byte) != (stopped.log, stopped.byte)
+    {
+        println!(
+            "To be sure      that nothing after {} is in it, restore with --until-position {log}:{byte}, in front of \
+             that mark",
+            UtcTime::from_millis(before)
+        );
     }
     for (before, after) in &stopped.jumps {
         println!(
