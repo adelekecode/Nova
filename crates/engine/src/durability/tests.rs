@@ -1252,3 +1252,40 @@ fn writes_confirmed_after_a_failed_write_stay_when_the_mark_for_the_log_before_i
         assert_eq!(timestamps(&engine), [0, 2]);
     }
 }
+
+/// A write that is confirmed as durable right after a switch, before the background made the log before durable, waits
+/// for that: the mark that says so comes before it in the new log. Otherwise a loss of power could take the end of the
+/// log before, and a start would remove the new log with the confirmed write.
+#[test]
+fn no_write_is_confirmed_in_a_new_log_before_the_mark_for_the_log_before() {
+    for durability in [Durability::Group, Durability::Fast] {
+        let directory = tempdir().unwrap();
+        let (fail, _) = failing_hook();
+        let options = options(durability, 100, NEVER);
+        let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+        write(&engine, 0).unwrap();
+        engine
+            .shared
+            .try_replace_log(&mut engine.shared.lock_log())
+            .unwrap();
+        let path = engine.wal_path();
+        let before_write = fs::metadata(&path).unwrap().len();
+        write(&engine, 1).unwrap();
+        if durability == Durability::Fast {
+            engine.flush().unwrap();
+        }
+        assert!(engine.shared.lock_log().previous.is_none(), "{durability}");
+        let report = inspect(&path, LogEnd::Open, UnclearStart::Refuse).unwrap();
+        let mark = report
+            .marks
+            .iter()
+            .find(|(_, mark)| mark.previous.is_some_and(|previous| previous.number == 0));
+        let (offset, _) = mark.unwrap_or_else(|| panic!("{durability}: no mark"));
+        // With group, the write waited for the mark, which came right before it. With fast, the write wasn't confirmed
+        // until the flush, which added the mark before it synchronized the new log.
+        if durability == Durability::Group {
+            assert_eq!(*offset, before_write);
+        }
+        drop(engine);
+    }
+}

@@ -165,6 +165,11 @@ pub fn total_bytes(directory: &Path) -> io::Result<u64> {
 /// # Errors
 ///
 /// Returns an error if the directory can't be read.
+/// How often a start removed a newer log after a torn one, so that tests can tell that they got that far.
+#[cfg(test)]
+pub static REMOVED_NEWER_LOGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Settles what a switch to a new log left, before a start reads the logs (RFC 0012). A new log takes writes before
 /// the one before is durable through its end, and gets a mark once it is. Only the last log with writes can lack that
 /// mark, since a switch to the next one waits for it.
@@ -233,6 +238,8 @@ pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Option<Previous
                 fs::remove_file(path(directory, number)).map_err(WalError::from)?;
             }
             sync::directory(directory).map_err(WalError::from)?;
+            #[cfg(test)]
+            REMOVED_NEWER_LOGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(None)
         }
     }

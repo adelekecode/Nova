@@ -707,6 +707,8 @@ fn at_one_moment<T>(mut look: impl FnMut() -> io::Result<T>) -> T {
 #[derive(Clone, Debug)]
 enum Step {
     Write(Vec<(&'static str, i64, f64)>),
+    /// Starts a new log, and writes to it at once, before the log before is durable through its end.
+    SwitchThenWrite(Vec<(&'static str, i64, f64)>),
     /// Creates a series with a label.
     Describe(&'static str, &'static str),
     /// Sets a limit for a series. Its length is never reached.
@@ -798,6 +800,12 @@ fn few_steps() -> Vec<Step> {
 impl Step {
     fn apply(&self, engine: &Engine) -> Result<(), EngineError> {
         match self {
+            Self::SwitchThenWrite(points) => {
+                engine
+                    .shared
+                    .try_replace_log(&mut engine.shared.lock_log())?;
+                Self::Write(points.clone()).apply(engine)
+            }
             Self::Write(points) => {
                 let points = points.iter();
                 let points =
@@ -827,7 +835,7 @@ impl Step {
 
     fn expect(&self, seen: &mut Seen) {
         match self {
-            Self::Write(points) => {
+            Self::Write(points) | Self::SwitchThenWrite(points) => {
                 for &(name, time, value) in points {
                     let points = seen.points.entry(name.to_owned()).or_default();
                     points.insert(time, value);
@@ -1056,8 +1064,8 @@ impl Test {
         }
         (0_u32..1 << later.len()).any(|kept| {
             let is_kept = |index: usize| kept & (1 << index) != 0;
-            let mut writes =
-                (0..later.len()).filter(|&index| matches!(later[index], Step::Write(_)));
+            let mut writes = (0..later.len())
+                .filter(|&index| matches!(later[index], Step::Write(_) | Step::SwitchThenWrite(_)));
             let kept_writes = writes.clone().take_while(|&index| is_kept(index)).count();
             if writes.nth(kept_writes).is_some() && writes.any(is_kept) {
                 return false;
@@ -1406,6 +1414,9 @@ fn large_steps() -> Vec<Step> {
     steps.insert(7, large("mem.used", 1_000));
     steps.insert(13, large(SERIES[2], 2_000));
     steps.push(large("cpu", 3_000));
+    // So that a loss of power can take the end of a log while the next one has writes.
+    steps.insert(4, Step::SwitchThenWrite(vec![("cpu", 4_000, 1.5)]));
+    steps.push(Step::SwitchThenWrite(vec![("mem.used", 4_001, 2.5)]));
     steps
 }
 
@@ -1432,7 +1443,11 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
         // this would test nothing. It comes within max_unsynced, which is short, so the long limit doesn't depend on
         // the speed of the machine.
         let started = Instant::now();
-        while matches!(test.steps[number], Step::Write(_)) && disk.lock().log_syncs == synced {
+        while matches!(
+            test.steps[number],
+            Step::Write(_) | Step::SwitchThenWrite(_)
+        ) && disk.lock().log_syncs == synced
+        {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "the log was never synchronized"
@@ -1447,12 +1462,19 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     drop(engine);
     drop(watch);
     let images = disk.lock().images.take().unwrap();
+    let removed = crate::logs::REMOVED_NEWER_LOGS.load(SeqCst);
     let (problems, _) = test.recover_all(&images.after_losing_power, false);
+    let removed = crate::logs::REMOVED_NEWER_LOGS.load(SeqCst) - removed;
     println!(
-        "{durability}: {} images, {} problems",
+        "{durability}: {} images, {} problems, newer logs removed {removed} times",
         images.after_losing_power.len(),
-        problems.values().sum::<usize>()
+        problems.values().sum::<usize>(),
     );
+    // Otherwise, a torn log with writes in the next one would not be tested. With fast, the background makes the log
+    // before durable only after the write that follows the switch.
+    if durability == Durability::Fast {
+        assert!(removed > 0);
+    }
     problems
 }
 
