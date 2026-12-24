@@ -10,7 +10,7 @@ keeps its number when the order changes.
 
 **In short**
 
-- **122 of 162 items are finished, and 40 are open.** 26 of these are in issues, and the other 14 have to wait for real
+- **121 of 162 items are finished, and 41 are open.** 27 of these are in issues, and the other 14 have to wait for real
   users, long tests, special hardware, or money.
 - **Most issues are done.** Since the last update, these were added: encryption and users with rights (N-18), rollups
   (N-22), complete backups (N-26), data from Prometheus (N-28), PromQL (N-29), segment format 2 (N-33), and replication
@@ -42,11 +42,11 @@ server, and count as open.
 | 7 Queries | 13 | 11 | 2 | | 2 | |
 | 8 Retention and compaction | 10 | 8 | 2 | | 2 | |
 | 9 Protocols and integrations | 11 | 9 | 2 | | 2 | |
-| 10 Production operations | 12 | 4 | 8 | | 5 | 3 |
+| 10 Production operations | 12 | 3 | 9 | | 6 | 3 |
 | 11 Replication | 10 | 8 | 2 | | 2 | |
 | 12 Clustering and tiering | 10 | 1 | 9 | | 2 | 7 |
 | 13 Nova 1.0 | 9 | 0 | 9 | | 6 | 3 |
-| **Total** | **162** | **122** | **40** | **1** | **26** | **14** |
+| **Total** | **162** | **121** | **41** | **1** | **27** | **14** |
 
 ### What exists of the open items
 
@@ -114,7 +114,7 @@ an RFC and several pull requests.
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
 | [N-37](#n-37-protocol-versions) | Protocol versions | 2 | Medium | N-17, N-27 |
 | [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises | 4 | Medium | N-33, N-37 |
-| [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose (**Milestone 10 done**) | 2 | Large | N-12, N-26, N-38 |
+| [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose | 2 | Large | N-12, N-26, N-38 |
 | [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users | 2 | Medium | N-26, N-38 |
 | [N-41](#n-41-the-replication-stream) | The replication stream (**done**, no second version to test) | 2 | Large | N-19, N-26 |
 | [N-42](#n-42-copy-a-database-to-a-replica) | Copy a database to a replica (**done**) | 3 | Large | N-18, N-41 |
@@ -883,8 +883,8 @@ ready before, and take effect with 1.0.
 **Begun:** A server's clock jumps forward and back in [`clock.rs`](../crates/server/tests/clock.rs), set with
 libfaketime for that process alone, and a proxy makes links between a client and a server or between a primary and its
 replica slow, stall, or break in the middle of a message in [`network.rs`](../crates/server/tests/network.rs). Both run
-in the weekly workflow. The Milestone 10 item is done. Containers in `tests/faults` and an issue for a failed run are
-missing.
+in the weekly workflow, which hasn't run them yet. The Milestone 10 item is done once it has passed. Containers in
+`tests/faults` and an issue for a failed run are missing.
 
 **Goal:** Nova's behavior under failure is tested all the time, and not only described.
 

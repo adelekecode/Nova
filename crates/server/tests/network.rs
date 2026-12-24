@@ -11,7 +11,10 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -29,7 +32,8 @@ enum Fault {
     Delay(Duration),
     /// Passes on one byte at a time.
     OneByte,
-    /// Passes on nothing, and reads nothing, without closing anything.
+    /// Passes on nothing, and reads nothing, without closing anything. A connection that stalled stays so for good, as
+    /// one whose route is gone, so only a new one passes data once the fault ends.
     Stall,
 }
 
@@ -37,8 +41,10 @@ enum Fault {
 struct Proxy {
     address: SocketAddr,
     fault: Arc<Mutex<Fault>>,
-    /// Both ends of every connection, to cut them.
+    /// Both ends of every connection, to cut them. They keep a stalled connection open.
     streams: Arc<Mutex<Vec<TcpStream>>>,
+    /// How many connections it accepted.
+    accepted: Arc<AtomicUsize>,
 }
 
 impl Proxy {
@@ -47,10 +53,13 @@ impl Proxy {
         let address = listener.local_addr().unwrap();
         let fault = Arc::new(Mutex::new(Fault::None));
         let streams = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(AtomicUsize::new(0));
         let (accepted_fault, accepted_streams) = (Arc::clone(&fault), Arc::clone(&streams));
+        let count = Arc::clone(&accepted);
         thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
+                count.fetch_add(1, Ordering::Relaxed);
                 let Ok(server) = TcpStream::connect(target) else {
                     continue;
                 };
@@ -71,7 +80,12 @@ impl Proxy {
             address,
             fault,
             streams,
+            accepted,
         }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::Relaxed)
     }
 
     fn set(&self, fault: Fault) {
@@ -94,9 +108,9 @@ fn pump(mut from: TcpStream, mut to: TcpStream, fault: &Mutex<Fault>) {
     let mut buffer = vec![0; 64 * 1024];
     loop {
         let now = *lock(fault);
+        // The clones in the proxy keep both ends open.
         if now == Fault::Stall {
-            thread::sleep(Duration::from_millis(10));
-            continue;
+            return;
         }
         let wanted = if now == Fault::OneByte {
             1
@@ -107,6 +121,9 @@ fn pump(mut from: TcpStream, mut to: TcpStream, fault: &Mutex<Fault>) {
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
+        if *lock(fault) == Fault::Stall {
+            return;
+        }
         if let Fault::Delay(delay) = now {
             thread::sleep(delay);
         }
@@ -349,12 +366,14 @@ fn a_replica_whose_link_stalls_connects_again() {
     let pair = Pair::start();
     assert_eq!(ask(pair.primary, &writes(1..=100)), vec!["OK"; 100]);
     pair.wait_for_same_points();
+    let accepted = pair.proxy.accepted();
     pair.proxy.set(Fault::Stall);
     assert_eq!(ask(pair.primary, &writes(101..=200)), vec!["OK"; 100]);
     thread::sleep(Duration::from_secs(15));
-    // The stalled connections stay open, so this needs the replica to have given up on them.
+    // The stalled connections stay open and pass nothing for good, so only a new one can bring the rest.
     pair.proxy.set(Fault::None);
     assert_eq!(ask(pair.primary, &writes(201..=300)), vec!["OK"; 100]);
     pair.wait_for_same_points();
     assert_eq!(timestamps(pair.replica).len(), 300);
+    assert!(pair.proxy.accepted() > accepted);
 }
