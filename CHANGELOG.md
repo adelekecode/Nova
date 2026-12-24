@@ -425,6 +425,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
+  queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). Nova only takes the query
+  apart then, since that can need many times as much memory as the text. A mistake in it is still answered at once. A
+  request without `Content-Length` now gives back what it didn't need as soon as its body is there.
 - **Notes about lost points end.** A database that was restored from a backup without some segments kept its notes about
   them for good, even after their points would have expired. Now a note ends then, or once `DELETE` covers all of its
   time, and the log says so. [When notes end](docs/rfcs/0020-backup-and-restore.md#when-notes-end)

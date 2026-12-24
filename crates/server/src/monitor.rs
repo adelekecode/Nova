@@ -48,6 +48,9 @@ pub struct Monitor {
     pub(crate) audit: Arc<Audit>,
     /// How short memory is.
     pub(crate) pressure: Pressure,
+    /// The turns of queries, so that tests can take them.
+    #[cfg(all(test, feature = "http"))]
+    pub(crate) turns: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Set once the task that stores writes has ended, also when a panic ended it.
@@ -139,6 +142,8 @@ impl Default for Monitor {
             metrics: ServerMetrics::default(),
             audit: Arc::default(),
             pressure: Pressure::default(),
+            #[cfg(all(test, feature = "http"))]
+            turns: OnceLock::new(),
         }
     }
 }
