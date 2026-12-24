@@ -39,4 +39,5 @@ Then nothing is missing, and the line goes once there is [space](disk-full.md) a
 
 ## When it is over
 
-The line goes as soon as Nova can read the segment. The points are in answers again from then on.
+The line goes as soon as Nova can read the segment. The points are in answers again from then on. It also goes once all
+points of the segment would have expired, since nobody misses them then.

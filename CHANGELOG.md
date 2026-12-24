@@ -103,8 +103,10 @@ Nova has not had a release yet.
   backups have these times too, so they end once the points would have expired.
 - **What an interrupted backup left is removed again** if it already had notes about missing points or a note of the
   version that it needs. Such a directory stayed until someone removed it.
-- **Segments are merged while one can't be read,** those from before it and those from after it. Until now, the older
-  ones stayed as they were until it could be read again.
+- **Merging, expiry, and deletions go on while a segment can't be read.** Until now, older segments weren't merged, no
+  points left the disk, and deletions waited, so the disk could fill up. Only expired points that may be newer values of
+  points in the lost segment stay, and the deletions that concern it. Once all of its points would have expired, Nova
+  stops looking for it, also if only their times are known.
 - **A damaged block no longer fails reads.** Nova reads it again at once, without the system's cached copy, and if it
   is still damaged, reads go on without its points. A block that stays damaged gets a note in the new file `GAPS`,
   which is checked again at each start and once a day. `/metrics` has `nova_gaps`, `nova_points_missing`, and

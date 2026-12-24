@@ -259,8 +259,8 @@ nova-server repair --data-dir ./nova-data --accept-loss 17
   accepted: the number, the series and times if they are known, when Nova noticed, and whether the file is there. There
   is no word for all of them, so that everyone looks at the list first.
 - **It ends the notes of that segment** that have no block. For a segment that is still in the manifest but can't be
-  opened, it also takes it out, and keeps the file with `.lost-1` added to its name. That matters as much: while such a
-  segment is waited for, no points are removed from disk.
+  opened, it also takes it out, and keeps the file with `.lost-1` added to its name. That matters too: while such a
+  segment is waited for, [some things stay](#while-a-segment-is-waited-for).
 - **Without `--apply`, it only says what would change:** also that earlier values can become visible again, where the
   lost points had replaced them, and that older backups may still have them.
 - **There is always a record.** The output names each note, and the [record of administrative
@@ -270,6 +270,23 @@ nova-server repair --data-dir ./nova-data --accept-loss 17
 - **Why not a command for clients?** It would need a record in the log, which older replicas can't read, for something
   that happens once in years. A server whose answers are all refused loses nothing by a stop, and one that only marks
   them can wait for a quiet hour.
+
+### While a segment is waited for
+
+A segment that can't be read may come back, such as from a disk that wasn't there, so it keeps its place in the
+manifest. The order of segments says which value of a point is the newest. Everything that keeps this order goes on:
+
+| | While a segment can't be read |
+| --- | --- |
+| Merging | Segments from before it are merged with each other, and so are those from after it, but never across it |
+| Expired points | They go, except from later segments where the lost one may have an earlier value for the same time of the same series. That value would otherwise be back with a longer limit |
+| Deleted points | They go. A deletion is kept as long as the lost segment may have points that it hides |
+| The segment itself | It goes once everything in it has expired or was deleted, as every other |
+| Rollups | They calculate all values, but the manifest can only say that they are done with all segments up to one. So the points of their sources in later segments don't expire until the segment is back or gone |
+
+What the segment may have is in the copy of its index. Without that, it may have any series [in its
+time](#the-times-of-each-segment), and it isn't given up while there are rollups, since one of them could need it.
+Without either, it may have anything: all later segments keep what expired, and all deletions stay.
 
 ### The times of each segment
 

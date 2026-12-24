@@ -242,22 +242,31 @@ impl SegmentStore {
         &self.unusable
     }
 
-    /// Returns all live segments, oldest first, with the copies of their indexes for those that can't be read. Returns
-    /// `None` if the copy of one of those can't be read either, since nothing is known about it then.
+    /// Returns all live segments, oldest first, with what is known about those that can't be read.
     #[must_use]
-    pub fn listed(&self) -> Option<Vec<Arc<Segment>>> {
+    pub fn listed(&self) -> Vec<ListedSegment> {
         let mut usable = self.segments.iter();
-        let listed = self.manifest.segments.iter().map(|number| {
-            match self
-                .unusable
-                .iter()
-                .find(|segment| segment.number == *number)
-            {
-                Some(unusable) => unusable.index.clone(),
-                None => usable.next().cloned(),
-            }
+        let listed = self.manifest.segments.iter().filter_map(|&number| {
+            let mut unusable = self.unusable.iter();
+            let Some(unusable) = unusable.find(|segment| segment.number == number) else {
+                return usable.next().cloned().map(ListedSegment::Readable);
+            };
+            Some(match &unusable.index {
+                Some(index) => ListedSegment::Indexed(Arc::clone(index)),
+                None => ListedSegment::Unlisted {
+                    number,
+                    times: unusable.times,
+                },
+            })
         });
         listed.collect()
+    }
+
+    /// Returns the numbers of all live segments, oldest first, also of those that can't be read.
+    /// [`SegmentStore::rollups`] counts these.
+    #[must_use]
+    pub fn live_numbers(&self) -> &[u64] {
+        &self.manifest.segments
     }
 
     /// Makes room on a disk that is too full for a new manifest, without writing anything: the file of a live segment
@@ -542,10 +551,38 @@ impl SegmentStore {
     /// Returns [`StorageError::InvalidInput`] if a segment is not live. Otherwise returns an error if the
     /// manifest cannot be written, which means the same as for [`SegmentStore::replace`].
     pub fn remove(&mut self, removed: &[Arc<Segment>]) -> Result<(), StorageError> {
-        let numbers: HashSet<_> = self.numbers_of(removed)?.into_iter().collect();
+        self.remove_with_unlisted(removed, &[])
+    }
+
+    /// Does the same as [`SegmentStore::remove`], and removes segments in the same step that can't be read, and whose
+    /// copies of their indexes can't be read either. These are given by their numbers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SegmentStore::remove`], and [`StorageError::InvalidInput`] if one of the numbers is
+    /// that of another segment.
+    pub fn remove_with_unlisted(
+        &mut self,
+        removed: &[Arc<Segment>],
+        unlisted: &[u64],
+    ) -> Result<(), StorageError> {
+        let is_unlisted = |number: &u64| {
+            let mut unusable = self.unusable.iter();
+            unusable.any(|segment| segment.number == *number && segment.index.is_none())
+        };
+        if !unlisted.iter().all(is_unlisted) {
+            return Err(StorageError::InvalidInput(
+                "the segment can be read, or what it has is known",
+            ));
+        }
+        let numbers: HashSet<_> = self
+            .numbers_of(removed)?
+            .into_iter()
+            .chain(unlisted.iter().copied())
+            .collect();
         let mut live = self.manifest.segments.clone();
         live.retain(|number| !numbers.contains(number));
-        if self.manifest.segments.len() - live.len() != removed.len() {
+        if self.manifest.segments.len() - live.len() != removed.len() + unlisted.len() {
             return Err(StorageError::InvalidInput(
                 "the removed segments are not live or not distinct",
             ));
@@ -878,6 +915,42 @@ pub struct UnusableSegment {
     pub times: Option<SegmentTimes>,
     /// Whether its file was deleted on purpose, or will be once nothing uses it anymore. See [`SegmentStore::release`].
     pub is_released: bool,
+}
+
+/// A live segment with what is known about it, see [`SegmentStore::listed`].
+#[derive(Clone, Debug)]
+pub enum ListedSegment {
+    /// It can be read.
+    Readable(Arc<Segment>),
+    /// It can't, but the copy of its index says what it has.
+    Indexed(Arc<Segment>),
+    /// Nothing says which series it has.
+    Unlisted {
+        /// Its number in the manifest.
+        number: u64,
+        /// When its points are, if that is known.
+        times: Option<SegmentTimes>,
+    },
+}
+
+impl ListedSegment {
+    /// Returns the segment or the copy of its index, for what they say about its points.
+    #[must_use]
+    pub const fn index(&self) -> Option<&Arc<Segment>> {
+        match self {
+            Self::Readable(segment) | Self::Indexed(segment) => Some(segment),
+            Self::Unlisted { .. } => None,
+        }
+    }
+
+    /// Returns the segment if its points can be read.
+    #[must_use]
+    pub const fn readable(&self) -> Option<&Arc<Segment>> {
+        match self {
+            Self::Readable(segment) => Some(segment),
+            Self::Indexed(_) | Self::Unlisted { .. } => None,
+        }
+    }
 }
 
 struct ListedFile {

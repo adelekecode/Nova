@@ -16,8 +16,8 @@ use std::{
 };
 
 use nova_storage::{
-    Gap, Keep as KeptPoints, RequiredFiles, Segment as DiskSegment, StorageError, segment_number,
-    store_gaps,
+    Gap, Keep as KeptPoints, ListedSegment, RequiredFiles, Segment as DiskSegment, SegmentTimes,
+    StorageError, segment_number, store_gaps,
 };
 use nova_types::SeriesKey;
 use tracing::{debug, info, warn};
@@ -387,6 +387,9 @@ impl Retry {
 /// A merged segment that is complete, but has not replaced its inputs everywhere.
 struct Merged {
     inputs: Vec<Arc<DiskSegment>>,
+    /// The numbers of segments of which nobody knows the series, and whose points have all expired. They only go together
+    /// with whole segments, or alone.
+    unlisted: Vec<u64>,
     /// Not set if every point of the inputs has expired or was deleted.
     segment: Option<Arc<DiskSegment>>,
     /// Points of the inputs that were left out because they expired.
@@ -413,11 +416,30 @@ enum Attempt {
 pub struct Keep {
     /// Not set if nothing can be removed now.
     pub cutoffs: Option<Cutoffs>,
-    /// The segments before the inputs.
+    /// The segments before the inputs, with the copies of the indexes of those that can't be read.
     pub older: Vec<Arc<DiskSegment>>,
+    /// The times of those before the inputs of which nobody knows the series, if at least these are known.
+    pub unlisted: Vec<Option<SegmentTimes>>,
 }
 
 impl Keep {
+    /// `older` are all live segments before the inputs that may be in the way.
+    fn new(cutoffs: Option<Cutoffs>, older: &[ListedSegment]) -> Self {
+        let unlisted = older.iter().filter_map(|segment| match segment {
+            ListedSegment::Unlisted { times, .. } => Some(*times),
+            ListedSegment::Readable(_) | ListedSegment::Indexed(_) => None,
+        });
+        Self {
+            cutoffs,
+            older: older
+                .iter()
+                .filter_map(ListedSegment::index)
+                .cloned()
+                .collect(),
+            unlisted: unlisted.collect(),
+        }
+    }
+
     /// Returns which points to keep of a series. The deletions must be those from when the new segment was started.
     pub fn points(
         &self,
@@ -448,11 +470,34 @@ impl Keep {
         };
         let cutoffs = inputs.iter().map(|input| cutoffs.of_in(key, input));
         let cutoff = cutoffs.min().unwrap_or(i64::MIN);
-        let has_expired = |segment: &Arc<DiskSegment>| {
-            let series = segment.get(key);
-            series.is_some_and(|series| series.blocks(i64::MIN, cutoff.saturating_sub(1)).len() > 0)
+        if self.older.is_empty() && self.unlisted.is_empty() {
+            return cutoff;
+        }
+        let last = cutoff.saturating_sub(1);
+        let expired = inputs.iter().filter_map(|input| input.get(key));
+        let expired = expired.flat_map(|series| {
+            let (first, last) = (
+                series.blocks(i64::MIN, last).next(),
+                series.blocks(i64::MIN, last).last(),
+            );
+            first
+                .zip(last)
+                .map(|(first, last)| (first.stats().start, last.stats().end))
+        });
+        // The time of those that would be left out.
+        let expired =
+            expired.reduce(|(first, last), other| (first.min(other.0), last.max(other.1)));
+        let Some((first, last)) = expired.map(|(first, end)| (first, end.min(last))) else {
+            return cutoff;
         };
-        if self.older.iter().any(has_expired) {
+        let has_some = |segment: &Arc<DiskSegment>| {
+            let series = segment.get(key);
+            series.is_some_and(|series| series.blocks(first, last).len() > 0)
+        };
+        let may_have_some = |times: &Option<SegmentTimes>| {
+            times.is_none_or(|times| times.first <= last && first <= times.last)
+        };
+        if self.older.iter().any(has_some) || self.unlisted.iter().any(may_have_some) {
             return i64::MIN;
         }
         cutoff
@@ -1254,9 +1299,12 @@ impl Checkpointer {
             return Some(cutoffs);
         }
         let files = self.shared.lock_files();
-        // Both only count the segments that can be read.
-        let (segments, rollups) = (files.store.numbers(), files.store.readable_rollups());
-        let needs = Needs::new(&segments, &rollups, &self.shared.deletions());
+        // A rollup can also be done with segments that can't be read anymore.
+        let needs = Needs::new(
+            files.store.live_numbers(),
+            files.store.rollups(),
+            &self.shared.deletions(),
+        );
         Some(cutoffs.with_needs(needs))
     }
 
@@ -1264,13 +1312,22 @@ impl Checkpointer {
     fn remove_whole(
         &mut self,
         plan: &Plan,
-        segments: &[Arc<DiskSegment>],
+        segments: &[ListedSegment],
         whole: &[usize],
     ) -> Result<(), EngineError> {
+        let whole = whole.iter().map(|&position| &segments[position]);
         let inputs: Vec<_> = whole
-            .iter()
-            .map(|&position| Arc::clone(&segments[position]))
+            .clone()
+            .filter_map(ListedSegment::index)
+            .cloned()
             .collect();
+        let unlisted = whole.filter_map(|segment| match segment {
+            ListedSegment::Unlisted { number, times } => {
+                Some((*number, times.map_or(0, |times| times.points)))
+            }
+            ListedSegment::Readable(_) | ListedSegment::Indexed(_) => None,
+        });
+        let (unlisted, unlisted_points): (Vec<_>, Vec<_>) = unlisted.unzip();
         let points = inputs.iter().map(|segment| plan.points(segment));
         let (expired, deleted): (Vec<_>, Vec<_>) = points.unzip();
         let mut frozen = Frozen::default();
@@ -1282,9 +1339,10 @@ impl Checkpointer {
             frozen.add(cutoffs.rollups(), input, |key| cutoffs.of_in(key, input));
         }
         self.merged = Some(Merged {
-            expired: expired.into_iter().sum(),
+            expired: expired.into_iter().chain(unlisted_points).sum(),
             deleted: deleted.into_iter().sum(),
             inputs,
+            unlisted,
             segment: None,
             cutoffs: plan.cutoffs().cloned(),
             frozen,
@@ -1310,11 +1368,6 @@ impl Checkpointer {
         let expired = self.removable();
         // Notes have to know of deletions before those are forgotten.
         let is_noted = self.end_notes(expired.as_ref(), &deletions);
-        // A segment that can't be read may hold earlier values of expired points, or deleted points. Without a copy of
-        // its index, nobody knows which.
-        if self.unusable_at.is_some() && self.shared.lock_files().store.listed().is_none() {
-            return Ok(());
-        }
         self.seal_old_points();
         let cutoffs = self.removable_with_needs();
         if cutoffs.is_none() && deletions.is_empty() {
@@ -1331,10 +1384,8 @@ impl Checkpointer {
         while self.given_up == given_up
             && (plan.cutoffs().is_none() || self.is_current(plan.cutoffs()))
         {
-            let Some((segments, unusable)) = self.listed(&mut plan) else {
-                break;
-            };
-            for segment in &segments {
+            let segments = self.listed(&mut plan);
+            for segment in segments.iter().filter_map(ListedSegment::index) {
                 if plan.measure(segment) && !self.let_checkpoint_run() {
                     // The next attempt goes on at once.
                     self.expiry_at = Instant::now();
@@ -1342,45 +1393,41 @@ impl Checkpointer {
                 }
             }
             let whole = plan.whole(&segments);
-            if is_blocked(&plan, &segments, &whole, &unusable) {
-                break;
-            }
             if !whole.is_empty() {
                 self.remove_or_release(&plan, &segments, &whole)?;
                 continue;
             }
-            if self.is_failing() || !unusable.is_empty() {
+            if self.is_failing() {
                 break;
             }
             let (position, older) = if let Some(position) = plan.next_deletion(&segments, &blocked)
             {
                 // Expired points are left out too where the older ones allow it.
-                (position, segments[..position].to_vec())
+                (position, &segments[..position])
             } else if let Some(position) = plan.next_rewrite(&segments, &blocked) {
                 // None of them is in the way, which is how this one was chosen.
-                (position, Vec::new())
+                (position, &[][..])
             } else {
                 let mut files = self.shared.lock_files();
                 // Others can have become part of the database while the checkpoint ran. They belong to the first log
                 // as it is now, and a deletion that applies to one of them isn't finished.
-                let segments = files.store.segments().to_vec();
+                let segments = files.store.listed();
                 let finished = plan.finished_deletions(&segments, files.store.first_log());
                 if is_noted && !finished.is_empty() {
                     self.shared.retire_deletions(&mut files, &finished)?;
                 }
                 break;
             };
-            let input = Arc::clone(&segments[position]);
+            let Some(input) = segments[position].readable().cloned() else {
+                break;
+            };
             let path = input.path().to_owned();
             if !self.has_room_for(std::slice::from_ref(&input), input.file_bytes()) {
                 // A smaller one may fit.
                 blocked.insert(path);
                 continue;
             }
-            let keep = Keep {
-                cutoffs: plan.cutoffs().cloned(),
-                older,
-            };
+            let keep = Keep::new(plan.cutoffs().cloned(), older);
             match self.merge_or_skip(vec![Arc::clone(&input)], &keep) {
                 Ok(Attempt::Over(replacement)) => {
                     blocked.extend(self.damaged.iter().cloned());
@@ -1405,21 +1452,18 @@ impl Checkpointer {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Returns all live segments with the copies of the indexes of those that can't be read, and the paths of the latter.
-    /// Returns `None` if one of those copies can't be read either.
-    fn listed(&self, plan: &mut Plan) -> Option<(Vec<Arc<DiskSegment>>, HashSet<PathBuf>)> {
+    /// Returns all live segments, after telling the plan which ones have to stay as they are now.
+    fn listed(&self, plan: &mut Plan) -> Vec<ListedSegment> {
         let files = self.shared.lock_files();
         plan.set_busy(files.notes.in_round().clone());
-        let unusable = files.store.unusable().iter();
-        let unusable = unusable.map(|segment| segment.path.clone()).collect();
-        Some((files.store.listed()?, unusable))
+        files.store.listed()
     }
 
     /// Removes segments as a whole. If the disk is too full even for that, deletes the file of one of them first.
     fn remove_or_release(
         &mut self,
         plan: &Plan,
-        segments: &[Arc<DiskSegment>],
+        segments: &[ListedSegment],
         whole: &[usize],
     ) -> Result<(), EngineError> {
         match self.remove_whole(plan, segments, whole) {
@@ -1454,7 +1498,7 @@ impl Checkpointer {
     fn release(
         &mut self,
         plan: &Plan,
-        segments: &[Arc<DiskSegment>],
+        segments: &[ListedSegment],
         whole: &[usize],
     ) -> Result<bool, EngineError> {
         let shared = Arc::clone(&self.shared);
@@ -1466,18 +1510,11 @@ impl Checkpointer {
         }
         let mut files = shared.lock_files();
         for &position in whole {
-            let segment = &segments[position];
-            let is_readable = files
-                .store
-                .segments()
-                .iter()
-                .any(|live| Arc::ptr_eq(live, segment));
+            let Some(segment) = segments[position].readable() else {
+                continue;
+            };
             let is_busy = files.notes.in_round().contains(segment.path());
-            if !is_readable
-                || is_busy
-                || !has_expired(plan, segment)
-                || !files.store.release(segment)?
-            {
+            if is_busy || !has_expired(plan, segment) || !files.store.release(segment)? {
                 continue;
             }
             #[cfg(test)]
@@ -1579,13 +1616,15 @@ impl Checkpointer {
                 }
                 return removed;
             };
-            let keep = Keep {
-                // An older segment that can't be read may hold earlier values of expired points.
-                cutoffs: self
-                    .removable_with_needs()
-                    .filter(|_| self.unusable_at.is_none()),
-                older: segments[..range.start].to_vec(),
-            };
+            let cutoffs = self.removable_with_needs();
+            let listed = self.shared.lock_files().store.listed();
+            let mut positions = listed.iter();
+            let first = &segments[range.start];
+            let start = positions.position(|segment| {
+                let segment = segment.readable();
+                segment.is_some_and(|segment| Arc::ptr_eq(segment, first))
+            });
+            let keep = Keep::new(cutoffs, &listed[..start.unwrap_or(listed.len())]);
             if matches!(self.merge_or_skip(inputs, &keep)?, Attempt::Stopped) {
                 return Ok(());
             }
@@ -1734,6 +1773,7 @@ impl Checkpointer {
         }
         Ok(Some(Merged {
             inputs,
+            unlisted: Vec::new(),
             segment: segment.map(Arc::new),
             expired,
             deleted,
@@ -1787,6 +1827,12 @@ impl Checkpointer {
         drop(files);
         if !has_unusable {
             self.unusable_at = None;
+        }
+        for segment in &merged.unlisted {
+            info!(
+                segment,
+                "a segment that can't be read isn't looked for anymore, since all of its points would have expired"
+            );
         }
         // Writes may wait for the memory that this freed.
         self.shared.signals.report(|_| ());
@@ -1884,7 +1930,9 @@ impl Checkpointer {
         self.shared.with_reserve(|| {
             match &merged.segment {
                 Some(segment) => files.store.replace(&merged.inputs, segment)?,
-                None => files.store.remove(&merged.inputs)?,
+                None => files
+                    .store
+                    .remove_with_unlisted(&merged.inputs, &merged.unlisted)?,
             }
             Ok(())
         })?;
@@ -1930,21 +1978,6 @@ impl Checkpointer {
     }
 }
 
-/// Returns whether a segment that can't be read stops removing: it only goes as a whole, once all of its points have
-/// expired, and nothing else goes before.
-fn is_blocked(
-    plan: &Plan,
-    segments: &[Arc<DiskSegment>],
-    whole: &[usize],
-    unusable: &HashSet<PathBuf>,
-) -> bool {
-    let mut positions = segments.iter().enumerate();
-    positions.any(|(position, segment)| {
-        unusable.contains(segment.path())
-            && !(whole.contains(&position) && has_expired(plan, segment))
-    })
-}
-
 /// Returns whether all points of a segment that the plan measured have expired, and none of them was deleted instead.
 fn has_expired(plan: &Plan, segment: &DiskSegment) -> bool {
     let (expired, deleted) = plan.points(segment);
@@ -1975,6 +2008,8 @@ impl Drop for ReportStopped<'_> {
 #[cfg(test)]
 mod relief_tests;
 
+#[cfg(test)]
+mod around_lost_tests;
 #[cfg(test)]
 mod room_tests;
 

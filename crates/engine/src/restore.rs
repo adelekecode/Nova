@@ -522,6 +522,7 @@ impl<'a> Restore<'a> {
             keep: Keep {
                 cutoffs: (!keep_expired).then(|| cutoffs.clone().with_needs(needs)),
                 older: Vec::new(),
+                unlisted: Vec::new(),
             },
             cutoffs,
             damaged,
