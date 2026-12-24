@@ -26,7 +26,7 @@ use tracing::warn;
 use crate::{
     connection::Unsent,
     password::random_bytes,
-    users::{PasswordHash, Rights, UserChanges, UserLimits, Users, hash},
+    users::{MetricPatterns, PasswordHash, Rights, UserChanges, UserLimits, Users, hash},
 };
 
 /// How many wrong passwords an address can try before it has to wait for each.
@@ -274,12 +274,13 @@ impl Logins {
         *self.rights.write().unwrap_or_else(PoisonError::into_inner) = rights;
         let mut by_name = self.by_name.lock().unwrap_or_else(PoisonError::into_inner);
         let old = std::mem::take(&mut *by_name);
-        for (name, limits) in users.limits() {
+        for ((name, limits), (_, metrics)) in users.limits().zip(users.metrics()) {
             let account = old
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| Arc::new(Account::new(name)));
             account.set_limits(limits);
+            account.set_metrics(metrics);
             by_name.insert(name.to_owned(), account);
         }
         let accounts = users.passwords().filter_map(|(user, hash, _)| {
@@ -454,6 +455,8 @@ pub struct Account {
     refused: AtomicU64,
     /// Zero if there is no limit.
     max_waiting_bytes: AtomicUsize,
+    /// The only metrics that it may use, if there is a limit.
+    metrics: RwLock<Option<Arc<MetricPatterns>>>,
 }
 
 impl Account {
@@ -465,7 +468,19 @@ impl Account {
             connections: AtomicUsize::new(0),
             refused: AtomicU64::new(0),
             max_waiting_bytes: AtomicUsize::new(0),
+            metrics: RwLock::default(),
         }
+    }
+
+    /// Returns the only metrics that the user may use, as the users file says now, if there is a limit.
+    pub fn metrics(&self) -> Option<Arc<MetricPatterns>> {
+        let metrics = self.metrics.read().unwrap_or_else(PoisonError::into_inner);
+        metrics.clone()
+    }
+
+    fn set_metrics(&self, metrics: Option<&Arc<MetricPatterns>>) {
+        let mut current = self.metrics.write().unwrap_or_else(PoisonError::into_inner);
+        *current = metrics.cloned();
     }
 
     pub fn name(&self) -> &str {

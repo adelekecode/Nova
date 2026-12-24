@@ -5,12 +5,14 @@ use std::{
     fmt::{self, Write as _},
     io::Read as _,
     path::Path,
+    sync::Arc,
 };
 
 use anyhow::{Context, anyhow, bail, ensure};
 use nova_protocol::{
     Command, DEFAULT_USER, Login, RetentionCommand, RollupCommand, timeseries::TimeSeriesCommand,
 };
+use nova_types::{MetricName, SeriesKey};
 use sha2::{Digest as _, Sha256};
 use toml::{
     Spanned,
@@ -24,6 +26,9 @@ const MAX_NAME_BYTES: usize = 64;
 /// So that clients can change to a new password one after the other.
 const MAX_PASSWORDS: usize = 2;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Patterns in `metrics` of one user. More belong in a name that they share.
+const MAX_METRIC_PATTERNS: usize = 1000;
+const MAX_PATTERN_BYTES: usize = 256;
 
 /// What a command needs. Each stands alone, so whoever may write can't read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -157,6 +162,158 @@ pub fn right_needed(right: Right) -> Refusal {
     Refusal::new("NOPERM", message)
 }
 
+/// The metrics that a user may use, if its entry in the users file has `metrics`: names in which `*` stands for any
+/// text, also none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetricPatterns(Vec<Box<str>>);
+
+impl MetricPatterns {
+    /// Returns whether a metric is one of them.
+    #[must_use]
+    pub fn allows(&self, metric: &str) -> bool {
+        self.0
+            .iter()
+            .any(|pattern| matches_pattern(pattern, metric))
+    }
+
+    fn read(text: &str) -> Option<Box<str>> {
+        // A pattern has to be able to match a valid name, so a `*` can stand for one letter.
+        let is_valid =
+            text.len() <= MAX_PATTERN_BYTES && MetricName::new(text.replace('*', "a")).is_ok();
+        is_valid.then(|| text.into())
+    }
+}
+
+/// Returns whether a whole text matches a pattern in which `*` stands for any text.
+fn matches_pattern(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts = parts.peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            // The last part ends the text, after whatever the `*` before it stands for.
+            return rest.len() >= part.len() && rest.ends_with(part);
+        }
+        // Taking the first place where a part is found leaves the most for those after it.
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+    }
+    // Without any `*`, the name is the pattern.
+    rest.is_empty()
+}
+
+/// Refuses a name that a user with `metrics` may not use. It names only what the user sent, and is the same whether
+/// there is such a metric.
+pub fn metric_not_allowed(metric: &str) -> Refusal {
+    let message = format_args!("your user may not use the metric {metric}");
+    Refusal::new("NOPERM", message)
+}
+
+/// Refuses a request that a user with `metrics` can't send, because its answer would be about others' series.
+pub fn not_for_limited_users(name: &str) -> Refusal {
+    let message =
+        format_args!("{name} is about all series, and your user may only use some metrics");
+    Refusal::new("NOPERM", message)
+}
+
+/// Decides whether a user with `metrics` may send a request: one that names series only if their metrics are among
+/// those, and only the requests that are listed here. Nothing is looked up before.
+///
+/// Every request is named here, so that nobody can add one without deciding this.
+///
+/// # Errors
+///
+/// Returns the refusal for the first name that isn't allowed, or for the request.
+pub fn check_metrics(request: &Request, view: &MetricPatterns) -> Result<(), Refusal> {
+    let metric = |metric: &MetricName| {
+        if view.allows(metric.as_str()) {
+            Ok(())
+        } else {
+            Err(metric_not_allowed(metric.as_str()))
+        }
+    };
+    let series = |key: &SeriesKey| metric(&key.metric);
+    let refused = |name: &str| Err(not_for_limited_users(name));
+    match request {
+        Request::Login(_) | Request::Connection(_) | Request::Hello => Ok(()),
+        Request::Replicate(..) | Request::Vote(..) => refused("REPLICATE"),
+        Request::Replica(_) => refused("REPLICA"),
+        Request::Info => refused("INFO"),
+        Request::Nova(command) => match command {
+            Command::Ping => Ok(()),
+            Command::Write { series: key, .. } | Command::Range { series: key, .. } => series(key),
+            Command::Batch { writes } => writes.iter().try_for_each(|write| series(&write.series)),
+            Command::Query(query) => metric(&query.selector.metric),
+            Command::Memory(Some(selector)) => metric(&selector.metric),
+            // What these leave out for such users comes later.
+            Command::Explain(_) => refused("EXPLAIN QUERY"),
+            Command::List(_) => refused("LIST"),
+            Command::Top(_) => refused("TOP"),
+            Command::Memory(None) => refused("MEMORY"),
+            Command::Info => refused("INFO"),
+            Command::Retention(RetentionCommand::List) => refused("RETENTION"),
+            Command::Rollup(RollupCommand::List) => refused("ROLLUP"),
+            // They need `admin`, which such users can't have.
+            Command::Retention(RetentionCommand::Set { .. } | RetentionCommand::Remove { .. })
+            | Command::Rollup(RollupCommand::Set { .. } | RollupCommand::Remove { .. })
+            | Command::Delete(_)
+            | Command::Preview(_)
+            | Command::Audit(_)
+            | Command::Backup(_) => refused(admin_name(command)),
+        },
+        Request::TimeSeries(command) => match command {
+            TimeSeriesCommand::Create { series: key, .. }
+            | TimeSeriesCommand::Add { series: key, .. }
+            | TimeSeriesCommand::Get(key, _)
+            | TimeSeriesCommand::Range(key, _) => series(key),
+            // Points that can't be read are refused on their own, as they are for everyone.
+            TimeSeriesCommand::AddMany(points) => {
+                let mut keys = points.iter().filter_map(|point| point.as_ref().ok());
+                keys.try_for_each(|point| series(&point.series))
+            }
+            TimeSeriesCommand::Info(_) => refused("TS.INFO"),
+            TimeSeriesCommand::GetMany(..) => refused("TS.MGET"),
+            TimeSeriesCommand::RangeMany(..) => refused("TS.MRANGE"),
+            TimeSeriesCommand::CreateRule(_) => refused("TS.CREATERULE"),
+            TimeSeriesCommand::DeleteRule { .. } => refused("TS.DELETERULE"),
+        },
+    }
+}
+
+/// Returns the metrics whose points a request reads, if it names them. The values of a rollup are made of the points of
+/// another metric, which can be one that the user may not read.
+pub fn metrics_read(request: &Request) -> Vec<&MetricName> {
+    match request {
+        Request::Nova(Command::Range { series, .. })
+        | Request::TimeSeries(
+            TimeSeriesCommand::Get(series, _) | TimeSeriesCommand::Range(series, _),
+        ) => {
+            vec![&series.metric]
+        }
+        Request::Nova(Command::Query(query)) => vec![&query.selector.metric],
+        Request::Nova(Command::Memory(Some(selector))) => vec![&selector.metric],
+        _ => Vec::new(),
+    }
+}
+
+/// Returns the name of a command that needs `admin`.
+const fn admin_name(command: &Command) -> &'static str {
+    match command {
+        Command::Retention(_) => "RETENTION",
+        Command::Rollup(_) => "ROLLUP",
+        Command::Delete(_) => "DELETE",
+        Command::Preview(_) => "EXPLAIN",
+        Command::Audit(_) => "AUDIT",
+        Command::Backup(_) => "BACKUP",
+        _ => "this command",
+    }
+}
+
 /// The hash of a password, as the file with the users has it.
 pub type PasswordHash = [u8; 32];
 
@@ -189,6 +346,8 @@ struct User {
     rights: Rights,
     passwords: Vec<PasswordHash>,
     limits: UserLimits,
+    /// The only metrics that the user may use, if there is a limit.
+    metrics: Option<Arc<MetricPatterns>>,
 }
 
 /// What a user may hold at once. Nothing is limited unless it is set. Nova never limits how many requests or points a
@@ -208,6 +367,7 @@ impl fmt::Debug for User {
             .debug_struct("User")
             .field("rights", &self.rights)
             .field("limits", &self.limits)
+            .field("metrics", &self.metrics)
             .finish_non_exhaustive()
     }
 }
@@ -221,6 +381,7 @@ impl Users {
                 rights: Rights::ALL,
                 passwords: vec![hash(password.reveal())],
                 limits: UserLimits::default(),
+                metrics: None,
             };
             (DEFAULT_USER.to_owned(), user)
         });
@@ -328,6 +489,13 @@ impl Users {
             .map(|(name, user)| (name.as_str(), user.limits))
     }
 
+    /// Returns each user with the metrics that it may use, if it may only use some.
+    pub fn metrics(&self) -> impl Iterator<Item = (&str, Option<&Arc<MetricPatterns>>)> {
+        self.0
+            .iter()
+            .map(|(name, user)| (name.as_str(), user.metrics.as_ref()))
+    }
+
     /// Returns each password with its user, and what that one may do.
     pub fn passwords(&self) -> impl Iterator<Item = (&str, &PasswordHash, Rights)> {
         self.0.iter().flat_map(|(name, user)| {
@@ -388,6 +556,8 @@ fn read_user(user: &Spanned<DeValue<'_>>, line: impl Fn(usize) -> usize) -> anyh
     let mut rights = None;
     let mut passwords = None;
     let mut limits = UserLimits::default();
+    let mut metrics = None;
+    let mut line_of_metrics = 0;
     for (name, value) in fields {
         let line = line(name.span().start);
         match &**name.get_ref() {
@@ -423,20 +593,38 @@ fn read_user(user: &Spanned<DeValue<'_>>, line: impl Fn(usize) -> usize) -> anyh
                     found.with_context(|| format!("`max_waiting_bytes` in line {line} {error}"))?,
                 );
             }
+            "metrics" => {
+                let error = format!(
+                    "must be a list of 1 to {MAX_METRIC_PATTERNS} names of metrics, in which `*` stands for any text"
+                );
+                let found = list(value, MetricPatterns::read)
+                    .filter(|found| (1..=MAX_METRIC_PATTERNS).contains(&found.len()))
+                    .with_context(|| format!("`metrics` in line {line} {error}"))?;
+                metrics = Some(Arc::new(MetricPatterns(found)));
+                line_of_metrics = line;
+            }
             _ => bail!(
-                "line {line} has another name than `rights`, `password_sha256`, `max_connections`, and \
-                 `max_waiting_bytes`"
+                "line {line} has another name than `rights`, `password_sha256`, `max_connections`, \
+                 `max_waiting_bytes`, and `metrics`"
             ),
         }
     }
-    match (rights, passwords) {
-        (Some(rights), Some(passwords)) => Ok(User {
-            rights,
-            passwords,
-            limits,
-        }),
-        _ => bail!(FORM),
-    }
+    let (Some(rights), Some(passwords)) = (rights, passwords) else {
+        bail!(FORM);
+    };
+    let rights: Rights = rights;
+    // Those change or copy every series.
+    ensure!(
+        metrics.is_none() || !(rights.has(Right::Admin) || rights.has(Right::Replicate)),
+        "a user with `metrics`, as in line {line_of_metrics}, can't have the right `admin` or `replicate`, which are \
+         about every series"
+    );
+    Ok(User {
+        rights,
+        passwords,
+        limits,
+        metrics,
+    })
 }
 
 /// Reads a whole number that isn't negative.
@@ -622,6 +810,66 @@ mod tests {
         let error = users.add(&format!("[users.default]\n{rights}\n{hashes}"));
         let error = error.unwrap_err().to_string();
         assert!(error.contains("NOVA_PASSWORD already"), "{error}");
+    }
+
+    #[test]
+    fn patterns_match_whole_names() {
+        let cases = [
+            ("cpu", "cpu", true),
+            ("cpu", "cpu2", false),
+            ("cpu", "a_cpu", false),
+            ("team_a_*", "team_a_", true),
+            ("team_a_*", "team_a_cpu", true),
+            ("team_a_*", "team_b_cpu", false),
+            ("*", "anything:1m", true),
+            ("*_total", "http_total", true),
+            ("*_total", "http_total_x", false),
+            ("a*b*c", "abc", true),
+            ("a*b*c", "a_b_b_c", true),
+            ("a*b*c", "a_c_b", false),
+            ("a*a", "a", false),
+            ("a*a", "aa", true),
+            ("**", "", true),
+        ];
+        for (pattern, name, expected) in cases {
+            assert_eq!(matches_pattern(pattern, name), expected, "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn some_users_may_only_use_some_metrics() {
+        let text = format!(
+            "[users.a]\nrights = [\"read\", \"write\"]\npassword_sha256 = [\"{HASH}\"]\n\
+             metrics = [\"team_a_*\", \"shared\"]\n\
+             [users.b]\nrights = [\"read\"]\npassword_sha256 = [\"{HASH}\"]\n"
+        );
+        let users = read(&text).unwrap();
+        let metrics: Vec<_> = users.metrics().collect();
+        let (name, Some(view)) = metrics[0] else {
+            panic!("{metrics:?}");
+        };
+        assert_eq!(name, "a");
+        assert!(view.allows("team_a_cpu") && view.allows("shared") && !view.allows("shared2"));
+        assert_eq!(metrics[1], ("b", None));
+
+        let user = |rights: &str, metrics: &str| {
+            format!(
+                "[users.a]\nrights = [{rights}]\npassword_sha256 = [\"{HASH}\"]\nmetrics = {metrics}\n"
+            )
+        };
+        let error = read(&user("\"read\", \"admin\"", "[\"a\"]")).unwrap_err();
+        assert!(
+            error.contains("line 4, can't have the right `admin` or `replicate`"),
+            "{error}"
+        );
+        assert!(read(&user("\"replicate\"", "[\"a\"]")).is_err());
+        let error = "`metrics` in line 4 must be a list of 1 to 1000 names of metrics";
+        for metrics in ["[]", "\"a\"", "[\"a b\"]", "[\"\"]", "[1]"] {
+            let found = read(&user("\"read\"", metrics)).unwrap_err();
+            assert!(found.contains(error), "{metrics}: {found}");
+        }
+        let long = format!("[\"{}\"]", "a".repeat(MAX_PATTERN_BYTES + 1));
+        assert!(read(&user("\"read\"", &long)).is_err());
     }
 
     #[test]

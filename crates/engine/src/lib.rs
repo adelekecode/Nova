@@ -98,7 +98,8 @@ use nova_storage::{
     store_rules, sync,
 };
 use nova_types::{
-    InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
+    InvalidLabels, LabelFilter, MetricName, Point, Retention, Selector, SeriesId, SeriesKey,
+    is_stale_marker,
 };
 pub use previews::{Preview, PreviewError};
 pub use replication::{ChangeCursor, ChangeLine, ReplicationOptions, describe_change};
@@ -1578,6 +1579,17 @@ impl Engine {
         let result = read(&reader);
         self.shared.report_new_gaps();
         result
+    }
+
+    /// Returns the metrics of the points from which the values in a metric are calculated, if it is the name or has
+    /// the values of a rollup, or has a series into which a rollup calculates. Each is there once.
+    #[must_use]
+    pub fn sources_of(&self, metric: &MetricName) -> Vec<MetricName> {
+        let rules = self.shared.rules.get();
+        let mut sources: Vec<_> = rules.rollups().sources_of(metric).cloned().collect();
+        sources.sort_unstable_by(|one, other| one.as_str().cmp(other.as_str()));
+        sources.dedup();
+        sources
     }
 
     /// Returns how long points are kept in series that no rule matches.
