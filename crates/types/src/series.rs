@@ -519,10 +519,22 @@ pub fn parse_label_names(mut text: &str) -> Option<Vec<String>> {
 /// cut after 100 characters, so that the message stays readable.
 #[must_use]
 pub fn shortened(name: &str) -> Cow<'_, str> {
-    const SHOWN: usize = 100;
     match name.char_indices().nth(SHOWN) {
         None => escape(name),
         Some((end, _)) => Cow::Owned(format!("{}...", escape(&name[..end]))),
+    }
+}
+
+/// How many characters of a name an error shows.
+const SHOWN: usize = 100;
+
+/// Returns text that is on one line already, such as a series as it [is written](SeriesKey), cut after 100 characters
+/// as [`shortened`] cuts a name.
+#[must_use]
+pub fn cut(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(SHOWN) {
+        None => Cow::Borrowed(text),
+        Some((end, _)) => Cow::Owned(format!("{}...", &text[..end])),
     }
 }
 
@@ -888,7 +900,7 @@ mod tests {
     use super::{
         InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABELS, MAX_STORED_LABELS,
         MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES, Selector,
-        SeriesKey, escape, label_name, parse_label_names, shortened, write_label_names,
+        SeriesKey, cut, escape, label_name, parse_label_names, shortened, write_label_names,
     };
     use crate::{InvalidMetricName, MetricName};
 
@@ -1069,6 +1081,8 @@ mod tests {
         let long = "é".repeat(101);
         assert_eq!(shortened(&long), format!("{}...", "é".repeat(100)));
         assert_eq!(shortened(&long[2..]), "é".repeat(100));
+        assert_eq!(cut(&long), format!("{}...", "é".repeat(100)));
+        assert_eq!(cut("a{b=\"c\\nd\"}"), "a{b=\"c\\nd\"}");
     }
 
     #[test]

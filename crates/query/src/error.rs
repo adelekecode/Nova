@@ -25,7 +25,7 @@ pub enum QueryError {
     #[error(transparent)]
     Source(#[from] SourceError),
     /// The source returned data that breaks its guarantees, as damaged storage can.
-    #[error("corrupt data in series {}: {problem}", nova_types::shortened(&series.to_string()))]
+    #[error("corrupt data in series {}: {problem}", nova_types::cut(&series.to_string()))]
     Corrupt {
         /// The affected series.
         series: SeriesKey,
