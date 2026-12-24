@@ -277,6 +277,11 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **A write that would create a series while the machine is short of memory gets `MEMORY_SHORT`**, and over HTTP the
+  status 503 instead of 422, because the same write works once there is memory again. Before, it got
+  `SERIES_MEMORY_LIMIT`, which now only says that the series there are fill `max_memory_bytes`. Points of existing series
+  are stored as before, also those in the same request over HTTP or from Prometheus.
+  [When memory gets short](docs/OPERATIONS.md#when-memory-gets-short)
 - **`incomplete_answers = "refuse"` applies to `RANGE` too. Check this before you upgrade if you use the setting.** If
   a point that `RANGE` needs can't be read, it now answers with the error `INCOMPLETE`, as `QUERY`, HTTP, PromQL and
   the `TS` commands do. Before, it left the point out without a word. A series that Nova doesn't know, but that may

@@ -900,7 +900,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (code) (rate(nova_errors_total{instance=~\"$instance\",command=~\"write|batch|http_write\",code=~\"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT\"}[$__rate_interval]))",
+          "expr": "sum by (code) (rate(nova_errors_total{instance=~\"$instance\",command=~\"write|batch|http_write\",code=~\"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT|MEMORY_SHORT\"}[$__rate_interval]))",
           "legendFormat": "writes: {{code}}",
           "range": true,
           "instant": false,

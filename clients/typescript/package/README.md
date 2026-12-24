@@ -148,6 +148,7 @@ Nothing is lost silently, unless your program ends in the middle:
 | That takes longer than `timeout`, 30 seconds by default | `write` and `writeMany` throw `NotStored` and give up. `flush` throws it too, but its numbers still wait, and the writer goes on |
 | The same with `close` | It throws `NotStored`, and the writer ends. The numbers are only in `error.points` |
 | The server refuses some, for example because there are too many series | `NotStored` has exactly these. All others are stored. A writer reports them with the next `flush` or `close`, and until then `add` throws too |
+| Memory is short on the machine of the server, and some would create a series (`MEMORY_SHORT`) | The same, so that the others don't wait for them. Write `error.points` again later |
 | The password is wrong | `NotStored` at once. A writer tries again after 30 seconds |
 | 100,000 numbers wait already (`maxWaiting`) | `write` and `add` throw `NotStored` at once, with the number that they didn't take. `writeMany` waits for room, unless the server is away |
 | You call `nova.close()` | It waits for everything, also for writers. It throws `NotStored` with what they couldn't store in time |
