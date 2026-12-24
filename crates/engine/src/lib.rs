@@ -58,7 +58,6 @@ pub use copies::{
     MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, checksum as file_checksum,
     install_copy, remove_copies,
 };
-pub use counting::most_counted;
 pub use deletions::MAX_DELETIONS;
 use deletions::{Deletions, Files, Hidden};
 pub use descriptions::Description;
