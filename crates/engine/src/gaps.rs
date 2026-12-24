@@ -264,6 +264,12 @@ impl State {
     }
 }
 
+/// Returns whether a read found a block damaged, whether it has a note yet or not. Before one did, nobody can know.
+pub fn is_found(gaps: &GapBook, block: &SegmentBlock<'_>) -> bool {
+    segment_number(block.segment())
+        .is_some_and(|segment| gaps.is_lost(segment, block.file_range().start))
+}
+
 /// Reads a block for a query into the memory of other columns, and reads it once more if it looks damaged. Returns
 /// `None` if its points are lost, for now or for good. Other errors say nothing about the data, and fail the read.
 pub fn read_block<'a>(
@@ -326,9 +332,7 @@ fn read_with<'a, T>(
         repeated,
         noticed_ms,
     } = *lost;
-    let segment = segment_number(block.segment());
-    let offset = block.file_range().start;
-    if segment.is_some_and(|segment| gaps.is_lost(segment, offset)) {
+    if is_found(gaps, block) {
         return Ok(None);
     }
     let error = match read(block, files) {

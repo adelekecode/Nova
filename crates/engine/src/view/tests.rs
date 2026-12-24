@@ -721,13 +721,21 @@ fn damage_leaves_out_only_the_damaged_block_where_it_is_needed() {
         (result.explain.chunks_lost, result.incomplete.len()),
         (1, 1)
     );
-    // Statistics of the block answer these.
-    for (function, expected) in [(Function::Count, 20_100.0), (Function::Sum, 40_300.0)] {
+    let missing = result.incomplete[0].points.unwrap();
+    // The statistics of the block don't answer for it anymore once a read found it damaged, and its points count as
+    // missing. Each of them on disk has the value 2.
+    #[expect(clippy::cast_precision_loss, reason = "a block has few points")]
+    let lost = missing as f64;
+    for (function, expected) in [
+        (Function::Count, 20_100.0 - lost),
+        (Function::Sum, 40_300.0 - 2.0 * lost),
+    ] {
         let query = query("cpu", all, aggregation(function, None, &[]));
         let result = engine
             .query(&query, &Limits::default(), &Cancellation::new())
             .unwrap();
-        assert_eq!(result.incomplete, []);
+        assert_eq!(result.incomplete.len(), 1, "{function:?}");
+        assert_eq!(result.incomplete[0].points, Some(missing));
         assert_eq!(result.series[0].points, [Point::new(0, expected)]);
     }
     let last = query("cpu", all, Operation::Last(200));

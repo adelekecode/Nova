@@ -472,12 +472,16 @@ impl<'a> Source for Reader<'a> {
             let visible = blocks.filter(|block| !is_hidden(&hidden, block));
             chunks.extend(visible.map(|block| {
                 let stats = block.stats();
+                // The totals of a block that a read found damaged count no more than its points: a query reads it, and
+                // says that they are missing.
+                let is_found = |lost: &LostBlocks<'_>| gaps::is_found(lost.book, &block);
+                let is_damaged = self.gaps.as_ref().is_some_and(is_found);
                 ChunkInfo {
                     chunk: Chunk::Disk(block, hidden.within(stats.start, stats.end)),
                     first_timestamp: stats.start,
                     last_timestamp: stats.end,
                     count: u64::from(stats.count),
-                    statistics: Some(Statistics {
+                    statistics: (!is_damaged).then_some(Statistics {
                         min: stats.min,
                         max: stats.max,
                         // Version 1 of the format has none of the following, so a query that needs them reads

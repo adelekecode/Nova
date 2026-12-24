@@ -90,6 +90,10 @@ how many at most, or `-` if that isn't known. It lists at most 100 of them:
 SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 60000 120000 -
 ```
 
+Nova learns that a block is damaged when something reads it. Until then, answers that come from the totals Nova keeps of
+each block, without reading it, as `COUNT`, `MIN`, `MAX`, and `SUM` over whole blocks do, still count its points. From
+then on, every answer says that they are missing, whichever command, function, or periods ask for them.
+
 **A metric without labels there can stand for series that Nova doesn't know.** If a segment is damaged so badly that
 nothing says which series it had, any answer about a metric may lack some of them. Usually nothing says when its points
 were either, so every query of points says so, whatever its range, until the segment can be read again. After a backup
