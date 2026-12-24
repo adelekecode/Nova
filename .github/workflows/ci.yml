@@ -42,7 +42,8 @@ jobs:
           ! grep -E 'nova-prom(ql|etheus)' <<< "$tree"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --workspace --all-features
+      # All failures at once, instead of those of the first crate that has one.
+      - run: cargo test --workspace --all-features --no-fail-fast
       # Nobody else builds this, but it has to stay possible.
       - name: Build without HTTP
         run: cargo clippy -p nova-server --all-targets --no-default-features -- -D warnings
@@ -417,7 +418,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
+      - run: cargo llvm-cov --workspace --all-features --no-fail-fast --lcov --output-path lcov.info
       - name: Summarize
         run: |
           {
