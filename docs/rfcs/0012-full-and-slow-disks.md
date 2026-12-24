@@ -323,9 +323,43 @@ exact, but none of them meets the condition. Parts stay at a fixed 4 MiB, as in 
 
 ### Next step: a new log without waiting
 
-A new log could be created and synced before it is needed, outside the lock that writes need. Only the sync of the old
-log's end would remain while writes wait. This changes what a start may find in the directory, an empty log that
-nothing refers to yet, so it belongs with the start and the log's format, and isn't built.
+This is a design, not built yet. Today a new log starts with three syncs while writes wait for the lock of the log: the
+old log with its end, the new file with its start, and the directory with its name. Each can wait behind a part of a
+merge on its way to the disk.
+
+**What Redis does.** Redis starts a new file of its log only when it rewrites the log. In `openNewIncrAofForAppend` it
+opens the new file without syncing it, writes its list of files with a sync, a rename and a sync of the directory, and
+hands the sync and close of the old file to its background thread. With `appendfsync everysec`, every sync of the log
+runs in that thread. A write waits only when a sync is still running and is more than 2 seconds late, and then it is
+written anyway and counted in `aof_delayed_fsync`. With `always`, it syncs before answering, while all clients wait.
+
+**What has to hold after a crash.** A start reads the logs in order, and only a log that nothing but empty logs follow
+may lack its end. So:
+
+1. A new log has its name only once its start is durable, as now.
+2. Nothing in log N+1 is durable before log N is durable up to its end. Otherwise a crash could keep later writes and
+   lose earlier ones, which a start would see as a log damaged in the middle.
+3. A write in log N+1 is confirmed with `always` or `group`, and sent to replicas, only once rule 2 holds for it.
+4. Where log N+1 begins in the stream of replication is durable before any write in it.
+
+**The change.**
+
+- The background thread creates log N+1 ahead of time, with its start, the sync of the file and of the directory, as
+  soon as log N takes writes. That's two of the three syncs out of the lock. A start already treats an empty log at the
+  end as part of the open one, so it finds nothing new.
+- Under the lock, the switch writes the end of log N and the position as the first frame of log N+1. Neither is synced
+  then.
+- The thread that syncs the log syncs log N's end first, and log N+1 only after that, so rule 2 holds. Log N+1 counts as
+  synced only then. Writes with `always` and `group` wait for that as they wait for any sync, but writes with `fast` no
+  longer wait at all, and they are the ones whose longest waits of 200 to 250 ms come from the switch.
+
+**What could be lost.** With the order kept, nothing more than now: with `fast`, the writes since the last sync, as
+always. If a sync left the lock without the order, a crash could keep writes of log N+1 and lose the end of log N. That
+would leave a hole in the middle, and a replica could get changes whose predecessors the primary no longer has. Rule 3
+is there for this.
+
+It changes no format. It only changes when a log is created and synced, so it is measured as above: the longest wait
+at 20 MB/s has to get clearly shorter, and fast disks must not get slower.
 
 ### Reads, and syncs for every write
 
