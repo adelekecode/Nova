@@ -20,8 +20,6 @@ pub const NEWEST_PROTOCOL: u32 = 1;
 ///
 /// A client that wants to know before it sends something asks with `HELLO`. A name never changes its meaning and is never
 /// used again: what clients would notice gets a new name. A new error code, or a field of `INFO`, gets none.
-///
-/// Queries by the name of a rollup will need one. A server that doesn't know them finds no series, and says nothing.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Feature {
@@ -43,6 +41,8 @@ pub enum Feature {
     Replication,
     /// `RETENTION` and its changes.
     Retention,
+    /// Queries by the name of a rollup. A server without them finds no series, and says nothing.
+    RollupNames,
     /// `ROLLUP` and its changes.
     Rollups,
     /// The commands of Redis for time series, such as `TS.ADD`, which only clients of Redis can send.
@@ -51,7 +51,7 @@ pub enum Feature {
 
 impl Feature {
     /// All of them, in the order of their names.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Backup,
         Self::Batch,
         Self::Delete,
@@ -61,6 +61,7 @@ impl Feature {
         Self::Query,
         Self::Replication,
         Self::Retention,
+        Self::RollupNames,
         Self::Rollups,
         Self::TimeSeries,
     ];
@@ -78,6 +79,7 @@ impl Feature {
             Self::Query => "query",
             Self::Replication => "replication",
             Self::Retention => "retention",
+            Self::RollupNames => "rollup-names",
             Self::Rollups => "rollups",
             Self::TimeSeries => "timeseries",
         }

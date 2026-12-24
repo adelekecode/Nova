@@ -665,7 +665,7 @@ A client can send `AUTH` and more commands without waiting: they are carried out
 
 ```text
 HELLO
-HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=backup,batch,delete,describe,http,lists,query,replication,retention,rollups,timeseries
+HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=backup,batch,delete,describe,http,lists,query,replication,retention,rollup-names,rollups,timeseries
 ```
 
 - **`protocol`** is the version that this connection speaks, and **`protocols`** are the oldest and the newest that the
@@ -691,6 +691,7 @@ HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=backup,batch,d
 | `query` | [`QUERY` and `EXPLAIN QUERY`](#queries) |
 | `replication` | [`REPLICA`](#replication), and servers that follow a primary. It has to be turned on in the settings |
 | `retention` | [`RETENTION`](#retention) |
+| `rollup-names` | [Queries](#rollups) by the name of a rollup, such as `cpu:1m`. A server without them answers that there are no series |
 | `rollups` | [`ROLLUP`](#rollups) |
 | `timeseries` | The other commands of Redis for time series, such as `TS.ADD` and `TS.RANGE`, for [Redis clients](REDIS.md) |
 

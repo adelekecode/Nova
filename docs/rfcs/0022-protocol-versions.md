@@ -91,7 +91,7 @@ this.
 | May be added at any time | Needs a new version |
 | --- | --- |
 | Commands | Removing a command, or a word of one |
-| Optional words in commands, where an error was the answer before | Another meaning of a request that worked |
+| Answers where an error was before, such as for optional words | Another meaning of a request that worked |
 | Error codes | Another code for the same mistake |
 | Names in `HELLO`, `INFO`, `EXPLAIN`, and `MEMORY` | Removing or renaming one |
 | Fields in JSON objects | Removing or renaming one, or another type |
@@ -122,9 +122,10 @@ Nobody plans one. It is only worth it if something in version 1 is in the way, n
 
 | Client | Change |
 | --- | --- |
-| `nova-client`, the packages for Python and Node.js | Send `HELLO` when they connect. If a method needs a feature that is missing, they say "this needs a server with rollups; this one has version 0.2.0" instead of passing on `UNKNOWN_COMMAND` |
-| `nova-cli` | The same. `DOCTOR` shows both versions, and says if one of them is too old for the other |
-| Servers without `HELLO` | Answer `UNKNOWN_COMMAND`. The client then assumes version 1 and no features, and tries |
+| `nova-client` | Sends `HELLO` with each new connection. If a server doesn't know a command, it says "this needs a server with rollups; this one has version 0.2.0" instead of passing on `UNKNOWN_COMMAND` |
+| The packages for Python and Node.js | Say the same, but only ask with `HELLO` once a server doesn't know a command |
+| `nova-cli` | The same as the packages. `DOCTOR` shows both versions, and says if one of them is too old for the other |
+| All of them, with a server without `HELLO` | It answers `UNKNOWN_COMMAND`. The client then assumes version 1, and sends commands as before |
 
 That last row only matters if the first release comes without `HELLO`. **So it should be in the first release.** It is
 small, and otherwise every client has to handle servers that can't be asked.
@@ -135,8 +136,9 @@ small, and otherwise every client has to handle servers that can't be asked.
   were sent ahead.
 - The list of features against the list of commands.
 - **Answers that must not change:** a file holds about 60 requests and their exact answers in version 1, for a small
-  fixed database. It can get longer, but a line in it can't change. CI compares it with the last commit on `main`, and
-  fails if a line is gone or different.
+  fixed database. It can get longer, but a line in it can't change. Of the errors, only those are in it that stay errors
+  in every version, or nothing could be added in their place. CI compares it with the last commit on `main`, and fails
+  if a line is gone or different.
 - **Clients of the last release:** CI takes the directory `clients` and the program `nova-cli` from the last tag, and
   runs `clients/check.py` with today's server. The packages are installed as published. Until there is a release, the
   job says so and does nothing.
@@ -164,8 +166,8 @@ All of the above, with these differences:
 - **More features than in the table:** `rollups`, `backup`, `replication`, and `http` exist now, and `timeseries` stands
   for the commands of Redis, such as `TS.ADD`, which belonged to nothing. A witness of automatic failover only names
   `replication`. `http` and `replication` say what the server can do, also if its settings turn it off.
-- **Queries by the name of a rollup** will need a feature of their own, because an older server finds no series for them
-  and says nothing.
+- **Queries by the name of a rollup** have a feature of their own, `rollup-names`, because an older server finds no series
+  for them and says nothing.
 - **Who asks when:** `nova-client` sends `HELLO` when it connects. `nova-cli` and the packages for Python and Node.js ask
   when a server doesn't know a command, since their connections belong to a Redis library or to a person. What they say is
   the same.

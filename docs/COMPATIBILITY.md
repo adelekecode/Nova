@@ -34,12 +34,14 @@ version of Nova. `HELLO` [tells both](COMMANDS.md#asking-what-a-server-can-do).
 - Names of the metrics in `/metrics`, and the fields of `/status`
 - What programs call in `nova-client` and in the packages for Python and Node.js
 
+New fields, metrics, and settings may appear at any time, so programs should ignore what they don't know.
+
 Not covered, because it is for people or for Nova itself:
 
-- The text of errors, after the code
+- The text of errors. Only the code before it is covered
 - What the log says, and how `nova-cli` shows something on a terminal
-- What servers send each other. The [guide to upgrades](guides/upgrades.md#3-upgrade-servers-with-replicas) says which
-  versions work together
+- What servers send each other. [Upgrade the replicas first](COMMANDS.md#replication), as the [guide to
+  upgrades](guides/upgrades.md#3-upgrade-servers-with-replicas) explains
 - The files in the data directory. Nova reads old ones, but other programs shouldn't
 - `nova-bench`, and everything that the documentation says is still being worked on
 
@@ -51,7 +53,7 @@ Prometheus](PROMETHEUS.md), and [PromQL](PROMQL.md).
 | May be added at any time | Needs a new version of the protocol |
 | --- | --- |
 | Commands | Removing a command, or a word of one |
-| Optional words in commands, where an error was the answer before | Another meaning of a request that worked |
+| Answers where an error was before, such as for new functions and optional words | Another meaning of a request that worked |
 | Codes of errors | Another code for the same mistake |
 | Names in `HELLO`, `INFO`, `EXPLAIN`, `MEMORY`, `REPLICA`, and `BACKUP STATUS` | Removing or renaming one |
 | Words at the end of `BACKUP` | Another form or order of an answer to the same request |
@@ -64,7 +66,8 @@ Prometheus](PROMETHEUS.md), and [PromQL](PROMQL.md).
 programs could rely on the mistake, it is treated as a change.
 
 A [file with requests and their exact answers](../crates/server/tests/protocol/version-1.txt) is checked for every change
-to Nova. Lines can be added to it, but not changed.
+to Nova. Lines can be added to it, but not changed. It also has the errors that stay errors, such as for a number that
+isn't one. Any other error may become an answer.
 
 ## What your program has to do
 

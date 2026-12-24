@@ -24,7 +24,8 @@ use anyhow::anyhow;
 use nova_engine::{EngineError, key_bytes};
 use nova_metrics::Entered;
 use nova_protocol::{
-    Command, Hello, Login, NEWEST_PROTOCOL, NO_PLACE, OLDEST_PROTOCOL, parse, parse_auth, parse_hello,
+    Command, Hello, Login, NEWEST_PROTOCOL, NO_PLACE, OLDEST_PROTOCOL, parse, parse_auth,
+    parse_hello,
     resp::{self, MalformedRequest, Reply, Start, Version},
     timeseries::{CreateOptions, TimeSeriesCommand},
 };

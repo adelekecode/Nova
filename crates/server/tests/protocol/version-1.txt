@@ -9,7 +9,8 @@
 # = the whole answer. In it, <any> stands for one word that is different each time, <empty> for the empty one after a space
 #   at the end, and <more> for words that may be added there
 # ~ an answer that starts with this word, and has at least these names, each with a value: more may be added
-# ! the code of an error: the text after it is for people, and may change
+# ! the code of an error: the text after it is for people, and may change. Only what stays a mistake forever is here. A
+#   request that a later version could understand, such as one with a new function, isn't, or it could never be added
 
 # Checking the connection.
 > PING
@@ -20,12 +21,10 @@
 ~ HELLO server version protocol protocols features
 > HELLO 1
 ~ HELLO server version protocol protocols features
-> HELLO 2
+> HELLO 0
 ! PROTOCOL_VERSION
 > HELLO one
 ! PROTOCOL_VERSION
-> HELLO 1 2
-! WRONG_ARITY
 > INFO
 ~ INFO version git rustc profile durability retention retention_rules metrics series memory_bytes segments points
 > AUTH secret
@@ -38,21 +37,19 @@
 # Mistakes. The connection stays open.
 > NOPE
 ! UNKNOWN_COMMAND
-> PING again
-! WRONG_ARITY
-> WRITE cpu 1
+> WRITE cpu
 ! WRONG_ARITY
 > WRITE cpu x 1
 ! INVALID_NUMBER
 > WRITE cpu 1 x
 ! INVALID_NUMBER
-> WRITE 1cpu! 1 1
+> WRITE cpu} 1 1
 ! INVALID_METRIC
 > WRITE cpu{host="a 1 1
 ! INVALID_LABELS
 > RANGE cpu 9 1
 ! INVALID_RANGE
-> RANGE cpu
+> RANGE
 ! WRONG_ARITY
 
 # Writing, and reading one series.
@@ -90,8 +87,6 @@
 = POINTS 0 <empty>
 > WRITE disk{path="C:\\ \"x\" y"} 1 1
 = OK
-> WRITE disk{__name__="x"} 1 1
-! INVALID_LABELS
 
 # Queries.
 > QUERY cpu 0 2000
@@ -126,14 +121,12 @@
 ! INVALID_MATCHER
 > QUERY mem{host=~"("} 0 9
 ! INVALID_REGEX
-> QUERY mem 0 9 MEDIAN
+> QUERY mem 0 9 NOPE
 ! INVALID_OPERATION
 > QUERY mem 0 9 LAST 0
 ! INVALID_LAST
 > QUERY mem 0 9 MAX EVERY 0
 ! INVALID_BUCKET
-> QUERY mem 0 9 LAST 1 BY host
-! INVALID_OPERATION
 > EXPLAIN QUERY mem 0 99000 MAX
 ~ EXPLAIN series_considered chunks_read chunks_pruned chunks_from_statistics chunks_lost points_scanned points_returned peak_memory_bytes duration_us
 
@@ -186,7 +179,7 @@
 = OK
 > RETENTION REMOVE bills
 ! UNKNOWN_RULE
-> RETENTION SET logs 30 days
+> RETENTION SET logs
 ! WRONG_ARITY
 > RETENTION SET logs soon
 ! INVALID_RETENTION
@@ -200,9 +193,13 @@
 = OK
 > ROLLUP
 = ROLLUPS 2 mem:1m mem 1m MAX,COUNT 365d - - 0 hourly temperature 1h MIN,MAX,SUM,COUNT forever <any> - 0
-> ROLLUP SET mem EVERY 1m OF MIN
+> QUERY mem:1m 0 99000 MAX EVERY 60000 BY room
+= SERIES 2 mem:1m 1 0 10 mem:1m{room="hall"} 2 0 3 60000 5
+> QUERY mem:1m{host="a"} 0 99000 COUNT
+= SERIES 1 mem:1m{host="a",room="hall"} 1 0 2
+> ROLLUP SET cpu EVERY 1h AS hourly
 ! ROLLUP_EXISTS
-> ROLLUP SET mem EVERY 1ms
+> ROLLUP SET mem EVERY 0s
 ! INVALID_ROLLUP
 > ROLLUP REMOVE hourly
 = OK
@@ -241,10 +238,16 @@
 > BACKUP STATUS
 ~ BACKUPS running last last_ended last_took_ms last_result last_unusable_segments newest newest_time newest_points newest_bytes newest_damaged_blocks
 
+# Names of labels with any text, which are in quotes unless they only have letters, digits, _ and dots.
+> WRITE web{"http route"="/a b",service.name="shop"} 1 2
+= OK
+> RANGE web{service.name="shop","http route"="/a b"} 0 9
+= POINTS 1 1 2
+> QUERY web{"http route"=~"/a.*"} 0 9 MAX BY "http route"
+= SERIES 1 web{"http route"="/a b"} 1 0 2
+> LIST LABELS web
+= LIST 2 END "http route" service.name
+
 # Replication, which is off here.
-> REPLICA
-! REPLICATION_OFF
 > REPLICA PROMOTE
-! REPLICATION_OFF
-> REPLICATE 1 1
 ! REPLICATION_OFF

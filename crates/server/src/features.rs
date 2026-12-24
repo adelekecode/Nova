@@ -78,13 +78,14 @@ mod tests {
         for (line, feature) in others {
             assert_eq!(find(line), Some(feature), "{line}");
         }
-        // A name that no command has must stand for something else.
+        // A name that no command has must stand for something else. `QUERY` also belongs to servers that find nothing
+        // for the name of a rollup.
         let found: BTreeSet<_> = others.into_iter().map(|(_, feature)| feature).collect();
         let without: Vec<_> = Feature::ALL
             .into_iter()
             .filter(|feature| !found.contains(feature))
             .collect();
-        assert_eq!(without, [Feature::Http]);
+        assert_eq!(without, [Feature::Http, Feature::RollupNames]);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::{
 };
 
 use nova_client::{
-    Aggregation, Client, Error, Feature, Function, LabelMatcher, LabelSet, MatchKind, Operation, Options,
-    Point, Retention, Selector, SeriesKey,
+    Aggregation, Client, Error, Feature, Function, LabelMatcher, LabelSet, MatchKind, Operation,
+    Options, Point, Retention, Selector, SeriesKey,
 };
 use nova_server::ServerLimits;
 use support::{Fault, Network, Server};
