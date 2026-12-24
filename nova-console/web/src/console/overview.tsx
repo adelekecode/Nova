@@ -36,6 +36,7 @@ import {
 } from "./overview/data.ts";
 import { Pulse } from "./overview/pulse.tsx";
 import {
+  DamageNote,
   NotRunning,
   Page,
   PageHeader,
@@ -115,6 +116,7 @@ function Contents({ database, stats }: { database: Database; stats: Stats }) {
           Explore
         </LinkButton>
       </PageHeader>
+      <DamageNote database={database} />
       {Boolean(error) && (
         <div className="mb-6">
           <Problem onRetry={reload}>{messageOf(error)}</Problem>
@@ -415,6 +417,7 @@ function Empty() {
   };
   return (
     <Page>
+      <DamageNote database={database} />
       <PageHeader title={database.name}>
         <StateLabel state={database.state} />
       </PageHeader>

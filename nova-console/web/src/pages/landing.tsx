@@ -60,7 +60,7 @@ export function Landing() {
               </p>
             </div>
             <div className="mt-12 grid items-start gap-x-6 gap-y-10 lg:grid-cols-2">
-              <Request title="The kitchen sends its temperature" answer={`{"written": 1}`} note="Once you have this answer, the reading is on disk."><Snippets snippets={writeSnippets(NOVA_URL, "nova_your_key")} /></Request>
+              <Request title="The kitchen sends its temperature" answer={`{"written": 1}`} note="Once you have this answer, the reading is stored and survives a crash. Only if the whole machine fails can the last second be lost."><Snippets snippets={writeSnippets(NOVA_URL, "nova_your_key")} /></Request>
               <Request title="You ask for the average of each room" answer={`{\n  "took_us": 212,\n  "series": [{\n    "labels": [["room", "kitchen"]],\n    "points": [[1797246300000, 21.5]],\n    …\n  }],\n  …\n}`} note="With the points of each room, and how long it took."><Snippets snippets={querySnippets(NOVA_URL, "nova_your_key")} /></Request>
             </div>
             <LinkButton to="/docs" look="quiet" className="mt-10">Read the docs<Icon name="arrow" size={16} /></LinkButton>

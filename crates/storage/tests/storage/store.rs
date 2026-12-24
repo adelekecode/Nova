@@ -221,6 +221,83 @@ fn missing_files() {
     );
 }
 
+/// When the points of a segment were is known without the segment and the copy of its index, as long as nobody else
+/// changed the database.
+#[test]
+fn the_times_of_a_segment_are_known_without_it() {
+    let directory = tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    for (series, points) in [("a", vec![(5, 1.0), (9, 2.0)]), ("b", vec![(1, 1.0)])] {
+        let mut writer = store.create_segment().unwrap();
+        writer
+            .add_series(&Arc::new(key(series, &[])), self::points(&points))
+            .unwrap();
+        let segment = Arc::new(writer.finish().unwrap());
+        store.commit(&[segment], 1).unwrap();
+    }
+    drop(store);
+    let kept = tempdir().unwrap();
+    for name in [FIRST, FIRST_INDEX] {
+        fs::rename(path(name), kept.path().join(name)).unwrap();
+    }
+    let times = |store: &SegmentStore| {
+        let [unusable] = store.unusable() else {
+            panic!("{:?}", store.unusable());
+        };
+        assert!(unusable.index.is_none());
+        let times = unusable.times?;
+        Some((times.first, times.last, times.points))
+    };
+
+    // Also after changes, and further starts.
+    for round in 0..3 {
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        assert_eq!(times(&store), Some((5, 9, 2)), "{round}");
+        let segment = Arc::new(write_segment(&mut store, &one_point(1.0)));
+        store.commit(&[segment], 2).unwrap();
+    }
+
+    // An earlier build changes the manifest, but not this file. The segment could be another one by then.
+    let before = fs::read(path("TIMES")).unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let last = Arc::clone(store.segments().last().unwrap());
+    store.remove(&[last]).unwrap();
+    drop(store);
+    let after = fs::read(path("TIMES")).unwrap();
+    assert_ne!(before, after);
+    fs::write(path("TIMES"), before).unwrap();
+    assert_eq!(times(&SegmentStore::open(directory.path()).unwrap()), None);
+    // The entry is gone for good.
+    assert_eq!(times(&SegmentStore::open(directory.path()).unwrap()), None);
+    // With the file as it should be, it is known.
+    fs::write(path("TIMES"), &after).unwrap();
+    assert!(times(&SegmentStore::open(directory.path()).unwrap()).is_some());
+
+    // A damaged or missing file is as if there had never been one, and written again.
+    fs::write(path("TIMES"), &after[..after.len() - 1]).unwrap();
+    assert_eq!(times(&SegmentStore::open(directory.path()).unwrap()), None);
+    fs::rename(kept.path().join(FIRST), path(FIRST)).unwrap();
+    drop(SegmentStore::open(directory.path()).unwrap());
+    fs::rename(path(FIRST), kept.path().join(FIRST)).unwrap();
+    assert!(times(&SegmentStore::open(directory.path()).unwrap()).is_some());
+}
+
+/// The number of a segment that is gone could still be in notes or in a file that an entry is about.
+#[test]
+fn no_number_is_used_again_after_a_restart() {
+    let directory = tempdir().unwrap();
+    let mut numbers = Vec::new();
+    for _ in 0..3 {
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        let segment = Arc::new(write_segment(&mut store, &one_point(1.0)));
+        store.commit(std::slice::from_ref(&segment), 1).unwrap();
+        numbers.extend(store.numbers());
+        store.remove(&[segment]).unwrap();
+    }
+    assert_eq!(numbers, [1, 2, 3]);
+}
+
 #[test]
 fn damage_to_any_byte_of_the_manifest_is_reported() {
     let directory = tempdir().unwrap();

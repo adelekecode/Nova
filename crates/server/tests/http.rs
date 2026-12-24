@@ -873,6 +873,23 @@ async fn points_of_known_series_are_stored_at_the_limit() {
 }
 
 #[tokio::test]
+async fn points_of_known_series_are_stored_while_the_machine_is_short_of_memory() {
+    let server = Server::start().await;
+    assert_eq!(server.write("a 1 1\nb 1 1").await.status, 200);
+    server.engine.refuse_new_series(true);
+    let all = "c 1 1\na 2 2\nd 1 1\nb 2 2\nb 3 3";
+    let answer = server.write(all).await;
+    assert_eq!((answer.status, &*answer.code()), (503, "MEMORY_SHORT"));
+    assert!(answer.head.contains("\r\nretry-after: 5\r\n"), "{answer:?}");
+    assert_eq!(answer.json()["points"], 3);
+    assert_eq!(server.points(), 5);
+
+    server.engine.refuse_new_series(false);
+    assert_eq!(server.write(all).await.status, 200);
+    assert_eq!(server.points(), 7);
+}
+
+#[tokio::test]
 async fn a_query_that_needs_too_much_is_not_worth_repeating() {
     let mut limits = ServerLimits::default();
     limits.query.max_result_points = 2;

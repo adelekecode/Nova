@@ -2,7 +2,7 @@ Nova is young. Much of it works well and is tested hard, and some things that yo
 
 ## Keep another copy
 
-**The console makes no backups.** When Nova says that a point is stored, it is on disk, and it survives a crash of the server. But if that disk is lost, your data is too. If you delete a database, nobody can bring it back.
+**The console makes no backups.** When Nova says that a point is stored, it survives a crash or a restart of the database. If the whole machine fails at once, the points of about the last second can be lost, and if its disk is lost, so is your data. If you delete a database, nobody can bring it back.
 
 So use Nova for numbers that you could do without, or that you have somewhere else as well. The formats of its files will still change before the first release.
 
@@ -11,9 +11,10 @@ So use Nova for numbers that you could do without, or that you have somewhere el
 | Missing | What it means for you |
 | --- | --- |
 | Backups | To keep a copy of every point, ask for them with your own program and store them. **Export** on the [Data page](query-data#export) saves the rows that are loaded, which is enough for a small metric. |
-| Deleting single points | You can replace a wrong value by [writing the same time again](write#one-value-for-each-moment). Everything else expires by itself, or goes with the whole database. |
-| Choosing how long points are kept | Every database keeps them for {{limits.retention_ms}}. |
+| Deleting single points | You can replace a wrong value by [writing the same time again](write#one-value-for-each-moment). Everything else expires by itself, or goes with the whole database. [A Nova of your own](deleting) can delete points. |
+| Choosing how long points are kept | Every database keeps them for {{limits.retention_ms}}. [A Nova of your own](retention) has limits for everything, or for some series. |
 | Rollups | A value per hour that stays when the points expire is only possible in [a Nova of your own](rollups). |
+| Redis clients | The console can only be reached over HTTP. [A Redis client](redis) needs a Nova of your own. |
 | Teams | A database belongs to one account. Others can only use it through a [key](keys), and nobody else sees your [dashboards](dashboards). |
 | Requests from web pages | Only programs on a server or computer can use the API. [Why that is](keys#keep-a-key-out-of-web-pages) |
 
@@ -23,7 +24,7 @@ This matters if you [run Nova yourself](run):
 
 | Missing | What to do until then |
 | --- | --- |
-| Data divided among several servers | Every server holds all of its data. A [replica](https://github.com/adelekecode/Nova/blob/main/docs/COMMANDS.md#replication) can hold a second copy, answer queries, and take over if the first server fails. |
+| Data divided among several servers | Every server holds all of its data. A [replica](https://github.com/adelekecode/Nova/blob/main/docs/COMMANDS.md#replication) can hold a second copy and answer queries. Replicas are new and off by default, and so is letting one take over by itself, so don't rely on them alone. |
 | Restoring to a chosen moment | You can restore a [backup](https://github.com/adelekecode/Nova/blob/main/docs/OPERATIONS.md#backups) as it was when you made it. |
 | Moving old data to cheaper storage | Set how long points are kept, and keep summaries for longer with [rollups](rollups). |
 

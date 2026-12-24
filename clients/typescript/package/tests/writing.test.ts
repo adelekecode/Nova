@@ -299,6 +299,18 @@ test("only what the server refuses isn't stored", async () => {
   ok("c 1" in server.stored && "c 2" in server.stored);
 });
 
+test("existing series go on while the server creates none", async () => {
+  const server = new FakeServer();
+  server.behave = (batch) => (batch.some(([name]) => name === "new") ? new ServerError("MEMORY_SHORT", "for now") : undefined);
+  const nova = new Nova();
+  const error = await notStored(() => nova.writeMany([point("a", 1, 1), point("new", 1, 1), point("b", 1, 1)]));
+  deepStrictEqual([error.points, (error.cause as ServerError).code], [[point("new", 1, 1)], "MEMORY_SHORT"]);
+  deepStrictEqual(server.stored, { "a 1": "1", "b 1": "1" });
+  server.behave = () => undefined;
+  await nova.writeMany(error.points);
+  ok("new 1" in server.stored);
+});
+
 test("a writer reports what was refused", async () => {
   const server = new FakeServer();
   server.behave = (batch) => (batch.some(([name]) => name === "new") ? tooMany() : undefined);

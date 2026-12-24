@@ -162,7 +162,10 @@ export function mayBeStored(error: unknown): boolean {
   return error instanceof ServerError && error.code === "NO_MAJORITY";
 }
 
-/** Whether the same command can be right later, without any change to it. */
+/**
+ * Whether everything has to wait, because the same command can be right later. `MEMORY_SHORT` isn't one of these: it only
+ * concerns new series and may take long, and measurements of all others would have to wait with them.
+ */
 export function isTemporary(error: NovaError): boolean {
   if (error instanceof ServerError) {
     return ["MEMORY_LIMIT", "DISK_FULL", "IO", "TOO_MANY_ATTEMPTS"].includes(error.code) || isLoginRefused(error) || isNotPrimary(error);

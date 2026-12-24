@@ -900,7 +900,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (code) (rate(nova_errors_total{instance=~\"$instance\",command=~\"write|batch|http_write\",code=~\"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT\"}[$__rate_interval]))",
+          "expr": "sum by (code) (rate(nova_errors_total{instance=~\"$instance\",command=~\"write|batch|http_write\",code=~\"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT|MEMORY_SHORT\"}[$__rate_interval]))",
           "legendFormat": "writes: {{code}}",
           "range": true,
           "instant": false,
@@ -1032,6 +1032,100 @@
         "overrides": []
       },
       "description": "What the merges would read that run if no new segments came. If it only grows, the disk is too slow for the writes.",
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Held up by limits, per second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 53,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(nova_connections_refused_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "connections refused",
+          "range": true,
+          "instant": false,
+          "format": "time_series",
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(nova_connections_evicted_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "connections closed to make room",
+          "range": true,
+          "instant": false,
+          "format": "time_series",
+          "editorMode": "code"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(nova_answers_without_room_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "answers without room",
+          "range": true,
+          "instant": false,
+          "format": "time_series",
+          "editorMode": "code"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(nova_answers_refused_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "answers given up",
+          "range": true,
+          "instant": false,
+          "format": "time_series",
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "description": "Connections past nova_max_connections, and answers past nova_max_waiting_bytes. Idle connections are closed first to make room, and answers wait before they are given up. If this isn't 0, clients wait because of a limit.",
       "options": {
         "legend": {
           "displayMode": "list",

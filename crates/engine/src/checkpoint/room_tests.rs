@@ -506,41 +506,49 @@ fn a_segment_that_expired_is_removed_without_its_file() {
     assert_kept(&engine);
 }
 
-/// Without its index, nobody can tell what the segment had, so nothing that may be older or newer goes.
+/// Nobody can tell which series the segment had. If at least the time of its points is known, it goes once that has
+/// expired, and otherwise nothing newer goes, which may have later values of its points.
 #[test]
-fn a_segment_without_a_copy_of_its_index_still_stops_removing() {
-    let setup = setup();
-    let directory = prepare(&setup, |segments| {
-        fs::remove_file(&segments[0]).unwrap();
-        fs::remove_file(copy_of(&segments[0])).unwrap();
-    });
-    let engine = setup.open(directory.path());
-    expire(&setup, &engine);
-    let_it_run(&engine);
-    assert_eq!(files(directory.path()), 1);
-    assert_eq!(engine.status().unusable_segments, 1);
+fn a_segment_without_a_copy_of_its_index_goes_by_its_times() {
+    for is_damaged in [false, true] {
+        for has_times in [true, false] {
+            let setup = setup();
+            let directory = prepare(&setup, |segments| {
+                fs::remove_file(&segments[0]).unwrap();
+                let copy = copy_of(&segments[0]);
+                if is_damaged {
+                    let mut bytes = fs::read(&copy).unwrap();
+                    let last = bytes.len() - 1;
+                    bytes[last] ^= 1;
+                    fs::write(&copy, bytes).unwrap();
+                } else {
+                    fs::remove_file(copy).unwrap();
+                }
+            });
+            if !has_times {
+                fs::remove_file(directory.path().join("segments/TIMES")).unwrap();
+            }
+            let old = paths(directory.path(), "seg");
+            let engine = setup.open(directory.path());
+            expire(&setup, &engine);
+            if has_times {
+                wait_for_removal(&old);
+                wait_until("the unusable one", || {
+                    engine.status().unusable_segments == 0
+                });
+            } else {
+                let_it_run(&engine);
+                assert!(old.iter().all(|path| path.exists()));
+                assert_eq!(engine.status().unusable_segments, 1);
+            }
+            assert_kept(&engine);
+        }
+    }
 }
 
+/// A segment is waited for as long as some of its points have not expired. Older ones go without it.
 #[test]
-fn a_segment_with_a_damaged_copy_still_stops_removing() {
-    let setup = setup();
-    let directory = prepare(&setup, |segments| {
-        fs::remove_file(&segments[0]).unwrap();
-        let copy = copy_of(&segments[0]);
-        let mut bytes = fs::read(&copy).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 1;
-        fs::write(&copy, bytes).unwrap();
-    });
-    let engine = setup.open(directory.path());
-    expire(&setup, &engine);
-    let_it_run(&engine);
-    assert_eq!(files(directory.path()), 1);
-    assert_eq!(engine.status().unusable_segments, 1);
-}
-
-#[test]
-fn a_segment_whose_points_have_not_all_expired_still_stops_removing() {
+fn a_segment_whose_points_have_not_all_expired_stays_and_older_ones_go() {
     let setup = setup();
     let directory = tempdir().unwrap();
     let engine = setup.open(directory.path());
@@ -556,13 +564,14 @@ fn a_segment_whose_points_have_not_all_expired_still_stops_removing() {
     );
     wait_until("another segment", || engine.disk_segment_count() == 2);
     drop(engine);
-    fs::remove_file(&paths(directory.path(), "seg")[1]).unwrap();
+    let segments = paths(directory.path(), "seg");
+    fs::remove_file(&segments[1]).unwrap();
 
     let engine = setup.open(directory.path());
     expire(&setup, &engine);
+    wait_for_removal(&segments[..1]);
     let_it_run(&engine);
-    assert_eq!(files(directory.path()), 1);
-    assert_eq!(copies(directory.path()), 2);
+    assert!(copy_of(&segments[1]).exists());
     assert_eq!(engine.status().unusable_segments, 1);
 }
 
