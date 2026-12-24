@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use nova_types::{SeriesKey, is_stale_marker};
 
-use crate::{Selection, SourceError, TimeRange, aggregate::Summary};
+use crate::{Runs, Selection, SourceError, TimeRange, aggregate::Summary};
 
 /// A fixed view of stored data.
 ///
@@ -82,6 +82,26 @@ pub trait Source {
     /// Returns an error if the chunk cannot be read or is damaged. A query goes on without it if the error is
     /// [`SourceError::lost`](crate::SourceError::lost).
     fn read(&self, chunk: &Self::Chunk) -> Result<Columns<'_>, SourceError>;
+
+    /// Reads all points of a chunk like [`Source::read`], but may return them as runs of timestamps at a regular
+    /// interval and of repeated values, if the chunk stores them so. Aggregations read this way the chunks that overlap
+    /// no other and have nothing hidden, and add up the runs without unpacking them.
+    ///
+    /// By default, this reads the columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Source::read`].
+    fn read_runs(&self, chunk: &Self::Chunk) -> Result<Contents<'_>, SourceError> {
+        self.read(chunk).map(Contents::Columns)
+    }
+}
+
+/// A chunk's points, from [`Source::read_runs`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Contents<'a> {
+    Columns(Columns<'a>),
+    Runs(Runs),
 }
 
 /// Describes a chunk, which holds at least one point.

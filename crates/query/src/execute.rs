@@ -11,6 +11,7 @@ use crate::{
     bucket::Bucket,
     budget::Budget,
     merge::{Direction, Merge, POINT_BYTES, Piece, Run, count_before},
+    runs::Segment,
     summarize::{summarize, whole_periods},
 };
 
@@ -329,7 +330,7 @@ pub fn add_series<S: Source>(
     rows: &mut BTreeMap<i64, Summary>,
     budget: &mut Budget,
 ) -> Result<(), QueryError> {
-    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
+    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?.read_runs();
     let mut buckets = Buckets {
         query,
         aggregation,
@@ -359,6 +360,13 @@ pub fn add_series<S: Source>(
                     (timestamps, values) = (&timestamps[end + 1..], &values[end + 1..]);
                 }
                 buckets.add_points(timestamps, values, budget)?;
+            }
+            Run::Runs(runs) => {
+                for segment in runs.segments() {
+                    if !is_stale_marker(segment.value) {
+                        buckets.add_segment(segment, budget)?;
+                    }
+                }
             }
         }
     }
@@ -415,6 +423,25 @@ impl Buckets<'_> {
             (timestamps, values) = (rest, other);
         }
         Ok(())
+    }
+
+    /// Adds points that share a value, at a regular interval, to their buckets without unpacking them.
+    fn add_segment(&mut self, mut segment: Segment, budget: &mut Budget) -> Result<(), QueryError> {
+        loop {
+            let (bucket, partial) = self.enter(segment.first, budget)?;
+            let count = match bucket.end.checked_add(1) {
+                Some(end) => segment.count_before(end),
+                None => segment.len,
+            };
+            partial.add_segment(&Segment {
+                len: count,
+                ..segment
+            })?;
+            if count == segment.len {
+                return Ok(());
+            }
+            segment = segment.after(count);
+        }
     }
 
     /// Adds the current bucket to the results.

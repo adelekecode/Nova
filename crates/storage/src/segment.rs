@@ -13,8 +13,10 @@ use std::{
     time::Duration,
 };
 
-use nova_compression::{CodecError, decode_timestamps, decode_values};
-use nova_types::{Point, SeriesKey};
+use nova_compression::{
+    CodecError, decode_timestamp_runs, decode_timestamps, decode_value_runs, decode_values,
+};
+use nova_types::{Point, SeriesKey, TimeRun, ValueRun};
 
 use crate::{
     BlockFault, BlockStats, DamagedBlock, StorageError, damaged, files,
@@ -32,6 +34,14 @@ const END_MAGIC: [u8; 4] = *b"NVSF";
 const FOOTER_BYTES: usize = 16;
 /// The timestamps and the values of a block.
 pub type Columns = (Vec<i64>, Vec<f64>);
+
+/// The points of a block, from [`SegmentBlock::read_points`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockPoints {
+    Columns(Columns),
+    /// Timestamps at regular intervals and repeated values, which cover the same points.
+    Runs(Vec<TimeRun>, Vec<ValueRun>),
+}
 
 /// Most files that one [`OpenFiles`] keeps open.
 const MAX_OPEN_FILES: usize = 16;
@@ -492,6 +502,19 @@ impl<'a> SegmentBlock<'a> {
         self.read_columns_from(files.get(self.series.segment)?, false)
     }
 
+    /// Reads all points of the block like [`SegmentBlock::read_columns`], but as runs of timestamps at a regular
+    /// interval and of repeated values, if both columns store them so. Queries add those up without unpacking them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SegmentBlock::read_columns`].
+    pub fn read_points(&self, files: &mut OpenFiles<'a>) -> Result<BlockPoints, StorageError> {
+        let file = files.get(self.series.segment)?;
+        let entry = self.entry();
+        let bytes = self.read_bytes(self.series.segment.path(), file, entry.bytes())?;
+        decode_points(&bytes, entry).map_err(|fault| self.damaged(fault).into())
+    }
+
     /// Like [`SegmentBlock::read_columns`], but reads the bytes as often as [`damaged::read_part_again`] does, after
     /// asking the system to forget what it had of them. This finds out whether a block that looked damaged really is.
     ///
@@ -877,6 +900,65 @@ fn decode_block(
         return Err(BlockFault::Points);
     }
     Ok((timestamps, values))
+}
+
+/// Decodes a block as runs if both columns store them so, and as columns otherwise. Both are checked like
+/// [`decode_block`] checks columns, without the sum.
+fn decode_points(bytes: &[u8], entry: &BlockEntry) -> Result<BlockPoints, BlockFault> {
+    let columns = intact_columns(bytes, entry)?;
+    let stats = entry.stats();
+    let count = stats.count as usize;
+    if let Some(runs) = decode_runs(columns, count)? {
+        if let BlockPoints::Runs(timestamps, values) = &runs
+            && !stats.describe_runs(timestamps, values)
+        {
+            return Err(BlockFault::Points);
+        }
+        return Ok(runs);
+    }
+    let (timestamps, values) = decode_columns(columns, count)?;
+    if !stats.describe(&timestamps, &values, false) {
+        return Err(BlockFault::Points);
+    }
+    Ok(BlockPoints::Columns((timestamps, values)))
+}
+
+/// Reads both columns as [`BlockPoints::Runs`], or returns `None` if either uses another codec.
+fn decode_runs(
+    (timestamps, values): (&[u8], &[u8]),
+    count: usize,
+) -> Result<Option<BlockPoints>, BlockFault> {
+    // The values are checked first: a column of repeated values is rarer than one of regular timestamps.
+    let mut value_runs = Vec::new();
+    if !decode_value_runs(values, count, &mut value_runs).map_err(BlockFault::Column)? {
+        return Ok(None);
+    }
+    let mut time_runs = Vec::new();
+    if !decode_timestamp_runs(timestamps, count, &mut time_runs).map_err(BlockFault::Column)? {
+        return Ok(None);
+    }
+    // A run is no longer than a column, which is no longer than `u32::MAX`.
+    let len = |len: usize| u32::try_from(len).map_err(|_| BlockFault::Points);
+    let timestamps = time_runs
+        .into_iter()
+        .map(|(first, step, run)| {
+            Ok(TimeRun {
+                first,
+                step,
+                len: len(run)?,
+            })
+        })
+        .collect::<Result<_, BlockFault>>()?;
+    let values = value_runs
+        .into_iter()
+        .map(|(value, run)| {
+            Ok(ValueRun {
+                value,
+                len: len(run)?,
+            })
+        })
+        .collect::<Result<_, BlockFault>>()?;
+    Ok(Some(BlockPoints::Runs(timestamps, values)))
 }
 
 /// Divides a block into its two encoded columns, if they match their checksums.

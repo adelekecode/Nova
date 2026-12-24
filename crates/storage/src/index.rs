@@ -3,7 +3,9 @@
 
 use std::{ops::Range, sync::Arc};
 
-use nova_types::{Bounds, LabelSet, MetricName, SeriesKey, Sum, is_stale_marker};
+use nova_types::{
+    Bounds, LabelSet, MetricName, STALE_MARKER, SeriesKey, Sum, TimeRun, ValueRun, is_stale_marker,
+};
 
 use crate::format::{ByteReader, HEADER_BYTES};
 
@@ -75,22 +77,73 @@ impl BlockStats {
     ///
     /// Comparing the sum is optional, because adding up the values takes time.
     pub(crate) fn describe(&self, timestamps: &[i64], values: &[f64], compare_sum: bool) -> bool {
-        let Some(found) = Self::without_sum(timestamps, values) else {
-            return false;
-        };
-        let key = |stats: &Self| {
-            let bounds = [stats.min, stats.max].map(f64::to_bits);
-            (stats.start, stats.end, stats.count, bounds)
-        };
-        let is_last = |last: f64| found.last.map(f64::to_bits) == Some(last.to_bits());
-        key(self) == key(&found)
-            && (self.markers.is_none() || self.markers == found.markers)
-            && self.last.is_none_or(is_last)
+        Self::without_sum(timestamps, values).is_some_and(|found| self.matches(&found))
             && (!compare_sum
                 || self
                     .sum
                     .is_none_or(|sum| sum.to_bits() == sum_of(values).to_bits()))
     }
+
+    /// Like [`BlockStats::describe`] without the sum, for points as runs of timestamps at a regular interval and of
+    /// repeated values.
+    pub(crate) fn describe_runs(&self, timestamps: &[TimeRun], values: &[ValueRun]) -> bool {
+        Self::of_runs(timestamps, values).is_some_and(|found| self.matches(&found))
+    }
+
+    /// Returns whether these statistics agree with those found in the points, apart from the sum.
+    fn matches(&self, found: &Self) -> bool {
+        let key = |stats: &Self| {
+            let bounds = [stats.min, stats.max].map(f64::to_bits);
+            (stats.start, stats.end, stats.count, bounds)
+        };
+        let is_last = |last: f64| found.last.map(f64::to_bits) == Some(last.to_bits());
+        key(self) == key(found)
+            && (self.markers.is_none() || self.markers == found.markers)
+            && self.last.is_none_or(is_last)
+    }
+
+    /// Like [`BlockStats::without_sum`], for points as runs.
+    fn of_runs(timestamps: &[TimeRun], values: &[ValueRun]) -> Option<Self> {
+        let count = total_len(timestamps.iter().map(|run| run.len))?;
+        if count as usize > MAX_BLOCK_POINTS
+            || total_len(values.iter().map(|run| run.len))? != count
+        {
+            return None;
+        }
+        let mut end: Option<i64> = None;
+        for run in timestamps {
+            let ascending = run.len == 1 || run.step > 0;
+            if !ascending || end.is_some_and(|end| end >= run.first) {
+                return None;
+            }
+            end = Some(run.last()?);
+        }
+        let run_values: Vec<f64> = values.iter().map(|run| run.value).collect();
+        let bounds = Bounds::of(&run_values);
+        let (min, max) = bounds.range.unwrap_or((NO_NUMBERS, NO_NUMBERS));
+        let markers = values
+            .iter()
+            .filter(|run| run.value.to_bits() == STALE_MARKER)
+            .map(|run| run.len)
+            .sum();
+        Some(Self {
+            start: timestamps.first()?.first,
+            end: end?,
+            count,
+            min,
+            max,
+            markers: Some(markers),
+            sum: None,
+            last: values.last().map(|run| run.value),
+        })
+    }
+}
+
+/// Returns the number of points in runs, or `None` if one is empty or there are too many.
+fn total_len(mut lens: impl Iterator<Item = u32>) -> Option<u32> {
+    lens.try_fold(0_u32, |total, len| {
+        (len > 0).then(|| total.checked_add(len))?
+    })
 }
 
 fn sum_of(values: &[f64]) -> f64 {

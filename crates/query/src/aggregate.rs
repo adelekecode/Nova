@@ -2,7 +2,7 @@
 
 use nova_types::{Bounds, Point, Sum};
 
-use crate::{Function, QueryError, Statistics};
+use crate::{Function, QueryError, Statistics, runs::Segment};
 
 /// Everything needed to compute any function except a rate.
 #[derive(Clone, Copy)]
@@ -57,6 +57,23 @@ impl Summary {
         }
         if needs.sum {
             self.sum.extend(values.iter().copied());
+        }
+        Ok(())
+    }
+
+    /// Adds a value that repeats, with the result of adding it that many times. Only what `needs` asks for is correct
+    /// afterwards, besides the count.
+    fn add_repeated(&mut self, needs: Needs, value: f64, times: u64) -> Result<(), QueryError> {
+        self.count = self
+            .count
+            .checked_add(times)
+            .ok_or(QueryError::CountOverflow)?;
+        if needs.bounds && !value.is_nan() {
+            self.min = smaller(self.min, value);
+            self.max = -smaller(-self.max, -value);
+        }
+        if needs.sum {
+            self.sum.add_repeated(value, times);
         }
         Ok(())
     }
@@ -159,6 +176,30 @@ impl Partial {
         }
     }
 
+    /// Adds points that share a value, at a regular interval, and follow those before, with the result of adding them
+    /// one after the other.
+    pub fn add_segment(&mut self, segment: &Segment) -> Result<(), QueryError> {
+        match self {
+            Self::Summary(needs, summary) => {
+                summary.add_repeated(*needs, segment.value, segment.len)
+            }
+            Self::Rate(counter) => {
+                let point = Point::new(segment.first, segment.value);
+                let counter = match counter {
+                    Some(counter) => {
+                        counter.add(&point);
+                        counter
+                    }
+                    None => counter.insert(Counter::starting_at(&point)),
+                };
+                if segment.len > 1 {
+                    counter.add_repeated(segment.last(), segment.value, segment.len - 1);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Adds a whole chunk that follows the points before.
     pub fn add_statistics(
         &mut self,
@@ -211,6 +252,15 @@ impl Counter {
         };
         self.increase.merge(Sum::of(increase));
         self.last = point.clone();
+    }
+
+    /// Adds points with the value of the last one, the last of them at `timestamp`.
+    fn add_repeated(&mut self, timestamp: i64, value: f64, times: u64) {
+        debug_assert_eq!(value.to_bits(), self.last.value.to_bits());
+        // What `add` adds for each, since the value doesn't decrease.
+        let increase = value - self.last.value;
+        self.increase.add_repeated(increase, times);
+        self.last = Point::new(timestamp, value);
     }
 
     /// Returns the increase per second, or `None` if there was only one point.

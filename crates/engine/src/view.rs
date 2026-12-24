@@ -10,10 +10,10 @@ use std::{
 use nova_index::{IndexError, Patterns};
 use nova_metrics::Counter;
 use nova_query::{
-    ChunkInfo, Columns, Execution, Operation, Query, QueryError, Selection, Source, SourceError,
-    Statistics, TimeRange,
+    ChunkInfo, Columns, Contents, Execution, Operation, Query, QueryError, Runs, Selection, Source,
+    SourceError, Statistics, TimeRange,
 };
-use nova_storage::{OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError};
+use nova_storage::{BlockPoints, OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError};
 use nova_types::{Selector, SeriesId, SeriesKey};
 
 use crate::{
@@ -413,6 +413,26 @@ impl<'a> Source for Reader<'a> {
             }
         };
         Ok(Columns { timestamps, values })
+    }
+
+    /// Reads a block on disk as runs where both its columns store them so. A view that knows of lost points reads
+    /// columns, as [`Source::read`] does.
+    fn read_runs(&self, chunk: &Chunk<'a>) -> Result<Contents<'_>, SourceError> {
+        let Chunk::Disk(block, _) = chunk else {
+            return self.read(chunk).map(Contents::Columns);
+        };
+        if self.gaps.is_some() {
+            return self.read(chunk).map(Contents::Columns);
+        }
+        self.blocks_read.increment();
+        let files = &mut self.files.borrow_mut();
+        Ok(match block.read_points(files).map_err(storage_error)? {
+            BlockPoints::Columns((timestamps, values)) => Contents::Columns(Columns {
+                timestamps: Cow::Owned(timestamps),
+                values: Cow::Owned(values),
+            }),
+            BlockPoints::Runs(timestamps, values) => Contents::Runs(Runs { timestamps, values }),
+        })
     }
 }
 

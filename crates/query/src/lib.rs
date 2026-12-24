@@ -14,6 +14,7 @@ mod merge;
 mod plan;
 mod points;
 mod query;
+mod runs;
 mod source;
 mod summarize;
 
@@ -23,5 +24,6 @@ pub use execute::{Execution, QueryResult, SeriesResult, execute};
 pub use explain::Explain;
 pub use points::SeriesPoints;
 pub use query::{Aggregation, Function, Operation, Query, Selection, TimeRange};
-pub use source::{ChunkInfo, Columns, Source, Statistics};
+pub use runs::Runs;
+pub use source::{ChunkInfo, Columns, Contents, Source, Statistics};
 pub use summarize::{PeriodSummary, SeriesSummaries, Summaries};

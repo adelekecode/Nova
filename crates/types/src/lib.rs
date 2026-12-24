@@ -3,6 +3,7 @@
 mod bounds;
 mod marker;
 mod retention;
+mod runs;
 mod series;
 mod sum;
 
@@ -11,6 +12,7 @@ use std::{borrow::Borrow, fmt, sync::Arc};
 pub use bounds::Bounds;
 pub use marker::{STALE_MARKER, is_stale_marker};
 pub use retention::{InvalidRetention, Retention};
+pub use runs::{TimeRun, ValueRun};
 pub use series::{
     ADDED_SERIES_BYTES, Counted, IdHasher, IdMap, InvalidLabels, InvalidSelector, InvalidSeries,
     LabelFilter, LabelMatcher, LabelSet, Listed, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES,
