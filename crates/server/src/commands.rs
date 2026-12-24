@@ -186,20 +186,21 @@ pub enum Read {
 }
 
 /// Carries out a command that doesn't write points. Returns the memory that was taken for a long answer, which is
-/// held until the client has it.
+/// held until the client has it. The text of the command takes `input` bytes meanwhile.
 pub async fn execute(
     command: Read,
     services: &Services,
     queries: &Queries,
+    input: usize,
 ) -> Result<(Reply, Option<Held>), Refusal> {
     let Services {
         engine, monitor, ..
     } = services;
     let answered = match command {
         Read::Ping => return Ok((Reply::Simple("PONG".to_owned()), None)),
-        Read::Range { series, start, end } => queries.range(series, start, end).await?,
-        Read::Query(query, answer) => queries.answer(query, answer).await?,
-        Read::Preview(command) => queries.preview(command).await?,
+        Read::Range { series, start, end } => queries.range(series, start, end, input).await?,
+        Read::Query(query, answer) => queries.answer(query, input, answer).await?,
+        Read::Preview(command) => queries.preview(command, input).await?,
         Read::Retention(command) => {
             let reply = execute_retention(command, engine, queries.view()).await?;
             return Ok((reply, None));
@@ -208,9 +209,9 @@ pub async fn execute(
             let reply = rollups::execute(command, engine, queries.view()).await?;
             return Ok((reply, None));
         }
-        Read::List(list) => queries.list(list).await?,
-        Read::Top(top) => queries.top(top).await?,
-        Read::Memory(selector) => queries.memory(selector).await?,
+        Read::List(list) => queries.list(list, input).await?,
+        Read::Top(top) => queries.top(top, input).await?,
+        Read::Memory(selector) => queries.memory(selector, input).await?,
         Read::Delete(command) => return Ok((delete(command, engine).await?, None)),
         Read::Backup(command) => return Ok((backups::execute(command, engine).await?, None)),
         Read::Audit(count) => {

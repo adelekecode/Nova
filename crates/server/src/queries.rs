@@ -30,10 +30,11 @@ use tokio::{
 };
 
 use crate::{
-    Monitor, SharedEngine,
+    MAX_WAITING_BYTES, Monitor, SharedEngine,
     commands::{Refusal, unknown_rule},
     connection::{Held, Unsent},
     users::View,
+    waiting::{Asked, WaitingReads},
 };
 
 /// The most bytes that a point takes in the answer to a query or to `RANGE`, as text. A timestamp has up to 20
@@ -114,6 +115,8 @@ pub struct Queries {
     view: Option<Arc<View>>,
     /// How long a finished query waits for room for its answer.
     wait: Duration,
+    /// How much memory those that wait for their turn may take together while memory isn't short.
+    max_waiting: usize,
     /// How many can run at once while memory isn't short.
     concurrency: usize,
     /// Turns that are taken away while memory is short.
@@ -191,18 +194,22 @@ impl Queries {
         limits: Limits,
         monitor: Arc<Monitor>,
     ) -> Self {
-        let permits = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
+        let concurrency = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
+        let permits = Arc::new(Semaphore::new(concurrency));
+        #[cfg(test)]
+        let _ = monitor.turns.set(Arc::clone(&permits));
         Self {
             engine,
-            permits: Arc::new(Semaphore::new(permits)),
+            permits,
             limits,
             monitor,
             incomplete: IncompleteAnswers::default(),
             unsent: Arc::default(),
+            max_waiting: WaitingReads::share(MAX_WAITING_BYTES),
             user: None,
             view: None,
             wait: Duration::from_secs(60),
-            concurrency: permits,
+            concurrency,
             withheld: Arc::default(),
             running: Arc::default(),
             next_id: Arc::default(),
@@ -258,6 +265,7 @@ impl Queries {
     #[must_use]
     pub fn with_answers(self, unsent: Arc<Unsent>, wait: Duration) -> Self {
         Self {
+            max_waiting: WaitingReads::share(unsent.most()),
             unsent,
             wait,
             ..self
@@ -297,13 +305,18 @@ impl Queries {
     }
 
     /// Returns the response to a query. Dropping the future stops the query.
+    ///
+    /// While it waits for its turn, this and the methods below count what the client asked for, and `input` bytes with
+    /// the text of it.
     pub async fn answer(
         &self,
         command: QueryCommand,
+        input: usize,
         answer: Answer,
     ) -> Result<Answered<String>, Refusal> {
         self.answer_with(
             command,
+            input,
             TEXT_POINT_BYTES,
             move |result, started| match answer {
                 Answer::Result => write_result(&result.series, &result.incomplete),
@@ -318,15 +331,35 @@ impl Queries {
     pub async fn answer_with<T: Measured + Send + 'static>(
         &self,
         command: QueryCommand,
+        input: usize,
         point_bytes: u64,
         write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
     ) -> Result<Answered<T>, Refusal> {
-        let query = validate(command).map_err(|error| Refusal::new(error.code(), error))?;
-        self.run(move |reader| {
-            let started = Instant::now();
-            let result = reader.query(&query)?;
-            reader.check_answer(&result, point_bytes)?;
-            Ok(write(&result, started))
+        let query = validate(command)?;
+        self.run(query, input, move |reader, query| {
+            reader.answer(&query, point_bytes, write)
+        })
+        .await
+    }
+
+    /// Does the same as [`Queries::answer_with`] for a query that is only read once it is its turn, since it can take
+    /// many times as much memory as its text. What `read` holds is free again after that.
+    #[cfg(feature = "http")]
+    pub async fn answer_later<T: Measured + Send + 'static>(
+        &self,
+        read: impl FnOnce() -> Result<Query, Refusal> + Send + 'static,
+        point_bytes: u64,
+        write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
+    ) -> Result<Answered<T>, Refusal> {
+        self.run((), 0, move |reader, ()| {
+            let query = read()?;
+            // It was checked when it arrived, with the same metrics. A second reading is checked again.
+            if let nova_query::Selection::Matching(selector) = query.selection()
+                && !reader.allows(selector.metric.as_str())
+            {
+                return Err(crate::users::metric_not_allowed(selector.metric.as_str()));
+            }
+            reader.answer(&query, point_bytes, write)
         })
         .await
     }
@@ -337,20 +370,26 @@ impl Queries {
         series: SeriesKey,
         start: i64,
         end: i64,
+        input: usize,
     ) -> Result<Answered<String>, Refusal> {
         // A mistake doesn't wait for a turn.
         if start > end {
             let error = EngineError::InvalidRange;
             return Err(Refusal::new(error.code(), error));
         }
-        self.run(move |runner| runner.range(&series, start, end))
-            .await
+        self.run(series, input, move |runner, series| {
+            runner.range(&series, start, end)
+        })
+        .await
     }
 
     /// Returns the response to a request for a list. Dropping the future stops the work.
-    pub async fn list(&self, command: ListCommand) -> Result<Answered<String>, Refusal> {
-        let view = self.view.clone();
-        self.run(move |runner| {
+    pub async fn list(
+        &self,
+        command: ListCommand,
+        input: usize,
+    ) -> Result<Answered<String>, Refusal> {
+        self.run(command, input, move |runner, command| {
             let ListCommand {
                 listed,
                 after,
@@ -360,7 +399,7 @@ impl Queries {
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
             let after = after.as_deref();
             let engine = &runner.engine;
-            let found = match &view {
+            let found = match &runner.view {
                 Some(view) => {
                     let metrics = |metric: &str| view.allows(metric);
                     engine.list_of(&listed, after, limit, limits, cancellation, &metrics)
@@ -377,14 +416,14 @@ impl Queries {
     /// Returns the response to a request for the largest names. Dropping the future stops the work.
     pub async fn top(
         &self,
-        TopCommand { kind, limit }: TopCommand,
+        command: TopCommand,
+        input: usize,
     ) -> Result<Answered<String>, Refusal> {
-        let view = self.view.clone();
-        self.run(move |runner| {
+        self.run(command, input, move |runner, TopCommand { kind, limit }| {
             let limit = runner.names(limit, DEFAULT_TOP_LIMIT);
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
             let engine = &runner.engine;
-            let found = match &view {
+            let found = match &runner.view {
                 Some(view) => {
                     let metrics = |metric: &str| view.allows(metric);
                     engine.largest_of(&kind, limit, limits, cancellation, &metrics)
@@ -398,13 +437,21 @@ impl Queries {
     }
 
     /// Counts what a command would remove, without carrying it out. Dropping the future stops the work.
-    pub async fn preview(&self, command: PreviewCommand) -> Result<Answered<String>, Refusal> {
-        self.run(move |runner| runner.preview(command)).await
+    pub async fn preview(
+        &self,
+        command: PreviewCommand,
+        input: usize,
+    ) -> Result<Answered<String>, Refusal> {
+        self.run(command, input, QueryRunner::preview).await
     }
 
     /// Returns how much memory the database or some series use. Dropping the future stops the work.
-    pub async fn memory(&self, selector: Option<Selector>) -> Result<Answered<String>, Refusal> {
-        self.run(move |runner| {
+    pub async fn memory(
+        &self,
+        selector: Option<Selector>,
+        input: usize,
+    ) -> Result<Answered<String>, Refusal> {
+        self.run(selector, input, move |runner, selector| {
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
             let used = runner
                 .engine
@@ -431,12 +478,15 @@ impl Queries {
     ///
     /// The turn ends once there is room for the answer among those that wait for clients, so answers that aren't
     /// counted there are bounded by the number of queries that run at once.
-    pub async fn run<T: Measured + Send + 'static>(
+    pub async fn run<A: Asked + Send + 'static, T: Measured + Send + 'static>(
         &self,
-        work: impl FnOnce(&QueryRunner) -> Result<T, Refusal> + Send + 'static,
+        asked: A,
+        input: usize,
+        work: impl FnOnce(&QueryRunner, A) -> Result<T, Refusal> + Send + 'static,
     ) -> Result<Answered<T>, Refusal> {
-        let permit = self.wait_for_turn().await?;
+        let permit = self.wait_for_turn(&asked, input).await?;
         let turn = self.start();
+        let work = move |runner: &QueryRunner| work(runner, asked);
         let (answer, permit) = apart(turn.runner.clone(), permit, work).await;
         self.finish(answer, &turn.stopped, permit).await
     }
@@ -444,12 +494,15 @@ impl Queries {
     /// Runs a short read on this thread when it is its turn, without the cost of handing it to another one. It has
     /// the same turns and limits as [`Queries::run`], except that it may scan at most [`POINTS_HERE`] points here. One
     /// that needs more starts again on a thread of its own, so that it doesn't hold up others that this thread serves.
-    pub async fn run_here<T: Measured + Send + 'static>(
+    pub async fn run_here<A: Asked + Send + 'static, T: Measured + Send + 'static>(
         &self,
-        work: impl Fn(&QueryRunner) -> Result<T, Refusal> + Send + 'static,
+        asked: A,
+        input: usize,
+        work: impl Fn(&QueryRunner, &A) -> Result<T, Refusal> + Send + 'static,
     ) -> Result<Answered<T>, Refusal> {
-        let permit = self.wait_for_turn().await?;
+        let permit = self.wait_for_turn(&asked, input).await?;
         let turn = self.start();
+        let work = move |runner: &QueryRunner| work(runner, &asked);
         let mut here = turn.runner.clone();
         here.limits.max_points_scanned = here.limits.max_points_scanned.min(POINTS_HERE);
         let answer = {
@@ -465,12 +518,18 @@ impl Queries {
     }
 
     /// Waits for a turn to run a query. The turns are never closed, so a permit is always given.
-    async fn wait_for_turn(&self) -> Result<Permit, Refusal> {
+    /// Whoever has to wait is counted until then, or refused if there is no room.
+    async fn wait_for_turn(&self, asked: &impl Asked, input: usize) -> Result<Permit, Refusal> {
         // A free turn is taken without a clock or a timer. When others wait, none is free.
         if let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() {
             self.monitor.metrics.query_wait.record(Duration::ZERO);
             return Ok(Some(permit));
         }
+        let monitor = &self.monitor;
+        let limit = monitor.pressure.shared_bytes(self.max_waiting);
+        let _waits = monitor
+            .waiting_reads
+            .enter(asked.heap_bytes() + input, limit)?;
         let arrived = Instant::now();
         let waiting = Arc::clone(&self.permits).acquire_owned();
         let permit = timeout(self.limits.timeout, waiting).await;
@@ -589,6 +648,19 @@ impl QueryRunner {
     /// Returns whether the user who asks may use a metric.
     pub fn allows(&self, metric: &str) -> bool {
         self.view.as_ref().is_none_or(|view| view.allows(metric))
+    }
+
+    /// Runs a query, and returns what becomes of its result. See [`Queries::answer_with`].
+    fn answer<T>(
+        &self,
+        query: &Query,
+        point_bytes: u64,
+        write: impl FnOnce(&QueryResult, Instant) -> T,
+    ) -> Result<T, Refusal> {
+        let started = Instant::now();
+        let result = self.query(query)?;
+        self.check_answer(&result, point_bytes)?;
+        Ok(write(&result, started))
     }
 
     /// Reads the points of one series from `start` to `end` and returns the response to `RANGE`.
@@ -752,9 +824,11 @@ impl QueryRunner {
     }
 }
 
-fn validate(command: QueryCommand) -> Result<Query, QueryError> {
-    let range = TimeRange::new(command.start, command.end)?;
-    Query::new(command.selector, range, command.operation)
+/// Returns the query that a command asks for.
+pub fn validate(command: QueryCommand) -> Result<Query, Refusal> {
+    let query = TimeRange::new(command.start, command.end)
+        .and_then(|range| Query::new(command.selector, range, command.operation));
+    query.map_err(|error| Refusal::new(error.code(), error))
 }
 
 fn explain(result: &QueryResult, started: Instant) -> String {
@@ -827,7 +901,7 @@ pub(crate) mod tests {
         // At least one query can always run.
         let queries = Queries::new(engine, 0, limits, Arc::default());
         let answer = async || {
-            let answer = queries.answer(command("QUERY cpu 0 1"), Answer::Result);
+            let answer = queries.answer(command("QUERY cpu 0 1"), 0, Answer::Result);
             let answer = answer.await;
             answer.map_or_else(|refusal| refusal.to_string(), |answered| answered.answer)
         };
@@ -884,7 +958,7 @@ pub(crate) mod tests {
         let read = async |end: i64| {
             let threads = Arc::new(Mutex::new(Vec::new()));
             let tried = Arc::clone(&threads);
-            let answer = queries.run_here(move |runner| {
+            let answer = queries.run_here((), 0, move |runner, ()| {
                 tried.lock().unwrap().push(thread::current().id());
                 let query = validate(command(&format!("QUERY cpu 0 {end}"))).unwrap();
                 let result = runner.query(&query)?;
@@ -919,7 +993,7 @@ pub(crate) mod tests {
             .unwrap();
         let queries = Queries::new(Arc::new(engine), 1, Limits::default(), Arc::default());
         let answer = queries
-            .range("cpu".parse().unwrap(), i64::MIN, i64::MAX)
+            .range("cpu".parse().unwrap(), i64::MIN, i64::MAX, 0)
             .await;
         assert_eq!(
             answer.unwrap().answer,
@@ -941,7 +1015,7 @@ pub(crate) mod tests {
         };
         let range = async |limits, start| {
             let queries = Queries::new(Arc::clone(&engine), 1, limits, Arc::default());
-            let answer = queries.range("cpu".parse().unwrap(), start, 99).await;
+            let answer = queries.range("cpu".parse().unwrap(), start, 99, 0).await;
             answer.map_or_else(|refusal| refusal.to_string(), |answered| answered.answer)
         };
         assert_eq!(
@@ -977,7 +1051,7 @@ pub(crate) mod tests {
             let queries = Queries::new(Arc::clone(&engine), 1, limits, Arc::default());
             let query = command("QUERY cpu 0 99999");
             let peak = |result: &QueryResult, _| result.explain.peak_memory_bytes.to_string();
-            let answer = queries.answer_with(query, point_bytes, peak).await;
+            let answer = queries.answer_with(query, 0, point_bytes, peak).await;
             answer.map_or_else(
                 |refusal| refusal.code.to_owned(),
                 |answered| answered.answer,
@@ -996,7 +1070,7 @@ pub(crate) mod tests {
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default())
             .with_answers(Arc::clone(&unsent), Duration::from_millis(50));
         let range = async || {
-            let answer = queries.range("cpu".parse().unwrap(), 0, 99_999).await;
+            let answer = queries.range("cpu".parse().unwrap(), 0, 99_999, 0).await;
             answer.map(|answered| answered.answer.len())
         };
         let bytes = range().await.unwrap();
@@ -1062,7 +1136,10 @@ pub(crate) mod tests {
                     release.wait();
                     answer
                 };
-                queries.run(stop).await.map(|_| ())
+                queries
+                    .run((), 0, move |runner, ()| stop(runner))
+                    .await
+                    .map(|_| ())
             })
         };
         task::spawn_blocking(move || started.wait()).await.unwrap();
@@ -1171,13 +1248,13 @@ pub(crate) mod tests {
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let query = command("QUERY cpu 0 600000 AVG EVERY 1000");
         let started = Instant::now();
-        let explained = queries.answer(query.clone(), Answer::Explanation).await;
+        let explained = queries.answer(query.clone(), 0, Answer::Explanation).await;
         assert!(explained.is_ok());
         let full = started.elapsed();
 
         let running = {
             let queries = queries.clone();
-            task::spawn(async move { queries.answer(query, Answer::Result).await })
+            task::spawn(async move { queries.answer(query, 0, Answer::Result).await })
         };
         while queries.permits.available_permits() > 0 {
             task::yield_now().await;
@@ -1274,7 +1351,7 @@ pub(crate) mod tests {
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let query = || command("QUERY cpu 0 1000");
         let answer = queries
-            .answer(query(), Answer::Result)
+            .answer(query(), 0, Answer::Result)
             .await
             .unwrap()
             .answer;
@@ -1284,7 +1361,7 @@ pub(crate) mod tests {
         };
         assert_eq!(missing.series, cpu);
         let explained = queries
-            .answer(query(), Answer::Explanation)
+            .answer(query(), 0, Answer::Explanation)
             .await
             .unwrap()
             .answer;
@@ -1292,7 +1369,7 @@ pub(crate) mod tests {
         let refusing = queries
             .clone()
             .with_incomplete_answers(IncompleteAnswers::Refuse);
-        let Err(refusal) = refusing.answer(query(), Answer::Result).await else {
+        let Err(refusal) = refusing.answer(query(), 0, Answer::Result).await else {
             panic!("an incomplete answer");
         };
         assert_eq!(refusal.code, "INCOMPLETE");
@@ -1304,7 +1381,7 @@ pub(crate) mod tests {
         let (_directory, engine) = with_damaged_block(1).await;
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let answer = queries
-            .answer(command("QUERY cpu 0 1000 LAST 2"), Answer::Result)
+            .answer(command("QUERY cpu 0 1000 LAST 2"), 0, Answer::Result)
             .await
             .unwrap()
             .answer;
@@ -1320,7 +1397,7 @@ pub(crate) mod tests {
         };
         assert_eq!((missing.range.start(), missing.range.end()), (100, 199));
         let refusing = queries.with_incomplete_answers(IncompleteAnswers::Refuse);
-        let refused = refusing.answer(command("QUERY cpu 0 1000 LAST 2"), Answer::Result);
+        let refused = refusing.answer(command("QUERY cpu 0 1000 LAST 2"), 0, Answer::Result);
         let Err(refusal) = refused.await else {
             panic!("an incomplete answer");
         };

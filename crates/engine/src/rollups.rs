@@ -4,6 +4,7 @@
 //! rollup and a function, such as `cpu:1m:max`.
 
 mod destination;
+mod late;
 mod needs;
 pub use destination::{SeriesRule, SeriesRules};
 mod read;
@@ -16,7 +17,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
     },
 };
 
@@ -126,12 +127,16 @@ pub struct RollupStatus {
 #[derive(Debug)]
 pub struct Times {
     last_visible: AtomicI64,
+    /// Whether the values came from a primary. Then nobody knows which points they have, until this server has
+    /// calculated all of them itself.
+    is_followed: AtomicBool,
 }
 
 impl Default for Times {
     fn default() -> Self {
         Self {
             last_visible: AtomicI64::new(i64::MIN),
+            is_followed: AtomicBool::new(false),
         }
     }
 }
@@ -145,6 +150,14 @@ impl Times {
     /// Shows values up to a timestamp. Those that could be seen before stay visible.
     pub fn show_until(&self, last: i64) {
         self.last_visible.fetch_max(last, Relaxed);
+    }
+
+    pub fn is_followed(&self) -> bool {
+        self.is_followed.load(Relaxed)
+    }
+
+    pub fn set_followed(&self, is_followed: bool) {
+        self.is_followed.store(is_followed, Relaxed);
     }
 }
 

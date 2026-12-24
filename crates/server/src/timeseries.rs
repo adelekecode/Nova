@@ -22,6 +22,7 @@ use crate::{
     monitor::RequestKind,
     queries::{Answered, Queries, QueryRunner, REPLY_POINT_BYTES},
     rollups::RuleCommand,
+    waiting::Asked,
     writer::Parts,
 };
 
@@ -271,20 +272,34 @@ pub async fn create(
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
-/// Carries out a command that only reads.
+impl Asked for Read {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::One(series, _) | Self::Info(series) => series.heap_bytes(),
+            Self::Many(search, _) => search.heap_bytes(),
+        }
+    }
+}
+
+/// Carries out a command that only reads. Its text takes `input` bytes meanwhile.
 pub async fn read(
     command: Read,
     queries: &Queries,
+    input: usize,
     version: Version,
 ) -> Result<Answered<Reply>, Refusal> {
     // A read of one series is short, so it is done here, without the cost of handing it to another thread.
     if matches!(command, Read::One(..) | Read::Info(_)) {
         return queries
-            .run_here(move |runner| answer(runner, &command, version))
+            .run_here(command, input, move |runner, command| {
+                answer(runner, command, version)
+            })
             .await;
     }
     queries
-        .run(move |runner| answer(runner, &command, version))
+        .run(command, input, move |runner, command| {
+            answer(runner, &command, version)
+        })
         .await
 }
 
@@ -852,8 +867,8 @@ mod tests {
                 command
             };
             let before = monitor.metrics.incomplete_answers.get();
-            let answer = read(command(), &queries, Version::Two).await;
-            let refusal = read(command(), &refusing, Version::Two).await.err();
+            let answer = read(command(), &queries, 0, Version::Two).await;
+            let refusal = read(command(), &refusing, 0, Version::Two).await.err();
             let counted = monitor.metrics.incomplete_answers.get() - before;
             if number == 5 {
                 // No point can be in this range.
@@ -889,7 +904,7 @@ mod tests {
             command
         };
         // The points from 100 to 199 can't be read, of which one may be newer.
-        let answer = read(get(), &queries, Version::Two).await.unwrap().answer;
+        let answer = read(get(), &queries, 0, Version::Two).await.unwrap().answer;
         let expected = Reply::Array(vec![Reply::Integer(150), Reply::Double(2.0)]);
         assert_eq!(
             written(&answer, Version::Two),
@@ -900,7 +915,7 @@ mod tests {
         assert!(metrics.query_points_scanned.get() > 0);
 
         let refusing = queries.with_incomplete_answers(IncompleteAnswers::Refuse);
-        let refusal = read(get(), &refusing, Version::Two).await.err().unwrap();
+        let refusal = read(get(), &refusing, 0, Version::Two).await.err().unwrap();
         assert_eq!(refusal.code, "INCOMPLETE");
         assert_eq!(metrics.incomplete_answers.get(), 2);
     }
@@ -1041,7 +1056,7 @@ mod tests {
                 command
             };
             for version in [Version::Two, Version::Three] {
-                let answer = read(command(), &queries, version).await.unwrap().answer;
+                let answer = read(command(), &queries, 0, version).await.unwrap().answer;
                 assert!(matches!(answer, Reply::Written(_)), "{text}");
                 let expected = made_before(engine, &command(), version);
                 assert_eq!(
@@ -1122,7 +1137,7 @@ mod tests {
         let (_directory, engine) = with_damaged_block(0).await;
         let queries = Queries::new(engine, 1, Limits::default(), Arc::default());
         let answer = queries
-            .answer(command("QUERY cpu 0 199"), Answer::Result)
+            .answer(command("QUERY cpu 0 199"), 0, Answer::Result)
             .await
             .unwrap()
             .answer;
@@ -1135,7 +1150,10 @@ mod tests {
         let Ok(Prepared::Read(command)) = Prepared::new(command) else {
             unreachable!()
         };
-        let answer = read(command, &queries, Version::Two).await.unwrap().answer;
+        let answer = read(command, &queries, 0, Version::Two)
+            .await
+            .unwrap()
+            .answer;
         // Each time from 0 to 199 has the value 1, so the sum of a bucket is the number of its times.
         let whole = [(0, 75.0), (75, 75.0), (150, 50.0)];
         let range = missing.range;
