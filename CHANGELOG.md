@@ -310,9 +310,10 @@ Nova has not had a release yet.
   place of `ERR TOO_MANY_CONNECTIONS ...`, which libraries for Redis couldn't read. nova-cli and the Rust client still
   show the code, and the Node.js package says that all connections are taken. Update them together with the server: an
   older nova-cli takes the new line for a normal answer. [Codes](docs/COMMANDS.md#formats-and-limits)
-- **Aggregations with many buckets per series take about 40% less time.** Past 512 results in a group, the results of
-  a series are kept in order and put into the group at once, instead of each being looked up there. On a Mac, an
-  average by minute over a million points of one series took 13 ms instead of 23 ms. Answers are the same.
+- **Aggregations with many buckets per series take a third to half less time.** Past 512 results in a group, the
+  results of a series are kept in order and put into the group at once, instead of each being looked up there. On a
+  Mac, an average by minute over a million points of one series took 15 ms instead of 23 ms, and 11 ms instead of 20 ms
+  where the values don't change. Answers are the same.
 - **Reading a block from disk takes 10 to 30% less time.** Queries read its bytes and decode its columns into the
   memory of the blocks they read before, and check that its timestamps ascend eight at a time, which the processor does
   with wide instructions. On a Mac, an hourly maximum over a million points whose values change took 2.7 ms instead of
