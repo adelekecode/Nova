@@ -65,14 +65,14 @@ and **all others are stored**. Prometheus then has a line like this in its log:
 
 ```text
 SERIES_REFUSED: Nova stored 1997 of 2000 samples. Refused: 3 samples in 3 series, such as kube_pod_labels (more than
-32 labels). See https://…
+256 labels). See https://…
 ```
 
 | Reason | What helps |
 | --- | --- |
 | `labels`, `too_long` | Leave out labels that you don't need. See below |
 | `metric_name` | `metric_name_escaping_scheme: underscores` in `global`. Prometheus then replaces all characters but letters, digits, and `_`, also dots |
-| `label_name`, `label_value` | The same for names. For a value, such as one with a line break, change the program that has it |
+| `label_name`, `label_value` | A name or a value of a label is empty. Any other text, also with dots or line breaks, is stored |
 | `series_limit` | Raise `max_series`, or the [other limits](OPERATIONS.md#configuration-file) on series. Often, one label has far too many values |
 | `histogram` | Nova can't store native histograms. Remove `send_native_histograms` |
 | `exemplar` | Nova can't store exemplars. Remove `send_exemplars` |

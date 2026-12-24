@@ -509,6 +509,17 @@ pub fn parse_label_names(mut text: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Returns a name as an error or a log line shows it: with the escapes of [`escape`], so that it stays one line, and
+/// cut after 100 characters, so that the message stays readable.
+#[must_use]
+pub fn shortened(name: &str) -> Cow<'_, str> {
+    const SHOWN: usize = 100;
+    match name.char_indices().nth(SHOWN) {
+        None => escape(name),
+        Some((end, _)) => Cow::Owned(format!("{}...", escape(&name[..end]))),
+    }
+}
+
 /// Writes names of labels as [`parse_label_names`] reads them.
 #[must_use]
 pub fn write_label_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
@@ -838,7 +849,7 @@ mod tests {
     use super::{
         InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABELS, MAX_STORED_LABELS,
         MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES,
-        Selector, SeriesKey, escape, label_name, parse_label_names, write_label_names,
+        Selector, SeriesKey, escape, label_name, parse_label_names, shortened, write_label_names,
     };
     use crate::{InvalidMetricName, MetricName};
 
@@ -981,6 +992,14 @@ mod tests {
         let rollup = format!("cpu:1m:count{{a=\"{}\"}}", "x".repeat(MAX_WRITTEN_SERIES_BYTES));
         assert!(rollup.parse::<SeriesKey>().is_ok());
         assert!(rollup.parse::<Selector>().is_ok());
+    }
+
+    #[test]
+    fn errors_show_names_short_and_on_one_line() {
+        assert_eq!(shortened("a\nb"), "a\\nb");
+        let long = "é".repeat(101);
+        assert_eq!(shortened(&long), format!("{}...", "é".repeat(100)));
+        assert_eq!(shortened(&long[2..]), "é".repeat(100));
     }
 
     #[test]
