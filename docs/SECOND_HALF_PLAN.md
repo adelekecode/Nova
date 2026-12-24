@@ -913,14 +913,15 @@ workflow.
 
 ### N-40: Guides for operators and users
 
-**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Six
-[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, and Redis clients, and CI follows
-all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. Each problem that
+**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Seven
+[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, capacity, and Redis clients, and CI
+follows all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. Each problem that
 `/status` can show names [its page](guides/problems/README.md), and a test fails if one has none. **Missing:**
 
 - Guides about backups and upgrades, once these are built
-- The guide to capacity. Keeping each name once in memory and segment format 2 change how much memory and disk a series
-  needs, so numbers from before would soon be wrong
+- Measurements for the [guide to capacity](guides/capacity.md), where it marks a number as to be measured: the memory of
+  a million series and of the segments' indexes, the log's bytes for each point, and slow disks with `always` and
+  `group`
 - Running Nova as a service with systemd, which has to be tried on Linux
 - Following the pages about problems. Only those about a full disk were tried with a real one
 

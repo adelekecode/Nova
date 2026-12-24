@@ -1,0 +1,128 @@
+# Plan memory, disk, and processors
+
+This guide works out what a server needs for a given load, from four numbers that you know or can estimate. It ends
+with two examples. Numbers marked **(to be measured)** are estimates from the code, not yet checked on a server of that
+size. They will be replaced once they are measured.
+
+## What you need to know
+
+| | Example | Where it counts |
+| --- | --- | --- |
+| How many series | 100,000 | Memory |
+| How many labels a series has, and how long they are | 3, such as `host`, `region`, and `service` | Memory and disk |
+| How often each series gets a point | Every 10 seconds | Disk and processors |
+| How long points are kept | 30 days, the [retention](expiry.md) | Disk |
+
+The number of points per second is the series divided by the interval: 100,000 series every 10 seconds make 10,000
+points per second.
+
+## Memory
+
+`max_memory_bytes`, 2 GiB by default, limits what Nova counts for series and points. Nova lowers it by itself on a
+smaller machine, see [running a server](../OPERATIONS.md#when-memory-gets-short). These take memory:
+
+| What | How much |
+| --- | --- |
+| Each series, with its name and labels | About 600 bytes with 3 short labels, and about 1,350 with 8 labels such as Kubernetes adds |
+| Points that aren't on disk yet | At most 32 bytes each. A segment moves to disk after 1,000,000 points, 64 MiB, or 10 seconds, so this is at most about 32 MiB while the disk keeps up |
+| Writing a segment, or merging segments | About 400 bytes for each series in it, while it runs |
+| The index of each segment on disk | A few dozen bytes for each series in it, less once segments are merged **(to be measured)** |
+| Queries | Up to `max_query_memory_bytes`, 256 MiB, for each query that runs at once. Only while they run, and not counted in `max_memory_bytes` |
+
+The bytes for each series come from the index's own estimate, which counts every name once, however many series share
+it. Longer labels take more. `/status` shows what Nova counts as `memory_bytes`.
+
+**The process takes more than it counts:** the program, its threads, and memory that was freed but not yet given
+back. In a container with 1 GiB, Nova took about twice what `memory_bytes` said. So plan for twice `memory_bytes`. With
+a million series the part that is the same for every size is smaller, so the factor may be lower **(to be measured)**.
+
+A start rebuilds the index from the segments. On a busy machine this took about 0.35 seconds for 100,000 series and 3.6
+seconds for 500,000, see [RFC 0025](../rfcs/0025-store-the-index.md).
+
+## Disk
+
+| What | How much |
+| --- | --- |
+| Each point in segments | 1.4 to 2 bytes for its time and value, measured with the three kinds of data of `nova-bench`. Values that change little take less, and values with full precision about 6 bytes |
+| Names and indexes | Each name once in each segment file, and an index of its blocks. Merging puts many points under one name. A database with 2,000 series and a day of points every 20 seconds took 34 MB, 3.9 bytes for each point with everything |
+| The log | Points that aren't in a segment yet, each with the name of its series **(to be measured)**. A log is deleted once its points are in segments |
+| Logs for replicas | With `replication`, up to `replication_log_bytes` more: 4 GiB by default |
+
+Multiply: points per second × seconds of retention × bytes per point. Use 2 bytes per point for many points in each
+series and 4 for few, until you have measured your own data. Expired points leave the disk within minutes if much of
+a file has expired, and after about a day otherwise, so add a day to the retention.
+
+**Then add room that Nova needs to work:**
+
+- `warn_free_disk_bytes`: 5 GiB by default, but at most 15% of the disk. Below it Nova warns.
+- `min_free_disk_bytes`: 512 MiB by default, but at most 5% of the disk. Below it writes are refused.
+- Merging writes a new file before it deletes the old ones, and needs up to 4 GiB above that limit. Without the room, it
+  waits, and points stay in more files. Deleting or expiring points in a file that still has others needed writes it
+  again, which takes as much again as that file for a while.
+
+[When the disk is full](full-disk.md) says what happens below each limit.
+
+**Backups** go to another disk. A complete backup is about as large as the database, so that disk needs the database
+times the number of backups that you keep, see [running a server](../OPERATIONS.md#backups). A **replica** needs the
+same disk as its primary.
+
+## Processors
+
+| What | How much |
+| --- | --- |
+| Writing | 2.1 to 3.4 µs of processor time for each point, in batches, on a 4-core Xeon at 2.3 GHz shared with others. So one core takes about 300,000 points per second |
+| Queries | `max_concurrent_queries` run at once, by default one less than the cores, but at least 4. Each uses one core |
+| Moving points to disk, and merging | One thread of its own, apart from writes |
+
+Writes in batches cost less for each point than one point per request. The
+[benchmarks](../../benchmarks/README.md) have the details.
+
+## Connections
+
+`max_connections` allows 10,000 at once by default. Each needs a file handle, so Nova raises its limit for open files at
+the start. Under systemd, `LimitNOFILE` sets the most it can get. If that is less, Nova allows fewer connections and the
+log says how many.
+
+## The disk's speed
+
+With the default durability, writes don't wait for the disk to synchronize. Measured on GitHub's machines with the
+disk limited, while 64 clients wrote 10,000 points per second and segments of 1.2 GiB were merged:
+
+| Disk | Slowest of 100 writes | Slowest write |
+| --- | --- | --- |
+| 20 MB/s, 200 operations per second | 0.4 to 1.2 ms | 186 to 241 ms |
+| 125 MB/s, 3,000 operations per second | 0.2 to 0.9 ms | 20 to 63 ms |
+
+Nova writes large files in parts of 4 MiB, and synchronizes each part, so that no write waits for a whole file. On a
+disk of 20 MB/s, one part takes about 200 ms, and a write that starts a new log while a part is on its way waits for it.
+With `durability = "always"` or `"group"`, each write waits for a synchronization, so the disk's time for one counts for
+every write **(to be measured with merges)**.
+
+## Two examples
+
+**100,000 series with 3 labels, every 10 seconds, kept for 30 days:**
+
+- Memory: 100,000 × 600 bytes for the series, 32 MiB for points, and 40 MB while a merge runs, so about 130 MB that Nova
+  counts. Twice that is 260 MB, and the default limits fit. 1 GiB is enough, with room for queries.
+- Disk: 10,000 points per second × 31 days × 2 to 4 bytes is 54 to 107 GB. With the room to work, at least 120 GB.
+- Processors: 10,000 points per second take a few percent of one core. Two cores leave the rest to queries.
+
+**1,000,000 series with 8 labels, every 15 seconds, kept for 15 days:**
+
+- Series: raise `max_series`, which is 1,000,000, and `max_series_per_metric` and `max_values_per_label`, which are
+  100,000, if one metric or one label has more.
+- Memory: 1,000,000 × 1,350 bytes is 1.35 GB for the series, and a merge of all of them takes 400 MB more. That is
+  nearly the default 2 GiB of `max_memory_bytes`, so set it to 3 GiB. Twice that suggests 6 GiB, and with queries 8 GiB
+  **(to be measured)**.
+- Disk: 66,667 points per second × 16 days × 2 to 4 bytes is 184 to 369 GB, so a disk of at least 400 GB.
+- Processors: about a quarter of one core for writing. Four cores or more, for queries.
+
+## Check it
+
+Start with the estimate, then watch the server under its real load for a few days. `/status` and `/metrics` on the
+[status address](../OPERATIONS.md#monitoring) show:
+
+- `memory_bytes` against `max_memory_bytes`, and `memory_level`, which stays 0 while memory is plentiful;
+- `series` against `max_series`;
+- `nova_disk_free_bytes`, and how fast it falls;
+- [problems](problems/README.md), such as one that says the disk is filling up or that merging waits for room.
