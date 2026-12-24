@@ -475,7 +475,7 @@ impl Keep {
         }
         let last = cutoff.saturating_sub(1);
         let expired = inputs.iter().filter_map(|input| input.get(key));
-        let expired = expired.flat_map(|series| {
+        let expired = expired.filter_map(|series| {
             let (first, last) = (
                 series.blocks(i64::MIN, last).next(),
                 series.blocks(i64::MIN, last).last(),
