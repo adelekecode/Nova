@@ -241,8 +241,9 @@ fn a_lost_connection_ends_the_measurement() {
         let connections = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut requests = BufReader::new(stream.try_clone().unwrap()).lines();
-            // Before the writes, the client checks twice that it has a connection.
-            for answer in ["PONG\n", "PONG\n", "OK\n", "OK\n"] {
+            // Before the writes, the client checks twice that it has a connection, and asks what the server can do.
+            let unknown = "ERR UNKNOWN_COMMAND x\n";
+            for answer in ["PONG\n", unknown, "PONG\n", "OK\n", "OK\n"] {
                 requests.next().unwrap().unwrap();
                 stream.write_all(answer.as_bytes()).unwrap();
             }

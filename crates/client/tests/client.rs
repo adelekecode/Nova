@@ -8,14 +8,14 @@ use std::{
 };
 
 use nova_client::{
-    Aggregation, Client, Error, Function, LabelMatcher, LabelSet, MatchKind, Operation, Options,
+    Aggregation, Client, Error, Feature, Function, LabelMatcher, LabelSet, MatchKind, Operation, Options,
     Point, Retention, Selector, SeriesKey,
 };
 use nova_server::ServerLimits;
 use support::{Fault, Network, Server};
 use tempfile::tempdir;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     task::JoinSet,
     time::{sleep, timeout},
@@ -410,6 +410,86 @@ async fn names_of_users_cannot_be_other_commands() {
         let error = options.connect().await.unwrap_err();
         assert!(matches!(error, Error::Invalid(_)), "{error}");
     }
+}
+
+/// Starts a server for one connection, which answers what comes at its start in this way, and then everything else.
+async fn answers_with(hello: &'static str, others: &'static str) -> Options {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // A client that tried again would wait for this forever.
+        let _listener = listener;
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let answer = match line.as_str() {
+                "PING" => "PONG",
+                "HELLO 1" => hello,
+                _ => others,
+            };
+            let sent = writer.write_all(format!("{answer}\n").as_bytes()).await;
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
+    Options::new(address)
+}
+
+#[tokio::test]
+async fn the_server_says_what_it_can_do() {
+    let directory = tempdir().unwrap();
+    let server = Server::start(directory.path()).await;
+    let client = Client::connect(server.address.to_string()).await.unwrap();
+    let hello = client.hello().await.unwrap().unwrap();
+    assert_eq!(hello.version, env!("CARGO_PKG_VERSION"));
+    assert!(hello.has(Feature::Retention));
+}
+
+#[tokio::test]
+async fn what_an_older_server_lacks_is_named() {
+    const UNKNOWN: &str = "ERR UNKNOWN_COMMAND unknown command";
+    const HELLO: &str =
+        "HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=batch,query";
+    let options = answers_with(HELLO, UNKNOWN).await;
+    let client = options.connect().await.unwrap();
+    let error = client.retention().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "this needs a server with retention; this one has version 0.2.0"
+    );
+    assert!(!error.is_uncertain());
+    // The server says that it knows this, so its answer is passed on.
+    let selector = "cpu".parse().unwrap();
+    let query = client.query(&selector, 0..=1, Operation::Points).await;
+    assert!(matches!(query, Err(Error::Refused { code, .. }) if code == "UNKNOWN_COMMAND"));
+
+    // A server from before HELLO works, but can't say what it lacks.
+    let client = answers_with(UNKNOWN, UNKNOWN)
+        .await
+        .connect()
+        .await
+        .unwrap();
+    assert_eq!(client.hello().await.unwrap(), None);
+    let error = client.retention().await.unwrap_err();
+    assert!(matches!(error, Error::Refused { code, .. } if code == "UNKNOWN_COMMAND"));
+
+    // The server may be able to do more than it says.
+    let client = answers_with(HELLO, "RETENTION forever 0").await;
+    client.connect().await.unwrap().retention().await.unwrap();
+}
+
+/// Trying again would not help, so the reason arrives at once.
+#[tokio::test]
+async fn a_server_that_no_longer_speaks_this_version_says_so() {
+    let answer = "ERR PROTOCOL_VERSION this server speaks versions 2 to 3";
+    let options = answers_with(answer, "OK").await;
+    let error = options.connect().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "PROTOCOL_VERSION: this server speaks versions 2 to 3"
+    );
 }
 
 /// Something else than Nova can listen at the address, and send back what it receives.

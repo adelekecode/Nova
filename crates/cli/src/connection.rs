@@ -12,7 +12,8 @@ use std::{
 };
 
 use nova_protocol::{
-    BackupCommand, Command, RetentionCommand, RollupCommand, parse, read_first_line, shown,
+    BackupCommand, Command, Hello, RetentionCommand, RollupCommand, parse, parse_hello,
+    read_first_line, shown,
 };
 use rustix::net::sockopt;
 use thiserror::Error;
@@ -264,6 +265,11 @@ impl Client {
         }
     }
 
+    /// Asks what the server can do. Servers from before `HELLO` can't say it.
+    pub async fn hello(&mut self) -> Result<Option<Hello>, SendError> {
+        Ok(Hello::parse(&self.send("HELLO").await?))
+    }
+
     async fn open(&mut self) -> Result<Connection, SendError> {
         let opened = self.access.open().await;
         if let Err(SendError::WrongPassword { .. }) = opened {
@@ -324,22 +330,23 @@ impl Client {
 
 /// Whether a command can be sent twice without any effect on data.
 fn only_reads(command: &str) -> bool {
-    matches!(
-        parse(command),
-        Ok(Command::Ping
-            | Command::Range { .. }
-            | Command::Query(_)
-            | Command::Explain(_)
-            | Command::Preview(_)
-            | Command::Audit(_)
-            | Command::Retention(RetentionCommand::List)
-            | Command::Rollup(RollupCommand::List)
-            | Command::List(_)
-            | Command::Top(_)
-            | Command::Memory(_)
-            | Command::Backup(BackupCommand::Status)
-            | Command::Info)
-    )
+    parse_hello(command).is_some_and(|hello| hello.is_ok())
+        || matches!(
+            parse(command),
+            Ok(Command::Ping
+                | Command::Range { .. }
+                | Command::Query(_)
+                | Command::Explain(_)
+                | Command::Preview(_)
+                | Command::Audit(_)
+                | Command::Retention(RetentionCommand::List)
+                | Command::Rollup(RollupCommand::List)
+                | Command::List(_)
+                | Command::Top(_)
+                | Command::Memory(_)
+                | Command::Backup(BackupCommand::Status)
+                | Command::Info)
+        )
 }
 
 /// Whether the command is `REPLICA PROMOTE` or `REPLICA OF`, which the server knows but `parse` doesn't.

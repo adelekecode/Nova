@@ -84,6 +84,7 @@ Server commands:
   BACKUP STATUS
   AUDIT [<count>]      Who deleted points or changed rules, and what was refused
   INFO
+  HELLO [<version>]    Which versions of the protocol the server speaks, and what it can do
   REPLICA              The role of this server, how far it is behind, and its replicas
   REPLICA PROMOTE [FORCE | ALONE]
                        Make this replica the primary, which can take 30 seconds

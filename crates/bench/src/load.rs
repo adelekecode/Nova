@@ -994,7 +994,7 @@ mod tests {
         raw::{Command, RANGE_POINTS},
     };
 
-    /// Accepts any number of connections, and answers `PING`, writes, and `RANGE` at once.
+    /// Accepts any number of connections, and answers `PING`, `HELLO`, writes, and `RANGE` at once.
     async fn quick_server() -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1006,6 +1006,7 @@ mod tests {
                     while let Ok(Some(request)) = requests.next_line().await {
                         let answer = match request.split(' ').next() {
                             Some("PING") => "PONG\n".to_owned(),
+                            Some("HELLO") => "ERR UNKNOWN_COMMAND x\n".to_owned(),
                             Some("RANGE") => format!("POINTS {RANGE_POINTS} 1 2\n"),
                             _ => "OK\n".to_owned(),
                         };
@@ -1034,9 +1035,14 @@ mod tests {
             let mut requests = BufReader::new(reader).lines();
             let mut number = 0;
             while let Ok(Some(request)) = requests.next_line().await {
-                // Every connection starts with this.
+                // Every connection starts with these.
                 if request == "PING" {
                     writer.write_all(b"PONG\n").await.unwrap();
+                    continue;
+                }
+                if request.starts_with("HELLO") {
+                    let answer = b"ERR UNKNOWN_COMMAND x\n";
+                    writer.write_all(answer).await.unwrap();
                     continue;
                 }
                 sleep(delay(number)).await;

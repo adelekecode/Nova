@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use nova_protocol::{Command, parse};
+use nova_protocol::{Command, Feature, parse};
 use nova_types::{Point, SeriesKey};
 
 use crate::Error;
@@ -24,6 +24,8 @@ pub struct Requests {
     starts: Vec<usize>,
     /// What the last batch takes in the server's log.
     batch_bytes: usize,
+    /// What the server has to be able to do for this, if not all servers can.
+    pub feature: Option<Feature>,
 }
 
 impl Requests {
@@ -33,6 +35,7 @@ impl Requests {
             text: String::new(),
             starts: Vec::new(),
             batch_bytes: 0,
+            feature: None,
         }
     }
 
@@ -48,6 +51,7 @@ impl Requests {
         }
         let mut requests = Self::new(max_request_bytes);
         requests.start(text)?;
+        requests.feature = command.feature();
         Ok(requests)
     }
 
@@ -98,6 +102,7 @@ impl Requests {
             self.text.push_str(&point.text);
             self.text.push('\n');
             self.batch_bytes = EMPTY_BATCH_BYTES;
+            self.feature = Some(Feature::Batch);
         }
         self.batch_bytes += point.record_bytes;
         Ok(())

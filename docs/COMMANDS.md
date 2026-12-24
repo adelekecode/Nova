@@ -33,6 +33,7 @@ to write and query over HTTP.
 | `BACKUP START [<name>]` | [Copy the database](#backups) to the server's directory for backups |
 | `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
 | `AUDIT [<count>]` | Show [who carried out administrative commands](#who-did-what), and what was refused |
+| `HELLO [<version>]` | Show [what the server can do](#asking-what-a-server-can-do), and choose a version of the protocol |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 | `REPLICA` | Show the [role](#replication) of this server, how far it is behind, and its replicas, on one line |
 | `REPLICA PROMOTE [FORCE \| ALONE]` | Make a replica the [primary](#promoting-a-replica) |
@@ -1121,8 +1122,8 @@ tries again.
 
 The connection can also be lost after a command was sent, but before its answer arrived. Then:
 
-- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `BACKUP STATUS`, `AUDIT`, and `RETENTION` and
-  `ROLLUP` alone are sent once more, since they don't change anything.
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `HELLO`, `BACKUP STATUS`, `AUDIT`, and
+  `RETENTION` and `ROLLUP` alone are sent once more, since they don't change anything.
 - A backup goes on without the connection, as long as the server runs. `BACKUP STATUS` shows how it ended.
 - Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
   carried out. Read the data to find out, or send the same points again. That replaces them with
@@ -1144,6 +1145,9 @@ To check the connection, run:
 cargo run --release -p nova-cli -- DOCTOR
 ```
 
-It says whether the server answers and whether the password is right. The exit status is 0 if the server answers. That
-includes a server that needs a password when none was given, so that a health check works without one. It is 1 if
-the password is wrong.
+It says whether the server answers, whether the password is right, and which versions `nova-cli` and the server have. The
+exit status is 0 if the server answers. That includes a server that needs a password when none was given, so that a health
+check works without one. It is 1 if the password is wrong, or if one of them is too old for the
+[protocol](#asking-what-a-server-can-do) of the other.
+
+If a server doesn't know a command because it is older than `nova-cli`, a note below the answer says what it lacks.

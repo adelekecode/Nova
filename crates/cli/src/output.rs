@@ -186,7 +186,7 @@ pub fn format_response(response: &str, output: OutputMode) -> String {
     if let Ok(entries) = parse_audit(response) {
         return format_audit(&entries, output.color);
     }
-    if let Some(rest) = ["INFO ", "EXPLAIN ", "MEMORY "]
+    if let Some(rest) = ["HELLO ", "INFO ", "EXPLAIN ", "MEMORY "]
         .iter()
         .find_map(|name| response.strip_prefix(name))
     {

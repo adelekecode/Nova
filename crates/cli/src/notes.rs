@@ -2,7 +2,7 @@
 //!
 //! Programs never get one: `main` only asks for notes if a person types the commands and sees the answers.
 
-use nova_protocol::{Command, WriteCommand, parse, parse_list};
+use nova_protocol::{Command, Feature, WriteCommand, parse, parse_list};
 use nova_types::{MetricName, SeriesKey};
 
 use crate::{
@@ -113,6 +113,38 @@ pub fn note_about_refusal(answer: &str) -> Option<&'static str> {
     })
 }
 
+/// Returns what a person should know if the server doesn't know a command that this program knows, because it is older or
+/// was built without a part of Nova. This asks the server what it can do.
+pub async fn note_about_missing_feature(
+    client: &mut Client,
+    command: &str,
+    answer: &str,
+) -> Option<String> {
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    if !answer.starts_with("ERR UNKNOWN_COMMAND ") {
+        return None;
+    }
+    let mut words = command.split_ascii_whitespace();
+    let is_about_role = words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("REPLICA"));
+    let feature = if is_about_role {
+        Feature::Replication
+    } else {
+        parse(command).ok()?.feature()?
+    };
+    match Unattended::new(client).client.hello().await.ok()? {
+        Some(hello) if hello.has(feature) => None,
+        Some(hello) => Some(format!(
+            "this needs a server with {feature}; this one has version {}, and nova-cli has {VERSION}",
+            hello.version
+        )),
+        None => Some(format!(
+            "this needs a server with {feature}; this one is older than nova-cli, which has version {VERSION}"
+        )),
+    }
+}
+
 /// Returns what a person should know if the server refused a command from a command line because the shell removed
 /// its quotes, as in `nova-cli WRITE cpu{host="a"} now 1`.
 pub fn note_about_quotes(words: &[String], answer: &str) -> Option<&'static str> {
@@ -131,7 +163,7 @@ pub fn note_about_quotes(words: &[String], answer: &str) -> Option<&'static str>
 
 #[cfg(test)]
 mod tests {
-    use super::{find_note, note_about_quotes, note_about_refusal};
+    use super::{find_note, note_about_missing_feature, note_about_quotes, note_about_refusal};
     use crate::{
         connection::tests::{Answers, client_of, received},
         times::now,
@@ -146,6 +178,43 @@ mod tests {
         let (mut client, commands) = client_of(connections).await;
         let note = find_note(&mut client, command, answer).await;
         (note, received(commands))
+    }
+
+    #[tokio::test]
+    async fn what_an_older_server_lacks_is_named() {
+        const UNKNOWN: &str = "ERR UNKNOWN_COMMAND unknown command\n";
+        const OLDER: &str =
+            "HELLO server=nova version=0.0.1 protocol=1 protocols=1-1 features=batch,query\n";
+        const VERSION: &str = env!("CARGO_PKG_VERSION");
+        let older = |feature: &str| {
+            Some(format!(
+                "this needs a server with {feature}; this one has version 0.0.1, and nova-cli has {VERSION}"
+            ))
+        };
+        let oldest = format!(
+            "this needs a server with rollups; this one is older than nova-cli, which has version {VERSION}"
+        );
+        for (command, answers, expected) in [
+            ("ROLLUP", &[OLDER][..], older("rollups")),
+            ("replica", &[OLDER], older("replication")),
+            ("ROLLUP", &[UNKNOWN], Some(oldest)),
+            // The server says that it can do this, so there is something else wrong.
+            ("QUERY cpu 0 9", &[OLDER], None),
+        ] {
+            let answers: Answers = answers;
+            let connections: &[Answers] = Box::leak(Box::new([answers]));
+            let (mut client, commands) = client_of(connections).await;
+            let note = note_about_missing_feature(&mut client, command, UNKNOWN).await;
+            assert_eq!(note, expected, "{command}");
+            assert_eq!(received(commands), ["HELLO"]);
+        }
+        // Other mistakes cost no question.
+        for (command, answer) in [("NOPE", UNKNOWN), ("PING", UNKNOWN), ("ROLLUP", "ERR IO x")] {
+            let (mut client, commands) = client_of(&[&[]]).await;
+            let note = note_about_missing_feature(&mut client, command, answer).await;
+            assert_eq!(note, None);
+            assert_eq!(received(commands), [""; 0]);
+        }
     }
 
     #[tokio::test]

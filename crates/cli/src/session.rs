@@ -14,7 +14,7 @@ use crate::{
     editor::CommandHelper,
     login::{Login, auth_arguments, is_secret},
     names::Names,
-    notes::{find_note, note_about_quotes, note_about_refusal},
+    notes::{find_note, note_about_missing_feature, note_about_quotes, note_about_refusal},
     output::{OutputMode, colorize, is_refused, print_note, print_response},
     syntax::{Beginning, split},
     times::{check_deletion, now, resolve},
@@ -211,6 +211,11 @@ async fn send_command(
             && let Some(note) = note_about_refusal(&answer)
         {
             print_note(note, output);
+        }
+        if output.notes
+            && let Some(note) = note_about_missing_feature(client, &command, &answer).await
+        {
+            print_note(&note, output);
         }
         return Ok((Outcome::Refused, answer));
     }

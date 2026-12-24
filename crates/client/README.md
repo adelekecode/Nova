@@ -31,6 +31,8 @@ It does these things by itself:
 - It divides many points into batches that the server accepts, and can collect points that arrive one by one.
 - It has time limits for connecting, for waiting until a connection is free, and for answers.
 - It connects again when the server was restarted, and repeats what is safe to repeat.
+- It asks each server what it can do. If an older one lacks something, the error says so, such as "this needs a server with
+  retention; this one has version 0.2.0". `Client::hello` tells before.
 
 If the server has a password, use `Options::new(address).password(password).connect()`, and `.user(name)`
 before `.connect()` if the server has several users. Do this only in a network that you trust, or encrypt the connections.

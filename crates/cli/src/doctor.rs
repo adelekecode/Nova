@@ -2,6 +2,8 @@
 
 use std::io::ErrorKind;
 
+use nova_protocol::{Hello, NEWEST_PROTOCOL, OLDEST_PROTOCOL};
+
 use crate::{
     connection::{Access, Client, SendError, connection_hint},
     output::{Format, OutputMode, colorize, format_response, printable},
@@ -92,6 +94,18 @@ pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -
         }
     }
 
+    match client.hello().await {
+        Ok(hello) => {
+            let (status, detail) = compare_versions(hello.as_ref());
+            healthy &= status != Status::Fail;
+            print_line(output, status, "version", &detail);
+        }
+        Err(error) => {
+            healthy = false;
+            print_failure(output, "version", Err(error));
+        }
+    }
+
     match client.send("INFO").await {
         Ok(response) if response.starts_with("INFO ") => {
             print_line(output, Status::Ok, "INFO", "server metadata available");
@@ -123,6 +137,36 @@ pub async fn run_doctor_on_connection(client: &mut Client, output: OutputMode) -
     healthy
 }
 
+/// Says which versions this program and the server have, and whether one of them is too old for the other.
+fn compare_versions(hello: Option<&Hello>) -> (Status, String) {
+    const OWN: &str = env!("CARGO_PKG_VERSION");
+    let Some(hello) = hello else {
+        let detail = format!(
+            "nova-cli has {OWN}. The server is older and can't say what it can do, so some commands may be unknown to it"
+        );
+        return (Status::Warn, detail);
+    };
+    let versions = format!("nova-cli has {OWN}, and the server has {}", hello.version);
+    let (oldest, newest) = hello.protocols;
+    if oldest > NEWEST_PROTOCOL {
+        let detail = format!(
+            "{versions}. nova-cli is too old for this server: it speaks version {NEWEST_PROTOCOL} of the protocol, and \
+             the server {oldest} to {newest}"
+        );
+        return (Status::Fail, detail);
+    }
+    if newest < OLDEST_PROTOCOL {
+        let detail = format!(
+            "{versions}. The server is too old for this nova-cli: it speaks version {newest} of the protocol, and \
+             nova-cli {OLDEST_PROTOCOL} to {NEWEST_PROTOCOL}"
+        );
+        return (Status::Fail, detail);
+    }
+    let shared = newest.min(NEWEST_PROTOCOL);
+    let detail = format!("{versions}. Both speak version {shared} of the protocol");
+    (Status::Ok, detail)
+}
+
 fn print_result(client: &Client, output: OutputMode) {
     println!();
     let detail = format!("Nova is reachable at {}", client.address());
@@ -137,7 +181,7 @@ fn print_failure(output: OutputMode, label: &str, result: Result<String, SendErr
     print_line(output, Status::Fail, label, &detail);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Status {
     Ok,
     Warn,
@@ -155,7 +199,7 @@ fn print_line(output: OutputMode, status: Status, label: &str, detail: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Format, OutputMode, run_doctor_on_connection};
+    use super::{Format, Hello, OutputMode, Status, compare_versions, run_doctor_on_connection};
     use crate::connection::tests::{Answers, client_of, received};
 
     const OUTPUT: OutputMode = OutputMode {
@@ -169,16 +213,56 @@ mod tests {
     async fn a_witness_is_healthy() {
         const ANSWERS: Answers = &[
             "PONG\n",
+            "HELLO server=nova version=0.1.0 protocol=1 protocols=1-1 features=replication\n",
             "ERR WITNESS this server is a witness: it only votes for automatic failover, and has no data\n",
         ];
         let (mut client, commands) = client_of(&[ANSWERS]).await;
         assert!(run_doctor_on_connection(&mut client, OUTPUT).await);
-        assert_eq!(received(commands), ["PING", "INFO"]);
+        assert_eq!(received(commands), ["PING", "HELLO", "INFO"]);
     }
 
     #[tokio::test]
     async fn another_refusal_of_info_is_not() {
-        let (mut client, _) = client_of(&[&["PONG\n", "ERR NOPERM this user can't read\n"]]).await;
+        const ANSWERS: Answers = &[
+            "PONG\n",
+            "ERR UNKNOWN_COMMAND x\n",
+            "ERR NOPERM this user can't read\n",
+        ];
+        let (mut client, commands) = client_of(&[ANSWERS]).await;
         assert!(!run_doctor_on_connection(&mut client, OUTPUT).await);
+        assert_eq!(received(commands), ["PING", "HELLO", "INFO"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_from_before_hello_is_healthy() {
+        const ANSWERS: Answers = &["PONG\n", "ERR UNKNOWN_COMMAND x\n", "INFO version=0.0.1\n"];
+        let (mut client, commands) = client_of(&[ANSWERS]).await;
+        assert!(run_doctor_on_connection(&mut client, OUTPUT).await);
+        assert_eq!(received(commands), ["PING", "HELLO", "INFO"]);
+    }
+
+    #[test]
+    fn says_which_side_is_too_old() {
+        let compare = |protocols: &str| {
+            let hello = format!(
+                "HELLO server=nova version=9.0.0 protocol=1 protocols={protocols} features=batch"
+            );
+            compare_versions(Hello::parse(&hello).as_ref())
+        };
+        let own = env!("CARGO_PKG_VERSION");
+        let both = format!("nova-cli has {own}, and the server has 9.0.0. ");
+        let same = format!("{both}Both speak version 1 of the protocol");
+        assert_eq!(compare("1-1"), (Status::Ok, same.clone()));
+        assert_eq!(compare("1-3"), (Status::Ok, same));
+        let (status, detail) = compare("2-3");
+        assert_eq!(status, Status::Fail);
+        assert!(
+            detail.contains("nova-cli is too old for this server"),
+            "{detail}"
+        );
+        let (status, detail) = compare("0-0");
+        assert_eq!(status, Status::Fail);
+        assert!(detail.contains("The server is too old"), "{detail}");
+        assert_eq!(compare_versions(None).0, Status::Warn);
     }
 }

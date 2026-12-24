@@ -17,6 +17,7 @@ pub const COMMANDS: &[&str] = &[
     "BACKUP",
     "AUDIT",
     "INFO",
+    "HELLO",
     "REPLICA",
     "IMPORT",
     "EXPORT",
@@ -105,6 +106,7 @@ pub fn following(words: &[&str]) -> Following {
         "RANGE" => positional(RANGE, arguments),
         "QUERY" | "CHART" => query(arguments),
         "LIVE" => live(arguments),
+        "HELLO" if arguments.is_empty() => Following::arguments(&["[<version>]"]),
         "LATENCY" if arguments.is_empty() => Following::arguments(&["[<period>]"]),
         "EXPLAIN" => match arguments.split_first() {
             None => Following {
@@ -659,6 +661,8 @@ mod tests {
     fn knows_what_a_replica_command_still_needs() {
         for (words, expected) in [
             ("REPLICA", "[PROMOTE [FORCE | ALONE] | OF <address>]"),
+            ("HELLO", "[<version>]"),
+            ("HELLO 1", ""),
             ("REPLICA promote", "[FORCE | ALONE]"),
             ("REPLICA PROMOTE FORCE", ""),
             ("REPLICA PROMOTE ALONE", ""),

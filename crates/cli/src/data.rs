@@ -49,7 +49,7 @@ impl<'a> Answer<'a> {
             }
             "POINTS" => parse_points(rest).map(Self::Points),
             "SERIES" => parse_result(answer).ok().map(Self::Series),
-            "INFO" | "EXPLAIN" | "MEMORY" => rest
+            "HELLO" | "INFO" | "EXPLAIN" | "MEMORY" => rest
                 .split_ascii_whitespace()
                 .map(|field| field.split_once('='))
                 .collect::<Option<_>>()

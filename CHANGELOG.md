@@ -48,6 +48,8 @@ Nova has not had a release yet.
   server speaks, and the names of its features, such as `backup` and `rollups`, so that a client can ask before it uses
   something. `HELLO 1` also chooses the version, and one that the server doesn't speak is refused with
   `PROTOCOL_VERSION`. For Redis clients, the answer to `HELLO` has two new entries, `nova_protocol` and `nova_features`.
+  `nova-client` asks when it connects, and if a server lacks something, the new error `MissingFeature` names it. In
+  `nova-cli`, a note says so, and `DOCTOR` shows the versions of both and whether one is too old for the other.
   [What a server can do](docs/COMMANDS.md#asking-what-a-server-can-do), [RFC 0022](docs/rfcs/0022-protocol-versions.md)
 - **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
   `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
