@@ -130,6 +130,27 @@ impl Writes {
     }
 }
 
+impl Writes {
+    /// Adds up what all writing clients observed.
+    async fn join(mut writes: JoinSet<anyhow::Result<Self>>) -> anyhow::Result<Self> {
+        let mut total = Self::default();
+        while let Some(client) = writes.join_next().await {
+            let client = client??;
+            total.latencies.extend(client.latencies);
+            let seconds = total.longest.len().max(client.longest.len());
+            total.longest.resize(seconds, Duration::ZERO);
+            for (longest, latency) in total.longest.iter_mut().zip(client.longest) {
+                *longest = latency.max(*longest);
+            }
+            total.measured += client.measured;
+            total.acknowledged += client.acknowledged;
+            total.points += client.points;
+            total.unsent += client.unsent;
+        }
+        Ok(total)
+    }
+}
+
 /// What one reading client observed.
 #[derive(Default)]
 struct Reads {
@@ -205,33 +226,8 @@ pub async fn run(
         reads.spawn(read(client, span, acknowledged.clone(), window));
     }
 
-    let mut total = Writes::default();
-    while let Some(client) = writes.join_next().await {
-        let client = client??;
-        total.latencies.extend(client.latencies);
-        let seconds = total.longest.len().max(client.longest.len());
-        total.longest.resize(seconds, Duration::ZERO);
-        for (longest, latency) in total.longest.iter_mut().zip(client.longest) {
-            *longest = latency.max(*longest);
-        }
-        total.measured += client.measured;
-        total.acknowledged += client.acknowledged;
-        total.points += client.points;
-        total.unsent += client.unsent;
-    }
-    let mut total_flood = Flooding::default();
-    while let Some(client) = floods.join_next().await {
-        let client = client??;
-        total_flood.created += client.created;
-        total_flood.acknowledged_points += client.acknowledged_points;
-        for (code, count) in client.refused {
-            *total_flood.refused.entry(code).or_default() += count;
-        }
-        total_flood.first_refusal = match (total_flood.first_refusal, client.first_refusal) {
-            (Some(first), Some(other)) => Some(first.min(other)),
-            (first, other) => first.or(other),
-        };
-    }
+    let total = Writes::join(writes).await?;
+    let total_flood = Flooding::join(floods).await?;
     let mut total_reads = Reads::default();
     while let Some(client) = reads.join_next().await {
         let client = client??;
@@ -239,16 +235,8 @@ pub async fn run(
         total_reads.points += client.points;
     }
 
-    let seconds = scenario.duration.as_secs_f64();
-    let flood = (scenario.flooders > 0).then(|| Flood {
-        created_series: total_flood.created,
-        series_per_second: f64::from(u32::try_from(total_flood.created).unwrap_or(u32::MAX))
-            / seconds,
-        refused: total_flood.refused,
-        first_refusal_s: total_flood
-            .first_refusal
-            .map(|first| first.saturating_duration_since(window.from).as_secs_f64()),
-    });
+    let flood_points = total_flood.acknowledged_points;
+    let flood = (scenario.flooders > 0).then(|| total_flood.result(window, scenario.duration));
     let result = ScenarioResult {
         clients: scenario.clients,
         batch_size: scenario.batch_size,
@@ -282,7 +270,7 @@ pub async fn run(
     };
     let totals = Totals {
         requests: total.acknowledged,
-        points: total.points + total_flood.acknowledged_points,
+        points: total.points + flood_points,
     };
     Ok((result, totals))
 }
@@ -615,6 +603,39 @@ struct Flooding {
     first_refusal: Option<Instant>,
 }
 
+impl Flooding {
+    /// Adds up what all clients that flooded the server observed.
+    async fn join(mut floods: JoinSet<anyhow::Result<Self>>) -> anyhow::Result<Self> {
+        let mut total = Self::default();
+        while let Some(client) = floods.join_next().await {
+            let client = client??;
+            total.created += client.created;
+            total.acknowledged_points += client.acknowledged_points;
+            for (code, count) in client.refused {
+                *total.refused.entry(code).or_default() += count;
+            }
+            total.first_refusal = match (total.first_refusal, client.first_refusal) {
+                (Some(first), Some(other)) => Some(first.min(other)),
+                (first, other) => first.or(other),
+            };
+        }
+        Ok(total)
+    }
+
+    /// What the flood achieved in the measured part of the run.
+    fn result(self, window: Window, duration: Duration) -> Flood {
+        let created = f64::from(u32::try_from(self.created).unwrap_or(u32::MAX));
+        Flood {
+            created_series: self.created,
+            series_per_second: created / duration.as_secs_f64(),
+            refused: self.refused,
+            first_refusal_s: self
+                .first_refusal
+                .map(|first| first.saturating_duration_since(window.from).as_secs_f64()),
+        }
+    }
+}
+
 /// Creates new series, as many in each request as fit easily, as fast as the server answers, until the window ends.
 /// A refusal doesn't end it: the client tries again with other new series, as a client that floods a server would.
 async fn flood(client: Client, run: String, window: Window) -> anyhow::Result<Flooding> {
@@ -775,6 +796,7 @@ mod tests {
         Scenario {
             clients: 1,
             batch_size: 1,
+            flooders: 0,
             warmup: Duration::ZERO,
             duration: Duration::from_secs(1),
             workload: Workload {

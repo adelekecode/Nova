@@ -120,6 +120,10 @@ pub struct ScenarioResult {
     pub longest_waits: LongestWaits,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
 const fn is_zero(count: &usize) -> bool {
     *count == 0
 }
