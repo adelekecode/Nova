@@ -378,6 +378,16 @@ fn sort_segments(backup: &Path, segments: &[u64]) -> (Vec<u64>, Vec<u64>, Vec<(P
     (damaged, unusable, left_out)
 }
 
+/// Returns the time of the newest point in the segments of a backup that can be opened.
+fn newest_point(backup: &Path, numbers: &[u64], unusable: &[u64]) -> Result<i64, EngineError> {
+    let mut newest = i64::MIN;
+    for &number in numbers.iter().filter(|number| !unusable.contains(number)) {
+        let segment = DiskSegment::open(BackupFile::Segment(number).path(backup))?;
+        newest = newest.max(segment.span().map_or(i64::MIN, |(_, last)| last));
+    }
+    Ok(newest)
+}
+
 /// Returns the note of a segment of a backup that can't be opened. A backup has no copy of its index, so nothing says
 /// which series it had. When their points were is known if the backup has the times of its segments.
 fn left_out_note(segment: u64, times: Option<SegmentTimes>, noticed_ms: i64) -> Gap {
@@ -563,14 +573,7 @@ impl<'a> Restore<'a> {
             }
         }
 
-        let mut newest = i64::MIN;
-        for &number in writer.numbers() {
-            if unusable.contains(&number) {
-                continue;
-            }
-            let segment = DiskSegment::open(BackupFile::Segment(number).path(backup))?;
-            newest = newest.max(segment.span().map_or(i64::MIN, |(_, last)| last));
-        }
+        let newest = newest_point(backup, writer.numbers(), &unusable)?;
         let cutoffs = Cutoffs::new(rules.get(), now.min(newest));
         let needs = Needs::new(writer.numbers(), writer.rollups(), &deletions);
         Ok(Self {

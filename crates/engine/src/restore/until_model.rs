@@ -161,7 +161,7 @@ fn found(directory: &Path) -> Model {
     let mut model = Model::default();
     for series in 0..SERIES.len() {
         let points = engine.range(&key(series), i64::MIN, i64::MAX).unwrap();
-        for point in points.iter() {
+        for point in &points {
             model.points.insert((series, point.timestamp), point.value);
         }
     }

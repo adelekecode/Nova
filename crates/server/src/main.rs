@@ -367,6 +367,20 @@ fn give_up_segments(
     result
 }
 
+/// Checks the settings as a start would, and says what they mean.
+async fn check_config(config: &ServerConfig, warnings: Vec<String>) -> anyhow::Result<ExitCode> {
+    for warning in warnings {
+        println!("warning: {warning}");
+    }
+    prepare(config).await?;
+    if let Some(note) = &config.memory_note {
+        println!("{note}.");
+    }
+    println!("{}.", config.limits.concurrent_queries());
+    println!("The settings are valid.");
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn execute(
     command: Option<Command>,
     config: ServerConfig,
@@ -442,18 +456,7 @@ async fn execute(
                 logs.as_ref(),
             );
         }
-        Some(Command::CheckConfig) => {
-            for warning in warnings {
-                println!("warning: {warning}");
-            }
-            prepare(&config).await?;
-            if let Some(note) = &config.memory_note {
-                println!("{note}.");
-            }
-            println!("{}.", config.limits.concurrent_queries());
-            println!("The settings are valid.");
-            return Ok(ExitCode::SUCCESS);
-        }
+        Some(Command::CheckConfig) => return check_config(&config, warnings).await,
         Some(Command::Password { .. } | Command::CheckBackup { .. } | Command::Changes { .. })
         | None => {}
     }

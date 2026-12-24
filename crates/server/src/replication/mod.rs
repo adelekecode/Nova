@@ -311,16 +311,15 @@ pub fn archive_options(
     // Data from before counts as the first change, which no log has, as for a primary. A restore can then tell that
     // only a backup made from now on fits the archive, and a new replica gets a copy.
     let had_data = has_data(directory)?;
-    let state = match read_state(&path)? {
-        Some(state) => state,
-        None => {
-            let mut state = ReplicationState::new_primary()?;
-            state.role = Role::Off;
-            fs::create_dir_all(directory)
-                .with_context(|| format!("failed to create {}", directory.display()))?;
-            save(&path, &state)?;
-            state
-        }
+    let state = if let Some(state) = read_state(&path)? {
+        state
+    } else {
+        let mut state = ReplicationState::new_primary()?;
+        state.role = Role::Off;
+        fs::create_dir_all(directory)
+            .with_context(|| format!("failed to create {}", directory.display()))?;
+        save(&path, &state)?;
+        state
     };
     if state.stream.is_none() {
         return Ok(None);

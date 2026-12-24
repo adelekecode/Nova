@@ -454,9 +454,7 @@ impl KeptDisk {
         self.paused.store(true, Relaxed);
         let looks = self.looks.load(Relaxed);
         // One that began before may still end.
-        wait_for("a look that waits", || {
-            self.looks.load(Relaxed) >= looks + 1
-        });
+        wait_for("a look that waits", || self.looks.load(Relaxed) > looks);
     }
 }
 

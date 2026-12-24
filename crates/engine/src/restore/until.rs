@@ -546,15 +546,14 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "{:?}", list());
             thread::sleep(Duration::from_millis(1));
         }
-        let names = list();
         // The last one is the second after the backup, and the live log follows.
-        let last = names.last().unwrap().clone();
+        let newest = list().last().unwrap().clone();
         let gap = places.path().join("gap");
-        std::fs::rename(&last, &gap).unwrap();
+        std::fs::rename(&newest, &gap).unwrap();
         let refusal = refused(old.path(), Until::End);
         assert!(refusal.contains("changes are missing"), "{refusal}");
         assert!(refusal.contains("A restore is possible up to"), "{refusal}");
-        std::fs::rename(&gap, &last).unwrap();
+        std::fs::rename(&gap, &newest).unwrap();
 
         // A damaged POSITION counts as missing.
         let position = backup.join("POSITION");
