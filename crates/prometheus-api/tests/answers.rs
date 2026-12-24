@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use nova_engine::{Engine, EngineLimits, MemoryLimits};
+use nova_engine::{Engine, EngineLimits, MemoryLimits, Rollup, RollupFunctions, RollupOutput};
 use nova_prometheus_api::{Context, Endpoint, Request};
 use nova_query::{Cancellation, Limits};
 use nova_storage::{Segment, Wal};
-use nova_types::{Point, SeriesKey};
+use nova_types::{Point, Retention, SeriesKey};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 
@@ -640,4 +640,47 @@ fn answers_say_that_series_may_be_missing() {
     let answer = ask(r#"{__name__=~"m.*"}"#);
     assert_eq!(answer["data"]["result"], json!([]), "{answer}");
     assert_eq!(answer["warnings"], json!([unnamed]));
+}
+
+/// Only `QUERY` reads a rollup by its name. In `PromQL`, that finds nothing, as in Prometheus, and a warning says where
+/// the values are.
+#[test]
+fn the_name_of_a_rollup_leads_to_its_series() {
+    let nova = Nova::new();
+    nova.write("cpu", &[(1, 1.0)]);
+    let rollup = Rollup {
+        name: "cpu:1m".to_owned(),
+        selector: "cpu".parse().unwrap(),
+        width_ms: 60_000,
+        functions: RollupFunctions::MIN.with(RollupFunctions::MAX),
+        retention: Retention::FOREVER,
+        output: RollupOutput::Named,
+    };
+    nova.engine.set_rollup(rollup).unwrap();
+    let warning = "cpu:1m is a rollup, which PromQL can't read by its name. Its values are in cpu:1m:min, cpu:1m:max";
+    for (path, times) in [
+        ("/api/v1/query", &[][..]),
+        (
+            "/api/v1/query_range",
+            &[
+                ("start", "1700000000"),
+                ("end", "1700000100"),
+                ("step", "50"),
+            ],
+        ),
+    ] {
+        let ask = |query: &str| {
+            let parameters = [&[("query", query)], times].concat();
+            nova.ask(path, &parameters).unwrap()
+        };
+        // The result is as in Prometheus, and the same name twice is one warning.
+        for query in ["cpu:1m", "max(cpu:1m) + sum(cpu:1m)"] {
+            let answer = ask(query);
+            assert_eq!(answer["data"]["result"], json!([]), "{query}");
+            assert_eq!(answer["warnings"], json!([warning]), "{query}");
+        }
+        for other in ["cpu", "cpu:1m:max", "cpu:2m", r#"{__name__=~"cpu.*"}"#] {
+            assert!(ask(other).get("warnings").is_none(), "{other}");
+        }
+    }
 }

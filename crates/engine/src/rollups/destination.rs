@@ -12,7 +12,7 @@ use nova_query::{
     Aggregation, Cancellation, Execution, Function, Incomplete, Limits, Operation, Query,
     QueryError, QueryResult, Selection, SystemClock, TimeRange, WithPoints,
 };
-use nova_types::{Point, SeriesKey};
+use nova_types::{MetricName, Point, SeriesKey};
 
 use super::{RollupFunctions, RollupRule};
 use crate::Engine;
@@ -66,6 +66,19 @@ impl Engine {
     #[must_use]
     pub fn retention_of(&self, key: &SeriesKey) -> nova_types::Retention {
         self.shared.rules.get().of(key)
+    }
+
+    /// Returns the metrics with the values of a rollup, given its name, which no series has. Returns nothing for any
+    /// other name, also for the destination of a rule from one series into another.
+    #[must_use]
+    pub fn metrics_of_rollup(&self, name: &str) -> Vec<MetricName> {
+        let Ok(name) = MetricName::new(name) else {
+            return Vec::new();
+        };
+        let rules = self.shared.rules.get();
+        let rule = rules.rollups().named(&name);
+        let metrics = rule.filter(|rule| rule.destination().is_none());
+        metrics.map_or_else(Vec::new, |rule| rule.metrics().cloned().collect())
     }
 
     /// Returns whether a series is the destination of a rule from one series into another.

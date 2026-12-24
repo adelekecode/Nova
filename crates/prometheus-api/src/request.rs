@@ -1,9 +1,12 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use nova_engine::{Engine, Reading};
-use nova_promql::{Expression, LOOK_BACK_MS, PROMETHEUS_VERSION, Query, Steps, evaluate, parse};
+use nova_promql::{
+    Condition, Expression, LOOK_BACK_MS, PROMETHEUS_VERSION, Query, Selector, Steps, evaluate,
+    parse,
+};
 use nova_query::{Cancellation, Execution, Incomplete, Limits, SystemClock, TimeRange};
-use nova_types::{RESERVED_LABEL, SeriesKey};
+use nova_types::{MetricName, RESERVED_LABEL, SeriesKey};
 
 use crate::{
     Failure,
@@ -181,6 +184,7 @@ impl Request {
     pub fn answer(&self, context: &Context) -> Result<Answer, Failure> {
         let mut body = json::START.to_owned();
         let mut points_scanned = 0;
+        let mut warnings = Vec::new();
         let mut incomplete = Vec::new();
         let mut lacks_series = false;
         let is_truncated = match &self.work {
@@ -200,6 +204,7 @@ impl Request {
                 let expression = parse(text, &limits)?;
                 let found = run(&expression, *steps, *look_back_ms, context)?;
                 let answer = found.answer;
+                warnings = found.warnings;
                 points_scanned = found.points_scanned;
                 incomplete = found.incomplete;
                 lacks_series = found.lacks_series;
@@ -211,7 +216,7 @@ impl Request {
                 matches!(&answer, nova_promql::Answer::Series(series) if series.len() > *limit)
             }
         };
-        json::finish(&mut body, is_truncated, &incomplete, lacks_series);
+        json::finish(&mut body, is_truncated, warnings, &incomplete, lacks_series);
         Ok(Answer {
             body,
             points_scanned,
@@ -245,8 +250,28 @@ fn compute(parameters: &Parameters, steps: Steps, is_range: bool) -> Result<Work
 struct Found {
     answer: nova_promql::Answer,
     points_scanned: u64,
+    warnings: Vec<String>,
     incomplete: Vec<Incomplete>,
     lacks_series: bool,
+}
+
+/// Says where the values of rollups are that selectors name. Only `QUERY` reads a rollup by its name, so such a
+/// selector finds nothing, as one does in Prometheus with a name that doesn't exist.
+fn warn_of_rollups(selectors: &[&Selector], engine: &Engine) -> Vec<String> {
+    let conditions = selectors.iter().flat_map(|selector| &selector.conditions);
+    let names = conditions.filter(|condition| condition.is_of_metric());
+    let names: BTreeSet<&str> = names.filter_map(Condition::values).flatten().collect();
+    let warnings = names.into_iter().filter_map(|name| {
+        let metrics = engine.metrics_of_rollup(name);
+        let metrics: Vec<_> = metrics.iter().map(MetricName::as_str).collect();
+        (!metrics.is_empty()).then(|| {
+            format!(
+                "{name} is a rollup, which PromQL can't read by its name. Its values are in {}",
+                metrics.join(", ")
+            )
+        })
+    });
+    warnings.collect()
 }
 
 fn run(
@@ -288,6 +313,7 @@ fn run(
     Ok(Found {
         answer,
         points_scanned: execution.explain().points_scanned,
+        warnings: warn_of_rollups(&selectors, context.engine),
         incomplete: execution.incomplete().to_vec(),
         lacks_series: snapshot.lacks_series(),
     })

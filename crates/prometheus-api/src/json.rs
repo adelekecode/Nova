@@ -13,14 +13,15 @@ const LACKS_SERIES: &str = "a segment can't be read, so series that only it has 
 const MAX_INCOMPLETE: usize = 10;
 
 /// Ends an answer, and says if something is missing in it: because of a limit, or because points that it needs can't
-/// be read. `lacks_series` says that nobody knows which series some of those points were of.
+/// be read. Other `warnings` come first. `lacks_series` says that nobody knows which series some of those points were
+/// of.
 pub fn finish(
     text: &mut String,
     is_truncated: bool,
+    mut warnings: Vec<String>,
     incomplete: &[Incomplete],
     lacks_series: bool,
 ) {
-    let mut warnings = Vec::new();
     if is_truncated {
         warnings.push(TRUNCATED.to_owned());
     }
