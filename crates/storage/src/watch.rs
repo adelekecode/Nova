@@ -2,7 +2,7 @@
 //! hangs. Only the threads that it watches pay for that.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::{self, Seek, SeekFrom, Write},
     sync::Arc,
 };
@@ -15,35 +15,55 @@ pub trait OperationWatch: Send + Sync {
 
 thread_local! {
     static WATCH: RefCell<Option<Arc<dyn OperationWatch>>> = const { RefCell::new(None) };
+    /// Whether an operation is under way, so that one within it doesn't count again.
+    static IS_IN_OPERATION: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Watches the operations of this thread on the disk from now on.
 pub fn watch_thread(watch: Arc<dyn OperationWatch>) {
-    WATCH.with_borrow_mut(|current| *current = Some(watch));
+    let _ = WATCH.try_with(|current| *current.borrow_mut() = Some(watch));
 }
 
-/// An operation on the disk, which ends when this is dropped. Only around a single one, never around one that
-/// contains another.
-pub(crate) struct Operation(Option<Arc<dyn OperationWatch>>);
+/// An operation on the disk, which ends when this is dropped. One within another counts as part of it.
+///
+/// While the thread ends, its watch can already be gone, and then nothing counts. That never panics, since a
+/// file can be removed then too.
+pub(crate) struct Operation {
+    watch: Option<Arc<dyn OperationWatch>>,
+    is_outer: bool,
+}
 
 pub(crate) fn operation() -> Operation {
-    let watch = WATCH.with_borrow(Clone::clone);
+    let is_outer = IS_IN_OPERATION
+        .try_with(|is_in| !is_in.replace(true))
+        .unwrap_or(false);
+    let watch = if is_outer {
+        let current =
+            |watch: &RefCell<Option<Arc<dyn OperationWatch>>>| watch.try_borrow().ok()?.clone();
+        WATCH.try_with(current).ok().flatten()
+    } else {
+        None
+    };
     if let Some(watch) = &watch {
         watch.begin();
     }
-    Operation(watch)
+    Operation { watch, is_outer }
 }
 
 impl Drop for Operation {
     fn drop(&mut self) {
-        if let Some(watch) = &self.0 {
+        if let Some(watch) = &self.watch {
             watch.end();
+        }
+        if self.is_outer {
+            let _ = IS_IN_OPERATION.try_with(|is_in| is_in.set(false));
         }
     }
 }
 
-/// Runs a single operation on the disk.
-pub(crate) fn on_disk<T>(step: impl FnOnce() -> T) -> T {
+/// Runs a single operation on the disk, such as creating, renaming or deleting a file, so that a watched thread
+/// counts it.
+pub fn on_disk<T>(step: impl FnOnce() -> T) -> T {
     let _operation = operation();
     step()
 }
