@@ -63,9 +63,10 @@ const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
 const DEFAULT_LOG_BYTES: u64 = 4 << 30;
 /// The newest kind of record in a log that this version can store. 2 has batches with long names and labels
-/// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)). A primary refuses a replica that knows fewer,
-/// since it may send such records at any time.
-const NEWEST_RECORD: u8 = 2;
+/// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)), and 3 the command for a rollup from one series
+/// into another, as `TS.CREATERULE` makes it ([RFC 0019](../../../../docs/rfcs/0019-rollups.md)). A primary refuses a
+/// replica that knows fewer, since it may send such records at any time.
+const NEWEST_RECORD: u8 = 3;
 /// A connection ends if the primary sends nothing for this long.
 const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 /// A connection ends if a replica confirms nothing for this long.

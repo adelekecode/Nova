@@ -283,7 +283,8 @@ around, the primary could send a kind of record that the replica doesn't know. S
 and the primary refuses it at once if it may use others, and not days later when the first one comes.
 
 **Built:** the `JOIN` of a replica carries the newest kind of record that it can store. 1 is the batches that every
-build knows, and 2 adds those with [long names](0016-longer-names-and-labels.md#log). A primary refuses a replica that
+build knows, 2 adds those with [long names](0016-longer-names-and-labels.md#log), and 3 the command for a rule from one
+series into another of [`TS.CREATERULE`](0019-rollups.md#part-3-tscreaterule). A primary refuses a replica that
 knows fewer kinds than it may write, before it decides anything else, also before a copy, with `REFUSED` and the code
 `REPLICA_TOO_OLD` (byte 4). The text names the primary's version, and says that replicas are upgraded before their
 primary. The replica keeps its data, answers reads, and tries again after a second and after at most 10, as after a

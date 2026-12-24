@@ -667,6 +667,23 @@ async fn an_older_replica_is_refused_until_it_is_upgraded() {
         replica.timestamps(&long) == [1]
     })
     .await;
+    // And a rule from one series into another, which needs the third.
+    let (source, destination): (SeriesKey, SeriesKey) =
+        ("cpu".parse().unwrap(), "cpu_min".parse().unwrap());
+    let description = nova_engine::Description::default();
+    primary
+        .engine
+        .create_series(destination.clone(), description)
+        .unwrap();
+    let function = nova_engine::RollupFunctions::MIN;
+    primary
+        .engine
+        .create_rule(&source, &destination, function, 60_000)
+        .unwrap();
+    wait_until("the replica has the rule", || {
+        replica.engine.rules_of_series(&destination).source.as_ref() == Some(&source)
+    })
+    .await;
     replica.stop().await;
     primary.stop().await;
 }
