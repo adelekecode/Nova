@@ -170,4 +170,7 @@ pub struct Failures {
     pub rollup: Option<String>,
     /// Not a failure, but also a reason why the number of segments grows.
     pub is_waiting_for_room: bool,
+    /// The damaged logs that a start kept, as their notes said when they were last read. Kept here so that the status
+    /// never reads the disk.
+    pub damaged_logs: Vec<DamagedLog>,
 }

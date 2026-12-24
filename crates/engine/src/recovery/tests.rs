@@ -296,6 +296,33 @@ fn a_start_keeps_a_log_whose_synchronized_part_is_damaged() {
     assert_eq!(engine.status().damaged_logs.len(), 1);
 }
 
+/// The status shows the notes without reading them, so it answers while the disk doesn't. It still notices a note that
+/// someone deleted, as the guide to damaged logs says to.
+#[test]
+fn the_status_shows_damaged_logs_without_reading_the_directory() {
+    let (directory, positions) = written(Durability::Group, 3);
+    let path = logs::path(directory.path(), 0);
+    damage(&path, positions[0]);
+    let engine = Engine::open(directory.path()).unwrap();
+    assert_eq!(engine.status().damaged_logs.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let readable = fs::metadata(directory.path()).unwrap().permissions();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        let damaged = engine.status().damaged_logs;
+        fs::set_permissions(directory.path(), readable).unwrap();
+        assert_eq!(damaged.len(), 1);
+    }
+
+    fs::remove_file(super::with_suffix(&path, super::NOTE_SUFFIX)).unwrap();
+    let started = Instant::now();
+    while !engine.status().damaged_logs.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10), "still shown");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_start_goes_on_without_a_missing_log() {
     let directory = tempdir().unwrap();
