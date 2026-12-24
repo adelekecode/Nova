@@ -116,9 +116,12 @@ async fn only_new_series_are_left_out_while_the_machine_is_short_of_memory() {
 
     server.engine.refuse_new_series(true);
     let answer = receive(&server, all(2)).await;
-    assert_eq!((answer.status, &*answer.code()), (400, "SERIES_REFUSED"));
+    assert_eq!(answer.status, 400, "{answer:?}");
+    assert!(answer.head.contains(&format!("\r\n{WRITTEN}2\r\n")));
     assert!(
-        answer.head.contains(&format!("\r\n{WRITTEN}2\r\n")),
+        answer
+            .body
+            .starts_with("SERIES_REFUSED: Nova stored 2 of 3 samples."),
         "{answer:?}"
     );
     assert_eq!(server.points(), 4);
