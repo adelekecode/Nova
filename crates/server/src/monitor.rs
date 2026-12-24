@@ -738,7 +738,7 @@ pub struct ServerMetrics {
     /// Those that use HTTP. They are connections too.
     pub http_connections: Gauge,
     /// Memory that is reserved for the bodies of their requests.
-    pub http_body_bytes: Gauge,
+    pub http_body_bytes: Arc<Gauge>,
     #[cfg(feature = "http")]
     pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,

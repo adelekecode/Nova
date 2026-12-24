@@ -13,7 +13,7 @@ use std::{
 };
 
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
-use nova_metrics::{Entered, Gauge};
+use nova_metrics::Gauge;
 use tokio::{
     sync::{Mutex, Notify},
     time::{Instant, timeout, timeout_at},
@@ -84,30 +84,38 @@ impl Pool {
     /// Reserves memory, for which this waits if there isn't enough. Those who came first get it first. A request that
     /// needs more than there is has to wait until it is alone.
     ///
-    /// When memory gets short, what is reserved already stays, and only new requests have less.
+    /// When memory gets short, what is reserved already stays, and only new requests have less. The gauge counts the
+    /// memory for exactly as long as it is reserved.
     pub async fn reserve(
         &self,
         bytes: usize,
         wait: Duration,
         pressure: &Pressure,
+        reserved: &Arc<Gauge>,
     ) -> Result<Room, Failure> {
-        if let Ok(room) = timeout(wait, self.wait_for(bytes, pressure)).await {
-            return Ok(room);
+        if let Ok(shared) = timeout(wait, self.wait_for(bytes, pressure)).await {
+            reserved.raise(bytes as u64);
+            let reserved = Arc::clone(reserved);
+            return Ok(Room {
+                shared,
+                reserved,
+                bytes,
+            });
         }
         let message = "there is no room for the request, because of those from other clients; try again later";
         let refusal = Refusal::new("MEMORY_LIMIT", message);
         Err(Failure::unavailable(refusal))
     }
 
-    async fn wait_for(&self, bytes: usize, pressure: &Pressure) -> Room {
+    /// Returns once the bytes are taken.
+    async fn wait_for(&self, bytes: usize, pressure: &Pressure) -> Arc<Shared> {
         let Self(shared) = self;
         let _turn = shared.turn.lock().await;
         loop {
             // They notice everything that happens from here on.
             let (freed, changed) = (shared.freed.notified(), pressure.changed());
             if shared.take(bytes, pressure.shared_bytes(shared.max_bytes)) {
-                let shared = Arc::clone(shared);
-                return Room { shared, bytes };
+                return Arc::clone(shared);
             }
             tokio::select! {
                 () = freed => {}
@@ -132,6 +140,7 @@ impl Shared {
 #[derive(Debug)]
 pub struct Room {
     shared: Arc<Shared>,
+    reserved: Arc<Gauge>,
     bytes: usize,
 }
 
@@ -142,6 +151,7 @@ impl Room {
         self.bytes -= rest;
         Self {
             shared: Arc::clone(&self.shared),
+            reserved: Arc::clone(&self.reserved),
             bytes: rest,
         }
     }
@@ -149,21 +159,17 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
+        // Before others can have it, so that it never counts twice.
+        self.reserved.lower(self.bytes as u64);
         self.shared.used.fetch_sub(self.bytes, Relaxed);
         self.shared.freed.notify_waiters();
     }
 }
 
-/// Keeps memory reserved.
-struct Reserved<'a> {
-    _room: Room,
-    _counted: Entered<'a>,
-}
-
 /// The body of a request, which has arrived completely.
-pub struct Received<'a> {
+pub struct Received {
     pub bytes: Vec<u8>,
-    _reserved: Reserved<'a>,
+    _room: Room,
 }
 
 /// What has arrived of a body, if nothing was reserved for it yet. It is at most a few kilobytes more than was needed.
@@ -202,30 +208,27 @@ impl RequestBody {
     }
 
     /// Reads all of it. Memory for it is reserved before that.
-    pub async fn read<'a>(
+    pub async fn read(
         &mut self,
         max_bytes: usize,
         memory: &Pool,
         wait: Duration,
         pressure: &Pressure,
-        reserved: &'a Gauge,
-    ) -> Result<Received<'a>, Failure> {
+        reserved: &Arc<Gauge>,
+    ) -> Result<Received, Failure> {
         let announced = self.announced;
         if announced.is_some_and(|bytes| bytes > max_bytes) {
             return Err(too_large(max_bytes));
         }
         let size = announced.unwrap_or(max_bytes);
-        let reserved = Reserved {
-            _room: memory.reserve(size, wait, pressure).await?,
-            _counted: reserved.enter_many(size as u64),
-        };
+        let room = memory.reserve(size, wait, pressure, reserved).await?;
         let bytes = Vec::with_capacity(announced.unwrap_or(0));
         let too_large = || too_large(max_bytes);
         Ok(Received {
             bytes: self
                 .collect(bytes, usize::MAX, max_bytes, too_large)
                 .await?,
-            _reserved: reserved,
+            _room: room,
         })
     }
 
@@ -389,6 +392,7 @@ mod tests {
 
     struct Requests {
         pool: Pool,
+        reserved: Arc<Gauge>,
         pressure: Arc<Pressure>,
     }
 
@@ -396,8 +400,9 @@ mod tests {
         /// Starts a request, and gives it time to get what it needs.
         async fn start(&self, bytes: usize) -> task::JoinHandle<Room> {
             let (pool, pressure) = (self.pool.clone(), Arc::clone(&self.pressure));
+            let reserved = Arc::clone(&self.reserved);
             let request = task::spawn(async move {
-                let room = pool.reserve(bytes, LONG, &pressure).await;
+                let room = pool.reserve(bytes, LONG, &pressure, &reserved).await;
                 room.unwrap_or_else(|_| panic!("no room for {bytes} bytes"))
             });
             sleep(Duration::from_millis(20)).await;
@@ -405,7 +410,9 @@ mod tests {
         }
 
         fn used(&self) -> usize {
-            self.pool.0.used.load(Relaxed)
+            let used = self.pool.0.used.load(Relaxed);
+            assert_eq!(self.reserved.get(), used as u64);
+            used
         }
     }
 
@@ -416,6 +423,7 @@ mod tests {
     fn requests(bytes: usize) -> Requests {
         Requests {
             pool: Pool::new(bytes),
+            reserved: Arc::default(),
             pressure: Arc::default(),
         }
     }
@@ -491,7 +499,7 @@ mod tests {
         let short = Duration::from_millis(50);
         let failure = all
             .pool
-            .reserve(700, short, &all.pressure)
+            .reserve(700, short, &all.pressure, &all.reserved)
             .await
             .unwrap_err();
         assert_eq!(failure.refusal.code, "MEMORY_LIMIT");

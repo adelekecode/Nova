@@ -81,11 +81,19 @@ impl Pressure {
     }
 
     /// Waits until the level changes, also if that happens before somebody waits for what this returns.
+    #[cfg_attr(
+        not(feature = "http"),
+        expect(dead_code, reason = "only requests over HTTP share memory")
+    )]
     pub fn changed(&self) -> Notified<'_> {
         self.changed.notified()
     }
 
     /// How much of some memory that clients share they can use now: half at level 1, and a quarter from level 2 on.
+    #[cfg_attr(
+        not(feature = "http"),
+        expect(dead_code, reason = "only requests over HTTP share memory")
+    )]
     pub fn shared_bytes(&self, bytes: usize) -> usize {
         bytes >> shared_steps(self.level())
     }
