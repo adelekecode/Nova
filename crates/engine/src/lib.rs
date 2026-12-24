@@ -236,6 +236,26 @@ struct PendingLog {
     len: u64,
 }
 
+impl PendingLog {
+    /// Returns the log before the one that takes writes, if a start found it whole but without the mark that says so
+    /// in the newer one. The start makes it durable, and adds the mark, before it confirms anything.
+    fn unmarked(
+        directory: &Path,
+        unmarked: Option<nova_storage::Previous>,
+        active: u64,
+    ) -> Result<Option<Self>, EngineError> {
+        let Some(previous) = unmarked.filter(|previous| previous.number + 1 == active) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            number: previous.number,
+            syncer: Wal::open(logs::path(directory, previous.number))?.syncer(),
+            salt: previous.salt,
+            len: previous.len,
+        }))
+    }
+}
+
 impl ActiveLog {
     const fn new(
         number: u64,
@@ -1029,15 +1049,7 @@ impl Engine {
             DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
 
         let mut active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
-        // The start makes it durable, and adds the mark, before it confirms anything.
-        if let Some(previous) = unmarked.filter(|previous| previous.number + 1 == number) {
-            active.previous = Some(PendingLog {
-                number: previous.number,
-                syncer: Wal::open(logs::path(directory, previous.number))?.syncer(),
-                salt: previous.salt,
-                len: previous.len,
-            });
-        }
+        active.previous = PendingLog::unmarked(directory, unmarked, number)?;
         let replicating = Replication::lock_for(replication, &active);
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),

@@ -1283,7 +1283,10 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
     let least = if is_long() { 10 } else { 2 };
     assert!(counts[..2].iter().all(|&count| count > least), "{counts:?}");
     // A switch after a failed write has to make the old log durable at once, and mark the new one at once.
-    assert!(counts[2] > 0, "no switch synchronized the old log at once: {counts:?}");
+    assert!(
+        counts[2] > 0,
+        "no switch synchronized the old log at once: {counts:?}"
+    );
     println!("{} images, {counts:?}", images.len());
     assert!(
         images.len() > if is_long() { 500 } else { 100 },
