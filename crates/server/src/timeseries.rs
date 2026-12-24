@@ -478,7 +478,7 @@ fn info(runner: &QueryRunner, series: &SeriesKey, version: Version) -> Result<Re
         let destination = text(&rule.destination.to_string());
         let rest = vec![
             Reply::Integer(rule.width_ms),
-            Reply::Simple(name(rule.function).to_uppercase()),
+            Reply::Simple(function_name(rule.function).to_uppercase()),
             Reply::Integer(0),
         ];
         (destination, rest)
@@ -649,7 +649,9 @@ impl Wanted {
         let Self::Range(options) = self else {
             return None;
         };
-        let names = options.aggregation.map(|buckets| name(buckets.function));
+        let names = options
+            .aggregation
+            .map(|buckets| function_name(buckets.function));
         let names = names.map(|name| Reply::Bulk(name.to_owned()));
         let names = Reply::Array(names.into_iter().collect());
         Some(Reply::Map(vec![(
@@ -716,7 +718,7 @@ impl<'a> Table<'a> {
 }
 
 /// Returns the name that Redis has for a function.
-const fn name(function: Function) -> &'static str {
+pub const fn function_name(function: Function) -> &'static str {
     match function {
         Function::Min => "min",
         Function::Max => "max",
@@ -893,7 +895,9 @@ mod tests {
         let aggregators = match wanted {
             Wanted::Newest { .. } => None,
             Wanted::Range(options) => {
-                let names = options.aggregation.map(|buckets| name(buckets.function));
+                let names = options
+                    .aggregation
+                    .map(|buckets| function_name(buckets.function));
                 let names = names.map(|name| Reply::Bulk(name.to_owned()));
                 let names = Reply::Array(names.into_iter().collect());
                 Some(Reply::Map(vec![(

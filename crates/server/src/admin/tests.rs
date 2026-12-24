@@ -3,7 +3,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use nova_protocol::parse;
+use nova_protocol::{parse, timeseries};
 
 use super::{
     Audit, AuditSettings, Client, Description, ENTRY_BYTES, MAX_TEXT_BYTES, Part, Text, describe,
@@ -38,6 +38,9 @@ fn described(command: &str) -> Option<String> {
     let words: Vec<_> = command.split(' ').collect();
     let request = match parse_replica(&words) {
         Some(command) => Request::Replica(command.unwrap()),
+        None if command.starts_with("TS.") => {
+            Request::TimeSeries(timeseries::parse(words[0], &words[1..]).unwrap())
+        }
         None => Request::Nova(parse(command).unwrap()),
     };
     match describe(&request) {
@@ -64,6 +67,8 @@ fn commands_are_written_as_they_can_be_sent_again() {
         "RETENTION REMOVE cpu",
         "ROLLUP SET cpu EVERY 1m OF MIN,MAX KEEP 30d AS slow",
         "ROLLUP REMOVE slow",
+        "TS.CREATERULE cpu cpu_avg AGGREGATION avg 60000",
+        "TS.DELETERULE cpu cpu_avg",
         "BACKUP START",
         "BACKUP START before-upgrade",
         "REPLICA PROMOTE",
@@ -87,6 +92,8 @@ fn commands_are_written_as_they_can_be_sent_again() {
         "RETENTION",
         "ROLLUP",
         "BACKUP STATUS",
+        "TS.INFO cpu",
+        "TS.GET cpu",
         "MEMORY",
         "INFO",
         "REPLICA",

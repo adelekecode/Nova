@@ -20,7 +20,7 @@ use nova_protocol::{
 };
 use tracing::info;
 
-use crate::{redis::Request, replication::ReplicaCommand};
+use crate::{redis::Request, replication::ReplicaCommand, timeseries::function_name};
 
 mod file;
 
@@ -506,16 +506,29 @@ pub fn describe(request: &Request) -> Description {
                 administrative("BACKUP START", format_args!(" {name}"))
             }
         },
-        Request::TimeSeries(command) => Other(match command {
-            TimeSeriesCommand::Get(_) => "TS.GET",
-            TimeSeriesCommand::GetMany(_) => "TS.MGET",
-            TimeSeriesCommand::Range(..) => "TS.RANGE",
-            TimeSeriesCommand::RangeMany(..) => "TS.MRANGE",
+        Request::TimeSeries(command) => match command {
+            TimeSeriesCommand::Get(..) => Other("TS.GET"),
+            TimeSeriesCommand::GetMany(..) => Other("TS.MGET"),
+            TimeSeriesCommand::Range(..) => Other("TS.RANGE"),
+            TimeSeriesCommand::RangeMany(..) => Other("TS.MRANGE"),
+            TimeSeriesCommand::Info(_) => Other("TS.INFO"),
             // Every client that may write can create series, a million of them, and that changes nothing about others.
-            TimeSeriesCommand::Create { .. } => "TS.CREATE",
-            TimeSeriesCommand::Add { .. } => "TS.ADD",
-            TimeSeriesCommand::AddMany(_) => "TS.MADD",
-        }),
+            TimeSeriesCommand::Create { .. } => Other("TS.CREATE"),
+            TimeSeriesCommand::Add { .. } => Other("TS.ADD"),
+            TimeSeriesCommand::AddMany(_) => Other("TS.MADD"),
+            TimeSeriesCommand::CreateRule(rule) => {
+                let (source, destination) = (&rule.source, &rule.destination);
+                let (function, width) = (function_name(rule.function), rule.width_ms);
+                administrative(
+                    "TS.CREATERULE",
+                    format_args!(" {source} {destination} AGGREGATION {function} {width}"),
+                )
+            }
+            TimeSeriesCommand::DeleteRule {
+                source,
+                destination,
+            } => administrative("TS.DELETERULE", format_args!(" {source} {destination}")),
+        },
     }
 }
 
