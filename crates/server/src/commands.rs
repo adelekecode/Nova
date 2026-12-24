@@ -1,7 +1,7 @@
 //! Carries out commands, whatever protocol they arrived in.
 
 use std::{
-    fmt::{self, Display},
+    fmt::{self, Display, Write as _},
     sync::Arc,
 };
 
@@ -68,7 +68,7 @@ fn one_line(text: String) -> String {
             '\r' => written.push_str("\\r"),
             '\t' => written.push_str("\\t"),
             character if is_break(character) => {
-                written.push_str(&format!("\\u{{{:x}}}", u32::from(character)));
+                let _ = write!(written, "\\u{{{:x}}}", u32::from(character));
             }
             character => written.push(character),
         }
