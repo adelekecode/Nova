@@ -272,6 +272,9 @@ struct AfterUnfinished {
 /// Lets tests observe or fail the steps of a checkpoint.
 #[derive(Default)]
 struct Hook {
+    /// Replaces the time until a log gets a mark while no writes follow.
+    #[cfg(test)]
+    mark_period: Option<Duration>,
     #[cfg(test)]
     call: Option<Box<dyn Fn(Stage) -> std::io::Result<()> + Send + Sync>>,
     /// Replaces both clocks.
@@ -1659,7 +1662,7 @@ impl Engine {
         let mut log = shared.lock_log();
         let ready = match shared.disk_shortage() {
             Some(free) => Err(EngineError::DiskFull(free)),
-            None => shared.finish_command(&mut log),
+            None => shared.leave_suspect_log(&mut log),
         };
         if let Err(error) = ready {
             let failure = || {
@@ -2268,6 +2271,11 @@ impl Shared {
         if frames.is_empty() {
             return Ok(());
         }
+        // Callers start a new log first, but making room can fail to do that later on.
+        if log.is_suspect {
+            let error = "the log may lack something that wasn't synchronized, so nothing can be added to it";
+            return Err(io::Error::other(error).into());
+        }
         let started = Instant::now();
         let before = log.wal.bytes();
         let is_fast = self.durability == Durability::Fast;
@@ -2285,8 +2293,7 @@ impl Shared {
         drop(waiting);
         let metrics = &self.metrics;
         if let Err(error) = &result {
-            // Rolling the frames back may have failed in a way that affects earlier ones.
-            log.is_suspect |= self.lock_unsynced().oldest().is_some();
+            self.suspect_unsynced(log);
             metrics.log_failures.increment();
             self.lock_failures().log = Some(error.to_string());
         } else {
@@ -2372,8 +2379,9 @@ impl Shared {
         // The mark says that nothing follows. A new log proves that the old one was durable, so its mark has to be too.
         if !log.is_suspect {
             let waiting = self.busy.on_disk();
-            log.wal.end()?;
+            let ended = log.wal.end();
             drop(waiting);
+            ended.inspect_err(|_| self.suspect_unsynced(log))?;
             self.add_unsynced(Instant::now());
         }
         self.sync_contents(log)?;

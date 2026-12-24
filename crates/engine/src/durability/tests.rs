@@ -288,6 +288,46 @@ fn a_failed_synchronization_stops_writes_and_stores_the_points_again() {
     }
 }
 
+/// A failed write can cost the log a mark that wasn't synchronized. A start would cut the log there, so no later write may go
+/// into it, even while no new log can be started.
+#[test]
+fn nothing_follows_a_mark_that_a_failed_write_can_have_lost() {
+    for has_mark in [false, true] {
+        let directory = tempdir().unwrap();
+        let failing = Arc::new(Mutex::new(None));
+        let fails = Arc::clone(&failing);
+        let fail = hook(move |stage| {
+            if *fails.lock().unwrap() == Some(stage) {
+                return Err(Error::other("injected failure"));
+            }
+            Ok(())
+        });
+        let options = options(Durability::Group, 100, NEVER);
+        let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+        let log = engine.wal_path();
+        write(&engine, 0).unwrap();
+        if has_mark {
+            engine.shared.mark_log(&mut engine.shared.lock_log());
+        }
+
+        *failing.lock().unwrap() = Some(Stage::Append);
+        assert_eq!(write(&engine, 1).unwrap_err().code(), "IO");
+        *failing.lock().unwrap() = Some(Stage::LogCreating);
+        for _ in 0..2 {
+            assert_eq!(write(&engine, 2).is_err(), has_mark);
+        }
+        assert_eq!(engine.wal_path(), log);
+        *failing.lock().unwrap() = None;
+        write(&engine, 3).unwrap();
+        assert_eq!(engine.wal_path() != log, has_mark);
+        let expected: &[i64] = if has_mark { &[0, 3] } else { &[0, 2, 3] };
+        assert_eq!(timestamps(&engine), expected);
+        drop(engine);
+        let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
+        assert_eq!(timestamps(&engine), expected);
+    }
+}
+
 #[test]
 fn closing_makes_writes_durable_and_opening_does_so_after_a_crash() {
     let directory = tempdir().unwrap();

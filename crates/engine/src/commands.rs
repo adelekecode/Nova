@@ -332,6 +332,10 @@ impl Shared {
         record: Record<'_>,
     ) -> Result<bool, EngineError> {
         let mut in_log = matches!(record, Record::Logged);
+        // Only with replication, the log gets a record of the command.
+        if !in_log && self.replication.get().is_some() {
+            self.leave_suspect_log(log)?;
+        }
         let mut result = self.carry_out_once(log, command, record, &mut in_log);
         // The primary's log has every change that it sends, so this log needs it as well, or the positions of the two
         // differ. It can change nothing, as when the copy that the replica started from has it already.
