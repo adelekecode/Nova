@@ -33,6 +33,9 @@ const MAX_PAUSE: Duration = Duration::from_secs(10);
 /// [`MAX_ROOM_PAUSE`]. Each request makes the primary prepare a copy.
 pub(super) const FIRST_ROOM_PAUSE: Duration = Duration::from_secs(60);
 pub(super) const MAX_ROOM_PAUSE: Duration = Duration::from_secs(60 * 60);
+/// How long a replaced server waits at most before it tries again to set its own changes aside, after the disk had no
+/// room for them. It doubles from [`FIRST_PAUSE`].
+const MAX_ASIDE_ROOM_PAUSE: Duration = Duration::from_secs(60);
 /// How often a replica that waits for room looks whether the disk has it now.
 const ROOM_CHECK: Duration = Duration::from_secs(1);
 /// How many messages of changes wait to be stored at most. The primary waits beyond that.
@@ -58,7 +61,7 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         Err(error) => warn!(%error, "can't read which change this replica refused"),
     }
     let mut rejoin_to = hub.rejoin_to.subscribe();
-    // The primary that a rejoin gave up on, since only a person can go on.
+    // The takeover whose primary a rejoin gave up on, since only a person can go on. A later takeover is tried again.
     let mut gave_up_on = None;
     loop {
         // A server that was promoted refused nothing of a primary. If it follows one again later, it starts afresh.
@@ -70,9 +73,17 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             #[cfg(test)]
             let to = to.filter(|_| !hub.rejoin_held.load(Ordering::Relaxed));
             if hub.role() == Role::Replaced && to.is_some() && to != gave_up_on {
-                match rejoin(&hub, &mut rejoin_to, &mut promotions, &mut shutdown).await {
+                let rejoined = rejoin(
+                    &hub,
+                    &mut rejoin_to,
+                    &mut promotions,
+                    &mut retarget,
+                    &mut shutdown,
+                )
+                .await;
+                match rejoined {
                     Rejoined::Stopped => return,
-                    Rejoined::GaveUp(address) => gave_up_on = Some(address),
+                    Rejoined::GaveUp(takeover) => gave_up_on = Some(takeover),
                     Rejoined::Follows | Rejoined::RoleChanged => {}
                 }
                 continue;
@@ -367,7 +378,7 @@ enum Rejoined {
     /// This server follows the primary that the voters chose.
     Follows,
     /// Only a person can go on: the refusal says why.
-    GaveUp(String),
+    GaveUp((u64, String)),
     /// A person, or the voters, made it something else than a replaced server.
     RoleChanged,
     Stopped,
@@ -378,14 +389,15 @@ enum Rejoined {
 /// failure, and goes on with another primary that the voters choose meanwhile.
 async fn rejoin(
     hub: &Arc<Hub>,
-    to: &mut watch::Receiver<Option<String>>,
+    to: &mut watch::Receiver<Option<(u64, String)>>,
     promotions: &mut mpsc::Receiver<Promotion>,
+    retarget: &mut watch::Receiver<u64>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Rejoined {
     let mut pause = FIRST_PAUSE;
-    let mut room_pause = FIRST_ROOM_PAUSE;
+    let mut room_pause = FIRST_PAUSE;
     loop {
-        let Some(address) = to.borrow_and_update().clone() else {
+        let Some((term, address)) = to.borrow_and_update().clone() else {
             return Rejoined::RoleChanged;
         };
         if hub.role() != Role::Replaced {
@@ -410,9 +422,10 @@ async fn rejoin(
             }
             Err(refusal) => refusal,
         };
+        // Only setting changes aside needs room here, which asks nothing of the primary, unlike a copy.
         let wait = if refusal.code == "DISK_FULL" {
             let wait = room_pause;
-            room_pause = (room_pause * 2).min(MAX_ROOM_PAUSE);
+            room_pause = (room_pause * 2).min(MAX_ASIDE_ROOM_PAUSE);
             wait
         } else {
             let wait = pause;
@@ -436,7 +449,7 @@ async fn rejoin(
             next_try_ms,
         }));
         if gives_up {
-            return Rejoined::GaveUp(address);
+            return Rejoined::GaveUp((term, address));
         }
         let paused = sleep(wait);
         tokio::pin!(paused);
@@ -445,8 +458,18 @@ async fn rejoin(
                 () = &mut paused => break,
                 _ = to.changed() => {
                     pause = FIRST_PAUSE;
-                    room_pause = FIRST_ROOM_PAUSE;
+                    room_pause = FIRST_PAUSE;
                     break;
+                }
+                // A person can make it a replica of any server meanwhile, as REPLICA OF.
+                changed = retarget.changed() => {
+                    if changed.is_err() {
+                        return Rejoined::Stopped;
+                    }
+                    if hub.role() != Role::Replaced {
+                        hub.note_rejoin_failing(None);
+                        return Rejoined::RoleChanged;
+                    }
                 }
                 Some(promotion) = promotions.recv() => {
                     if promotion.force {

@@ -4292,6 +4292,108 @@ async fn a_leftover_request_for_a_copy_asks_for_none_once_the_history_fits() {
     witness.stop().await;
 }
 
+/// The same server can take over again after the old primary was the primary in between. Each takeover has a term of its
+/// own, so the old primary follows the new one by itself every time, without a copy or a restart in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_primary_follows_by_itself_after_each_of_several_handovers() {
+    let listeners = [bind_voter().await, bind_voter().await, bind_voter().await];
+    let places = Places {
+        addresses: listeners
+            .each_ref()
+            .map(|listener| listener.local_addr().unwrap()),
+        directories: [data_directory(), data_directory(), data_directory()],
+        with_witness: true,
+    };
+    let mut index = 0;
+    let [first, second, witness] = listeners.map(|listener| {
+        let started = Server::start_on(
+            listener,
+            places.directory(index),
+            &places.settings(index),
+            EngineOptions::default(),
+        );
+        index += 1;
+        started
+    });
+    let servers = [&first, &second];
+    let hubs = servers.map(|server| Arc::clone(server.hub.as_ref().unwrap()));
+    for hub in &hubs {
+        hub.rejoin_held.store(false, Ordering::Relaxed);
+    }
+    wait_for_write(first.address, "cpu", 1).await;
+    let mut written = vec![1];
+    for handover in 0..3 {
+        let (old, new) = (handover % 2, 1 - handover % 2);
+        wait_until("the replica has every write and may stand", || {
+            servers[new].timestamps("cpu") == written && hubs[new].fit() == Fit::Fits
+        })
+        .await;
+        let answer = ask(servers[new].address, &["REPLICA PROMOTE"]).await;
+        assert_eq!(answer, ["OK"], "handover {handover}");
+        let address = places.addresses[new].to_string();
+        wait_until("the old primary follows the new one by itself", || {
+            hubs[old].role() == Role::Replica && hubs[old].primary_address() == address
+        })
+        .await;
+        let timestamp = written.last().unwrap() + 1;
+        write(servers[new].address, "cpu", timestamp..=timestamp).await;
+        written.push(timestamp);
+        wait_until("the old primary has the new write", || {
+            servers[old].timestamps("cpu") == written
+        })
+        .await;
+        assert!(
+            hubs.iter().all(|hub| !hub.has_copy()),
+            "handover {handover}"
+        );
+        let shown = &ask(servers[old].address, &["REPLICA"]).await[0];
+        assert!(shown.contains(" copies=0 "), "handover {handover}: {shown}");
+    }
+    drop(hubs);
+    first.stop().await;
+    second.stop().await;
+    witness.stop().await;
+}
+
+/// A replaced server that waits to set its changes aside again, after the disk had no room for them, follows at once
+/// the server that a person names with `REPLICA OF` meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_of_ends_the_wait_after_a_full_disk_in_a_rejoin() {
+    let Comeback {
+        old,
+        new,
+        witness,
+        places,
+    } = comeback(6, None, EngineOptions::default).await;
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    hub.aside_disk_full.store(true, Ordering::Relaxed);
+    let_rejoin(&old);
+    // The pause doubles from a second after each attempt.
+    let mut next_try_ms = 0;
+    wait_until("it waits at least 3 s before it tries again", || {
+        let failing = hub.report().rejoin_failing;
+        next_try_ms = failing
+            .filter(|failing| failing.code == "DISK_FULL")
+            .and_then(|failing| failing.next_try_ms)
+            .unwrap_or(0);
+        next_try_ms >= super::primary::now_ms() + 3_000
+    })
+    .await;
+    assert_eq!(hub.role(), Role::Replaced);
+    hub.aside_disk_full.store(false, Ordering::Relaxed);
+    let follow = format!("REPLICA OF {}", places.addresses[1]);
+    let answer = ask(old.address, &[&follow]).await.remove(0);
+    assert!(answer.starts_with("OK"), "{answer}");
+    // Had it slept on, it couldn't connect before it tried again, however fast the machine.
+    wait_until("it gets a copy", || hub.has_copy()).await;
+    assert!(super::primary::now_ms() < next_try_ms);
+    assert!(hub.report().rejoin_failing.is_none());
+    drop(hub);
+    old.stop().await;
+    new.stop().await;
+    witness.stop().await;
+}
+
 /// A replaced server whose logs lack the changes that only it had stays replaced, for a person, and says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replaced_primary_that_lost_its_changes_waits_for_a_person() {
