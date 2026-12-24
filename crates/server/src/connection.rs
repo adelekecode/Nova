@@ -42,7 +42,7 @@ use crate::{
     admin::{self, Client, Description, Running, Written},
     commands::{self, Prepared, Refusal},
     features::features,
-    logins::{Fingerprint, LoginError},
+    logins::{Account, Fingerprint, LoginError, Seat},
     monitor::RequestKind,
     redis::{self, Connection},
     replication, rollups,
@@ -123,6 +123,22 @@ impl Unsent {
         self.limit.store(self.base >> steps, Ordering::Relaxed);
     }
 
+    /// Changes the limit of the answers of one user. Answers that take more already go on.
+    pub fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Relaxed);
+        self.freed.notify_waiters();
+    }
+
+    /// How many bytes are taken now.
+    pub fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Takes more memory even if there isn't room for it, for an answer that exists already.
+    fn add(&self, bytes: usize) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     /// Takes more memory. Returns false, and changes nothing, if there would be too many bytes in all.
     fn take(&self, bytes: usize) -> bool {
         let limit = self.limit.load(Ordering::Relaxed);
@@ -142,6 +158,7 @@ impl Unsent {
             total: Arc::clone(self),
             bytes,
             turn,
+            user: None,
         };
         let bytes = bytes.saturating_sub(MAX_OUTPUT_BYTES);
         // Most answers are small enough, or there is room for them, and need no clock.
@@ -165,6 +182,23 @@ impl Unsent {
         }
     }
 
+    /// Takes memory for one answer from the part of its user as well, first from that. Returns `None` if either takes
+    /// too long.
+    pub async fn hold_for(
+        self: &Arc<Self>,
+        user: Option<&Arc<Self>>,
+        bytes: usize,
+        wait: Duration,
+    ) -> Option<Held> {
+        let of_user = match user {
+            Some(user) => Some(Box::new(user.hold(bytes, wait).await?)),
+            None => None,
+        };
+        let mut held = self.hold(bytes, wait).await?;
+        held.user = of_user;
+        Some(held)
+    }
+
     fn free(&self, bytes: usize) {
         if bytes > 0 {
             self.bytes.fetch_sub(bytes, Ordering::Relaxed);
@@ -179,27 +213,89 @@ struct Reservation<'a> {
     bytes: usize,
     /// Set while more answers wait than there is room for.
     turn: Option<OwnedSemaphorePermit>,
+    /// What the answers of the user that the connection logged in as take, where this part counts as many bytes.
+    user: Option<Arc<Unsent>>,
+    /// Set if the last change was refused because of the limit of the user, and not the one of all clients.
+    is_user_full: bool,
 }
 
-impl Reservation<'_> {
+impl<'a> Reservation<'a> {
+    const fn new(total: &'a Unsent) -> Self {
+        Self {
+            total,
+            bytes: 0,
+            turn: None,
+            user: None,
+            is_user_full: false,
+        }
+    }
+
     /// Changes the size of this part, which ends the turn. Returns false, and changes nothing, if there would be
-    /// too many bytes in all.
+    /// too many bytes in all, or for the user.
     fn resize(&mut self, bytes: usize) -> bool {
-        if bytes <= self.bytes {
-            self.total.free(self.bytes - bytes);
-        } else if !self.total.take(bytes - self.bytes) {
-            return false;
+        if bytes > self.bytes {
+            let more = bytes - self.bytes;
+            if let Some(user) = &self.user
+                && !user.take(more)
+            {
+                self.is_user_full = true;
+                return false;
+            }
+            if !self.total.take(more) {
+                if let Some(user) = &self.user {
+                    user.free(more);
+                }
+                self.is_user_full = false;
+                return false;
+            }
+        } else {
+            let less = self.bytes - bytes;
+            self.total.free(less);
+            if let Some(user) = &self.user {
+                user.free(less);
+            }
         }
         self.bytes = bytes;
         self.turn = None;
         true
     }
 
+    /// Counts this part for another user, or for none. Its bytes move there, also if they are more than it may have.
+    fn set_user(&mut self, user: Option<Arc<Unsent>>) {
+        if let Some(old) = mem::replace(&mut self.user, user) {
+            old.free(self.bytes);
+        }
+        if let Some(user) = &self.user {
+            user.add(self.bytes);
+        }
+    }
+
     /// Takes over the memory that was taken for an answer, which is now part of those of this connection.
     fn adopt(&mut self, mut held: Held) {
-        self.bytes += mem::take(&mut held.bytes);
+        let bytes = mem::take(&mut held.bytes);
+        self.bytes += bytes;
         if let Some(turn) = held.turn.take() {
             self.turn = Some(turn);
+        }
+        let of_user = held.user.take();
+        let Some(user) = &self.user else {
+            return;
+        };
+        // Without a part of the same user, which changed while the answer was made, that one is given back.
+        let taken = match of_user {
+            Some(mut of_user) if Arc::ptr_eq(&of_user.total, user) => {
+                if let Some(turn) = of_user.turn.take() {
+                    self.turn = Some(turn);
+                }
+                mem::take(&mut of_user.bytes)
+            }
+            _ => 0,
+        };
+        // Each part can have taken a turn without room instead of the bytes, so they are made the same again.
+        if bytes >= taken {
+            user.add(bytes - taken);
+        } else {
+            user.free(taken - bytes);
         }
     }
 }
@@ -207,6 +303,9 @@ impl Reservation<'_> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         self.total.free(self.bytes);
+        if let Some(user) = &self.user {
+            user.free(self.bytes);
+        }
     }
 }
 
@@ -216,6 +315,8 @@ pub struct Held {
     bytes: usize,
     /// Set if there are more answers than there is room for.
     turn: Option<OwnedSemaphorePermit>,
+    /// The same bytes in the part of the user who asked, if it has one.
+    user: Option<Box<Held>>,
 }
 
 impl Drop for Held {
@@ -401,12 +502,28 @@ struct Session<'a, R, W> {
     rights: Rights,
     /// How the client logged in, and what tells whether it still may. Not set without a login.
     known: Option<(Fingerprint, watch::Receiver<()>)>,
+    /// Counts this connection for its user's `max_connections`. Not set without a login.
+    seat: Option<Seat>,
     wrong_passwords: u32,
     shutdown: watch::Receiver<bool>,
     /// Set once the client asked for replication, which takes over the connection.
     replicating: Option<OwnedSemaphorePermit>,
     /// The place of the voter that sent `VOTE`, whose messages this connection reads after the answer.
     voting: Option<usize>,
+}
+
+/// Code of a login that its user's `max_connections` refuses.
+pub const USER_CONNECTION_LIMIT: &str = "USER_CONNECTION_LIMIT";
+
+/// Refuses a login because the user has as many connections as it may.
+pub fn user_connection_limit(account: &Account, max: usize) -> Refusal {
+    Refusal::new(
+        USER_CONNECTION_LIMIT,
+        format!(
+            "the user {} has {max} connections already, as many as its max_connections allows",
+            account.name()
+        ),
+    )
 }
 
 /// A client that has to log in.
@@ -487,15 +604,12 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             user: None,
             recorded: None,
             written: None,
-            reservation: Reservation {
-                total: &services.unsent,
-                bytes: 0,
-                turn: None,
-            },
+            reservation: Reservation::new(&services.unsent),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             guest: None,
             rights: Rights::ALL,
             known: None,
+            seat: None,
             wrong_passwords: 0,
             shutdown,
             replicating: None,
@@ -745,7 +859,13 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     /// Waiting for the client isn't enough. It may only read after it has sent everything, as all others may
     /// that take the room. With the turn, one of them can always finish, and then makes room for the next.
     async fn wait_for_room(&mut self) -> anyhow::Result<()> {
-        let total = self.reservation.total;
+        // Waits for the room and the turn of the limit that was reached: one connection of a user always goes on.
+        let user = self
+            .reservation
+            .user
+            .clone()
+            .filter(|_| self.reservation.is_user_full);
+        let total: &Unsent = user.as_deref().unwrap_or(self.reservation.total);
         let pressure = &self.services.monitor.pressure;
         let stall_timeout = pressure.stall_timeout(self.limits.client_idle_timeout);
         let turn = Arc::clone(&total.turn).acquire_owned();
@@ -879,7 +999,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
             Ok(Prepared::Read(command)) => {
                 self.finish_writes().await;
-                let answered = commands::execute(command, self.services).await;
+                let queries = self
+                    .services
+                    .queries
+                    .for_user(self.reservation.user.as_ref());
+                let answered = commands::execute(command, self.services, &queries).await;
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
             }
@@ -964,7 +1088,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     Some(Protocol::Resp(version)) => version,
                     _ => Version::default(),
                 };
-                let answered = timeseries::read(command, &self.services.queries, version).await;
+                let queries = self
+                    .services
+                    .queries
+                    .for_user(self.reservation.user.as_ref());
+                let answered = timeseries::read(command, &queries, version).await;
                 let answered = answered.map(|answered| (answered.answer, Some(answered.room)));
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
@@ -1204,6 +1332,25 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         };
         match result {
             Ok(rights) => {
+                // Logging in again as the same user keeps the place.
+                let account = logins.account(known.0);
+                let seat = match (account, &self.seat) {
+                    (Some(account), Some(seat)) if Arc::ptr_eq(seat.account(), &account) => None,
+                    (Some(account), _) => match account.take_seat() {
+                        Ok(seat) => Some(seat),
+                        Err(max) => {
+                            let refusal = user_connection_limit(&account, max);
+                            let client = Client {
+                                user: Some(account.name().into()),
+                                address: Some(self.slot.address()),
+                            };
+                            let audit = &self.services.monitor.audit;
+                            audit.refuse(client, "LOGIN", refusal.code);
+                            return Ok(LoginResult::Refused(refusal));
+                        }
+                    },
+                    (None, _) => None,
+                };
                 if self.guest.is_some() && !self.slot.leave_guests() {
                     self.say_goodbye();
                     return Ok(LoginResult::Gone);
@@ -1212,6 +1359,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 self.rights = rights;
                 self.known = Some(known);
                 self.user = Some(login.user.as_str().into());
+                if let Some(seat) = seat {
+                    self.reservation
+                        .set_user(Some(Arc::clone(seat.account().waiting())));
+                    self.seat = Some(seat);
+                }
                 Ok(LoginResult::Done)
             }
             Err(error) => {
@@ -1250,6 +1402,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         self.rights = Rights::default();
         self.known = None;
         self.user = None;
+        self.seat = None;
+        self.reservation.set_user(None);
         self.guest = Some(Guest {
             until: start + LOGIN_TIMEOUT,
             _counted: self
@@ -1905,11 +2059,7 @@ mod tests {
     #[test]
     fn answers_for_all_clients_share_one_limit() {
         let total = Unsent::default();
-        let reservation = || Reservation {
-            total: &total,
-            bytes: 0,
-            turn: None,
-        };
+        let reservation = || Reservation::new(&total);
         let (mut first, mut second) = (reservation(), reservation());
         assert!(first.resize(MAX_TOTAL_UNSENT_BYTES - 10));
         assert!(second.resize(10));
@@ -1925,6 +2075,65 @@ mod tests {
         assert!(first.resize(MAX_TOTAL_UNSENT_BYTES));
         drop(first);
         assert!(reservation().resize(MAX_TOTAL_UNSENT_BYTES));
+    }
+
+    /// A user with a limit waits for room once its connections have that much together, and the room of all clients
+    /// is only taken if both have it.
+    #[tokio::test(start_paused = true)]
+    async fn answers_of_a_user_have_a_limit_of_their_own() {
+        let total = Arc::new(Unsent::new(1000));
+        let user = Arc::new(Unsent::new(usize::MAX));
+        user.set_limit(100);
+        let reservation = || {
+            let mut reservation = Reservation::new(&total);
+            reservation.set_user(Some(Arc::clone(&user)));
+            reservation
+        };
+        let (mut first, mut second) = (reservation(), reservation());
+        assert!(first.resize(60));
+        assert!(!second.resize(41));
+        assert!(second.is_user_full);
+        assert_eq!((total.bytes(), user.bytes()), (60, 60), "nothing was taken");
+        assert!(second.resize(30));
+        // Without the room of all clients, the user's part takes nothing either.
+        let mut other = Reservation::new(&total);
+        assert!(other.resize(910));
+        assert!(!first.resize(61));
+        assert!(!first.is_user_full);
+        assert_eq!((total.bytes(), user.bytes()), (1000, 90));
+        drop(other);
+        assert!(second.resize(40));
+
+        // As for all clients, one answer at a time goes on without room, with the turn. It counts, and the connection
+        // then waits until its client has it.
+        let wait = Duration::from_secs(1);
+        let held = total.hold_for(Some(&user), super::MAX_OUTPUT_BYTES + 50, wait);
+        let held = held.await.unwrap();
+        assert_eq!((total.bytes(), user.bytes()), (150, 100));
+        first.adopt(held);
+        assert!(first.turn.is_some());
+        assert_eq!((first.bytes, total.bytes(), user.bytes()), (110, 150, 150));
+        assert!(!first.resize(111) && first.is_user_full);
+        assert!(first.resize(0) && second.resize(0));
+        assert_eq!((total.bytes(), user.bytes()), (0, 0));
+
+        // A connection that logs in as someone else takes its bytes there.
+        first.set_user(None);
+        let held = total.hold_for(Some(&user), super::MAX_OUTPUT_BYTES + 10, wait);
+        let held = held.await.unwrap();
+        assert_eq!(user.bytes(), 10);
+        first.adopt(held);
+        assert_eq!(
+            (total.bytes(), user.bytes()),
+            (10, 0),
+            "what the user took is given back"
+        );
+        first.set_user(Some(Arc::clone(&user)));
+        assert_eq!(user.bytes(), 10);
+        user.set_limit(usize::MAX);
+        assert!(first.resize(500));
+        drop((first, second));
+        assert_eq!((total.bytes(), user.bytes()), (0, 0));
     }
 
     /// Serves one client through a pipe, with a writer that keeps up to 64 KiB until it is flushed. Encryption

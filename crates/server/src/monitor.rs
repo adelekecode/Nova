@@ -19,7 +19,7 @@ use crate::{
     admin::{Audit, AuditSettings},
     backups,
     commands::one_line,
-    logins::Logins,
+    logins::{Account, Logins},
     pressure::Pressure,
     problems::Problem,
     replication::{Hub, Report},
@@ -310,6 +310,17 @@ impl Monitor {
             line("password", &password);
             if let Some(logins) = &serving.logins {
                 line("users", &logins.users());
+                // Only those with a limit, so that a file with many users doesn't make this long.
+                for account in logins
+                    .accounts()
+                    .iter()
+                    .filter(|account| account.is_limited())
+                {
+                    line(
+                        &format!("user_{}", account.name()),
+                        &describe_account(account),
+                    );
+                }
             }
             if let Some(addresses) = self.addresses.get() {
                 describe_addresses(addresses, &mut line);
@@ -576,6 +587,9 @@ impl Monitor {
             );
         }
         self.metrics.write(&mut text);
+        if let Some(logins) = self.serving().and_then(|serving| serving.logins.clone()) {
+            write_user_metrics(&logins.accounts(), &mut text);
+        }
         if let Some(engine) = self.engine() {
             let report = self.replication().map(|hub| hub.report());
             write_engine_metrics(engine.metrics(), &mut text);
@@ -975,6 +989,61 @@ impl ServerMetrics {
             self.incomplete_answers.get(),
         );
     }
+}
+
+/// Says what the connections of a user hold, and what it may.
+fn describe_account(account: &Account) -> String {
+    let limit =
+        |max: Option<usize>| max.map_or_else(|| "no limit".to_owned(), |max| format!("of {max}"));
+    let (connections, waiting) = (account.connections(), account.waiting().bytes());
+    format!(
+        "{connections} connections {}, {} refused, {waiting} bytes waiting {}",
+        limit(account.max_connections()),
+        account.refused(),
+        limit(account.max_waiting_bytes()),
+    )
+}
+
+/// Writes what the users with limits hold. Users without any are left out, so that many of them don't make it long.
+fn write_user_metrics(accounts: &[Arc<Account>], text: &mut Exposition) {
+    let limited: Vec<_> = accounts
+        .iter()
+        .filter(|account| account.is_limited())
+        .collect();
+    if limited.is_empty() {
+        return;
+    }
+    let names: Vec<_> = limited
+        .iter()
+        .map(|account| [("user", account.name())])
+        .collect();
+    let each = || names.iter().map(|labels| &labels[..]).zip(&limited);
+    text.gauges(
+        "nova_user_connections",
+        "Connections that are logged in as a user with a limit.",
+        each().map(|(labels, account)| (labels, account.connections())),
+    );
+    text.gauges(
+        "nova_user_max_connections",
+        "How many connections a user may have at once, its max_connections. Users without it are left out.",
+        each().filter_map(|(labels, account)| Some((labels, account.max_connections()?))),
+    );
+    text.counters(
+        "nova_user_connections_refused",
+        "Logins that were refused because their user had as many connections as its max_connections allows.",
+        each().map(|(labels, account)| (labels, account.refused())),
+    );
+    text.gauges(
+        "nova_user_waiting_bytes",
+        "Memory for answers that wait for the clients of a user with a limit, counted as for max_waiting_bytes.",
+        each().map(|(labels, account)| (labels, account.waiting().bytes())),
+    );
+    text.gauges(
+        "nova_user_max_waiting_bytes",
+        "How much memory answers may take that wait for the clients of a user, its max_waiting_bytes. Users without it \
+         are left out.",
+        each().filter_map(|(labels, account)| Some((labels, account.max_waiting_bytes()?))),
+    );
 }
 
 fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
@@ -1514,5 +1583,58 @@ mod tests {
         }
         assert_eq!(RequestKind::Connection.name(), "connection");
         assert_eq!(RequestKind::Invalid.name(), "invalid");
+    }
+
+    #[test]
+    fn users_with_limits_are_shown() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("users.toml");
+        let password = crate::Password::generate().unwrap();
+        let rights = [crate::users::Right::Read];
+        let user = |name| crate::users::describe_user(name, &rights, &password).unwrap();
+        let text = format!(
+            "{}max_connections = 3\n{}max_waiting_bytes = 1000\n{}",
+            user("a"),
+            user("b"),
+            user("c")
+        );
+        std::fs::write(&file, text).unwrap();
+        let users = crate::users::Users::new(None).with_file(&file).unwrap();
+        let accounts = crate::logins::Logins::new(&users).unwrap().accounts();
+        let _seat = accounts[0].take_seat().unwrap();
+        let shown: Vec<_> = accounts
+            .iter()
+            .map(|account| super::describe_account(account))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "1 connections of 3, 0 refused, 0 bytes waiting no limit",
+                "0 connections no limit, 0 refused, 0 bytes waiting of 1000",
+                "0 connections no limit, 0 refused, 0 bytes waiting no limit",
+            ]
+        );
+        let mut text = nova_metrics::Exposition::default();
+        super::write_user_metrics(&accounts, &mut text);
+        let text = text.finish();
+        for line in [
+            "nova_user_connections{user=\"a\"} 1",
+            "nova_user_connections{user=\"b\"} 0",
+            "nova_user_max_connections{user=\"a\"} 3",
+            "nova_user_connections_refused_total{user=\"a\"} 0",
+            "nova_user_max_waiting_bytes{user=\"b\"} 1000",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "{line}: {text}");
+        }
+        for missing in [
+            "user=\"c\"",
+            "nova_user_max_connections{user=\"b\"}",
+            "nova_user_max_waiting_bytes{user=\"a\"}",
+        ] {
+            assert!(!text.contains(missing), "{missing}: {text}");
+        }
+        let mut text = nova_metrics::Exposition::default();
+        super::write_user_metrics(&accounts[2..], &mut text);
+        assert!(!text.finish().contains("nova_user"));
     }
 }
