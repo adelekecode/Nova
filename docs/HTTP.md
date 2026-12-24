@@ -175,10 +175,28 @@ For a web application, let a server of your own ask Nova. Otherwise, the passwor
 | Headers | 16 KiB, and 100 of them | |
 | Time for the headers | 10 seconds | |
 | Time for a body | 10 seconds, and one more for each 16 KiB that arrived | |
-| Bodies of all clients together | 64 MiB, and 128 MiB for their points, or less on a machine with [little memory](OPERATIONS.md#queries-at-once). Others wait | |
+| Memory for the requests of all clients together | [128 MiB](#memory-for-requests), or less on a machine with little memory. Others wait | |
 | Connections | 10000, together with those of the other protocols, or fewer if the system allows too few open files | `max_connections` |
 
 Queries have the same limits as those of other clients.
+
+### Memory for requests
+
+All requests over HTTP share 128 MiB. On Linux, it is a sixteenth of the memory that Nova can use if that is less, but at
+least 16 MiB ([limits on a machine with little memory](OPERATIONS.md#queries-at-once)). It is divided like this:
+
+| For | Share | Of 128 MiB | With 1 GiB of memory, of 64 MiB |
+| --- | --- | ---: | ---: |
+| Bodies that arrive | a third | 42 MiB | 21 MiB |
+| Their points, until they are stored | the rest | 77 MiB | 38 MiB |
+| Series that recent requests named | a sixteenth | 8 MiB | 4 MiB |
+
+A request takes its place before Nova reads the body: as much as `Content-Length` says, or the largest size that is
+allowed if it says nothing. So clients that send many requests at once should send `Content-Length`. Points can take
+several times as much memory as their text.
+
+If there is no room, the request waits for up to `query_timeout_ms`. Then it gets the status 503 with the code
+`MEMORY_LIMIT`, and nothing of it was stored.
 
 If a program closes its side of the connection before it has the answer, as `nc -N` does, Nova takes that for leaving
 and stops the query.
