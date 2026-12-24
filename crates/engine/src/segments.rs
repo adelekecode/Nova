@@ -147,7 +147,7 @@ mod tests {
     use super::{SegmentInspection, inspect_segments, list_segments};
     use crate::{
         Description, DiskLimits, Engine, EngineError, RestoreOptions, SEGMENTS_DIRECTORY_NAME,
-        checkpoint::tests::{damage_block, remove_both, write_both},
+        checkpoint::tests::{damage_block, limits, remove_both, write_both},
         restore,
         retention::tests::wait_until,
         system_time,
@@ -236,6 +236,34 @@ mod tests {
                 10_000 - 4096 + 1
             );
         }
+
+        // Also once the segment of the repair is merged with newer ones.
+        let repaired = list_segments(directory.path()).unwrap()[0].path.clone();
+        let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
+        let is_merged = || {
+            let memory = engine.shared.read_memory();
+            !memory
+                .disk()
+                .iter()
+                .any(|segment| segment.path() == repaired)
+        };
+        for round in 0..1000 {
+            if is_merged() {
+                break;
+            }
+            let start = 30_000 + round * 100;
+            let records = (start..start + 100).map(|time| (cpu(), Point::new(time, 3.0)));
+            engine.write_batch(records).unwrap();
+            // The kept original is a file more than `wait_until_idle` expects.
+            wait_until("the background thread", || engine.shared.signals.is_idle());
+        }
+        assert!(is_merged());
+        assert_eq!(lacked(&engine), [(lost, Some(points))]);
+        drop(engine);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(lacked(&engine), [(lost, Some(points))]);
+        assert_eq!(engine.status().missing_points, points);
+        drop(engine);
 
         // A backup has the note, and so does the database restored from it.
         let engine = Engine::open(directory.path()).unwrap();
