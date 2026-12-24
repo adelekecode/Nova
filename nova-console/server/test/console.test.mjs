@@ -650,11 +650,17 @@ test("a database can be filled with sample data", async () => {
     ({ stats } = (await ada("GET", `/databases/${shop.id}`)).body);
   }
   assert.ok(stats.points > 15_000, JSON.stringify(stats));
-  const recent = await ada("POST", `/databases/${shop.id}/query`, {
-    metric: "visitors",
-    from: "-5m",
-    show: "count",
-  });
+  // The latest points are written last.
+  let recent;
+  for (let tries = 0; tries < 50; tries++) {
+    recent = await ada("POST", `/databases/${shop.id}/query`, {
+      metric: "visitors",
+      from: "-5m",
+      show: "count",
+    });
+    if (recent.body.series?.[0]?.points[0]?.[1] > 140) break;
+    await sleep(200);
+  }
   assert.ok(
     recent.body.series[0].points[0][1] > 140,
     JSON.stringify(recent.body),
