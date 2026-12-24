@@ -58,6 +58,11 @@ series are still stored, and the error says how many:
 {"error": {"code": "SERIES_LIMIT", "message": "..."}, "points": 1200}
 ```
 
+While the machine is [short of memory](OPERATIONS.md#when-memory-gets-short), no series are created, and the points of
+all others are stored in the same way. The code is then `MEMORY_SHORT` with the status 503, because the same request
+works once there is memory again. Prometheus gets [another answer](PROMETHEUS.md#series-that-nova-refuses), so that it
+goes on with its next samples.
+
 ### Points as JSON
 
 If the body starts with `[`, it is a list of series:

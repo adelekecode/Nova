@@ -154,6 +154,12 @@ function Card({
             {database.has_sample ? "Sample data · " : ""}Created{" "}
             {ago(database.created_at)}
           </p>
+          {database.damage && (
+            <p className="mt-1 flex items-center gap-1.5 text-[13px]">
+              <Icon name="warning" size={14} className="shrink-0 text-warning" />
+              Points may be missing
+            </p>
+          )}
         </div>
         <StateLabel state={database.state} />
       </div>

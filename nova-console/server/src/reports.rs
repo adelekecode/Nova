@@ -23,18 +23,9 @@ pub struct Report {
     pub reason: String,
 }
 
-/// How the last nightly backups went.
-#[derive(Clone, Copy, Serialize)]
-pub struct Night {
-    pub at: i64,
-    pub done: u32,
-    pub failed: u32,
-}
-
 #[derive(Default)]
 pub struct Reports {
     list: Mutex<VecDeque<Report>>,
-    night: Mutex<Option<Night>>,
 }
 
 impl Reports {
@@ -54,15 +45,6 @@ impl Reports {
     /// The newest first.
     pub fn list(&self) -> Vec<Report> {
         lock(&self.list).iter().cloned().collect()
-    }
-
-    pub fn finish_night(&self, done: u32, failed: u32) {
-        let at = time::now();
-        *lock(&self.night) = Some(Night { at, done, failed });
-    }
-
-    pub fn night(&self) -> Option<Night> {
-        *lock(&self.night)
     }
 }
 

@@ -454,6 +454,34 @@ function LossNote({
   );
 }
 
+/** What can be said about the backup from before something went wrong. Nobody but the people who run it can restore it. */
+const keptBackup = (at: number) =>
+  `Its backup of ${moment(at)}, from before that, is kept until the database is whole again. The people who run this console can put it back, but everything written after it would be gone then.`;
+
+/** Says that points of a running database can be missing, for as long as that is so. */
+export function DamageNote({ database: { damage, kept_backup } }: { database: Database }) {
+  if (!damage) return null;
+  return (
+    <section
+      aria-labelledby="damage"
+      className="mb-6 max-w-3xl rounded-xl border border-line bg-surface p-5 text-sm sm:p-6"
+    >
+      <h2 id="damage" className="title flex items-center gap-2.5 text-base">
+        <Icon name="warning" className="shrink-0 text-warning" />
+        Points may be missing
+      </h2>
+      <p className="mt-2 text-muted">
+        Some of what this database stored can't be read anymore. That was
+        noticed on {moment(damage.since)}. Programs can write and ask as
+        always, and answers have every point that is left.
+      </p>
+      {kept_backup !== null && (
+        <p className="mt-2 text-muted">{keptBackup(kept_backup)}</p>
+      )}
+    </section>
+  );
+}
+
 /** The top of a page, with the name of the page and what can be done on it. */
 export function PageHeader({
   title,
@@ -647,6 +675,9 @@ export function NotRunning({
           Programs get an error until it runs again. What they send meanwhile
           isn't kept, so they have to send it again.
         </p>
+      )}
+      {database.state === "failed" && database.kept_backup !== null && (
+        <p className="mt-2 text-muted">{keptBackup(database.kept_backup)}</p>
       )}
       {Boolean(error) && (
         <div className="mt-4">

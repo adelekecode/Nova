@@ -48,7 +48,7 @@ use connection::Unsent;
 pub use logins::Access;
 use logins::Logins;
 pub use monitor::Monitor;
-use monitor::ShownAddresses;
+use monitor::{ClientLimits, ShownAddresses};
 use nova_engine::Engine;
 use nova_query::Limits;
 pub use password::{PASSWORD_VARIABLE, Password, check_exposure, is_reachable, read_password};
@@ -333,11 +333,7 @@ pub async fn serve_replicated(
     let shared = shared_http(http.as_ref(), &limits);
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let mut connections = JoinSet::new();
-    let slots = Slots::new(
-        limits.max_connections,
-        limits.client_idle_timeout,
-        logins.is_some(),
-    );
+    let slots = places(&limits, logins.is_some());
     let (services, write_task) = Services::start(
         &engine,
         limits,
@@ -345,6 +341,10 @@ pub async fn serve_replicated(
         &monitor,
         replication.clone(),
     );
+    monitor.watch_clients(ClientLimits {
+        answers: Arc::clone(&services.unsent),
+        slots: Arc::clone(&slots),
+    });
     monitor.start(&engine, limits, logins, replication.as_ref());
     let _replication_tasks = replication
         .clone()
@@ -456,6 +456,15 @@ fn fixed(limits: ServerLimits) -> ServerLimits {
         max_connections: open_files::make_room(limits.max_connections),
         ..limits
     }
+}
+
+/// Returns the places for connections.
+fn places(limits: &ServerLimits, needs_login: bool) -> Arc<Slots> {
+    Slots::new(
+        limits.max_connections,
+        limits.client_idle_timeout,
+        needs_login,
+    )
 }
 
 /// Returns what all connections over HTTP share, if there is an address for them.

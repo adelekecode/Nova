@@ -329,7 +329,7 @@ function Space() {
   );
 }
 
-const Writes = () => <Frame caption="Writes per second with one point each. Every one is on disk before it is answered."><WritesChart /></Frame>;
+const Writes = () => <Frame caption="Writes per second with one point each, if every one is on disk before it is answered."><WritesChart /></Frame>;
 
 export const FIGURES: Record<string, () => ReactNode> = {
   notebook: Notebook,

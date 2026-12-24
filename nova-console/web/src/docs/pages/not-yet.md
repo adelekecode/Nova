@@ -2,7 +2,7 @@ Nova is young. Much of it works well and is tested hard, and some things that yo
 
 ## Keep another copy
 
-**The console makes no backups.** When Nova says that a point is stored, it is on disk, and it survives a crash of the server. But if that disk is lost, your data is too. If you delete a database, nobody can bring it back.
+**The console makes no backups.** When Nova says that a point is stored, it survives a crash or a restart of the database. If the whole machine fails at once, the points of about the last second can be lost, and if its disk is lost, so is your data. If you delete a database, nobody can bring it back.
 
 So use Nova for numbers that you could do without, or that you have somewhere else as well. The formats of its files will still change before the first release.
 

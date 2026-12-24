@@ -8,6 +8,14 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
+  stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
+  closed to make room for another, and how often an answer found no room or was given up, for all clients and for
+  each user with a limit. The alert for too many connections follows the limit by itself now.
+  [What each one tells](docs/OPERATIONS.md#clients-held-up-by-a-limit)
+- **`INFO` tells whether something is missing.** `segments_unusable`, `gaps`, `points_missing`, and `damaged_logs` have
+  the same names as on `/status`, and are 0 while the database is whole. A program that is connected anyway no longer
+  needs the HTTP address for that. [What they mean](docs/COMMANDS.md#what-is-missing-in-info)
 - **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
   whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
   rules into another series. They are counted from the times alone, without reading points.
@@ -289,6 +297,11 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **A write that would create a series while the machine is short of memory gets `MEMORY_SHORT`**, and over HTTP the
+  status 503 instead of 422, because the same write works once there is memory again. Before, it got
+  `SERIES_MEMORY_LIMIT`, which now only says that the series there are fill `max_memory_bytes`. Points of existing series
+  are stored as before, also those in the same request over HTTP or from Prometheus.
+  [When memory gets short](docs/OPERATIONS.md#when-memory-gets-short)
 - **`incomplete_answers = "refuse"` applies to `RANGE` too. Check this before you upgrade if you use the setting.** If
   a point that `RANGE` needs can't be read, it now answers with the error `INCOMPLETE`, as `QUERY`, HTTP, PromQL and
   the `TS` commands do. Before, it left the point out without a word. A series that Nova doesn't know, but that may

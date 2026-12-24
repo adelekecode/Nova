@@ -134,7 +134,7 @@ export function SettingsPage() {
         </Row>
         <Row
           title="Delete"
-          text="Removes the database with all of its points and keys. There is no backup."
+          text="Removes the database with all of its points and keys. Nobody can undo that here. Backups of it, if there are any, are deleted after about 8 days."
         >
           <Button look="danger" icon="trash" onClick={() => setDeleting(true)}>
             Delete database

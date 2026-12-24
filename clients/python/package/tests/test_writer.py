@@ -295,6 +295,22 @@ class Writing(unittest.TestCase):
         writer.write("new", 1, 2)
         self.assertEqual(self.expect_not_stored(writer.close).points, [("new", 1, 2.0)])
 
+    def test_existing_series_go_on_while_the_server_creates_none(self):
+        points = [("a", 1, 2), ("new", 1, 2), ("b", 1, 2)]
+        self.server.behave = lambda batch: (
+            redis.ResponseError("MEMORY_SHORT for now") if any(name == "new" for name, *_ in batch) else None
+        )
+        with self.writer(max_points=1) as writer:
+            for point in points:
+                writer.write(*point)
+            error = self.expect_not_stored(writer.flush)
+            self.assertEqual((error.points, error.still_waiting), ([("new", 1, 2.0)], False))
+            self.assertEqual(self.server.stored, {("a", 1): 2, ("b", 1): 2})
+            self.server.behave = lambda batch: None
+            for point in error.points:
+                writer.write(*point)
+        self.assertEqual(len(self.server.stored), 3)
+
     def test_write_waits_for_a_slow_server_but_not_for_one_that_is_away(self):
         with self.writer(max_waiting=2) as writer:
             self.server.is_open.clear()
