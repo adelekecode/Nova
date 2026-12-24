@@ -950,6 +950,10 @@ impl Engine {
 
     /// Opens a directory that a restore has written, before it is complete, to carry out the changes after its backup.
     fn open_restoring(directory: &Path, options: EngineOptions) -> Result<Self, EngineError> {
+        #[cfg_attr(
+            not(test),
+            expect(clippy::needless_update, reason = "tests have more fields")
+        )]
         let hook = Hook {
             is_restoring: true,
             ..Hook::default()
@@ -973,11 +977,7 @@ impl Engine {
         } = options.into();
         let keep_logs = replication.map(|replication| replication.keep_log_bytes);
         // Recovery removes files, so the lock must be held before it starts.
-        let directory_lock = if hook.is_restoring {
-            lock_known_directory(directory)?
-        } else {
-            lock_data_directory(directory)?
-        };
+        let directory_lock = lock_to_open(directory, hook.is_restoring)?;
         // Before the first file that this build writes.
         needs::note(directory, needs::needed(directory)).map_err(WalError::from)?;
         let healed = heal_small_files(directory)?;
@@ -1018,11 +1018,8 @@ impl Engine {
         };
         #[cfg(test)]
         let look = hook.disk.take().unwrap_or(look);
-        let woken = Arc::clone(&signals);
-        let room = {
-            let directory = directory.to_owned();
-            move |needed| make_room(&directory, needed)
-        };
+        let (woken, kept) = (Arc::clone(&signals), directory.to_owned());
+        let room = move |needed| make_room(&kept, needed);
         let disk = DiskWatch::start(disk_limits, look, move || woken.request(), room)
             .map_err(WalError::from)?;
 
@@ -2922,6 +2919,15 @@ fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
     lock_known_directory(directory)
 }
 
+/// Does the same for an engine that opens, also in a directory that a restore is still writing.
+fn lock_to_open(directory: &Path, is_restoring: bool) -> Result<File, EngineError> {
+    if is_restoring {
+        lock_known_directory(directory)
+    } else {
+        lock_data_directory(directory)
+    }
+}
+
 /// Does the same for a directory that can be opened, also one that a restore is still writing.
 fn lock_known_directory(directory: &Path) -> Result<File, EngineError> {
     // Before anything can be changed, and again with the lock, which a later version can have held until now.
@@ -2947,6 +2953,27 @@ fn lock_directory(directory: &Path) -> Result<File, EngineError> {
             Err(EngineError::DataDirectoryLocked(directory.to_path_buf()))
         }
         Err(TryLockError::Error(error)) => Err(WalError::from(error).into()),
+    }
+}
+
+/// Deletes the oldest kept logs, for restores to a moment and for replicas, until `needed` bytes are free. The oldest
+/// go first: replicas that are behind need the newest. A replica that is reading one of them gets a copy instead.
+fn make_room(directory: &Path, needed: u64) -> u64 {
+    match logs::delete_oldest_kept(directory, needed) {
+        Ok((0, _)) => 0,
+        Ok((freed, logs)) => {
+            warn!(
+                bytes = freed,
+                logs,
+                "deleted the oldest kept logs to make room on the disk: restores to a moment can't reach back as far, \
+                 and replicas that are that far behind need a copy"
+            );
+            freed
+        }
+        Err(error) => {
+            warn!(%error, "failed to delete kept logs to make room on the disk");
+            0
+        }
     }
 }
 
@@ -3557,26 +3584,5 @@ mod tests {
             }
         });
         assert_eq!(engine.point_count(), 3_000);
-    }
-}
-
-/// Deletes the oldest kept logs, for restores to a moment and for replicas, until `needed` bytes are free. The oldest
-/// go first: replicas that are behind need the newest. A replica that is reading one of them gets a copy instead.
-fn make_room(directory: &Path, needed: u64) -> u64 {
-    match logs::delete_oldest_kept(directory, needed) {
-        Ok((0, _)) => 0,
-        Ok((freed, logs)) => {
-            warn!(
-                bytes = freed,
-                logs,
-                "deleted the oldest kept logs to make room on the disk: restores to a moment can't reach back as far, \
-                 and replicas that are that far behind need a copy"
-            );
-            freed
-        }
-        Err(error) => {
-            warn!(%error, "failed to delete kept logs to make room on the disk");
-            0
-        }
     }
 }

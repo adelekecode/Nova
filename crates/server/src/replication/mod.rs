@@ -126,6 +126,50 @@ pub struct Prepared {
 /// Makes the settings for following the primary at an address, from the settings of this server.
 type Connect = Arc<dyn Fn(&str) -> anyhow::Result<nova_client::Options> + Send + Sync>;
 
+/// Reads the file `REPLICATION`, if there is one.
+fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(
+            ReplicationState::decode(&bytes)
+                .with_context(|| format!("{} is damaged", path.display()))?,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context(format!("failed to read {}", path.display())),
+    }
+}
+
+/// Returns the state of a server with data that starts replication, as a replica or a primary, or `None` if it
+/// doesn't. A primary goes on with the stream of an archive of logs.
+fn new_state(
+    directory: &Path,
+    settings: &ReplicationSettings,
+    archived: Option<(StreamId, Terms)>,
+) -> anyhow::Result<Option<ReplicationState>> {
+    if let Some(address) = &settings.replica_of {
+        if has_data(directory)? {
+            bail!(
+                "replica_of only counts for an empty data directory, and {} has data. A replica gets all its data \
+                 from its primary, so give it a directory of its own",
+                directory.display()
+            );
+        }
+        let mut state = ReplicationState::new_primary()?;
+        state.role = Role::Replica;
+        state.stream = StreamId::NONE;
+        address.clone_into(&mut state.address);
+        return Ok(Some(state));
+    }
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let mut state = ReplicationState::new_primary()?;
+    if let Some((stream, terms)) = archived {
+        state.stream = stream;
+        state.terms = terms;
+    }
+    Ok(Some(state))
+}
+
 /// Reads or creates the file `REPLICATION` of a data directory, before the engine opens it. Returns `None` if
 /// replication is off for this server. A replica puts a copy that it received from its primary in place of its data
 /// here, and a primary deletes copies that it didn't finish sending.
@@ -139,14 +183,7 @@ pub fn prepare(
     settings: &ReplicationSettings,
 ) -> anyhow::Result<Option<Prepared>> {
     let path = directory.join(STATE_FILE_NAME);
-    let stored = match fs::read(&path) {
-        Ok(bytes) => Some(
-            ReplicationState::decode(&bytes)
-                .with_context(|| format!("{} is damaged", path.display()))?,
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
-    };
+    let stored = read_state(&path)?;
     let witness = settings.failover.witness;
     // The file of a server that only archives logs. If replication starts, its stream goes on.
     let archived = stored
@@ -183,29 +220,8 @@ pub fn prepare(
             state.stream = StreamId::NONE;
             state
         }
-        None => match &settings.replica_of {
-            Some(address) => {
-                if has_data(directory)? {
-                    bail!(
-                        "replica_of only counts for an empty data directory, and {} has data. A replica gets all its \
-                         data from its primary, so give it a directory of its own",
-                        directory.display()
-                    );
-                }
-                let mut state = ReplicationState::new_primary()?;
-                state.role = Role::Replica;
-                state.stream = StreamId::NONE;
-                address.clone_into(&mut state.address);
-                state
-            }
-            None if settings.enabled => {
-                let mut state = ReplicationState::new_primary()?;
-                if let Some((stream, terms)) = archived {
-                    state.stream = stream;
-                    state.terms = terms;
-                }
-                state
-            }
+        None => match new_state(directory, settings, archived)? {
+            Some(state) => state,
             None => return off(settings),
         },
     };

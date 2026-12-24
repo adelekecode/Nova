@@ -82,20 +82,7 @@ pub(super) fn plan(
 ) -> Result<(Stopped, Vec<Part>), EngineError> {
     let start = noted_start(backup)?;
     if let Until::Time(time) = options.until {
-        if time < backup_ms {
-            return refuse(format!(
-                "the backup is from {}, after {}. Choose an older one",
-                UtcTime::from_millis(backup_ms),
-                UtcTime::from_millis(time)
-            ));
-        }
-        if time > now_ms {
-            return refuse(format!(
-                "{} is in the future: it is now {}",
-                UtcTime::from_millis(time),
-                UtcTime::from_millis(now_ms)
-            ));
-        }
+        check_time(time, backup_ms, now_ms)?;
     }
     let old = &options.directory;
     if !old.is_dir() {
@@ -119,43 +106,8 @@ pub(super) fn plan(
             }
             break;
         };
-        let mut read = Read::default();
-        let mut last_mark = stopped.mark_before;
-        let end = read_moments(&path, |before, moment| {
-            if !is_stopped
-                && let Until::Position { log, byte } = options.until
-                && log == number
-                && before == byte
-            {
-                is_stopped = true;
-                read.cut = Some(byte);
-            }
-            match moment {
-                Moment::Position(at) => read.position = Some(at),
-                Moment::Write if !is_stopped => stopped.changes += 1,
-                Moment::Write => {}
-                Moment::Mark(mark) => {
-                    let time = mark.time_ms;
-                    if !is_stopped && matches!(options.until, Until::Time(until) if time > until) {
-                        is_stopped = true;
-                        read.cut = Some(before);
-                    }
-                    if is_stopped {
-                        if let Some(last) = last_mark
-                            && (time < last || time - last > JUMP_MS)
-                        {
-                            stopped.jumps.push((last, time));
-                        }
-                        stopped.mark_after.get_or_insert(time);
-                    } else {
-                        stopped.mark_before = Some(time);
-                    }
-                    last_mark = Some(time);
-                }
-            }
-            true
-        })
-        .map_err(|error| refusal(format!("{} can't be read: {error}", path.display())))?;
+        let (mut read, end) =
+            read_log(&path, number, options.until, &mut stopped, &mut is_stopped)?;
         // The first frame says where the log begins, and it must be where the logs before it end.
         let at = read.position.filter(|at| at.stream == start.stream);
         let Some(at) = at else {
@@ -178,12 +130,14 @@ pub(super) fn plan(
             MomentsEnd::Damaged(byte) => (byte, true),
         };
         if !is_stopped
-            && let Until::Position { log, byte } = options.until
-            && log == number
-            && byte == end_byte
+            && options.until
+                == (Until::Position {
+                    log: number,
+                    byte: end_byte,
+                })
         {
             is_stopped = true;
-            read.cut = Some(byte);
+            read.cut = Some(end_byte);
         }
         if is_damaged && !is_stopped {
             return refuse(format!(
@@ -204,25 +158,97 @@ pub(super) fn plan(
     }
     stopped.is_moment = is_stopped;
     if !is_stopped {
-        if let Until::Position { log, byte } = options.until {
-            return refuse(format!(
-                "no frame of log {log} begins at byte {byte}. Use a place that a restore printed"
-            ));
-        }
-        // Without a later mark, the restore reaches the end, which is the moment if nothing is missing after it.
         stopped.is_end = live == Some(stopped.log) && logs::path(old, stopped.log).is_file();
-        if !stopped.is_end && matches!(options.until, Until::Time(_)) {
-            return refuse(format!(
-                "the logs reach until {}, and the live log of {} is missing, so writes after that may be missing",
-                stopped.mark_before.map_or_else(
-                    || "the backup".to_owned(),
-                    |ms| UtcTime::from_millis(ms).to_string()
-                ),
-                old.display()
-            ));
-        }
+        check_end(&stopped, options)?;
     }
     Ok((stopped, parts))
+}
+
+/// Reads one log for [`plan`], and notes in `stopped` what it holds up to the place where the restore stops.
+fn read_log(
+    path: &Path,
+    number: u64,
+    until: Until,
+    stopped: &mut Stopped,
+    is_stopped: &mut bool,
+) -> Result<(Read, MomentsEnd), EngineError> {
+    let mut read = Read::default();
+    let mut last_mark = stopped.mark_before;
+    let end = read_moments(path, |before, moment| {
+        if !*is_stopped
+            && let Until::Position { log, byte } = until
+            && log == number
+            && before == byte
+        {
+            *is_stopped = true;
+            read.cut = Some(byte);
+        }
+        match moment {
+            Moment::Position(at) => read.position = Some(at),
+            Moment::Write if !*is_stopped => stopped.changes += 1,
+            Moment::Write => {}
+            Moment::Mark(mark) => {
+                let time = mark.time_ms;
+                if !*is_stopped && matches!(until, Until::Time(until) if time > until) {
+                    *is_stopped = true;
+                    read.cut = Some(before);
+                }
+                if *is_stopped {
+                    if let Some(last) = last_mark
+                        && (time < last || time - last > JUMP_MS)
+                    {
+                        stopped.jumps.push((last, time));
+                    }
+                    stopped.mark_after.get_or_insert(time);
+                } else {
+                    stopped.mark_before = Some(time);
+                }
+                last_mark = Some(time);
+            }
+        }
+        true
+    })
+    .map_err(|error| refusal(format!("{} can't be read: {error}", path.display())))?;
+    Ok((read, end))
+}
+
+/// Refuses a moment before the backup or in the future.
+fn check_time(time: i64, backup_ms: i64, now_ms: i64) -> Result<(), EngineError> {
+    if time < backup_ms {
+        return refuse(format!(
+            "the backup is from {}, after {}. Choose an older one",
+            UtcTime::from_millis(backup_ms),
+            UtcTime::from_millis(time)
+        ));
+    }
+    if time > now_ms {
+        return refuse(format!(
+            "{} is in the future: it is now {}",
+            UtcTime::from_millis(time),
+            UtcTime::from_millis(now_ms)
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a restore that reached the end of the logs without its moment or place, unless the end is the moment.
+fn check_end(stopped: &Stopped, options: &RestoreLogs) -> Result<(), EngineError> {
+    match options.until {
+        Until::End => Ok(()),
+        Until::Position { log, byte } => refuse(format!(
+            "no frame of log {log} begins at byte {byte}. Use a place that a restore printed"
+        )),
+        // Without a later mark, the end is the moment if nothing is missing after it.
+        Until::Time(_) if stopped.is_end => Ok(()),
+        Until::Time(_) => refuse(format!(
+            "the logs reach until {}, and the live log of {} is missing, so writes after that may be missing",
+            stopped.mark_before.map_or_else(
+                || "the backup".to_owned(),
+                |ms| UtcTime::from_millis(ms).to_string()
+            ),
+            options.directory.display()
+        )),
+    }
 }
 
 /// Returns where the logs after a backup begin, or refuses.

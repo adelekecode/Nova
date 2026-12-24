@@ -136,6 +136,7 @@ pub fn delete_oldest_kept(directory: &Path, needed: u64) -> Result<(u64, usize),
 }
 
 /// Returns how many bytes the logs that are kept for replicas take.
+#[must_use]
 pub fn kept_bytes(directory: &Path) -> u64 {
     let kept = directory.join(KEPT_DIRECTORY_NAME);
     let Ok(numbers) = list(&kept) else {

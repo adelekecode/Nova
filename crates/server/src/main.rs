@@ -158,7 +158,7 @@ enum Command {
         )]
         without: Vec<LostFile>,
         /// Also replay the changes after the backup from the logs of this data directory, the one the backup was made
-        /// of. It must have archived logs (log_archive_max_bytes), its server mustn't run, and it is only read.
+        /// of. It must have archived logs (`log_archive_max_bytes`), its server mustn't run, and it is only read.
         /// Without --until, everything is restored, to the last intact write.
         #[arg(long, value_name = "DIRECTORY")]
         logs: Option<PathBuf>,
@@ -300,6 +300,19 @@ fn restore(
     result.map(|(code, _)| code)
 }
 
+/// Returns the logs that a restore carries out after its backup, if any.
+fn restore_logs(
+    directory: Option<PathBuf>,
+    until: Option<&str>,
+    position: Option<&str>,
+) -> anyhow::Result<Option<RestoreLogs>> {
+    let Some(directory) = directory else {
+        return Ok(None);
+    };
+    let until = restore_until(until, position)?;
+    Ok(Some(RestoreLogs { directory, until }))
+}
+
 /// Returns where a restore with logs stops.
 fn restore_until(until: Option<&str>, position: Option<&str>) -> anyhow::Result<Until> {
     if let Some(text) = until {
@@ -383,13 +396,7 @@ async fn execute(
             until,
             until_position,
         }) => {
-            let logs = match logs {
-                Some(directory) => {
-                    let until = restore_until(until.as_deref(), until_position.as_deref())?;
-                    Some(RestoreLogs { directory, until })
-                }
-                None => None,
-            };
+            let logs = restore_logs(logs, until.as_deref(), until_position.as_deref())?;
             return restore(
                 &config,
                 &path,
@@ -671,8 +678,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
             Some(prepared) => prepared.engine_options(),
             None => nova_server::archive_options(&config.data_dir, &replication_settings)?,
         };
-        let engine = open_engine(&config.data_dir, engine_options)?;
-        let engine = Arc::new(engine);
+        let engine = Arc::new(open_engine(&config.data_dir, engine_options)?);
         let replication = replication.map(|prepared| Hub::start(prepared, &engine));
         if let Some(directory) = &config.backup_dir {
             engine.set_backup_directory(directory.clone());
