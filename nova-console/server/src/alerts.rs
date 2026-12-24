@@ -347,7 +347,7 @@ const EVENT: &str =
     "INSERT INTO alert_events (alert_id, series, is_firing, value) VALUES ($1, $2, $3, $4)";
 
 /// A series whose condition holds.
-struct State<'a> {
+struct Judged<'a> {
     alert: Uuid,
     reading: &'a Reading,
     is_firing: bool,
@@ -355,7 +355,7 @@ struct State<'a> {
     since: i64,
 }
 
-impl State<'_> {
+impl Judged<'_> {
     async fn store(&self, transaction: &Transaction<'_>) -> Result<(), tokio_postgres::Error> {
         let Reading { series, value, .. } = self.reading;
         transaction
@@ -421,7 +421,7 @@ async fn judge(
         let since = known.map_or(now, |(_, since)| since);
         let was_firing = known.is_some_and(|(firing, _)| firing);
         let is_firing = was_firing || now - since >= stored.rule.for_ms;
-        let state = State {
+        let state = Judged {
             alert: stored.id,
             reading,
             is_firing,
