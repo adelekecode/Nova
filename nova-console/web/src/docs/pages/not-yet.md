@@ -13,6 +13,7 @@ So use Nova for numbers that you could do without, or that you have somewhere el
 | Backups | To keep a copy of every point, ask for them with your own program and store them. **Export** on the [Data page](query-data#export) saves the rows that are loaded, which is enough for a small metric. |
 | Deleting single points | You can replace a wrong value by [writing the same time again](write#one-value-for-each-moment). Everything else expires by itself, or goes with the whole database. |
 | Choosing how long points are kept | Every database keeps them for {{limits.retention_ms}}. |
+| Rollups | A value per hour that stays when the points expire is only possible in [a Nova of your own](rollups). |
 | Alerts | Nova doesn't send you a message. The [overview](charts#when-is-a-series-silent) shows which series stopped, but only while you look. |
 | Teams | A database belongs to one account. Others can only use it through a [key](keys), and nobody else sees your [dashboards](dashboards). |
 | Requests from web pages | Only programs on a server or computer can use the API. [Why that is](keys#keep-a-key-out-of-web-pages) |
@@ -26,6 +27,6 @@ This matters if you [run Nova yourself](run):
 | Data divided among several servers | Every server holds all of its data. A [replica](https://github.com/adelekecode/Nova/blob/main/docs/COMMANDS.md#replication) can hold a second copy, answer queries, and take over if the first server fails. |
 | Restoring to a chosen moment | You can restore a [backup](https://github.com/adelekecode/Nova/blob/main/docs/OPERATIONS.md#backups) as it was when you made it. |
 | Dashboards for Grafana that are ready to use | Grafana can [read from Nova](https://github.com/adelekecode/Nova/blob/main/docs/PROMQL.md#using-it) as it does from Prometheus, and you build the dashboard. |
-| Moving old data to cheaper storage | Set how long points are kept, and keep summaries for longer with [rollups](https://github.com/adelekecode/Nova/blob/main/docs/COMMANDS.md#rollups). |
+| Moving old data to cheaper storage | Set how long points are kept, and keep summaries for longer with [rollups](rollups). |
 
 Nova has no release yet, so you build it from its source. [The security policy](https://github.com/adelekecode/Nova/blob/main/SECURITY.md) lists what Nova doesn't protect against, and how to report a problem. [The roadmap](https://github.com/adelekecode/Nova/blob/main/ROADMAP.md) has everything that is planned.

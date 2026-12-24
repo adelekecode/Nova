@@ -33,10 +33,12 @@ export const OUTLINE = [
   ]],
   ["Run Nova yourself", [
     ["run", "Install and start", "From the source, or with Docker"],
+    ["kubernetes", "Kubernetes", "One server in a cluster, with or without Helm"],
     ["benchmarks", "Benchmarks", "How fast Nova is, and how that was measured"],
     ["configuration", "Configuration", "Every setting, its default, and what it does"],
     ["passwords", "Passwords", "Let other machines connect"],
     ["retention", "How long points are kept", "Limits for everything, or for some series"],
+    ["rollups", "Rollups", "Keep a value per hour when the points are gone"],
     ["operate", "Watch and repair", "Health, metrics, a full disk, and damaged files"],
     ["commands", "All commands", "The complete language, and nova-cli"],
     ["redis", "Redis clients", "Use Nova with a client that you know already"],
