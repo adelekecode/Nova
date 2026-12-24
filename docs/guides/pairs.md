@@ -244,7 +244,7 @@ on these metrics. [`alerts.yml`](../../deploy/grafana/README.md#alerts) has the 
 | Metric | Alert when | Rule |
 | --- | --- | --- |
 | `nova_replicas` | It is 0 for a minute: there is no copy of new writes. Only a primary has it | `NovaPrimaryWithoutReplica` |
-| `nova_replica_lag_seconds` | It is above 10 for a minute on a replica: with the usual `max_failover_lag_ms`, it would not take over by itself | `NovaReplicaBehind` |
+| `nova_replica_lag_seconds` | It is above `nova_max_failover_lag_seconds` for a minute on a replica: it would not take over by itself | `NovaReplicaBehind` |
 | `nova_failover_voters_reachable` | It is below 3 for a minute: one more failure, and nobody takes over | `NovaVoterUnreachable` |
 | `nova_failovers_total` | It grows: a takeover happened, and the old primary may have set writes aside. `REPLICA PROMOTE` counts too | `NovaTookOver` |
 

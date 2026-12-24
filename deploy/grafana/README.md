@@ -59,8 +59,9 @@ The data of Nova and Grafana is in volumes, so it is still there after `docker c
 3. Import the files in [`dashboards`](dashboards), and choose that data source at the top of each.
 
 The second dashboard needs Nova's own metrics in Nova, as Prometheus brings them here. It reads them by the label
-`instance` that Prometheus adds. Two of its panels can be empty: *Memory of the allocator* on systems other than
-Linux, and *How far rollups are behind* without a [rollup](../../docs/COMMANDS.md#rollups).
+`instance` that Prometheus adds. Three of its panels can be empty: *Memory of the allocator* on systems other than
+Linux, *How far rollups are behind* without a [rollup](../../docs/COMMANDS.md#rollups), and *Memory for requests over
+HTTP* for a server without `http_listen`.
 
 ## Alerts
 

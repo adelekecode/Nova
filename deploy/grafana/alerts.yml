@@ -91,14 +91,16 @@ groups:
         annotations:
           summary: "No replica is connected to the primary {{ $labels.instance }}, so there is no copy of new writes."
 
-      # 10 seconds is max_failover_lag_ms if nothing else is set. Change this number together with it. The primary has
-      # this metric too, with the label `replica`, and would fire a second time.
+      # The limit is max_failover_lag_ms. A replica without automatic failover has none, and 10 seconds count there. The
+      # primary has the metric of the lag too, with the label `replica`, and would fire a second time.
       - alert: NovaReplicaBehind
-        expr: nova_replica_lag_seconds{replica=""} > 10
+        expr: >-
+          nova_replica_lag_seconds{replica=""}
+          > (nova_max_failover_lag_seconds or 0 * nova_replica_lag_seconds{replica=""} + 10)
         for: 1m
         labels: { severity: warning }
         annotations:
-          summary: "The replica {{ $labels.instance }} is {{ $value | humanizeDuration }} behind its primary, too far to take over."
+          summary: "The replica {{ $labels.instance }} is {{ $value | humanizeDuration }} behind its primary, too far to take over by itself."
 
       # All three voters. A server sees this even if it is another one that is gone.
       - alert: NovaVoterUnreachable
