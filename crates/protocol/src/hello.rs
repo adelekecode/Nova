@@ -23,6 +23,8 @@ pub const NEWEST_PROTOCOL: u32 = 1;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Feature {
+    /// `AUDIT`.
+    Audit,
     /// `BACKUP START` and `BACKUP STATUS`.
     Backup,
     /// `BATCH`.
@@ -35,6 +37,8 @@ pub enum Feature {
     Http,
     /// `LIST`, `TOP`, and `MEMORY`.
     Lists,
+    /// `EXPLAIN` in front of `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, or `MERGE`. Older servers refuse it.
+    Previews,
     /// `QUERY` and `EXPLAIN QUERY`.
     Query,
     /// `REPLICA`, and following a primary. It may be turned off in the settings.
@@ -45,24 +49,29 @@ pub enum Feature {
     RollupNames,
     /// `ROLLUP` and its changes.
     Rollups,
+    /// Rollups from one series into another: `TS.CREATERULE`, `TS.DELETERULE`, and `TS.INFO`.
+    Rules,
     /// The commands of Redis for time series, such as `TS.ADD`, which only clients of Redis can send.
     TimeSeries,
 }
 
 impl Feature {
     /// All of them, in the order of their names.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
+        Self::Audit,
         Self::Backup,
         Self::Batch,
         Self::Delete,
         Self::Describe,
         Self::Http,
         Self::Lists,
+        Self::Previews,
         Self::Query,
         Self::Replication,
         Self::Retention,
         Self::RollupNames,
         Self::Rollups,
+        Self::Rules,
         Self::TimeSeries,
     ];
 
@@ -70,17 +79,20 @@ impl Feature {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Audit => "audit",
             Self::Backup => "backup",
             Self::Batch => "batch",
             Self::Delete => "delete",
             Self::Describe => "describe",
             Self::Http => "http",
             Self::Lists => "lists",
+            Self::Previews => "previews",
             Self::Query => "query",
             Self::Replication => "replication",
             Self::Retention => "retention",
             Self::RollupNames => "rollup-names",
             Self::Rollups => "rollups",
+            Self::Rules => "rules",
             Self::TimeSeries => "timeseries",
         }
     }
@@ -106,6 +118,8 @@ impl Command {
             Self::Rollup(_) => Some(Feature::Rollups),
             Self::List(_) | Self::Top(_) | Self::Memory(_) => Some(Feature::Lists),
             Self::Delete(_) => Some(Feature::Delete),
+            Self::Preview(_) => Some(Feature::Previews),
+            Self::Audit(_) => Some(Feature::Audit),
             Self::Backup(_) => Some(Feature::Backup),
         }
     }
@@ -124,6 +138,7 @@ impl TimeSeriesCommand {
             | Self::Range(..)
             | Self::GetMany(_)
             | Self::RangeMany(..) => Feature::TimeSeries,
+            Self::Info(_) | Self::CreateRule(_) | Self::DeleteRule { .. } => Feature::Rules,
         }
     }
 }

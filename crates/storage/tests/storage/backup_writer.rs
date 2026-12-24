@@ -5,8 +5,8 @@ use std::{fs, path::Path, sync::Arc};
 use nova_storage::{
     Backup, BackupFile, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, RestoreWriter,
     RollupFunctions, RollupOutput, SegmentStore, StorageError, StoredDeletion, StoredDescription,
-    StoredRollup, StoredRule, StoredRules, StoredTarget, check_backup, load_deletions, load_rules, needs,
-    read_descriptions,
+    StoredRollup, StoredRule, StoredRules, StoredTarget, check_backup, load_deletions, load_rules,
+    needs, read_descriptions,
 };
 use nova_types::SeriesKey;
 use tempfile::{TempDir, tempdir};

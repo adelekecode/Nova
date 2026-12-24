@@ -168,6 +168,8 @@ All of the above, with these differences:
   `replication`. `http` and `replication` say what the server can do, also if its settings turn it off.
 - **Queries by the name of a rollup** have a feature of their own, `rollup-names`, because an older server finds no series
   for them and says nothing.
+- **What was built at the same time** has names too: `previews` for `EXPLAIN` in front of what removes points, `audit` for
+  the record of administrative commands, and `rules` for the rollups that clients of Redis make with `TS.CREATERULE`.
 - **Who asks when:** `nova-client` sends `HELLO` when it connects. `nova-cli` and the packages for Python and Node.js ask
   when a server doesn't know a command, since their connections belong to a Redis library or to a person. What they say is
   the same.

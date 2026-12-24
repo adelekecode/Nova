@@ -70,7 +70,7 @@ async fn a_client_connects_and_uses_nova_commands() {
     let version = env!("CARGO_PKG_VERSION");
     let http = if cfg!(feature = "http") { "http," } else { "" };
     let features = format!(
-        "backup,batch,delete,describe,{http}lists,query,replication,retention,rollup-names,rollups,timeseries"
+        "audit,backup,batch,delete,describe,{http}lists,previews,query,replication,retention,rollup-names,rollups,rules,timeseries"
     );
     let id = command(&["CLIENT", "ID"]);
     stream.write_all(id.as_bytes()).await.unwrap();

@@ -678,8 +678,8 @@ async fn hello_says_what_the_server_speaks_and_changes_nothing() {
     }
     let http = if cfg!(feature = "http") { "http," } else { "" };
     let hello = format!(
-        "HELLO server=nova version={} protocol=1 protocols=1-1 features=backup,batch,delete,describe,{http}lists,query,\
-         replication,retention,rollup-names,rollups,timeseries\n",
+        "HELLO server=nova version={} protocol=1 protocols=1-1 features=audit,backup,batch,delete,describe,{http}lists,\
+         previews,query,replication,retention,rollup-names,rollups,rules,timeseries\n",
         env!("CARGO_PKG_VERSION")
     );
     let wrong = "ERR PROTOCOL_VERSION this server speaks versions 1 to 1\n";

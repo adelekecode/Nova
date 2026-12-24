@@ -105,6 +105,11 @@ proptest! {
         let time = |hour: i64| START + hour * HOUR;
         for step in steps {
             let command = format!("{step:?}");
+            if matches!(step, Step::SetRetention(..) | Step::RemoveRetention(_)) {
+                // Points that have expired can come back until the background thread deletes them, which it could do
+                // between the preview and the command.
+                let_it_run(&engine);
+            }
             let before = readable(&engine);
             let preview = match step {
                 Step::Write(series, from, count) => {

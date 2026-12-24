@@ -665,7 +665,7 @@ A client can send `AUTH` and more commands without waiting: they are carried out
 
 ```text
 HELLO
-HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=backup,batch,delete,describe,http,lists,query,replication,retention,rollup-names,rollups,timeseries
+HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=audit,backup,batch,delete,describe,http,lists,previews,query,replication,retention,rollup-names,rollups,rules,timeseries
 ```
 
 - **`protocol`** is the version that this connection speaks, and **`protocols`** are the oldest and the newest that the
@@ -682,17 +682,20 @@ HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=backup,batch,d
 
 | Feature | What it stands for |
 | --- | --- |
+| `audit` | [`AUDIT`](#who-did-what) |
 | `backup` | [`BACKUP`](#backups) |
 | `batch` | `BATCH` |
 | `delete` | [`DELETE`](#deleting-points) |
 | `describe` | Labels that aren't part of the name of a series: `TS.CREATE`, and the options of `TS.ADD`, for [Redis clients](REDIS.md) |
 | `http` | [HTTP](HTTP.md), [data from Prometheus](PROMETHEUS.md), and [PromQL](PROMQL.md). They need the setting `http_listen` |
 | `lists` | [`LIST`, `TOP`](#lists), and [`MEMORY`](#what-uses-memory) |
+| `previews` | [`EXPLAIN`](#seeing-what-a-command-would-remove) in front of `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, or `MERGE` |
 | `query` | [`QUERY` and `EXPLAIN QUERY`](#queries) |
 | `replication` | [`REPLICA`](#replication), and servers that follow a primary. It has to be turned on in the settings |
 | `retention` | [`RETENTION`](#retention) |
 | `rollup-names` | [Queries](#rollups) by the name of a rollup, such as `cpu:1m`. A server without them answers that there are no series |
 | `rollups` | [`ROLLUP`](#rollups) |
+| `rules` | Rollups from one series into another, for [Redis clients](REDIS.md): `TS.CREATERULE`, `TS.DELETERULE`, and `TS.INFO` |
 | `timeseries` | The other commands of Redis for time series, such as `TS.ADD` and `TS.RANGE`, for [Redis clients](REDIS.md) |
 
 A feature that was left out when the server was built is missing. The list says what the server can do, not what your
