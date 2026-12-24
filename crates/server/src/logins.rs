@@ -44,6 +44,20 @@ const MAX_REMEMBERED: usize = 8;
 /// How often there is a message about wrong passwords from one address.
 const LOG_PERIOD: Duration = Duration::from_secs(60);
 
+/// Returns how many names there are, and the first ten of them in order, with how many more there are.
+pub fn some_names<'a>(names: impl Iterator<Item = &'a String>) -> (usize, String) {
+    let mut names: Vec<_> = names.map(String::as_str).collect();
+    names.sort_unstable();
+    let count = names.len();
+    let mut text = names[..count.min(10)].join(", ");
+    if count > 10 {
+        text.push_str(" and ");
+        text.push_str(&(count - 10).to_string());
+        text.push_str(" more");
+    }
+    (count, text)
+}
+
 /// Where a client connects from.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Origin(IpAddr);
@@ -529,28 +543,39 @@ impl Account {
 
     /// Says once for each metric that the user can learn that its name exists, and when values that it couldn't read
     /// before can be read now, because the rule that calculated them is gone.
+    ///
+    /// Each is one line for the user, with at most ten names and how many there are, so that many rules don't fill the
+    /// log.
     fn log_changes(&self, before: Option<&View>, after: &View, derived: &[(String, MetricName)]) {
         let user = self.name.as_str();
-        for metric in after.hidden() {
-            if before.is_none_or(|before| !before.hidden().contains(metric)) {
-                warn!(
-                    user,
-                    metric,
-                    "this metric fits the metrics of the user, but has values calculated from others; they are refused \
-                     to the user, which can learn only that the name exists. A name outside its metrics avoids that"
-                );
-            }
+        let hidden = after
+            .hidden()
+            .iter()
+            .filter(|metric| before.is_none_or(|before| !before.hidden().contains(*metric)));
+        let (count, metrics) = some_names(hidden);
+        if count > 0 {
+            warn!(
+                user,
+                count,
+                metrics,
+                "these metrics fit the metrics of the user, but have values calculated from others; they are refused \
+                 to the user, which can learn only that the names exist. Names outside its metrics avoid that"
+            );
         }
-        for metric in before.iter().flat_map(|before| before.hidden()) {
-            let is_calculated = derived.iter().any(|(name, _)| name == metric);
-            if !is_calculated && after.allows(metric) {
-                warn!(
-                    user,
-                    metric,
-                    "the rule that calculated this metric from others is gone, and its values stay as ordinary series, \
-                     which the user can read now"
-                );
-            }
+        let calculated: HashSet<&str> = derived.iter().map(|(name, _)| name.as_str()).collect();
+        let readable = before
+            .iter()
+            .flat_map(|before| before.hidden())
+            .filter(|metric| !calculated.contains(metric.as_str()) && after.allows(metric));
+        let (count, metrics) = some_names(readable);
+        if count > 0 {
+            warn!(
+                user,
+                count,
+                metrics,
+                "the rules that calculated these metrics from others are gone, and their values stay as ordinary \
+                 series, which the user can read now"
+            );
         }
     }
 
@@ -944,6 +969,19 @@ mod tests {
             .map(|account| account.name().to_owned())
             .collect();
         assert_eq!(names, ["team"]);
+    }
+
+    #[test]
+    fn at_most_ten_names_are_said() {
+        let names: Vec<String> = (0..12).map(|number| format!("m{number:02}")).collect();
+        assert_eq!(some_names(names[..2].iter()), (2, "m00, m01".to_owned()));
+        let (count, text) = some_names(names.iter().rev());
+        assert_eq!(count, 12);
+        assert_eq!(
+            text,
+            "m00, m01, m02, m03, m04, m05, m06, m07, m08, m09 and 2 more"
+        );
+        assert_eq!(some_names([].iter()), (0, String::new()));
     }
 
     /// A user that a new reading of the users file adds has its account from the start, so that nobody can log in as

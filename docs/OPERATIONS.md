@@ -336,9 +336,10 @@ metrics = ["team_a_*", "shared_uptime"]
   not use, the name and the values of the rollup are refused with `NOPERM` as another metric is, also if the user's
   patterns fit that name, and lists leave them out. An empty answer would say that there are no points. So such a
   user can learn that the name exists, and a name outside its patterns avoids that. `ROLLUP SET` and `TS.CREATERULE`
-  allow such a name, since that can be what is wanted. The log warns once for each user and name, at the start, after
-  the users file was read again, and after the rule was made, and `/status` has a line such as `user_team_a_hidden:
-  team_a_max: fit its metrics, but are calculated from others, ...`.
+  allow such a name, since that can be what is wanted. The log warns about each name once: at the start, after the
+  users file was read again, and after the rule was made, in one line for each user with at most ten of the new names
+  and their count. `/status` has a line such as `user_team_a_hidden: team_a_max: fit its metrics, but are calculated
+  from others, ...`, with at most ten names, for those that may see `/status`.
 - `ROLLUP REMOVE` and `TS.DELETERULE` keep the values as ordinary series. A user whose patterns fit their name can
   read them from then on, although they are made of the points of another metric. The log warns about that too.
 - Numbers about the whole server are left out: `INFO` has none, and `ROLLUP` writes `-` for the segments that a
