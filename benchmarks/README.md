@@ -13,6 +13,10 @@ By default, every client sends its next write as soon as the last one is acknowl
 - `--rate` and `--burst` send on a schedule. Latency then counts from when a write was due, so a stalled
   server can't hide the writes that had to wait.
 - `--readers` adds clients that run `RANGE` during the writes.
+- `--flooders 0,1` runs every combination twice: once alone, and once with a client that creates new series as fast
+  as it can, 50 in each request. The results show what the others' writes lose meanwhile, and how many series the
+  flood created before it was refused. `--max-memory-mib` gives the temporary server less memory, so that the flood
+  reaches the limit within the measurement.
 - `--durability` and `--max-unsynced-ms` set when the temporary server acknowledges writes.
 - `--longest-waits` saves the longest wait of every second, to find out what the server did then.
 - `--shards` divides the clients among several databases, to compare with a single writer.

@@ -19,6 +19,9 @@ pub struct Report {
     /// Independent databases that shared the load.
     #[serde(default = "one_shard")]
     pub shards: u32,
+    /// Memory for series and points that the temporary server had, if not the engine's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mib: Option<u64>,
     seconds_per_scenario: u64,
     /// Missing from results recorded before workloads could be chosen.
     #[serde(default)]
@@ -59,6 +62,7 @@ impl Report {
             architecture: std::env::consts::ARCH.to_owned(),
             durability: describe_durability(settings),
             shards: settings.map_or(1, |settings| settings.shards),
+            max_memory_mib: settings.and_then(|settings| settings.max_memory_mib),
             seconds_per_scenario,
             workload,
             results: Vec::new(),
@@ -68,6 +72,9 @@ impl Report {
     pub fn print_header(&self) {
         println!("server: {}", self.server);
         println!("writes: {}, {} shard(s)", self.durability, self.shards);
+        if let Some(mib) = self.max_memory_mib {
+            println!("memory for series and points: {mib} MiB");
+        }
         println!(
             "{:>7} {:>6} {:>11} {:>11} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
             "clients",
@@ -89,6 +96,11 @@ impl Report {
 pub struct ScenarioResult {
     pub clients: usize,
     pub batch_size: usize,
+    /// Clients that created new series as fast as they could meanwhile.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub flooders: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flood: Option<Flood>,
     #[serde(flatten)]
     pub writes: Measurement,
     /// Writes that were due, but that the server was too far behind to be sent. Their latencies are
@@ -106,6 +118,23 @@ pub struct ScenarioResult {
     /// Only written to a file of its own.
     #[serde(skip)]
     pub longest_waits: LongestWaits,
+}
+
+const fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// What the clients that created new series achieved in the measured part of a scenario.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Flood {
+    /// Series that were created.
+    pub created_series: usize,
+    /// Series per second.
+    pub series_per_second: f64,
+    /// Requests that were refused, by their code.
+    pub refused: std::collections::BTreeMap<String, usize>,
+    /// Seconds from the start of the measurement until the first refusal, if there was one.
+    pub first_refusal_s: Option<f64>,
 }
 
 /// The longest wait for a write in every second of a scenario.
@@ -145,6 +174,28 @@ impl ScenarioResult {
         );
         if let Some(reads) = &self.reads {
             println!("{:>14} {}", "reads", reads.row());
+        }
+        if let Some(flood) = &self.flood {
+            let refused: Vec<_> = flood
+                .refused
+                .iter()
+                .map(|(code, count)| format!("{count} {code}"))
+                .collect();
+            let first = flood.first_refusal_s.map_or_else(String::new, |seconds| {
+                format!(", the first after {seconds:.1} s")
+            });
+            println!(
+                "{:>14} {} clients created {} series, {:.0} per second; refused: {}{first}",
+                "flood",
+                self.flooders,
+                flood.created_series,
+                flood.series_per_second,
+                if refused.is_empty() {
+                    "none".to_owned()
+                } else {
+                    refused.join(", ")
+                },
+            );
         }
         if self.unsent_requests > 0 {
             println!(
