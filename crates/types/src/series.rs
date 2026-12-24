@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
-    fmt,
+    fmt::{self, Write as _},
     hash::{BuildHasherDefault, Hasher},
     str::FromStr,
     sync::Arc,
@@ -11,20 +11,14 @@ use std::{
 
 use crate::{InvalidMetricName, MetricName};
 
-/// Maximum accepted label-name length, in bytes.
-pub const MAX_LABEL_NAME_BYTES: usize = 64;
-/// Maximum accepted label-value length, in bytes.
-pub const MAX_LABEL_VALUE_BYTES: usize = 255;
 /// Maximum number of labels on one series.
-pub const MAX_LABELS: usize = 32;
+pub const MAX_LABELS: usize = MAX_STORED_LABELS;
 /// The label that stands for the metric name in Prometheus, so new points can't have it. Databases from before
 /// this rule can, so only writes are checked.
 pub const RESERVED_LABEL: &str = "__name__";
 
 /// Most bytes that the names and values of one series may have together when a client writes it, with
-/// [`STORED_LABEL_BYTES`] more for each label.
-///
-/// Nothing accepts that much yet. The limits above are still the ones that apply.
+/// [`STORED_LABEL_BYTES`] more for each label. Names and values have no limit of their own.
 pub const MAX_WRITTEN_SERIES_BYTES: usize = 12_288;
 /// How much longer Nova itself may make the names of a series, as in `cpu:1m:count` for a summary of `cpu`.
 pub const ADDED_SERIES_BYTES: usize = 512;
@@ -74,9 +68,9 @@ impl Hasher for IdHasher {
 /// Why a set of labels was rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvalidLabels {
-    /// A name is empty, too long, or not of the form `[A-Za-z_][A-Za-z0-9_]*`.
+    /// A name is empty, or one without quotes isn't of the form `[A-Za-z_][A-Za-z0-9_.]*`.
     Name,
-    /// A value is empty, too long, or contains control characters.
+    /// A value is empty.
     Value,
     /// The same name appears more than once.
     Duplicate,
@@ -84,6 +78,13 @@ pub enum InvalidLabels {
     TooMany,
     /// A series to write has a label called [`RESERVED_LABEL`].
     Reserved,
+    /// The names and values have more bytes than the limit, counted as [`SeriesKey::stored_bytes`] does.
+    TooLong {
+        /// How many they have.
+        bytes: usize,
+        /// How many are allowed.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for InvalidLabels {
@@ -96,8 +97,29 @@ impl fmt::Display for InvalidLabels {
             Self::Reserved => {
                 "the label name __name__ is reserved, because it stands for the name of the metric in Prometheus"
             }
+            Self::TooLong { bytes, limit } => {
+                return write!(
+                    formatter,
+                    "the series has {} bytes of names and labels, and at most {} are allowed",
+                    thousands(*bytes),
+                    thousands(*limit)
+                );
+            }
         })
     }
+}
+
+/// Writes a number with commas between groups of three digits, as people read sizes.
+fn thousands(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
 }
 
 impl std::error::Error for InvalidLabels {}
@@ -110,15 +132,18 @@ impl std::error::Error for InvalidLabels {}
 pub struct LabelSet(Arc<[(String, String)]>);
 
 impl LabelSet {
-    /// Validates and sorts labels.
+    /// Validates and sorts labels. Names and values can be any text that isn't empty. Together they have at most
+    /// [`MAX_STORED_SERIES_BYTES`], counted as [`SeriesKey::stored_bytes`] does, which is what readers accept. A
+    /// series to write has a lower limit, which [`SeriesKey::check_written`] checks with its metric.
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidLabels`] when a label is invalid or repeated, or there are too many.
+    /// Returns [`InvalidLabels`] when a label is invalid or repeated, or there are too many or too long ones.
     pub fn new<N: Into<String>, V: Into<String>>(
         labels: impl IntoIterator<Item = (N, V)>,
     ) -> Result<Self, InvalidLabels> {
         let mut sorted = Vec::new();
+        let mut bytes = 0;
         for (name, value) in labels {
             if sorted.len() == MAX_LABELS {
                 return Err(InvalidLabels::TooMany);
@@ -127,11 +152,15 @@ impl LabelSet {
             if !is_valid_label_name(&name) {
                 return Err(InvalidLabels::Name);
             }
-            if value.is_empty()
-                || value.len() > MAX_LABEL_VALUE_BYTES
-                || value.chars().any(char::is_control)
-            {
+            if value.is_empty() {
                 return Err(InvalidLabels::Value);
+            }
+            bytes += name.len() + value.len() + STORED_LABEL_BYTES;
+            if bytes > MAX_STORED_SERIES_BYTES {
+                return Err(InvalidLabels::TooLong {
+                    bytes,
+                    limit: MAX_STORED_SERIES_BYTES,
+                });
             }
             sorted.push((name, value));
         }
@@ -195,17 +224,23 @@ impl LabelSet {
     }
 }
 
-/// Returns whether a string can name a label.
+/// Returns whether a string can name a label: any text that isn't empty. See [`is_plain_label_name`] for those that
+/// need no quotes.
 #[must_use]
-pub fn is_valid_label_name(name: &str) -> bool {
-    name.len() <= MAX_LABEL_NAME_BYTES
+pub const fn is_valid_label_name(name: &str) -> bool {
+    !name.is_empty()
+}
+
+/// Returns whether the name of a label is written without quotes: it starts with a letter from `a` to `z` or `A` to
+/// `Z`, or with `_`, and only digits, dots, and more of those follow.
+#[must_use]
+pub fn is_plain_label_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
         && name
             .bytes()
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
 }
 
 /// What distinguishes one series from another.
@@ -265,6 +300,23 @@ impl SeriesKey {
     #[must_use]
     pub fn stored_bytes(&self) -> usize {
         stored_bytes(self.metric.as_str(), self.labels.iter())
+    }
+
+    /// Checks that a client may write points of this series: its names and labels have at most
+    /// [`MAX_WRITTEN_SERIES_BYTES`] together. Readers accept more, for the names that Nova itself makes longer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidLabels::TooLong`] with the size if it has more.
+    pub fn check_written(&self) -> Result<(), InvalidLabels> {
+        let bytes = self.stored_bytes();
+        if bytes > MAX_WRITTEN_SERIES_BYTES {
+            return Err(InvalidLabels::TooLong {
+                bytes,
+                limit: MAX_WRITTEN_SERIES_BYTES,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -328,13 +380,15 @@ fn parse_labels(text: &str) -> Result<LabelSet, InvalidSeries> {
         rest = after;
     } else {
         loop {
-            let (name, after) = rest.split_once('=').ok_or(InvalidSeries::Syntax)?;
+            let (name, after) = parse_label_name(rest)?;
             let quoted = after
                 .trim_start()
-                .strip_prefix('"')
+                .strip_prefix('=')
+                .map(str::trim_start)
+                .and_then(|after| after.strip_prefix('"'))
                 .ok_or(InvalidSeries::Syntax)?;
             let (value, after) = parse_value(quoted)?;
-            labels.push((name.trim(), value));
+            labels.push((name, value));
             let after = after.trim_start();
             if let Some(after) = after.strip_prefix(',') {
                 rest = after;
@@ -350,24 +404,57 @@ fn parse_labels(text: &str) -> Result<LabelSet, InvalidSeries> {
     LabelSet::new(labels).map_err(InvalidSeries::Labels)
 }
 
-/// Parses a value up to its closing quote, and returns it with the text after the quote.
+/// Parses the name of a label, in quotes or without, and returns it with the text after it. One without quotes ends
+/// before `=`, and must be [plain](is_plain_label_name).
+fn parse_label_name(text: &str) -> Result<(String, &str), InvalidSeries> {
+    let text = text.trim_start();
+    if let Some(quoted) = text.strip_prefix('"') {
+        return parse_value(quoted);
+    }
+    let end = text.find('=').ok_or(InvalidSeries::Syntax)?;
+    let name = text[..end].trim_end();
+    if !is_plain_label_name(name) {
+        return Err(InvalidSeries::Labels(InvalidLabels::Name));
+    }
+    Ok((name.to_owned(), &text[end..]))
+}
+
+/// Parses a value up to its closing quote, and returns it with the text after the quote. It knows the escapes that
+/// [`escape`] writes.
 fn parse_value(text: &str) -> Result<(String, &str), InvalidSeries> {
     let mut value = String::new();
     let mut characters = text.chars();
     loop {
         match characters.next().ok_or(InvalidSeries::Syntax)? {
             '"' => return Ok((value, characters.as_str())),
-            '\\' => match characters.next() {
-                Some(escaped @ ('"' | '\\')) => value.push(escaped),
+            '\\' => value.push(match characters.next().ok_or(InvalidSeries::Syntax)? {
+                escaped @ ('"' | '\\') => escaped,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => parse_code(&mut characters).ok_or(InvalidSeries::Syntax)?,
                 _ => return Err(InvalidSeries::Syntax),
-            },
+            }),
             character => value.push(character),
         }
     }
 }
 
-/// Formats as `metric{name="value",...}`, escaping `"` and `\` in values. The braces are left out
-/// when there are no labels.
+/// Parses the rest of `\u{1b}`: a character by its number, with 1 to 6 hexadecimal digits in braces.
+fn parse_code(characters: &mut std::str::Chars<'_>) -> Option<char> {
+    let rest = characters.as_str().strip_prefix('{')?;
+    let end = rest.find('}')?;
+    let digits = &rest[..end];
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let character = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
+    *characters = rest[end + 1..].chars();
+    Some(character)
+}
+
+/// Formats as `metric{name="value",...}`, with the escapes of [`escape`] in values, and names in quotes if they aren't
+/// [plain](is_plain_label_name). So it is always one line. The braces are left out when there are no labels.
 impl fmt::Display for SeriesKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.metric)?;
@@ -376,9 +463,19 @@ impl fmt::Display for SeriesKey {
         }
         for (index, (name, value)) in self.labels.iter().enumerate() {
             let separator = if index == 0 { '{' } else { ',' };
-            write!(formatter, "{separator}{name}=\"{}\"", escape(value))?;
+            write!(formatter, "{separator}{}=\"{}\"", label_name(name), escape(value))?;
         }
         formatter.write_str("}")
+    }
+}
+
+/// Writes the name of a label as it is if it is [plain](is_plain_label_name), and otherwise in quotes, like a value.
+#[must_use]
+pub fn label_name(name: &str) -> Cow<'_, str> {
+    if is_plain_label_name(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("\"{}\"", escape(name)))
     }
 }
 
@@ -403,8 +500,32 @@ pub fn unquote(word: &str) -> Option<String> {
     rest.is_empty().then_some(text)
 }
 
-fn escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+/// Writes text so that it can be put in quotes, and stays on one line: `\"` and `\\`, `\n`, `\r`, and `\t`, and every
+/// other control character, also U+0080 to U+009F, and the line separators U+2028 and U+2029, by its number, as in
+/// `\u{1b}`.
+#[must_use]
+pub fn escape(text: &str) -> Cow<'_, str> {
+    let needs = |character: char| {
+        matches!(character, '"' | '\\' | '\u{2028}' | '\u{2029}') || character.is_control()
+    };
+    if !text.contains(needs) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if needs(character) => {
+                write!(escaped, "\\u{{{:x}}}", u32::from(character)).expect("writing to a string never fails");
+            }
+            character => escaped.push(character),
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 /// How a label matcher compares values.
@@ -588,15 +709,15 @@ impl fmt::Display for Selector {
                 MatchKind::Regex => "=~",
                 MatchKind::NotRegex => "!~",
                 MatchKind::Exists => {
-                    formatter.write_str(name)?;
+                    formatter.write_str(&label_name(name))?;
                     continue;
                 }
                 MatchKind::Missing => {
-                    write!(formatter, "!{name}")?;
+                    write!(formatter, "!{}", label_name(name))?;
                     continue;
                 }
             };
-            write!(formatter, "{name}{operator}\"{}\"", escape(value))?;
+            write!(formatter, "{}{operator}\"{}\"", label_name(name), escape(value))?;
         }
         formatter.write_str("}")
     }
@@ -634,16 +755,21 @@ fn parse_matcher(text: &str) -> Result<(LabelMatcher, &str), InvalidSelector> {
         Some(after) => (true, after),
         None => (false, text),
     };
-    let end = text
-        .find(['=', '!', ',', '}', '"'])
-        .ok_or(InvalidSelector::Syntax)?;
-    let (name, rest) = text.split_at(end);
-    let name = name.trim();
+    let (name, rest) = if let Some(quoted) = text.strip_prefix('"') {
+        let (name, rest) = parse_value(quoted).map_err(|_| InvalidSelector::Syntax)?;
+        (name, rest.trim_start())
+    } else {
+        let end = text
+            .find(['=', '!', ',', '}', '"'])
+            .ok_or(InvalidSelector::Syntax)?;
+        let (name, rest) = text.split_at(end);
+        (name.trim().to_owned(), rest)
+    };
     if name.is_empty() {
         return Err(InvalidSelector::Syntax);
     }
     let matcher = |kind, value| LabelMatcher {
-        name: name.to_owned(),
+        name: name.clone(),
         kind,
         value,
     };
@@ -673,17 +799,18 @@ fn parse_matcher(text: &str) -> Result<(LabelMatcher, &str), InvalidSelector> {
 #[cfg(test)]
 mod tests {
     use super::{
-        InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABEL_NAME_BYTES,
-        MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES,
-        MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES, Selector, SeriesKey,
+        InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABELS, MAX_STORED_LABELS,
+        MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES,
+        Selector, SeriesKey, escape, label_name,
     };
-    use crate::{InvalidMetricName, MAX_METRIC_NAME_BYTES, MetricName};
+    use crate::{InvalidMetricName, MetricName};
 
     #[test]
     fn files_can_have_everything_that_clients_can_send() {
-        let longest_label = MAX_LABEL_NAME_BYTES + MAX_LABEL_VALUE_BYTES + STORED_LABEL_BYTES;
-        let longest = MAX_METRIC_NAME_BYTES + MAX_LABELS * longest_label;
-        assert!(longest <= MAX_WRITTEN_SERIES_BYTES && MAX_LABELS <= MAX_STORED_LABELS);
+        // The longest series by the limits before: a metric of 255 bytes, and 32 labels with names of 64 bytes and
+        // values of 255. No series that existed may become invalid.
+        let longest_before = 255 + 32 * (64 + 255 + STORED_LABEL_BYTES);
+        assert!(longest_before <= MAX_WRITTEN_SERIES_BYTES && MAX_LABELS <= MAX_STORED_LABELS);
         // Files depend on these numbers, so they can't be lowered.
         assert_eq!(MAX_WRITTEN_SERIES_BYTES, 12_288);
         assert_eq!(MAX_STORED_SERIES_BYTES, 12_800);
@@ -766,16 +893,82 @@ mod tests {
     #[test]
     fn rejects_invalid_labels() {
         let error = |labels: &[(&str, &str)]| LabelSet::new(labels.iter().copied()).unwrap_err();
-        assert_eq!(error(&[("1host", "a")]), InvalidLabels::Name);
         assert_eq!(error(&[("", "a")]), InvalidLabels::Name);
         assert_eq!(error(&[("host", "")]), InvalidLabels::Value);
-        assert_eq!(error(&[("host", "a\nb")]), InvalidLabels::Value);
         assert_eq!(
             error(&[("host", "a"), ("host", "b")]),
             InvalidLabels::Duplicate
         );
         let many = (0..=MAX_LABELS).map(|index| (format!("l{index}"), "v"));
         assert_eq!(LabelSet::new(many).unwrap_err(), InvalidLabels::TooMany);
+        let most = (0..MAX_LABELS).map(|index| (format!("l{index}"), "v"));
+        assert_eq!(LabelSet::new(most).unwrap().len(), 256);
+        // Any text is a name or a value.
+        let any = LabelSet::new([("1host", "a\nb\0"), ("service.name", "\u{85}")]).unwrap();
+        assert_eq!(any.get("1host"), Some("a\nb\0"));
+        let long = "v".repeat(MAX_STORED_SERIES_BYTES);
+        assert_eq!(
+            error(&[("n", &long)]),
+            InvalidLabels::TooLong {
+                bytes: MAX_STORED_SERIES_BYTES + 3,
+                limit: MAX_STORED_SERIES_BYTES
+            }
+        );
+    }
+
+    #[test]
+    fn a_client_writes_at_most_12288_bytes_of_names() {
+        // 3 bytes of metric, 1 of name, 2 for the label, and the rest is the value.
+        let key = |value_bytes: usize| -> SeriesKey {
+            format!(r#"cpu{{a="{}"}}"#, "é".repeat(value_bytes / 2) + &"x".repeat(value_bytes % 2))
+                .parse()
+                .unwrap()
+        };
+        let most = key(MAX_WRITTEN_SERIES_BYTES - 6);
+        assert_eq!(most.stored_bytes(), 12_288);
+        assert_eq!(most.check_written(), Ok(()));
+        let over = key(MAX_WRITTEN_SERIES_BYTES - 5);
+        let error = over.check_written().unwrap_err();
+        assert_eq!(
+            error,
+            InvalidLabels::TooLong {
+                bytes: 12_289,
+                limit: 12_288
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "the series has 12,289 bytes of names and labels, and at most 12,288 are allowed"
+        );
+        // A selector or a key that a query names can be as long as a rollup makes it.
+        let rollup = format!("cpu:1m:count{{a=\"{}\"}}", "x".repeat(MAX_WRITTEN_SERIES_BYTES));
+        assert!(rollup.parse::<SeriesKey>().is_ok());
+        assert!(rollup.parse::<Selector>().is_ok());
+    }
+
+    #[test]
+    fn escapes_keep_any_text_on_one_line() {
+        let text = "a\"b\\c\nd\re\tf\0g\u{1b}h\u{85}i\u{2028}j\u{2029}k é 字 😀";
+        let escaped = escape(text);
+        assert_eq!(
+            escaped,
+            r#"a\"b\\c\nd\re\tf\u{0}g\u{1b}h\u{85}i\u{2028}j\u{2029}k é 字 😀"#
+        );
+        assert!(!escaped.contains(char::is_control));
+        let key = SeriesKey::new(
+            MetricName::new("m").unwrap(),
+            LabelSet::new([("service.name", text), ("http route", "/")]).unwrap(),
+        );
+        let written = key.to_string();
+        assert_eq!(
+            written,
+            format!(r#"m{{"http route"="/",service.name="{escaped}"}}"#)
+        );
+        assert_eq!(written.parse::<SeriesKey>(), Ok(key));
+        assert_eq!(escape("plain"), "plain");
+        assert_eq!(label_name("_a.b9"), "_a.b9");
+        assert_eq!(label_name("9a"), r#""9a""#);
+        assert_eq!(label_name("a\nb"), r#""a\nb""#);
     }
 
     #[test]
@@ -784,9 +977,12 @@ mod tests {
             "cpu",
             r#"cpu{host="a b, c=d}{",region="Lagos é"}"#,
             r#"cpu{a="say \"hi\" \\"}"#,
+            r#"cpu{"1 a"="\n\t\u{0}",_c="\u{9f}",a.b="1"}"#,
         ] {
             assert_eq!(text.parse::<SeriesKey>().unwrap().to_string(), text);
         }
+        let quoted = r#"cpu{ "host" = "a" , "say \"hi\""="1" }"#.parse::<SeriesKey>().unwrap();
+        assert_eq!(quoted.to_string(), r#"cpu{host="a","say \"hi\""="1"}"#);
         let spaced = r#"cpu{ b = "2" , a="1" }"#.parse::<SeriesKey>().unwrap();
         assert_eq!(spaced.to_string(), r#"cpu{a="1",b="2"}"#);
         assert_eq!("cpu{}".parse::<SeriesKey>().unwrap().to_string(), "cpu");
@@ -805,7 +1001,14 @@ mod tests {
             r#"cpu{,host="a"}"#,
             r#"cpu{host="a" b="c"}"#,
             r#"cpu{host="a"}x"#,
-            r#"cpu{host="\n"}"#,
+            r#"cpu{host="\x"}"#,
+            r#"cpu{host="\u{110000}"}"#,
+            r#"cpu{host="\u{1234567}"}"#,
+            r#"cpu{host="\u{}"}"#,
+            r#"cpu{host="\u1b"}"#,
+            r#"cpu{1host="a"}"#,
+            r#"cpu{a b="1"}"#,
+            r#"cpu{"a="1"}"#,
             "cpu{}}",
         ] {
             assert!(
@@ -857,6 +1060,7 @@ mod tests {
             "cpu",
             r#"cpu{a="1",b!="2",c=~"3|4",d!~"5.*",e,!f}"#,
             r#"cpu{a="web 1} \"x\" \\"}"#,
+            r#"cpu{"http route"="/a\nb",service.name!="x","9",!"a b"}"#,
         ] {
             let selector: Selector = text.parse().unwrap();
             assert_eq!(selector.to_string(), text);
@@ -891,7 +1095,8 @@ mod tests {
             r#"cpu{a~"1"}"#,
             r#"cpu{!a="1"}"#,
             "cpu{!!a}",
-            r#"cpu{"a"}"#,
+            r#"cpu{"a}"#,
+            r#"cpu{""="1"}"#,
             r#"cpu{="1"}"#,
             "cpu{a!}",
             "cpu{!}",
