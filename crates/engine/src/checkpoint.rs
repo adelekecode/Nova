@@ -563,7 +563,7 @@ impl Checkpointer {
                 path = %segment.path.display(),
                 error = %segment.error,
                 is_known,
-                "a segment can't be read, so reads that may need it fail until it can"
+                "a segment can't be read, so reads go on without its points until it can"
             );
         }
         let unusable_at =

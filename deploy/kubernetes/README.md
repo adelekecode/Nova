@@ -12,9 +12,9 @@
 > [promote a replica](#when-the-primary-is-gone).
 
 > [!NOTE]
-> **None of this has run on a cluster yet.** The settings were tried with real servers on one machine: following,
-> promoting, and starting again. The chart was rendered by a small script and not by Helm. Try it on a cluster that you
-> can throw away first, and [say what didn't work](https://github.com/adelekecode/Nova/issues).
+> **This was only tested on a small cluster on one machine.** A test there follows this guide when these files change, and
+> once a week: one server, replicas, a promotion, and the chart with encryption. Try it on a cluster that you can throw
+> away first, and [say what didn't work](https://github.com/adelekecode/Nova/issues).
 
 It needs Kubernetes 1.25 or later, and a storage class whose disks belong to one machine at a time, such as a cloud's
 block storage. Don't use a network file system such as NFS.

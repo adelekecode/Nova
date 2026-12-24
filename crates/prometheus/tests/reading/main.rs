@@ -234,3 +234,13 @@ fn errors_start_with_numbers_and_stay_on_one_line() {
     );
     assert!(names.iter().all(|name| name.len() < 20));
 }
+
+/// People look up the reason that a metric names.
+#[test]
+fn every_reason_is_documented() {
+    let documentation = include_str!("../../../../docs/PROMETHEUS.md");
+    for reason in Reason::ALL {
+        let name = reason.name();
+        assert!(documentation.contains(&format!("`{name}`")), "{name}");
+    }
+}

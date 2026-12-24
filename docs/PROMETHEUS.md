@@ -39,11 +39,16 @@ remote_write:
       password_file: /etc/prometheus/nova-password
 ```
 
-**Requests aren't encrypted,** as in all of Nova's [HTTP](HTTP.md#passwords).
+Better is a [user of its own](OPERATIONS.md#users) for Prometheus, who needs only the right `write`.
 
-**To change the password, stop Nova first.** Then change it in both places, and start Nova again. While Nova is stopped,
-Prometheus keeps its data and tries again. If Nova runs with another password than Prometheus has, Prometheus drops what
-it can't send.
+**Requests aren't encrypted unless you turn that on,** as in all of Nova's [HTTP](HTTP.md#passwords).
+
+**If Nova has another password than Prometheus, Prometheus drops what it can't send.** So change it like this:
+
+- A user in `users_file` can have [two passwords](OPERATIONS.md#users). Add the new one, change it in Prometheus, and then
+  remove the old one. Nova goes on meanwhile.
+- With only one password for everyone, stop Nova first. Then change it in both places, and start Nova again. While Nova
+  is stopped, Prometheus keeps its data and tries again.
 
 ## What happens if something fails
 
@@ -72,7 +77,8 @@ SERIES_REFUSED: Nova stored 1997 of 2000 samples. Refused: 3 samples in 3 series
 | --- | --- |
 | `labels`, `too_long` | Leave out labels that you don't need. See below |
 | `metric_name` | `metric_name_escaping_scheme: underscores` in `global`. Prometheus then replaces all characters but letters, digits, and `_`, also dots |
-| `label_name`, `label_value` | A name or a value of a label is empty. Any other text, also with dots or line breaks, is stored |
+| `label_name` | The name of a label is empty. Any other text, also with dots or line breaks, is stored. A label with an empty value counts as missing, as in Prometheus, so `label_value` stays 0 |
+| `malformed` | Two labels of a series have the same name. Prometheus doesn't send that |
 | `series_limit` | Raise `max_series`, or the [other limits](OPERATIONS.md#configuration-file) on series. Often, one label has far too many values |
 | `histogram` | Nova can't store native histograms. Remove `send_native_histograms` |
 | `exemplar` | Nova can't store exemplars. Remove `send_exemplars` |
@@ -141,6 +147,6 @@ Nova counts on its own side, on the [status address](OPERATIONS.md#monitoring):
 | 400 | The request is malformed, or some series were refused | Drops what isn't stored |
 | 401, 403 | The password is wrong, or a web page sent the request | Drops it |
 | 413, 415 | It is too large, or not remote write 1.0 | Drops it |
-| 503 | It can't be stored now | Tries again |
+| 500, 503 | It can't be stored now | Tries again |
 
 [RFC 0017](rfcs/0017-receive-data-from-prometheus.md) explains why it works like this.

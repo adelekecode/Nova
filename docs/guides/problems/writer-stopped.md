@@ -9,7 +9,7 @@ with 503, so that a system that watches the server can restart it.
 
 ## Is data at risk?
 
-No. Everything that was confirmed is on disk. Writes that were on their way got an error or no answer, so send them
+No. Everything that was confirmed is in the log, and Nova reads it from there after the restart. Writes that were on their way got an error or no answer, so send them
 again. Writing the same point twice does no harm.
 
 ## What to do

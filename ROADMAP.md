@@ -296,7 +296,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Upgrade, downgrade, and rollback procedures ([the guide](docs/guides/upgrades.md))
 - [x] Storage migration tooling ([`nova-server migrate`](docs/guides/upgrades.md#bring-all-files-to-the-newest-format-optional))
 - [ ] Kubernetes manifests, Helm chart, and operator. There are [manifests and a small Helm
-  chart](deploy/kubernetes/README.md) that nobody has tried on a cluster yet, and no operator
+  chart](deploy/kubernetes/README.md) that a test follows on a small cluster, and no operator
 - [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has
   [a page](docs/guides/problems/README.md) that says what to do, and the guide to capacity is missing
 - [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of

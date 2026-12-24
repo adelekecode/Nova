@@ -11,7 +11,8 @@ time.
 ## Is data at risk?
 
 It depends on the reason in the line. If it names a file and bytes in it, or says `checksum mismatch`, **a part of that
-file is damaged**, and reads that need this part fail with `CORRUPT`. For every other reason, no.
+file is damaged**. Reads go on without its points, and queries [say what is missing](../../COMMANDS.md#queries). For every
+other reason, no.
 
 ## What to do
 

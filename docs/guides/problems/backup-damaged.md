@@ -6,7 +6,8 @@ problem: the newest backup lacks the points of 2 segments of the database, which
 ```
 
 Blocks of points were damaged in the database when the newest backup copied them. They are in the backup as they are,
-so that a failing disk never leaves you without any backup. Reads of their points fail with `CORRUPT`.
+so that a failing disk never leaves you without any backup. Reads go on without their points, and queries [say what is
+missing](../../COMMANDS.md#queries).
 
 Or segments of the database couldn't be read at all when the backup was made. The backup lacks their points, and has
 notes instead that say which series and times they held. Queries of a database restored from it say which points they
