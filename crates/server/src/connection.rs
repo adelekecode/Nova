@@ -2116,7 +2116,8 @@ mod tests {
         .unwrap();
         let answers = String::from_utf8(answers).unwrap();
         let answers: Vec<_> = answers.lines().collect();
-        let rest = "segments=0 bytes=0 returning_points=0 rollups=0 blocks_lost=0";
+        let rest = "segments=0 bytes=0 returning_points=0 rollups=0 blocks_lost=0 periods_removed=0 \
+                    periods_recalculated=0";
         assert_eq!(answers[1], format!("EXPLAIN series=1 points=1 {rest}"));
         assert_eq!(answers[2], format!("EXPLAIN series=1 points=2 {rest}"));
         assert!(answers[3].starts_with("ERR INVALID_RANGE "));
@@ -2249,24 +2250,76 @@ mod tests {
         assert_eq!((total.bytes(), user.bytes()), (0, 0));
     }
 
+    /// A connection that logs in as another user while it waits for the turn of its user, or has it, keeps nothing of
+    /// that user: neither bytes, nor the turn, nor its place in the queue for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_logs_in_again_keeps_nothing_of_the_old_user() {
+        let total = Unsent::new(1000);
+        let user = || {
+            let user = Arc::new(Unsent::new(usize::MAX));
+            user.set_limit(100);
+            user
+        };
+        let (old, new) = (user(), user());
+        let reservation = || {
+            let mut reservation = Reservation::new(&total);
+            reservation.set_user(Some(Arc::clone(&old)));
+            reservation
+        };
+        let (mut holder, mut waiter) = (reservation(), reservation());
+        assert!(holder.resize(60) && waiter.resize(30));
+        assert!(!waiter.resize(50) && !waiter.may_go_on());
+        assert!(!holder.resize(150));
+        holder.take_turn().await.unwrap();
+        assert!(holder.may_go_on(), "the holder has the user's turn");
+        let wait = time::timeout(Duration::from_millis(1), waiter.take_turn());
+        assert!(wait.await.is_err(), "the waiter is in the queue for it");
+        assert_eq!((old.bytes(), total.bytes()), (90, 200));
+
+        waiter.set_user(Some(Arc::clone(&new)));
+        assert_eq!((old.bytes(), new.bytes()), (60, 50));
+        assert!(waiter.may_go_on() && waiter.needed_turn().is_none());
+        assert!(holder.resize(0));
+        assert_eq!(old.bytes(), 0);
+        let turn = old.turn.try_acquire();
+        assert!(turn.is_ok(), "the waiter's place in the queue is gone");
+        drop(turn);
+
+        // One that has the turn gives it back.
+        assert!(!holder.resize(150));
+        holder.take_turn().await.unwrap();
+        holder.set_user(Some(Arc::clone(&new)));
+        assert!(old.turn.try_acquire().is_ok(), "the turn is given back");
+        assert_eq!(
+            (old.bytes(), new.bytes()),
+            (0, 200),
+            "both are the new user's"
+        );
+        drop((holder, waiter));
+        assert_eq!((old.bytes(), new.bytes(), total.bytes()), (0, 0, 0));
+    }
+
     /// Many users whose answers are larger than their share, while all clients have no room: at most one answer
     /// more than all clients may have is on its way, and each connection finishes. Each goes on as a connection does
-    /// that waits for room.
+    /// that waits for room. How many go on at once is up to chance, since the answers of those that wait for the turn of
+    /// their user take room as well.
     #[tokio::test(start_paused = true)]
     async fn turns_of_many_users_take_no_more_than_one_answer_of_all_clients() {
         const ANSWER: usize = 150;
         let total: &'static Unsent = Box::leak(Box::new(Unsent::new(1000)));
         let on_their_way = Arc::new(AtomicUsize::new(0));
         let most = Arc::new(AtomicUsize::new(0));
+        let fullest = Arc::new(AtomicUsize::new(0));
         let mut connections = JoinSet::new();
         for _ in 0..20 {
             let user = Arc::new(Unsent::new(usize::MAX));
             user.set_limit(100);
             for _ in 0..2 {
-                let (user, on_their_way, most) = (
+                let (user, on_their_way, most, fullest) = (
                     Arc::clone(&user),
                     Arc::clone(&on_their_way),
                     Arc::clone(&most),
+                    Arc::clone(&fullest),
                 );
                 connections.spawn(async move {
                     let mut reservation = Reservation::new(total);
@@ -2285,6 +2338,7 @@ mod tests {
                     }
                     let now = on_their_way.fetch_add(ANSWER, Ordering::SeqCst) + ANSWER;
                     most.fetch_max(now, Ordering::SeqCst);
+                    fullest.fetch_max(total.bytes(), Ordering::SeqCst);
                     // The client reads the answer.
                     time::sleep(Duration::from_millis(1)).await;
                     on_their_way.fetch_sub(ANSWER, Ordering::SeqCst);
@@ -2300,10 +2354,10 @@ mod tests {
         time::timeout(Duration::from_secs(600), all)
             .await
             .expect("all of them finish");
-        let most = most.load(Ordering::SeqCst);
-        // Connections that wait hold what had room for them, so fewer answers than fit can be on their way at the
-        // busiest moment. But never more than one too many, and never one user's answers after another's only.
-        assert!((3 * ANSWER..=1000 + ANSWER).contains(&most), "{most}");
+        let (most, fullest) = (most.load(Ordering::SeqCst), fullest.load(Ordering::SeqCst));
+        assert!(most <= 1000 + ANSWER, "{most} on their way");
+        // Otherwise, nothing was tested.
+        assert_eq!(fullest, 900, "there was room for one more");
         assert_eq!(total.bytes(), 0);
     }
 

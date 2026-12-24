@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use nova_types::{SeriesKey, is_stale_marker};
 
-use crate::{Runs, Selection, SourceError, TimeRange, aggregate::Summary};
+use crate::{Incomplete, Runs, Selection, SourceError, TimeRange, aggregate::Summary};
 
 /// A fixed view of stored data.
 ///
@@ -50,6 +50,13 @@ pub trait Source {
         Vec::new()
     }
 
+    /// Returns series that are selected and may have points in a range that can't be read at all, but that
+    /// [`Source::find_series`] doesn't find. If nothing says which series they are, one without labels stands for all
+    /// those of a metric. By default there are none.
+    fn lost_series(&self, _selection: &Selection, _range: TimeRange) -> Vec<Incomplete> {
+        Vec::new()
+    }
+
     /// Describes every chunk of a series that may hold points in a range, without reading them.
     ///
     /// Chunks are listed from oldest to newest by when they were written. They may overlap in time,
@@ -87,20 +94,18 @@ pub trait Source {
     /// interval and of repeated values, if the chunk stores them so. Aggregations read this way the chunks that overlap
     /// no other and have nothing hidden, and add up the runs without unpacking them.
     ///
-    /// By default, this reads the columns.
+    /// A source that stores no runs returns `self.read(chunk).map(Contents::Columns)`. This and
+    /// [`Source::recycle`] have no default, so that a source that wraps another can't leave them out by mistake and
+    /// make its queries take the slow way.
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`Source::read`].
-    fn read_runs(&self, chunk: &Self::Chunk) -> Result<Contents<'_>, SourceError> {
-        self.read(chunk).map(Contents::Columns)
-    }
+    fn read_runs(&self, chunk: &Self::Chunk) -> Result<Contents<'_>, SourceError>;
 
     /// Takes back the columns of a chunk that a query no longer needs, so that the next chunk can be read into
-    /// their memory. By default, they are dropped.
-    fn recycle(&self, columns: Columns<'_>) {
-        drop(columns);
-    }
+    /// their memory. A source that doesn't reuse them drops them.
+    fn recycle(&self, columns: Columns<'_>);
 }
 
 /// A chunk's points, from [`Source::read_runs`].

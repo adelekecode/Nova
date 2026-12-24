@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { get, type Database, type Metric } from "../lib/api.ts";
+import { plural } from "../lib/format.ts";
 import { useResource } from "../lib/hooks.ts";
+import { useModal } from "../ui/basics.tsx";
 import { Icon, type IconName } from "../ui/icons.tsx";
 import { PAGES } from "./shell.tsx";
 
@@ -18,11 +20,7 @@ type Props = {
 /** Goes anywhere by typing a few letters. */
 export function Palette(props: Props) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current;
-    if (props.isOpen && dialog && !dialog.open) dialog.showModal();
-    if (!props.isOpen) dialog?.close();
-  }, [props.isOpen]);
+  useModal(ref, props.isOpen);
   return (
     <dialog
       ref={ref}
@@ -154,7 +152,8 @@ function Search({ onClose, databases, current, openNew, toggleTheme }: Props) {
         ref={list}
         id="found"
         role="listbox"
-        className="max-h-[min(24rem,55vh)] overflow-y-auto p-1.5"
+        aria-label="Places to go"
+        className={`max-h-[min(24rem,55vh)] overflow-y-auto ${found.length ? "p-1.5" : ""}`}
       >
         {found.map((entry, at) => (
           <li
@@ -178,15 +177,17 @@ function Search({ onClose, databases, current, openNew, toggleTheme }: Props) {
             </span>
           </li>
         ))}
-        {!found.length && (
-          <li
-            role="status"
-            className="px-3 py-6 text-center text-sm text-muted"
-          >
-            Nothing is called that.
-          </li>
-        )}
       </ul>
+      <p
+        role="status"
+        className={
+          found.length ? "sr-only" : "px-3 py-7.5 text-center text-sm text-muted"
+        }
+      >
+        {!found.length
+          ? "Nothing is called that."
+          : words.length > 0 && plural(found.length, "place")}
+      </p>
     </>
   );
 }

@@ -5,10 +5,12 @@
 
 use std::{fs, path::Path};
 
+use serde::Serialize;
 use tracing::{error, info, warn};
 
-#[derive(Debug, PartialEq)]
-enum Place {
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Place {
     /// On a disk of its own, such as a volume.
     Volume,
     /// On the disk of a machine that isn't a container.
@@ -21,16 +23,20 @@ enum Place {
     Unknown,
 }
 
-/// Logs where the databases are, as loudly as they are in danger, and returns whether they are likely to stay. The
-/// console starts in any case.
-pub fn tell(folder: &Path, has_backups: bool) -> bool {
+/// Where the databases are.
+pub fn find(folder: &Path) -> Place {
     let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     // Docker and Podman leave these files, and in a container this is mostly the first process.
     let is_container = std::process::id() == 1
         || ["/.dockerenv", "/run/.containerenv"]
             .iter()
             .any(|file| Path::new(file).exists());
-    let place = place(&mounts, folder, is_container);
+    place(&mounts, folder, is_container)
+}
+
+/// Logs where the databases are, as loudly as they are in danger, and returns whether they are likely to stay. The
+/// console starts in any case.
+pub fn tell(place: Place, folder: &Path, has_backups: bool) -> bool {
     let folder = folder.display();
     let lost = match place {
         Place::Container => "are inside of the container, and the next deploy removes them",

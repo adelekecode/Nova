@@ -2,11 +2,13 @@
 
 use std::time::Duration;
 
-use nova_engine::{Engine, EngineLimits, MemoryLimits, Metrics};
+use nova_engine::{
+    Engine, EngineLimits, MemoryLimits, Metrics, Rollup, RollupFunctions, RollupOutput,
+};
 use nova_prometheus_api::{Context, Endpoint, Request};
 use nova_query::{Cancellation, Limits};
 use nova_storage::{Segment, Wal};
-use nova_types::{Point, SeriesKey};
+use nova_types::{Point, Retention, SeriesKey};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 
@@ -700,6 +702,85 @@ fn a_user_with_some_metrics_sees_a_database_of_those_only() {
                 !text.contains("other_") && !text.contains("\"s\""),
                 "{text}"
             );
+        }
+    }
+}
+
+/// A segment is gone with the copy of its index, so nobody knows which series it had.
+#[test]
+fn answers_say_that_series_may_be_missing() {
+    let nova = Nova::with_segments(4);
+    nova.write("mem", &[(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)]);
+    while nova.engine.disk_segment_count() == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    nova.write("cpu", &[(1, 1.0)]);
+    let Nova {
+        engine, directory, ..
+    } = nova;
+    drop(engine);
+    for file in std::fs::read_dir(directory.path().join("segments")).unwrap() {
+        let path = file.unwrap().path();
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        if matches!(extension, Some("seg" | "index")) {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let nova = Nova::open(directory, 4);
+
+    let ask = |query: &str| nova.ask("/api/v1/query", &[("query", query)]).unwrap();
+    // The same series twice is one warning.
+    let answer = ask("count_over_time(mem[10s]) / count_over_time(mem[10s])");
+    assert_eq!(answer["data"]["result"], json!([]), "{answer}");
+    let warnings = answer["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{answer}");
+    let named = warnings[0].as_str().unwrap();
+    assert!(named.starts_with("points of mem from "), "{named}");
+    let unnamed = "a segment can't be read, so series that only it has are missing, and nothing says which ones they are";
+    let answer = ask(r#"{__name__=~"m.*"}"#);
+    assert_eq!(answer["data"]["result"], json!([]), "{answer}");
+    assert_eq!(answer["warnings"], json!([unnamed]));
+}
+
+/// Only `QUERY` reads a rollup by its name. In `PromQL`, that finds nothing, as in Prometheus, and a warning says where
+/// the values are.
+#[test]
+fn the_name_of_a_rollup_leads_to_its_series() {
+    let nova = Nova::new();
+    nova.write("cpu", &[(1, 1.0)]);
+    let rollup = Rollup {
+        name: "cpu:1m".to_owned(),
+        selector: "cpu".parse().unwrap(),
+        width_ms: 60_000,
+        functions: RollupFunctions::MIN.with(RollupFunctions::MAX),
+        retention: Retention::FOREVER,
+        output: RollupOutput::Named,
+    };
+    nova.engine.set_rollup(rollup).unwrap();
+    let warning = "cpu:1m is a rollup, which PromQL can't read by its name. Its values are in cpu:1m:min, cpu:1m:max";
+    for (path, times) in [
+        ("/api/v1/query", &[][..]),
+        (
+            "/api/v1/query_range",
+            &[
+                ("start", "1700000000"),
+                ("end", "1700000100"),
+                ("step", "50"),
+            ],
+        ),
+    ] {
+        let ask = |query: &str| {
+            let parameters = [&[("query", query)], times].concat();
+            nova.ask(path, &parameters).unwrap()
+        };
+        // The result is as in Prometheus, and the same name twice is one warning.
+        for query in ["cpu:1m", "max(cpu:1m) + sum(cpu:1m)"] {
+            let answer = ask(query);
+            assert_eq!(answer["data"]["result"], json!([]), "{query}");
+            assert_eq!(answer["warnings"], json!([warning]), "{query}");
+        }
+        for other in ["cpu", "cpu:1m:max", "cpu:2m", r#"{__name__=~"cpu.*"}"#] {
+            assert!(ask(other).get("warnings").is_none(), "{other}");
         }
     }
 }

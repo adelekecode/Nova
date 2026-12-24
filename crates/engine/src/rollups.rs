@@ -983,6 +983,33 @@ impl ValuesToDelete {
         self.rules.len()
     }
 
+    /// Returns how many periods would lose their values, because the deletion covers them whole, and how many would be
+    /// calculated again from the points that are left in them, counted once for each rollup. Only periods between the
+    /// earliest and the latest point that the database has, in `span`, count, but not all of them need to have values,
+    /// so these are the most there can be.
+    pub fn periods(&self, span: Option<(i64, i64)>) -> (u64, u64) {
+        let Some((oldest, newest)) = span else {
+            return (0, 0);
+        };
+        let (mut removed, mut again) = (0, 0);
+        for (rule, values) in self.rules.iter().zip(self.to_stored()) {
+            let first = values.start.max(rule.period(oldest));
+            let last = values.end.min(rule.period(newest));
+            if first > last {
+                continue;
+            }
+            let width = i128::from(rule.rollup.width_ms);
+            let count = (i128::from(last) - i128::from(first)) / width + 1;
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            // A period that is left out at either end lies in the deletion whole. Two are never the same one.
+            let partial = u64::from(values.recalculate_first && first == values.start)
+                + u64::from(values.recalculate_last && last == values.end);
+            removed += count - partial;
+            again += partial;
+        }
+        (removed, again)
+    }
+
     /// Returns what the file of deletions holds for them.
     pub fn to_stored(&self) -> Vec<DeletedValues> {
         let (start, end) = self.range;

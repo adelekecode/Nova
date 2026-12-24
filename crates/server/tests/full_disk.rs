@@ -17,6 +17,8 @@ use std::{
 use support::ServerProcess;
 
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Once writes go on, what has expired can wait for the next time that Nova looks for it, which is once a minute.
+const NEXT_ROUND: Duration = Duration::from_secs(60);
 const SEGMENT_POINTS: usize = 20_000;
 const POINTS: usize = 20 * SEGMENT_POINTS;
 const BATCH_POINTS: usize = 500;
@@ -64,6 +66,19 @@ fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
         assert!(started.elapsed() < PATIENCE, "waited for: {what}");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Returns the names and sizes of everything in a directory.
+fn sizes(directory: &Path) -> Vec<(String, u64)> {
+    let entries = fs::read_dir(directory).unwrap().map(Result::unwrap);
+    let mut found: Vec<_> = entries
+        .map(|entry| {
+            let bytes = entry.metadata().map_or(0, |metadata| metadata.len());
+            (entry.file_name().to_string_lossy().into_owned(), bytes)
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// Returns the size of all segment files.
@@ -271,9 +286,20 @@ fn recovers_once_data_expires(disk: &Path, filled: Filled) {
             segment_bytes(&directory) < stored / 10
         });
     } else {
-        wait_until("the last segment", || {
-            files(&directory.join("segments"), "seg") == 1
-        });
+        let started = Instant::now();
+        while files(&directory.join("segments"), "seg") != 1 {
+            if started.elapsed() >= NEXT_ROUND + PATIENCE {
+                let points = client.send(&count);
+                let found = [&directory, &directory.join("segments")].map(|place| sizes(place));
+                server.kill();
+                let (_, output) = server.wait_for_exit();
+                panic!(
+                    "waited for the last segment, and found {found:?}\nwith the points: {points}\nwhat the server \
+                     wrote:\n{output}"
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
     server.kill();
 }

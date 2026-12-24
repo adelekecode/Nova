@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { API_URL, call, get, messageOf, type Key } from "../lib/api.ts";
 import { ago } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
+import { say } from "../lib/say.ts";
 import { newKeys, useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -321,6 +322,7 @@ function DeleteKey({
     setBusy(true);
     try {
       await call("DELETE", `/databases/${id}/keys/${given.id}`);
+      say(`${given.name} is deleted`);
       onDone();
     } catch (error) {
       setError(error);

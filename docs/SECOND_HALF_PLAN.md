@@ -109,7 +109,7 @@ an RFC and several pull requests.
 | [N-31](#n-31-check-and-repair-segments) | Check and repair segments (**done**) | 1 | Medium | |
 | [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**partly done**) | 5 | Medium | |
 | [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**done**) | 3 | Large | N-14, N-31 |
-| [N-34](#n-34-faster-reads) | Faster reads (**compression-aware scans done**) | 4 | Medium | N-33 |
+| [N-34](#n-34-faster-reads) | Faster reads (**compression-aware scans, low-copy decoding and wide loops done; mapped files measured, positioned reads chosen**) | 4 | Medium | N-33 |
 | [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
 | [N-37](#n-37-protocol-versions) | Protocol versions (**built**; its jobs in CI wait for the first release) | 2 | Medium | N-17, N-27 |
@@ -916,16 +916,17 @@ workflow.
 
 ### N-40: Guides for operators and users
 
-**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Nine
-[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, backups, capacity, two servers that
-take over from each other, and Redis clients, and CI follows all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. Each problem that
+**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Ten
+[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, backups, capacity, upgrades, two
+servers that take over from each other, and Redis clients, and CI follows all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. The jobs `service` and
+`service-replication` install Nova as a service of systemd on Linux, alone and as a primary, a replica, and a witness. Each problem that
 `/status` can show names [its page](guides/problems/README.md), and a test fails if one has none. **Missing:**
 
-- A guide about upgrades, once they are built
 - Measurements for the [guide to capacity](guides/capacity.md), where it marks a number as to be measured: the memory of
   a million series and of the segments' indexes, the log's bytes for each point, and slow disks with `group`
-- Running Nova as a service with systemd, which has to be tried on Linux
-- Following the pages about problems. Only those about a full disk were tried with a real one
+- Pages about problems for a replica that can't follow, and for damage that a read finds. The pages about a damaged
+  log, a certificate, too many series, and unusable segments are followed in CI with the real problem; those about a
+  full disk and a failed backup were tried with a real one
 
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
 

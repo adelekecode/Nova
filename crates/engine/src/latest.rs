@@ -34,8 +34,7 @@ pub struct Latest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LatestRead<T> {
     pub latest: T,
-    /// Points that the query couldn't read, as [`QueryResult::incomplete`](nova_query::QueryResult) says. Empty if no
-    /// query was needed.
+    /// Points that can't be read, as [`QueryResult::incomplete`](nova_query::QueryResult) says.
     pub incomplete: Vec<Incomplete>,
     /// How many points the query read, or 0 if none was needed.
     pub points_scanned: u64,
@@ -129,9 +128,23 @@ impl Engine {
         let look = Look::new(&memory, &cutoffs, &deletions);
         let mut latest = Vec::with_capacity(keys.len());
         let mut unsure = Vec::new();
+        let mut missing = Vec::new();
         for (position, key) in keys.iter().enumerate() {
             let key = key.borrow();
             let newest = memory.index.id(key).map(|id| (id, look.newest(key, id)));
+            // The query for the others says itself what it lacks.
+            let is_unsure = matches!(newest, Some((_, Newest::Unsure)));
+            if !is_unsure && !memory.lost().is_empty() {
+                let mut start = cutoffs.of(key);
+                // Earlier points than the newest one don't matter. Another one at the same time might.
+                if let Some((_, Newest::Point(point))) = &newest {
+                    start = start.max(point.timestamp);
+                }
+                let end = cutoffs.last_visible(key);
+                if start <= end {
+                    missing.extend(memory.lost().of_series(key, start, end));
+                }
+            }
             latest.push(match newest {
                 Some((_, Newest::Point(point))) => Some(point),
                 None | Some((_, Newest::Nothing)) => None,
@@ -144,7 +157,7 @@ impl Engine {
         if unsure.is_empty() {
             return Ok(LatestRead {
                 latest,
-                incomplete: Vec::new(),
+                incomplete: missing,
                 points_scanned: 0,
             });
         }
@@ -178,9 +191,16 @@ impl Engine {
                 latest[positions[position].1] = series.points.into_iter().next_back();
             }
         }
+        missing.extend(result.incomplete.into_iter().filter(|gap| {
+            let found = positions.binary_search_by(|(key, _)| key.as_ref().cmp(&gap.series));
+            let point = found
+                .ok()
+                .and_then(|found| latest[positions[found].1].as_ref());
+            point.is_none_or(|point| point.timestamp <= gap.range.end())
+        }));
         Ok(LatestRead {
             latest,
-            incomplete: result.incomplete,
+            incomplete: missing,
             points_scanned: result.explain.points_scanned,
         })
     }

@@ -18,7 +18,7 @@ use tokio::{sync::watch, task::JoinSet, time};
 
 use crate::{
     client::Server,
-    dataset::{Dataset, Generator, Order, Written},
+    dataset::{self, Dataset, Generator, Order, Random, Written},
     local_server::ProcessUsage,
     raw::{Command, Connection, MRANGE_LABEL, MRANGE_SERIES, RANGE_POINTS},
     report::{LongestWaits, Measurement, Phase, Phases, ScenarioResult, ServerMemory},
@@ -83,6 +83,9 @@ pub struct Workload {
     pub burst: u32,
     /// Clients that read while the others write.
     pub readers: usize,
+    /// Clients that read older points while the others write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_reads: Option<DiskReads>,
     /// What each request does.
     #[serde(default)]
     pub command: Command,
@@ -93,6 +96,19 @@ pub struct Workload {
 
 const fn one() -> usize {
     1
+}
+
+/// Clients that read points of data written before, such as by an earlier run, so that they come from the disk. Each
+/// read is of a random series at a random time.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DiskReads {
+    pub readers: usize,
+    /// The data that was written.
+    pub dataset: Dataset,
+    /// How many clients wrote it.
+    pub clients: usize,
+    /// How far after the first point every series of it has points, in milliseconds.
+    pub span_ms: i64,
 }
 
 impl Workload {
@@ -113,6 +129,7 @@ impl Default for Workload {
             rate: None,
             burst: 1,
             readers: 0,
+            disk_reads: None,
             command: Command::Write,
             pipeline: 1,
         }
@@ -196,6 +213,11 @@ impl Reads {
             total.points += client.points;
         }
         Ok(total)
+    }
+
+    /// What the reads took, or the error if there was none.
+    fn measure(self, duration: Duration, error: &'static str) -> anyhow::Result<Measurement> {
+        Measurement::new(duration, self.latencies.len(), self.points, self.latencies).context(error)
     }
 }
 
@@ -291,10 +313,12 @@ pub async fn run(
         let span = dataset.read_span();
         reads.spawn(read(client, span, acknowledged.clone(), window));
     }
+    let from_disk = start_disk_reads(shards, scenario.workload.disk_reads, seed, window).await?;
 
     let total = Writes::join(writes).await?;
     let total_flood = Flooding::join(floods).await?;
     let total_reads = Reads::join(reads).await?;
+    let total_disk_reads = Reads::join(from_disk).await?;
 
     let flood_points = total_flood.created - total_flood.deleted;
     let phases = (!scenario.flood.is_none()).then(|| {
@@ -317,14 +341,11 @@ pub async fn run(
         .context("no request was measured")?,
         unsent_requests: total.unsent,
         reads: (scenario.workload.readers > 0)
+            .then(|| total_reads.measure(scenario.duration, "no read was measured"))
+            .transpose()?,
+        disk_reads: (scenario.workload.disk_reads.is_some())
             .then(|| {
-                Measurement::new(
-                    scenario.duration,
-                    total_reads.latencies.len(),
-                    total_reads.points,
-                    total_reads.latencies,
-                )
-                .context("no read was measured")
+                total_disk_reads.measure(scenario.duration, "no read from the disk was measured")
             })
             .transpose()?,
         server_usage: None,
@@ -978,6 +999,70 @@ async fn read(
     }
 }
 
+/// Starts the clients that read older points, if there are any.
+async fn start_disk_reads(
+    shards: &[Server],
+    reads: Option<DiskReads>,
+    seed: u64,
+    window: Window,
+) -> anyhow::Result<JoinSet<anyhow::Result<Reads>>> {
+    let mut from_disk = JoinSet::new();
+    let Some(reads) = reads else {
+        return Ok(from_disk);
+    };
+    let keys: std::sync::Arc<[SeriesKey]> = (0..reads.clients)
+        .flat_map(|client| {
+            let generator = Generator::new(reads.dataset, Order::default(), 0, client);
+            (0..reads.dataset.series_count())
+                .map(move |series| generator.key(series).clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (number, client) in connect(shards, reads.readers)
+        .await?
+        .into_iter()
+        .enumerate()
+    {
+        let random = Random(seed.wrapping_add(number as u64));
+        from_disk.spawn(read_disk(client, keys.clone(), reads, random, window));
+    }
+    Ok(from_disk)
+}
+
+/// Reads older points of a random series at a random time, again and again.
+async fn read_disk(
+    client: Client,
+    keys: std::sync::Arc<[SeriesKey]>,
+    reads: DiskReads,
+    mut random: Random,
+    window: Window,
+) -> anyhow::Result<Reads> {
+    let span = reads.dataset.read_span();
+    let starts =
+        u64::try_from(reads.span_ms - span).context("--disk-span-ms is shorter than one read")?;
+    ensure!(
+        starts > 0 && !keys.is_empty(),
+        "nothing to read from the disk"
+    );
+    let mut result = Reads::default();
+    loop {
+        let index = usize::try_from(random.next() % keys.len() as u64)?;
+        let start = dataset::START + i64::try_from(random.next() % starts)?;
+        let sent = Instant::now();
+        let response = client.range(&keys[index], start..=start + span).await;
+        let received = Instant::now();
+        let points = response.context("a read from the disk failed")?.len();
+        if received >= window.until {
+            return Ok(result);
+        }
+        if received >= window.from {
+            result.latencies.push(received - sent);
+            result.points += points;
+            result.timed.push((sent, received - sent, points));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime};
@@ -988,7 +1073,8 @@ mod tests {
         time::sleep,
     };
 
-    use super::{FloodMode, Scenario, Workload, run, send_offset};
+    use super::{DiskReads, FloodMode, Scenario, Workload, run, send_offset};
+    use crate::dataset::Dataset;
     use crate::{
         client::Server,
         raw::{Command, RANGE_POINTS},
@@ -996,10 +1082,16 @@ mod tests {
 
     /// Accepts any number of connections, and answers `PING`, `HELLO`, writes, and `RANGE` at once.
     async fn quick_server() -> Server {
+        answering(format!("POINTS {RANGE_POINTS} 1 2\n")).await
+    }
+
+    /// Does the same, and answers `RANGE` with this.
+    async fn answering(range: String) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let range = range.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let mut requests = BufReader::new(reader).lines();
@@ -1007,7 +1099,7 @@ mod tests {
                         let answer = match request.split(' ').next() {
                             Some("PING") => "PONG\n".to_owned(),
                             Some("HELLO") => "ERR UNKNOWN_COMMAND x\n".to_owned(),
-                            Some("RANGE") => format!("POINTS {RANGE_POINTS} 1 2\n"),
+                            Some("RANGE") => range.clone(),
                             _ => "OK\n".to_owned(),
                         };
                         if writer.write_all(answer.as_bytes()).await.is_err() {
@@ -1132,6 +1224,28 @@ mod tests {
         assert!(totals.requests >= 10, "{result:?}");
         assert_eq!(totals.requests % 10, 0, "{result:?}");
         assert_eq!(totals.points, totals.requests, "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn older_points_are_read_while_the_others_write() {
+        let scenario = Scenario {
+            duration: Duration::from_millis(200),
+            workload: Workload {
+                disk_reads: Some(DiskReads {
+                    readers: 2,
+                    dataset: Dataset::Financial,
+                    clients: 16,
+                    span_ms: 200_000_000,
+                }),
+                ..Workload::default()
+            },
+            ..scenario()
+        };
+        let server = answering("POINTS 1 1700000000001 2\n".to_owned()).await;
+        let (result, _) = run(&[server], scenario, None).await.unwrap();
+        assert!(result.reads.is_none(), "{result:?}");
+        let reads = result.disk_reads.expect("reads from the disk");
+        assert!(reads.requests > 0, "{reads:?}");
     }
 
     #[tokio::test]
