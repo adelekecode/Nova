@@ -53,6 +53,12 @@ impl TestServer {
         });
         client
     }
+
+    /// Does what the server does first when it stops.
+    pub fn stop(&self) {
+        let _ = self.shutdown.send(true);
+        self.services.changes.stop();
+    }
 }
 
 /// Returns the next line that the server sends.

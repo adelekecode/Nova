@@ -462,7 +462,7 @@ fast they do:
 | `nova_connections_evicted_total` with `limit="max_connections"` | There are as many connections as there may be, and new ones only fit because others were idle for `client_idle_timeout_ms` |
 | `nova_connections_evicted_total` with `limit="before_login"` | Many connections don't log in: a program without a password, or somebody who tries to take all places |
 | `nova_queries_running` of `nova_max_concurrent_queries` | How close queries are to [the most that run at once](#queries-at-once), which is less while memory is short. `nova_query_wait_seconds` tells how long others wait |
-| `nova_waiting_query_bytes` of `nova_waiting_query_limit_bytes` | How much memory the requests take whose queries wait for others. Past the limit, `nova_waiting_queries_refused_total` grows and queries get `MEMORY_LIMIT`. Send fewer at once, or shorter ones |
+| `nova_waiting_query_bytes` of `nova_waiting_query_limit_bytes` | How much memory the requests take whose queries, deletions, or changes of rules wait for others. Past the limit, `nova_waiting_queries_refused_total` grows and they get `MEMORY_LIMIT`. Send fewer at once, or shorter ones |
 | `nova_waiting_bytes` of `nova_max_waiting_bytes` | How much clients still have to read. The limit is [a sixteenth of the memory](#queries-at-once), at most 128 MiB, and less while memory is short |
 | `nova_answers_without_room_total` | Answers wait for other clients, so queries take longer. Clients read too slowly, or ask for too much at once |
 | `nova_answers_refused_total` | Answers waited for as long as `client_idle_timeout_ms`, or less while memory is short, and were given up: the query got `MEMORY_LIMIT`, or the connection was closed |
@@ -1046,7 +1046,8 @@ set. This is the memory of the machine, or of its container or service if that h
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
   points and the series that recent requests named. That is 128 MiB from 2 GiB on.
 - What clients asked for in queries that [wait for others](#queries-at-once) can use a third of what answers can, which
-  is a forty-eighth of the memory, and 42 MiB from 2 GiB on. A query that doesn't fit is refused with `MEMORY_LIMIT`. One
+  is a forty-eighth of the memory, and 42 MiB from 2 GiB on. Deletions and changes of rules for retention and rollups
+  that wait count there too: two of each run at once. A command that doesn't fit is refused with `MEMORY_LIMIT`. One
   alone always fits.
 - Requests of more than 8 KiB that arrive over other connections than HTTP can use as much again, until they are
   complete. Each reserves 64 KiB first, for which there is half of that memory, so about 336 fit at once with 42 MiB. One

@@ -1250,7 +1250,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             Ok(timeseries::Prepared::Rule(command)) => {
                 self.input.settle();
                 self.finish_writes().await;
-                let answered = rollups::execute_rule(command, &self.services.engine).await;
+                let answered = rollups::execute_rule(command, self.services).await;
                 let answered = answered.map(|answer| (answer, None));
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);

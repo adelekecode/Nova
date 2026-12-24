@@ -360,6 +360,8 @@ doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
   point, but not the `LABELS` and `RETENTION` that come with it.
 - If the answer is `IO`, nothing is deleted. In rare cases, the deletion takes effect after all when the server starts
   the next time. Send it again if the points should be gone, or restart the server and look at them if they shouldn't.
+- Two deletions run at once, for all clients together, and the others wait for their turn, however long that takes. If
+  the server stops meanwhile, they get `IO` and nothing is deleted.
 - At most 10,000 deletions can wait to be carried out, 1,000 of them with `MATCHING`. Further ones are refused with
   `DELETION_LIMIT`. One deletion of a long range is faster than many of single points, because each waits for the disk.
 
@@ -790,7 +792,8 @@ Reads have [limits of their own](OPERATIONS.md#configuration-file). `RANGE` has 
 of an answer counts toward `max_query_memory_bytes` together with the result. An answer that waits for its client counts
 toward the memory for such answers, and if those of other clients leave no room for it, it is refused with
 `MEMORY_LIMIT`. Try it again later then. The same goes for a read that has to wait for others while those that wait
-already leave no room for what it asks for.
+already leave no room for what it asks for, and for the commands that set or remove [rules](#retention) and that delete
+points.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
@@ -855,7 +858,7 @@ identifier that a client can match on without parsing the human-readable message
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
 | `TOO_MANY_REPLICAS` | The primary has 8 replicas already |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
-| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read, or queries that wait for others, leave no room; try again later then |
+| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read, or queries and administrative commands that wait for others, leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |

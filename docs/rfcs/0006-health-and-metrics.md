@@ -87,9 +87,9 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_request_buffer_bytes` | gauge | Memory that is reserved for requests that have only partly arrived, and for those that wait to be stored, except over HTTP |
 | `nova_request_buffer_limit_bytes` | gauge | How much that may be now. A connection that needs more waits |
 | `nova_request_buffers_closed_total` | counter | Connections that were closed because a request took too long to arrive, or answers too long to be taken, while others waited for the memory of the requests |
-| `nova_waiting_query_bytes` | gauge | Memory for what clients asked for in queries that wait for others, except over HTTP |
+| `nova_waiting_query_bytes` | gauge | Memory for what clients asked for in queries and administrative commands that wait for others, except over HTTP |
 | `nova_waiting_query_limit_bytes` | gauge | How much that may be now |
-| `nova_waiting_queries_refused_total` | counter | Queries that were refused because those that waited left no room |
+| `nova_waiting_queries_refused_total` | counter | Queries and administrative commands that were refused because those that waited left no room |
 | `nova_query_points_scanned_total` | counter | Points that successful queries read |
 | `nova_points_written_total` | counter | Points that were stored and acknowledged |
 | `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `fast` |
