@@ -90,11 +90,21 @@ how many at most, or `-` if that isn't known. It lists at most 100 of them:
 SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 60000 120000 -
 ```
 
+**A metric without labels there can stand for series that Nova doesn't know.** If a segment is damaged so badly that
+nothing says which series it had, any answer about a metric may lack some of them. Usually nothing says when its points
+were either, so every query of points says so, whatever its range, until the segment can be read again. After a backup
+that lacks such a segment was restored, the notes in it can name the time. Then only queries of that time say so. For a
+query of `cpu.usage{region="oslo"}`:
+
+```text
+SERIES 0 INCOMPLETE 1 cpu.usage -9223372036854775808 9223372036854775807 -
+```
+
 A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
-`nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into the
-error `INCOMPLETE`. `RANGE`, and commands of Redis such as `TS.RANGE`, have no place to say this, and come without the
-points that can't be read. With `AGGREGATION`, `TS.RANGE` and `TS.MRANGE` also leave out each bucket that lacks some of
-them, rather than answer a sum that is too small.
+`nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into
+the error `INCOMPLETE`, also those of the following commands. `RANGE`, and commands of Redis such as `TS.RANGE`, have
+no other way to say this, and come without the points that can't be read. With `AGGREGATION`, `TS.RANGE` and
+`TS.MRANGE` also leave out each bucket that lacks some of them, rather than answer a sum that is too small.
 
 A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
@@ -359,7 +369,7 @@ With `EXPLAIN` in front, `DELETE`, `RETENTION SET` and `RETENTION REMOVE` only c
 
 ```text
 EXPLAIN DELETE MATCHING cpu.usage{env="test"} ALL
-EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=0 blocks_lost=0
+EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=1 blocks_lost=0 periods_removed=1440 periods_recalculated=2
 ```
 
 | Field | Meaning |
@@ -370,10 +380,15 @@ EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups
 | `returning_points` | For a rule that keeps points for longer: how many that have expired could be read again |
 | `rollups` | How many [rollups](#rollups) would lose values too, or have some calculated again |
 | `blocks_lost` | How many damaged parts of files can't be read. Their points aren't counted |
+| `periods_removed` | How many periods of these rollups the deletion covers whole, so that their values go. Each counts once for each rollup, whatever the number of series |
+| `periods_recalculated` | How many it covers in part, whose values are calculated again from the points that are left. At most two for each rollup |
 
 - It needs the same right as the command, `admin`, and changes nothing. It also works on a replica.
 - The points are counted by a query, which has the same [limits](OPERATIONS.md#configuration-file). One that would need
   more is refused, rather than answered in part.
+- **Periods are counted without reading points,** from the times alone, between the earliest and the latest point of the
+  database. Some may have no values, so they are the most that can change. A deletion that `DELETE` would refuse with
+  `ROLLUP_FROZEN`, because a period would have to be calculated again whose points have expired, is refused here too.
 - **It shows the points of this moment.** Those that arrive before you send the command itself are removed as well. For a
   rule, it doesn't count what expires later.
 
@@ -756,10 +771,10 @@ file in the `segments` directory and deletes the log. Reads use both. Small
 files are merged into larger ones in the background. That needs free space for the merged file, which
 can be as large as 4 GiB. A log also ends once it has 1 GiB, even if its points take less than 64 MiB in memory.
 
-Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process can take about
-20% more, and queries need memory too. On Linux, Nova
-[lowers it by itself](OPERATIONS.md#queries-at-once) if the machine or container has less than 8 GiB. **Elsewhere, set a lower
-limit yourself**, or the system can end Nova when many series or points arrive. Writes that reach the limit
+Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process takes
+more, also for queries, so [plan for twice the limit](guides/capacity.md#memory). On Linux, Nova
+[lowers it by itself](OPERATIONS.md#queries-at-once) if the machine or container has less than 8 GiB. **Elsewhere, set a
+lower limit yourself**, or the system can end Nova when many series or points arrive. Writes that reach the limit
 wait for points to move to disk. Nova keeps an index of every file in memory, with all of its series. If series
 and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
 Writes are refused with `MEMORY_LIMIT` if the disk is failing, or if series and indexes fill the memory although

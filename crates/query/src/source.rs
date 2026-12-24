@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use nova_types::{SeriesKey, is_stale_marker};
 
-use crate::{Runs, Selection, SourceError, TimeRange, aggregate::Summary};
+use crate::{Incomplete, Runs, Selection, SourceError, TimeRange, aggregate::Summary};
 
 /// A fixed view of stored data.
 ///
@@ -47,6 +47,13 @@ pub trait Source {
     /// The result lists them as [`Incomplete`](crate::Incomplete). A chunk that can't be read is
     /// [`SourceError::lost`](crate::SourceError::lost) instead.
     fn missing(&self, _series: &Self::Series, _range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
+        Vec::new()
+    }
+
+    /// Returns series that are selected and may have points in a range that can't be read at all, but that
+    /// [`Source::find_series`] doesn't find. If nothing says which series they are, one without labels stands for all
+    /// those of a metric. By default there are none.
+    fn lost_series(&self, _selection: &Selection, _range: TimeRange) -> Vec<Incomplete> {
         Vec::new()
     }
 

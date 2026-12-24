@@ -72,14 +72,12 @@ impl Session<'_> {
         };
         // Both at once. Otherwise, many clients could have half of what they need, and wait for each other.
         let memory = &self.http.memory.bodies;
-        let in_use = &self.services.monitor.metrics.http_body_bytes;
+        let reserved = &self.services.monitor.metrics.http_body_bytes;
         let pressure = &self.services.monitor.pressure;
         let mut for_both = memory
-            .reserve(compressed_size + expanded_size, wait, pressure)
+            .reserve(compressed_size + expanded_size, wait, pressure, reserved)
             .await?;
         let for_compressed = for_both.split_off(expanded_size);
-        let _counted = in_use.enter_many(expanded_size as u64);
-        let counted_compressed = in_use.enter_many(compressed_size as u64);
         let too_long = || {
             refuse_body(Malformed(
                 "it is longer than it can be with the size that it announces",
@@ -101,7 +99,6 @@ impl Session<'_> {
                 .await
                 .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
         };
-        drop(counted_compressed);
         let request = request.map_err(refuse_body)?;
 
         let mut samples = Unstored::new(&request);

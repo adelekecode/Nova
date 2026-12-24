@@ -11,7 +11,7 @@ use std::{
 };
 
 use nova_query::{Execution, QueryError, SeriesPoints, TimeRange};
-use nova_types::{NameKind, Point, SeriesId, SeriesKey};
+use nova_types::{MetricName, NameKind, Point, SeriesId, SeriesKey};
 
 use crate::{
     Engine, Shared,
@@ -64,6 +64,7 @@ pub struct Reading<'a> {
 pub struct Snapshot<'a> {
     view: View,
     sets: Vec<Set>,
+    lacks_series: bool,
     shared: &'a Shared,
 }
 
@@ -130,14 +131,34 @@ impl Engine {
                 gathered.add_to_all(id, &key)?;
             }
         }
-        let (view, sets) = gathered.keep(&memory, execution)?;
+        let cutoffs = gathered.cutoffs.clone();
+        let (mut view, sets) = gathered.keep(&memory, execution)?;
         drop(memory);
+        let mut lacks_series = false;
+        for Reading { filter, range } in readings {
+            let mut metrics = filter.hints.iter().filter_map(|hint| match hint {
+                Hint::Metrics(names) => Some(names),
+                Hint::Label(..) | Hint::MetricNames(_) => None,
+            });
+            let Some(names) = metrics.next() else {
+                lacks_series |= view.lacks_series(*range);
+                continue;
+            };
+            // Nothing was ever stored under a name that isn't valid.
+            for metric in names.iter().filter_map(|name| MetricName::new(*name).ok()) {
+                view.note_unknown_series(&metric, *range, Some(&cutoffs));
+            }
+        }
+        for missing in view.take_lost() {
+            execution.add_incomplete(&missing)?;
+        }
         let sets = sets.into_iter().zip(readings);
         Ok(Snapshot {
             view,
             sets: sets
                 .map(|(series, reading)| Set::new(series, reading.range))
                 .collect(),
+            lacks_series,
             shared: &self.shared,
         })
     }
@@ -378,6 +399,13 @@ impl Snapshot<'_> {
     #[must_use]
     pub fn series(&self, set: usize) -> &[Arc<SeriesKey>] {
         &self.sets[set].keys
+    }
+
+    /// Returns whether series may be missing that nobody knows, because segments that had them can't be read. Where the
+    /// metric is known, [`Execution::incomplete`] names it instead.
+    #[must_use]
+    pub const fn lacks_series(&self) -> bool {
+        self.lacks_series
     }
 
     /// Returns something that reads points, and keeps files open for that. It leaves out blocks that can't be read,

@@ -80,6 +80,11 @@ The part from `INCOMPLETE` on is only there if points that the answer needs can'
 the first and the last time in which points are missing, and how many at most, or `-` if that isn't known. Clients that
 were written before it refuse such an answer as malformed.
 
+If neither a segment nor the copy of its index can be read, nobody knows which series it had. A query by metric then lists
+the metric without labels, for all series that it may lack, and a query of a series that doesn't exist lists that series.
+Redis doesn't start with a damaged file, so it never has such answers. Nova starts, so that a damaged file doesn't stop
+writes and the reads of everything else, and therefore has to say what an answer may lack.
+
 ## Reading at one moment
 
 A query takes a view of the data while it holds the lock on memory, and then reads the view without any

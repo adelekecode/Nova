@@ -9,7 +9,7 @@ use std::{
 
 use nova_index::Matcher;
 use nova_storage::{Segment, StoredRule, StoredRules, load_rules};
-use nova_types::{MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
+use nova_types::{LabelSet, MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
 
 use crate::{
     AppliedLimit, EngineError,
@@ -379,6 +379,15 @@ impl Cutoffs {
     /// rules nor the clock were changed in between.
     pub fn confirm(&self, earlier: &Self) -> bool {
         Arc::ptr_eq(&self.rules, &earlier.rules) && self.now >= earlier.now
+    }
+
+    /// Returns a timestamp before which all points of a metric have expired, whatever the labels of their series are, or
+    /// `i64::MIN` if that depends on the series.
+    pub fn of_all(&self, metric: &MetricName) -> i64 {
+        if self.rules.has_conditions(metric) || self.rules.descriptions.len() > 0 {
+            return i64::MIN;
+        }
+        self.of(&SeriesKey::new(metric.clone(), LabelSet::default()))
     }
 
     /// Returns a timestamp from which no point of any series has expired. Nothing from then on is ever removed.

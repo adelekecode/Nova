@@ -916,17 +916,17 @@ workflow.
 
 ### N-40: Guides for operators and users
 
-**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Seven
-[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, capacity, and Redis clients, and CI
-follows all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. Each problem that
+**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Ten
+[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, backups, capacity, upgrades, two
+servers that take over from each other, and Redis clients, and CI follows all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. The jobs `service` and
+`service-replication` install Nova as a service of systemd on Linux, alone and as a primary, a replica, and a witness. Each problem that
 `/status` can show names [its page](guides/problems/README.md), and a test fails if one has none. **Missing:**
 
-- Guides about backups and upgrades, once these are built
 - Measurements for the [guide to capacity](guides/capacity.md), where it marks a number as to be measured: the memory of
-  a million series and of the segments' indexes, the log's bytes for each point, and slow disks with `always` and
-  `group`
-- Running Nova as a service with systemd, which has to be tried on Linux
-- Following the pages about problems. Only those about a full disk were tried with a real one
+  a million series and of the segments' indexes, the log's bytes for each point, and slow disks with `group`
+- Pages about problems for a replica that can't follow, and for damage that a read finds. The pages about a damaged
+  log, a certificate, too many series, and unusable segments are followed in CI with the real problem; those about a
+  full disk and a failed backup were tried with a real one
 
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
 

@@ -10,7 +10,7 @@ use std::{
 use nova_compression::CodecError;
 use nova_storage::{
     BlockFault, CheckedSegment, DeletedPoints, OpenFiles, RepairedSegment, Segment, SegmentStore,
-    StorageError, check_segments, live_segments, repair_segments, segment_number,
+    StorageError, check_segments, live_segments, migrate_segment, repair_segments, segment_number,
 };
 use nova_types::{Point, SeriesKey};
 use proptest::{prelude::*, sample::Index};
@@ -370,6 +370,26 @@ fn what_was_repaired_before_an_error_is_reported() {
         .map(|checked| checked.result.unwrap().lost.len())
         .collect();
     assert_eq!(lost, [0, 1]);
+}
+
+/// A migration only writes intact, live segments again. Damaged ones are for a repair, which says what is lost.
+#[test]
+fn a_migration_refuses_segments_that_are_damaged_or_not_live() {
+    let intact = layout::segment(NEWEST, &sample(), &SMALLEST);
+    let mut damaged = intact.clone();
+    damage_first_block(&mut damaged);
+    let directory = store(&[damaged]);
+    fs::write(path(directory.path(), 2), &intact).unwrap();
+    let before = files(directory.path());
+    let migrate = |number| {
+        let path = path(directory.path(), number);
+        migrate_segment(directory.path(), &path, DeletedPoints::NONE).unwrap_err()
+    };
+    let error = migrate(1);
+    assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
+    let error = migrate(2);
+    assert!(matches!(error, StorageError::InvalidInput(_)), "{error}");
+    assert_eq!(files(directory.path()), before);
 }
 
 #[test]

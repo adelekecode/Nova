@@ -118,6 +118,9 @@ pub struct ScenarioResult {
     pub unsent_requests: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Measurement>,
+    /// Reads of older points, which come from the disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_reads: Option<Measurement>,
     /// Only known for a server that `nova-bench` started itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_usage: Option<ServerUsage>,
@@ -263,6 +266,9 @@ impl ScenarioResult {
         );
         if let Some(reads) = &self.reads {
             println!("{:>14} {}", "reads", reads.row());
+        }
+        if let Some(reads) = &self.disk_reads {
+            println!("{:>14} {}", "disk reads", reads.row());
         }
         if let Some(flood) = &self.flood {
             flood.print(self.flood_mode);

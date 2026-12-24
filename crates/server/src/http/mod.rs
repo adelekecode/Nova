@@ -809,7 +809,7 @@ impl<'a> Session<'a> {
         head: &Parts,
         body: &mut RequestBody,
         max_bytes: usize,
-    ) -> Result<(String, Received<'a>), Failure> {
+    ) -> Result<(String, Received), Failure> {
         let encoding = head.headers.get(header::CONTENT_ENCODING);
         if encoding.is_some_and(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
             let message = "compressed requests are not supported";
@@ -847,10 +847,9 @@ impl<'a> Session<'a> {
         let bytes = memory_for(&text, is_json);
         let memory = &self.http.memory.points;
         let pressure = &self.services.monitor.pressure;
-        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure);
+        let reserved = &self.services.monitor.metrics.http_body_bytes;
+        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure, reserved);
         let memory = memory.await?;
-        let metrics = &self.services.monitor.metrics;
-        let _counted = metrics.http_body_bytes.enter_many(bytes as u64);
         // This goes on if the client leaves, and then still needs the memory.
         let parse = move || (parse(&text), memory);
         let (points, _memory) = if bytes <= MAX_BYTES_AT_ONCE {

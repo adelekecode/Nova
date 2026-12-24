@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use nova_types::{Point, SeriesKey};
 
-use crate::{ChunkInfo, Columns, Contents, Selection, Source, SourceError, TimeRange};
+use crate::{ChunkInfo, Columns, Contents, Incomplete, Selection, Source, SourceError, TimeRange};
 
 /// Another source, and points of one series that come after the points that it shows of it. Those are read as usual,
 /// chunk by chunk, so a query needs no more memory than without the added points. Points of the other source after
@@ -99,6 +99,10 @@ impl<S: Source> Source for WithPoints<'_, S> {
     fn missing(&self, series: &Self::Series, range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
         let inner = series.inner.as_ref();
         inner.map_or_else(Vec::new, |inner| self.inner.missing(inner, range))
+    }
+
+    fn lost_series(&self, selection: &Selection, range: TimeRange) -> Vec<Incomplete> {
+        self.inner.lost_series(selection, range)
     }
 
     fn chunks(
