@@ -15,6 +15,7 @@ mod files;
 mod gaps;
 mod latest;
 mod logs;
+pub use logs::KEPT_DIRECTORY_NAME;
 mod memory;
 mod merge_policy;
 mod metrics;

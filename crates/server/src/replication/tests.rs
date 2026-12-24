@@ -118,7 +118,10 @@ impl Server {
     ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
-            replication: prepared.as_ref().and_then(super::Prepared::engine_options),
+            replication: match &prepared {
+                Some(prepared) => prepared.engine_options(),
+                None => archive_options(directory, settings).unwrap(),
+            },
             ..options
         };
         let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
@@ -248,6 +251,62 @@ fn data_directory() -> TempDir {
     tempdir().unwrap()
 }
 
+/// A new, empty replica of a server that archived logs before replication started gets every point: it gets a copy
+/// if the logs don't reach back to the beginning, because the server had data before the archive, or because the
+/// archive was off for a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_of_a_server_with_an_archive_gets_every_point() {
+    let archive = ReplicationSettings {
+        archive_bytes: 1 << 30,
+        ..ReplicationSettings::default()
+    };
+    let plain = ReplicationSettings::default();
+    let cases = [
+        ("data before the archive", [&plain, &archive], true),
+        ("the archive was off for a while", [&archive, &plain], true),
+        ("the archive from the beginning", [&archive, &archive], false),
+    ];
+    for (case, [first, second], needs_copy) in cases {
+        let directory = data_directory();
+        for (settings, timestamps) in [(first, 1..=3), (second, 4..=6), (&archive, 7..=9)] {
+            let server = Server::start(directory.path(), settings).await;
+            write(server.address, "cpu", timestamps).await;
+            server.engine.move_logs_to_segments().unwrap();
+            server.stop().await;
+        }
+        let settings = ReplicationSettings {
+            enabled: true,
+            ..archive.clone()
+        };
+        let primary = Server::start(directory.path(), &settings).await;
+        write(primary.address, "cpu", 10..=12).await;
+        let replica_directory = data_directory();
+        let mut replica =
+            Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+        let all: Vec<i64> = (1..=12).collect();
+        let started = Instant::now();
+        let mut was_copied = false;
+        while replica.timestamps("cpu") != all && started.elapsed() < Duration::from_secs(20) {
+            if !was_copied && replica.hub.as_ref().unwrap().has_copy() {
+                // As the server does then.
+                was_copied = true;
+                let monitor = Arc::clone(&replica.monitor);
+                replica.stop().await;
+                let settings = replica_settings(&primary);
+                replica = Server::start_again(replica_directory.path(), &settings, monitor).await;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(replica.timestamps("cpu"), all, "{case}");
+        assert_eq!(was_copied, needs_copy, "{case}");
+        write(primary.address, "cpu", 13..=13).await;
+        wait_until(case, || replica.timestamps("cpu").len() == 13).await;
+        assert_eq!(primary.timestamps("cpu"), replica.timestamps("cpu"), "{case}");
+        replica.stop().await;
+        primary.stop().await;
+    }
+}
+
 /// A server without replication that archives logs gets a stream for their positions, and nothing else of
 /// replication. If replication starts later, the stream goes on, so that the archive still fits.
 #[test]
@@ -268,7 +327,9 @@ fn an_archive_gives_logs_positions_without_replication() {
     assert!(prepare(directory, &settings).unwrap().is_none());
     let options = archive_options(directory, &settings).unwrap().unwrap();
     assert_eq!(options.keep_log_bytes, 1 << 20);
-    assert_eq!(archive_options(directory, &settings).unwrap(), Some(options));
+    // The file is data from before at the next start, but the logs say where they are then.
+    let again = archive_options(directory, &settings).unwrap().unwrap();
+    assert_eq!((again.stream, again.term), (options.stream, options.term));
     assert!(prepare(directory, &settings).unwrap().is_none());
 
     let engine = Engine::open_with_options(

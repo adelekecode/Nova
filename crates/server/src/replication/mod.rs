@@ -269,10 +269,29 @@ pub fn archive_options(
     directory: &Path,
     settings: &ReplicationSettings,
 ) -> anyhow::Result<Option<ReplicationOptions>> {
+    let path = directory.join(STATE_FILE_NAME);
     if settings.archive_bytes == 0 {
+        // Logs written from now on have no positions. If the archive came back with the same stream, its logs would
+        // seem to reach back across that gap, so the stream ends here, and with it the archive.
+        if let Ok(bytes) = fs::read(&path)
+            && ReplicationState::decode(&bytes).is_ok_and(|state| state.role == Role::Off)
+        {
+            let kept = directory.join(nova_engine::KEPT_DIRECTORY_NAME);
+            match fs::remove_dir_all(&kept) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(error).context(format!("failed to delete {}", kept.display()));
+                }
+                _ => {}
+            }
+            fs::remove_file(&path)
+                .with_context(|| format!("failed to delete {}", path.display()))?;
+            info!("log_archive_max_bytes is 0, so the logs of this server no longer reach back");
+        }
         return Ok(None);
     }
-    let path = directory.join(STATE_FILE_NAME);
+    // Data from before counts as the first change, which no log has, as for a primary. A restore can then tell that
+    // only a backup made from now on fits the archive, and a new replica gets a copy.
+    let had_data = has_data(directory)?;
     let state = match fs::read(&path) {
         Ok(bytes) => ReplicationState::decode(&bytes)
             .with_context(|| format!("{} is damaged", path.display()))?,
@@ -289,11 +308,9 @@ pub fn archive_options(
     if state.stream.is_none() {
         return Ok(None);
     }
-    Ok(Some(options_for(
-        state.stream,
-        &state.terms,
-        settings.archive_bytes,
-    )))
+    let mut options = options_for(state.stream, &state.terms, settings.archive_bytes);
+    options.start = u64::from(had_data);
+    Ok(Some(options))
 }
 
 /// Replication is off, which failover needs.
