@@ -109,7 +109,7 @@ an RFC and several pull requests.
 | [N-31](#n-31-check-and-repair-segments) | Check and repair segments (**done**) | 1 | Medium | |
 | [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**partly done**) | 5 | Medium | |
 | [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**done**) | 3 | Large | N-14, N-31 |
-| [N-34](#n-34-faster-reads) | Faster reads (**compression-aware scans, low-copy decoding and wide loops done; mapped files measured and not used**) | 4 | Medium | N-33 |
+| [N-34](#n-34-faster-reads) | Faster reads (**compression-aware scans, low-copy decoding and wide loops done; mapped files measured, positioned reads chosen**) | 4 | Medium | N-33 |
 | [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
 | [N-37](#n-37-protocol-versions) | Protocol versions (**built**; its jobs in CI wait for the first release) | 2 | Medium | N-17, N-27 |

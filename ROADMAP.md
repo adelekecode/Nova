@@ -157,7 +157,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Start/end time, point count, min/max, checksum, and codec metadata
 - [x] Atomic segment publication using temporary files and rename
 - [x] Manifest or catalog describing live segments
-- [ ] Memory-mapped or buffered historical reads selected through benchmarks
+- [x] Memory-mapped or buffered historical reads selected through benchmarks. Blocks are read with one positioned
+  read each: mapping files would save at most the copy from the cache, about 1% of a query
+  ([ADR 0003](docs/adr/0003-reading-blocks.md))
 - [x] Segment-level and block-level integrity validation
 - [x] Startup recovery without replaying the entire lifetime WAL
 - [x] Snapshot/checkpoint format

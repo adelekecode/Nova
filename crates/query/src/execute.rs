@@ -452,7 +452,7 @@ pub fn add_series_with<S: Source>(
         }
     }
     buckets.finish(budget)?;
-    buckets.flush(budget);
+    buckets.flush(budget)?;
     merge.close(budget);
     Ok(())
 }
@@ -486,10 +486,18 @@ impl Drop for Buckets<'_> {
 }
 
 /// Adds results that all come after those of a map to it, building it again at once.
+///
+/// Collecting the vector into a map reuses its memory, and `append` frees the nodes of both maps as it passes them, so
+/// neither copies the results. Building the map sorts them first, which takes up to [`sort_bytes`] of scratch memory.
 fn put_after(rows: &mut BTreeMap<i64, Summary>, fresh: Vec<(i64, Summary)>) {
-    if !fresh.is_empty() {
-        *rows = std::mem::take(rows).into_iter().chain(fresh).collect();
-    }
+    let mut after: BTreeMap<i64, Summary> = fresh.into_iter().collect();
+    rows.append(&mut after);
+}
+
+/// Bytes the stable sort of the standard library takes at most for scratch space, which is as much as the results
+/// themselves.
+const fn sort_bytes(fresh: &[(i64, Summary)]) -> u64 {
+    size_of_val(fresh) as u64
 }
 
 impl Buckets<'_> {
@@ -590,7 +598,7 @@ impl Buckets<'_> {
             },
         };
         if !after {
-            self.flush(budget);
+            self.flush(budget)?;
             return add_row(self.rows, timestamp, summary, budget);
         }
         budget.return_point()?;
@@ -605,12 +613,17 @@ impl Buckets<'_> {
     }
 
     /// Puts the results held aside into the group, all at once.
-    fn flush(&mut self, budget: &mut Budget) {
-        if let Some(fresh) = self.fresh.take() {
-            let bytes = (fresh.capacity() * size_of::<(i64, Summary)>()) as u64;
-            put_after(self.rows, fresh);
-            budget.release_memory(bytes);
-        }
+    fn flush(&mut self, budget: &mut Budget) -> Result<(), QueryError> {
+        let Some(fresh) = &self.fresh else {
+            return Ok(());
+        };
+        let scratch = sort_bytes(fresh);
+        budget.hold_memory(scratch)?;
+        let fresh = self.fresh.take().unwrap_or_default();
+        let held = (fresh.capacity() * size_of::<(i64, Summary)>()) as u64;
+        put_after(self.rows, fresh);
+        budget.release_memory(scratch + held);
+        Ok(())
     }
 }
 
