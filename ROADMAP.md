@@ -271,8 +271,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Import/export tools for CSV and line-oriented formats
 - [x] Rust client with connection pooling, batching, retries, and timeouts
 - [x] Go, Python, Java, and TypeScript clients based on demonstrated demand
-- [ ] Grafana data-source integration. Grafana's own Prometheus data source works with Nova
-  ([how to set it up](docs/PROMQL.md#using-it)), and a ready dashboard doesn't exist yet
+- [x] Grafana data-source integration. Grafana's own Prometheus data source works with Nova
+  ([how to set it up](docs/PROMQL.md#using-it)), and [a dashboard](deploy/grafana/README.md) is ready to use
 - [x] Docker image, Compose example, and package artifacts
 
 **Exit criteria**
@@ -315,8 +315,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Full snapshot plus incremental catch-up
 - [x] Primary-to-replica streaming
 - [x] Replica lag, health, and durability metrics
-- [ ] Read-only replicas and documented consistency. Replicas answer queries and refuse writes. The documentation doesn't
-  say yet what a client can see on a replica after its own write
+- [x] Read-only replicas and documented consistency. Replicas answer queries and refuse writes, and
+  [the documentation](docs/COMMANDS.md#replication) says what a client can see on a replica after its own write
 - [x] Reconnect and partial resynchronization
 - [x] Manual promotion with fencing ([how to use it](docs/COMMANDS.md#promoting-a-replica))
 - [x] Automated failover design and failure model ([RFC 0026](docs/rfcs/0026-automatic-failover.md)). It is built too, and
