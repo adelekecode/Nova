@@ -3,6 +3,7 @@ import { useNavigate } from "react-router";
 import { call, messageOf } from "../lib/api.ts";
 import { count, date } from "../lib/format.ts";
 import { useTitle } from "../lib/hooks.ts";
+import { say } from "../lib/say.ts";
 import { useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -47,6 +48,7 @@ export function SettingsPage() {
     setError(undefined);
     try {
       await work();
+      if (what === "name") say("Name saved");
     } catch (error) {
       setError(error);
     }
@@ -161,6 +163,7 @@ function DeleteForm({ onCancel }: { onCancel: () => void }) {
     setBusy(true);
     try {
       await call("DELETE", `/databases/${database.id}`);
+      say(`${database.name} is deleted`);
       navigate("/app");
       databases.reload();
     } catch (error) {

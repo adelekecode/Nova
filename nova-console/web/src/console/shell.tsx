@@ -17,6 +17,7 @@ import {
   type User,
 } from "../lib/api.ts";
 import { moment } from "../lib/format.ts";
+import { say } from "../lib/say.ts";
 import { useResource, useTheme, type Resource } from "../lib/hooks.ts";
 import {
   Button,
@@ -26,6 +27,7 @@ import {
   menuItem,
   Problem,
   StateLabel,
+  states,
 } from "../ui/basics.tsx";
 import { Icon, Logo, Wordmark, type IconName } from "../ui/icons.tsx";
 import { NotFound } from "../pages/not-found.tsx";
@@ -82,6 +84,19 @@ export function Shell({ user }: { user: User }) {
     if (row && open) row.scrollLeft = open.offsetLeft - row.offsetLeft - (row.clientWidth - open.offsetWidth) / 2;
   }, [pathname, isLoaded]);
 
+  // Another page comes without the browser loading one, so that nothing says it.
+  const last = useRef(pathname);
+  useEffect(() => {
+    if (last.current === pathname) return;
+    last.current = pathname;
+    const timer = setTimeout(() => say(document.title), 300);
+    return () => clearTimeout(timer);
+  }, [pathname]);
+
+  const switchTheme = () => {
+    toggleTheme();
+    say(theme === "dark" ? "Light colors" : "Dark colors");
+  };
   const openNew = () => setNewOpen(true);
   const signOut = async () => {
     if (
@@ -96,8 +111,14 @@ export function Shell({ user }: { user: User }) {
 
   return (
     <TourGuide>
+      <a
+        href="#content"
+        className="sr-only z-40 rounded-md bg-button text-on-button focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:px-4 focus:py-2"
+      >
+        Skip to the page
+      </a>
       <div className="min-h-svh lg:grid lg:grid-cols-[15.5rem_minmax(0,1fr)]">
-        <aside className="z-20 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 border-b border-line bg-surface px-3 pt-2.5 lg:sticky lg:top-0 lg:h-svh lg:grid-cols-[minmax(0,1fr)_auto] lg:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] lg:gap-y-3 lg:border-r lg:border-b-0 lg:pt-4">
+        <aside aria-label="Console" className="z-20 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 border-b border-line bg-surface px-3 pt-2.5 lg:sticky lg:top-0 lg:h-svh lg:grid-cols-[minmax(0,1fr)_auto] lg:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] lg:gap-y-3 lg:border-r lg:border-b-0 lg:pt-4">
           <Link
             to="/app"
             aria-label="All databases"
@@ -168,7 +189,7 @@ export function Shell({ user }: { user: User }) {
               <Account
                 user={user}
                 theme={theme}
-                toggleTheme={toggleTheme}
+                toggleTheme={switchTheme}
                 signOut={signOut}
                 side="below"
               />
@@ -208,14 +229,14 @@ export function Shell({ user }: { user: User }) {
             <Account
               user={user}
               theme={theme}
-              toggleTheme={toggleTheme}
+              toggleTheme={switchTheme}
               signOut={signOut}
               side="above"
             />
           </div>
         </aside>
 
-        <main className="min-w-0">
+        <main id="content" tabIndex={-1} className="min-w-0 outline-none">
           {Boolean(databases.error) && databases.data && (
             <div className="px-5 pt-5 sm:px-8">
               <Problem>
@@ -236,7 +257,7 @@ export function Shell({ user }: { user: User }) {
           databases={databases.data ?? []}
           current={current}
           openNew={openNew}
-          toggleTheme={toggleTheme}
+          toggleTheme={switchTheme}
         />
       </div>
     </TourGuide>
@@ -377,6 +398,12 @@ function Loaded({
   useEffect(() => {
     if (count) metrics.reload();
   }, [count, metrics.reload]);
+  const state = useRef(database.state);
+  useEffect(() => {
+    if (state.current === database.state) return;
+    state.current = database.state;
+    say(`${database.name}: ${states[database.state][0]}`);
+  }, [database.name, database.state]);
   return (
     <>
       {database.loss && database.state !== "restoring" && (
@@ -399,7 +426,7 @@ function LossNote({
 }) {
   const [error, setError] = useState<unknown>();
   const close = () =>
-    call("POST", `/databases/${id}/loss-seen`).then(onClosed, setError);
+    call("POST", `/databases/${id}/loss-seen`).then(() => (say("Closed"), onClosed()), setError);
   return (
     <div className="mx-auto max-w-[1180px] px-5 pt-5 sm:px-8">
       <div

@@ -13,6 +13,7 @@ import {
 import { ago, bytes, count, plural } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
 import { joinSelector } from "../lib/selector.ts";
+import { say } from "../lib/say.ts";
 import { newKeys, useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -406,6 +407,7 @@ function Empty() {
     setError(undefined);
     try {
       await call("POST", `/databases/${database.id}/sample`);
+      say("It is being filled. The page changes by itself.");
     } catch (error) {
       setError(error);
       setBusy(false);
