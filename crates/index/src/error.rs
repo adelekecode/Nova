@@ -13,7 +13,7 @@ pub enum IndexError {
         limit: usize,
     },
     /// A metric has as many series as it may.
-    #[error("metric {metric} has reached the limit of {limit} series per metric")]
+    #[error("metric {} has reached the limit of {limit} series per metric", nova_types::shortened(metric.as_str()))]
     MetricSeriesLimit {
         /// The metric.
         metric: MetricName,
@@ -21,7 +21,7 @@ pub enum IndexError {
         limit: usize,
     },
     /// A label name has as many distinct values as it may.
-    #[error("label {label} has reached the limit of {limit} distinct values per label")]
+    #[error("label {} has reached the limit of {limit} distinct values per label", nova_types::shortened(label))]
     LabelValuesLimit {
         /// The label name.
         label: String,
@@ -29,7 +29,7 @@ pub enum IndexError {
         limit: usize,
     },
     /// A matcher's regular expression is malformed or too large.
-    #[error("invalid regular expression for label {label:?}: {reason}")]
+    #[error("invalid regular expression for label \"{}\": {reason}", nova_types::shortened(label))]
     InvalidRegex {
         /// The label name in the matcher.
         label: String,

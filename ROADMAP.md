@@ -202,6 +202,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Tombstones for deleted or expired series
 - [x] Index compaction and garbage collection
 - [x] APIs for cardinality discovery and top label values
+- [x] Long names and labels: 12,288 bytes and 256 labels for a series, with any text in names and values
+  ([RFC 0016](docs/rfcs/0016-longer-names-and-labels.md))
 - [ ] Protections against adversarial label explosions. Limits on series, labels, and memory exist, and a benchmark of
   their effect doesn't
 

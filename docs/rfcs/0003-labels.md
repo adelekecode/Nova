@@ -26,6 +26,9 @@ Wherever a command takes a metric name, it can take a series:
 WRITE cpu.usage{host="web-01",region="lagos"} 1700000000000 42.5
 ```
 
+> [RFC 0016](0016-longer-names-and-labels.md) replaced these limits: a series has at most 12,288 bytes of names and
+> labels and 256 labels, names and values can have any text, and values have more escapes. The rest describes how it was.
+
 - Names match `[A-Za-z_][A-Za-z0-9_]*` and have at most 64 bytes.
 - Values are in double quotes, with `\"` and `\\` as the only escapes. They have 1 to 255 bytes and no
   control characters. They can contain spaces.

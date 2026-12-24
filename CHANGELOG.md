@@ -219,6 +219,17 @@ Nova has not had a release yet.
   lists them. `/status` counts the files there. A replica that waits for a copy can also be promoted with its old data,
   with `REPLICA PROMOTE FORCE` or `ALONE`, and the answer says what it lacks.
   [An old primary after a takeover](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
+- **Series can have much longer names and labels.** A series may have 256 labels, and its metric and labels 12,288
+  bytes together, where each label counts two more, instead of 32 labels, 64 bytes for a name and 255 for a value.
+  Values and names of labels can have any text, also dots and line breaks: `\n`, `\r`, `\t` and `\u{1b}` are new
+  escapes, and a name that isn't plain is in quotes, as in `requests{"http route"="/cart"}`, also in `QUERY … BY`.
+  Answers and errors write control characters as escapes, so they stay one line. Prometheus, the Python, Node.js and
+  Rust clients and `nova-cli` take the same limits; `nova-cli` and the Rust client send batches of up to 96 KiB, and
+  `check-config` warns of a `max_request_bytes` below that. **Upgrade replicas before their primary:** a primary
+  refuses a replica that can't read its records with `REPLICA_TOO_OLD`, and the replica follows by itself once it is
+  upgraded. Earlier builds can't read data with such names, and say that it is from a newer version.
+  [Limits](docs/COMMANDS.md#formats-and-limits), [RFC 0016](docs/rfcs/0016-longer-names-and-labels.md)
+
 - **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
   named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
   number rather than by their whole name. Points that come a little late, as they do when several clients write at

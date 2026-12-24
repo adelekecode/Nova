@@ -1,6 +1,7 @@
 # RFC 0016: Longer names and labels
 
-- Status: accepted on 14 December 2026, and not implemented yet. The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026, and implemented. The [decisions](#decisions) were made by the owner.
+  [What was built](#what-was-built) says where it differs from the plan
 - Roadmap: before the first release
 
 ## Problem
@@ -355,6 +356,24 @@ The owner decided on 14 December 2026:
 2. **There is one generous limit for the metric and all labels together:** 12,288 bytes, and 256 labels.
 3. **Values can have any characters,** also line breaks.
 4. **Names of labels can have dots and any other characters.** Only unusual ones need quotes.
+
+## What was built
+
+All six parts. Where the build differs from the text above, or the text left something open:
+
+- **The text protocol** reads a word with quotes anywhere in it as one word, so that a list such as
+  `BY host,"http route"` keeps its spaces. `QUERY … BY` takes names in quotes.
+- **Errors** write control characters as escapes in every answer, whatever made them. Names of series and labels in
+  messages about limits and damaged data are cut after 100 characters.
+- **A series over 12,800 bytes** is refused with the limit for writing, 12,288, in the message, and the size of all of it.
+- **`nova-cli`** refuses a series over 12,288 bytes at its line in an import, before the server would refuse the whole
+  batch, and counts what a point takes in the log from the names and labels, not from their text. It completes names of
+  labels in quotes where they need them.
+- **Replicas.** A replica's `JOIN` says the newest kind of record that it can store, 2 from this build on. A primary
+  refuses one that knows fewer with `REPLICA_TOO_OLD`, so replicas are upgraded before their primary, as
+  [RFC 0021](0021-replication.md#servers-with-different-versions) describes.
+- **Not done here:** the fuzz targets with a long series, the test with the binary of an older build, and the memory
+  measurement of the longest series. They are tests, and change nothing in the format.
 
 ## Open questions
 

@@ -64,7 +64,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 
 | | Redis | Nova |
 | --- | --- | --- |
-| **Keys** | Any bytes | The name of a series: a metric of up to 255 letters, digits, `_`, `-`, `.`, and `:`, which can have labels, as in `cpu{host="a"}` |
+| **Keys** | Any bytes | The name of a series: a metric of letters, digits, `_`, `-`, `.`, and `:`, which can have labels with any text, as in `cpu{host="a"}`. Together at most 12,288 bytes, and 256 labels ([limits](COMMANDS.md#formats-and-limits)) |
 | **Order of labels in a key** | | Makes no difference. Answers show them sorted by name |
 | **Labels** | From `LABELS` | Those from `LABELS`, and those in the key. `FILTER` finds both, and `WITHLABELS` shows both. A name can only be used once for a series, values can't be empty, and the name `__name__` is [reserved](COMMANDS.md#commands) |
 | **Another value for the same time** | Refused, unless `DUPLICATE_POLICY` says otherwise | Always replaces the value, as with `LAST`. Any other policy is refused |

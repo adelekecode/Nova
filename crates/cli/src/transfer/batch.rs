@@ -188,16 +188,16 @@ mod tests {
     fn the_longest_series_fits_into_a_request_with_a_point_of_its_own() {
         let mut builder = BatchBuilder::new();
         assert!(builder.push(&row("cpu", 1), 1).unwrap().is_none());
+        assert!(builder.push(&longest(1), 2).unwrap().is_none());
         // Each takes more than half of what a batch may take in the log.
-        let first = builder.push(&longest(1), 2).unwrap().unwrap();
-        assert_eq!(first.command, "BATCH cpu 1 0.5");
-        let second = builder.push(&longest(2), 3).unwrap().unwrap();
-        assert!(second.command.len() > 60_000, "{}", second.command.len());
-        assert!(second.command.len() < MAX_REQUEST_BYTES);
-        let Ok(Command::Batch { writes }) = parse(&second.command) else {
-            panic!("{}", second.command);
+        let first = builder.push(&longest(2), 3).unwrap().unwrap();
+        assert!(first.command.len() > 60_000, "{}", first.command.len());
+        assert!(first.command.len() < MAX_REQUEST_BYTES);
+        let Ok(Command::Batch { writes }) = parse(&first.command) else {
+            panic!("{}", first.command);
         };
-        assert_eq!(writes[0].series, longest(1).series);
+        assert_eq!(writes[1].series, longest(1).series);
+        assert_eq!(first.lines, 1..=2);
         assert_eq!(builder.take().unwrap().lines, 3..=3);
     }
 

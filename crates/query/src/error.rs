@@ -19,13 +19,13 @@ pub enum QueryError {
     #[error("invalid label name in selector: {0:?}")]
     InvalidMatcher(String),
     /// A label to group by is invalid or listed twice.
-    #[error("invalid or repeated label name in grouping: {0:?}")]
+    #[error("invalid or repeated label name in grouping: \"{}\"", nova_types::shortened(.0))]
     InvalidGrouping(String),
     /// The source failed.
     #[error(transparent)]
     Source(#[from] SourceError),
     /// The source returned data that breaks its guarantees, as damaged storage can.
-    #[error("corrupt data in series {series}: {problem}")]
+    #[error("corrupt data in series {}: {problem}", nova_types::shortened(&series.to_string()))]
     Corrupt {
         /// The affected series.
         series: SeriesKey,
