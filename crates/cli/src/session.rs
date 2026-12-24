@@ -260,7 +260,7 @@ fn warning_about_backup(answer: &str) -> Option<String> {
         warnings.push(format!(
             "WARNING: this backup lacks the points of {segments} of the database, which the server couldn't read. \
              Keep your older backups: they may have them. Don't let a script delete them before you have checked. \
-             `nova-server check-backup` lists what this one lacks."
+             `nova-server check-backup` shows how many notes it has about them."
         ));
     }
     (!warnings.is_empty()).then(|| warnings.join("\n"))
