@@ -11,7 +11,12 @@ Nova has not had a release yet.
 - **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
   stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
   closed to make room for another, and how often an answer found no room or was given up, for all clients and for
-  each user with a limit. The alert for too many connections follows the limit by itself now.
+  each user with a limit. The memory for requests over HTTP has the same, and `nova_http_body_bytes` now tells bodies
+  and points apart by `part`. The alert for too many connections follows the limit by itself now.
+- **Metrics show the limits next to what they limit**, as they are now: how many queries may run and what each may use,
+  which are less while memory is short, how much of the log is kept for replicas, also if Nova chose it, how many series
+  there may be, and how far behind a synchronization, a replica, and one that takes over may be. The alert for a replica
+  that is behind follows `max_failover_lag_ms` by itself now.
   [What each one tells](docs/OPERATIONS.md#clients-held-up-by-a-limit)
 - **`INFO` tells whether something is missing.** `segments_unusable`, `gaps`, `points_missing`, and `damaged_logs` have
   the same names as on `/status`, and are 0 while the database is whole. A program that is connected anyway no longer

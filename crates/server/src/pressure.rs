@@ -107,6 +107,11 @@ impl Pressure {
         }
     }
 
+    /// How many of so many queries run at once: half at level 2, and a quarter at level 3, but always one.
+    pub fn concurrent_queries(&self, number: usize) -> usize {
+        (number >> query_steps(self.level())).max(1)
+    }
+
     /// The longest request, which is at most 64 KiB from level 2 on.
     pub fn max_request_bytes(&self, bytes: usize) -> usize {
         if self.level() >= 2 {
@@ -439,6 +444,14 @@ mod tests {
         assert_eq!(at(1), (256, 256, 64));
         assert_eq!(at(2), (128, 64, 32));
         assert_eq!(at(3), (64, 64, 32));
+        let at_once = |level| {
+            pressure.set_level(level);
+            [10, 1].map(|number| pressure.concurrent_queries(number))
+        };
+        assert_eq!(
+            [0, 1, 2, 3].map(at_once),
+            [[10, 1], [10, 1], [5, 1], [2, 1]]
+        );
     }
 
     fn write(root: &Path, path: &str, text: &str) {

@@ -22,7 +22,8 @@ use std::{
     },
 };
 
-use body::{Answer, Received, RequestBody, RequestMemory, too_large};
+pub use body::RequestMemory;
+use body::{Answer, Received, RequestBody, too_large};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::Incoming,
@@ -94,6 +95,11 @@ impl Http {
             memory: RequestMemory::new(waiting_bytes, known),
             known: Arc::new(KnownSeries::new(known)),
         }
+    }
+
+    /// The memory that all requests share.
+    pub const fn memory(&self) -> &RequestMemory {
+        &self.memory
     }
 }
 
@@ -864,8 +870,7 @@ impl<'a> Session<'a> {
         let wait = self.limits.query.timeout;
         let memory = &self.http.memory.bodies;
         let pressure = &self.services.monitor.pressure;
-        let reserved = &self.services.monitor.metrics.http_body_bytes;
-        let received = body.read(max_bytes, memory, wait, pressure, reserved);
+        let received = body.read(max_bytes, memory, wait, pressure);
         let mut received = received.await?;
         let text = String::from_utf8(std::mem::take(&mut received.bytes))
             .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
@@ -892,8 +897,7 @@ impl<'a> Session<'a> {
         let bytes = memory_for(&text, is_json);
         let memory = &self.http.memory.points;
         let pressure = &self.services.monitor.pressure;
-        let reserved = &self.services.monitor.metrics.http_body_bytes;
-        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure, reserved);
+        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure);
         let memory = memory.await?;
         // This goes on if the client leaves, and then still needs the memory.
         let parse = move || (parse(&text), memory);
@@ -1191,6 +1195,13 @@ mod tests {
         }
     }
 
+    /// What requests hold now, for their bodies and points.
+    fn reserved(server: &Server) -> usize {
+        let clients = server.monitor.clients();
+        let requests = clients.and_then(|clients| clients.requests);
+        requests.map_or(0, |all| all.bodies.used() + all.points.used())
+    }
+
     /// In tests, all bodies together can take 8 MiB.
     #[tokio::test]
     async fn bodies_wait_for_memory() {
@@ -1204,8 +1215,7 @@ mod tests {
             slow.push(stream);
         }
         sleep(Duration::from_millis(300)).await;
-        let reserved = &server.monitor.metrics.http_body_bytes;
-        assert_eq!(reserved.get(), 8 * 1024 * 1024);
+        assert_eq!(reserved(&server), 8 * 1024 * 1024);
         // This waits until one of the others is too slow.
         let (answer, _) = server.write("a", 10).await;
         assert!(answer.ends_with("{\"points\":10}\n"), "{answer}");
@@ -1214,7 +1224,19 @@ mod tests {
             let (answer, _) = rest(&mut stream, started).await;
             assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         }
-        assert_eq!(reserved.get(), 0);
+        assert_eq!(reserved(&server), 0);
+        let metrics = server.monitor.exposition();
+        for line in [
+            "nova_http_body_limit_bytes{part=\"bodies\"} 8388608",
+            "nova_http_bodies_without_room_total{part=\"bodies\"} 1",
+            "nova_http_bodies_without_room_total{part=\"points\"} 0",
+            "nova_http_bodies_refused_total{part=\"bodies\"} 0",
+        ] {
+            assert!(
+                metrics.contains(&format!("\n{line}\n")),
+                "{line}: {metrics}"
+            );
+        }
     }
 
     /// A request of Prometheus with one sample for each of 2,000 series, as it sends them by default.
@@ -1264,10 +1286,9 @@ mod tests {
                 rest(&mut stream, started).await.0
             }));
         }
-        let reserved = &server.monitor.metrics.http_body_bytes;
         let mut most = 0;
         while !streams.iter().all(tokio::task::JoinHandle::is_finished) {
-            most = most.max(reserved.get());
+            most = most.max(reserved(&server));
             sleep(Duration::from_millis(1)).await;
         }
         for stream in streams {
@@ -1310,17 +1331,17 @@ mod tests {
             stream.write_all(request.as_bytes()).await.unwrap();
             streams.push(stream);
         }
-        let reserved = &server.monitor.metrics.http_body_bytes;
+        let held = || reserved(&server);
         let is_counted = async {
-            while reserved.get() != sent as u64 {
+            while held() != sent {
                 sleep(Duration::from_millis(1)).await;
             }
         };
         let is_counted = timeout(Duration::from_secs(20), is_counted).await;
-        assert!(is_counted.is_ok(), "{} of {sent}", reserved.get());
+        assert!(is_counted.is_ok(), "{} of {sent}", held());
         // It stays like that for as long as they wait.
         sleep(Duration::from_millis(100)).await;
-        assert_eq!(reserved.get(), sent as u64);
+        assert_eq!(held(), sent);
 
         // A mistake is answered without a turn.
         let mut wrong = TcpStream::connect(server.address).await.unwrap();
@@ -1336,7 +1357,7 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
             assert!(answer.contains("[1,1"), "{answer}");
         }
-        assert_eq!(reserved.get(), 0);
+        assert_eq!(held(), 0);
     }
 
     #[tokio::test]
@@ -1355,6 +1376,9 @@ mod tests {
         assert!(answer.contains("retry-after: 1\r\n"), "{answer}");
         assert!(answer.contains("\"code\":\"MEMORY_LIMIT\""), "{answer}");
         assert!((290..800).contains(&time.as_millis()), "{time:?}");
+        let text = server.monitor.describe();
+        let line = "\nhttp_bodies: 4194304 bytes of 2097152 for bodies, 1 found no room, 1 given up, 0 bytes of ";
+        assert!(text.contains(line), "{text}");
         let (answer, _) = rest(&mut slow, Instant::now()).await;
         assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         let (answer, _) = server.write("a", 1).await;
