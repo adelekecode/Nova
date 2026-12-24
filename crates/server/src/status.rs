@@ -21,6 +21,8 @@ use tracing::debug;
 use crate::{
     Access, Certificate, Language, accept,
     basic::parse_login,
+    hosts::is_fixed_host,
+    is_reachable,
     logins::{LoginError, Origin},
     monitor::Monitor,
     tls,
@@ -34,6 +36,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 const UNAUTHORIZED: &str = "401 Unauthorized";
 const TEXT: &str = "text/plain; charset=utf-8";
+const OTHER_HOST: &str = "requests to this address have to use an IP address or localhost, and not another name. A proxy \
+     has to set the header Host to one of them, or status_allow_without_password = true allows any name\n";
 
 /// Where a server answers HTTP requests about itself.
 #[derive(Debug)]
@@ -43,6 +47,9 @@ pub struct StatusAddress {
     pub access: Option<Access>,
     /// Set if all connections have to be encrypted.
     pub certificate: Option<Certificate>,
+    /// Whether requests for `/metrics` and `/status` can use any name for the host. Otherwise, they need an IP address or
+    /// `localhost` if there is no login and only this machine can connect, so that no web page can read them.
+    pub allow_any_host: bool,
 }
 
 impl From<TcpListener> for StatusAddress {
@@ -52,6 +59,7 @@ impl From<TcpListener> for StatusAddress {
             listener,
             access: None,
             certificate: None,
+            allow_any_host: false,
         }
     }
 }
@@ -72,20 +80,29 @@ pub async fn serve_status(address: StatusAddress, monitor: Arc<Monitor>) {
         listener,
         access,
         certificate,
+        allow_any_host,
     } = address;
+    let needs_login = access.as_ref().is_some_and(|access| access.0.is_some());
+    let is_local = listener
+        .local_addr()
+        .is_ok_and(|address| !is_reachable(&address));
+    let rules = Rules {
+        access,
+        needs_fixed_host: is_local && !needs_login && !allow_any_host,
+    };
     let places = Arc::new(Places::default());
     for number in 0.. {
         let (stream, peer) = accept(&listener).await;
         let place = places.enter(number);
-        let (monitor, access) = (Arc::clone(&monitor), access.clone());
+        let (monitor, rules) = (Arc::clone(&monitor), rules.clone());
         let certificate = certificate.clone();
         tokio::spawn(async move {
             let answer = async {
                 let Some(certificate) = &certificate else {
-                    return answer(stream, peer, access.as_ref(), &monitor, &place).await;
+                    return answer(stream, peer, &rules, &monitor, &place).await;
                 };
                 match tls::shake_hands(stream, certificate, Language::Status).await? {
-                    Some(stream) => answer(stream, peer, access.as_ref(), &monitor, &place).await,
+                    Some(stream) => answer(stream, peer, &rules, &monitor, &place).await,
                     None => Ok(()),
                 }
             };
@@ -103,6 +120,15 @@ pub async fn serve_status(address: StatusAddress, monitor: Arc<Monitor>) {
             }
         });
     }
+}
+
+/// Who may read `/metrics` and `/status`.
+#[derive(Clone)]
+struct Rules {
+    access: Option<Access>,
+    /// Whether requests need a host that no web page can choose. Only for an address that other machines can't reach: on
+    /// others, monitoring systems use names, and whoever can connect may read everything anyway.
+    needs_fixed_host: bool,
 }
 
 /// The connections that are open, in the order in which they lose their place: first those without a complete request,
@@ -164,7 +190,7 @@ impl Drop for Place {
 async fn answer(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     peer: SocketAddr,
-    access: Option<&Access>,
+    rules: &Rules,
     monitor: &Monitor,
     place: &Place,
 ) -> io::Result<()> {
@@ -173,11 +199,14 @@ async fn answer(
     };
     place.has_request();
     let mut response = respond(&head, monitor);
-    if response.is_protected
-        && let Some(access) = access
-        && let Err(refusal) = log_in(&head, peer, access).await
-    {
-        response = refusal;
+    if response.is_protected {
+        if rules.needs_fixed_host && !headers(&head, "Host").all(is_fixed_host) {
+            response = self::response("403 Forbidden", TEXT, OTHER_HOST, true);
+        } else if let Some(access) = &rules.access
+            && let Err(refusal) = log_in(&head, peer, access).await
+        {
+            response = refusal;
+        }
     }
     stream.write_all(&response.bytes).await?;
     stream.shutdown().await
@@ -209,10 +238,19 @@ async fn log_in(head: &[u8], peer: SocketAddr, access: &Access) -> Result<(), Re
 
 /// Returns the value of the header with the login.
 fn authorization(head: &[u8]) -> Option<&str> {
-    let lines = std::str::from_utf8(head).ok()?.split("\r\n").skip(1);
-    let mut headers = lines.filter_map(|line| line.split_once(':'));
-    let (_, value) = headers.find(|(name, _)| name.eq_ignore_ascii_case("Authorization"))?;
-    Some(value.trim_matches([' ', '\t']))
+    std::str::from_utf8(head).ok()?;
+    headers(head, "Authorization").next()
+}
+
+/// Returns the values of all headers with a name. Those that aren't text are empty.
+fn headers<'a>(head: &'a [u8], name: &'a str) -> impl Iterator<Item = &'a str> {
+    let lines = head.split(|&byte| byte == b'\n').skip(1);
+    lines.filter_map(move |line| {
+        let colon = line.iter().position(|&byte| byte == b':')?;
+        let is_it = line[..colon].eq_ignore_ascii_case(name.as_bytes());
+        let value = std::str::from_utf8(&line[colon + 1..]).unwrap_or_default();
+        is_it.then(|| value.trim_matches([' ', '\t', '\r']))
+    })
 }
 
 /// Returns the answer to a client that doesn't encrypt its connection although it has to.
@@ -298,7 +336,7 @@ fn response(status: &str, content_type: &str, body: &str, has_body: bool) -> Res
     };
     let mut response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{header}\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len(),
     );
     if has_body {

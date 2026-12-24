@@ -369,6 +369,11 @@ another comes, Nova closes the one that has waited the longest without a complet
 can't keep a load balancer from its answer. With `status_tls = true`, every request has to use `https://`. With
 `status_allow_without_password = true`, no login is needed, for example if only Prometheus can reach the address.
 
+If only this machine can reach the address, `/metrics` and `/status` need no login, but requests have to use `localhost`
+or an IP address, and not another name. Otherwise, a web page could read them through the browser of somebody who works on
+this machine. **A proxy on the same machine** that passes on the name that its own clients use gets the status 403. Let it
+send `localhost` in the header `Host`, or allow any name with `status_allow_without_password = true`.
+
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
 or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the

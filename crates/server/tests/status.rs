@@ -38,7 +38,7 @@ async fn exchange(address: SocketAddr, request: &str) -> String {
 
 /// Returns the status code and the body for a path.
 async fn get(address: SocketAddr, path: &str) -> (u16, String) {
-    let request = format!("GET {path} HTTP/1.1\r\nHost: nova\r\n\r\n");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
     let response = exchange(address, &request).await;
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     let length = format!("Content-Length: {}", body.len());
@@ -694,6 +694,7 @@ async fn only_users_with_the_right_to_read_see_more_than_the_health() {
         listener,
         access: Some(Access::new(&users).unwrap()),
         certificate: None,
+        allow_any_host: false,
     };
     tokio::spawn(serve_status(status, Arc::new(Monitor::default())));
 
@@ -778,4 +779,50 @@ async fn silent_connections_keep_nobody_from_an_answer() {
         sleep(Duration::from_millis(20)).await;
     }
     assert!(silent.try_join_next().is_none(), "a client ended");
+}
+
+/// The browser of somebody on this machine would show a page of `nova.example` what `127.0.0.1` answers, if that name stood
+/// for it.
+#[tokio::test]
+async fn a_web_page_cannot_read_the_status_under_a_name_of_its_own() {
+    async fn start(ip: &str, allow_any_host: bool) -> SocketAddr {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let address = StatusAddress {
+            allow_any_host,
+            ..listener.into()
+        };
+        tokio::spawn(serve_status(address, Arc::new(Monitor::default())));
+        ([127, 0, 0, 1], port).into()
+    }
+    async fn code(address: SocketAddr, path: &str, hosts: &str) -> String {
+        let request = format!("GET {path} HTTP/1.1\r\n{hosts}\r\n");
+        let answer = exchange(address, &request).await;
+        assert!(answer.contains("\r\nX-Content-Type-Options: nosniff\r\n"));
+        let shows = answer.contains("version") || answer.contains("nova_build");
+        assert_eq!(shows, answer.starts_with("HTTP/1.1 200 ") && path.len() > 6);
+        answer.split(' ').nth(1).unwrap().to_owned()
+    }
+    let local = start("127.0.0.1", false).await;
+    for path in ["/metrics", "/status"] {
+        for (hosts, expected) in [
+            ("Host: 127.0.0.1:7423\r\n", "200"),
+            ("host:LOCALHOST\r\n", "200"),
+            ("Host: [::1]:7423\r\n", "200"),
+            ("", "200"),
+            ("Host: nova.example:7423\r\n", "403"),
+            ("Host: localhost\r\nHost: nova.example\r\n", "403"),
+            ("Host:\r\n", "403"),
+        ] {
+            assert_eq!(code(local, path, hosts).await, expected, "{path} {hosts}");
+        }
+    }
+    // It says nothing that matters, and load balancers may use any name.
+    let other = "Host: nova.example\r\n";
+    assert_eq!(code(local, "/ready", other).await, "503");
+    // Prometheus reaches other machines by their names.
+    for (ip, allow_any_host) in [("127.0.0.1", true), ("0.0.0.0", false)] {
+        let address = start(ip, allow_any_host).await;
+        assert_eq!(code(address, "/metrics", other).await, "200", "{ip}");
+    }
 }

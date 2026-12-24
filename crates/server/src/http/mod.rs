@@ -52,6 +52,7 @@ use crate::{
     basic::parse_login,
     commands::Refusal,
     connection::Held,
+    hosts::is_fixed_host,
     logins::{Fingerprint, LoginError, Logins},
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
@@ -168,7 +169,7 @@ pub fn read_everything(text: &str) {
         promql::read_everything(text, &parameters);
     }
     parse_login(text);
-    text::is_fixed_host(text);
+    is_fixed_host(text);
 }
 
 /// Refuses a connection because there are too many.
@@ -682,11 +683,11 @@ impl<'a> Session<'a> {
         }
         let hosts = head.headers.get_all(header::HOST).iter();
         let mut hosts = hosts.map(|host| host.to_str().unwrap_or_default());
-        let is_fixed = hosts.all(text::is_fixed_host)
+        let is_fixed = hosts.all(is_fixed_host)
             && head
                 .uri
                 .authority()
-                .is_none_or(|host| text::is_fixed_host(host.as_str()));
+                .is_none_or(|host| is_fixed_host(host.as_str()));
         if !is_fixed {
             return refuse(
                 "without a password, requests have to use an IP address or localhost, and not another name",

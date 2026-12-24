@@ -485,6 +485,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
             listener,
             access: (!is_open).then(|| access.clone()),
             certificate: certificate.clone().filter(|_| config.status_tls),
+            allow_any_host: config.allow_without_password || config.status_allow_without_password,
         };
         tokio::spawn(serve_status(address, Arc::clone(&monitor)));
     }

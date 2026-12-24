@@ -7,6 +7,7 @@ mod concurrency;
 mod config;
 mod connection;
 pub mod heaps;
+mod hosts;
 #[cfg(feature = "http")]
 mod http;
 #[cfg(not(feature = "http"))]
