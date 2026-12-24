@@ -882,6 +882,56 @@ fn a_release_lost_on_the_way_to_the_replica_doesnt_hold_it_up() {
     }
 }
 
+/// A planned promotion in which voters don't run for a while, as one that waits for its disk: the old primary's just
+/// before it gives up its lease, while its server notes the handover, and the replica's and the witness's after, each
+/// for less than the pause that a server takes for a clock that jumped. What arrived meanwhile waits for them. Once
+/// they run again, the replica is elected at once, and doesn't wait for the lease that it confirmed.
+#[test]
+fn voters_that_pause_during_a_handover_dont_make_it_wait_for_the_lease() {
+    for seed in 0..40 {
+        let mut sim = Sim::new(seed, THREE);
+        let run_until = |sim: &mut Sim, until: Millis| {
+            while sim.now < until {
+                sim.step().unwrap();
+                sim.now += STEP;
+            }
+        };
+        run_until(&mut sim, 3_000);
+        assert_eq!(sim.holder(), Some(0), "seed {seed}");
+        sim.slots[0].handing_over = true;
+        let last = sim.slots[0].history.position;
+        while sim.slots[1].history.position < last {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        let resumes = sim.now + 1 + sim.random.below(1_900);
+        sim.slots[0].paused_until = resumes;
+        run_until(&mut sim, resumes);
+        let out = sim.release(0, false);
+        sim.carry_out(0, out).unwrap();
+        for voter in [1, 2] {
+            sim.slots[voter].paused_until = sim.now + sim.random.below(1_900);
+        }
+        // The replica asks its voter to stand once it has the last change, which the voter takes when it runs again.
+        let stands = sim.slots[1].paused_until.max(sim.now);
+        run_until(&mut sim, stands);
+        let clock = sim.slots[1].clock(sim.now);
+        let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
+        sim.carry_out(1, out).unwrap();
+        sim.slots[1].handing_over = true;
+        let running = sim.slots[2].paused_until.max(sim.now);
+        while sim.holder() != Some(1) {
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(
+                sim.now < running + 1_000,
+                "seed {seed}: the replica waited for the lease that it confirmed, though all voters ran again at \
+                 {running} ms"
+            );
+        }
+    }
+}
+
 /// Holds up, loses, or doubles each `RELEASE` and its copies at random, by up to 3 s, so that they also arrive out of
 /// order with the beats and after the primary went on. Returns the keys of the deliveries that it looked at.
 fn disturb_releases(sim: &mut Sim, seen: &mut std::collections::HashSet<u64>) {

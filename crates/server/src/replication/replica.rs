@@ -549,7 +549,7 @@ async fn ask_to_join(
     };
     tracing::debug!(version, "the primary sends in this version of replication");
     #[cfg(test)]
-    hub.versions.joined.store(version, Ordering::Relaxed);
+    hub.test.joined.store(version, Ordering::Relaxed);
     let mut writer = switched.writer;
     let join = {
         let hub = Arc::clone(hub);
@@ -760,6 +760,7 @@ async fn take_message(
                     last == *expected,
                     "the primary handed over at {last}, but sent changes up to {expected}"
                 );
+                hub.note_step(|| format!("replica: LAST {last}"));
                 handover.last = Some(last);
             }
         }
@@ -919,10 +920,14 @@ async fn take_over(
     control: mpsc::Sender<Message>,
     sender: &mut Stopping<anyhow::Result<()>>,
 ) -> anyhow::Result<Option<Promotion>> {
+    hub.note_step(|| "replica: the last change is stored, so it stands".to_owned());
     // With failover on, the voters choose the term, now that the primary gave up its lease.
     let elected = if hub.failover_promotes() {
         match hub.stand(false).await {
-            Ok(elected) => Some(elected),
+            Ok(elected) => {
+                hub.note_step(|| format!("replica: elected in term {}", elected.0));
+                Some(elected)
+            }
             Err(refusal) => {
                 warn!(%refusal, "the voters didn't elect this replica, so it doesn't take over");
                 let text = "the voters didn't elect the replica".to_owned();
@@ -953,6 +958,7 @@ async fn take_over(
             return Err(error);
         }
     };
+    hub.note_step(|| "replica: promoted".to_owned());
     let terms = hub.lock_state().terms.clone();
     // The old primary refuses writes from now on. If it doesn't hear it, it does so anyway, since it handed over.
     if control.send(Message::Replaced(terms)).await.is_ok() {

@@ -842,6 +842,9 @@ pub async fn serve_voter(
         {
             continue;
         }
+        if matches!(message, VoterMessage::Release { .. }) {
+            hub.note_step(|| format!("voter {}: reads {message:?} from {from}", voting.plan.me));
+        }
         let received = Received {
             from,
             envelope,
@@ -957,7 +960,9 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 stand.since = node.votes().term;
                 standing = Some(stand);
                 refresh_history(&hub, voting, &mut node, witness, stalled.is_some());
-                node.stand_now(now(), force)
+                let out = node.stand_now(now(), force);
+                note_stand(&hub, voting, &out);
+                out
             }
             () = voting.stop.notified() => {
                 warn!("failover is off on this server, so it stops voting");
@@ -966,6 +971,7 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             () = voting.release.notified() => {
                 note_gap(&mut node, &mut ran_at, now());
                 info!("this primary hands over, so it gives up its lease");
+                hub.note_step(|| format!("voter {}: releases", voting.plan.me));
                 node.release(now())
             }
             () = voting.resume.notified() => {
@@ -979,6 +985,7 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 // It speaks this version, whatever it answered before.
                 voting.note_other_version(received.from, None);
                 refresh_history(&hub, voting, &mut node, witness, stalled.is_some());
+                note_received(&hub, voting, &received);
                 node.receive(received.from, &received.envelope, received.message, now())
             }
             _ = shutdown.changed() => break,
@@ -1004,6 +1011,38 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     // Ends the connections to the others.
     drop(outboxes);
     links.shutdown().await;
+}
+
+/// Notes for tests that the voter was asked to stand, and how many voters it asked at once.
+fn note_stand(hub: &Hub, voting: &Voting, out: &[Output]) {
+    hub.note_step(|| {
+        let is_ask = |output: &&Output| {
+            matches!(
+                output,
+                Output::Send {
+                    message: VoterMessage::Ask(_),
+                    ..
+                }
+            )
+        };
+        let asks = out.iter().filter(is_ask).count();
+        format!("voter {}: stands now, and asks {asks}", voting.plan.me)
+    });
+}
+
+/// Notes for tests a message that the voter takes, other than beats and rounds.
+fn note_received(hub: &Hub, voting: &Voting, received: &Received) {
+    if !matches!(
+        received.message,
+        VoterMessage::Beat(_) | VoterMessage::Lease { .. }
+    ) {
+        hub.note_step(|| {
+            format!(
+                "voter {}: receives {:?} from {} in term {}",
+                voting.plan.me, received.message, received.from, received.envelope.term
+            )
+        });
+    }
 }
 
 /// Holds back the votes of a voter whose clock moved on by more than [`GAP_MS`] since it last ran, as at a start. The
@@ -1178,10 +1217,11 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
     if witness {
         return (History::default(), false);
     }
-    let state = hub.lock_state();
-    let term = state.terms.last().number;
-    let role = state.role;
-    drop(state);
+    // The voter never waits for the lock of the state, which is held while it is written to the disk: a slow disk would
+    // stop its beats and answers, and hold up a handover.
+    // The role first, since the term is stored before it.
+    let role = hub.role();
+    let term = hub.last_term();
     let position = Position::new(hub.engine.replication_position().unwrap_or(0));
     let may_stand = match role {
         Role::Replica => {
@@ -1243,8 +1283,23 @@ async fn carry_out(
                 to,
                 envelope,
                 message,
-            } => send(voting, outboxes, to, &envelope, &message),
+            } => {
+                match &message {
+                    VoterMessage::Beat(beat) if beat.primary => hub.note_step(|| {
+                        format!(
+                            "voter {}: sends round {} to {to}",
+                            voting.plan.me, beat.round
+                        )
+                    }),
+                    VoterMessage::Beat(_) | VoterMessage::Lease { .. } => {}
+                    _ => hub.note_step(|| {
+                        format!("voter {}: sends {message:?} to {to}", voting.plan.me)
+                    }),
+                }
+                send(voting, outboxes, to, &envelope, &message);
+            }
             Output::Promote { term, term_id } => {
+                hub.note_step(|| format!("voter {}: won term {term}", voting.plan.me));
                 voting.lock_report().wins += 1;
                 if !voting.promotes() {
                     info!(
