@@ -159,16 +159,14 @@ pub fn total_bytes(directory: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-/// Returns the logs from `first_log` on, in order, and the numbers of those that are missing although later ones are
-/// there. Writes in them are lost. Only a new database has no logs at all.
-///
-/// # Errors
-///
-/// Returns an error if the directory can't be read.
-/// How often a start removed a newer log after a torn one, so that tests can tell that they got that far.
-#[cfg(test)]
-pub static REMOVED_NEWER_LOGS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// What [`settle_switch`] found.
+#[derive(Debug, Default)]
+pub struct Settled {
+    /// The log before, if it is whole but the newer log lacks the mark for it.
+    pub unmarked: Option<Previous>,
+    /// Whether newer logs were removed after a torn one.
+    pub removed_newer: bool,
+}
 
 /// Settles what a switch to a new log left, before a start reads the logs (RFC 0012). A new log takes writes before
 /// the one before is durable through its end, and gets a mark once it is. Only the last log with writes can lack that
@@ -185,7 +183,7 @@ pub static REMOVED_NEWER_LOGS: std::sync::atomic::AtomicUsize =
 /// # Errors
 ///
 /// Returns an error if a log can't be read or removed.
-pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Option<Previous>, EngineError> {
+pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Settled, EngineError> {
     let numbers: Vec<_> = list(directory)
         .map_err(WalError::from)?
         .into_iter()
@@ -199,40 +197,44 @@ pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Option<Previous
         }
     }
     let Some(newer) = newer.filter(|&newer| newer > first_log) else {
-        return Ok(None);
+        return Ok(Settled::default());
     };
     let before = newer - 1;
     if numbers.binary_search(&before).is_err() {
-        return Ok(None);
+        return Ok(Settled::default());
     }
     let Ok(report) = inspect(&path(directory, newer), LogEnd::Open, UnclearStart::Either) else {
-        return Ok(None);
+        return Ok(Settled::default());
     };
     let names = |named: Option<Previous>| named.is_some_and(|it| it.number == before);
     if report.marks.iter().any(|(_, mark)| names(mark.previous)) {
-        return Ok(None);
+        return Ok(Settled::default());
     }
     // Only a log that says from its start that it took writes before the log before was durable can have come before
     // that log's end. Earlier versions, and a switch that synchronized the log before at once, confirmed writes in a
     // new log without any mark, after a log without an end.
     if !report.marks.iter().any(|(_, mark)| names(mark.follows)) {
-        return Ok(None);
+        return Ok(Settled::default());
     }
     let before_path = path(directory, before);
     let report = inspect(&before_path, LogEnd::Open, UnclearStart::Either)?;
     if !report.is_salted {
-        return Ok(None);
+        return Ok(Settled::default());
     }
     match recovery::decide(&report, LogEnd::Open) {
         recovery::Decision::Intact if report.is_complete() => {
             let wal = Wal::open(&before_path)?;
-            Ok(wal.salt().map(|salt| Previous {
+            let unmarked = wal.salt().map(|salt| Previous {
                 number: before,
                 salt,
                 len: report.len,
-            }))
+            });
+            Ok(Settled {
+                unmarked,
+                removed_newer: false,
+            })
         }
-        recovery::Decision::Keep { .. } => Ok(None),
+        recovery::Decision::Keep { .. } => Ok(Settled::default()),
         recovery::Decision::Intact | recovery::Decision::Cut { .. } => {
             for &number in numbers.iter().filter(|&&number| number > before) {
                 warn!(
@@ -244,13 +246,20 @@ pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Option<Previous
                 fs::remove_file(path(directory, number)).map_err(WalError::from)?;
             }
             sync::directory(directory).map_err(WalError::from)?;
-            #[cfg(test)]
-            REMOVED_NEWER_LOGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(None)
+            Ok(Settled {
+                unmarked: None,
+                removed_newer: true,
+            })
         }
     }
 }
 
+/// Returns the logs from `first_log` on, in order, and the numbers of those that are missing although later ones are
+/// there. Writes in them are lost. Only a new database has no logs at all.
+///
+/// # Errors
+///
+/// Returns an error if the directory can't be read.
 pub fn live(directory: &Path, first_log: u64) -> Result<(Vec<LiveLog>, Vec<u64>), EngineError> {
     let numbers = list(directory).map_err(WalError::from)?;
     let live: Vec<_> = numbers

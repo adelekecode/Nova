@@ -312,6 +312,9 @@ struct Hook {
     /// Counts the switches to a new log that had to make the old one durable at once, after a failure.
     #[cfg(test)]
     synced_switches: std::sync::atomic::AtomicUsize,
+    /// Counts the starts that removed newer logs after a torn one.
+    #[cfg(test)]
+    removed_newer_logs: std::sync::atomic::AtomicUsize,
     /// Replaces the time until a log gets a mark while no writes follow.
     #[cfg(test)]
     mark_period: Option<Duration>,
@@ -1037,7 +1040,11 @@ impl Engine {
         memory.set_deletions(Arc::new(deletions));
         memory.learn_store(&mut store, gaps.wide());
         let first_log = store.first_log();
-        let unmarked = logs::settle_switch(directory, first_log)?;
+        let settled = logs::settle_switch(directory, first_log)?;
+        #[cfg(test)]
+        hook.removed_newer_logs
+            .fetch_add(usize::from(settled.removed_newer), std::sync::atomic::Ordering::SeqCst);
+        let unmarked = settled.unmarked;
         let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
         let bytes = wal.file_bytes()?;
 
@@ -2464,14 +2471,15 @@ impl Shared {
         // The new log says from its start that it takes writes before this one is durable. Only such a log can a start
         // remove after a torn one: earlier versions, and a switch that synchronized at once, confirm writes in a new
         // log without a mark.
-        let follows = previous
-            .as_ref()
-            .filter(|_| !is_synced)
-            .map(|previous| nova_storage::Previous {
-                number: previous.number,
-                salt: previous.salt,
-                len: previous.len,
-            });
+        let follows =
+            previous
+                .as_ref()
+                .filter(|_| !is_synced)
+                .map(|previous| nova_storage::Previous {
+                    number: previous.number,
+                    salt: previous.salt,
+                    len: previous.len,
+                });
         let position = self
             .replication
             .get()

@@ -937,6 +937,8 @@ struct Test {
     given_up: Arc<AtomicUsize>,
     /// How often a switch to a new log had to make the old one durable at once, after a failure.
     synced_switches: Arc<AtomicUsize>,
+    /// How often a start removed newer logs after a torn one.
+    removed_newer_logs: AtomicUsize,
     /// How often the log gets a mark while no writes follow, if it isn't the usual period.
     mark_period: Option<Duration>,
 }
@@ -961,6 +963,7 @@ impl Test {
             leaves_all_readable: false,
             given_up: Arc::default(),
             synced_switches: Arc::default(),
+            removed_newer_logs: AtomicUsize::new(0),
             mark_period: None,
         }
     }
@@ -984,6 +987,10 @@ impl Test {
             ..Hook::default()
         };
         let opened = Engine::open_with_hook(&disk.database(), self.options, hook);
+        if let Ok(engine) = &opened {
+            let removed = engine.shared.hook.removed_newer_logs.load(SeqCst);
+            self.removed_newer_logs.fetch_add(removed, SeqCst);
+        }
         opened.map_err(|error| {
             error
                 .to_string()
@@ -1475,9 +1482,9 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     drop(engine);
     drop(watch);
     let images = disk.lock().images.take().unwrap();
-    let removed = crate::logs::REMOVED_NEWER_LOGS.load(SeqCst);
+    let removed = test.removed_newer_logs.load(SeqCst);
     let (problems, _) = test.recover_all(&images.after_losing_power, false);
-    let removed = crate::logs::REMOVED_NEWER_LOGS.load(SeqCst) - removed;
+    let removed = test.removed_newer_logs.load(SeqCst) - removed;
     println!(
         "{durability}: {} images, {} problems, newer logs removed {removed} times",
         images.after_losing_power.len(),
