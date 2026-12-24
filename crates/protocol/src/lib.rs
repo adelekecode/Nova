@@ -3,6 +3,7 @@
 mod arguments;
 mod backup;
 mod delete;
+mod full;
 mod list;
 mod login;
 mod mistakes;
@@ -24,6 +25,7 @@ pub use backup::{
     write_backup, write_backup_status,
 };
 pub use delete::{DeleteCommand, DeleteTarget};
+pub use full::{NO_PLACE, read_first_line};
 pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, write_name};
 pub use login::{DEFAULT_USER, Login, parse_auth};
 pub use mistakes::{InvalidNumber, shown};

@@ -230,6 +230,10 @@ Nova has not had a release yet.
   upgraded. Earlier builds can't read data with such names, and say that it is from a newer version.
   [Limits](docs/COMMANDS.md#formats-and-limits), [RFC 0016](docs/rfcs/0016-longer-names-and-labels.md)
 
+- **A server whose connections are all taken says so in the words of Redis**, `-ERR max number of clients reached`, in
+  place of `ERR TOO_MANY_CONNECTIONS ...`, which libraries for Redis couldn't read. nova-cli and the Rust client still
+  show the code, and the Node.js package says that all connections are taken. Update them together with the server: an
+  older nova-cli takes the new line for a normal answer. [Codes](docs/COMMANDS.md#formats-and-limits)
 - **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
   named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
   number rather than by their whole name. Points that come a little late, as they do when several clients write at

@@ -657,15 +657,14 @@ async fn rejects_connections_over_the_limit() {
     let second = TcpStream::connect(address)
         .await
         .expect("connect second client");
-    let mut second_lines = BufReader::new(second).lines();
-    assert_eq!(
-        second_lines
-            .next_line()
-            .await
-            .expect("read rejection")
-            .expect("rejection response"),
-        "ERR TOO_MANY_CONNECTIONS maximum connection limit reached"
-    );
+    // The client sent nothing, and gets the exact words of Redis, which libraries for Redis look for.
+    let mut rejection = Vec::new();
+    let mut second = BufReader::new(second);
+    second
+        .read_to_end(&mut rejection)
+        .await
+        .expect("read rejection");
+    assert_eq!(rejection, b"-ERR max number of clients reached\r\n");
 
     shutdown.send(()).expect("send shutdown");
     server.await.expect("server task");
