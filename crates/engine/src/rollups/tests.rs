@@ -38,6 +38,7 @@ pub(super) fn rollup(selector: &str, width_ms: i64) -> Rollup {
         width_ms,
         functions: RollupFunctions::ALL,
         retention: Retention::FOREVER,
+        output: super::RollupOutput::Named,
     }
 }
 

@@ -13,8 +13,8 @@ use nova_types::{Retention, Selector, SeriesKey};
 use tracing::{info, warn};
 
 use crate::{
-    ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, Shared, WalError,
-    deletions::deletion_of, logs, replication::command_text, rollups::Rollups,
+    ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, RollupOutput,
+    Shared, WalError, deletions::deletion_of, logs, replication::command_text, rollups::Rollups,
 };
 
 const DELETE_SERIES: u8 = 1;
@@ -24,12 +24,16 @@ const REMOVE_RETENTION: u8 = 4;
 const SET_ROLLUP: u8 = 5;
 const REMOVE_ROLLUP: u8 = 6;
 const CREATE_SERIES: u8 = 7;
-/// The functions of a rollup, by the bit that stands for each in a record.
-const FUNCTIONS: [RollupFunctions; 4] = [
+/// A rollup from one series into another, as `TS.CREATERULE` makes it. Its record is that of [`SET_ROLLUP`].
+const SET_SERIES_ROLLUP: u8 = 8;
+/// The functions of a rollup, by the bit that stands for each in a record. Only a rollup into one series has the
+/// last.
+const FUNCTIONS: [RollupFunctions; 5] = [
     RollupFunctions::MIN,
     RollupFunctions::MAX,
     RollupFunctions::SUM,
     RollupFunctions::COUNT,
+    RollupFunctions::AVG,
 ];
 
 /// A change that isn't a write of points.
@@ -100,7 +104,10 @@ impl Command {
                 writer.text(&selector.to_string());
             }
             Self::SetRollup { rollup, created } => {
-                writer.byte(SET_ROLLUP);
+                writer.byte(match rollup.output {
+                    RollupOutput::Named => SET_ROLLUP,
+                    RollupOutput::Series => SET_SERIES_ROLLUP,
+                });
                 writer.text(&rollup.name);
                 writer.text(&rollup.selector.to_string());
                 writer.number(rollup.width_ms);
@@ -164,7 +171,12 @@ impl Command {
             REMOVE_RETENTION => Self::RemoveRetention {
                 selector: reader.parsed()?,
             },
-            SET_ROLLUP => {
+            code @ (SET_ROLLUP | SET_SERIES_ROLLUP) => {
+                let (output, known) = if code == SET_ROLLUP {
+                    (RollupOutput::Named, FUNCTIONS.len() - 1)
+                } else {
+                    (RollupOutput::Series, FUNCTIONS.len())
+                };
                 let (name, selector, width_ms) =
                     (reader.text()?, reader.parsed()?, reader.number()?);
                 let bits = reader.byte()?;
@@ -174,7 +186,7 @@ impl Command {
                     .fold(RollupFunctions::default(), |all, (_, function)| {
                         all.with(*function)
                     });
-                if bits >> FUNCTIONS.len() != 0 {
+                if bits >> known != 0 {
                     return Err(damaged());
                 }
                 let rollup = Rollup {
@@ -183,6 +195,7 @@ impl Command {
                     width_ms,
                     functions,
                     retention: reader.retention()?,
+                    output,
                 };
                 Self::SetRollup {
                     rollup,
@@ -250,7 +263,7 @@ impl Command {
                 selector,
                 retention,
             } => {
-                if let Some(rule) = rollups.with_output(&selector.metric) {
+                if let Some(rule) = rollups.output_selected(selector) {
                     return Err(EngineError::RollupOutput(rule.rollup.name.clone()));
                 }
                 rules.retain(|rule| rule.selector != *selector);
@@ -591,8 +604,19 @@ mod tests {
                     width_ms: 60_000,
                     functions: RollupFunctions::MIN.with(RollupFunctions::COUNT),
                     retention: Retention::from_millis(86_400_000),
+                    output: RollupOutput::Named,
                 },
                 created: -7,
+            },
+            Command::SetRollup {
+                rollup: Rollup::into_series(
+                    &"cpu{host=\"a\"}".parse().unwrap(),
+                    &"cpu_avg".parse().unwrap(),
+                    RollupFunctions::AVG,
+                    60_000,
+                    Retention::FOREVER,
+                ),
+                created: 3,
             },
             Command::RemoveRollup {
                 name: "cpu:1m".into(),

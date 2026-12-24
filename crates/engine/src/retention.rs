@@ -112,7 +112,7 @@ impl Rules {
 
     /// Returns how long the points of a series are kept.
     pub fn of(&self, key: &SeriesKey) -> Retention {
-        if let Some(rule) = self.rollups.with_output(&key.metric) {
+        if let Some(rule) = self.rollups.output_of(key) {
             return rule.rollup.retention;
         }
         let described = self.descriptions.retention(key);
@@ -128,7 +128,7 @@ impl Rules {
 
     /// Returns where the limit of a series comes from.
     pub fn applied_to(&self, key: &SeriesKey) -> AppliedLimit {
-        if let Some(rule) = self.rollups.with_output(&key.metric) {
+        if let Some(rule) = self.rollups.output_of(key) {
             return AppliedLimit::Rollup(rule.rollup.name.clone());
         }
         if self.descriptions.retention(key).is_some() {
@@ -359,7 +359,7 @@ impl Cutoffs {
     /// Returns the last timestamp of a series that reads can see. Values of rollups are hidden until their period is
     /// complete.
     pub fn last_visible(&self, key: &SeriesKey) -> i64 {
-        let rule = self.rollups().with_output(&key.metric);
+        let rule = self.rollups().output_of(key);
         rule.map_or(i64::MAX, |rule| rule.times.last_visible())
     }
 

@@ -639,7 +639,11 @@ impl Shared {
         if !target.can_be_stored() {
             return Err(EngineError::InvalidDeletion);
         }
-        self.check_no_output(target.metric())?;
+        match &target {
+            Target::Series(series) => self.check_no_output(series)?,
+            Target::Matching(matcher) => self.check_selects_no_output(matcher.selector())?,
+            Target::Values { .. } => {}
+        }
         Ok((target, start, end))
     }
 

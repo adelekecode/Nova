@@ -124,6 +124,10 @@ pub const fn right_for(request: &Request) -> Option<Right> {
             TimeSeriesCommand::Create { .. }
             | TimeSeriesCommand::Add { .. }
             | TimeSeriesCommand::AddMany(_) => Some(Right::Write),
+            // As for `ROLLUP SET`: a rule keeps points until its values are calculated.
+            TimeSeriesCommand::CreateRule(_) | TimeSeriesCommand::DeleteRule { .. } => {
+                Some(Right::Admin)
+            }
         },
     }
 }

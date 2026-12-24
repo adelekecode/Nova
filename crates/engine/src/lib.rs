@@ -102,7 +102,7 @@ pub use restore::{
 };
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
-pub use rollups::{MAX_ROLLUPS, Rollup, RollupFunctions, RollupStatus};
+pub use rollups::{MAX_ROLLUPS, Rollup, RollupFunctions, RollupOutput, RollupStatus};
 use rollups::{Roller, RollupSignals, Rollups};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
@@ -1138,7 +1138,7 @@ impl Engine {
         let is_output = {
             let rules = shared.rules.get();
             let mut series = writes.iter().flat_map(PreparedWrite::series);
-            series.any(|series| rules.rollups().with_output(&series.metric).is_some())
+            series.any(|series| rules.rollups().output_of(series).is_some())
         };
         if is_output {
             return Err(writes);
@@ -1212,8 +1212,8 @@ impl Engine {
         // Clients can't change the values of rollups.
         let rules = shared.rules.get();
         let refused = writes.iter().map(|write| {
-            let mut metrics = write.series().map(|series| &series.metric);
-            let output = metrics.find_map(|metric| rules.rollups().with_output(metric));
+            let mut series = write.series();
+            let output = series.find_map(|series| rules.rollups().output_of(series));
             output.map(|rule| EngineError::RollupOutput(rule.rollup.name.clone()))
         });
         let refused: Vec<_> = refused.collect();
@@ -1665,11 +1665,11 @@ impl Shared {
             let refuse = |_| Err(EngineError::DiskFull(free));
             return series.into_iter().map(refuse).collect();
         }
-        let is_output = |series: &SeriesKey| self.check_no_output(&series.metric).is_err();
+        let is_output = |series: &SeriesKey| self.check_no_output(series).is_err();
         if series.iter().any(|(series, _)| is_output(series)) {
             // This is rare, so the others can take the long way.
             let create = |(series, description): (SeriesKey, Description)| {
-                self.check_no_output(&series.metric)?;
+                self.check_no_output(&series)?;
                 let results = self.describe_now(vec![(series, description)]);
                 results.into_iter().collect()
             };

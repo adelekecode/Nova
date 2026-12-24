@@ -334,7 +334,11 @@ impl<'a> Round<'a> {
         .map_err(failed)?;
         // After the view. So whatever is removed from now on is still in it, and whatever was removed before is noticed.
         let frozen = self.shared.frozen_time(self.rule.number);
-        let start = frozen.max(limit.cutoff(self.rule.created));
+        let mut start = frozen.max(limit.cutoff(self.rule.created));
+        // One that `TS.CREATERULE` made has no values of points from before it, so that nothing surprising appears.
+        if self.rule.destination().is_some() {
+            start = start.max(self.rule.created);
+        }
         let start = self.rule.first_whole_period(start);
 
         let blocks_read = Counter::default();
@@ -568,12 +572,18 @@ impl Shared {
 }
 
 fn value(period: &PeriodSummary, function: RollupFunctions) -> f64 {
+    #[expect(clippy::cast_precision_loss, reason = "a period never has 2^52 points")]
+    let count = period.count as f64;
     match function {
         RollupFunctions::MIN => period.min,
         RollupFunctions::MAX => period.max,
         RollupFunctions::SUM => period.sum,
-        #[expect(clippy::cast_precision_loss, reason = "a period never has 2^52 points")]
-        _ => period.count as f64,
+        // As a query calculates it. Which NaN a division returns depends on the platform.
+        RollupFunctions::AVG => {
+            let average = period.sum / count;
+            if average.is_nan() { f64::NAN } else { average }
+        }
+        _ => count,
     }
 }
 

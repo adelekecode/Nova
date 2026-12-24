@@ -21,6 +21,7 @@ use crate::{
     commands::Refusal,
     monitor::RequestKind,
     queries::{Answered, Queries, QueryRunner, REPLY_POINT_BYTES},
+    rollups::RuleCommand,
     writer::Parts,
 };
 
@@ -34,6 +35,8 @@ pub enum Prepared {
         writes: Writes,
     },
     Read(Read),
+    /// Adds or removes a rule from one series into another.
+    Rule(RuleCommand),
 }
 
 /// A command that only reads.
@@ -91,6 +94,9 @@ impl Prepared {
             TimeSeriesCommand::AddMany(_) => RequestKind::Batch,
             TimeSeriesCommand::Get(_) | TimeSeriesCommand::Range(..) => RequestKind::Range,
             TimeSeriesCommand::GetMany(_) | TimeSeriesCommand::RangeMany(..) => RequestKind::Query,
+            TimeSeriesCommand::CreateRule(_) | TimeSeriesCommand::DeleteRule { .. } => {
+                RequestKind::Rollup
+            }
         }
     }
 
@@ -127,6 +133,14 @@ impl Prepared {
             TimeSeriesCommand::RangeMany(search, options) => {
                 Self::Read(Read::Many(search, Wanted::Range(options)))
             }
+            TimeSeriesCommand::CreateRule(rule) => Self::Rule(RuleCommand::Create(rule)),
+            TimeSeriesCommand::DeleteRule {
+                source,
+                destination,
+            } => Self::Rule(RuleCommand::Delete {
+                source,
+                destination,
+            }),
         })
     }
 }

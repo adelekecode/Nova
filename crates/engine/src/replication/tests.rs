@@ -538,6 +538,7 @@ fn a_removed_rollup_doesnt_keep_a_start_from_working() {
         width_ms: 60_000,
         functions: RollupFunctions::ALL,
         retention: Retention::FOREVER,
+        output: crate::RollupOutput::Named,
     };
     let name = rollup.name.clone();
     engine.set_rollup(rollup).unwrap();
@@ -732,6 +733,7 @@ fn a_replica_logs_a_change_that_its_copy_has_already() {
         width_ms: 60_000,
         functions: RollupFunctions::ALL,
         retention: Retention::FOREVER,
+        output: crate::RollupOutput::Named,
     };
     let name = rollup.name.clone();
     primary.set_rollup(rollup).unwrap();

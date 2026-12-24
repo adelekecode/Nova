@@ -43,7 +43,7 @@ use crate::{
     logins::{Fingerprint, LoginError},
     monitor::RequestKind,
     redis::{self, Connection},
-    replication,
+    replication, rollups,
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
     users::{Right, Rights, changes_data, right_for, right_needed},
@@ -946,6 +946,13 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 }
                 let writes = self.after_creations(writes).await;
                 return self.submit(writes, kind, started, running).await;
+            }
+            Ok(timeseries::Prepared::Rule(command)) => {
+                self.finish_writes().await;
+                let answered = rollups::execute_rule(command, &self.services.engine).await;
+                let answered = answered.map(|answer| (answer, None));
+                let answered = self.confirm_change(changes, answered);
+                return self.finish_answered(kind, started, answered);
             }
             Ok(timeseries::Prepared::Read(command)) => {
                 self.finish_writes().await;
