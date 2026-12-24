@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Bytes a result point of an aggregation takes while it is computed and returned.
-const ROW_BYTES: u64 = size_of::<(i64, Summary)>() as u64 + POINT_BYTES;
+pub const ROW_BYTES: u64 = size_of::<(i64, Summary)>() as u64 + POINT_BYTES;
 
 /// The complete answer to a query.
 #[derive(Clone, Debug, PartialEq)]
