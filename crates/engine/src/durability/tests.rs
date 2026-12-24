@@ -1022,7 +1022,8 @@ fn many_short_operations_dont_add_up() {
         if matches!(waiter, Waiter::Checkpoint) && is_slow.load(SeqCst) {
             let started = Instant::now();
             thread::sleep(Duration::from_millis(50));
-            slowest_so_far.fetch_max(started.elapsed().as_micros() as u64, SeqCst);
+            let micros = u64::try_from(started.elapsed().as_micros()).unwrap();
+            slowest_so_far.fetch_max(micros, SeqCst);
         }
     });
     let writing = Writing::start(&engine);
