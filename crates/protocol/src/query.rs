@@ -65,7 +65,7 @@ fn parse_words(
         None => number(word, Number::Timestamp),
     };
     Ok(QueryCommand {
-        selector: selector.parse()?,
+        selector: Selector::from_client(selector)?,
         start: time(start)?,
         end: time(end)?,
         operation: parse_operation(operation, now.is_some())?,

@@ -226,7 +226,7 @@ fn parse_export(arguments: &[&str], now: i64) -> anyhow::Result<Transfer> {
         _ => bail!("usage: {USAGE}"),
     };
     ensure!(start <= end, "the start is after the end");
-    selector.parse::<Selector>()?;
+    Selector::from_client(selector)?;
     let as_json = match format_of(file, format)? {
         FileFormat::Csv => false,
         FileFormat::JsonLines => true,

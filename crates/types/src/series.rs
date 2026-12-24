@@ -724,20 +724,37 @@ impl std::error::Error for InvalidSelector {}
 /// | `!name` | without the label |
 ///
 /// Values are written as in a [`SeriesKey`]. Label names are not checked, which is left to the query.
+/// Reads a selector as Nova stored it, in a file or a log. A name of a label that isn't
+/// [plain](is_plain_label_name) can be without quotes there, as earlier builds took such names from clients. What a
+/// client sends is read with [`Selector::from_client`].
 impl FromStr for Selector {
     type Err = InvalidSelector;
 
     fn from_str(text: &str) -> Result<Self, InvalidSelector> {
-        let (metric, matchers) = match text.split_once('{') {
-            Some((metric, matchers)) => (metric, parse_matchers(matchers)?),
-            None => (text, Vec::new()),
-        };
-        let metric = MetricName::new(metric).map_err(InvalidSelector::Metric)?;
-        Ok(Self { metric, matchers })
+        parse_selector(text, false)
     }
 }
 
+fn parse_selector(text: &str, is_sent: bool) -> Result<Selector, InvalidSelector> {
+    let (metric, matchers) = match text.split_once('{') {
+        Some((metric, matchers)) => (metric, parse_matchers(matchers, is_sent)?),
+        None => (text, Vec::new()),
+    };
+    let metric = MetricName::new(metric).map_err(InvalidSelector::Metric)?;
+    Ok(Selector { metric, matchers })
+}
+
 impl Selector {
+    /// Reads a selector that a client sent. A name of a label is [plain](is_plain_label_name), or in quotes, as in
+    /// `cpu{"http route"="/"}`. So `cpu{1a}` and `cpu{a b="1"}` are refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidSelector`] when the selector is malformed, or a name of a label without quotes isn't plain.
+    pub fn from_client(text: &str) -> Result<Self, InvalidSelector> {
+        parse_selector(text, true)
+    }
+
     /// Puts the conditions in a fixed order and removes repeated ones, so that selectors with the
     /// same conditions are equal.
     #[must_use]
@@ -784,14 +801,14 @@ impl fmt::Display for Selector {
 }
 
 /// Parses everything after the opening brace.
-fn parse_matchers(text: &str) -> Result<Vec<LabelMatcher>, InvalidSelector> {
+fn parse_matchers(text: &str, is_sent: bool) -> Result<Vec<LabelMatcher>, InvalidSelector> {
     let mut rest = text.trim_start();
     let mut matchers = Vec::new();
     if let Some(after) = rest.strip_prefix('}') {
         rest = after;
     } else {
         loop {
-            let (matcher, after) = parse_matcher(rest)?;
+            let (matcher, after) = parse_matcher(rest, is_sent)?;
             matchers.push(matcher);
             let after = after.trim_start();
             if let Some(after) = after.strip_prefix(',') {
@@ -808,8 +825,9 @@ fn parse_matchers(text: &str) -> Result<Vec<LabelMatcher>, InvalidSelector> {
     Ok(matchers)
 }
 
-/// Parses one condition, and returns it with the text after it.
-fn parse_matcher(text: &str) -> Result<(LabelMatcher, &str), InvalidSelector> {
+/// Parses one condition, and returns it with the text after it. A name without quotes has to be plain if a client
+/// sent it.
+fn parse_matcher(text: &str, is_sent: bool) -> Result<(LabelMatcher, &str), InvalidSelector> {
     let text = text.trim_start();
     let (is_negated, text) = match text.strip_prefix('!') {
         Some(after) => (true, after),
@@ -823,7 +841,11 @@ fn parse_matcher(text: &str) -> Result<(LabelMatcher, &str), InvalidSelector> {
             .find(['=', '!', ',', '}', '"'])
             .ok_or(InvalidSelector::Syntax)?;
         let (name, rest) = text.split_at(end);
-        (name.trim().to_owned(), rest)
+        let name = name.trim();
+        if is_sent && !is_plain_label_name(name) {
+            return Err(InvalidSelector::Syntax);
+        }
+        (name.to_owned(), rest)
     };
     if name.is_empty() {
         return Err(InvalidSelector::Syntax);
@@ -1010,6 +1032,30 @@ mod tests {
         );
         assert!(rollup.parse::<SeriesKey>().is_ok());
         assert!(rollup.parse::<Selector>().is_ok());
+    }
+
+    #[test]
+    fn clients_write_names_that_are_not_plain_in_quotes() {
+        for (sent, quoted) in [
+            ("cpu{1a}", r#"cpu{"1a"}"#),
+            (r#"cpu{a b="1"}"#, r#"cpu{"a b"="1"}"#),
+            ("cpu{!my-host}", r#"cpu{!"my-host"}"#),
+        ] {
+            assert_eq!(
+                Selector::from_client(sent),
+                Err(InvalidSelector::Syntax),
+                "{sent}"
+            );
+            // Files and logs of earlier builds can have them without quotes.
+            let stored: Selector = sent.parse().unwrap();
+            assert_eq!(Selector::from_client(quoted).unwrap(), stored);
+            assert_eq!(stored.to_string(), quoted);
+        }
+        let plain = r#"cpu{ a.b ="1",!_x,host=~"a|b"}"#;
+        assert_eq!(
+            Selector::from_client(plain).unwrap(),
+            plain.parse().unwrap()
+        );
     }
 
     #[test]

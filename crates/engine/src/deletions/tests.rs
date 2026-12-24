@@ -1882,3 +1882,42 @@ fn run_steps(
         assert_eq!(count, vec![expected; usize::from(!model.is_empty())]);
     }
 }
+
+/// `DELETE MATCHING` of earlier builds took names of labels that aren't plain without quotes, and stored them so.
+#[test]
+fn a_deletion_stored_with_a_name_without_quotes_still_applies() {
+    let setup = setup();
+    let directory = tempdir().unwrap();
+    let engine = setup.open(directory.path());
+    write_value(&engine, r#"cpu{host="a"}"#, 1, 1.0);
+    write_value(&engine, r#"cpu{"my-host"="x"}"#, 1, 2.0);
+    delete(&engine, r#"*cpu{!"my-host"}"#, ALL).unwrap();
+    drop(engine);
+    let mut stored = nova_storage::load_deletions(directory.path())
+        .unwrap()
+        .unwrap();
+    let quoted = nova_storage::StoredTarget::Matching(r#"cpu{!"my-host"}"#.into());
+    assert_eq!(stored[0].target, quoted);
+    stored[0].target = nova_storage::StoredTarget::Matching("cpu{!my-host}".into());
+    nova_storage::store_deletions(directory.path(), &stored).unwrap();
+
+    let engine = setup.open(directory.path());
+    assert!(values(&engine, r#"cpu{host="a"}"#).is_empty());
+    assert_eq!(values(&engine, r#"cpu{"my-host"="x"}"#), [(1, 2.0)]);
+    setup.clock.advance(DUE_AFTER_MS);
+    wait_until_erased(&engine);
+    assert!(values(&engine, r#"cpu{host="a"}"#).is_empty());
+    assert_eq!(values(&engine, r#"cpu{"my-host"="x"}"#), [(1, 2.0)]);
+    drop(engine);
+    // The next time that the deletions are stored, the name is in quotes.
+    let engine = setup.open(directory.path());
+    delete(&engine, r#"cpu{host="b"}"#, ALL).unwrap();
+    drop(engine);
+    let stored = nova_storage::load_deletions(directory.path())
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.iter().all(|deletion| deletion.target
+            != nova_storage::StoredTarget::Matching("cpu{!my-host}".into()))
+    );
+}

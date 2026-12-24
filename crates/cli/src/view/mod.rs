@@ -181,7 +181,7 @@ fn parse_live(arguments: &[&str]) -> anyhow::Result<View> {
 }
 
 fn parse_source(selector: &str, operation: &[&str]) -> anyhow::Result<Source> {
-    selector.parse::<Selector>()?;
+    Selector::from_client(selector)?;
     Ok(Source {
         selector: selector.to_owned(),
         operation: operation.iter().map(|&word| word.to_owned()).collect(),

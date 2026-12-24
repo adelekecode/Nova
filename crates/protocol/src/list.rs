@@ -55,7 +55,7 @@ pub fn parse(arguments: &str) -> Result<ListCommand, ParseError> {
                 .split_first()
                 .ok_or(ParseError::WrongArity(forms::LIST))?;
             rest = after;
-            Listed::Series(selector.parse()?)
+            Listed::Series(Selector::from_client(selector)?)
         }
         _ => return Err(ParseError::UnknownCommand(Some(forms::LIST))),
     };
@@ -99,7 +99,7 @@ fn optional_selector(words: &mut &[&str]) -> Result<Option<Selector>, ParseError
         return Ok(None);
     }
     *words = rest;
-    Ok(Some(word.parse()?))
+    Ok(Some(Selector::from_client(word)?))
 }
 
 /// The answer to a [`ListCommand`].

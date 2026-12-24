@@ -429,6 +429,39 @@ mod tests {
         );
     }
 
+    /// A client writes a name of a label that isn't plain in quotes. What a file or log has is read as before.
+    #[test]
+    fn names_of_labels_in_conditions_need_quotes_unless_they_are_plain() {
+        let commands = [
+            "QUERY {} 0 300",
+            "EXPLAIN QUERY {} 0 300",
+            "LIST LABELS {}",
+            "LIST VALUES host {}",
+            "LIST SERIES {}",
+            "MEMORY {}",
+            "DELETE MATCHING {} ALL",
+            "RETENTION SET {} 1d",
+            "RETENTION REMOVE {}",
+            "ROLLUP SET {} EVERY 1h AS hourly",
+        ];
+        for command in commands {
+            for selector in ["cpu{1a}", r#"cpu{a b="1"}"#, "cpu{!my-host}"] {
+                let text = command.replace("{}", selector);
+                let error = parse(&text).unwrap_err();
+                assert_eq!(error.code(), "INVALID_MATCHER", "{text}");
+            }
+            for selector in [
+                r#"cpu{"1a"}"#,
+                r#"cpu{"a b"="1"}"#,
+                r#"cpu{!"my-host"}"#,
+                "cpu{a.b}",
+            ] {
+                let text = command.replace("{}", selector);
+                assert!(parse(&text).is_ok(), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn error_codes_are_stable() {
         assert_eq!(ParseError::UnknownCommand(None).code(), "UNKNOWN_COMMAND");
