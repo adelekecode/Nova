@@ -4,8 +4,8 @@ use std::{collections::BTreeSet, fs, io::ErrorKind, path::Path};
 
 use nova_storage::{
     Backup, BackupEntry, BackupFile, CheckedBackup, DescriptionFile, FaultReason, RestoreWriter,
-    StorageError, StoredDeletion, StoredDescription, StoredRule, StoredTarget, check_backup,
-    store_deletions, store_rules,
+    Segment, StorageError, StoredDeletion, StoredDescription, StoredRule, StoredTarget,
+    check_backup, store_deletions, store_rules,
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
 use tempfile::{TempDir, tempdir};
@@ -334,6 +334,50 @@ fn a_restore_copies_files_only_as_they_were_checked() {
     let error = writer.copy(entry(BackupFile::Segment(3))).unwrap_err();
     assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
     assert_eq!(copied(BackupFile::Segment(3)), None);
+}
+
+/// Only a segment is worth having with damage. A segment of another database doesn't become a part of the new one.
+#[test]
+fn a_restore_refuses_files_that_do_not_belong_in_the_new_database() {
+    let (directory, backup) = backup();
+    let target = tempdir().unwrap();
+    let mut writer = RestoreWriter::start(directory.path(), target.path(), 0).unwrap();
+    for entry in &backup.files {
+        let copied = writer.copy_as_it_is(entry);
+        if matches!(entry.file, BackupFile::Segment(_)) {
+            copied.unwrap();
+        } else {
+            let error = copied.unwrap_err();
+            assert!(matches!(error, StorageError::InvalidInput(_)), "{error}");
+            assert!(!entry.file.path(target.path()).exists());
+        }
+    }
+    let other = Segment::open(BackupFile::Segment(3).path(directory.path())).unwrap();
+    let error = writer.add(&other).unwrap_err();
+    assert!(matches!(error, StorageError::InvalidInput(_)), "{error}");
+}
+
+/// Values of a rollup that can't be calculated again stay frozen, and never less than they were.
+#[test]
+fn a_restore_freezes_rollups_and_forgets_them_without_their_rules() {
+    let (directory, _) = backup();
+    let rollups = [(1, 1, 500, 100), (4, 2, 900, i64::MIN)];
+    let manifest = layout::manifest_with_rollups(7, 5, 9, &[3, 1], &rollups);
+    fs::write(BackupFile::Manifest.path(directory.path()), manifest).unwrap();
+    let target = tempdir().unwrap();
+    let mut writer = RestoreWriter::start(directory.path(), target.path(), 0).unwrap();
+    let frozen = |writer: &RestoreWriter| -> Vec<_> {
+        let rollups = writer.rollups().iter();
+        rollups
+            .map(|rollup| (rollup.number, rollup.frozen))
+            .collect()
+    };
+    writer.freeze_rollup(1, 300);
+    writer.freeze_rollup(1, 200);
+    writer.freeze_rollup(2, 800);
+    assert_eq!(frozen(&writer), [(1, 300), (4, i64::MIN)]);
+    writer.forget_rollups();
+    assert_eq!(frozen(&writer), []);
 }
 
 /// Larger than what is read at once.
