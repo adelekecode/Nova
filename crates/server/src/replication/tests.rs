@@ -368,6 +368,38 @@ async fn replication_is_refused_where_it_cannot_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_gets_the_data_from_before_replication_was_on() {
+    let primary_directory = data_directory();
+    let alone = Server::start(primary_directory.path(), &ReplicationSettings::default()).await;
+    write(alone.address, "cpu", 1..=2).await;
+    alone.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 3..=3).await;
+
+    // The logs that give changes positions lack the first two points, so the replica asks for a copy.
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    replica.stop().await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 4..=4).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4]
+    })
+    .await;
+    replica.stop().await;
+
+    // The primary keeps its place in the stream when it starts again.
+    let position = primary.engine.replication_position();
+    primary.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    assert_eq!(primary.engine.replication_position(), position);
+    primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
     // A primary that keeps no logs for replicas that were away.
     let primary_directory = data_directory();

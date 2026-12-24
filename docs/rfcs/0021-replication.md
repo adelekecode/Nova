@@ -304,6 +304,9 @@ On the primary:
 replication = true
 ```
 
+The primary can have data already. That data counts as the first change, which no log has, so a new replica gets it with
+a [copy](#the-copy).
+
 On the replica, with an empty data directory:
 
 ```toml
