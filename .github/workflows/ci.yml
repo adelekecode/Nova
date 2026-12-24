@@ -35,6 +35,7 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - run: python3 scripts/check_versions.py
       - run: python3 scripts/licenses.py --check
+      - run: python3 scripts/soak.py --check
       # What stores and selects data has to stay free of the rules of Prometheus, which only the server may use.
       - name: Check that the engine doesn't use PromQL
         run: |

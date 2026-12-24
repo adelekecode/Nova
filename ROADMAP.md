@@ -112,7 +112,8 @@ Build the measurement system before optimizing the engine.
   high-cardinality labels
 - [x] End-to-end throughput, p50/p95/p99/p999 latency, memory, CPU, disk, and recovery benchmarks
 - [ ] Soak tests lasting hours and days. The program is written ([soak.py](scripts/README.md#hours-and-days)) and runs
-  for five hours in the weekly checks, which haven't run it yet; no run of days has been made
+  for five hours every Saturday, judging growth by its slope between restarts, but hasn't run yet; no run of days has
+  been made
 - [x] Flamegraph and allocation profiling scripts ([how to use them](scripts/README.md)). A flame graph hasn't been
   recorded yet
 - [x] Machine-readable benchmark results and regression thresholds

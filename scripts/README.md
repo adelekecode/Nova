@@ -125,14 +125,27 @@ program.
 
 ## Hours and days
 
-`python3 scripts/soak.py target/release/nova-server --hours 24 --work /var/tmp/soak` writes and reads for as long as it
-is told, with points that expire after `--retention` (1h), and restarts Nova every hour, by turns with SIGTERM and
-SIGKILL. Every answer is checked against what was written: each confirmed point with its value, nothing that wasn't
-written, exact counts and sums, and no points older than the limit. It notes Nova's memory, open files, and the size and
-number of its files every minute in `samples.csv`. Once the first expiry has settled, it fails if they grew by more than
-25% and a little more, if writes became much slower, if a write was refused or none was confirmed for 30 seconds, or if
-Nova started much slower at the end. It runs for five hours in the weekly checks, and for half an hour on a disk that
-takes 20 MB and 200 writes per second, through `systemd-run` as in `slow_disk.sh`. `--minutes 1` tries the script.
+`python3 scripts/soak.py target/release/nova-server --hours 5 --work /var/tmp/soak` writes and reads for as long as it
+is told, with points that expire after `--retention` (1h). Each writer has series that stay and series that come and go,
+one replaced every two seconds, as containers do. Every answer is checked against what was written: each confirmed
+point with the value that follows from its series and timestamp, nothing that wasn't written, exact counts and sums, and
+no points older than the limit. Now and then it makes a backup, deletes points, changes a rollup and a rule of
+retention, and lets Redis clients connect and leave. Nova is restarted once in the middle and once at the end, and
+every series is read back whole each time.
+
+Every minute it notes Nova's memory, open files, the size and number of its files, its series, the merges that wait, and
+whether something fails, in `samples.csv`. Once the first expiry has settled, it fits a line through the samples of each
+stretch without a restart, and fails if the slope per hour is clearly above zero and above the limit: 1 MiB of memory,
+one open file, 8 MiB on disk, four files, and 50 series per hour, each with an option such as `--limit-resident-mib`. The
+table at the end gives each slope with its uncertainty and the smallest leak that the run could have seen. A run too
+short to judge exits with 2. It also fails if a write or a chore was refused, no write was confirmed for 30 seconds,
+merges waited during the whole last half, or Nova reported a fault or an unusable segment. The samples stay in the file
+also when it fails or is interrupted.
+
+It runs for five hours [every Saturday](../.github/workflows/soak.yml), and for half an hour on a disk that takes 20 MB
+and 200 writes per second, through `systemd-run` as in `slow_disk.sh`. Runs of days work the same way with `--hours 72`,
+on a machine of their own. `--check` tries the judging of growth with made-up samples, in a second, as the normal
+checks do. `--minutes 1` tries the rest.
 
 ## Starting again
 
