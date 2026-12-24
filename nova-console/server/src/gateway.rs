@@ -67,9 +67,10 @@ impl Key {
                 "This API key isn't allowed to do that.",
             ));
         }
-        let instance = app.instances.get(self.database).ok_or_else(|| {
-            ApiError::unavailable("The database isn't running. Start it in the console.")
-        })?;
+        let instance = app
+            .instances
+            .get(self.database)
+            .ok_or_else(|| ApiError::unavailable(app.instances.absence(self.database)))?;
         limit(&instance).check()?;
         Ok(instance)
     }

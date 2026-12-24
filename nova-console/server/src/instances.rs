@@ -72,6 +72,8 @@ pub enum State {
     Starting,
     Running,
     Failed(String),
+    /// Its files are missing, and a backup is on its way. The text says why that takes longer.
+    Restoring(Option<String>),
 }
 
 struct Slot {
@@ -86,6 +88,9 @@ pub struct Instances {
     nova_server: PathBuf,
     root: PathBuf,
     slots: Mutex<HashMap<Uuid, Slot>>,
+    /// Databases without their files, and what is in the way of a backup. None of them starts, because what is written
+    /// into an empty one would be in the way of its backup.
+    lost: Mutex<HashMap<Uuid, Option<String>>>,
     /// Held while a database starts or stops, so that only one thing happens to it at a time.
     changes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     crashed: mpsc::UnboundedSender<Uuid>,
@@ -117,6 +122,7 @@ impl Instances {
             nova_server: nova_server.canonicalize()?,
             root: root.canonicalize()?,
             slots: Mutex::default(),
+            lost: Mutex::default(),
             changes: Mutex::default(),
             crashed,
             plans: std::sync::OnceLock::new(),
@@ -144,6 +150,9 @@ impl Instances {
     }
 
     pub fn state(&self, id: Uuid) -> State {
+        if let Some(problem) = lock(&self.lost).get(&id) {
+            return State::Restoring(problem.clone());
+        }
         self.slots()
             .get(&id)
             .map_or(State::Stopped, |slot| slot.state.clone())
@@ -169,7 +178,52 @@ impl Instances {
         self.start_locked(id).await
     }
 
+    /// Keeps a database from starting until it is settled where its data comes from.
+    pub fn set_lost(&self, id: Uuid, problem: Option<String>) {
+        lock(&self.lost).insert(id, problem);
+    }
+
+    /// Says what is in the way of a backup, unless the wait is over.
+    pub fn set_problem(&self, id: Uuid, problem: &str) {
+        if let Some(found) = lock(&self.lost).get_mut(&id) {
+            *found = Some(problem.to_owned());
+        }
+    }
+
+    pub fn is_lost(&self, id: Uuid) -> bool {
+        lock(&self.lost).contains_key(&id)
+    }
+
+    /// Runs `work`, which puts the folder of a lost database in place, and lets it start from then on. Returns `None`
+    /// if somebody else settled that before, or deleted the database.
+    pub async fn settle<T>(
+        &self,
+        id: Uuid,
+        work: impl AsyncFnOnce(&Path) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let change = self.change(id);
+        let _change = change.lock().await;
+        if !self.is_lost(id) {
+            return Ok(None);
+        }
+        let result = work(&self.directory(id)).await?;
+        lock(&self.lost).remove(&id);
+        Ok(Some(result))
+    }
+
+    /// Why nobody can use a database at the moment, for the programs that try.
+    pub fn absence(&self, id: Uuid) -> &'static str {
+        if self.is_lost(id) {
+            "The database is being restored from its backup. Try again in a minute."
+        } else {
+            "The database isn't running. Start it in the console."
+        }
+    }
+
     async fn start_locked(&self, id: Uuid) -> anyhow::Result<Arc<Instance>> {
+        if self.is_lost(id) {
+            bail!("{id} is being restored");
+        }
         if let Some(instance) = self.get(id) {
             return Ok(instance);
         }
@@ -251,6 +305,8 @@ impl Instances {
 
     /// Stops a database and deletes all its data.
     pub async fn delete(&self, id: Uuid) -> io::Result<()> {
+        // So that no backup comes back for it.
+        lock(&self.lost).remove(&id);
         self.stop(id).await;
         match tokio::fs::remove_dir_all(self.directory(id)).await {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),

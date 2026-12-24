@@ -21,7 +21,7 @@ use crate::{
     command::{self, Access, Answer, Question},
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE, State as Running},
-    secret, time,
+    restore, secret, time,
     together::together,
 };
 
@@ -30,11 +30,20 @@ pub struct Database {
     id: Uuid,
     name: String,
     created_at: i64,
-    /// `running`, `starting`, `stopped`, or `failed`.
+    /// `running`, `starting`, `stopped`, `failed`, or `restoring`.
     state: &'static str,
     problem: Option<String>,
+    loss: Option<Loss>,
     has_sample: bool,
     stats: Option<Stats>,
+}
+
+/// What happened to the data of a database that came back without it.
+#[derive(Serialize)]
+struct Loss {
+    at: i64,
+    /// The time of the backup that is in its place. `None` if it started empty.
+    restored_from: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -47,7 +56,9 @@ struct Stats {
 }
 
 const COLUMNS: &str =
-    "id, name, (extract(epoch FROM created_at) * 1000)::bigint AS created_at, is_running";
+    "id, name, (extract(epoch FROM created_at) * 1000)::bigint AS created_at, is_running,
+     (extract(epoch FROM lost_at) * 1000)::bigint AS lost_at,
+     (extract(epoch FROM restored_from) * 1000)::bigint AS restored_from, is_loss_seen";
 
 async fn describe(app: &App, row: &Row) -> Database {
     let id = row.get("id");
@@ -55,6 +66,7 @@ async fn describe(app: &App, row: &Row) -> Database {
         Running::Running => ("running", None),
         Running::Starting => ("starting", None),
         Running::Failed(problem) => ("failed", Some(problem)),
+        Running::Restoring(problem) => ("restoring", problem),
         Running::Stopped if row.get("is_running") => ("starting", None),
         Running::Stopped => ("stopped", None),
     };
@@ -68,6 +80,13 @@ async fn describe(app: &App, row: &Row) -> Database {
         created_at: row.get("created_at"),
         state,
         problem,
+        loss: row
+            .get::<_, Option<i64>>("lost_at")
+            .filter(|_| !row.get::<_, bool>("is_loss_seen"))
+            .map(|at| Loss {
+                at,
+                restored_from: row.get("restored_from"),
+            }),
         has_sample: app.samples.is_running(id),
         stats,
     }
@@ -108,7 +127,7 @@ pub async fn find_running(app: &App, user: &User, id: Uuid) -> ApiResult<Arc<Ins
     check_owner(app, user, id).await?;
     app.instances
         .get(id)
-        .ok_or_else(|| ApiError::unavailable("The database isn't running."))
+        .ok_or_else(|| ApiError::unavailable(app.instances.absence(id)))
 }
 
 pub async fn list(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Vec<Database>>> {
@@ -226,10 +245,48 @@ pub async fn start(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     set_running(&app, &user, id, true).await?;
+    if app.instances.is_lost(id) {
+        return Err(ApiError::unavailable(
+            "The database is being restored from its backup, and starts by itself afterwards.",
+        ));
+    }
     app.instances
         .start(id)
         .await
         .map_err(|_| ApiError::unavailable("The database didn't start."))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends the wait for a backup that can't be had at the moment. The backup stays where it is.
+pub async fn start_empty(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    check_owner(&app, &user, id).await?;
+    if !matches!(app.instances.state(id), Running::Restoring(Some(_))) {
+        let message = "The database isn't waiting for a backup that can't be had.";
+        return Err(ApiError::new(StatusCode::CONFLICT, "NOT_WAITING", message));
+    }
+    restore::settle_empty(&app, id).await?;
+    set_running(&app, &user, id, true).await?;
+    app.instances
+        .start(id)
+        .await
+        .map_err(|_| ApiError::unavailable("The database didn't start."))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Closes the note about lost data.
+pub async fn see_loss(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    check_owner(&app, &user, id).await?;
+    let client = app.postgres.get().await?;
+    let query = "UPDATE databases SET is_loss_seen = true WHERE id = $1";
+    client.execute(query, &[&id]).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

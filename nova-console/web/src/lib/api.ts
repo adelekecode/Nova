@@ -161,8 +161,11 @@ export type Database = {
   id: string;
   name: string;
   created_at: number;
-  state: "running" | "starting" | "stopped" | "failed";
+  state: "running" | "starting" | "stopped" | "failed" | "restoring";
+  /** While it is restored: what is in the way of its backup. */
   problem: string | null;
+  /** Its data was lost. `restored_from` is the time of the backup in its place, or null if it started empty. */
+  loss: { at: number; restored_from: number | null } | null;
   has_sample: boolean;
   stats: Stats | null;
 };

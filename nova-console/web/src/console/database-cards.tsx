@@ -208,7 +208,11 @@ function Card({
               <p className="flex h-[52px] items-center text-[13px] text-muted">
                 {database.state === "starting"
                   ? "Ready in a moment."
-                  : database.state === "failed"
+                  : database.state === "restoring"
+                    ? database.problem
+                      ? "It waits for its backup. Open it to see why."
+                      : "Its backup is on the way."
+                    : database.state === "failed"
                     ? "It stopped working. Open it to see why."
                     : !isRunning
                       ? "Stopped. Open it to start it."

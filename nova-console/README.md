@@ -85,7 +85,7 @@ Use **another GitHub app** than the one for your machine, because an app has one
 
 ### Server: Railway
 
-This is how the hosted console runs. Railway keeps no files between deploys unless the service has a volume at `/data`, so without one, every deploy empties every database.
+This is how the hosted console runs. Railway keeps no files between deploys unless the service has a volume at `/data`, so without one, every deploy empties every database. The server looks for that when it starts, and its log then has an error with `THE DATABASES ARE LIKELY TO BE LOST`.
 
 Everything happens in Railway's dashboard. [`server/.env.railway.example`](server/.env.railway.example) holds the variables.
 
@@ -129,13 +129,14 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 - Imported files are read in the browser. Only their points reach the server, with the same checks as those of programs.
 - The Data page gets new points over a WebSocket from this server, so it only shows live what is written through this server.
 - Alerts go to the Discord or Slack channels and the webhooks that somebody adds, with the names of series and their values. A webhook has to be on the public internet, and each message to it is signed.
-- **Backups need the `BACKUP_` settings.** Without them, the volume holds the only copy of all databases.
+- **Backups need the `BACKUP_` settings.** Without them, the volume holds the only copy of all databases. A database whose files are missing when the server starts comes back from its last backup by itself, as [`deploy/README.md`](deploy/README.md#what-comes-back-by-itself) says.
 
 ## Test
 
 ```bash
 node --test nova-console/server/test/console.test.mjs
 node --test nova-console/server/test/ending.test.mjs
+node --test nova-console/server/test/restore.test.mjs
 ```
 
 This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`.

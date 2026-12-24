@@ -61,6 +61,7 @@ const states = {
   running: ["Running", "bg-good", "text-good"],
   starting: ["Starting", "bg-warning breathing", "text-warning"],
   stopped: ["Stopped", "bg-faint", "text-muted"],
+  restoring: ["Restoring", "bg-warning breathing", "text-warning"],
   failed: ["Not working", "bg-danger", "text-danger"],
 } as const;
 

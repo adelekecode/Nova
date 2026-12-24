@@ -91,13 +91,16 @@ export function SettingsPage() {
           text={
             isOn
               ? "A stopped database keeps its data, but programs can't write or ask."
-              : (database.problem ??
-                "Its data is kept. Start it to write and ask again.")
+              : database.state === "restoring"
+                ? (database.problem ??
+                  "Its backup is on the way. It starts by itself afterwards.")
+                : (database.problem ??
+                  "Its data is kept. Start it to write and ask again.")
           }
         >
           <div className="flex items-center gap-4">
             <StateLabel state={database.state} />
-            <Button
+            {database.state !== "restoring" && <Button
               look="quiet"
               icon={isOn ? "stop" : "play"}
               isBusy={busy === "state"}
@@ -111,7 +114,7 @@ export function SettingsPage() {
               }
             >
               {isOn ? "Stop" : "Start"}
-            </Button>
+            </Button>}
           </div>
         </Row>
         <Row title="History" text="Older points are removed by themselves.">

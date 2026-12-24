@@ -15,9 +15,11 @@ import {
   type Metric,
   type User,
 } from "../lib/api.ts";
+import { moment } from "../lib/format.ts";
 import { useResource, useTheme, type Resource } from "../lib/hooks.ts";
 import {
   Button,
+  Dialog,
   IconButton,
   Menu,
   menuItem,
@@ -103,7 +105,7 @@ export function Shell({ user }: { user: User }) {
               button={
                 <span className="flex h-10 items-center gap-2.5 rounded-md border border-line-strong px-3 hover:bg-sunken lg:h-11">
                   <span
-                    className={`size-2 shrink-0 rounded-full ${current ? { running: "bg-good", starting: "bg-warning breathing", stopped: "bg-faint", failed: "bg-danger" }[current.state] : "bg-line-strong"}`}
+                    className={`size-2 shrink-0 rounded-full ${current ? { running: "bg-good", starting: "bg-warning breathing", restoring: "bg-warning breathing", stopped: "bg-faint", failed: "bg-danger" }[current.state] : "bg-line-strong"}`}
                   />
                   <span className="min-w-0 flex-1 truncate text-sm font-semibold">
                     {current?.name ?? "All databases"}
@@ -364,7 +366,52 @@ function Loaded({
     if (count) metrics.reload();
   }, [count, metrics.reload]);
   return (
-    <Outlet context={{ ...shell, database, metrics } satisfies FrameContext} />
+    <>
+      {database.loss && database.state !== "restoring" && (
+        <LossNote database={database} onClosed={shell.databases.reload} />
+      )}
+      <Outlet
+        context={{ ...shell, database, metrics } satisfies FrameContext}
+      />
+    </>
+  );
+}
+
+/** Says once that points are missing, until its owner closes it. */
+function LossNote({
+  database: { id, loss },
+  onClosed,
+}: {
+  database: Database;
+  onClosed: () => void;
+}) {
+  const [error, setError] = useState<unknown>();
+  const close = () =>
+    call("POST", `/databases/${id}/loss-seen`).then(onClosed, setError);
+  return (
+    <div className="mx-auto max-w-[1180px] px-5 pt-5 sm:px-8">
+      <div
+        role="status"
+        className="flex items-start gap-3 rounded-md border border-line bg-surface px-4 py-3 text-sm"
+      >
+        <Icon name="warning" className="mt-0.5 shrink-0 text-warning" />
+        <p className="min-w-0 flex-1">
+          The server lost the data of this database, and noticed it on{" "}
+          {moment(loss!.at)}.{" "}
+          {loss!.restored_from === null
+            ? "It started again without its old points. New ones are stored as always."
+            : `It was restored from its backup of ${moment(loss!.restored_from)}. Points that were written after that are missing, and those that were deleted after it are back.`}
+          {Boolean(error) && ` ${messageOf(error)}`}
+        </p>
+        <button
+          type="button"
+          className="shrink-0 font-semibold underline underline-offset-2"
+          onClick={close}
+        >
+          Close
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -438,6 +485,82 @@ export const ChartSpace = ({ height }: { height: number }) => (
   </div>
 );
 
+/** Its files are missing, and it waits for its backup. */
+function Restoring({
+  database,
+  onStarted,
+}: {
+  database: Database;
+  onStarted: () => void;
+}) {
+  const [isAsking, setAsking] = useState(false);
+  const [isBusy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>();
+  const startEmpty = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await call("POST", `/databases/${database.id}/start-empty`);
+      setAsking(false);
+    } catch (error) {
+      setError(error);
+    }
+    onStarted();
+    setBusy(false);
+  };
+  return (
+    <section className="max-w-xl rounded-xl border border-line bg-surface p-7">
+      <StateLabel state={database.state} />
+      <h2 className="title mt-3 text-xl">
+        {database.problem
+          ? "The database waits for its backup"
+          : "The database is being restored"}
+      </h2>
+      <p className="mt-2 text-muted">
+        The server lost its data, so its last backup is put in its place.
+        Programs can't write or ask until then.
+      </p>
+      <p className="mt-2 text-muted">
+        {database.problem ?? "It starts by itself as soon as that is done."}
+      </p>
+      {database.problem && (
+        <Button look="quiet" className="mt-6" onClick={() => setAsking(true)}>
+          Start empty…
+        </Button>
+      )}
+      <Dialog
+        title="Start without the old data?"
+        isOpen={isAsking}
+        onClose={() => setAsking(false)}
+      >
+        <p className="text-muted">
+          <b className="text-ink">{database.name}</b> starts at once, without
+          any of its old points. Programs can write and ask again.
+        </p>
+        <p className="mt-3 text-muted">
+          The console stops waiting for the backup. It isn't deleted now, but
+          backups are only kept for about a week. The people who run this
+          console can put it back until then, and it would replace what you
+          write from now on.
+        </p>
+        {Boolean(error) && (
+          <div className="mt-4">
+            <Problem>{messageOf(error)}</Problem>
+          </div>
+        )}
+        <div className="mt-6 flex justify-end gap-2">
+          <Button look="quiet" onClick={() => setAsking(false)}>
+            Keep waiting
+          </Button>
+          <Button isBusy={isBusy} onClick={startEmpty}>
+            {isBusy ? "Starting…" : "Start empty"}
+          </Button>
+        </div>
+      </Dialog>
+    </section>
+  );
+}
+
 /** Shown instead of a page that needs a running database. */
 export function NotRunning({
   database,
@@ -449,6 +572,8 @@ export function NotRunning({
   const [isBusy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
   const navigate = useNavigate();
+  if (database.state === "restoring")
+    return <Restoring database={database} onStarted={onStarted} />;
   const start = async () => {
     setBusy(true);
     setError(undefined);

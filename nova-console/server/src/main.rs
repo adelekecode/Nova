@@ -25,6 +25,7 @@ mod limits;
 mod live;
 mod news;
 mod overview;
+mod restore;
 mod sample;
 mod secret;
 mod storage;
@@ -82,11 +83,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments
-        .first()
-        .is_some_and(|command| command == "restore")
-    {
-        return backup::restore(&arguments[1..]).await;
+    match arguments.first().map(String::as_str) {
+        Some("backup") => return backup::by_hand(&arguments[1..]).await,
+        Some("restore") => return restore::by_hand(&arguments[1..]).await,
+        _ => {}
     }
     let config = Config::load()?;
     let postgres = db::connect(&config.database_url, config.database_ca_file.as_deref()).await?;
@@ -134,8 +134,13 @@ async fn main() -> anyhow::Result<()> {
     if app.config.claude.is_none() {
         info!("there is no assistant: ANTHROPIC_API_KEY is not set");
     }
-    storage::tell(app.instances.root(), app.config.backups.is_some());
+    let is_kept = storage::tell(app.instances.root(), app.config.backups.is_some());
+    // Before anything can start a database, as starting one without its files makes it an empty one.
+    let lost = restore::find_lost(&app)
+        .await
+        .context("can't compare the databases with their files")?;
     tokio::spawn(start_databases(Arc::clone(&app)));
+    tokio::spawn(restore::bring_back(Arc::clone(&app), lost, is_kept));
     tokio::spawn(cache::keep(Arc::clone(&app)));
     tokio::spawn(backup::keep(Arc::clone(&app)));
     tokio::spawn(alerts::keep(Arc::clone(&app)));
@@ -179,7 +184,9 @@ async fn start_databases(app: Arc<App>) {
         // A failure is logged, and the console shows it to the owner.
         Ok(ids) => {
             // One after the other, the last ones would be away for long after every new version of the console.
-            let starts = ids.into_iter().map(|id| app.instances.start(id));
+            // Those that wait for a backup start once it is there.
+            let ids = ids.into_iter().filter(|id| !app.instances.is_lost(*id));
+            let starts = ids.map(|id| app.instances.start(id));
             together(STARTS_AT_ONCE, starts.collect()).await;
         }
         Err(error) => warn!(
@@ -202,6 +209,8 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/databases/{id}/start", post(databases::start))
         .route("/databases/{id}/stop", post(databases::stop))
+        .route("/databases/{id}/start-empty", post(databases::start_empty))
+        .route("/databases/{id}/loss-seen", post(databases::see_loss))
         .route("/databases/{id}/sample", post(databases::add_sample))
         .route("/databases/{id}/metrics", get(databases::metrics))
         .route(
