@@ -60,7 +60,7 @@ work should be planned.
 | Fuzz targets | For both protocols, PromQL, replication, and every file format of a database. They run each week | On 2026-12-21, the target `manifest` failed. It expects Nova to refuse a database whose segment is missing, and Nova opens it now and reports the segment |
 | Sanitizer and Miri | A weekly job for each | A complete run on GitHub. On 2026-12-21, one test with a limit of 2 seconds took 2.7 under the sanitizer, and one Miri job reached its limit of 90 minutes |
 | Label explosions | Limits on series, labels, and memory | A benchmark that shows the effect |
-| Background work | It has a thread of its own, checkpoints go before merges, and it waits for room on a full disk | A limit on how much it writes, if measurements on a slow disk show that it helps |
+| Background work | It has a thread of its own, checkpoints go before merges, it waits for room on a full disk, and it syncs large files in parts, so that writes don't wait for long on a slow one | Nothing that [the measurements](rfcs/0012-full-and-slow-disks.md#measuring-a-slow-disk) show |
 | Reading from replicas | Replicas answer queries, refuse writes, and show how far they are behind | Documentation of what a client can see after its own write, with a test for each statement |
 | Replication between versions | Servers agree on a version when they connect | A second version, and a test with both |
 | Grafana | Its Prometheus data source works with Nova | A ready dashboard |
@@ -486,8 +486,10 @@ rollups have to match it.
 ### N-25: Keep working when the disk is full or slow
 
 **A full disk is done.** [RFC 0012](rfcs/0012-full-and-slow-disks.md) describes it, and
-[OPERATIONS.md](OPERATIONS.md#disk-space) the limits. **Missing** is the last part, a slow disk: first a measurement of
-how long writes wait with and without merges, and a limit on merging only if that shows that it helps.
+[OPERATIONS.md](OPERATIONS.md#disk-space) the limits.
+
+**A slow disk was measured.** Merges made writes wait for up to 51 seconds at 20 MB/s. Since large files are synced in
+parts, it is some tenths of a second, so [a limit on merging](rfcs/0012-full-and-slow-disks.md#limiting-merges) isn't built.
 
 **Goal:** A disk that fills up leads to early warnings and refused writes, and background work doesn't slow down
 clients.

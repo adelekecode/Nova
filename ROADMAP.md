@@ -139,7 +139,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Group commit that shares each sync without adding a delay
 - [x] Single logical command executor benchmarked against sharded alternatives
 - [ ] Background worker scheduling isolated from foreground latency. Background work has a thread of its own and waits
-  for room on a full disk. A limit on how much it writes waits for measurements on slow disks
+  for room on a full disk. It syncs large files in parts, so that writes don't wait for long on slow disks
 
 **Exit criteria**
 
