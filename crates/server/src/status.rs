@@ -1,13 +1,19 @@
 //! A small HTTP server for monitoring systems. It only answers `GET` and `HEAD` requests without a body, one
 //! for each connection.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 use nova_metrics::Exposition;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    sync::Semaphore,
+    sync::Notify,
     time::timeout,
 };
 use tracing::debug;
@@ -21,8 +27,8 @@ use crate::{
     users::Right,
 };
 
-/// Others wait until one of these is done.
-const MAX_REQUESTS: usize = 64;
+/// Another one ends the connection that has kept its place the longest.
+const MAX_CONNECTIONS: usize = 64;
 /// How long a client has to send its request and to read the response.
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD_BYTES: usize = 8 * 1024;
@@ -67,24 +73,30 @@ pub async fn serve_status(address: StatusAddress, monitor: Arc<Monitor>) {
         access,
         certificate,
     } = address;
-    let permits = Arc::new(Semaphore::new(MAX_REQUESTS));
-    loop {
-        let permit = Arc::clone(&permits).acquire_owned().await;
+    let places = Arc::new(Places::default());
+    for number in 0.. {
         let (stream, peer) = accept(&listener).await;
+        let place = places.enter(number);
         let (monitor, access) = (Arc::clone(&monitor), access.clone());
         let certificate = certificate.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             let answer = async {
                 let Some(certificate) = &certificate else {
-                    return answer(stream, peer, access.as_ref(), &monitor).await;
+                    return answer(stream, peer, access.as_ref(), &monitor, &place).await;
                 };
                 match tls::shake_hands(stream, certificate, Language::Status).await? {
-                    Some(stream) => answer(stream, peer, access.as_ref(), &monitor).await,
+                    Some(stream) => answer(stream, peer, access.as_ref(), &monitor, &place).await,
                     None => Ok(()),
                 }
             };
-            match timeout(TIMEOUT, answer).await {
+            let result = tokio::select! {
+                result = timeout(TIMEOUT, answer) => result,
+                () = place.taken.notified() => {
+                    debug!(%peer, "another status request needed the place of this one");
+                    return;
+                }
+            };
+            match result {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => debug!(%peer, %error, "status request failed"),
                 Err(_) => debug!(%peer, "status request took too long"),
@@ -93,15 +105,73 @@ pub async fn serve_status(address: StatusAddress, monitor: Arc<Monitor>) {
     }
 }
 
+/// The connections that are open, in the order in which they lose their place: first those without a complete request,
+/// and of these the oldest. A real request is complete in a moment, so clients that send nothing, or a byte now and
+/// then, can't keep others from an answer.
+#[derive(Debug, Default)]
+struct Places(Mutex<BTreeMap<(bool, u64), Arc<Notify>>>);
+
+impl Places {
+    /// Gives a connection a place, and takes that of another if there are too many. Later ones have higher numbers.
+    fn enter(self: &Arc<Self>, number: u64) -> Place {
+        let taken = Arc::new(Notify::new());
+        let mut open = self.lock();
+        if open.len() >= MAX_CONNECTIONS
+            && let Some((_, first)) = open.pop_first()
+        {
+            first.notify_one();
+        }
+        open.insert((false, number), Arc::clone(&taken));
+        drop(open);
+        Place {
+            places: Arc::clone(self),
+            number,
+            taken,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<(bool, u64), Arc<Notify>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The place of one connection.
+struct Place {
+    places: Arc<Places>,
+    number: u64,
+    /// Told when another connection gets the place.
+    taken: Arc<Notify>,
+}
+
+impl Place {
+    /// From now on, connections without a complete request lose their place before this one.
+    fn has_request(&self) {
+        let mut open = self.places.lock();
+        if let Some(taken) = open.remove(&(false, self.number)) {
+            open.insert((true, self.number), taken);
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.places.lock();
+        open.remove(&(false, self.number));
+        open.remove(&(true, self.number));
+    }
+}
+
 async fn answer(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     peer: SocketAddr,
     access: Option<&Access>,
     monitor: &Monitor,
+    place: &Place,
 ) -> io::Result<()> {
     let Some(head) = read_head(&mut stream).await? else {
         return Ok(());
     };
+    place.has_request();
     let mut response = respond(&head, monitor);
     if response.is_protected
         && let Some(access) = access
@@ -237,5 +307,35 @@ fn response(status: &str, content_type: &str, body: &str, has_body: bool) -> Res
     Response {
         bytes: response.into_bytes(),
         is_protected: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_oldest_connection_without_a_request_loses_its_place() {
+        let places = Arc::new(Places::default());
+        let mut open: Vec<_> = (0..64).map(|number| places.enter(number)).collect();
+        let left = || places.lock().keys().copied().collect::<Vec<_>>();
+        open[0].has_request();
+        let newer = places.enter(64);
+        assert!(!left().contains(&(false, 1)) && left().contains(&(true, 0)));
+        assert_eq!(left().len(), 64);
+        // It has lost its place, and doesn't get another.
+        open[1].has_request();
+        assert!(!left().contains(&(true, 1)));
+        drop(open.remove(1));
+        assert_eq!(left().len(), 64);
+
+        // Only if all of them have asked something, one of these has to go.
+        open.iter().for_each(Place::has_request);
+        newer.has_request();
+        let _newest = places.enter(65);
+        assert!(!left().contains(&(true, 0)));
+        assert_eq!(left().len(), 64);
+        drop((open, newer));
+        assert_eq!(left(), [(false, 65)]);
     }
 }

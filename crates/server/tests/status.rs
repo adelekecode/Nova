@@ -745,3 +745,37 @@ async fn an_intact_database_lacks_no_points() {
         assert!(found.abs() < 1e-9, "{name} is {found}");
     }
 }
+
+/// Whoever reaches this address could otherwise make an orchestrator restart a server that works.
+#[tokio::test]
+async fn silent_connections_keep_nobody_from_an_answer() {
+    let server = Server::start(ServerLimits::default()).await;
+    let status = server.status;
+    // Each opens another connection as soon as the server closes one. Some send a byte now and then.
+    let mut silent = tokio::task::JoinSet::new();
+    for index in 0..64 {
+        silent.spawn(async move {
+            loop {
+                let mut stream = TcpStream::connect(status).await.unwrap();
+                let mut byte = [0];
+                loop {
+                    let closed = timeout(Duration::from_millis(20), stream.read(&mut byte)).await;
+                    if closed.is_ok() || (index % 2 == 0 && stream.write_all(b"G").await.is_err()) {
+                        break;
+                    }
+                }
+                // Reopening must not use up the ports of this machine.
+                sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+    sleep(Duration::from_millis(200)).await;
+    for _ in 0..50 {
+        for (path, expected) in [("/health", "ok\n"), ("/ready", "ready\n")] {
+            let answer = timeout(Duration::from_secs(1), get(status, path)).await;
+            assert_eq!(answer.expect(path), (200, expected.to_owned()));
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(silent.try_join_next().is_none(), "a client ended");
+}

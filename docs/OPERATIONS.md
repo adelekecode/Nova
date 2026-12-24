@@ -364,7 +364,9 @@ scrape_configs:
       password_file: /etc/prometheus/nova-password
 ```
 
-`/health` and `/ready` stay open for load balancers. With `status_tls = true`, every request has to use `https://`. With
+`/health` and `/ready` stay open for load balancers. At most 64 connections to this address are open at a time. If
+another comes, Nova closes the one that has waited the longest without a complete request, so clients that send nothing
+can't keep a load balancer from its answer. With `status_tls = true`, every request has to use `https://`. With
 `status_allow_without_password = true`, no login is needed, for example if only Prometheus can reach the address.
 
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
