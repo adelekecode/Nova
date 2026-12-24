@@ -21,7 +21,7 @@ use tokio::{
     time::sleep,
 };
 
-use super::{Hub, NEWEST_RECORD, ReplicationSettings, fit::Fit, prepare};
+use super::{Hub, NEWEST_RECORD, ReplicationSettings, archive_options, fit::Fit, prepare};
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
 struct Server {
@@ -246,6 +246,59 @@ async fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
 
 fn data_directory() -> TempDir {
     tempdir().unwrap()
+}
+
+/// A server without replication that archives logs gets a stream for their positions, and nothing else of
+/// replication. If replication starts later, the stream goes on, so that the archive still fits.
+#[test]
+fn an_archive_gives_logs_positions_without_replication() {
+    let directory = data_directory();
+    let directory = directory.path();
+    let state = directory.join(nova_replication::STATE_FILE_NAME);
+    assert_eq!(
+        archive_options(directory, &ReplicationSettings::default()).unwrap(),
+        None
+    );
+    assert!(!state.exists());
+
+    let settings = ReplicationSettings {
+        archive_bytes: 1 << 20,
+        ..ReplicationSettings::default()
+    };
+    assert!(prepare(directory, &settings).unwrap().is_none());
+    let options = archive_options(directory, &settings).unwrap().unwrap();
+    assert_eq!(options.keep_log_bytes, 1 << 20);
+    assert_eq!(archive_options(directory, &settings).unwrap(), Some(options));
+    assert!(prepare(directory, &settings).unwrap().is_none());
+
+    let engine = Engine::open_with_options(
+        directory,
+        EngineOptions {
+            replication: Some(options),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    engine
+        .write("cpu".parse().unwrap(), &nova_types::Point::new(1, 2.0))
+        .unwrap();
+    engine.move_logs_to_segments().unwrap();
+    drop(engine);
+    let kept: Vec<_> = std::fs::read_dir(directory.join("kept-logs"))
+        .unwrap()
+        .collect();
+    assert_eq!(kept.len(), 1);
+
+    let settings = ReplicationSettings {
+        enabled: true,
+        ..settings
+    };
+    let prepared = prepare(directory, &settings).unwrap().unwrap();
+    assert_eq!(prepared.role(), Role::Primary);
+    let replicated = prepared.engine_options().unwrap();
+    assert_eq!(replicated.stream, options.stream);
+    assert_eq!(replicated.term, options.term);
+    assert!(replicated.keep_log_bytes >= 1 << 20);
 }
 
 /// Binds a port for a voter on IPv6's loopback address, which has ports of its own. Most other tests bind 127.0.0.1,

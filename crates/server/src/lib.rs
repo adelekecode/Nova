@@ -57,7 +57,7 @@ use queries::Queries;
 pub use reload::Files;
 pub use replication::{
     FailoverMode, FailoverSettings, Hub, Prepared, ReplicationSettings, Voters,
-    aside::print_changes, prepare as prepare_replication,
+    archive_options, aside::print_changes, prepare as prepare_replication,
 };
 use slots::{Slot, Slots};
 pub use status::{StatusAddress, serve_status};

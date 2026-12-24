@@ -423,3 +423,41 @@ fn writes_of_which_one_would_be_refused_are_all_given_back() {
     assert!(results[2].is_err(), "{results:?}");
     assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
 }
+
+/// Kept logs, for restores to a moment and for replicas, go before a write is refused on a full disk.
+#[test]
+fn kept_logs_go_before_writes_are_refused_on_a_full_disk() {
+    let directory = tempdir().unwrap();
+    let disk = FakeDisk::default();
+    let options = EngineOptions {
+        limits: limits(1_000),
+        max_unsynced: MAX_UNSYNCED,
+        disk: LIMITS,
+        replication: Some(crate::ReplicationOptions {
+            stream: [7; 16],
+            term: (1, [8; 16]),
+            start: 0,
+            keep_log_bytes: 1 << 30,
+        }),
+        ..EngineOptions::default()
+    };
+    let hook = Hook {
+        disk: Some(disk.look()),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
+    commit(&engine, 100, 1.0);
+    engine.move_logs_to_segments().unwrap();
+    let kept = directory.path().join(logs::KEPT_DIRECTORY_NAME);
+    assert_eq!(fs::read_dir(&kept).unwrap().count(), 1);
+
+    disk.set_free(0);
+    let started = Instant::now();
+    while engine.shared.disk_shortage().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(10), "a look at the disk");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(fs::read_dir(&kept).unwrap().count(), 0);
+    let result = engine.commit_group(vec![write(200, 2.0)]);
+    assert_eq!(result.unwrap_err().code(), "DISK_FULL");
+}

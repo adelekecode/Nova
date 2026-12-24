@@ -236,6 +236,14 @@ impl DiskWatch {
         self.state.written.fetch_add(bytes, Relaxed);
     }
 
+    /// Notes that files of some size were deleted since the last look at the disk.
+    pub fn add_freed(&self, bytes: u64) {
+        let _ = self
+            .state
+            .written
+            .fetch_update(Relaxed, Relaxed, |written| Some(written.saturating_sub(bytes)));
+    }
+
     /// Returns how many bytes are left if they are too few for writes.
     pub fn shortage(&self) -> Option<u64> {
         let (free, minimum) = self.free()?;

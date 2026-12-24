@@ -397,6 +397,14 @@ fn settings() -> Vec<Setting> {
         )
         .in_bytes(),
         setting(
+            "log_archive_max_bytes",
+            "How many bytes of logs to keep for restores to a chosen moment, once their points are in segments, in \
+             kept-logs in the data directory. The oldest go first, and all of them before writes are refused on a full \
+             disk. 0, the default, keeps none",
+            |config| &mut config.replication.archive_bytes,
+        )
+        .in_bytes(),
+        setting(
             "replica_of",
             "Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty \
              data directory: after the first start, the stored role counts",

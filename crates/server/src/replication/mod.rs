@@ -90,6 +90,9 @@ pub struct ReplicationSettings {
     pub enabled: bool,
     /// How many bytes of logs to keep for replicas that were away. See [`DEFAULT_LOG_BYTES`].
     pub log_bytes: Option<u64>,
+    /// How many bytes of logs to keep for restores to a chosen moment, once their points are in segments. 0 keeps
+    /// none. See [`archive_options`].
+    pub archive_bytes: u64,
     /// The primary that a server with an empty data directory follows.
     pub replica_of: Option<String>,
     /// How the primary shows this replica.
@@ -145,6 +148,12 @@ pub fn prepare(
         Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
     };
     let witness = settings.failover.witness;
+    // The file of a server that only archives logs. If replication starts, its stream goes on.
+    let archived = stored
+        .as_ref()
+        .filter(|state| state.role == Role::Off)
+        .map(|state| (state.stream, state.terms.clone()));
+    let stored = stored.filter(|state| state.role != Role::Off);
     let mut state = match stored {
         Some(state) if (state.role == Role::Witness) != witness => {
             if witness {
@@ -189,7 +198,14 @@ pub fn prepare(
                 address.clone_into(&mut state.address);
                 state
             }
-            None if settings.enabled => ReplicationState::new_primary()?,
+            None if settings.enabled => {
+                let mut state = ReplicationState::new_primary()?;
+                if let Some((stream, terms)) = archived {
+                    state.stream = stream;
+                    state.terms = terms;
+                }
+                state
+            }
             None => return off(settings),
         },
     };
@@ -226,7 +242,8 @@ pub fn prepare(
         wants_copy,
         keep_log_bytes: settings
             .log_bytes
-            .unwrap_or_else(|| default_log_bytes(directory)),
+            .unwrap_or_else(|| default_log_bytes(directory))
+            .max(settings.archive_bytes),
         path,
         state,
         follow,
@@ -236,6 +253,47 @@ pub fn prepare(
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
     }))
+}
+
+/// Returns how the engine gives changes positions on a server without replication that archives logs, or `None` if
+/// it doesn't. Call it only when [`prepare`] returned `None`.
+///
+/// Archived logs need positions, so that a restore can tell the logs of one history from those of another. The server
+/// gets a stream in the file `REPLICATION`, with the role `off`: nothing of replication starts, and if it starts
+/// later, the stream goes on.
+///
+/// # Errors
+///
+/// Returns an error if the file is damaged or can't be written.
+pub fn archive_options(
+    directory: &Path,
+    settings: &ReplicationSettings,
+) -> anyhow::Result<Option<ReplicationOptions>> {
+    if settings.archive_bytes == 0 {
+        return Ok(None);
+    }
+    let path = directory.join(STATE_FILE_NAME);
+    let state = match fs::read(&path) {
+        Ok(bytes) => ReplicationState::decode(&bytes)
+            .with_context(|| format!("{} is damaged", path.display()))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut state = ReplicationState::new_primary()?;
+            state.role = Role::Off;
+            fs::create_dir_all(directory)
+                .with_context(|| format!("failed to create {}", directory.display()))?;
+            save(&path, &state)?;
+            state
+        }
+        Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
+    };
+    if state.stream.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(options_for(
+        state.stream,
+        &state.terms,
+        settings.archive_bytes,
+    )))
 }
 
 /// Replication is off, which failover needs.

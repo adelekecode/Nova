@@ -2447,7 +2447,22 @@ impl Shared {
 
     /// Returns how many bytes the disk has left if they are too few for writes.
     fn disk_shortage(&self) -> Option<u64> {
-        self.disk.as_ref()?.shortage()
+        let disk = self.disk.as_ref()?;
+        disk.shortage()?;
+        // Kept logs go before any write is refused: those for restores to a moment, and those for replicas.
+        match logs::trim_kept(&self.directory, 0) {
+            Ok(0) => {}
+            Ok(freed) => {
+                warn!(
+                    bytes = freed,
+                    "deleted every kept log to make room on the disk: restores to a moment and replicas that were \
+                     away can't use them anymore"
+                );
+                disk.add_freed(freed);
+            }
+            Err(error) => warn!(%error, "failed to delete the kept logs to make room on the disk"),
+        }
+        disk.shortage()
     }
 
     /// Does the same for the values of rollups.
