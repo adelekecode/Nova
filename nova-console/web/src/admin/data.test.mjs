@@ -5,7 +5,7 @@ import { concernsOf, isFaulty } from "./data.ts";
 const hour = 3_600_000, now = 100 * hour;
 const fine = {
   now, plans: { pro: 1, ending: 0, past_due: 0 }, databases: { total: 2, states: { running: 1, stopped: 1 } },
-  faults: { damaged: 0, damaged_since: null, damaged_without_backup: 0, unkept: 0, unkept_since: null, restored: 0, emptied: 0 },
+  faults: { damaged: 0, damaged_since: null, damaged_kept: 0, damaged_without_backup: 0, unkept: 0, unkept_since: null, restored: 0, emptied: 0 },
   server: { started_at: now - hour, place: "volume", disk: { total: 100, free: 60 }, backups: { hour: 3, since: now - hour, last: null } },
 };
 const titles = (changes = {}, server = {}) => concernsOf({ ...fine, ...changes, server: { ...fine.server, ...server } }).map(({ level, title }) => `${level}: ${title}`);
@@ -34,8 +34,17 @@ test("damaged and lost databases need somebody, although they run", () => {
   assert.deepEqual(titles(faults({ damaged: 2, damaged_since: now - hour, damaged_without_backup: 1 })), ["danger: 2 databases are damaged"]);
   assert.deepEqual(titles(faults({ unkept: 1, unkept_since: now - hour })), ["danger: The last good backup of a database can get lost"]);
   assert.deepEqual(titles(faults({ restored: 1, emptied: 2 })), ["danger: 3 databases lost their files"]);
-  const [{ text }] = concernsOf({ ...fine, ...faults({ damaged: 1, damaged_since: now - hour, damaged_without_backup: 1 }) });
-  assert.match(text, /no good backup/);
+});
+
+test("a backup is only said to be kept if the server looks after it", () => {
+  const textOf = (faults, server = {}) => concernsOf({ ...fine, server: { ...fine.server, ...server }, faults: { ...fine.faults, damaged_since: now - hour, ...faults } })[0].text;
+  assert.match(textOf({ damaged: 1, damaged_kept: 1 }), /last good backup is kept/);
+  assert.match(textOf({ damaged: 1, damaged_without_backup: 1 }), /no good backup of it/);
+  // The next concern says that this very backup can get lost.
+  assert.doesNotMatch(textOf({ damaged: 1, unkept: 1, unkept_since: now - hour }), /backup/);
+  assert.doesNotMatch(textOf({ damaged: 1, damaged_kept: 1 }, { backups: null }), /backup/);
+  assert.match(textOf({ damaged: 2, damaged_kept: 2 }), /Their last good backups are kept/);
+  assert.match(textOf({ damaged: 4, damaged_kept: 1, damaged_without_backup: 2, unkept: 1, unkept_since: now }), /kept for 1 of them\. There is no good backup of 2 of them/);
 });
 
 test("the list finds the same databases, and a loss is only news for a week", () => {

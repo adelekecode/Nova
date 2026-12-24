@@ -193,7 +193,7 @@ test("their owners are told since when, and which backup is kept", async () => {
 
 test("the admin site tells of the same databases, and of backups that can't be looked after, also after a restart", async () => {
   const { faults, server: { backups } } = await admin("overview?range=24h");
-  assert.deepEqual([faults.damaged, faults.damaged_without_backup, faults.unkept], [1, 0, 0]);
+  assert.deepEqual([faults.damaged, faults.damaged_kept, faults.damaged_without_backup, faults.unkept], [1, 1, 0, 0]);
   assert.equal(faults.damaged_since, (await about(damaged)).damage.since);
   assert.ok(Date.now() - backups.last.at < 60_000);
   const good = timeOf(lastGood.get(damaged));
@@ -211,6 +211,7 @@ test("the admin site tells of the same databases, and of backups that can't be l
   await startConsole(false);
   await inState(damaged, "running");
   const later = await admin("overview?range=24h");
+  assert.deepEqual([later.faults.damaged, later.faults.damaged_kept, later.faults.damaged_without_backup], [1, 0, 0]);
   assert.ok(later.faults.unkept > 0 && later.faults.unkept_since > damagedAt);
   assert.ok(later.server.backups.last.failed > 0);
   const found = await inAdmin(damaged);

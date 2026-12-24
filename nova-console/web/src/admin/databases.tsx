@@ -40,7 +40,7 @@ type FaultsProps = Pick<AdminDatabase, "damaged_since" | "kept_backup" | "kept_p
 function Faults({ damaged_since, kept_backup, kept_problem, kept_problem_since, lost_at, restored_from }: FaultsProps) {
   return (
     <>
-      {damaged_since !== null && <Fault>Damaged, noticed on {moment(damaged_since)}. {kept_backup === null && "There is no good backup of it."}</Fault>}
+      {damaged_since !== null && <Fault>Damaged, noticed on {moment(damaged_since)}. {kept_backup === null && kept_problem === null && "There is no good backup of it."}</Fault>}
       {kept_backup !== null && <span className="mt-1 block text-[13px] text-muted">The last good backup is of {moment(kept_backup)}.</span>}
       {kept_problem !== null && (
         <Fault>

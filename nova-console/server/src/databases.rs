@@ -121,8 +121,8 @@ async fn describe(app: &App, row: &Row) -> Database {
     };
     let wrong_since = damage.as_ref().map(|damage| damage.since).or(failed_since);
     // Nobody is told that it is kept while that isn't sure.
-    let kept_backup =
-        damage::kept_backup(row.get("good_backup_at"), wrong_since).filter(|_| row.get("is_kept"));
+    let kept_backup = damage::kept_backup(row.get("good_backup_at"), wrong_since)
+        .filter(|_| app.config.backups.is_some() && row.get("is_kept"));
     Database {
         id,
         name: row.get("name"),

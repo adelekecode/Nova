@@ -362,7 +362,8 @@ async fn faults(client: &tokio_postgres::Client) -> ApiResult<Value> {
         .query_one(
             "SELECT count(damaged_since),
                     (extract(epoch FROM min(damaged_since)) * 1000)::bigint,
-                    count(damaged_since) FILTER (WHERE good_backup_at IS NULL OR good_backup_at >= damaged_since),
+                    count(damaged_since) FILTER (WHERE kept_problem IS NULL AND good_backup_at < damaged_since),
+                    count(damaged_since) FILTER (WHERE kept_problem IS NULL AND (good_backup_at < damaged_since) IS NOT TRUE),
                     count(kept_problem),
                     (extract(epoch FROM min(kept_problem_since)) * 1000)::bigint,
                     count(lost_at) FILTER (WHERE lost_at > now() - $1::integer * interval '1 day' AND restored_from IS NOT NULL),
@@ -371,12 +372,14 @@ async fn faults(client: &tokio_postgres::Client) -> ApiResult<Value> {
             &[&LOSS_IS_NEWS],
         )
         .await?;
-    let (damaged, damaged_without_backup, unkept): (i64, i64, i64) =
-        (row.get(0), row.get(2), row.get(3));
-    let (damaged_since, unkept_since): (Option<i64>, Option<i64>) = (row.get(1), row.get(4));
-    let (restored, emptied): (i64, i64) = (row.get(5), row.get(6));
+    let (damaged, damaged_since): (i64, Option<i64>) = (row.get(0), row.get(1));
+    // Of the others, nobody knows whether their last good backup is still there.
+    let (damaged_kept, damaged_without_backup): (i64, i64) = (row.get(2), row.get(3));
+    let (unkept, unkept_since): (i64, Option<i64>) = (row.get(4), row.get(5));
+    let (restored, emptied): (i64, i64) = (row.get(6), row.get(7));
     Ok(json!({
-        "damaged": damaged, "damaged_since": damaged_since, "damaged_without_backup": damaged_without_backup,
+        "damaged": damaged, "damaged_since": damaged_since,
+        "damaged_kept": damaged_kept, "damaged_without_backup": damaged_without_backup,
         "unkept": unkept, "unkept_since": unkept_since,
         "restored": restored, "emptied": emptied,
     }))

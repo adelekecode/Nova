@@ -20,7 +20,7 @@ export type Server = {
 };
 /** How many databases somebody has to look at, although they may run. Losses are those of the last week. */
 export type Faults = {
-  damaged: number; damaged_since: number | null; damaged_without_backup: number;
+  damaged: number; damaged_since: number | null; damaged_kept: number; damaged_without_backup: number;
   unkept: number; unkept_since: number | null; restored: number; emptied: number;
 };
 export type Overview = {
@@ -67,6 +67,14 @@ const LOSS_IS_NEWS = 7 * 24 * 3_600_000;
 export const isFaulty = ({ state, damaged_since, kept_problem, lost_at }: Pick<AdminDatabase, "state" | "damaged_since" | "kept_problem" | "lost_at">, now = Date.now()) =>
   state === "failed" || damaged_since !== null || kept_problem !== null || (lost_at !== null && now - lost_at < LOSS_IS_NEWS);
 
+/** Which damaged databases can be restored. Without backups, or where the server can't look after them, it says nothing. */
+function backupsOf({ damaged, damaged_kept: kept, damaged_without_backup: without }: Faults, areLookedAfter: boolean) {
+  const texts = !areLookedAfter ? [] : damaged === 1
+    ? [kept && "Its last good backup is kept until it is whole again, so it can be restored.", without && "There is no good backup of it."]
+    : [kept && (kept === damaged ? "Their last good backups are kept until they are whole again, so they can be restored." : `The last good backup is kept for ${kept} of them.`), without && `There is no good backup of ${without} of them.`];
+  return texts.filter(Boolean).map((text) => ` ${text}`).join("");
+}
+
 /** What somebody has to do something about, the worst first. */
 export function concernsOf({ databases, server, plans, faults, now }: Pick<Overview, "databases" | "server" | "plans" | "faults" | "now">): Concern[] {
   const concerns: Concern[] = [];
@@ -81,8 +89,7 @@ export function concernsOf({ databases, server, plans, faults, now }: Pick<Overv
   if (faults.damaged)
     concerns.push({
       level: "danger", title: faults.damaged === 1 ? "A database is damaged" : `${faults.damaged} databases are damaged`, to: FAULTY,
-      text: `${faults.damaged === 1 ? "It runs, but points may be missing. That was" : "They run, but points may be missing. The first was"} noticed on ${moment(faults.damaged_since!)}. ${
-        !faults.damaged_without_backup ? "The last good backup is kept until it is whole again, so it can be restored." : faults.damaged === 1 ? "There is no good backup of it." : `There is no good backup of ${faults.damaged_without_backup} of them.`}`,
+      text: `${faults.damaged === 1 ? "It runs, but points may be missing. That was" : "They run, but points may be missing. The first was"} noticed on ${moment(faults.damaged_since!)}.${backupsOf(faults, server.backups !== null)}`,
     });
   if (faults.unkept)
     concerns.push({
