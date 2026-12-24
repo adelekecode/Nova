@@ -877,7 +877,9 @@ mod tests {
             let mut text = String::new();
             for name in users {
                 text += &crate::users::describe_user(name, &[Right::Read], &password).unwrap();
-                text += &format!("metrics = [\"{name}_*\"]\n");
+                text.push_str("metrics = [\"");
+                text.push_str(name);
+                text.push_str("_*\"]\n");
             }
             std::fs::write(&file, text).unwrap();
             Users::new(None).with_file(&file).unwrap()

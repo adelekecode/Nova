@@ -231,8 +231,6 @@ pub async fn execute(
     Ok((Reply::Bulk(answered.answer), Some(answered.room)))
 }
 
-/// The facts of [`info`] that are about all series, and that a user that may only use some metrics doesn't get. The
-/// number of rules for retention is one, since they name metrics of all users.
 /// The facts of `INFO` that are about the server, and not about series. Only these are shown to a user that may only
 /// use some metrics, so that a count that is added later is left out for it until it is put here.
 const ABOUT_THE_SERVER: [&str; 6] = [

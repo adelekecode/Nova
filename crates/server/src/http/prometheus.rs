@@ -42,8 +42,7 @@ const GUIDE: &str = "https://github.com/adelekecode/Nova/blob/main/docs/PROMETHE
 
 impl Session<'_> {
     /// Stores what Prometheus sends. Series that Nova can't store are left out, and the answer says so, since nobody
-    /// would send the others again.
-    /// Stores what Prometheus sends. A user that may only use some metrics stores the series of those, and the others
+    /// would send the others again. A user that may only use some metrics stores the series of those, and the others
     /// are refused with a reason of their own.
     pub(super) async fn receive(
         &self,

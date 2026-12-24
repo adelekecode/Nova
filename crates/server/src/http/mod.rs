@@ -628,7 +628,6 @@ impl<'a> Session<'a> {
         let result = match (action, view) {
             (Action::Write, view) => self.write(head, body, view.as_deref()).await,
             (Action::Query, view) => self.query(head, body, view.as_ref()).await,
-            // What these leave out for a user that may only use some metrics comes later.
             (Action::Prometheus, view) => self.receive(head, body, view.as_deref()).await,
             (Action::Promql(endpoint), view) => {
                 self.ask_promql(head, body, endpoint, view.as_ref()).await
