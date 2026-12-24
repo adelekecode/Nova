@@ -42,6 +42,8 @@ const PREVIOUS_IS_DURABLE: u8 = 3;
 /// As [`MORE_CAN_FOLLOW`], in the start of a new log: names the log before, which may not be durable through its end
 /// yet.
 const FOLLOWS: u8 = 4;
+/// The newest kind of mark. Earlier versions stop at a later one with [`crate::WalError::UnsupportedRecord`].
+pub(crate) const NEWEST_MARK: u8 = FOLLOWS;
 /// A mark of either kind: the number, salt and length of the log before follow.
 pub const PREVIOUS_MARK_BYTES: usize = MARK_BYTES + 8 + 4 + 8;
 

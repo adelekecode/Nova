@@ -146,6 +146,7 @@ fn the_formats_that_this_build_writes() {
         ("BACKUP", 2),
         ("log", 2),
         ("marker of the newest kind of record", 0xF8),
+        ("newest kind of mark", 4),
         ("command record", 1),
         ("position record", 1),
         ("kind of command in logs", 8),

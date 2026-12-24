@@ -8,14 +8,15 @@ mod repair;
 pub mod sync;
 
 /// The formats that this build writes into logs, with their newest versions: of the log itself, the first byte of the
-/// marker of the newest kind of record (a new kind gets a lower one), and the versions of commands and positions. See
-/// `nova_storage::WRITTEN_FORMATS`, which says what a change of one of them asks for.
-pub const WRITTEN_FORMATS: [(&str, u32); 4] = [
+/// marker of the newest kind of record (a new kind gets a lower one), the newest kind of mark, and the versions of
+/// commands and positions. See `nova_storage::WRITTEN_FORMATS`, which says what a change of one of them asks for.
+pub const WRITTEN_FORMATS: [(&str, u32); 5] = [
     ("log", format::VERSION as u32),
     (
         "marker of the newest kind of record",
         payload::NEWEST_MARKER[0] as u32,
     ),
+    ("newest kind of mark", payload::NEWEST_MARK as u32),
     ("command record", payload::COMMAND_VERSION as u32),
     ("position record", payload::POSITION_VERSION as u32),
 ];
