@@ -371,6 +371,9 @@ Nova has not had a release yet.
 - **With `failover = "on"`, a primary whose disk hung in the background could stay primary** while its writes waited for
   room in memory. It now counts that wait as it does for a disk that hangs while it writes the log, so a replica takes
   over.
+- **A copy for a replica could fail** if the server moved or deleted an old log in the moment before it read it. The copy was
+  thrown away then, and made again. A replica that joined at that moment had to connect again. The server now looks where
+  the log is.
 - **A replica that refused a change of its primary never followed again** until a person gave it a new copy. Such a
   change, for example a rollup whose name the replica's own series use already, can never be stored where it was
   refused. The replica now gets a new copy by itself, which has the change. If that happens again right after the copy,

@@ -238,6 +238,37 @@ fn logs_are_kept_for_replicas_until_they_take_too_much() {
     wait_until("old logs are deleted", || engine.kept_log_bytes() == 0);
 }
 
+/// Nova moves an old log to those that it keeps for replicas at any time, also right before it is opened to read it.
+#[test]
+fn a_log_that_moves_is_read_from_its_new_place() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    new_log(&engine);
+    let mut numbers = Vec::new();
+    wait_until("the log is kept", || {
+        numbers = logs::all_numbers(&directory.path().join(logs::KEPT_DIRECTORY_NAME))
+            .unwrap_or_default();
+        !numbers.is_empty()
+    });
+    let used = logs::path(directory.path(), numbers[0]);
+    let kept = logs::kept_path(directory.path(), numbers[0]);
+    engine.flush().unwrap();
+    let expected = engine.change_checksum(1).unwrap();
+    assert!(expected.is_some());
+
+    for round in 0..500 {
+        std::fs::rename(&kept, &used).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_micros(round % 100));
+                std::fs::rename(&used, &kept).unwrap();
+            });
+            assert_eq!(engine.change_checksum(1).unwrap(), expected, "{round}");
+        });
+    }
+}
+
 #[test]
 fn without_replication_nothing_changes() {
     let directory = tempdir().unwrap();

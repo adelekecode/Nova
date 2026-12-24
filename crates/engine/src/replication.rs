@@ -412,7 +412,7 @@ impl Engine {
             };
             let mut gap = false;
             let mut full = false;
-            let end = read_changes(&path, cursor.offset, until, |after, change| {
+            let read = read_changes(&path, cursor.offset, until, |after, change| {
                 match change {
                     Change::Position(position) => {
                         if position.stream != replication.options.stream
@@ -431,7 +431,15 @@ impl Engine {
                 cursor.offset = after;
                 full = bytes >= max_bytes;
                 !full
-            })?;
+            });
+            let end = match read {
+                // The log was moved or deleted before it was opened, so nothing of it was read. It is elsewhere now, or
+                // there is a gap.
+                Err(WalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                read => read?,
+            };
             if gap {
                 return Err(GAP);
             }
