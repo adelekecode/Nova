@@ -217,7 +217,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Query intermediate representation independent of wire protocols
 - [x] Time and label predicate planning
 - [x] Segment pruning using time bounds and metadata
-- [ ] Compression-aware scans
+- [x] Compression-aware scans. Blocks stored as runs of one value at regular intervals are added up without
+  unpacking them, with the same bits as adding each point ([RFC 0002](docs/rfcs/0002-query-semantics.md#runs))
 - [x] Merge of mutable memory and immutable disk results
 - [x] `LAST N` and range scans
 - [x] `min`, `max`, `sum`, `count`, `avg`, and rate-style aggregations
