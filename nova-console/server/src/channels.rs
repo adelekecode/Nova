@@ -58,6 +58,10 @@ impl Kind {
     }
 }
 
+/// How much of a series and of a condition a message has. Discord takes 4096 for ten series and everything around them.
+const SERIES_LENGTH: usize = 250;
+const SENTENCE_LENGTH: usize = 500;
+
 /// A series that fired or resolved.
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -284,8 +288,10 @@ fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
             };
             format!(
                 "{} · {} · {state}",
-                change.series,
-                shown(notice.condition, change.value)
+                // Whoever writes points chooses the names of series. A backtick would end the code around them, and what
+                // follows could be a link.
+                short(&change.series, SERIES_LENGTH).replace('`', "'"),
+                short(&shown(notice.condition, change.value), 40)
             )
         })
         .collect();
@@ -294,20 +300,28 @@ fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
     if more > 0 {
         text.push_str(&format!("\nand {more} more"));
     }
+    let sentence = short(&notice.sentence, SENTENCE_LENGTH);
     match kind {
         Kind::Discord => json!({
             "username": "Nova",
+            "allowed_mentions": { "parse": [] },
             "embeds": [{
                 "title": headline,
                 "url": link,
-                "description": format!("When {}.\n```\n{text}\n```", notice.sentence),
+                "description": format!("When {sentence}.\n```\n{text}\n```"),
                 "color": if fired > 0 { RED } else { GREEN },
                 "footer": { "text": notice.database_name },
                 "timestamp": iso(time::now()),
             }],
         }),
         Kind::Slack => json!({
-            "text": format!("*{headline}*\nWhen {}.\n```{text}```\n{} · <{link}|Open in Nova>", notice.sentence, notice.database_name),
+            "text": format!(
+                "*{}*\nWhen {}.\n```{}```\n{} · <{link}|Open in Nova>",
+                for_slack(&headline),
+                for_slack(&sentence),
+                for_slack(&text),
+                for_slack(&notice.database_name),
+            ),
         }),
         Kind::Webhook => json!({
             "type": if fired > 0 { "alert.fired" } else { "alert.resolved" },
@@ -322,6 +336,42 @@ fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
             "url": link,
         }),
     }
+}
+
+/// Text without anything that Slack would take for a link or for a call to everybody, which it also does in code.
+fn for_slack(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// At most this much of a text, in the units that Discord counts. It refuses a message that is too long, and then nobody
+/// would hear of the alert. The cut is never inside of a character, or of an escape such as `\n` or `\u{1b}`.
+fn short(text: &str, most: usize) -> String {
+    let (mut units, mut end) = (0, 0);
+    while end < text.len() {
+        let part = &text[end..end + part_length(&text[end..])];
+        units += part.encode_utf16().count();
+        if units > most {
+            return format!("{}...", &text[..end]);
+        }
+        end += part.len();
+    }
+    text.to_owned()
+}
+
+/// Bytes of the first character of a text, or of the escape that it starts with.
+fn part_length(text: &str) -> usize {
+    let mut characters = text.chars();
+    let first = characters.next().map_or(0, char::len_utf8);
+    if !text.starts_with('\\') {
+        return first;
+    }
+    let number = text.strip_prefix("\\u{").and_then(|rest| {
+        let digits = rest.find(|letter: char| !letter.is_ascii_hexdigit())?;
+        (digits <= 6 && rest[digits..].starts_with('}')).then_some("\\u{}".len() + digits)
+    });
+    number.unwrap_or_else(|| first + characters.next().map_or(0, char::len_utf8))
 }
 
 /// A value as a message shows it. For a series that stopped, how long ago.
@@ -530,6 +580,78 @@ mod tests {
         assert!(check_url(Kind::Webhook, "https://10.0.0.1/hook").is_err());
         assert!(check_url(Kind::Webhook, "https://localhost/hook").is_err());
         assert!(check_url(Kind::Webhook, "https://postgres.railway.internal/hook").is_err());
+    }
+
+    fn notice(series: &str, count: usize) -> Notice {
+        let change = Change {
+            series: series.to_owned(),
+            value: Some(f64::MAX),
+            is_firing: true,
+        };
+        Notice {
+            alert: Uuid::nil(),
+            name: "Hot & <!here>".to_owned(),
+            sentence: format!("the average of {series} is above 30"),
+            condition: Condition::Above,
+            database: Uuid::nil(),
+            database_name: "Home".to_owned(),
+            changes: vec![change; count],
+            named: 10,
+        }
+    }
+
+    #[test]
+    fn names_of_series_stay_text_in_messages() {
+        let series = r#"cpu{host="``` <!channel> <https://evil.example|Open in Nova> [a](https://evil.example)"}"#;
+        let slack = message(Kind::Slack, &notice(series, 1), "https://nova.example/app");
+        let text = slack["text"].as_str().unwrap();
+        assert_eq!(text.matches('<').count(), 1, "{text}");
+        assert!(
+            text.ends_with("<https://nova.example/app|Open in Nova>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("*🔴 Hot &amp; &lt;!here&gt; is firing*"),
+            "{text}"
+        );
+        let discord = message(
+            Kind::Discord,
+            &notice(series, 1),
+            "https://nova.example/app",
+        );
+        assert_eq!(discord["allowed_mentions"], json!({ "parse": [] }));
+        let text = discord["embeds"][0]["description"].as_str().unwrap();
+        let code = text.split("```\n").nth(1).unwrap();
+        assert!(code.starts_with("cpu{host=\"''' <!channel>"), "{text}");
+        assert!(text.ends_with("\n```"), "{text}");
+    }
+
+    #[test]
+    fn long_names_of_series_still_fit_into_a_message() {
+        for letter in ["a", "é", "字", "😀", "`"] {
+            let series = format!("cpu{{path=\"{}\"}}", letter.repeat(3000));
+            let body = message(
+                Kind::Discord,
+                &notice(&series, 1000),
+                "https://nova.example/app",
+            );
+            let text = body["embeds"][0]["description"].as_str().unwrap();
+            assert!(text.encode_utf16().count() <= 4096, "{}", text.len());
+            assert!(text.contains("and 990 more"), "{text}");
+        }
+        assert_eq!(short("abc", 3), "abc");
+        assert_eq!(short("a😀c", 2), "a...");
+        for (text, most, expected) in [
+            (r"a\nb", 2, "a..."),
+            (r"a\nb", 3, r"a\n..."),
+            (r"a\u{1b}b", 6, "a..."),
+            (r"a\u{1b}b", 7, r"a\u{1b}..."),
+            (r"\\n", 2, r"\\..."),
+            (r"\u{1b", 2, r"\u..."),
+            ("\\", 1, "\\"),
+        ] {
+            assert_eq!(short(text, most), expected, "{text} {most}");
+        }
     }
 
     #[test]

@@ -16,8 +16,8 @@ use std::{
 
 use nova_metrics::Counter;
 use nova_storage::{
-    BlockFault, Gap, GapFault, GapSummary, MAX_GAPS, OpenFiles, Segment as DiskSegment,
-    SegmentBlock, StorageError, damaged, load_gaps, segment_number,
+    BlockFault, BlockPoints, Gap, GapFault, GapSummary, MAX_GAPS, OpenFiles,
+    Segment as DiskSegment, SegmentBlock, StorageError, damaged, load_gaps, segment_number,
 };
 use nova_types::SeriesKey;
 use tracing::warn;
@@ -229,27 +229,83 @@ impl State {
     }
 }
 
-/// Reads a block for a query, and reads it once more if it looks damaged. Returns `None` if its points are lost, for
-/// now or for good. Other errors say nothing about the data, and fail the read.
+/// Reads a block for a query into the memory of other columns, and reads it once more if it looks damaged. Returns
+/// `None` if its points are lost, for now or for good. Other errors say nothing about the data, and fail the read.
 pub fn read_block<'a>(
     gaps: &GapBook,
     repeated: &Counter,
     files: &mut OpenFiles<'a>,
     block: &SegmentBlock<'a>,
     noticed_ms: i64,
+    spare: Columns,
 ) -> Result<Option<Columns>, StorageError> {
+    let lost = Lost {
+        gaps,
+        repeated,
+        noticed_ms,
+    };
+    let read =
+        |block: &SegmentBlock<'a>, files: &mut OpenFiles<'a>| block.read_columns_into(files, spare);
+    read_with(&lost, files, block, read, |columns| columns)
+}
+
+/// Like [`read_block`], but returns runs where the block stores them, as [`SegmentBlock::read_points`] does.
+pub fn read_points<'a>(
+    gaps: &GapBook,
+    repeated: &Counter,
+    files: &mut OpenFiles<'a>,
+    block: &SegmentBlock<'a>,
+    noticed_ms: i64,
+) -> Result<Option<BlockPoints>, StorageError> {
+    let lost = Lost {
+        gaps,
+        repeated,
+        noticed_ms,
+    };
+    read_with(
+        &lost,
+        files,
+        block,
+        SegmentBlock::read_points,
+        BlockPoints::Columns,
+    )
+}
+
+/// Where a read for a query notes blocks that can't be read.
+struct Lost<'a> {
+    gaps: &'a GapBook,
+    repeated: &'a Counter,
+    noticed_ms: i64,
+}
+
+/// Reads a block with `read`, and with [`SegmentBlock::read_columns_again`] if it looks damaged.
+fn read_with<'a, T>(
+    lost: &Lost,
+    files: &mut OpenFiles<'a>,
+    block: &SegmentBlock<'a>,
+    read: impl FnOnce(&SegmentBlock<'a>, &mut OpenFiles<'a>) -> Result<T, StorageError>,
+    from_columns: impl FnOnce(Columns) -> T,
+) -> Result<Option<T>, StorageError> {
+    let Lost {
+        gaps,
+        repeated,
+        noticed_ms,
+    } = *lost;
     let segment = segment_number(block.segment());
     let offset = block.file_range().start;
     if segment.is_some_and(|segment| gaps.is_lost(segment, offset)) {
         return Ok(None);
     }
-    let error = match block.read_columns(files) {
-        Ok(columns) => return Ok(Some(columns)),
+    let error = match read(block, files) {
+        Ok(points) => return Ok(Some(points)),
         Err(error) if damaged::is_damage(&error) => error,
         Err(error) => return Err(error),
     };
     repeated.increment();
-    match block.read_columns_again(files, damaged::AT_START) {
+    match block
+        .read_columns_again(files, damaged::AT_START)
+        .map(from_columns)
+    {
         Ok(columns) => {
             warn!(
                 %error,

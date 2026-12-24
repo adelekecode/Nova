@@ -1,0 +1,318 @@
+# A primary and two replicas, each with a disk of its own.
+#
+# - nova:7422 leads to the primary, for writes and for reads that need the latest points.
+# - nova-read:7422 leads to all of them, for reads that may be a little older.
+#
+# AUTOMATIC FAILOVER IS OFF. If the primary is lost for good, no server accepts writes until you promote a replica, as
+# README.md in this directory says. Kubernetes starts a primary that crashed again by itself, with the same disk.
+#
+# Make the image and the Secret `nova` first, as README.md says.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nova
+  labels:
+    app.kubernetes.io/name: nova
+    app.kubernetes.io/component: primary
+spec:
+  # Never more: each would be a database of its own. More replicas belong below.
+  replicas: 1
+  serviceName: nova-pods
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nova
+      app.kubernetes.io/component: primary
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nova
+        app.kubernetes.io/component: primary
+    spec:
+      # Kubernetes would otherwise set variables such as NOVA_PORT for the Services here, which Nova and nova-cli would
+      # take for settings.
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      # Nova gives clients up to 5 seconds, and then writes everything in memory to disk.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The volume and the files of the Secret belong to this group.
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      # On machines of their own if there are enough of them. Two on one machine are lost together.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: nova
+      containers:
+        - name: nova
+          image: nova:dev
+          env:
+            # Not /data itself: many disks have a directory lost+found there, and Nova wants one of its own.
+            - name: NOVA_DATA_DIR
+              value: /data/nova
+            - name: NOVA_LISTEN
+              value: 0.0.0.0:7422
+            - name: NOVA_STATUS_LISTEN
+              value: 0.0.0.0:7423
+            - name: NOVA_PASSWORD_FILE
+              value: /etc/nova/password
+            # Has the user `replica`, with the right `replicate` alone.
+            - name: NOVA_USERS_FILE
+              value: /etc/nova/users.toml
+            - name: NOVA_PRIMARY_USER
+              value: replica
+            - name: NOVA_PRIMARY_PASSWORD_FILE
+              value: /etc/nova/replica-password
+            # Replicas get their password and all data over the network between the pods, which this doesn't encrypt.
+            # If others can read there, use the chart with a certificate.
+            - name: NOVA_PRIMARY_ALLOW_UNENCRYPTED
+              value: "true"
+            # Lets others follow this server. A replica needs it for when it is promoted.
+            - name: NOVA_REPLICATION
+              value: "true"
+            # Nobody but you promotes a replica. README.md says how.
+            - name: NOVA_FAILOVER
+              value: "off"
+          ports:
+            - name: nova
+              containerPort: 7422
+            - name: status
+              containerPort: 7423
+          # Answers from the start on, also while Nova reads a long log. It fails only for what a restart repairs, and
+          # never because the disk is full.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            periodSeconds: 5
+            timeoutSeconds: 5
+          # Nova sees the limit, and lowers its own limits to fit. A limit of the processor would only slow it down.
+          resources:
+            requests:
+              cpu: 500m
+              memory: 2Gi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            # The whole directory, not single files: only then do changes of the Secret arrive while Nova runs.
+            - name: secret
+              mountPath: /etc/nova
+              readOnly: true
+      volumes:
+        - name: secret
+          secret:
+            secretName: nova
+            defaultMode: 0440
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nova-replica
+  labels:
+    app.kubernetes.io/name: nova
+    app.kubernetes.io/component: replica
+spec:
+  # A primary serves at most 8.
+  replicas: 2
+  serviceName: nova-pods
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nova
+      app.kubernetes.io/component: replica
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nova
+        app.kubernetes.io/component: replica
+    spec:
+      # Kubernetes would otherwise set variables such as NOVA_PORT for the Services here, which Nova and nova-cli would
+      # take for settings.
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      # Nova gives clients up to 5 seconds, and then writes everything in memory to disk.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The volume and the files of the Secret belong to this group.
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      # On machines of their own if there are enough of them. Two on one machine are lost together.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: nova
+      containers:
+        - name: nova
+          image: nova:dev
+          env:
+            # Not /data itself: many disks have a directory lost+found there, and Nova wants one of its own.
+            - name: NOVA_DATA_DIR
+              value: /data/nova
+            - name: NOVA_LISTEN
+              value: 0.0.0.0:7422
+            - name: NOVA_STATUS_LISTEN
+              value: 0.0.0.0:7423
+            - name: NOVA_PASSWORD_FILE
+              value: /etc/nova/password
+            # Has the user `replica`, with the right `replicate` alone.
+            - name: NOVA_USERS_FILE
+              value: /etc/nova/users.toml
+            - name: NOVA_PRIMARY_USER
+              value: replica
+            - name: NOVA_PRIMARY_PASSWORD_FILE
+              value: /etc/nova/replica-password
+            # Replicas get their password and all data over the network between the pods, which this doesn't encrypt.
+            # If others can read there, use the chart with a certificate.
+            - name: NOVA_PRIMARY_ALLOW_UNENCRYPTED
+              value: "true"
+            # Lets others follow this server. A replica needs it for when it is promoted.
+            - name: NOVA_REPLICATION
+              value: "true"
+            # Nobody but you promotes a replica. README.md says how.
+            - name: NOVA_FAILOVER
+              value: "off"
+            # Only counts for an empty disk. Afterwards, the role that is stored there does. After a promotion, name the
+            # new primary here, and add this to the StatefulSet `nova` too.
+            - name: NOVA_REPLICA_OF
+              value: nova-0.nova-pods:7422
+            # 503 on /ready takes a replica out of nova-read that is further behind than this. With it, nobody answers
+            # reads there once the primary has been gone for so long.
+            # - name: NOVA_MAX_REPLICA_LAG_MS
+            #   value: "10000"
+          ports:
+            - name: nova
+              containerPort: 7422
+            - name: status
+              containerPort: 7423
+          # Answers from the start on, also while Nova reads a long log. It fails only for what a restart repairs, and
+          # never because the disk is full.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          # Fails until the replica has the data of its primary.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            periodSeconds: 5
+            timeoutSeconds: 5
+          # Nova sees the limit, and lowers its own limits to fit. A limit of the processor would only slow it down.
+          resources:
+            requests:
+              cpu: 500m
+              memory: 2Gi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            # The whole directory, not single files: only then do changes of the Secret arrive while Nova runs.
+            - name: secret
+              mountPath: /etc/nova
+              readOnly: true
+      volumes:
+        - name: secret
+          secret:
+            secretName: nova
+            defaultMode: 0440
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+# Leads to the primary. After a promotion, name the pod here that is the primary now.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nova
+  labels:
+    app.kubernetes.io/name: nova
+spec:
+  selector:
+    statefulset.kubernetes.io/pod-name: nova-0
+  ports:
+    - name: nova
+      port: 7422
+      targetPort: nova
+---
+# Leads to every server that is ready, the primary included, so reads also work while no replica is.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nova-read
+  labels:
+    app.kubernetes.io/name: nova
+spec:
+  selector:
+    app.kubernetes.io/name: nova
+  ports:
+    - name: nova
+      port: 7422
+      targetPort: nova
+---
+# Gives each pod a name, such as nova-0.nova-pods. Replicas use them to find their primary, also before it is ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nova-pods
+  labels:
+    app.kubernetes.io/name: nova
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: nova
+  ports:
+    - name: nova
+      port: 7422
+      targetPort: nova

@@ -1526,6 +1526,52 @@ fn deletions_are_refused_while_too_many_segments_wait() {
     assert_eq!(read(&engine, "cpu"), expected[1..]);
 }
 
+/// A deletion that finds too many segments waiting once it has the log lets go of it while it waits for the disk, so
+/// that the writes of others go on. Its own client still gets the answer only once its points are deleted.
+#[test]
+fn a_deletion_waits_for_the_disk_without_the_log() {
+    let directory = tempdir().unwrap();
+    let is_held = Arc::new(AtomicBool::new(true));
+    let held = Arc::clone(&is_held);
+    let engine = setup().open_with(directory.path(), move |stage| {
+        while stage == Stage::SegmentWritten && held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    });
+    // One fewer than make deletions wait, and none of them can reach the disk.
+    for time in 0..MAX_WAITING_SEGMENTS - 1 {
+        write(&engine, "cpu", [i64::try_from(time).unwrap()]);
+        engine.shared.write_memory().seal(None, None);
+        engine.shared.signals.request();
+    }
+    let engine = &engine;
+    thread::scope(|scope| {
+        // The deletion finds room before it gets the log, and too little once it has it.
+        let log = engine.shared.lock_log();
+        let deleting = scope.spawn(move || delete(engine, "cpu", (0, 0)));
+        thread::sleep(Duration::from_millis(100));
+        engine.shared.write_memory().seal(None, None);
+        engine.shared.signals.request();
+        drop(log);
+        thread::sleep(Duration::from_millis(100));
+
+        let (wrote, written) = mpsc::channel();
+        scope.spawn(move || {
+            write(engine, "mem", [1]);
+            let _ = wrote.send(());
+        });
+        let has_written = written.recv_timeout(Duration::from_secs(5)).is_ok();
+        let was_waiting = !deleting.is_finished();
+        is_held.store(false, Ordering::SeqCst);
+        assert!(has_written, "the write waited for the deletion");
+        assert!(was_waiting, "the deletion didn't wait");
+        deleting.join().unwrap().unwrap();
+    });
+    assert_eq!(read(engine, "cpu"), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(read(engine, "mem"), [1]);
+}
+
 /// Several deletions without a write in between need only one new log.
 #[test]
 fn deletions_in_a_row_share_a_log() {

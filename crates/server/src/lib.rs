@@ -1,12 +1,15 @@
 //! TCP server runtime for Nova.
 
+mod admin;
 mod backups;
 mod basic;
 mod commands;
 mod concurrency;
 mod config;
 mod connection;
+mod features;
 pub mod heaps;
+mod hosts;
 #[cfg(feature = "http")]
 mod http;
 #[cfg(not(feature = "http"))]
@@ -36,13 +39,14 @@ mod writer;
 
 use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
+pub use admin::{AuditSettings, check_audit_file, record_offline};
 use anyhow::Context;
 pub use backups::check_backup_directory;
 pub use concurrency::{ConcurrentQueries, start_runtime};
 pub use config::{OFF, ServerConfig, add_options, load_config};
 use connection::Unsent;
 pub use logins::Access;
-use logins::{Logins, Origin};
+use logins::Logins;
 pub use monitor::Monitor;
 use monitor::ShownAddresses;
 use nova_engine::Engine;
@@ -353,7 +357,7 @@ pub async fn serve_replicated(
         tokio::select! {
             (mut stream, peer, door) = accept_any(&doors) => {
                 drain_finished_connections(&mut connections);
-                let Some(slot) = slots.enter(Origin::new(peer.ip())) else {
+                let Some(slot) = slots.enter(peer.ip()) else {
                     monitor.metrics.count_connection_error("TOO_MANY_CONNECTIONS");
                     let rejected = match door {
                         // Saying why would cost more than most connections do.

@@ -156,9 +156,10 @@ pub struct Roller {
 }
 
 impl Roller {
-    /// Makes sure that the store knows every rollup, and starts to calculate them.
+    /// Makes sure that the store knows every rollup, shows the values that are there already, and starts to calculate.
     pub fn start(shared: Arc<Shared>) -> Result<JoinHandle<()>, EngineError> {
         shared.add_rollups_to_store()?;
+        shared.show_stored_values();
         let roller = Self {
             shared,
             work: HashMap::new(),
@@ -424,9 +425,7 @@ impl Work {
         };
         self.complete = self.complete.max(complete);
         if let Some(newest) = shared.newest() {
-            // The clock can be ahead.
-            let last = rule.period(self.complete.min(newest)).saturating_sub(1);
-            rule.times.show_until(last);
+            rule.show_complete(self.complete, newest);
         }
         if self.refused.is_empty() && !self.is_unrecorded {
             let store = &mut shared.lock_files().store;
@@ -437,7 +436,36 @@ impl Work {
     }
 }
 
+impl RollupRule {
+    /// Shows the values of periods that ended before a rollup was complete, given the newest point of the database.
+    fn show_complete(&self, complete: i64, newest: i64) {
+        // The clock can be ahead.
+        let last = self.period(complete.min(newest)).saturating_sub(1);
+        self.times.show_until(last);
+    }
+}
+
 impl Shared {
+    /// Shows the values that earlier starts have stored, before anything can be read. The thread finds out how far each
+    /// rollup is only once all points that it lacks are on disk, which can take until the next segment is written.
+    /// Until then, values whose points have expired would be missing, since they can't be calculated.
+    fn show_stored_values(&self) {
+        if self.is_following() {
+            self.show_followed_values();
+            return;
+        }
+        let Some(newest) = self.newest() else {
+            return;
+        };
+        for rule in self.rules.get().rollups().active() {
+            let complete = self.complete_time(rule.number);
+            // A new rollup has caught up with nothing yet.
+            if complete > i64::MIN {
+                rule.show_complete(complete, newest);
+            }
+        }
+    }
+
     /// Returns the segments that a rollup isn't done with, oldest first, or `None` if it was removed.
     fn segments_left(&self, rule: &RollupRule) -> Option<Left> {
         // In this order. Whatever isn't in memory afterwards, but arrived before, is on disk.

@@ -22,6 +22,13 @@ import {
 } from "../lib/api.ts";
 import { ago, plural, value as number } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
+import {
+  asOffered,
+  joinSelector,
+  splitSelector,
+  type Filter,
+} from "../lib/selector.ts";
+import { say } from "../lib/say.ts";
 import { useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -165,7 +172,7 @@ export function AlertsPage() {
       {list!.length === 0 ? (
         <Empty onPick={open} />
       ) : (
-        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,330px)]">
+        <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,330px)]">
           <div className="min-w-0">
             <Summary
               counts={counts}
@@ -184,7 +191,7 @@ export function AlertsPage() {
               ))}
             </ul>
           </div>
-          <aside className="space-y-6">
+          <aside aria-label="Activity and channels" className="space-y-6">
             <Activity events={alerts.data.events} alerts={list!} />
             <ChannelsCard
               channels={channels.data}
@@ -256,10 +263,10 @@ function Summary({
       {(["firing", "pending", "quiet", "paused"] as const).map((status) => (
         <span
           key={status}
-          className={`flex items-center gap-2 text-sm ${counts[status] ? "" : "opacity-55"}`}
+          className={`flex items-center gap-2 text-sm ${counts[status] ? "" : "text-muted"}`}
         >
           <span
-            className={`size-2 rounded-full ${STATUS[status][1]} ${status === "firing" && counts.firing ? "breathing" : ""}`}
+            className={`size-2 rounded-full ${counts[status] ? "" : "opacity-40"} ${STATUS[status][1]} ${status === "firing" && counts.firing ? "breathing" : ""}`}
           />
           <span className="figures font-semibold">{counts[status]}</span>
           <span className="text-muted">{STATUS[status][0].toLowerCase()}</span>
@@ -328,10 +335,10 @@ function AlertCard({
                 </span>
               )}
             </p>
-            <h3 className="title mt-1 truncate text-[17px]">
+            <h2 className="title mt-1 truncate text-[17px]">
               {alert.rule.name}
-            </h3>
-            <p className="mt-1 text-sm text-muted">
+            </h2>
+            <p className="mt-1 text-sm break-words text-muted">
               When {alert.sentence}
               {alert.rule.for_ms > 0 && alert.rule.condition !== "missing" && (
                 <>
@@ -345,7 +352,8 @@ function AlertCard({
             </p>
           </div>
           <Toggle
-            label={
+            label={`Watch for ${alert.rule.name}`}
+            title={
               alert.rule.is_enabled ? "Pause this alert" : "Turn this alert on"
             }
             isOn={alert.rule.is_enabled}
@@ -360,7 +368,7 @@ function AlertCard({
             }
           />
           <Menu
-            label="More"
+            label={`More about ${alert.rule.name}`}
             align="right"
             button={
               <span className="grid size-8 place-items-center rounded-md text-muted hover:bg-sunken hover:text-ink">
@@ -378,7 +386,10 @@ function AlertCard({
               onClick={() =>
                 confirm(
                   `Delete the alert "${alert.rule.name}"? Its history goes too.`,
-                ) && act(() => call("DELETE", path))
+                ) && act(async () => {
+                  await call("DELETE", path);
+                  say(`${alert.rule.name} is deleted`);
+                })
               }
             >
               <Icon name="trash" />
@@ -397,7 +408,9 @@ function AlertCard({
                 <span
                   className={`size-1.5 shrink-0 rounded-full ${state.is_firing ? "bg-danger" : "bg-warning"}`}
                 />
-                <code className="min-w-0 flex-1 truncate">{state.series}</code>
+                <code className="min-w-0 flex-1 truncate" title={state.series}>
+                  {state.series}
+                </code>
                 <span className="figures font-semibold">
                   {shown(alert.rule.condition, state.value)}
                 </span>
@@ -436,11 +449,13 @@ function AlertCard({
 
 function Toggle({
   label,
+  title,
   isOn,
   isBusy,
   onChange,
 }: {
   label: string;
+  title: string;
   isOn: boolean;
   isBusy?: boolean;
   onChange: () => void;
@@ -451,10 +466,10 @@ function Toggle({
       role="switch"
       aria-checked={isOn}
       aria-label={label}
-      title={label}
-      disabled={isBusy}
-      onClick={onChange}
-      className={`mt-1 inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-50 ${isOn ? "bg-accent" : "bg-line-strong"}`}
+      title={title}
+      aria-busy={isBusy}
+      onClick={() => !isBusy && onChange()}
+      className={`mt-1 inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors aria-busy:opacity-50 ${isOn ? "bg-accent" : "bg-line-strong"}`}
     >
       <span
         className={`size-4 rounded-full bg-white shadow-sm transition-transform ${isOn ? "translate-x-4" : ""}`}
@@ -673,35 +688,6 @@ function Empty({ onPick }: { onPick: (rule: Partial<AlertRule>) => void }) {
   );
 }
 
-type Filter = { name: string; value: string };
-
-/** Splits a selector into a metric and label filters, if it only has simple ones. */
-function split(selector: string): { metric: string; filters: Filter[] } {
-  const found = /^([^{]+)\{(.*)\}$/.exec(selector.trim());
-  const [, metric = "", inner = ""] = found ?? [];
-  if (!found) return { metric: selector.trim(), filters: [] };
-  const filters: Filter[] = [];
-  const pattern =
-    /\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"((?:[^"\\]|\\.)*)"\s*(,|$)/gy;
-  let match;
-  let end = 0;
-  while ((match = pattern.exec(inner)) && match[0]) {
-    filters.push({ name: match[1] ?? "", value: (match[2] ?? "").replace(/\\(.)/g, "$1") });
-    end = pattern.lastIndex;
-  }
-  if (end !== inner.length) return { metric: selector.trim(), filters: [] };
-  return { metric: metric.trim(), filters };
-}
-
-const join = (metric: string, filters: Filter[]) => {
-  const used = filters.filter((filter) => filter.name && filter.value);
-  if (!used.length) return metric.trim();
-  const written = used.map(
-    (filter) => `${filter.name}="${filter.value.replace(/["\\]/g, "\\$&")}"`,
-  );
-  return `${metric.trim()}{${written.join(",")}}`;
-};
-
 function RuleForm({
   id,
   initial,
@@ -719,14 +705,14 @@ function RuleForm({
 }) {
   const { database, metrics } = useDatabase();
   const [rule, setRule] = useState(initial);
-  const first = useMemo(() => split(initial.selector), [initial.selector]);
+  const first = useMemo(() => splitSelector(initial.selector), [initial.selector]);
   const [metric, setMetric] = useState(first.metric);
   const [filters, setFilters] = useState<Filter[]>(first.filters);
   const [error, setError] = useState<unknown>();
   const [isBusy, setBusy] = useState(false);
   const change = (part: Partial<AlertRule>) =>
     setRule((rule) => ({ ...rule, ...part }));
-  const selector = join(metric, filters);
+  const selector = joinSelector(metric, filters);
   const plain = metric.includes("{") ? "" : metric.trim();
   const labels = useResource(
     plain ? `${database.id}/${plain}` : null,
@@ -747,6 +733,7 @@ function RuleForm({
       const body = { ...rule, name, selector };
       if (id) await call("PUT", `/databases/${database.id}/alerts/${id}`, body);
       else await call("POST", `/databases/${database.id}/alerts`, body);
+      say(`${name} is saved`);
       onDone();
     } catch (error) {
       setError(error);
@@ -825,7 +812,9 @@ function RuleForm({
                       aria-label="Value"
                       list={`alert-values-${index}`}
                       value={filter.value}
-                      onChange={(event) => set({ value: event.target.value })}
+                      onChange={(event) =>
+                        set({ value: asOffered(event.target.value, values) })
+                      }
                       placeholder="value"
                       className="h-9 min-w-0 flex-1 rounded-md border border-line-strong bg-surface px-2.5 font-mono text-[13px] placeholder:text-faint"
                     />
@@ -857,7 +846,7 @@ function RuleForm({
                 {filters.length ? "Add another" : "Add a filter"}
               </Button>
               {!filters.length && (
-                <span className="ml-2 text-[13px] text-faint">
+                <span className="text-[13px] text-faint max-sm:block sm:ml-2">
                   Without one, every series of the metric is watched on its own.
                 </span>
               )}
@@ -1138,7 +1127,7 @@ function Preview({ rule, isReady }: { rule: AlertRule; isReady: boolean }) {
   }
   return (
     <div className="mt-4 rounded-lg border border-line bg-sunken/60 px-4 py-3 text-sm">
-      <p className="mb-1.5 text-[11px] font-semibold tracking-wide text-faint uppercase">
+      <p className="mb-1.5 text-[11px] font-semibold tracking-wide text-muted uppercase">
         Right now
       </p>
       {body}
@@ -1197,6 +1186,7 @@ function ChannelsManager({
       });
       setName("");
       setUrl("");
+      say("Channel added");
       onChanged();
     } catch (error) {
       setError(error);
@@ -1278,9 +1268,12 @@ function ChannelRow({
     setResult(undefined);
     try {
       await call("POST", `/channels/${channel.id}/test`);
-      setResult({ ok: true, text: "Sent. Look for it in the channel." });
+      const text = "Sent. Look for it in the channel.";
+      setResult({ ok: true, text });
+      say(text);
     } catch (error) {
       setResult({ ok: false, text: messageOf(error) });
+      say(messageOf(error));
     }
     setBusy(undefined);
   };
@@ -1292,9 +1285,11 @@ function ChannelRow({
     setBusy("delete");
     try {
       await call("DELETE", `/channels/${channel.id}`);
+      say(`${channel.name} is deleted`);
       onChanged();
     } catch (error) {
       setResult({ ok: false, text: messageOf(error) });
+      say(messageOf(error));
       setBusy(undefined);
     }
   };

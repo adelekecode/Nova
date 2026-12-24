@@ -21,6 +21,7 @@ mod index_copy;
 mod index_v2;
 mod manifest;
 mod merge;
+pub mod needs;
 mod repair;
 mod restore;
 mod rollups;
@@ -30,6 +31,24 @@ mod segment_copy;
 mod segment_writer;
 mod store;
 mod watch;
+
+/// Every file that this build writes into a data directory or a backup, with the newest version of its format.
+///
+/// A change of a format has to change this list, and a test compares it with a copy. Whoever does so decides whether
+/// [`needs::WRITTEN`] rises, which is the first release that reads everything that this build writes, and says so in
+/// `docs/COMPATIBILITY.md`. Before the first release, nothing has to rise, since that release reads its own formats.
+/// The formats of logs are in `nova_wal::WRITTEN_FORMATS`, the kinds of commands in logs in the engine, and the files of
+/// replication in its crate.
+pub const WRITTEN_FORMATS: [(&str, u32); 8] = [
+    ("segment", segment::NEWEST_VERSION),
+    ("copy of the index of a segment", index_copy::VERSION),
+    ("MANIFEST", manifest::NEWEST_VERSION),
+    ("RULES", rules::NEWEST_VERSION),
+    ("DELETIONS", deletions::NEWEST_VERSION),
+    ("DESCRIPTIONS", descriptions::VERSION),
+    ("GAPS", gaps::VERSION),
+    ("BACKUP", backup::NEWEST_VERSION),
+];
 
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
@@ -56,14 +75,16 @@ pub use nova_wal::{
     WalError, WalFrame, WalRecord, cut, inspect, read_changes, read_for_start, repair, sync,
 };
 pub use repair::{
-    CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,
-    RepairedSegment, SegmentCheck, check_segments, live_segments, repair_segments,
+    CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MigratedSegment,
+    MisdescribedBlock, RepairedSegment, SegmentCheck, check_segments, live_segments,
+    migrate_segment, repair_segments,
 };
 pub use restore::RestoreWriter;
-pub use rollups::{DeletedValues, RollupFunctions, RollupProgress, StoredRollup};
+pub use rollups::{DeletedValues, RollupFunctions, RollupOutput, RollupProgress, StoredRollup};
 pub use rules::{StoredRule, StoredRules, load_rules, rules_path, store_rules};
 pub use segment::{
-    OpenFiles, Segment, SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, verify_segment,
+    BlockPoints, NEWEST_VERSION as NEWEST_SEGMENT_VERSION, OpenFiles, Segment, SegmentBlock,
+    SegmentFile, SegmentReport, SegmentSeries, segment_version, verify_segment,
 };
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;

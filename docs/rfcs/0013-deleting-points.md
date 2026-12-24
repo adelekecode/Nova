@@ -134,7 +134,7 @@ Every read has to consider the deletions that wait, and the whole file is writte
 | Of these, with a selector | 1,000 |
 | Regular expressions in all selectors together | 100 |
 | Length of all series and selectors | 4 MiB |
-| Segments in memory that wait for the disk | 8. A deletion waits for them, and is refused if the disk is failing |
+| Segments in memory that wait for the disk | 8. A deletion waits for them without the lock that writes need, with it only after 4 tries, and is refused if the disk is failing |
 
 Beyond that, a deletion is refused with `DELETION_LIMIT`, and nothing changes.
 
@@ -262,6 +262,19 @@ Reading one million points in 1,000 series, with deletions that were spread over
 | 100 | 27.6 ms | 2.7 ms | 0.02 ms |
 | 4,900 | 30.1 ms | 3.4 ms | 0.02 ms |
 | 314 with selectors | 29.9 ms | 5.7 ms | 0.03 ms |
+
+### A possible next step
+
+While it holds the lock that writes need, a deletion synchronizes the disk several times: the end of the old log, the
+new log and its directory, its record in the log with replication, and both copies of `DELETIONS` with their
+directory. On 2026-12-24, `nova-bench --flood churn`, a debug build on an Apple laptop for 3 seconds, deleted about 18
+times a second with `DELETE MATCHING ... ALL`, and the 95th percentile of the other clients' writes rose to 60-70 ms.
+A release build hasn't measured this yet.
+
+Storing `DELETIONS` after the lock is released would leave writes waiting only for the new log and the record. A start
+would then have to carry out a deletion whose record isn't the only change of its log, because writes could follow it
+before `DELETIONS` is stored. Redis's `UNLINK` takes a key out at once and frees its memory in a thread of its own,
+with nothing to synchronize but its command in the log.
 
 ## Alternatives
 

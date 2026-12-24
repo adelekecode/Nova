@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  connect, exists, type Labels, matches, type Measurement, not, NotConnected, NotStored, Nova, oneOf, type Query, ServerError,
+  connect, exists, type Labels, matches, type Measurement, MissingFeature, not, NotConnected, NotStored, Nova, oneOf, type Query, ServerError,
 } from "nova-timeseries";
 // Only to send what the package itself refuses.
 import { labelName, quoted } from "./src/names.ts";
@@ -28,6 +28,8 @@ async function check(name: string, test: () => Promise<unknown>) {
     await test();
     console.log(`ok ${name}`);
   } catch (error) {
+    // Only accepted from a server that is older than this. See --older-server in check.py.
+    if (error instanceof MissingFeature) return console.log(`lacks ${name}: ${error.message}`);
     process.exitCode = 1;
     console.log(`FAILED ${name}: ${JSON.stringify(String(error))}`);
   }
@@ -228,6 +230,13 @@ await check("makes backups", async () => {
   const status = await nova.backupStatus();
   deepStrictEqual([status["running"], status["last"], status["last_result"]], ["none", `${run}-backup`, "complete"]);
   await rejects(nova.backup(`${run}-backup`), ServerError);
+});
+
+await check("says what the server can do", async () => {
+  const hello = await nova.hello();
+  ok(hello?.version, JSON.stringify(hello));
+  strictEqual(hello.protocol, 1);
+  for (const feature of ["batch", "query", "rollups"]) ok(hello.features.includes(feature), JSON.stringify(hello));
 });
 
 await check("reports points that the server refuses, and stores the others", async () => {

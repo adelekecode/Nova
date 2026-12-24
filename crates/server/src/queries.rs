@@ -15,10 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_engine::{EngineError, MemoryUse, Names};
+use nova_engine::{EngineError, MemoryUse, MergePreview, Names, Preview, RangePoints};
 use nova_protocol::{
-    ListCommand, NameList, QueryCommand, TopCommand, resp::Reply, write_list, write_result,
-    write_top,
+    DeleteCommand, DeleteTarget, ListCommand, NameList, PreviewCommand, QueryCommand, TopCommand,
+    resp::Reply, write_list, write_result, write_top,
 };
 use nova_query::{Cancellation, Incomplete, Limits, Query, QueryError, QueryResult, TimeRange};
 use nova_types::{Point, Selector, SeriesKey};
@@ -30,7 +30,7 @@ use tokio::{
 
 use crate::{
     Monitor, SharedEngine,
-    commands::Refusal,
+    commands::{Refusal, unknown_rule},
     connection::{Held, Unsent},
 };
 
@@ -357,6 +357,11 @@ impl Queries {
         .await
     }
 
+    /// Counts what a command would remove, without carrying it out. Dropping the future stops the work.
+    pub async fn preview(&self, command: PreviewCommand) -> Result<Answered<String>, Refusal> {
+        self.run(move |runner| runner.preview(command)).await
+    }
+
     /// Returns how much memory the database or some series use. Dropping the future stops the work.
     pub async fn memory(&self, selector: Option<Selector>) -> Result<Answered<String>, Refusal> {
         self.run(move |runner| {
@@ -545,7 +550,9 @@ impl QueryRunner {
         let read = read.map_err(|error| Refusal::new(error.code(), error))?;
         let points = read.finish_at_most(usize::try_from(max_points).unwrap_or(usize::MAX));
         let points = points.map_err(|error| Refusal::new(error.code(), error))?;
-        let points = points.ok_or_else(|| refuse(QueryError::ResultLimit(max_points)))?;
+        let RangePoints { points, incomplete } =
+            points.ok_or_else(|| refuse(QueryError::ResultLimit(max_points)))?;
+        self.check_incomplete(&incomplete)?;
         // Values are written in full, so a point can take hundreds of bytes. They are counted as they are written.
         let max_bytes = self.limits.max_memory_bytes;
         let result_bytes = (points.len() as u64).saturating_mul(RESULT_POINT_BYTES);
@@ -569,6 +576,55 @@ impl QueryRunner {
             answer.push(' ');
         }
         Ok(answer)
+    }
+
+    /// Counts what a command would remove, and returns the answer to `EXPLAIN` before it.
+    fn preview(&self, command: PreviewCommand) -> Result<String, Refusal> {
+        let (engine, limits, cancellation) = (&self.engine, &self.limits, &self.cancellation);
+        let Preview {
+            series,
+            points,
+            segments,
+            bytes,
+            returning_points,
+            rollups,
+            periods_removed,
+            periods_recalculated,
+            blocks_lost,
+        } = match command {
+            PreviewCommand::Delete(DeleteCommand { target, start, end }) => match target {
+                DeleteTarget::Series(series) => {
+                    engine.preview_delete_series(series, start, end, limits, cancellation)
+                }
+                DeleteTarget::Matching(selector) => {
+                    engine.preview_delete_matching(selector, start, end, limits, cancellation)
+                }
+            },
+            PreviewCommand::SetRetention {
+                selector,
+                retention,
+            } => engine.preview_set_retention(selector, retention, limits, cancellation),
+            PreviewCommand::RemoveRetention { selector } => engine
+                .preview_remove_retention(selector, limits, cancellation)?
+                .ok_or_else(unknown_rule)
+                .map(Ok)?,
+            PreviewCommand::Merge => {
+                let MergePreview {
+                    merges,
+                    segments,
+                    points,
+                    bytes,
+                } = engine.preview_merge();
+                return Ok(format!(
+                    "EXPLAIN merges={merges} segments={segments} points={points} bytes={bytes}"
+                ));
+            }
+        }?;
+        Ok(format!(
+            "EXPLAIN series={series} points={points} segments={segments} bytes={bytes} \
+             returning_points={returning_points} rollups={rollups} blocks_lost={blocks_lost} \
+             periods_removed={periods_removed} periods_recalculated={periods_recalculated}"
+        ))
     }
 
     /// Returns how many names to answer with at most.
@@ -618,6 +674,24 @@ impl QueryRunner {
                 first.range.start(),
                 first.range.end(),
             );
+            return Err(Refusal::new("INCOMPLETE", message));
+        }
+        Ok(())
+    }
+
+    /// Does what [`QueryRunner::check_incomplete`] does for a search that didn't name its metrics. It may also lack
+    /// series that nobody knows, because a segment that had them can't be read.
+    pub fn check_found(
+        &self,
+        incomplete: &[Incomplete],
+        lacks_series: bool,
+    ) -> Result<(), Refusal> {
+        if !incomplete.is_empty() || !lacks_series {
+            return self.check_incomplete(incomplete);
+        }
+        self.monitor.metrics.incomplete_answers.add(1);
+        if self.incomplete == IncompleteAnswers::Refuse {
+            let message = "a segment can't be read, so series may be missing, and answers aren't given without them";
             return Err(Refusal::new("INCOMPLETE", message));
         }
         Ok(())
@@ -1108,6 +1182,37 @@ pub(crate) mod tests {
         bytes[position] ^= 1;
         std::fs::write(path, bytes).unwrap();
         (directory, engine)
+    }
+
+    /// Returns an engine without a segment and the copy of its index, the only one that had `mem{host="a"}`.
+    pub(crate) async fn with_lost_segment() -> (TempDir, Arc<Engine>) {
+        let directory = tempdir().unwrap();
+        let limits = EngineLimits {
+            memory: MemoryLimits {
+                segment_points: 100,
+                ..MemoryLimits::default()
+            },
+            ..EngineLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let mem: SeriesKey = r#"mem{host="a"}"#.parse().unwrap();
+        let points = (0..100).map(|time| (mem.clone(), Point::new(time, 1.0)));
+        engine
+            .commit(vec![PreparedWrite::batch(points).unwrap()])
+            .unwrap();
+        while engine.disk_segment_count() == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        drop(engine);
+        for file in std::fs::read_dir(directory.path().join("segments")).unwrap() {
+            let path = file.unwrap().path();
+            let extension = path.extension().and_then(|extension| extension.to_str());
+            if matches!(extension, Some("seg" | "index")) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        (directory, Arc::new(engine))
     }
 
     #[tokio::test]

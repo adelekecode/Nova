@@ -1,6 +1,6 @@
 # RFC 0020: Backup and restore
 
-- Status: accepted on 14 December 2026. Part 1 is implemented, except for `--allow-damage`. The
+- Status: accepted on 14 December 2026. Part 1 is implemented, with `--allow-damage` since 24 December 2026. The
   [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 10 (issue N-26)
 
@@ -172,7 +172,7 @@ backup.
 | --- | --- |
 | A block | The block as it is. Nothing is repaired |
 | A block that the disk can't read at all | Zeros in its place, so that all others keep theirs. Its checksum doesn't match, so every reader treats it as damaged |
-| The index or the length of a segment | An intact one, written from memory. The file on the disk couldn't be opened anymore: **after a restart, this server wouldn't start, and `repair` couldn't help.** The warning says so, and that the server must not be stopped before this backup is complete |
+| The index or the length of a segment | An intact one, written from memory. If the [copy of the index](../OPERATIONS.md#repairing-damaged-segments) next to the segment is damaged too, the points can't be read anymore **after a restart, and `repair` can't help.** The warning says so then, and that the server must not be stopped before this backup is complete |
 | The same, but the segment was replaced meanwhile | Its index isn't in memory anymore. The backup starts again, once. The segment isn't needed then |
 | `RULES`, `DELETIONS`, or `DESCRIPTIONS` | An intact one from memory |
 | A segment that the server couldn't open at its start, or since | Not the segment, which can't be read. **`GAPS` says what it had**: one note for each of its series, with their times and how many points, if the copy of its index can still be read, or else one note for the whole segment, for all time, since nothing else that can be read says when its points were. The backup also has the notes that the database has already, about blocks that can't be read. If they don't fit into `GAPS`, the notes of the segments with the most are joined into one for each segment, and then notes of neighboring segments into one, until notes without a block take at most half of the 10,000 notes and half of the 64 MiB that `GAPS` may have. A note of a block that doesn't fit into the other half loses its block and is joined in the same way. Joined notes say that more points may be missing than were, never fewer, and the restored database keeps half of the room for damage that it finds itself |
@@ -199,14 +199,22 @@ and a script would never delete a backup again. `nova-cli` warns and exits with 
 | Was already there when the backup was made, and is listed in `BACKUP` | Goes ahead, with the same warning. The database is as good as the original was, and `nova-server repair` works on it |
 | Happened since. The checksum of a file differs, or a file is missing or has another length | Refused. Nothing is written. The message names the files, and says to try another backup |
 
-**`--allow-damage` restores the rest.** If it is the only backup, its owner wants what is left. This option comes
-after the first version. It
+**`--allow-damage` restores the rest.** If it is the only backup, its owner wants what is left. It
 
 - copies damaged segments as they are for `nova-server repair`, leaves out those that can't be opened, and says which
   series and times are affected,
 - doesn't leave out expired points if `RULES` or `DESCRIPTIONS` is missing or damaged, and says so, since their limits
   aren't known. The missing file has to be named on purpose,
 - still refuses if `DELETIONS` is missing or damaged, because deleted points would be visible again.
+
+**Built:** `nova-server restore --allow-damage [--without RULES,DESCRIPTIONS]`. A segment that opens is copied byte
+for byte, and the output names it and says to run `repair` before the server starts. A segment that doesn't open is
+left out with a note in `GAPS` for every series and all time, since a backup has no copy of its index, so queries of
+any series say that they may lack points. A named file that is missing or damaged becomes an empty one: without
+`RULES`, its rollups are forgotten too, and their values stay as series. Then no point is left out because it has
+expired. `GAPS` and the manifest are refused like `DELETIONS`, since without them missing points would go unnoticed,
+or nothing could be read. A file that a newer version wrote is refused too, since it isn't damaged. The exit code is
+3, as for any restore with damage.
 
 Checksums find accidents. They don't protect from someone who changes a backup on purpose.
 

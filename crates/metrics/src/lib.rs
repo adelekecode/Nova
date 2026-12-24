@@ -41,13 +41,18 @@ pub struct Gauge(AtomicU64);
 impl Gauge {
     /// Counts something until the returned guard is dropped.
     pub fn enter(&self) -> Entered<'_> {
-        self.enter_many(1)
+        self.raise(1);
+        Entered { gauge: self }
     }
 
-    /// Counts several things, or the size of one, until the returned guard is dropped.
-    pub fn enter_many(&self, count: u64) -> Entered<'_> {
+    /// Counts more, for something that knows itself how much it is. It must call [`Gauge::lower`] with the same number.
+    pub fn raise(&self, count: u64) {
         self.0.fetch_add(count, Relaxed);
-        Entered { gauge: self, count }
+    }
+
+    /// Counts less again, by what was counted before.
+    pub fn lower(&self, count: u64) {
+        self.0.fetch_sub(count, Relaxed);
     }
 
     /// Returns the current number.
@@ -62,12 +67,11 @@ impl Gauge {
 #[must_use = "dropping it ends the count"]
 pub struct Entered<'a> {
     gauge: &'a Gauge,
-    count: u64,
 }
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
-        self.gauge.0.fetch_sub(self.count, Relaxed);
+        self.gauge.lower(1);
     }
 }
 

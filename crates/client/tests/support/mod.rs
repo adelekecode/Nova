@@ -87,7 +87,7 @@ pub enum Fault {
 pub struct Network {
     /// How many answers still arrive before a fault, which happens once.
     fault: Arc<Mutex<Option<(usize, Fault)>>>,
-    /// How many answers have arrived, without those to a `PING`.
+    /// How many answers have arrived, without those to `PING` and `HELLO`.
     pub answers: Arc<AtomicUsize>,
     is_broken: Arc<AtomicBool>,
     pub connections: Arc<AtomicUsize>,
@@ -137,8 +137,9 @@ impl Network {
         let answers = async move {
             let mut lines = BufReader::new(from_server).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                // Every connection starts with a PING, which isn't what tests want to lose.
-                match self.next_fault(&line) {
+                // Every connection starts with these, which aren't what tests want to lose.
+                let is_greeting = line == "PONG" || line.starts_with("HELLO ");
+                match (!is_greeting).then(|| self.next_fault()).flatten() {
                     Some(Fault::Cut) => return,
                     Some(Fault::Evict) => {
                         let notice = b"ERR IDLE_TIMEOUT connection idle for too long\n";
@@ -153,7 +154,7 @@ impl Network {
                 if sent.is_err() {
                     return;
                 }
-                if line != "PONG" {
+                if !is_greeting {
                     self.answers.fetch_add(1, Ordering::SeqCst);
                 }
             }
@@ -167,10 +168,7 @@ impl Network {
         let _ = tokio::io::copy(&mut from_client, &mut tokio::io::sink()).await;
     }
 
-    fn next_fault(&self, answer: &str) -> Option<Fault> {
-        if answer == "PONG" {
-            return None;
-        }
+    fn next_fault(&self) -> Option<Fault> {
         let mut fault = self.fault.lock().unwrap();
         match &mut *fault {
             Some((0, _)) => fault.take().map(|(_, fault)| fault),

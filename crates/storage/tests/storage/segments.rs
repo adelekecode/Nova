@@ -2,8 +2,10 @@
 
 use std::{fs, path::PathBuf, sync::Arc, thread};
 
+use nova_compression::{TimestampCodec, ValueCodec};
 use nova_storage::{
-    BlockFault, MAX_BLOCK_POINTS, OpenFiles, Segment, SegmentStore, StorageError, verify_segment,
+    BlockFault, BlockPoints, MAX_BLOCK_POINTS, OpenFiles, Segment, SegmentStore, StorageError,
+    verify_segment,
 };
 use nova_types::{MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, Point, STORED_LABEL_BYTES};
 use proptest::{collection, prelude::*, sample::Index};
@@ -168,14 +170,29 @@ fn damage_to_any_byte_is_reported_and_affects_only_its_block() {
                 assert_eq!((report.series, report.blocks), (3, 4));
 
                 let segment = Segment::open(&path).unwrap();
+                // One pair of columns for all blocks, whose lengths differ.
+                let (mut files, mut columns) = (OpenFiles::default(), (Vec::new(), Vec::new()));
                 for (key, expected) in &series {
                     let found = segment.get(key).unwrap().blocks(i64::MIN, i64::MAX);
                     for (block, (found, points)) in found.zip(expected).enumerate() {
+                        let into =
+                            found.read_columns_into(&mut files, std::mem::take(&mut columns));
                         match found.read() {
-                            Ok(found) => assert_eq!(bits(&found), bits(points)),
+                            Ok(found) => {
+                                assert_eq!(bits(&found), bits(points));
+                                columns = into.unwrap();
+                                let read: Vec<_> = columns
+                                    .0
+                                    .iter()
+                                    .zip(&columns.1)
+                                    .map(|(time, value)| Point::new(*time, *value))
+                                    .collect();
+                                assert_eq!(bits(&read), bits(points));
+                            }
                             Err(error) => {
                                 assert_eq!(error.code(), "CORRUPT");
                                 assert_eq!((key, block), (&damage.series, damage.block));
+                                assert_eq!(into.unwrap_err().code(), "CORRUPT");
                             }
                         }
                     }
@@ -284,6 +301,118 @@ fn files_kept_open_are_never_mixed_up() {
             let value = f64::from(i32::try_from(position).unwrap());
             let expected = (vec![1, 2], vec![value, 0.5]);
             assert_eq!(block.read_columns(&mut files).unwrap(), expected);
+        }
+    }
+}
+
+/// Points at regular intervals with values that repeat, as a gauge that rarely changes has them.
+fn steady() -> Vec<Point> {
+    let values = [
+        (1.5, 1000),
+        (f64::NAN, 500),
+        (-0.0, 500),
+        (STALE_MARKER, 10),
+        (7.0, 2000),
+    ];
+    let values = values
+        .into_iter()
+        .flat_map(|(value, len)| std::iter::repeat_n(value, len));
+    // The interval changes once.
+    let timestamps = (0..3000)
+        .map(|at| 1_000 + at * 10)
+        .chain((0..).map(|at| 50_000 + at * 15));
+    timestamps
+        .zip(values)
+        .map(|(timestamp, value)| Point::new(timestamp, value))
+        .collect()
+}
+
+/// A block whose columns both store runs is read as runs, which hold exactly its points. Others are read as columns.
+#[test]
+fn blocks_of_runs_are_read_as_runs() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let steady = steady();
+    let segment = write_segment(
+        &mut store,
+        &[
+            (key("ramp", &[]), vec![ramp(100)]),
+            (key("steady", &[]), vec![steady.clone()]),
+        ],
+    );
+    let mut files = OpenFiles::default();
+    let series = segment.get(&key("steady", &[])).unwrap();
+    let mut read = Vec::new();
+    for block in series.blocks(i64::MIN, i64::MAX) {
+        let BlockPoints::Runs(timestamps, values) = block.read_points(&mut files).unwrap() else {
+            panic!("a steady block is read as columns");
+        };
+        // The first point, and the first after the interval changes, are runs of their own.
+        assert!(
+            timestamps.len() <= 4 && values.len() <= 5,
+            "{timestamps:?} {values:?}"
+        );
+        let timestamps = timestamps
+            .iter()
+            .flat_map(|run| (0..i64::from(run.len)).map(move |at| run.first + at * run.step));
+        let values = values
+            .iter()
+            .flat_map(|run| std::iter::repeat_n(run.value, run.len as usize));
+        let points: Vec<_> = timestamps
+            .zip(values)
+            .map(|(timestamp, value)| Point::new(timestamp, value))
+            .collect();
+        let (columns, column_values) = block.read_columns(&mut files).unwrap();
+        assert_eq!(points.len(), columns.len());
+        let expected: Vec<_> = columns
+            .into_iter()
+            .zip(column_values)
+            .map(|(timestamp, value)| Point::new(timestamp, value))
+            .collect();
+        assert_eq!(bits(&points), bits(&expected));
+        read.extend(points);
+    }
+    assert_eq!(bits(&read), bits(&steady));
+
+    let series = segment.get(&key("ramp", &[])).unwrap();
+    let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
+    let expected = block.read_columns(&mut files).unwrap();
+    assert_eq!(
+        block.read_points(&mut files).unwrap(),
+        BlockPoints::Columns(expected)
+    );
+}
+
+/// Runs are checked against the index like columns.
+#[test]
+fn runs_that_differ_from_the_index_are_found() {
+    let described = layout::points(&[(10, 1.0), (20, 1.0), (30, 1.0), (40, 2.0)]);
+    let other_last = layout::points(&[(10, 1.0), (20, 1.0), (30, 1.0), (40, 3.0)]);
+    let other_bounds = layout::points(&[(10, 0.5), (20, 0.5), (30, 1.0), (40, 2.0)]);
+    let other_end = layout::points(&[(10, 1.0), (20, 1.0), (30, 1.0), (50, 2.0)]);
+    for (stored, is_damaged) in [
+        (described.clone(), false),
+        (other_last, true),
+        (other_bounds, true),
+        (other_end, true),
+    ] {
+        let [described, stored] =
+            [described.clone(), stored].map(|points| [(key("a", &[]), vec![points])]);
+        let runs = Columns {
+            timestamps: |timestamps| TimestampCodec::DeltaRuns.encode(timestamps),
+            values: |values| ValueCodec::Runs.encode(values),
+            part: SMALLEST.part,
+        };
+        let blocks = layout::encode_blocks(&stored, &runs);
+        let contents = layout::segment_with(2, &described, &blocks, &runs);
+        let (_directory, path) = segment_file(&contents);
+        let segment = Segment::open(&path).unwrap();
+        let series = segment.series().next().unwrap();
+        let block = series.blocks(0, 99).next().unwrap();
+        let read = block.read_points(&mut OpenFiles::default());
+        assert_eq!(read.is_err(), is_damaged, "{read:?}");
+        if !is_damaged {
+            assert!(matches!(read, Ok(BlockPoints::Runs(..))), "{read:?}");
         }
     }
 }

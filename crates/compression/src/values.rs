@@ -71,6 +71,33 @@ impl ValueCodec {
     }
 }
 
+/// Reads `count` values as runs of equal ones, each with how many times it repeats, without unpacking them. That is
+/// only possible for a column that [`ValueCodec::Runs`] encoded. Returns `false`, with nothing added to `runs`, for
+/// any other.
+///
+/// Values count as equal when they have the same bits.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] when the bytes are not an encoding of exactly `count` values, or `count` is more than
+/// [`MAX_COLUMN_POINTS`].
+pub fn decode_value_runs(
+    encoded: &[u8],
+    count: usize,
+    runs: &mut Vec<(f64, usize)>,
+) -> Result<bool, CodecError> {
+    if count > MAX_COLUMN_POINTS {
+        return Err(CodecError::TooManyPoints);
+    }
+    let (codec, body) = encoded.split_first().ok_or(CodecError::UnknownCodec)?;
+    if ValueCodec::from_byte(*codec).ok_or(CodecError::UnknownCodec)? != ValueCodec::Runs {
+        return Ok(false);
+    }
+    let start = runs.len();
+    value_runs::decode_runs(body, count, runs).inspect_err(|_| runs.truncate(start))?;
+    Ok(true)
+}
+
 /// Decodes exactly enough values to fill a buffer, without allocating.
 ///
 /// After an error, the contents of the buffer are unspecified.

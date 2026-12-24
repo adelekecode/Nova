@@ -27,7 +27,7 @@ use crate::{
 
 pub const FILE_NAME: &str = "DESCRIPTIONS";
 const MAGIC: [u8; 4] = *b"NVDS";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 const RECORD_HEADER_BYTES: usize = 8;
 /// Shortest body, with an empty name and no labels.
 const MIN_BODY_BYTES: usize = 17;

@@ -6,7 +6,7 @@ Nova isn't SQL. It has only the commands below, each on one line. A series is th
 
 `QUERY <selector> <from> <to> [<operation>]`
 
-- Selector: a metric, with conditions on labels in braces if only some series are wanted. Conditions are separated by commas, and all have to be true: `cpu{region="lagos",host!="web-1"}`. `=~` and `!~` compare the whole value with a regular expression: `{host=~"web-.*"}`. `{host}` means that the label exists, and `{!host}` that it doesn't. There is no OR, but a regular expression can list values: `{room=~"kitchen|cellar"}`.
+- Selector: a metric, with conditions on labels in braces if only some series are wanted. Conditions are separated by commas, and all have to be true: `cpu{region="lagos",host!="web-1"}`. `=~` and `!~` compare the whole value with a regular expression: `{host=~"web-.*"}`. A label whose name has more than letters, digits, `_`, and dots is written in quotes: `{"http route"="/cart"}`. `{host}` means that the label exists, and `{!host}` that it doesn't. There is no OR, but a regular expression can list values: `{room=~"kitchen|cellar"}`.
 - Times: `now`, a length before now such as `-15m`, `-6h`, or `-7d`, or milliseconds since 1970. A length is a whole number with one unit: `s`, `m`, `h`, `d`, or `w`.
 - Operation:
   - nothing: every point

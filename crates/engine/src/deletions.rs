@@ -16,8 +16,8 @@ use std::{
 use nova_index::Matcher;
 use nova_query::TimeRange;
 use nova_storage::{
-    DeletedValues, RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion,
-    StoredTarget, Wal, load_deletions, segment_number, store_deletions,
+    DeletedValues, RequiredFiles, RollupOutput, Segment as DiskSegment, SegmentStore,
+    StoredDeletion, StoredTarget, Wal, load_deletions, segment_number, store_deletions,
 };
 use nova_types::{LabelSet, MetricName, Selector, SeriesKey};
 use tracing::info;
@@ -40,6 +40,8 @@ const MAX_PATTERNS: usize = 100;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Most segments of memory that can wait for the disk when a deletion starts another one.
 const MAX_WAITING_SEGMENTS: usize = 8;
+/// How often a deletion lets go of the log to wait for segments to reach the disk, before it waits with it.
+const TRIES_WITHOUT_LOG: usize = 4;
 /// After this time, a segment is rewritten even if few of its points were deleted. The rest of a day is for
 /// getting it done.
 pub const DUE_AFTER_MS: i64 = 23 * 60 * 60 * 1000;
@@ -169,14 +171,26 @@ impl Deletion {
     /// Prepares the deletions of values. Must be called whenever something else has changed.
     fn prepare_values(&mut self) -> Result<(), EngineError> {
         let deletions = self.values.iter().map(|values| {
-            let metrics = output_metrics(&values.name, values.functions)?;
+            let target = match values.output {
+                RollupOutput::Named => {
+                    let metrics = output_metrics(&values.name, values.functions)?;
+                    Target::Values {
+                        metrics: metrics.into_iter().map(|(_, metric)| metric).collect(),
+                        of: Arc::clone(&self.target),
+                    }
+                }
+                // The one series with the values.
+                RollupOutput::Series => Target::Series(values.name.parse().map_err(|error| {
+                    EngineError::StoredDeletion(format!(
+                        "`{}` was stored, but {error}",
+                        values.name
+                    ))
+                })?),
+            };
             Ok(Arc::new(Self {
                 start: values.start,
                 end: values.end,
-                target: Arc::new(Target::Values {
-                    metrics: metrics.into_iter().map(|(_, metric)| metric).collect(),
-                    of: Arc::clone(&self.target),
-                }),
+                target: Arc::new(target),
                 values: Vec::new(),
                 of_values: Vec::new(),
                 ..*self
@@ -270,12 +284,18 @@ impl Deletions {
             };
             deletions.push(Arc::clone(deletion));
             for of_values in &deletion.of_values {
-                let Target::Values { metrics, .. } = of_values.target.as_ref() else {
-                    continue;
-                };
-                for metric in metrics {
-                    let deletions = by_metric.entry(metric.clone()).or_default();
-                    deletions.push(Arc::clone(of_values));
+                match of_values.target.as_ref() {
+                    Target::Values { metrics, .. } => {
+                        for metric in metrics {
+                            let deletions = by_metric.entry(metric.clone()).or_default();
+                            deletions.push(Arc::clone(of_values));
+                        }
+                    }
+                    Target::Series(series) => {
+                        let deletions = by_series.entry(series.clone()).or_default();
+                        deletions.push(Arc::clone(of_values));
+                    }
+                    Target::Matching(_) => {}
                 }
             }
         }
@@ -628,8 +648,8 @@ impl Engine {
 }
 
 impl Shared {
-    /// Carries out a deletion. A record of it goes into the log, with replication.
-    pub fn delete(&self, command: &Command, record: Record<'_>) -> Result<(), EngineError> {
+    /// Returns what a command deletes, or an error if it can't be carried out whatever the database has.
+    pub fn checked_deletion(&self, command: &Command) -> Result<(Target, i64, i64), EngineError> {
         let (target, start, end) = deletion_of(command)?;
         if start > end {
             return Err(EngineError::InvalidRange);
@@ -637,13 +657,32 @@ impl Shared {
         if !target.can_be_stored() {
             return Err(EngineError::InvalidDeletion);
         }
-        self.check_no_output(target.metric())?;
+        match &target {
+            Target::Series(series) => self.check_no_output(series)?,
+            Target::Matching(matcher) => self.check_selects_no_output(matcher.selector())?,
+            Target::Values { .. } => {}
+        }
+        Ok((target, start, end))
+    }
+
+    /// Carries out a deletion. A record of it goes into the log, with replication.
+    pub fn delete(&self, command: &Command, record: Record<'_>) -> Result<(), EngineError> {
+        self.checked_deletion(command)?;
 
         // Each deletion between two writes adds a segment, however small. Waiting for them to reach the disk keeps
-        // their number low. It mostly happens here, where no write has to wait as well.
+        // their number low. It happens without the log, so that writes go on meanwhile, also when other deletions
+        // crowded memory again before this one got the log. Only after some tries does it wait with the log, as a
+        // record from the replication stream does, so that it can't wait forever.
         let is_crowded = || self.read_memory().sealed_count() >= MAX_WAITING_SEGMENTS;
-        self.signals.wait_for_progress(|_| !is_crowded());
         let mut log = self.lock_log();
+        for _ in 0..TRIES_WITHOUT_LOG {
+            if !is_crowded() {
+                break;
+            }
+            drop(log);
+            self.signals.wait_for_progress(|_| !is_crowded());
+            log = self.lock_log();
+        }
         self.finish_command(&mut log)?;
         self.carry_out(&mut log, command, record)?;
         Ok(())

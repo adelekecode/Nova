@@ -23,7 +23,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -42,7 +42,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use super::{Hub, ReplicationState, encrypt, is_local};
+use super::{Hub, ReplicationState, clock, encrypt, frames::heard, is_local};
 use crate::commands::Refusal;
 
 /// The versions of the messages between voters that this server speaks. Version 2 added the round to `RELEASE`, which
@@ -51,6 +51,9 @@ use crate::commands::Refusal;
 const VERSION: u32 = 2;
 /// How often the voter looks at its clock.
 const TICK: Duration = Duration::from_millis(50);
+/// How far the voter's clock may move on between two runs before the voter holds back its votes, like the trigger of
+/// Redis Sentinel's TILT mode.
+const GAP_MS: Millis = 2_000;
 /// Messages that wait for a connection to another voter. Older ones are worth little.
 const OUTBOX: usize = 64;
 /// Messages from other voters that wait for the voter task.
@@ -429,12 +432,14 @@ pub struct FailoverReport {
     pub primary: Option<String>,
     /// Whether the voters take this server for the primary.
     pub is_primary: bool,
-    /// Until when the primary's lease lasts.
-    lease_until: Option<Instant>,
+    /// Until when the primary's lease lasts, by [`clock::steady_ms`].
+    lease_until: Option<Millis>,
     /// Voters that this one heard from within a lease, itself included.
     pub reachable: usize,
     /// Elections that this server won.
     pub wins: u64,
+    /// Messages for other voters that were dropped because their connection was too slow or remade.
+    pub dropped: u64,
     /// Whether another primary reached this voter within a lease, so that its lease may rest on this voter.
     pub hears_primary: bool,
     /// Why failover can't do its work, if it can't.
@@ -451,7 +456,7 @@ impl FailoverReport {
     #[must_use]
     pub fn lease_left(&self) -> Duration {
         self.lease_until.map_or(Duration::ZERO, |until| {
-            until.saturating_duration_since(Instant::now())
+            Duration::from_millis(until.saturating_sub(clock::steady_ms()))
         })
     }
 }
@@ -470,8 +475,8 @@ pub struct Voting {
     inbox: mpsc::Sender<Received>,
     taken: Mutex<Option<mpsc::Receiver<Received>>>,
     report: Mutex<FailoverReport>,
-    /// The clock of the voter, which can't be set.
-    clock: Instant,
+    /// When the voter started, by [`clock::steady_ms`], which can't be set and goes on while the system is suspended.
+    clock: Millis,
     /// Until when, by that clock in milliseconds, this primary holds a lease. 0 if it holds none.
     lease_until: AtomicU64,
     /// Asks the voter task to stand at once, for `REPLICA PROMOTE`.
@@ -488,7 +493,10 @@ pub struct Voting {
     stop: Notify,
     /// Since when tests pretend that the disk hangs.
     #[cfg(test)]
-    pub(super) hung_since: Mutex<Option<Instant>>,
+    pub(super) hung_since: Mutex<Option<std::time::Instant>>,
+    /// How far tests moved the voter's clock ahead, as a suspend does.
+    #[cfg(test)]
+    pub(super) clock_ahead_ms: AtomicU64,
     /// How many more checks of the lease tests let pass, before the lease seems over.
     #[cfg(test)]
     pub(super) lease_checks_left: Mutex<Option<u32>>,
@@ -529,7 +537,7 @@ impl Voting {
             inbox,
             taken: Mutex::new(Some(taken)),
             report: Mutex::new(report),
-            clock: Instant::now(),
+            clock: clock::steady_ms(),
             lease_until: AtomicU64::new(0),
             stands,
             stands_taken: Mutex::new(Some(stands_taken)),
@@ -540,6 +548,8 @@ impl Voting {
             stop: Notify::new(),
             #[cfg(test)]
             hung_since: Mutex::new(None),
+            #[cfg(test)]
+            clock_ahead_ms: AtomicU64::new(0),
             #[cfg(test)]
             lease_checks_left: Mutex::new(None),
             #[cfg(test)]
@@ -571,7 +581,10 @@ impl Voting {
 
     /// Returns the time by the voter's clock.
     fn now(&self) -> Millis {
-        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let now = clock::since_ms(self.clock);
+        #[cfg(test)]
+        let now = now + self.clock_ahead_ms.load(Ordering::Relaxed);
+        now
     }
 
     /// Returns whether the voters choose the primary.
@@ -854,7 +867,7 @@ impl<R: AsyncRead + Unpin> Messages<R> {
         loop {
             if let Some((envelope, message, used)) = decode_voter(&self.input)? {
                 self.input.drain(..used);
-                return Ok(Some((envelope, message)));
+                return Ok(Some((envelope, tidy(message))));
             }
             self.input.reserve(READ_BYTES);
             if self.reader.read_buf(&mut self.input).await? == 0 {
@@ -864,6 +877,26 @@ impl<R: AsyncRead + Unpin> Messages<R> {
                 bail!("the connection ended in the middle of a message");
             }
         }
+    }
+}
+
+/// Shortens the texts in a message of another voter, which can have any characters.
+fn tidy(message: VoterMessage) -> VoterMessage {
+    match message {
+        VoterMessage::NewPrimary {
+            term,
+            term_id,
+            address,
+        } => VoterMessage::NewPrimary {
+            term,
+            term_id,
+            address: heard(address),
+        },
+        VoterMessage::Refused { refusal, text } => VoterMessage::Refused {
+            refusal,
+            text: heard(text),
+        },
+        message => message,
     }
 }
 
@@ -880,17 +913,8 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     // The request to stand that waits for the voters' answer.
     let mut standing: Option<Stand> = None;
     let plan = &voting.plan;
-    let mut wait = interval(Duration::from_secs(1));
-    let (state, witness) = loop {
-        let state = hub.lock_state().clone();
-        let witness = state.role == Role::Witness;
-        if witness || !state.stream.is_none() && !hub.has_copy() {
-            break (state, witness);
-        }
-        tokio::select! {
-            _ = wait.tick() => {}
-            _ = shutdown.changed() => return,
-        }
+    let Some((state, witness)) = wait_for_stream(&hub, &mut shutdown).await else {
+        return;
     };
     if voting.is_off() {
         return;
@@ -919,10 +943,16 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // For how long the disk has kept writes waiting, once that is too long.
     let mut stalled = None;
+    // When the voter last ran, to notice a clock that jumped ahead.
+    let mut ran_at = now();
     loop {
         let outputs = tokio::select! {
-            _ = ticks.tick() => on_tick(&hub, voting, &mut node, witness, &mut stalled, now()),
+            _ = ticks.tick() => {
+                note_gap(&mut node, &mut ran_at, now());
+                on_tick(&hub, voting, &mut node, witness, &mut stalled, now())
+            }
             Some(mut stand) = stands.recv() => {
+                note_gap(&mut node, &mut ran_at, now());
                 let force = stand.force;
                 stand.since = node.votes().term;
                 standing = Some(stand);
@@ -934,6 +964,7 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 break;
             }
             () = voting.release.notified() => {
+                note_gap(&mut node, &mut ran_at, now());
                 info!("this primary hands over, so it gives up its lease");
                 node.release(now())
             }
@@ -943,7 +974,8 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
                 Vec::new()
             }
             Some(received) = inbox.recv() => {
-                heard[received.from] = Some(Instant::now());
+                note_gap(&mut node, &mut ran_at, now());
+                heard[received.from] = Some(now());
                 // It speaks this version, whatever it answered before.
                 voting.note_other_version(received.from, None);
                 refresh_history(&hub, voting, &mut node, witness, stalled.is_some());
@@ -972,6 +1004,42 @@ pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     // Ends the connections to the others.
     drop(outboxes);
     links.shutdown().await;
+}
+
+/// Holds back the votes of a voter whose clock moved on by more than [`GAP_MS`] since it last ran, as at a start. The
+/// voter runs every [`TICK`], so the clock jumped, or the process didn't run, and a promise that it gave before may have
+/// been measured across the gap. A clock that goes on while the system is suspended measures a suspend rightly, so this
+/// only matters for a clock that misbehaves. Redis Sentinel stops acting for a while after such a gap, too.
+fn note_gap(node: &mut Node, ran_at: &mut Millis, now: Millis) {
+    let gap = now.saturating_sub(*ran_at);
+    if gap > GAP_MS {
+        warn!(
+            gap_ms = gap,
+            "the voter's clock moved on further than expected since it last ran, so it votes for nobody for a lease"
+        );
+        node.hold_votes(now);
+    }
+    *ran_at = now;
+}
+
+/// Waits until the server knows its stream, and returns its state and whether it is a witness, or nothing if it stops
+/// first.
+async fn wait_for_stream(
+    hub: &Hub,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<(ReplicationState, bool)> {
+    let mut wait = interval(Duration::from_secs(1));
+    loop {
+        let state = hub.lock_state().clone();
+        let witness = state.role == Role::Witness;
+        if witness || !state.stream.is_none() && !hub.has_copy() {
+            return Some((state, witness));
+        }
+        tokio::select! {
+            _ = wait.tick() => {}
+            _ = shutdown.changed() => return None,
+        }
+    }
 }
 
 /// Where to put the messages for each voter, but this one.
@@ -1175,14 +1243,7 @@ async fn carry_out(
                 to,
                 envelope,
                 message,
-            } => {
-                if let Some(Some(outbox)) = outboxes.get(to) {
-                    let mut bytes = Vec::new();
-                    encode_voter(&envelope, &message, &mut bytes);
-                    // A full outbox means that the connection is gone or slow. The voter copes with lost messages.
-                    let _ = outbox.try_send(bytes);
-                }
-            }
+            } => send(voting, outboxes, to, &envelope, &message),
             Output::Promote { term, term_id } => {
                 voting.lock_report().wins += 1;
                 if !voting.promotes() {
@@ -1244,6 +1305,37 @@ async fn carry_out(
         }
     }
     Ok(())
+}
+
+/// Hands a message to the connection to voter `to`. A full outbox means that the connection is gone or slow, and the
+/// message is dropped: the voter copes with lost messages, and what matters is sent again, as `RELEASE` is with every
+/// beat. Drops are counted, and logged when their number doubles.
+fn send(
+    voting: &Voting,
+    outboxes: &[Option<mpsc::Sender<Vec<u8>>>],
+    to: usize,
+    envelope: &Envelope,
+    message: &VoterMessage,
+) {
+    let Some(Some(outbox)) = outboxes.get(to) else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    encode_voter(envelope, message, &mut bytes);
+    if outbox.try_send(bytes).is_ok() {
+        return;
+    }
+    let dropped = {
+        let mut report = voting.lock_report();
+        report.dropped += 1;
+        report.dropped
+    };
+    if dropped.is_power_of_two() {
+        warn!(
+            voter = voting.plan.voters[to],
+            dropped, "a message for a voter was dropped, since its connection was too slow"
+        );
+    }
 }
 
 /// Makes this replica the primary of the term that the voters elected it in.
@@ -1337,23 +1429,25 @@ async fn follow_elected(
 fn note(
     voting: &Voting,
     node: &Node,
-    heard: &[Option<Instant>],
+    heard: &[Option<Millis>],
     stalled: Option<Duration>,
     now: Millis,
 ) {
     let plan = &voting.plan;
-    let lease = Duration::from_millis(plan.timing.lease_ms);
+    let lease = plan.timing.lease_ms;
     let reachable = heard
         .iter()
         .enumerate()
-        .filter(|&(index, at)| index == plan.me || at.is_some_and(|at| at.elapsed() < lease))
+        .filter(|&(index, at)| {
+            index == plan.me || at.is_some_and(|at| now.saturating_sub(at) < lease)
+        })
         .count();
     let mut report = voting.lock_report();
     report.term = node.votes().term;
     report.is_primary = node.is_primary();
     report.primary = node.primary().map(|index| plan.voters[index].clone());
     let left = node.lease_left(now);
-    report.lease_until = (left > 0).then(|| Instant::now() + Duration::from_millis(left));
+    report.lease_until = (left > 0).then(|| clock::steady_ms() + left);
     report.reachable = reachable;
     report.hears_primary = node.hears_primary(now);
     report.waits_for = node
@@ -1666,5 +1760,42 @@ mod tests {
         settings.voters = "192.0.2.1:7001,127.0.0.1:7002,192.0.2.3:7003".parse().ok();
         fails(&settings, "voters_tls");
         assert!(" , ".parse::<Voters>().is_err());
+    }
+
+    /// It goes into the log and into the answer to `REPLICA PROMOTE`.
+    #[tokio::test]
+    async fn what_another_voter_says_is_one_line_that_is_not_long() {
+        let envelope = Envelope {
+            stream: StreamId::from_bytes([7; 16]),
+            voters: VotersChecksum::of(&["a"]),
+            term: 3,
+            sender: nova_replication::ServerId::from_bytes([7; 16]),
+        };
+        let mut bytes = Vec::new();
+        for address in [
+            "10.0.0.7:7422".to_owned(),
+            "a\nb".to_owned(),
+            "x".repeat(9999),
+        ] {
+            let message = VoterMessage::NewPrimary {
+                term: 3,
+                term_id: TermId::from_bytes([7; 16]),
+                address,
+            };
+            encode_voter(&envelope, &message, &mut bytes);
+        }
+        let mut messages = Messages {
+            reader: &bytes[..],
+            input: Vec::new(),
+        };
+        let mut addresses = Vec::new();
+        while let Some((_, message)) = messages.next().await.unwrap() {
+            let VoterMessage::NewPrimary { address, .. } = message else {
+                panic!("another message arrived: {message:?}");
+            };
+            addresses.push(address);
+        }
+        assert_eq!(addresses[..2], ["10.0.0.7:7422", "a\\nb"]);
+        assert!(addresses[2].len() < 3000 && addresses[2].ends_with("x..."));
     }
 }

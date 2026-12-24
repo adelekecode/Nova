@@ -8,10 +8,66 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
+  whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
+  rules into another series. They are counted from the times alone, without reading points.
+  [Commands](docs/COMMANDS.md#seeing-what-a-command-would-remove)
+- **`nova-server restore --allow-damage` restores what is left of a backup that was damaged since it was made.** It
+  copies damaged segments as they are for `repair`, leaves out those that can't be opened with notes that queries
+  report, and with `--without RULES` or `--without DESCRIPTIONS` restores without a damaged file of limits, keeping
+  every point. A damaged `DELETIONS` is still refused, so that deleted points never come back.
+- **Upgrades have rules, a guide, and a command.** [RFC 0023](docs/rfcs/0023-upgrades.md) is accepted: every version
+  opens the files of every release before it, and before 1.0, going back after an upgrade means restoring the backup
+  from before it. A data directory can have a file `NEEDS` with the lowest version that reads it. A version that is
+  older refuses to open it, or to restore a backup with such a note, with `NEEDS_NEWER_VERSION`, and changes nothing. A
+  missing or damaged note never stops a start, and the builds of today write none. `nova-server migrate` shows what it
+  would do to bring every file to the newest format, and does it with `--apply`: it moves the points of the logs to
+  segments and writes older segments again, one at a time, with the same points. It stops before the limit of free disk
+  space, can be interrupted and run again, and changes nothing if a file is damaged. Nobody has to run it.
+  `tests/databases` holds databases made by earlier versions, which a test opens and compares, and
+  [a guide](docs/guides/upgrades.md) says how to upgrade and go back.
+- **`/status` and `/metrics` show how much merging waits.** `nova_merges_waiting` is the number of merges that would run
+  one after the other if no new segments came, and `nova_merge_waiting_bytes` what they would read. Numbers that keep
+  rising mean that merging doesn't keep up with the writes.
+  [Metrics](docs/rfcs/0006-health-and-metrics.md)
+- **`TS.CREATERULE` and `TS.DELETERULE`** keep one value per period of a series in another one, with `avg`, `sum`,
+  `min`, `max` or `count`, as a rollup that `ROLLUP` lists under the name of the destination. `TS.RANGE`, `TS.GET` and
+  `TS.MGET` show each period of the destination once the source has a later point, and with `LATEST` the period so
+  far. The first value is that of the first period after the newest point of the source. The destination may only
+  have older points, and only Nova writes it while the rule is there. Other aggregators and an `alignTimestamp` other
+  than 0 are refused as not supported.
+- **`TS.INFO`** shows the count, the first and last timestamps, the retention, the labels and the rules of a series.
+- **A query can read a rollup by its name**, such as `QUERY cpu:1m{region="eu"} … AVG EVERY 3600000 BY host`, with
+  `MIN`, `MAX`, `SUM`, `COUNT` and `AVG`. The periods that the rollup doesn't have yet are calculated from the points,
+  so nothing is missing or late, and the answer is what the same query over the points returns, except that a period
+  counts as a whole if it starts in the range. Points, `FIRST`, `LAST`, `RATE` and functions that the rollup doesn't
+  keep are refused with `NOT_IN_ROLLUP`, and an `EVERY` that isn't a multiple of the width with `INVALID_BUCKET`.
+  Writes to the name of a rollup without a colon, as `AS` can give it, are refused with `ROLLUP_OUTPUT` now too.
+  [Rollups](docs/COMMANDS.md#rollups)
+- **You can see what a command would remove before you send it.** `EXPLAIN` in front of `DELETE`, `RETENTION SET` or
+  `RETENTION REMOVE` counts the series, points, files and bytes concerned, and changes nothing. `EXPLAIN MERGE` shows which
+  merges wait.
+  [How to read it](docs/COMMANDS.md#seeing-what-a-command-would-remove)
+- **Nova records who carried out administrative commands.** `AUDIT` shows who deleted points or changed rules, when, from
+  where and with which result, and which logins and commands were refused, without passwords or values. Each is a line in
+  the log too, and in a file of its own with `audit_file`. [How to use it](docs/OPERATIONS.md#who-did-what),
+  [RFC 0027](docs/rfcs/0027-previews-and-record.md)
+- **It is written down what stays the same.** Programs that work with one version of Nova go on working for a promised
+  time, and [the policy](docs/COMPATIBILITY.md) says for how long, what the numbers of versions mean, and how you hear
+  that something goes away. A test compares 109 answers of the protocol, and CI fails if one of them changes.
+- **`HELLO` says what a server can do.** It answers with the version of Nova, the versions of Nova's protocol that the
+  server speaks, and the names of its features, such as `backup` and `rollups`, so that a client can ask before it uses
+  something. `HELLO 1` also chooses the version, and one that the server doesn't speak is refused with
+  `PROTOCOL_VERSION`. For Redis clients, the answer to `HELLO` has two new entries, `nova_protocol` and `nova_features`.
+  `nova-client` asks when it connects, and if a server lacks something, the new error `MissingFeature` names it. In
+  `nova-cli`, a note says so, and `DOCTOR` shows the versions of both and whether one is too old for the other.
+  The packages for Python and Node.js have `hello()` and the error `MissingFeature`.
+  [What a server can do](docs/COMMANDS.md#asking-what-a-server-can-do), [RFC 0022](docs/rfcs/0022-protocol-versions.md)
 - **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
   `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
   in, and catches up after it was away. When the primary no longer has the logs that a replica needs, it sends a copy of
-  the whole database, made as a backup is, and the replica puts it in place of its data and starts again by itself. A
+  the whole database, made as a backup is, and the replica puts it in place of its data and starts again by itself.
+  Replication can be turned on for a database that has data already: its replicas start with such a copy. A
   replica answers reads and refuses writes with `READ_ONLY`. It logs in as a user with the new right `replicate`.
   Deletions, retention limits, rollups and created series reach replicas too, in their place among the writes. A replica gets rollup values from its primary and removes old points by the primary's clock, so both keep the same data. Both sides show how far a replica is behind, in changes and in seconds, in `/metrics` and `/status`, and with `max_replica_lag_ms` a replica that is too far behind answers 503 on `/ready`. `REPLICA` shows the role of a server and its replicas, and `REPLICA PROMOTE` makes a replica the primary: the primary hands over its last changes first, so no write is lost, and refuses writes from then on. When the primary is gone, `REPLICA PROMOTE FORCE` promotes the replica with what it has. Replication is off by default and changes nothing for a single server. **Automatic failover:** with `failover = "on"` and the same `voters` on three servers, or two and a small witness (`witness = true`), the voters confirm the primary's lease and make a replica the primary within about 5 seconds when the old one is gone. The primary confirms writes only while a majority confirms it, so one that is cut off stops with `NO_MAJORITY`, and one whose disk has kept writes waiting for 30 seconds (`failover_stall_ms`) gives up its lease; other replicas follow the new primary by themselves, and the old one refuses writes with `REPLACED` when it comes back. `REPLICA PROMOTE` asks the voters then, after the primary hands over its last changes. If a majority of the voters is lost for good, `REPLICA PROMOTE ALONE` makes a replica the primary without them, or lets a primary write again, and keeps failover off on that server. `REPLICA OF <address>` makes a replica follow another primary, or an old primary a replica of the new one, from where it is when the other server has every change of this one. Otherwise it writes the changes that only this server has to a file of their own in `replaced/`, says how many there are and over which time, and gets a new copy; `nova-server changes <file>` prints them as commands, so that you can decide which to send again. If its logs lack some of them, it answers `CHANGES_LOST` and changes nothing. A replica whose clock differs from the primary's by more than a minute, or whose default `retention` differs, doesn't stand for an election, since it would delete points by them; `REPLICA` shows `fits_primary=false`, and `REPLICA PROMOTE` still promotes it but answers with what differs. `failover = "observe"` only logs what it would do. `REPLICA`, `/status` and the new `nova_failover_*` metrics show the term, the lease, and the voters that can be reached, and `/ready?role=primary` answers 200 only on the primary that may write.
   [RFC 0021](docs/rfcs/0021-replication.md), [RFC 0026](docs/rfcs/0026-automatic-failover.md)
@@ -29,6 +85,10 @@ Nova has not had a release yet.
   with `repeat_writes`. After `NO_MAJORITY` their errors say that the points may have been stored, and
   `is_uncertain()` is true. In Node.js, the code of `READONLY` is `READ_ONLY`, as in the rest of Nova.
   [Clients and replicas](clients/README.md#replicas)
+- **Files for Kubernetes**: plain manifests and a small Helm chart, for one server and for a primary with replicas. A
+  replica is promoted by hand, since automatic failover is off in them. A test follows
+  their guide on a cluster of one machine.
+  [How to use them](deploy/kubernetes/README.md)
 - **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
   never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
   `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
@@ -37,6 +97,8 @@ Nova has not had a release yet.
   next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
   damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
   says when a segment's copy was read, and `--apply` writes the segment again with an intact index.
+- **PromQL says where the values of a rollup are.** A query with the name of a rollup, such as `cpu:1m`, finds nothing,
+  because only `QUERY` reads rollups so. The answer now has a warning with the names that exist, such as `cpu:1m:max`.
 - **The server starts even if a segment is missing or can't be read.** Reads that may need its points go on without
   them, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
   `/metrics` has `nova_unusable_segments`.
@@ -210,6 +272,15 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`incomplete_answers = "refuse"` applies to `RANGE` too. Check this before you upgrade if you use the setting.** If
+  a point that `RANGE` needs can't be read, it now answers with the error `INCOMPLETE`, as `QUERY`, HTTP, PromQL and
+  the `TS` commands do. Before, it left the point out without a word. A series that Nova doesn't know, but that may
+  have been in a segment that can't be read, is refused as well, and so is `TS.GET` if a newer point than the one it
+  found may be missing. Such answers count in `nova_incomplete_answers_total` with either setting. With `answer`, the
+  default, `RANGE` answers as before.
+- **Requests over HTTP take less memory while memory is short on the machine**: half at level 1, and a quarter from level 2
+  on, as answers do. More of them wait for room then, and get the status 503 with `MEMORY_LIMIT` after
+  `query_timeout_ms`, so Prometheus sends them again. [Memory for requests](docs/HTTP.md#memory-for-requests)
 - **With `failover = "on"`, an old primary follows the new one by itself.** Once the voters name the new primary, it
   does what `REPLICA OF` does: with nothing of its own, it goes on where it was; otherwise it writes its own changes to
   a file in `replaced/` and gets a full copy, which is usual after a crash or a cut network, and needs room for a second
@@ -230,6 +301,16 @@ Nova has not had a release yet.
   upgraded. Earlier builds can't read data with such names, and say that it is from a newer version.
   [Limits](docs/COMMANDS.md#formats-and-limits), [RFC 0016](docs/rfcs/0016-longer-names-and-labels.md)
 
+- **A server whose connections are all taken says so in the words of Redis**, `-ERR max number of clients reached`, in
+  place of `ERR TOO_MANY_CONNECTIONS ...`, which libraries for Redis couldn't read. nova-cli and the Rust client still
+  show the code, and the Node.js package says that all connections are taken. Update them together with the server: an
+  older nova-cli takes the new line for a normal answer. [Codes](docs/COMMANDS.md#formats-and-limits)
+- **Aggregations over values that rarely change take a fraction of the time.** A block whose values are stored as
+  runs of one value at a regular interval is added up run by run, without unpacking its points, wherever no other
+  block overlaps it. On a Mac, an hourly maximum over a million points of one constant series took 0.24 ms instead of
+  2.1 ms, and a rate 0.13 ms instead of 8 ms. Answers are the same to the last bit: a sum of a repeated value is
+  worked out directly only where no step of adding it one value after the other would round.
+  [RFC 0002](docs/rfcs/0002-query-semantics.md#runs)
 - **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
   named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
   number rather than by their whole name. Points that come a little late, as they do when several clients write at
@@ -310,6 +391,21 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
+  the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
+  `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
+  for searches without a metric. A database that was restored from a backup with such gaps lists the series that the
+  backup names. `/status` shows a [problem](docs/guides/problems/segments-missing.md) while a segment can't be read.
+- **`/metrics` names the takeovers `nova_failovers_total`** and the messages between voters that were dropped
+  `nova_failover_messages_dropped_total`, as the documentation says. Both names ended in `_total` twice, so an alert
+  for a takeover never fired. Change a dashboard or an alert that uses the name with `_total_total`.
+  [Alerts for a pair](docs/guides/pairs.md#on-three-machines)
+- **Only a primary shows `nova_replicas`.** A witness and a server that was replaced showed 0, which looked like a
+  primary that has no copy of its writes.
+- **A backup warns of a segment with a damaged index only if its points would be lost.** Nova keeps a copy of each index
+  and uses it at the next start, but the warning said that the database couldn't be opened again. It now appears only if
+  the copy is damaged too, and says that the points in these segments can't be read anymore after a stop.
+  [What to do](docs/guides/problems/segments-unusable.md)
 - **On a slow disk, writes waited up to a minute while Nova merged files.** A merged file was synchronized only once it
   was complete, so up to a gigabyte waited in memory, and the next writes waited for all of it. Large files are now
   synchronized in parts of 4 MiB while they are written. On a disk that takes 20 MB a second, the longest wait of a write
@@ -317,6 +413,9 @@ Nova has not had a release yet.
 - **With `failover = "on"`, a primary whose disk hung in the background could stay primary** while its writes waited for
   room in memory. It now counts that wait as it does for a disk that hangs while it writes the log, so a replica takes
   over.
+- **A copy for a replica could fail** if the server moved or deleted an old log in the moment before it read it. The copy was
+  thrown away then, and made again. A replica that joined at that moment had to connect again. The server now looks where
+  the log is.
 - **A replica that refused a change of its primary never followed again** until a person gave it a new copy. Such a
   change, for example a rollup whose name the replica's own series use already, can never be stored where it was
   refused. The replica now gets a new copy by itself, which has the change. If that happens again right after the copy,
@@ -344,6 +443,10 @@ Nova has not had a release yet.
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
   the server was killed could be lost in the same way.
+- **Losing power after a write had failed on a full or failing disk could lose later writes, also with `group` and
+  `always`.** The failed write could cost the log a note of how far it was synchronized. The next start then cut the log
+  at that place, with everything after it. Nova now starts a new log after such a failure, and refuses writes until it
+  has one.
 - Writes could be refused with `MEMORY_LIMIT` although merging segments would have made room for them. This could
   happen with nearly full memory, if points moved to disk at that very moment. Such a write now waits for the merge.
 - After a full disk, writes could be refused with `MEMORY_LIMIT` for up to a minute longer than necessary. This could
@@ -353,7 +456,7 @@ Nova has not had a release yet.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
 - `nova-server repair` also repairs logs that have records from a newer version. It lists them, and only drops them with
-  `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#repairing-a-damaged-log)
+  `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#looking-at-a-log)
 - **The log has a new format.** Each entry has a checksum over its header, so Nova always knows where it ends. The first start moves
   everything from an earlier log to a segment and begins a new one, so it needs a little space on the disk. **Earlier builds then
   refuse to open the database.** If the start of a log is so damaged that its format is unclear, the repair changes

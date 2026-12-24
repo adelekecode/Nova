@@ -55,16 +55,17 @@ export function Sentence({ view, onChange, metrics, labels, shows = Object.keys(
         const values = [...new Set([filter.value, ...(labels.find((label) => label.name === filter.label)?.values ?? [])])];
         return (
           <span key={filter.label} className="contents">
-            {index ? "and" : "where"} {filter.label}
+            {index ? "and" : "where"} <span className="max-w-full truncate" title={filter.label}>{filter.label}</span>
             <Choice label={`How ${filter.label} is compared`} value={filter.isNot ? "not" : "is"} options={[["is", "is"], ["not", "is not"], [GONE, "can be anything"]]} onChange={(how) => change(filter, how === GONE ? undefined : { isNot: how === "not" })} />
             <Choice label={`Value of ${filter.label}`} value={filter.value} isCode options={values.map((value) => [value, value] as const)} onChange={(value) => change(filter, { value })} />
           </span>
         );
       })}
       {hasDetails && free.length > 0 && (
-        <Choice label="Add a filter" value="" shown="+ filter" options={[["", "Only where…"]]} groups={free.map((label) => ({ name: label.name, options: label.values.map((value) => [`${label.name}=${value}`, value] as const) }))} onChange={(text) => {
-          const at = text.indexOf("=");
-          if (at > 0) set({ where: [...view.where, { label: text.slice(0, at), value: text.slice(at + 1) }] });
+        <Choice label="Add a filter" value="" shown="+ filter" options={[["", "Only where…"]]} groups={free.map((label) => ({ name: label.name, options: label.values.map((value) => [JSON.stringify([label.name, value]), value] as const) }))} onChange={(text) => {
+          if (!text) return;
+          const [label, value] = JSON.parse(text) as [string, string];
+          set({ where: [...view.where, { label, value }] });
         }} />
       )}
       {view.period ? "during" : "over the last"}

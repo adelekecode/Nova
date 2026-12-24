@@ -1,33 +1,44 @@
 //! A small HTTP server for monitoring systems. It only answers `GET` and `HEAD` requests without a body, one
 //! for each connection.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 use nova_metrics::Exposition;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    sync::Semaphore,
+    sync::Notify,
     time::timeout,
 };
 use tracing::debug;
 
 use crate::{
     Access, Certificate, Language, accept,
+    admin::Client,
     basic::parse_login,
+    hosts::is_fixed_host,
+    is_reachable,
     logins::{LoginError, Origin},
     monitor::Monitor,
     tls,
     users::Right,
 };
 
-/// Others wait until one of these is done.
-const MAX_REQUESTS: usize = 64;
+/// Another one ends the connection that has kept its place the longest.
+const MAX_CONNECTIONS: usize = 64;
 /// How long a client has to send its request and to read the response.
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 const UNAUTHORIZED: &str = "401 Unauthorized";
 const TEXT: &str = "text/plain; charset=utf-8";
+const OTHER_HOST: &str = "requests to this address have to use an IP address or localhost, and not another name. A proxy \
+     has to set the header Host to one of them, or status_allow_without_password = true allows any name\n";
 
 /// Where a server answers HTTP requests about itself.
 #[derive(Debug)]
@@ -37,6 +48,9 @@ pub struct StatusAddress {
     pub access: Option<Access>,
     /// Set if all connections have to be encrypted.
     pub certificate: Option<Certificate>,
+    /// Whether requests for `/metrics` and `/status` can use any name for the host. Otherwise, they need an IP address or
+    /// `localhost` if there is no login and only this machine can connect, so that no web page can read them.
+    pub allow_any_host: bool,
 }
 
 impl From<TcpListener> for StatusAddress {
@@ -46,6 +60,7 @@ impl From<TcpListener> for StatusAddress {
             listener,
             access: None,
             certificate: None,
+            allow_any_host: false,
         }
     }
 }
@@ -66,25 +81,40 @@ pub async fn serve_status(address: StatusAddress, monitor: Arc<Monitor>) {
         listener,
         access,
         certificate,
+        allow_any_host,
     } = address;
-    let permits = Arc::new(Semaphore::new(MAX_REQUESTS));
-    loop {
-        let permit = Arc::clone(&permits).acquire_owned().await;
+    let needs_login = access.as_ref().is_some_and(|access| access.0.is_some());
+    let is_local = listener
+        .local_addr()
+        .is_ok_and(|address| !is_reachable(&address));
+    let rules = Rules {
+        access,
+        needs_fixed_host: is_local && !needs_login && !allow_any_host,
+    };
+    let places = Arc::new(Places::default());
+    for number in 0.. {
         let (stream, peer) = accept(&listener).await;
-        let (monitor, access) = (Arc::clone(&monitor), access.clone());
+        let place = places.enter(number);
+        let (monitor, rules) = (Arc::clone(&monitor), rules.clone());
         let certificate = certificate.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             let answer = async {
                 let Some(certificate) = &certificate else {
-                    return answer(stream, peer, access.as_ref(), &monitor).await;
+                    return answer(stream, peer, &rules, &monitor, &place).await;
                 };
                 match tls::shake_hands(stream, certificate, Language::Status).await? {
-                    Some(stream) => answer(stream, peer, access.as_ref(), &monitor).await,
+                    Some(stream) => answer(stream, peer, &rules, &monitor, &place).await,
                     None => Ok(()),
                 }
             };
-            match timeout(TIMEOUT, answer).await {
+            let result = tokio::select! {
+                result = timeout(TIMEOUT, answer) => result,
+                () = place.taken.notified() => {
+                    debug!(%peer, "another status request needed the place of this one");
+                    return;
+                }
+            };
+            match result {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => debug!(%peer, %error, "status request failed"),
                 Err(_) => debug!(%peer, "status request took too long"),
@@ -93,28 +123,103 @@ pub async fn serve_status(address: StatusAddress, monitor: Arc<Monitor>) {
     }
 }
 
+/// Who may read `/metrics` and `/status`.
+#[derive(Clone)]
+struct Rules {
+    access: Option<Access>,
+    /// Whether requests need a host that no web page can choose. Only for an address that other machines can't reach: on
+    /// others, monitoring systems use names, and whoever can connect may read everything anyway.
+    needs_fixed_host: bool,
+}
+
+/// The connections that are open, in the order in which they lose their place: first those without a complete request,
+/// and of these the oldest. A real request is complete in a moment, so clients that send nothing, or a byte now and
+/// then, can't keep others from an answer.
+#[derive(Debug, Default)]
+struct Places(Mutex<BTreeMap<(bool, u64), Arc<Notify>>>);
+
+impl Places {
+    /// Gives a connection a place, and takes that of another if there are too many. Later ones have higher numbers.
+    fn enter(self: &Arc<Self>, number: u64) -> Place {
+        let taken = Arc::new(Notify::new());
+        let mut open = self.lock();
+        if open.len() >= MAX_CONNECTIONS
+            && let Some((_, first)) = open.pop_first()
+        {
+            first.notify_one();
+        }
+        open.insert((false, number), Arc::clone(&taken));
+        drop(open);
+        Place {
+            places: Arc::clone(self),
+            number,
+            taken,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<(bool, u64), Arc<Notify>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The place of one connection.
+struct Place {
+    places: Arc<Places>,
+    number: u64,
+    /// Told when another connection gets the place.
+    taken: Arc<Notify>,
+}
+
+impl Place {
+    /// From now on, connections without a complete request lose their place before this one.
+    fn has_request(&self) {
+        let mut open = self.places.lock();
+        if let Some(taken) = open.remove(&(false, self.number)) {
+            open.insert((true, self.number), taken);
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.places.lock();
+        open.remove(&(false, self.number));
+        open.remove(&(true, self.number));
+    }
+}
+
 async fn answer(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     peer: SocketAddr,
-    access: Option<&Access>,
+    rules: &Rules,
     monitor: &Monitor,
+    place: &Place,
 ) -> io::Result<()> {
     let Some(head) = read_head(&mut stream).await? else {
         return Ok(());
     };
+    place.has_request();
     let mut response = respond(&head, monitor);
-    if response.is_protected
-        && let Some(access) = access
-        && let Err(refusal) = log_in(&head, peer, access).await
-    {
-        response = refusal;
+    if response.is_protected {
+        if rules.needs_fixed_host && !headers(&head, "Host").all(is_fixed_host) {
+            response = self::response("403 Forbidden", TEXT, OTHER_HOST, true);
+        } else if let Some(access) = &rules.access
+            && let Err(refusal) = log_in(&head, peer, access, monitor).await
+        {
+            response = refusal;
+        }
     }
     stream.write_all(&response.bytes).await?;
     stream.shutdown().await
 }
 
 /// Checks whether whoever sent this request may read everything.
-async fn log_in(head: &[u8], peer: SocketAddr, access: &Access) -> Result<(), Response> {
+async fn log_in(
+    head: &[u8],
+    peer: SocketAddr,
+    access: &Access,
+    monitor: &Monitor,
+) -> Result<(), Response> {
     let refusal = |status, text| Err(response(status, TEXT, text, true));
     let Some(logins) = &access.0 else {
         return Ok(());
@@ -123,26 +228,51 @@ async fn log_in(head: &[u8], peer: SocketAddr, access: &Access) -> Result<(), Re
         let text = "a user with the right to read is needed\n";
         return refusal(UNAUTHORIZED, text);
     };
+    let refused = |command, code| {
+        let client = Client {
+            user: logins.existing_user(&login),
+            address: Some(peer.ip()),
+        };
+        monitor.audit.refuse(client, command, code);
+    };
     match logins.check(Origin::new(peer.ip()), &login).await {
         Ok(rights) if rights.has(Right::Read) => Ok(()),
-        Ok(_) => refusal(
-            "403 Forbidden",
-            "this needs the right `read`, which your user doesn't have\n",
-        ),
-        Err(LoginError::Wrong) => refusal(UNAUTHORIZED, "the user or the password is wrong\n"),
-        Err(LoginError::TooMany) => refusal(
-            "429 Too Many Requests",
-            "too many passwords from this address wait to be checked\n",
-        ),
+        Ok(_) => {
+            refused("STATUS", "NOPERM");
+            refusal(
+                "403 Forbidden",
+                "this needs the right `read`, which your user doesn't have\n",
+            )
+        }
+        Err(LoginError::Wrong) => {
+            refused("LOGIN", "WRONGPASS");
+            refusal(UNAUTHORIZED, "the user or the password is wrong\n")
+        }
+        Err(LoginError::TooMany) => {
+            refused("LOGIN", "TOO_MANY_ATTEMPTS");
+            refusal(
+                "429 Too Many Requests",
+                "too many passwords from this address wait to be checked\n",
+            )
+        }
     }
 }
 
 /// Returns the value of the header with the login.
 fn authorization(head: &[u8]) -> Option<&str> {
-    let lines = std::str::from_utf8(head).ok()?.split("\r\n").skip(1);
-    let mut headers = lines.filter_map(|line| line.split_once(':'));
-    let (_, value) = headers.find(|(name, _)| name.eq_ignore_ascii_case("Authorization"))?;
-    Some(value.trim_matches([' ', '\t']))
+    std::str::from_utf8(head).ok()?;
+    headers(head, "Authorization").next()
+}
+
+/// Returns the values of all headers with a name. Those that aren't text are empty.
+fn headers<'a>(head: &'a [u8], name: &'a str) -> impl Iterator<Item = &'a str> {
+    let lines = head.split(|&byte| byte == b'\n').skip(1);
+    lines.filter_map(move |line| {
+        let colon = line.iter().position(|&byte| byte == b':')?;
+        let is_it = line[..colon].eq_ignore_ascii_case(name.as_bytes());
+        let value = std::str::from_utf8(&line[colon + 1..]).unwrap_or_default();
+        is_it.then(|| value.trim_matches([' ', '\t', '\r']))
+    })
 }
 
 /// Returns the answer to a client that doesn't encrypt its connection although it has to.
@@ -228,7 +358,7 @@ fn response(status: &str, content_type: &str, body: &str, has_body: bool) -> Res
     };
     let mut response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{header}\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len(),
     );
     if has_body {
@@ -237,5 +367,35 @@ fn response(status: &str, content_type: &str, body: &str, has_body: bool) -> Res
     Response {
         bytes: response.into_bytes(),
         is_protected: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_oldest_connection_without_a_request_loses_its_place() {
+        let places = Arc::new(Places::default());
+        let mut open: Vec<_> = (0..64).map(|number| places.enter(number)).collect();
+        let left = || places.lock().keys().copied().collect::<Vec<_>>();
+        open[0].has_request();
+        let newer = places.enter(64);
+        assert!(!left().contains(&(false, 1)) && left().contains(&(true, 0)));
+        assert_eq!(left().len(), 64);
+        // It has lost its place, and doesn't get another.
+        open[1].has_request();
+        assert!(!left().contains(&(true, 1)));
+        drop(open.remove(1));
+        assert_eq!(left().len(), 64);
+
+        // Only if all of them have asked something, one of these has to go.
+        open.iter().for_each(Place::has_request);
+        newer.has_request();
+        let _newest = places.enter(65);
+        assert!(!left().contains(&(true, 0)));
+        assert_eq!(left().len(), 64);
+        drop((open, newer));
+        assert_eq!(left(), [(false, 65)]);
     }
 }

@@ -213,9 +213,10 @@ export function Grid({
         >
           <span
             role="columnheader"
-            aria-label="Row"
             className="border-r border-line"
-          />
+          >
+            <span className="sr-only">Row</span>
+          </span>
           {columns.map((column, index) => (
             <span
               key={index}
@@ -231,11 +232,10 @@ export function Grid({
             >
               <button
                 type="button"
-                tabIndex={-1}
                 title={column.title ?? column.name}
                 disabled={!onSort}
                 onClick={() => turn(index)}
-                className={`flex h-full w-full items-center gap-1 px-3 font-semibold hover:text-accent disabled:hover:text-ink ${column.kind === "number" ? "flex-row-reverse" : ""}`}
+                className={`flex h-full w-full items-center gap-1 px-3 font-semibold hover:text-accent focus-visible:-outline-offset-2 disabled:hover:text-ink ${column.kind === "number" ? "flex-row-reverse" : ""}`}
               >
                 <span className="truncate">{column.name}</span>
                 {sorting?.column === index && (

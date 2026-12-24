@@ -94,9 +94,12 @@ await nova.write("temperature", { room: "kitchen" }, 21.5, timestamp);  // With 
 await nova.writeMany([{ metric: "temperature", labels: { room: "kitchen" }, value: 21.5, timestamp }]);
 ```
 
-**`await` means stored.** Nova has then confirmed it. With the usual [setting](../../../docs/OPERATIONS.md#durability) of the
-server, it is on the disk. That takes some milliseconds, so don't wait for one after the other if you have many: `write` sends
-together what you ask for at the same time, and `writeMany` takes thousands at once.
+**`await` means stored.** Nova has then confirmed it, and it stays if Nova crashes. If the machine loses power, the numbers of
+the last second can be lost, as with Redis. With [`durability = "group"`](../../../docs/OPERATIONS.md#durability) on the server,
+they aren't: a number is then confirmed once it is on the disk, which takes some milliseconds.
+
+Don't wait for one after the other if you have many: `write` sends together what you ask for at the same time, and `writeMany`
+takes thousands at once.
 
 In a web server, visitors shouldn't have to wait for this. Leave out `await`, but always look at errors:
 
@@ -297,5 +300,8 @@ the commands. Times are in milliseconds here: only `nova-cli` understands `-1h` 
   `RangeError` or a `TypeError`, before anything is sent.
 - Names and values of labels can have any text, as in `{ "http route": "/cart" }`. A series has at most 256 labels, and its
   name and labels at most 12,288 bytes together, where each label counts two more.
+- An older server may not know everything. The error is a `MissingFeature` then, which is also a `ServerError`, and says what is
+  missing. To know before, look for one of the [features](../../../docs/COMMANDS.md#asking-what-a-server-can-do) in
+  `(await nova.hello())?.features`.
 - Labels with very many values, such as the id of a request, need much memory. Nova stops at 100,000 series for a name.
 - Nova also understands the [usual client for Redis](../README.md). This package is easier if you only need time series.

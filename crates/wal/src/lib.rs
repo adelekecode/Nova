@@ -7,6 +7,19 @@ mod payload;
 mod repair;
 pub mod sync;
 
+/// The formats that this build writes into logs, with their newest versions: of the log itself, the first byte of the
+/// marker of the newest kind of record (a new kind gets a lower one), and the versions of commands and positions. See
+/// `nova_storage::WRITTEN_FORMATS`, which says what a change of one of them asks for.
+pub const WRITTEN_FORMATS: [(&str, u32); 4] = [
+    ("log", format::VERSION as u32),
+    (
+        "marker of the newest kind of record",
+        payload::NEWEST_MARKER[0] as u32,
+    ),
+    ("command record", payload::COMMAND_VERSION as u32),
+    ("position record", payload::POSITION_VERSION as u32),
+];
+
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -581,6 +594,12 @@ impl Wal {
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.len
+    }
+
+    /// Returns whether the end of the log may not be durable yet. After [`Wal::append_frames`], only a mark can be there.
+    #[must_use]
+    pub fn has_unsynced_end(&self) -> bool {
+        self.synced.len.load(Ordering::Relaxed) < self.len
     }
 
     /// Makes an existing WAL file and its name durable.

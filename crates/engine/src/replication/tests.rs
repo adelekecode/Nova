@@ -238,6 +238,37 @@ fn logs_are_kept_for_replicas_until_they_take_too_much() {
     wait_until("old logs are deleted", || engine.kept_log_bytes() == 0);
 }
 
+/// Nova moves an old log to those that it keeps for replicas at any time, also right before it is opened to read it.
+#[test]
+fn a_log_that_moves_is_read_from_its_new_place() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    engine.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    new_log(&engine);
+    let mut numbers = Vec::new();
+    wait_until("the log is kept", || {
+        numbers = logs::all_numbers(&directory.path().join(logs::KEPT_DIRECTORY_NAME))
+            .unwrap_or_default();
+        !numbers.is_empty()
+    });
+    let used = logs::path(directory.path(), numbers[0]);
+    let kept = logs::kept_path(directory.path(), numbers[0]);
+    engine.flush().unwrap();
+    let expected = engine.change_checksum(1).unwrap();
+    assert!(expected.is_some());
+
+    for round in 0..500 {
+        std::fs::rename(&kept, &used).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_micros(round % 100));
+                std::fs::rename(&used, &kept).unwrap();
+            });
+            assert_eq!(engine.change_checksum(1).unwrap(), expected, "{round}");
+        });
+    }
+}
+
 #[test]
 fn without_replication_nothing_changes() {
     let directory = tempdir().unwrap();
@@ -343,6 +374,34 @@ fn deletions_and_rules_reach_a_replica_in_their_place_among_the_points() {
     assert_eq!(replica.replication_position(), Some(position));
     assert_eq!(timestamps(&replica, "cpu"), [1, 3, 4]);
     assert_eq!(replica.retention_rules().len(), 1);
+}
+
+/// A change that only a newer version can read, a command of a kind or a format that this one doesn't know, stops the
+/// replica where it is: what came before is stored, nothing after it, and trying again can't change that.
+#[test]
+fn a_change_that_only_a_newer_version_can_read_stops_the_replica_before_it() {
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    let replica = Engine::open_with_options(replica_directory.path(), options(1 << 30)).unwrap();
+    primary.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    primary.delete_series(key("cpu"), 5, 6).unwrap();
+    primary.write(key("cpu"), &Point::new(2, 1.0)).unwrap();
+    let changes = changes_after(&primary, 0);
+    assert_eq!(commands_in(&changes), 1);
+    assert_eq!(replica.apply_changes(&changes[..1]).unwrap(), 1);
+    // The marker takes two bytes, then come the version of the format of commands and the kind of the command.
+    for (byte, newer) in [(3, 200), (2, 2)] {
+        let mut changes = changes[1..].to_vec();
+        changes[0][byte] = newer;
+        let error = replica.apply_changes(&changes).unwrap_err();
+        assert_eq!(error.code(), "UNSUPPORTED_RECORD", "{error}");
+        assert!(!error.needs_copy());
+        assert_eq!(replica.replication_position(), Some(1));
+        assert_eq!(timestamps(&replica, "cpu"), [1]);
+    }
+    // The change as it was written goes on.
+    assert_eq!(replica.apply_changes(&changes[1..]).unwrap(), 3);
+    assert_eq!(timestamps(&replica, "cpu"), [1, 2]);
 }
 
 #[test]
@@ -538,6 +597,7 @@ fn a_removed_rollup_doesnt_keep_a_start_from_working() {
         width_ms: 60_000,
         functions: RollupFunctions::ALL,
         retention: Retention::FOREVER,
+        output: crate::RollupOutput::Named,
     };
     let name = rollup.name.clone();
     engine.set_rollup(rollup).unwrap();
@@ -732,6 +792,7 @@ fn a_replica_logs_a_change_that_its_copy_has_already() {
         width_ms: 60_000,
         functions: RollupFunctions::ALL,
         retention: Retention::FOREVER,
+        output: crate::RollupOutput::Named,
     };
     let name = rollup.name.clone();
     primary.set_rollup(rollup).unwrap();

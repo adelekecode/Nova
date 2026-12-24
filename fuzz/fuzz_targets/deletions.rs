@@ -8,7 +8,8 @@ use std::str;
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{Input, contents, layout, write_file};
 use nova_storage::{
-    DeletedValues, RollupFunctions, StoredDeletion, StoredTarget, load_deletions, store_deletions,
+    DeletedValues, RollupFunctions, RollupOutput, StoredDeletion, StoredTarget, load_deletions,
+    store_deletions,
 };
 
 fuzz_target!(|input: &[u8]| {
@@ -116,6 +117,7 @@ fn read_values(entry: &[u8]) -> Option<(DeletedValues, &[u8])> {
         (2, RollupFunctions::MAX),
         (4, RollupFunctions::SUM),
         (8, RollupFunctions::COUNT),
+        (16, RollupFunctions::AVG),
     ];
     let functions = known.into_iter().filter(|(bit, _)| bits & bit != 0);
     let values = DeletedValues {
@@ -125,7 +127,12 @@ fn read_values(entry: &[u8]) -> Option<(DeletedValues, &[u8])> {
         end: i64::from_le_bytes(*end),
         recalculate_first: again & 1 != 0,
         recalculate_last: again & 2 != 0,
+        output: if again & 4 == 0 {
+            RollupOutput::Named
+        } else {
+            RollupOutput::Series
+        },
     };
-    let is_right = (1..16).contains(&bits) && start <= values.end && again < 4;
+    let is_right = (1..32).contains(&bits) && start <= values.end && again < 8;
     is_right.then_some((values, entry))
 }

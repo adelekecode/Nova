@@ -1,4 +1,5 @@
 mod backup_commands;
+mod migrate_command;
 mod repair_command;
 mod segments_command;
 
@@ -16,14 +17,15 @@ use std::{
 use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use nova_engine::{
-    Durability, Engine, EngineOptions, LimitFile, RepairOptions, UnclearStart, UnknownRecords,
+    AllowDamage, Durability, Engine, EngineOptions, LimitFile, RepairOptions, UnclearStart,
+    UnknownRecords,
 };
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Hub, Monitor, OFF, PASSWORD_VARIABLE,
-    Password, Right, ServerConfig, StatusAddress, Users, add_options, check_backup_directory,
-    check_exposure, check_http, describe_user, heaps, is_reachable, load_config,
-    prepare_replication, print_banner, print_changes, serve_replicated, serve_status,
-    start_runtime,
+    Password, Right, ServerConfig, StatusAddress, Users, add_options, check_audit_file,
+    check_backup_directory, check_exposure, check_http, describe_user, heaps, is_reachable,
+    load_config, prepare_replication, print_banner, print_changes, record_offline,
+    serve_replicated, serve_status, start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -52,7 +54,7 @@ enum Command {
     ///
     /// With a user, also print what has to be in the file with the users. That only has a hash, so keep the password.
     Password {
-        /// The name of a user with 1 to 64 letters, digits, _, -, or .
+        /// The name of a user, with 1 to 64 letters, digits, dots, _, or -
         #[arg(long, requires = "rights")]
         user: Option<String>,
         /// What the user may do, such as read,write
@@ -87,6 +89,17 @@ enum Command {
             conflicts_with_all = ["drop_unknown_records", "assume_log_format"]
         )]
         without: Option<LostFile>,
+    },
+    /// Bring every file of a stopped server to the newest formats at once.
+    ///
+    /// Nobody has to: a new version reads the files of earlier ones, and writes its own formats as it goes. Without
+    /// --apply, this only shows what it would do. It stops below `min_free_disk_bytes`, can be interrupted at any step and
+    /// run again, and changes nothing if a file is damaged: run `repair` first then. Exits with 0 when everything has the
+    /// newest format, or nothing was asked to change, and with 1 on errors.
+    Migrate {
+        /// Change the files.
+        #[arg(long)]
+        apply: bool,
     },
     /// List a stopped server's segments, the files that points move to from memory, oldest first.
     ///
@@ -127,6 +140,22 @@ enum Command {
         /// unless their limits are changed before.
         #[arg(long)]
         keep_expired: bool,
+        /// Restore what is left of a backup that was damaged since it was made, which is otherwise refused.
+        ///
+        /// Damaged segments are copied as they are for `repair`, and those that can't be opened are left out. A backup
+        /// whose DELETIONS is damaged is still refused, since deleted points would be visible again.
+        #[arg(long)]
+        allow_damage: bool,
+        /// Also restore without these files if they are missing or damaged. The limits in them are lost, and no
+        /// point is left out because it has expired.
+        #[arg(
+            long,
+            value_name = "FILE",
+            value_enum,
+            value_delimiter = ',',
+            requires = "allow_damage"
+        )]
+        without: Vec<LostFile>,
     },
 }
 
@@ -134,7 +163,7 @@ enum Command {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "UPPER")]
 enum LostFile {
-    /// Limits set with RETENTION SET.
+    /// Limits set with RETENTION SET, and rollups.
     Rules,
     /// Limits and labels of series created by Redis clients.
     Descriptions,
@@ -205,6 +234,36 @@ fn main() -> anyhow::Result<ExitCode> {
     runtime.block_on(execute(arguments.command, config, warnings))
 }
 
+/// Creates a database from a backup, and records who allowed what to be lost.
+fn restore(
+    config: &ServerConfig,
+    path: &Path,
+    keep_expired: bool,
+    allow_damage: bool,
+    without: &[LostFile],
+) -> anyhow::Result<ExitCode> {
+    check_audit_file(&config.audit, &config.data_dir)?;
+    let mut command = format!("restore {}", path.display());
+    if allow_damage {
+        command.push_str(" --allow-damage");
+    }
+    for file in without {
+        command.push_str(match file {
+            LostFile::Rules => " --without RULES",
+            LostFile::Descriptions => " --without DESCRIPTIONS",
+        });
+    }
+    let allow_damage = allow_damage.then(|| AllowDamage {
+        without_rules: without.iter().any(|file| matches!(file, LostFile::Rules)),
+        without_descriptions: without
+            .iter()
+            .any(|file| matches!(file, LostFile::Descriptions)),
+    });
+    let result = backup_commands::restore(path, config, keep_expired, allow_damage);
+    record_offline(&config.audit, command, result.is_ok());
+    result
+}
+
 async fn execute(
     command: Option<Command>,
     config: ServerConfig,
@@ -217,9 +276,16 @@ async fn execute(
             assume_log_format,
             without,
         }) => {
+            check_audit_file(&config.audit, &config.data_dir)?;
             let (directory, retention) = (&config.data_dir, config.engine.retention);
             if let Some(file) = without {
-                return repair_command::run_without(directory, retention, file.into(), apply);
+                let file = file.into();
+                let result = repair_command::run_without(directory, retention, file, apply);
+                if apply {
+                    let command = format_args!("repair --apply, without {file}");
+                    record_offline(&config.audit, command, result.is_ok());
+                }
+                return result;
             }
             let options = RepairOptions {
                 unknown: if drop_unknown_records {
@@ -233,13 +299,30 @@ async fn execute(
                     None => UnclearStart::Refuse,
                 },
             };
-            return repair_command::run(directory, retention, apply, options);
+            let result = repair_command::run(directory, retention, apply, options);
+            if apply {
+                let command = if drop_unknown_records {
+                    "repair --apply --drop-unknown-records"
+                } else {
+                    "repair --apply"
+                };
+                record_offline(&config.audit, command, result.is_ok());
+            }
+            return result;
+        }
+        Some(Command::Migrate { apply }) => {
+            return migrate_command::run(&config, apply);
         }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
         }
-        Some(Command::Restore { path, keep_expired }) => {
-            return backup_commands::restore(&path, &config, keep_expired);
+        Some(Command::Restore {
+            path,
+            keep_expired,
+            allow_damage,
+            without,
+        }) => {
+            return restore(&config, &path, keep_expired, allow_damage, &without);
         }
         Some(Command::CheckConfig) => {
             for warning in warnings {
@@ -364,6 +447,7 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
     {
         warn!("{warning}");
     }
+    check_audit_file(&config.audit, &config.data_dir)?;
     Ok(Prepared {
         files,
         users,
@@ -473,7 +557,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
 
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
-    let monitor = Arc::new(Monitor::default());
+    let monitor = Arc::new(Monitor::new(&config.audit));
     let access = Access::new(&users)?;
     tokio::spawn(files.watch(access.clone(), certificate.clone(), Arc::clone(&monitor)));
     // Before opening the engine, since replaying logs can take a while.
@@ -485,6 +569,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
             listener,
             access: (!is_open).then(|| access.clone()),
             certificate: certificate.clone().filter(|_| config.status_tls),
+            allow_any_host: config.allow_without_password || config.status_allow_without_password,
         };
         tokio::spawn(serve_status(address, Arc::clone(&monitor)));
     }

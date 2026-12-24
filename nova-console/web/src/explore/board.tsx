@@ -111,7 +111,7 @@ export function Board({ found, view, subject, isStale, isLive, onZoom, onForm, c
             {form === "heat" || form === "table"
               ? <p className="text-[13px] leading-8 text-muted">{only.length ? `${only.length} of ${count(all.length)} series` : all.length > 100 && form === "heat" ? `The first 100 of ${count(all.length)} series` : all.length > 1 ? `All ${count(all.length)} series` : nameOf(all[0]!)}</p>
               : lines.length > 1 ? <Legend lines={lines} isShown={isShown} onToggle={toggle} onPoint={setPointed} />
-              : <p className="text-[13px] leading-8 text-muted"><b className="font-semibold text-ink">{nameOf(all[0]!)}</b></p>}
+              : <p className="truncate text-[13px] leading-8 text-muted" title={nameOf(all[0]!)}><b className="font-semibold text-ink">{nameOf(all[0]!)}</b></p>}
             {!form && pages > 1 && !only.length && (
               <div className="mt-1 flex items-center gap-1 text-[13px] text-muted">
                 <span className="figures">Lines {start + 1} to {Math.min(start + MAX_LINES, all.length)} of {count(all.length)}</span>

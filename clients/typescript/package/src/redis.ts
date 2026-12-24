@@ -8,6 +8,8 @@ import { unexpected } from "./answers.ts";
 const CONNECT_TIMEOUT = 5000;
 /** A wrong password takes a second, and others may wait for theirs. */
 const LOGIN_TIMEOUT = 10_000;
+/** What a server without a place for the connection sends, as Redis does, before it reads anything. */
+const NO_PLACE = "ERR max number of clients reached";
 
 export async function openConnection({ host, port, user, password }: Address, loginTimeout = LOGIN_TIMEOUT): Promise<Connection> {
   const client = createClient({
@@ -49,6 +51,10 @@ class RedisConnection implements Connection {
       await this.#client.connect();
     } catch (error) {
       this.#client.destroy();
+      // It looks like the answer to the login, but another attempt can succeed.
+      if (error instanceof ErrorReply && error.message === NO_PLACE) {
+        throw new NotConnected(`can't connect to Nova at ${this.#name}: all its connections are taken`);
+      }
       if (error instanceof ErrorReply) throw loginError(serverError(error));
       throw this.#explain(error, `can't connect to Nova at ${this.#name}`, ": it ended the connection. Perhaps it has too many, or isn't Nova");
     } finally {
@@ -70,6 +76,7 @@ class RedisConnection implements Connection {
           const answer: unknown = await this.#client.sendCommand(command, { timeout: undefined });
           timer.refresh();
           if (typeof answer === "number") return String(answer);
+          if (command[0] === "HELLO") return helloText(answer);
           return typeof answer === "string" ? answer : unexpected(answer);
         } catch (error) {
           if (error instanceof ErrorReply) {
@@ -104,6 +111,17 @@ class RedisConnection implements Connection {
     const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
     return code === undefined ? new NotConnected(message + otherwise) : new NotConnected(`${message} (${code})`, { cause: error });
   }
+}
+
+/** Writes the answer to `HELLO` as Nova's own protocol does. Redis has a map for it, and in its version 2 a list. */
+function helloText(answer: unknown): string {
+  const list: unknown[] = Array.isArray(answer) ? answer : Object.entries(answer ?? {}).flat();
+  const words = ["HELLO"];
+  for (let index = 0; index < list.length; index += 2) {
+    const name = String(list[index]).replace("nova_", "");
+    if (["version", "protocol", "features"].includes(name)) words.push(`${name}=${String(list[index + 1])}`);
+  }
+  return words.join(" ");
 }
 
 /** Nova's errors are a code and a text. */

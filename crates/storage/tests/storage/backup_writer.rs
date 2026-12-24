@@ -4,9 +4,9 @@ use std::{fs, path::Path, sync::Arc};
 
 use nova_storage::{
     Backup, BackupFile, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, RestoreWriter,
-    RollupFunctions, SegmentStore, StorageError, StoredDeletion, StoredDescription, StoredRollup,
-    StoredRule, StoredRules, StoredTarget, check_backup, load_deletions, load_rules,
-    read_descriptions,
+    RollupFunctions, RollupOutput, SegmentStore, StorageError, StoredDeletion, StoredDescription,
+    StoredRollup, StoredRule, StoredRules, StoredTarget, check_backup, load_deletions, load_rules,
+    needs, read_descriptions,
 };
 use nova_types::SeriesKey;
 use tempfile::{TempDir, tempdir};
@@ -194,6 +194,40 @@ fn a_database_without_anything_has_a_backup_too() {
     let checked = check_backup(&path).unwrap();
     assert!(checked.is_intact());
     assert_eq!(checked.backup.points, 0);
+}
+
+/// The note with the version that the files need comes along, without being listed, and only if a later version than
+/// the first release is needed.
+#[test]
+fn a_backup_has_the_note_of_the_version_that_it_needs() {
+    let source = tempdir().unwrap();
+    let store = SegmentStore::open(source.path()).unwrap();
+    let directory = tempdir().unwrap();
+    for (name, needed) in [
+        ("first", needs::FIRST_RELEASE),
+        ("later", needs::Version::new(0, 3, 0)),
+    ] {
+        let mut writer = BackupWriter::start(directory.path(), name).unwrap();
+        writer.add_note(needed).unwrap();
+        writer.finish(state(&store)).unwrap();
+        let path = directory.path().join(name);
+        let checked = check_backup(&path).unwrap();
+        assert!(checked.is_intact());
+        let listed = checked
+            .backup
+            .files
+            .iter()
+            .map(|entry| entry.file.to_string());
+        assert!(listed.into_iter().all(|file| file != needs::FILE_NAME));
+        if needed == needs::FIRST_RELEASE {
+            assert_eq!(needs::read(&path), needs::Note::Missing);
+        } else {
+            assert_eq!(names(&path), ["BACKUP", "NEEDS", "segments"]);
+            assert_eq!(needs::read(&path), needs::Note::Needs(needed));
+            let error = needs::check_backup(&path, needs::Version::new(0, 2, 9)).unwrap_err();
+            assert!(error.is_backup);
+        }
+    }
 }
 
 /// Notes about lost points go into a backup of version 2, whose manifest requires them, and only if there are any.
@@ -390,6 +424,7 @@ fn rules_with_rollup(number: u64) -> StoredRules {
         retention_ms: 0,
         created: 0,
         functions: RollupFunctions::ALL,
+        output: RollupOutput::Named,
         selector: "cpu".to_owned(),
         name: "cpu:1m".to_owned(),
     };

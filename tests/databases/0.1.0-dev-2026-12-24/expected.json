@@ -1,0 +1,423 @@
+[
+  {
+    "answer": "LIST 16 END app-1_up:total.v2 cpu door.opened hall.humidity hall.temp log.only long odd.values power power:1m:count power:1m:max power:1m:min power:1m:sum requests requests_total temp",
+    "command": "LIST METRICS"
+  },
+  {
+    "answer": "LIST 2 MORE app-1_up:total.v2 cpu",
+    "command": "LIST METRICS LIMIT 2"
+  },
+  {
+    "answer": "LIST 3 MORE door.opened hall.humidity hall.temp",
+    "command": "LIST METRICS AFTER cpu LIMIT 3"
+  },
+  {
+    "answer": "LIST 17 END _private \"a=b\" \"floor name\" host \"http route\" job method \"multi\\nline\" note room sensor service.name site v.1 \"with \\\"quote\\\"\" \"zone name\" \"é\"",
+    "command": "LIST LABELS"
+  },
+  {
+    "answer": "LIST 8 END _private \"a=b\" \"http route\" method \"multi\\nline\" service.name \"with \\\"quote\\\"\" \"é\"",
+    "command": "LIST LABELS requests"
+  },
+  {
+    "answer": "LIST 4 END \"floor name\" note room sensor",
+    "command": "LIST LABELS hall.temp"
+  },
+  {
+    "answer": "LIST 6 END \"/a b\\tc\\nd\\re\\\"f\\\\g\" \"/cart\" \"/names\" \"/old/checkout\" \"/x\" \"a\\nb\\r\\t\\\"\\\\\\u{1b}\\u{85}\\u{2028}é\"",
+    "command": "LIST VALUES \"http route\""
+  },
+  {
+    "answer": "LIST 3 END \"/a b\\tc\\nd\\re\\\"f\\\\g\" \"/cart\" \"/old/checkout\"",
+    "command": "LIST VALUES \"http route\" requests{method=\"GET\"}"
+  },
+  {
+    "answer": "LIST 3 END \"a=b,c{d}e\" shop \"é🚀東京مرحبا\"",
+    "command": "LIST VALUES service.name"
+  },
+  {
+    "answer": "LIST 4 END GET POST PUT \"\\u{2028}\\u{85}\\u{1b}\"",
+    "command": "LIST VALUES method"
+  },
+  {
+    "answer": "LIST 2 END cellar hall",
+    "command": "LIST VALUES room"
+  },
+  {
+    "answer": "LIST 1 END \"é\\u{2028}🚀\"",
+    "command": "LIST VALUES note"
+  },
+  {
+    "answer": "LIST 1 END \"2nd\\nfloor\"",
+    "command": "LIST VALUES \"floor name\""
+  },
+  {
+    "answer": "LIST 2 END 1 \"ü\"",
+    "command": "LIST VALUES \"é\""
+  },
+  {
+    "answer": "LIST 1 END 2",
+    "command": "LIST VALUES \"multi\\nline\""
+  },
+  {
+    "answer": "LIST 1 END 3",
+    "command": "LIST VALUES \"with \\\"quote\\\"\""
+  },
+  {
+    "answer": "LIST 2 END a \"b c\"",
+    "command": "LIST VALUES host cpu"
+  },
+  {
+    "answer": "LIST 1 END hall.temp{sensor=\"1\"}",
+    "command": "LIST SERIES hall.temp{room=\"hall\"}"
+  },
+  {
+    "answer": "LIST 1 END requests{\"http route\"=\"/old/checkout\",method=\"GET\",service.name=\"shop\"}",
+    "command": "LIST SERIES requests{\"http route\"=~\"/old.*\"}"
+  },
+  {
+    "answer": "LIST 1 END requests{_private=\"5\",\"a=b\"=\"4\",\"http route\"=\"/names\",method=\"PUT\",\"multi\\nline\"=\"2\",service.name=\"shop\",\"with \\\"quote\\\"\"=\"3\",\"é\"=\"1\"}",
+    "command": "LIST SERIES requests{\"é\"=\"1\"}"
+  },
+  {
+    "answer": "TOP 10 requests 6 cpu 2 app-1_up:total.v2 1 door.opened 1 hall.temp 1 log.only 1 long 1 odd.values 1 power 1 power:1m:count 1",
+    "command": "TOP METRICS"
+  },
+  {
+    "answer": "TOP 10 \"http route\" 7 6 method 6 4 service.name 6 3 site 5 1 room 4 2 host 2 2 \"é\" 2 2 _private 1 1 \"a=b\" 1 1 \"floor name\" 1 1",
+    "command": "TOP LABELS"
+  },
+  {
+    "answer": "TOP 6 \"/cart\" 2 \"/a b\\tc\\nd\\re\\\"f\\\\g\" 1 \"/names\" 1 \"/old/checkout\" 1 \"/x\" 1 \"a\\nb\\r\\t\\\"\\\\\\u{1b}\\u{85}\\u{2028}é\" 1",
+    "command": "TOP VALUES \"http route\""
+  },
+  {
+    "answer": "TOP 2 hall 3 cellar 1",
+    "command": "TOP VALUES room"
+  },
+  {
+    "answer": "LIST 2 END cpu{host=\"a\"} cpu{host=\"b c\"}",
+    "command": "LIST SERIES cpu"
+  },
+  {
+    "answer": "LIST 1 END power{site=\"a\"}",
+    "command": "LIST SERIES power"
+  },
+  {
+    "answer": "LIST 1 END requests_total{job=\"api\"}",
+    "command": "LIST SERIES requests_total"
+  },
+  {
+    "answer": "LIST 1 END temp{room=\"cellar\"}",
+    "command": "LIST SERIES temp"
+  },
+  {
+    "answer": "LIST 1 END odd.values",
+    "command": "LIST SERIES odd.values"
+  },
+  {
+    "answer": "LIST 1 END app-1_up:total.v2",
+    "command": "LIST SERIES app-1_up:total.v2"
+  },
+  {
+    "answer": "LIST 1 END hall.temp{sensor=\"1\"}",
+    "command": "LIST SERIES hall.temp"
+  },
+  {
+    "answer": "LIST 1 END hall.humidity",
+    "command": "LIST SERIES hall.humidity"
+  },
+  {
+    "answer": "LIST 1 END door.opened",
+    "command": "LIST SERIES door.opened"
+  },
+  {
+    "answer": "LIST 1 END log.only{\"zone name\"=\"eu west\"}",
+    "command": "LIST SERIES log.only"
+  },
+  {
+    "answer": "LIST 6 END requests{\"http route\"=\"/a b\\tc\\nd\\re\\\"f\\\\g\",method=\"GET\",service.name=\"é🚀東京مرحبا\"} requests{\"http route\"=\"/cart\",method=\"GET\",service.name=\"shop\"} requests{\"http route\"=\"/cart\",method=\"POST\",service.name=\"shop\"} requests{\"http route\"=\"/old/checkout\",method=\"GET\",service.name=\"shop\"} requests{\"http route\"=\"/x\",method=\"\\u{2028}\\u{85}\\u{1b}\",service.name=\"a=b,c{d}e\"} requests{_private=\"5\",\"a=b\"=\"4\",\"http route\"=\"/names\",method=\"PUT\",\"multi\\nline\"=\"2\",service.name=\"shop\",\"with \\\"quote\\\"\"=\"3\",\"é\"=\"1\"}",
+    "command": "LIST SERIES requests"
+  },
+  {
+    "answer": "LIST 1 END long{\"http route\"=\"a\\nb\\r\\t\\\"\\\\\\u{1b}\\u{85}\\u{2028}é\",v.1=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+    "command": "LIST SERIES long"
+  },
+  {
+    "answer": "LIST 1 END power:1m:min{site=\"a\"}",
+    "command": "LIST SERIES power:1m:min"
+  },
+  {
+    "answer": "LIST 1 END power:1m:max{site=\"a\"}",
+    "command": "LIST SERIES power:1m:max"
+  },
+  {
+    "answer": "LIST 1 END power:1m:sum{site=\"a\"}",
+    "command": "LIST SERIES power:1m:sum"
+  },
+  {
+    "answer": "LIST 1 END power:1m:count{site=\"a\"}",
+    "command": "LIST SERIES power:1m:count"
+  },
+  {
+    "answer": "SERIES 2 cpu{host=\"a\"} 116 1700000040000 0.5 1700000050000 1.5 1700000060000 2.5 1700000070000 3.5 1700000080000 4.5 1700000090000 5.5 1700000100000 6.5 1700000110000 0.5 1700000120000 1.5 1700000130000 2.5 1700000160000 99 1700000190000 1.5 1700000200000 2.5 1700000210000 3.5 1700000220000 4.5 1700000230000 5.5 1700000240000 6.5 1700000250000 0.5 1700000260000 1.5 1700000270000 2.5 1700000280000 3.5 1700000290000 4.5 1700000300000 5.5 1700000310000 6.5 1700000320000 0.5 1700000330000 1.5 1700000340000 2.5 1700000350000 3.5 1700000360000 4.5 1700000370000 5.5 1700000380000 6.5 1700000390000 0.5 1700000400000 1.5 1700000410000 2.5 1700000420000 3.5 1700000430000 4.5 1700000440000 5.5 1700000450000 6.5 1700000460000 0.5 1700000470000 1.5 1700000480000 2.5 1700000490000 3.5 1700000500000 4.5 1700000510000 5.5 1700000520000 6.5 1700000530000 0.5 1700000540000 1.5 1700000550000 2.5 1700000560000 3.5 1700000570000 4.5 1700000580000 5.5 1700000590000 6.5 1700000600000 0.5 1700000610000 1.5 1700000620000 2.5 1700000630000 3.5 1700000640000 4.5 1700000650000 5.5 1700000660000 6.5 1700000670000 0.5 1700000680000 1.5 1700000690000 2.5 1700000700000 3.5 1700000710000 4.5 1700000720000 5.5 1700000730000 6.5 1700000740000 0.5 1700000750000 1.5 1700000760000 2.5 1700000770000 3.5 1700000780000 4.5 1700000790000 5.5 1700000800000 6.5 1700000810000 0.5 1700000820000 1.5 1700000830000 2.5 1700000840000 3.5 1700000850000 4.5 1700000860000 5.5 1700000870000 6.5 1700000880000 0.5 1700000890000 1.5 1700000900000 2.5 1700000910000 3.5 1700000920000 4.5 1700000930000 5.5 1700000940000 6.5 1700000950000 0.5 1700000960000 1.5 1700000970000 2.5 1700000980000 3.5 1700000990000 4.5 1700001000000 5.5 1700001010000 6.5 1700001020000 0.5 1700001030000 1.5 1700001040000 2.5 1700001050000 3.5 1700001060000 4.5 1700001070000 5.5 1700001080000 6.5 1700001090000 0.5 1700001100000 1.5 1700001110000 2.5 1700001120000 3.5 1700001130000 4.5 1700001140000 5.5 1700001150000 6.5 1700001160000 0.5 1700001170000 1.5 1700001180000 2.5 1700001190000 3.5 1700001200000 4.5 1700001210000 5.5 1700001220000 6.5 1700001230000 0.5 cpu{host=\"b c\"} 130 1700000040000 0.25 1700000050000 1.25 1700000060000 2.25 1700000070000 3.25 1700000080000 4.25 1700000090000 0.25 1700000100000 1.25 1700000110000 2.25 1700000120000 3.25 1700000130000 4.25 1700000140000 0.25 1700000150000 1.25 1700000160000 2.25 1700000170000 3.25 1700000180000 4.25 1700000190000 0.25 1700000200000 1.25 1700000210000 2.25 1700000220000 3.25 1700000230000 4.25 1700000240000 0.25 1700000250000 1.25 1700000260000 2.25 1700000270000 3.25 1700000280000 4.25 1700000290000 0.25 1700000300000 1.25 1700000310000 2.25 1700000320000 3.25 1700000330000 4.25 1700000340000 0.25 1700000350000 1.25 1700000360000 2.25 1700000370000 3.25 1700000380000 4.25 1700000390000 0.25 1700000400000 1.25 1700000410000 2.25 1700000420000 3.25 1700000430000 4.25 1700000440000 0.25 1700000450000 1.25 1700000460000 2.25 1700000470000 3.25 1700000480000 4.25 1700000490000 0.25 1700000500000 1.25 1700000510000 2.25 1700000520000 3.25 1700000530000 4.25 1700000540000 0.25 1700000550000 1.25 1700000560000 2.25 1700000570000 3.25 1700000580000 4.25 1700000590000 0.25 1700000600000 1.25 1700000610000 2.25 1700000620000 3.25 1700000630000 4.25 1700000640000 0.25 1700000650000 1.25 1700000660000 2.25 1700000670000 3.25 1700000680000 4.25 1700000690000 0.25 1700000700000 1.25 1700000710000 2.25 1700000720000 3.25 1700000730000 4.25 1700000740000 0.25 1700000750000 1.25 1700000760000 2.25 1700000770000 3.25 1700000780000 4.25 1700000790000 0.25 1700000800000 1.25 1700000810000 2.25 1700000820000 3.25 1700000830000 4.25 1700000840000 0.25 1700000850000 1.25 1700000860000 2.25 1700000870000 3.25 1700000880000 4.25 1700000890000 0.25 1700000900000 1.25 1700000910000 2.25 1700000920000 3.25 1700000930000 4.25 1700000940000 0.25 1700000950000 1.25 1700000960000 2.25 1700000970000 3.25 1700000980000 4.25 1700000990000 0.25 1700001000000 1.25 1700001010000 2.25 1700001020000 3.25 1700001030000 4.25 1700001040000 0.25 1700001050000 1.25 1700001060000 2.25 1700001070000 3.25 1700001080000 4.25 1700001090000 0.25 1700001100000 1.25 1700001110000 2.25 1700001120000 3.25 1700001130000 4.25 1700001140000 0.25 1700001150000 1.25 1700001160000 2.25 1700001170000 3.25 1700001180000 4.25 1700001190000 0.25 1700001200000 1.25 1700001210000 2.25 1700001220000 3.25 1700001230000 4.25 1700001240000 0.25 1700001250000 1.25 1700001260000 2.25 1700001270000 3.25 1700001280000 4.25 1700001290000 0.25 1700001300000 1.25 1700001310000 2.25 1700001320000 3.25 1700001330000 4.25",
+    "command": "QUERY cpu -8000000000000 8000000000000"
+  },
+  {
+    "answer": "SERIES 2 cpu{host=\"a\"} 1 -8000000000000 4.271551724137931 cpu{host=\"b c\"} 1 -8000000000000 2.25",
+    "command": "QUERY cpu -8000000000000 8000000000000 AVG BY host"
+  },
+  {
+    "answer": "SERIES 2 cpu{host=\"a\"} 20 1700000040000 5.5 1700000100000 6.5 1700000160000 99 1700000220000 6.5 1700000280000 6.5 1700000340000 6.5 1700000400000 6.5 1700000460000 5.5 1700000520000 6.5 1700000580000 6.5 1700000640000 6.5 1700000700000 6.5 1700000760000 6.5 1700000820000 6.5 1700000880000 5.5 1700000940000 6.5 1700001000000 6.5 1700001060000 6.5 1700001120000 6.5 1700001180000 6.5 cpu{host=\"b c\"} 22 1700000040000 4.25 1700000100000 4.25 1700000160000 4.25 1700000220000 4.25 1700000280000 4.25 1700000340000 4.25 1700000400000 4.25 1700000460000 4.25 1700000520000 4.25 1700000580000 4.25 1700000640000 4.25 1700000700000 4.25 1700000760000 4.25 1700000820000 4.25 1700000880000 4.25 1700000940000 4.25 1700001000000 4.25 1700001060000 4.25 1700001120000 4.25 1700001180000 4.25 1700001240000 4.25 1700001300000 4.25",
+    "command": "QUERY cpu 1700000040000 1700003640000 MAX EVERY 60000 BY host"
+  },
+  {
+    "answer": "SERIES 1 cpu 1 -8000000000000 246",
+    "command": "QUERY cpu -8000000000000 8000000000000 COUNT COMBINED"
+  },
+  {
+    "answer": "SERIES 2 cpu{host=\"a\"} 3 1700000040000 0.5 1700000050000 1.5 1700000060000 2.5 cpu{host=\"b c\"} 3 1700000040000 0.25 1700000050000 1.25 1700000060000 2.25",
+    "command": "QUERY cpu -8000000000000 8000000000000 FIRST 3"
+  },
+  {
+    "answer": "SERIES 2 cpu{host=\"a\"} 2 1700001220000 6.5 1700001230000 0.5 cpu{host=\"b c\"} 2 1700001320000 3.25 1700001330000 4.25",
+    "command": "QUERY cpu -8000000000000 8000000000000 LAST 2"
+  },
+  {
+    "answer": "SERIES 1 cpu{host=\"b c\"} 1 -8000000000000 0.25",
+    "command": "QUERY cpu{host=~\"b.*\"} -8000000000000 8000000000000 MIN"
+  },
+  {
+    "answer": "SERIES 1 power{site=\"a\"} 4 1699999800000 201 1700000400000 355 1700001000000 380 1700001600000 133",
+    "command": "QUERY power 1700000040000 1700003640000 SUM EVERY 600000"
+  },
+  {
+    "answer": "SERIES 1 power:1m:max{site=\"a\"} 1 -8000000000000 12",
+    "command": "QUERY power:1m:max -8000000000000 8000000000000 MAX"
+  },
+  {
+    "answer": "SERIES 1 requests_total{job=\"api\"} 1 -8000000000000 1",
+    "command": "QUERY requests_total -8000000000000 8000000000000 RATE"
+  },
+  {
+    "answer": "SERIES 1 requests_total{job=\"api\"} 7 1699999800000 1 1700000100000 1 1700000400000 1 1700000700000 1 1700001000000 1 1700001300000 1 1700001600000 1",
+    "command": "QUERY requests_total 1700000040000 1700003640000 RATE EVERY 300000"
+  },
+  {
+    "answer": "SERIES 6 requests{_private=\"5\",\"a=b\"=\"4\",\"http route\"=\"/names\",method=\"PUT\",\"multi\\nline\"=\"2\",service.name=\"shop\",\"with \\\"quote\\\"\"=\"3\",\"é\"=\"1\"} 30 1700000040000 1 1700000050000 2 1700000060000 3 1700000070000 4 1700000080000 5 1700000090000 1 1700000100000 2 1700000110000 3 1700000120000 4 1700000130000 5 1700000140000 1 1700000150000 2 1700000160000 3 1700000170000 4 1700000180000 5 1700000190000 1 1700000200000 2 1700000210000 3 1700000220000 4 1700000230000 5 1700000240000 1 1700000250000 2 1700000260000 3 1700000270000 4 1700000280000 5 1700000290000 1 1700000300000 2 1700000310000 3 1700000320000 4 1700000330000 5 requests{\"http route\"=\"/a b\\tc\\nd\\re\\\"f\\\\g\",method=\"GET\",service.name=\"é🚀東京مرحبا\"} 30 1700000040000 1 1700000050000 2 1700000060000 3 1700000070000 4 1700000080000 5 1700000090000 1 1700000100000 2 1700000110000 3 1700000120000 4 1700000130000 5 1700000140000 1 1700000150000 2 1700000160000 3 1700000170000 4 1700000180000 5 1700000190000 1 1700000200000 2 1700000210000 3 1700000220000 4 1700000230000 5 1700000240000 1 1700000250000 2 1700000260000 3 1700000270000 4 1700000280000 5 1700000290000 1 1700000300000 2 1700000310000 3 1700000320000 4 1700000330000 5 requests{\"http route\"=\"/cart\",method=\"GET\",service.name=\"shop\"} 40 1700000040000 1 1700000050000 2 1700000060000 3 1700000070000 4 1700000080000 5 1700000090000 1 1700000100000 2 1700000110000 3 1700000120000 4 1700000130000 5 1700000140000 1 1700000150000 2 1700000160000 3 1700000170000 4 1700000180000 5 1700000190000 1 1700000200000 2 1700000210000 3 1700000220000 4 1700000230000 5 1700000240000 1 1700000250000 2 1700000260000 3 1700000270000 4 1700000280000 5 1700000290000 1 1700000300000 2 1700000310000 3 1700000320000 4 1700000330000 5 1700000340000 1 1700000350000 2 1700000360000 3 1700000370000 4 1700000380000 5 1700000390000 1 1700000400000 2 1700000410000 3 1700000420000 4 1700000430000 5 requests{\"http route\"=\"/cart\",method=\"POST\",service.name=\"shop\"} 24 1700000100000 2 1700000110000 3 1700000120000 4 1700000130000 5 1700000140000 1 1700000150000 2 1700000160000 3 1700000170000 4 1700000180000 5 1700000190000 1 1700000200000 2 1700000210000 3 1700000220000 4 1700000230000 5 1700000240000 1 1700000250000 2 1700000260000 3 1700000270000 4 1700000280000 5 1700000290000 1 1700000300000 2 1700000310000 3 1700000320000 4 1700000330000 5 requests{\"http route\"=\"/old/checkout\",method=\"GET\",service.name=\"shop\"} 1 7000000000000 7 requests{\"http route\"=\"/x\",method=\"\\u{2028}\\u{85}\\u{1b}\",service.name=\"a=b,c{d}e\"} 30 1700000040000 1 1700000050000 2 1700000060000 3 1700000070000 4 1700000080000 5 1700000090000 1 1700000100000 2 1700000110000 3 1700000120000 4 1700000130000 5 1700000140000 1 1700000150000 2 1700000160000 3 1700000170000 4 1700000180000 5 1700000190000 1 1700000200000 2 1700000210000 3 1700000220000 4 1700000230000 5 1700000240000 1 1700000250000 2 1700000260000 3 1700000270000 4 1700000280000 5 1700000290000 1 1700000300000 2 1700000310000 3 1700000320000 4 1700000330000 5",
+    "command": "QUERY requests -8000000000000 8000000000000"
+  },
+  {
+    "answer": "SERIES 5 requests{\"http route\"=\"/a b\\tc\\nd\\re\\\"f\\\\g\"} 1 -8000000000000 90 requests{\"http route\"=\"/cart\"} 1 -8000000000000 194 requests{\"http route\"=\"/names\"} 1 -8000000000000 90 requests{\"http route\"=\"/old/checkout\"} 1 -8000000000000 7 requests{\"http route\"=\"/x\"} 1 -8000000000000 90",
+    "command": "QUERY requests -8000000000000 8000000000000 SUM BY \"http route\""
+  },
+  {
+    "answer": "SERIES 5 requests{\"http route\"=\"/a b\\tc\\nd\\re\\\"f\\\\g\",service.name=\"é🚀東京مرحبا\"} 1 -8000000000000 30 requests{\"http route\"=\"/cart\",service.name=\"shop\"} 1 -8000000000000 64 requests{\"http route\"=\"/names\",service.name=\"shop\"} 1 -8000000000000 30 requests{\"http route\"=\"/old/checkout\",service.name=\"shop\"} 1 -8000000000000 1 requests{\"http route\"=\"/x\",service.name=\"a=b,c{d}e\"} 1 -8000000000000 30",
+    "command": "QUERY requests -8000000000000 8000000000000 COUNT BY \"http route\",service.name"
+  },
+  {
+    "answer": "SERIES 2 requests 1 -8000000000000 7 requests{\"multi\\nline\"=\"2\"} 1 -8000000000000 5",
+    "command": "QUERY requests -8000000000000 8000000000000 MAX BY \"multi\\nline\""
+  },
+  {
+    "answer": "SERIES 2 requests{method=\"GET\"} 1 -8000000000000 3 requests{method=\"POST\"} 1 -8000000000000 3.0833333333333335",
+    "command": "QUERY requests{\"http route\"=~\"/c.*\"} -8000000000000 8000000000000 AVG BY method"
+  },
+  {
+    "answer": "SERIES 1 requests{_private=\"5\",\"a=b\"=\"4\",\"http route\"=\"/names\",method=\"PUT\",\"multi\\nline\"=\"2\",service.name=\"shop\",\"with \\\"quote\\\"\"=\"3\",\"é\"=\"1\"} 1 1700000330000 5",
+    "command": "QUERY requests{\"é\"=\"1\"} -8000000000000 8000000000000 LAST 1"
+  },
+  {
+    "answer": "SERIES 2 requests{_private=\"5\",\"a=b\"=\"4\",\"http route\"=\"/names\",method=\"PUT\",\"multi\\nline\"=\"2\",service.name=\"shop\",\"with \\\"quote\\\"\"=\"3\",\"é\"=\"1\"} 1 -8000000000000 90 requests{\"http route\"=\"/cart\",method=\"POST\",service.name=\"shop\"} 1 -8000000000000 74",
+    "command": "QUERY requests{method!=\"GET\",service.name=\"shop\"} -8000000000000 8000000000000 SUM"
+  },
+  {
+    "answer": "SERIES 1 temp{room=\"cellar\"} 3 7000000000000 5.5 7000000060000 6.5 7000000120000 7.5",
+    "command": "QUERY temp -8000000000000 8000000000000"
+  },
+  {
+    "answer": "SERIES 1 hall.temp{sensor=\"1\"} 1 7000000000000 21.25",
+    "command": "QUERY hall.temp -8000000000000 8000000000000"
+  },
+  {
+    "answer": "SERIES 1 door.opened 1 -8000000000000 2",
+    "command": "QUERY door.opened -8000000000000 8000000000000 COUNT"
+  },
+  {
+    "answer": "SERIES 1 long{\"http route\"=\"a\\nb\\r\\t\\\"\\\\\\u{1b}\\u{85}\\u{2028}é\",v.1=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"} 1 -8000000000000 6",
+    "command": "QUERY long -8000000000000 8000000000000 SUM BY \"http route\",v.1"
+  },
+  {
+    "answer": "SERIES 1 log.only{\"zone name\"=\"eu west\"} 1 -8000000000000 5.25",
+    "command": "QUERY log.only -8000000000000 8000000000000 AVG BY \"zone name\""
+  },
+  {
+    "answer": "SERIES 1 odd.values 7 -1000 NaN 0 -0 1000 inf 2000 -inf 3000 1e308 4000 5e-324 5000 -1.5",
+    "command": "QUERY odd.values -8000000000000 8000000000000"
+  },
+  {
+    "answer": "SERIES 1 odd.values 1 -8000000000000 7",
+    "command": "QUERY odd.values -8000000000000 8000000000000 COUNT"
+  },
+  {
+    "answer": "SERIES 1 app-1_up:total.v2 3 1700000040000 0 1700000050000 1 1700000060000 2",
+    "command": "QUERY app-1_up:total.v2 -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 116 1700000040000 0.5;1700000050000 1.5;1700000060000 2.5;1700000070000 3.5;1700000080000 4.5;1700000090000 5.5;1700000100000 6.5;1700000110000 0.5;1700000120000 1.5;1700000130000 2.5;1700000160000 99;1700000190000 1.5;1700000200000 2.5;1700000210000 3.5;1700000220000 4.5;1700000230000 5.5;1700000240000 6.5;1700000250000 0.5;1700000260000 1.5;1700000270000 2.5;1700000280000 3.5;1700000290000 4.5;1700000300000 5.5;1700000310000 6.5;1700000320000 0.5;1700000330000 1.5;1700000340000 2.5;1700000350000 3.5;1700000360000 4.5;1700000370000 5.5;1700000380000 6.5;1700000390000 0.5;1700000400000 1.5;1700000410000 2.5;1700000420000 3.5;1700000430000 4.5;1700000440000 5.5;1700000450000 6.5;1700000460000 0.5;1700000470000 1.5;1700000480000 2.5;1700000490000 3.5;1700000500000 4.5;1700000510000 5.5;1700000520000 6.5;1700000530000 0.5;1700000540000 1.5;1700000550000 2.5;1700000560000 3.5;1700000570000 4.5;1700000580000 5.5;1700000590000 6.5;1700000600000 0.5;1700000610000 1.5;1700000620000 2.5;1700000630000 3.5;1700000640000 4.5;1700000650000 5.5;1700000660000 6.5;1700000670000 0.5;1700000680000 1.5;1700000690000 2.5;1700000700000 3.5;1700000710000 4.5;1700000720000 5.5;1700000730000 6.5;1700000740000 0.5;1700000750000 1.5;1700000760000 2.5;1700000770000 3.5;1700000780000 4.5;1700000790000 5.5;1700000800000 6.5;1700000810000 0.5;1700000820000 1.5;1700000830000 2.5;1700000840000 3.5;1700000850000 4.5;1700000860000 5.5;1700000870000 6.5;1700000880000 0.5;1700000890000 1.5;1700000900000 2.5;1700000910000 3.5;1700000920000 4.5;1700000930000 5.5;1700000940000 6.5;1700000950000 0.5;1700000960000 1.5;1700000970000 2.5;1700000980000 3.5;1700000990000 4.5;1700001000000 5.5;1700001010000 6.5;1700001020000 0.5;1700001030000 1.5;1700001040000 2.5;1700001050000 3.5;1700001060000 4.5;1700001070000 5.5;1700001080000 6.5;1700001090000 0.5;1700001100000 1.5;1700001110000 2.5;1700001120000 3.5;1700001130000 4.5;1700001140000 5.5;1700001150000 6.5;1700001160000 0.5;1700001170000 1.5;1700001180000 2.5;1700001190000 3.5;1700001200000 4.5;1700001210000 5.5;1700001220000 6.5;1700001230000 0.5",
+    "command": "RANGE cpu{host=\"a\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 130 1700000040000 0.25;1700000050000 1.25;1700000060000 2.25;1700000070000 3.25;1700000080000 4.25;1700000090000 0.25;1700000100000 1.25;1700000110000 2.25;1700000120000 3.25;1700000130000 4.25;1700000140000 0.25;1700000150000 1.25;1700000160000 2.25;1700000170000 3.25;1700000180000 4.25;1700000190000 0.25;1700000200000 1.25;1700000210000 2.25;1700000220000 3.25;1700000230000 4.25;1700000240000 0.25;1700000250000 1.25;1700000260000 2.25;1700000270000 3.25;1700000280000 4.25;1700000290000 0.25;1700000300000 1.25;1700000310000 2.25;1700000320000 3.25;1700000330000 4.25;1700000340000 0.25;1700000350000 1.25;1700000360000 2.25;1700000370000 3.25;1700000380000 4.25;1700000390000 0.25;1700000400000 1.25;1700000410000 2.25;1700000420000 3.25;1700000430000 4.25;1700000440000 0.25;1700000450000 1.25;1700000460000 2.25;1700000470000 3.25;1700000480000 4.25;1700000490000 0.25;1700000500000 1.25;1700000510000 2.25;1700000520000 3.25;1700000530000 4.25;1700000540000 0.25;1700000550000 1.25;1700000560000 2.25;1700000570000 3.25;1700000580000 4.25;1700000590000 0.25;1700000600000 1.25;1700000610000 2.25;1700000620000 3.25;1700000630000 4.25;1700000640000 0.25;1700000650000 1.25;1700000660000 2.25;1700000670000 3.25;1700000680000 4.25;1700000690000 0.25;1700000700000 1.25;1700000710000 2.25;1700000720000 3.25;1700000730000 4.25;1700000740000 0.25;1700000750000 1.25;1700000760000 2.25;1700000770000 3.25;1700000780000 4.25;1700000790000 0.25;1700000800000 1.25;1700000810000 2.25;1700000820000 3.25;1700000830000 4.25;1700000840000 0.25;1700000850000 1.25;1700000860000 2.25;1700000870000 3.25;1700000880000 4.25;1700000890000 0.25;1700000900000 1.25;1700000910000 2.25;1700000920000 3.25;1700000930000 4.25;1700000940000 0.25;1700000950000 1.25;1700000960000 2.25;1700000970000 3.25;1700000980000 4.25;1700000990000 0.25;1700001000000 1.25;1700001010000 2.25;1700001020000 3.25;1700001030000 4.25;1700001040000 0.25;1700001050000 1.25;1700001060000 2.25;1700001070000 3.25;1700001080000 4.25;1700001090000 0.25;1700001100000 1.25;1700001110000 2.25;1700001120000 3.25;1700001130000 4.25;1700001140000 0.25;1700001150000 1.25;1700001160000 2.25;1700001170000 3.25;1700001180000 4.25;1700001190000 0.25;1700001200000 1.25;1700001210000 2.25;1700001220000 3.25;1700001230000 4.25;1700001240000 0.25;1700001250000 1.25;1700001260000 2.25;1700001270000 3.25;1700001280000 4.25;1700001290000 0.25;1700001300000 1.25;1700001310000 2.25;1700001320000 3.25;1700001330000 4.25",
+    "command": "RANGE cpu{host=\"b c\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 180 1700000040000 0;1700000050000 1;1700000060000 2;1700000070000 3;1700000080000 4;1700000090000 5;1700000100000 6;1700000110000 7;1700000120000 8;1700000130000 9;1700000140000 10;1700000150000 11;1700000160000 12;1700000170000 0;1700000180000 1;1700000190000 2;1700000200000 3;1700000210000 4;1700000220000 5;1700000230000 6;1700000240000 7;1700000250000 8;1700000260000 9;1700000270000 10;1700000280000 11;1700000290000 12;1700000300000 0;1700000310000 1;1700000320000 2;1700000330000 3;1700000340000 4;1700000350000 5;1700000360000 6;1700000370000 7;1700000380000 8;1700000390000 9;1700000400000 10;1700000410000 11;1700000420000 12;1700000430000 0;1700000440000 1;1700000450000 2;1700000460000 3;1700000470000 4;1700000480000 5;1700000490000 6;1700000500000 7;1700000510000 8;1700000520000 9;1700000530000 10;1700000540000 11;1700000550000 12;1700000560000 0;1700000570000 1;1700000580000 2;1700000590000 3;1700000600000 4;1700000610000 5;1700000620000 6;1700000630000 7;1700000640000 8;1700000650000 9;1700000660000 10;1700000670000 11;1700000680000 12;1700000690000 0;1700000700000 1;1700000710000 2;1700000720000 3;1700000730000 4;1700000740000 5;1700000750000 6;1700000760000 7;1700000770000 8;1700000780000 9;1700000790000 10;1700000800000 11;1700000810000 12;1700000820000 0;1700000830000 1;1700000840000 2;1700000850000 3;1700000860000 4;1700000870000 5;1700000880000 6;1700000890000 7;1700000900000 8;1700000910000 9;1700000920000 10;1700000930000 11;1700000940000 12;1700000950000 0;1700000960000 1;1700000970000 2;1700000980000 3;1700000990000 4;1700001000000 5;1700001010000 6;1700001020000 7;1700001030000 8;1700001040000 9;1700001050000 10;1700001060000 11;1700001070000 12;1700001080000 0;1700001090000 1;1700001100000 2;1700001110000 3;1700001120000 4;1700001130000 5;1700001140000 6;1700001150000 7;1700001160000 8;1700001170000 9;1700001180000 10;1700001190000 11;1700001200000 12;1700001210000 0;1700001220000 1;1700001230000 2;1700001240000 3;1700001250000 4;1700001260000 5;1700001270000 6;1700001280000 7;1700001290000 8;1700001300000 9;1700001310000 10;1700001320000 11;1700001330000 12;1700001340000 0;1700001350000 1;1700001360000 2;1700001370000 3;1700001380000 4;1700001390000 5;1700001400000 6;1700001410000 7;1700001420000 8;1700001430000 9;1700001440000 10;1700001450000 11;1700001460000 12;1700001470000 0;1700001480000 1;1700001490000 2;1700001500000 3;1700001510000 4;1700001520000 5;1700001530000 6;1700001540000 7;1700001550000 8;1700001560000 9;1700001570000 10;1700001580000 11;1700001590000 12;1700001600000 0;1700001610000 1;1700001620000 2;1700001630000 3;1700001640000 4;1700001650000 5;1700001660000 6;1700001670000 7;1700001680000 8;1700001690000 9;1700001700000 10;1700001710000 11;1700001720000 12;1700001730000 0;1700001740000 1;1700001750000 2;1700001760000 3;1700001770000 4;1700001780000 5;1700001790000 6;1700001800000 7;1700001810000 8;1700001820000 9;1700001830000 10",
+    "command": "RANGE power{site=\"a\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 180 1700000040000 0;1700000050000 10;1700000060000 20;1700000070000 30;1700000080000 40;1700000090000 50;1700000100000 60;1700000110000 70;1700000120000 80;1700000130000 90;1700000140000 100;1700000150000 110;1700000160000 120;1700000170000 130;1700000180000 140;1700000190000 150;1700000200000 160;1700000210000 170;1700000220000 180;1700000230000 190;1700000240000 200;1700000250000 210;1700000260000 220;1700000270000 230;1700000280000 240;1700000290000 250;1700000300000 260;1700000310000 270;1700000320000 280;1700000330000 290;1700000340000 300;1700000350000 310;1700000360000 320;1700000370000 330;1700000380000 340;1700000390000 350;1700000400000 360;1700000410000 370;1700000420000 380;1700000430000 390;1700000440000 400;1700000450000 410;1700000460000 420;1700000470000 430;1700000480000 440;1700000490000 450;1700000500000 460;1700000510000 470;1700000520000 480;1700000530000 490;1700000540000 500;1700000550000 510;1700000560000 520;1700000570000 530;1700000580000 540;1700000590000 550;1700000600000 560;1700000610000 570;1700000620000 580;1700000630000 590;1700000640000 600;1700000650000 610;1700000660000 620;1700000670000 630;1700000680000 640;1700000690000 650;1700000700000 660;1700000710000 670;1700000720000 680;1700000730000 690;1700000740000 700;1700000750000 710;1700000760000 720;1700000770000 730;1700000780000 740;1700000790000 750;1700000800000 760;1700000810000 770;1700000820000 780;1700000830000 790;1700000840000 800;1700000850000 810;1700000860000 820;1700000870000 830;1700000880000 840;1700000890000 850;1700000900000 860;1700000910000 870;1700000920000 880;1700000930000 890;1700000940000 900;1700000950000 910;1700000960000 920;1700000970000 930;1700000980000 940;1700000990000 950;1700001000000 960;1700001010000 970;1700001020000 980;1700001030000 990;1700001040000 1000;1700001050000 1010;1700001060000 1020;1700001070000 1030;1700001080000 1040;1700001090000 1050;1700001100000 1060;1700001110000 1070;1700001120000 1080;1700001130000 1090;1700001140000 1100;1700001150000 1110;1700001160000 1120;1700001170000 1130;1700001180000 1140;1700001190000 1150;1700001200000 1160;1700001210000 1170;1700001220000 1180;1700001230000 1190;1700001240000 1200;1700001250000 1210;1700001260000 1220;1700001270000 1230;1700001280000 1240;1700001290000 1250;1700001300000 1260;1700001310000 1270;1700001320000 1280;1700001330000 1290;1700001340000 1300;1700001350000 1310;1700001360000 1320;1700001370000 1330;1700001380000 1340;1700001390000 1350;1700001400000 1360;1700001410000 1370;1700001420000 1380;1700001430000 1390;1700001440000 1400;1700001450000 1410;1700001460000 1420;1700001470000 1430;1700001480000 1440;1700001490000 1450;1700001500000 1460;1700001510000 1470;1700001520000 1480;1700001530000 1490;1700001540000 1500;1700001550000 1510;1700001560000 1520;1700001570000 1530;1700001580000 1540;1700001590000 1550;1700001600000 1560;1700001610000 1570;1700001620000 1580;1700001630000 1590;1700001640000 1600;1700001650000 1610;1700001660000 1620;1700001670000 1630;1700001680000 1640;1700001690000 1650;1700001700000 1660;1700001710000 1670;1700001720000 1680;1700001730000 1690;1700001740000 1700;1700001750000 1710;1700001760000 1720;1700001770000 1730;1700001780000 1740;1700001790000 1750;1700001800000 1760;1700001810000 1770;1700001820000 1780;1700001830000 1790",
+    "command": "RANGE requests_total{job=\"api\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 3 7000000000000 5.5;7000000060000 6.5;7000000120000 7.5",
+    "command": "RANGE temp{room=\"cellar\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 7 -1000 NaN;0 -0;1000 inf;2000 -inf;3000 100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000;4000 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005;5000 -1.5",
+    "command": "RANGE odd.values -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 3 1700000040000 0;1700000050000 1;1700000060000 2",
+    "command": "RANGE app-1_up:total.v2 -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 1 7000000000000 21.25",
+    "command": "RANGE hall.temp{sensor=\"1\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 0 ",
+    "command": "RANGE hall.humidity -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 2 1700000040000 1;1700000050000 0",
+    "command": "RANGE door.opened -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 10 1700000040000 0.75;1700000050000 1.75;1700000060000 2.75;1700000070000 3.75;1700000080000 4.75;1700000090000 5.75;1700000100000 6.75;1700000110000 7.75;1700000120000 8.75;1700000130000 9.75",
+    "command": "RANGE log.only{\"zone name\"=\"eu west\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 40 1700000040000 1;1700000050000 2;1700000060000 3;1700000070000 4;1700000080000 5;1700000090000 1;1700000100000 2;1700000110000 3;1700000120000 4;1700000130000 5;1700000140000 1;1700000150000 2;1700000160000 3;1700000170000 4;1700000180000 5;1700000190000 1;1700000200000 2;1700000210000 3;1700000220000 4;1700000230000 5;1700000240000 1;1700000250000 2;1700000260000 3;1700000270000 4;1700000280000 5;1700000290000 1;1700000300000 2;1700000310000 3;1700000320000 4;1700000330000 5;1700000340000 1;1700000350000 2;1700000360000 3;1700000370000 4;1700000380000 5;1700000390000 1;1700000400000 2;1700000410000 3;1700000420000 4;1700000430000 5",
+    "command": "RANGE requests{\"http route\"=\"/cart\",service.name=\"shop\",method=\"GET\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 24 1700000100000 2;1700000110000 3;1700000120000 4;1700000130000 5;1700000140000 1;1700000150000 2;1700000160000 3;1700000170000 4;1700000180000 5;1700000190000 1;1700000200000 2;1700000210000 3;1700000220000 4;1700000230000 5;1700000240000 1;1700000250000 2;1700000260000 3;1700000270000 4;1700000280000 5;1700000290000 1;1700000300000 2;1700000310000 3;1700000320000 4;1700000330000 5",
+    "command": "RANGE requests{\"http route\"=\"/cart\",service.name=\"shop\",method=\"POST\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 1 7000000000000 7",
+    "command": "RANGE requests{\"http route\"=\"/old/checkout\",service.name=\"shop\",method=\"GET\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 30 1700000040000 1;1700000050000 2;1700000060000 3;1700000070000 4;1700000080000 5;1700000090000 1;1700000100000 2;1700000110000 3;1700000120000 4;1700000130000 5;1700000140000 1;1700000150000 2;1700000160000 3;1700000170000 4;1700000180000 5;1700000190000 1;1700000200000 2;1700000210000 3;1700000220000 4;1700000230000 5;1700000240000 1;1700000250000 2;1700000260000 3;1700000270000 4;1700000280000 5;1700000290000 1;1700000300000 2;1700000310000 3;1700000320000 4;1700000330000 5",
+    "command": "RANGE requests{\"http route\"=\"/a b\\tc\\nd\\re\\\"f\\\\g\",service.name=\"é🚀東京مرحبا\",method=\"GET\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 30 1700000040000 1;1700000050000 2;1700000060000 3;1700000070000 4;1700000080000 5;1700000090000 1;1700000100000 2;1700000110000 3;1700000120000 4;1700000130000 5;1700000140000 1;1700000150000 2;1700000160000 3;1700000170000 4;1700000180000 5;1700000190000 1;1700000200000 2;1700000210000 3;1700000220000 4;1700000230000 5;1700000240000 1;1700000250000 2;1700000260000 3;1700000270000 4;1700000280000 5;1700000290000 1;1700000300000 2;1700000310000 3;1700000320000 4;1700000330000 5",
+    "command": "RANGE requests{\"http route\"=\"/x\",service.name=\"a=b,c{d}e\",method=\"\\u{2028}\\u{85}\\u{1b}\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 30 1700000040000 1;1700000050000 2;1700000060000 3;1700000070000 4;1700000080000 5;1700000090000 1;1700000100000 2;1700000110000 3;1700000120000 4;1700000130000 5;1700000140000 1;1700000150000 2;1700000160000 3;1700000170000 4;1700000180000 5;1700000190000 1;1700000200000 2;1700000210000 3;1700000220000 4;1700000230000 5;1700000240000 1;1700000250000 2;1700000260000 3;1700000270000 4;1700000280000 5;1700000290000 1;1700000300000 2;1700000310000 3;1700000320000 4;1700000330000 5",
+    "command": "RANGE requests{\"é\"=\"1\",\"multi\\nline\"=\"2\",\"with \\\"quote\\\"\"=\"3\",\"a=b\"=\"4\",_private=\"5\",\"http route\"=\"/names\",service.name=\"shop\",method=\"PUT\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 30 1700000040000 0;1700000100000 6;1700000160000 0;1700000220000 5;1700000280000 0;1700000340000 4;1700000400000 0;1700000460000 3;1700000520000 0;1700000580000 2;1700000640000 0;1700000700000 1;1700000760000 7;1700000820000 0;1700000880000 6;1700000940000 0;1700001000000 5;1700001060000 0;1700001120000 4;1700001180000 0;1700001240000 3;1700001300000 0;1700001360000 2;1700001420000 0;1700001480000 1;1700001540000 7;1700001600000 0;1700001660000 6;1700001720000 0;1700001780000 5",
+    "command": "RANGE power:1m:min{site=\"a\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 30 1700000040000 5;1700000100000 11;1700000160000 12;1700000220000 10;1700000280000 12;1700000340000 9;1700000400000 12;1700000460000 8;1700000520000 12;1700000580000 7;1700000640000 12;1700000700000 6;1700000760000 12;1700000820000 5;1700000880000 11;1700000940000 12;1700001000000 10;1700001060000 12;1700001120000 9;1700001180000 12;1700001240000 8;1700001300000 12;1700001360000 7;1700001420000 12;1700001480000 6;1700001540000 12;1700001600000 5;1700001660000 11;1700001720000 12;1700001780000 10",
+    "command": "RANGE power:1m:max{site=\"a\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 30 1700000040000 15;1700000100000 51;1700000160000 22;1700000220000 45;1700000280000 29;1700000340000 39;1700000400000 36;1700000460000 33;1700000520000 43;1700000580000 27;1700000640000 50;1700000700000 21;1700000760000 57;1700000820000 15;1700000880000 51;1700000940000 22;1700001000000 45;1700001060000 29;1700001120000 39;1700001180000 36;1700001240000 33;1700001300000 43;1700001360000 27;1700001420000 50;1700001480000 21;1700001540000 57;1700001600000 15;1700001660000 51;1700001720000 22;1700001780000 45",
+    "command": "RANGE power:1m:sum{site=\"a\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 30 1700000040000 6;1700000100000 6;1700000160000 6;1700000220000 6;1700000280000 6;1700000340000 6;1700000400000 6;1700000460000 6;1700000520000 6;1700000580000 6;1700000640000 6;1700000700000 6;1700000760000 6;1700000820000 6;1700000880000 6;1700000940000 6;1700001000000 6;1700001060000 6;1700001120000 6;1700001180000 6;1700001240000 6;1700001300000 6;1700001360000 6;1700001420000 6;1700001480000 6;1700001540000 6;1700001600000 6;1700001660000 6;1700001720000 6;1700001780000 6",
+    "command": "RANGE power:1m:count{site=\"a\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "POINTS 2 1700000040000 2.5;1700000050000 3.5",
+    "command": "RANGE long{\"http route\"=\"a\\nb\\r\\t\\\"\\\\\\u{1b}\\u{85}\\u{2028}é\",v.1=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"} -8000000000000 8000000000000"
+  },
+  {
+    "answer": "RETENTION forever 4 billing forever cpu 36500d requests{\"http route\"=~\"/old.*\"} 1d temp{room=\"cellar\"} 1d",
+    "command": "RETENTION"
+  },
+  {
+    "answer": "ROLLUPS 1 power:1m power 1m MIN,MAX,SUM,COUNT forever 1798088880414 - 0",
+    "command": "ROLLUP"
+  },
+  {
+    "answer": "*1\r\n*2\r\n:7000000000000\r\n+21.25\r\n",
+    "command": [
+      "TS.RANGE",
+      "hall.temp{sensor=\"1\"}",
+      "-8000000000000",
+      "8000000000000"
+    ]
+  },
+  {
+    "answer": "*2\r\n*2\r\n:1700000040000\r\n+1\r\n*2\r\n:1700000050000\r\n+0\r\n",
+    "command": [
+      "TS.RANGE",
+      "door.opened",
+      "-8000000000000",
+      "8000000000000"
+    ]
+  },
+  {
+    "answer": "*3\r\n*3\r\n$11\r\ndoor.opened\r\n*2\r\n*2\r\n$4\r\nroom\r\n$4\r\nhall\r\n*2\r\n$2\r\né\r\n$2\r\nü\r\n*2\r\n*2\r\n:1700000040000\r\n+1\r\n*2\r\n:1700000050000\r\n+0\r\n*3\r\n$13\r\nhall.humidity\r\n*1\r\n*2\r\n$4\r\nroom\r\n$4\r\nhall\r\n*0\r\n*3\r\n$21\r\nhall.temp{sensor=\"1\"}\r\n*4\r\n*2\r\n$6\r\nsensor\r\n$1\r\n1\r\n*2\r\n$4\r\nroom\r\n$4\r\nhall\r\n*2\r\n$10\r\nfloor name\r\n$9\r\n2nd\nfloor\r\n*2\r\n$4\r\nnote\r\n$9\r\né 🚀\r\n*1\r\n*2\r\n:7000000000000\r\n+21.25\r\n",
+    "command": [
+      "TS.MRANGE",
+      "-8000000000000",
+      "8000000000000",
+      "WITHLABELS",
+      "FILTER",
+      "room=hall"
+    ]
+  },
+  {
+    "answer": "*3\r\n*3\r\n$11\r\ndoor.opened\r\n*2\r\n*2\r\n$4\r\nroom\r\n$4\r\nhall\r\n*2\r\n$2\r\né\r\n$2\r\nü\r\n*2\r\n:1700000050000\r\n+0\r\n*3\r\n$13\r\nhall.humidity\r\n*1\r\n*2\r\n$4\r\nroom\r\n$4\r\nhall\r\n*0\r\n*3\r\n$21\r\nhall.temp{sensor=\"1\"}\r\n*4\r\n*2\r\n$6\r\nsensor\r\n$1\r\n1\r\n*2\r\n$4\r\nroom\r\n$4\r\nhall\r\n*2\r\n$10\r\nfloor name\r\n$9\r\n2nd\nfloor\r\n*2\r\n$4\r\nnote\r\n$9\r\né 🚀\r\n*2\r\n:7000000000000\r\n+21.25\r\n",
+    "command": [
+      "TS.MGET",
+      "WITHLABELS",
+      "FILTER",
+      "room=hall"
+    ]
+  },
+  {
+    "answer": "*20\r\n*2\r\n:1700000040000\r\n+3\r\n*2\r\n:1700000100000\r\n+2.75\r\n*2\r\n:1700000160000\r\n+26.625\r\n*2\r\n:1700000220000\r\n+3.5\r\n*2\r\n:1700000280000\r\n+3.6666666666666665\r\n*2\r\n:1700000340000\r\n+3.8333333333333335\r\n*2\r\n:1700000400000\r\n+4\r\n*2\r\n:1700000460000\r\n+3\r\n*2\r\n:1700000520000\r\n+3.1666666666666665\r\n*2\r\n:1700000580000\r\n+3.3333333333333335\r\n*2\r\n:1700000640000\r\n+3.5\r\n*2\r\n:1700000700000\r\n+3.6666666666666665\r\n*2\r\n:1700000760000\r\n+3.8333333333333335\r\n*2\r\n:1700000820000\r\n+4\r\n*2\r\n:1700000880000\r\n+3\r\n*2\r\n:1700000940000\r\n+3.1666666666666665\r\n*2\r\n:1700001000000\r\n+3.3333333333333335\r\n*2\r\n:1700001060000\r\n+3.5\r\n*2\r\n:1700001120000\r\n+3.6666666666666665\r\n*2\r\n:1700001180000\r\n+3.8333333333333335\r\n",
+    "command": [
+      "TS.RANGE",
+      "cpu{host=\"a\"}",
+      "1700000040000",
+      "1700003640000",
+      "AGGREGATION",
+      "avg",
+      "60000"
+    ]
+  },
+  {
+    "answer": "*1\r\n*3\r\n$13\r\ncpu{host=\"a\"}\r\n*1\r\n*2\r\n$4\r\nhost\r\n$1\r\na\r\n*116\r\n*2\r\n:1700000040000\r\n+0.5\r\n*2\r\n:1700000050000\r\n+1.5\r\n*2\r\n:1700000060000\r\n+2.5\r\n*2\r\n:1700000070000\r\n+3.5\r\n*2\r\n:1700000080000\r\n+4.5\r\n*2\r\n:1700000090000\r\n+5.5\r\n*2\r\n:1700000100000\r\n+6.5\r\n*2\r\n:1700000110000\r\n+0.5\r\n*2\r\n:1700000120000\r\n+1.5\r\n*2\r\n:1700000130000\r\n+2.5\r\n*2\r\n:1700000160000\r\n+99\r\n*2\r\n:1700000190000\r\n+1.5\r\n*2\r\n:1700000200000\r\n+2.5\r\n*2\r\n:1700000210000\r\n+3.5\r\n*2\r\n:1700000220000\r\n+4.5\r\n*2\r\n:1700000230000\r\n+5.5\r\n*2\r\n:1700000240000\r\n+6.5\r\n*2\r\n:1700000250000\r\n+0.5\r\n*2\r\n:1700000260000\r\n+1.5\r\n*2\r\n:1700000270000\r\n+2.5\r\n*2\r\n:1700000280000\r\n+3.5\r\n*2\r\n:1700000290000\r\n+4.5\r\n*2\r\n:1700000300000\r\n+5.5\r\n*2\r\n:1700000310000\r\n+6.5\r\n*2\r\n:1700000320000\r\n+0.5\r\n*2\r\n:1700000330000\r\n+1.5\r\n*2\r\n:1700000340000\r\n+2.5\r\n*2\r\n:1700000350000\r\n+3.5\r\n*2\r\n:1700000360000\r\n+4.5\r\n*2\r\n:1700000370000\r\n+5.5\r\n*2\r\n:1700000380000\r\n+6.5\r\n*2\r\n:1700000390000\r\n+0.5\r\n*2\r\n:1700000400000\r\n+1.5\r\n*2\r\n:1700000410000\r\n+2.5\r\n*2\r\n:1700000420000\r\n+3.5\r\n*2\r\n:1700000430000\r\n+4.5\r\n*2\r\n:1700000440000\r\n+5.5\r\n*2\r\n:1700000450000\r\n+6.5\r\n*2\r\n:1700000460000\r\n+0.5\r\n*2\r\n:1700000470000\r\n+1.5\r\n*2\r\n:1700000480000\r\n+2.5\r\n*2\r\n:1700000490000\r\n+3.5\r\n*2\r\n:1700000500000\r\n+4.5\r\n*2\r\n:1700000510000\r\n+5.5\r\n*2\r\n:1700000520000\r\n+6.5\r\n*2\r\n:1700000530000\r\n+0.5\r\n*2\r\n:1700000540000\r\n+1.5\r\n*2\r\n:1700000550000\r\n+2.5\r\n*2\r\n:1700000560000\r\n+3.5\r\n*2\r\n:1700000570000\r\n+4.5\r\n*2\r\n:1700000580000\r\n+5.5\r\n*2\r\n:1700000590000\r\n+6.5\r\n*2\r\n:1700000600000\r\n+0.5\r\n*2\r\n:1700000610000\r\n+1.5\r\n*2\r\n:1700000620000\r\n+2.5\r\n*2\r\n:1700000630000\r\n+3.5\r\n*2\r\n:1700000640000\r\n+4.5\r\n*2\r\n:1700000650000\r\n+5.5\r\n*2\r\n:1700000660000\r\n+6.5\r\n*2\r\n:1700000670000\r\n+0.5\r\n*2\r\n:1700000680000\r\n+1.5\r\n*2\r\n:1700000690000\r\n+2.5\r\n*2\r\n:1700000700000\r\n+3.5\r\n*2\r\n:1700000710000\r\n+4.5\r\n*2\r\n:1700000720000\r\n+5.5\r\n*2\r\n:1700000730000\r\n+6.5\r\n*2\r\n:1700000740000\r\n+0.5\r\n*2\r\n:1700000750000\r\n+1.5\r\n*2\r\n:1700000760000\r\n+2.5\r\n*2\r\n:1700000770000\r\n+3.5\r\n*2\r\n:1700000780000\r\n+4.5\r\n*2\r\n:1700000790000\r\n+5.5\r\n*2\r\n:1700000800000\r\n+6.5\r\n*2\r\n:1700000810000\r\n+0.5\r\n*2\r\n:1700000820000\r\n+1.5\r\n*2\r\n:1700000830000\r\n+2.5\r\n*2\r\n:1700000840000\r\n+3.5\r\n*2\r\n:1700000850000\r\n+4.5\r\n*2\r\n:1700000860000\r\n+5.5\r\n*2\r\n:1700000870000\r\n+6.5\r\n*2\r\n:1700000880000\r\n+0.5\r\n*2\r\n:1700000890000\r\n+1.5\r\n*2\r\n:1700000900000\r\n+2.5\r\n*2\r\n:1700000910000\r\n+3.5\r\n*2\r\n:1700000920000\r\n+4.5\r\n*2\r\n:1700000930000\r\n+5.5\r\n*2\r\n:1700000940000\r\n+6.5\r\n*2\r\n:1700000950000\r\n+0.5\r\n*2\r\n:1700000960000\r\n+1.5\r\n*2\r\n:1700000970000\r\n+2.5\r\n*2\r\n:1700000980000\r\n+3.5\r\n*2\r\n:1700000990000\r\n+4.5\r\n*2\r\n:1700001000000\r\n+5.5\r\n*2\r\n:1700001010000\r\n+6.5\r\n*2\r\n:1700001020000\r\n+0.5\r\n*2\r\n:1700001030000\r\n+1.5\r\n*2\r\n:1700001040000\r\n+2.5\r\n*2\r\n:1700001050000\r\n+3.5\r\n*2\r\n:1700001060000\r\n+4.5\r\n*2\r\n:1700001070000\r\n+5.5\r\n*2\r\n:1700001080000\r\n+6.5\r\n*2\r\n:1700001090000\r\n+0.5\r\n*2\r\n:1700001100000\r\n+1.5\r\n*2\r\n:1700001110000\r\n+2.5\r\n*2\r\n:1700001120000\r\n+3.5\r\n*2\r\n:1700001130000\r\n+4.5\r\n*2\r\n:1700001140000\r\n+5.5\r\n*2\r\n:1700001150000\r\n+6.5\r\n*2\r\n:1700001160000\r\n+0.5\r\n*2\r\n:1700001170000\r\n+1.5\r\n*2\r\n:1700001180000\r\n+2.5\r\n*2\r\n:1700001190000\r\n+3.5\r\n*2\r\n:1700001200000\r\n+4.5\r\n*2\r\n:1700001210000\r\n+5.5\r\n*2\r\n:1700001220000\r\n+6.5\r\n*2\r\n:1700001230000\r\n+0.5\r\n",
+    "command": [
+      "TS.MRANGE",
+      "1700000040000",
+      "1700003640000",
+      "WITHLABELS",
+      "FILTER",
+      "host=a"
+    ]
+  }
+]

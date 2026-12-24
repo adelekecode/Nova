@@ -69,16 +69,28 @@ without waiting.
 
 Every algorithm for this assumes something. This one assumes:
 
-- **Clocks run at about the same speed.** Each server measures time with a clock that can't be set (`CLOCK_MONOTONIC`),
-  and never compares its time with another server's. A lease of 4 seconds and a wait of 5 tolerate clocks that run up
-  to 20% apart. Real ones differ by far less than 0.1%.
+- **Clocks run at about the same speed.** Each server measures time with a clock that can't be set and goes on while
+  the system is suspended (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS), and never compares its time with
+  another server's. A lease of 4 seconds and a wait of 5 tolerate clocks that run up to 20% apart. Real ones differ by
+  far less than 0.1%. The usual clock of a program, the one behind Rust's `Instant`, stands still while the system
+  sleeps, on both: a primary that woke up would still trust a lease that ended meanwhile.
 - **A server that answers doesn't lie.** Voters log in with the right `replicate`, as in RFC 0021. Whoever has it can
   read everything and stop a primary already.
 - **The voters' files survive a restart.** A voter that lost its disk must join as a new voter, see
   [changing the voters](#changing-the-voters).
 
 If the first assumption fails, for example in a virtual machine that is frozen and moved without its clock noticing,
-two servers can accept writes for a short time. The terms of RFC 0021 still make sure that nothing is dropped silently:
+two servers can accept writes for a short time. **A machine that its host pauses may not notice by any clock:** what the
+guest's clocks show after a pause depends on the hypervisor, and a write that the primary checked against its lease just
+before the pause is confirmed after it. Nova can't rule that out, so failover on virtual machines that may be paused
+relies on the next part.
+
+A voter runs every 50 ms. If its clock moved on by more than 2 seconds since it last ran, it votes for nobody for a
+lease and the extra second, as after a start, since a promise that it gave may have been measured across the gap. With
+a clock that counts a suspend, that only matters for a clock that misbehaves. Redis Sentinel does the same with its
+TILT mode, which stops acting for 30 seconds after its timer ran more than 2 seconds late or the time went back. A
+primary needs nothing of the kind: its lease counts by the same clock, so a jump only makes it end sooner, and it
+confirms nothing until a majority confirms a lease again. The terms of RFC 0021 still make sure that nothing is dropped silently:
 the old primary's last writes end up in its `replaced/<term>-<time>.changes` file.
 
 ## Setting it up
@@ -233,8 +245,9 @@ set where the data is, on the replica, and a witness needs no setting for it.
   without the changes that it lacks, unless it knows itself: these stay in the old primary's log, as after any
   takeover, which helps only if its disk survived. Once the restarted voter hears from a primary again, it judges
   again.
-- Time counts by a clock that can't be set. On a server that was suspended, such as a paused virtual machine, it may
-  not have run meanwhile, so that server counts too little time since its last contact, as with the lease.
+- Time counts by a clock that can't be set and goes on while the system is suspended. On a virtual machine that its
+  host paused, it may not have run meanwhile, so that server counts too little time since its last contact, as with the
+  lease.
 
 `REPLICA PROMOTE` without `FORCE` says which voters refused the replica, and why. For `OLD_DATA` it says that `FORCE`
 takes over without the changes that the replica lacks. They stay in the old primary's log, which helps only if its disk
@@ -396,6 +409,7 @@ be refused only when no such safe subset exists.
 | `nova_failover_lease_seconds` | On the primary, how long its lease lasts still. 0 means that it refuses writes |
 | `nova_failover_voters_reachable` | How many voters answered in the last 4 s, this one included |
 | `nova_failovers_total` | Elections that this server won |
+| `nova_failover_messages_dropped_total` | Messages for other voters that were dropped, since their connection was too slow. A primary that gave up its lease repeats its `RELEASE` with every beat, so one lost message doesn't hold up a planned promotion |
 | `nova_failing{task="failover"}` | No majority, or no replica that may take over. `/status` says why |
 
 `/ready?role=primary` answers 200 only on the primary with a lease, so a load balancer for writes can follow it. The

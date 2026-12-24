@@ -1,4 +1,5 @@
-import type { Table } from "./read.ts";
+import { fileNameOf, labelOfColumn } from "../data/sheet.ts";
+import { placeOf, type Table } from "./read.ts";
 
 // What the columns of a file mean. The first guess is made here, and the person who imports the file can change it.
 
@@ -11,6 +12,8 @@ export type Plan = {
   columns: Column[];
   form: TimeForm;
   isUtc: boolean;
+  /** The file was exported from here, so its texts are taken exactly. */
+  isExport?: boolean;
 };
 
 export const FORMS: [TimeForm, string][] = [
@@ -181,18 +184,47 @@ export const metricName = (text: string) =>
     .replace(/[^a-z0-9_.:-]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 120);
+/** A name for a label that needs no quotes in a command. Any other can be typed instead. */
 export const labelName = (text: string) =>
   metricName(text)
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^(?=\d)/, "_")
+    .replace(/[^a-z0-9_.]+/g, "_")
+    .replace(/[_.]+$/, "")
+    .replace(/^(?=[\d.])/, "_")
     .slice(0, 60);
 
-/** The part of a file's name that says what is in it. */
-const subjectOf = (file: string) =>
-  metricName(file.replace(/\.[a-z]{2,5}$/i, "")) || "imported";
+/** Names that are in the database already. */
+export type Known = { metrics: string[]; labels: string[] };
+
+/** Without its ending, and without what a browser adds to the second file with the same name. */
+const stemOf = (file: string) =>
+  file.replace(/\.[a-z]{2,5}$/i, "").replace(/ \(\d+\)$/, "");
+
+/** The metric that a file is about, as far as its name says it. */
+function subjectOf(file: string, metrics: string[], isExport: boolean) {
+  const stem = stemOf(file);
+  const same = metrics.filter((name) => fileNameOf(name) === stem);
+  if (metrics.includes(stem)) return stem;
+  if (same.length === 1) return same[0]!;
+  if (isExport && /^[A-Za-z0-9_.:-]+$/.test(stem)) return stem;
+  return metricName(stem) || "imported";
+}
+
+/** Whether these are the columns of points that somebody exported from here. */
+const isOurs = (heads: string[], times: string[]) =>
+  heads.at(-1) === "value" &&
+  (heads[0] === "time (UTC)" ||
+    (heads[0] === "time" &&
+      times.length > 0 &&
+      times.every((text) =>
+        /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(text),
+      )));
 
 /** Makes sense of a table without asking. */
-export function guess(table: Table, file: string): Plan {
+export function guess(
+  table: Table,
+  file: string,
+  known: Known = { metrics: [], labels: [] },
+): Plan {
   const { rows } = table;
   const width = rows
     .slice(0, 200)
@@ -218,13 +250,15 @@ export function guess(table: Table, file: string): Plan {
     hasNames ? (rows[0]![column] ?? "") : "",
   );
 
+  // Such a file says itself what each column is, and every label keeps its name.
+  const isExport = isOurs(heads, cells[0] ?? []);
   const forms = cells.map(formOf);
   const named = forms.findIndex(
     (form, column) =>
       form &&
       /time|date|^ts$|^at$|zeit|datum|fecha|heure/i.test(heads[column]!),
   );
-  const time = named >= 0 ? named : forms.findIndex(Boolean);
+  const time = isExport ? 0 : named >= 0 ? named : forms.findIndex(Boolean);
   const onlyDays =
     time >= 0 &&
     cells[time]!.every((text) => !text.includes(":")) &&
@@ -243,7 +277,18 @@ export function guess(table: Table, file: string): Plan {
       (Boolean(table.hasDecimalComma) ||
         !withComma.every((text) => /^[+-]?\d{1,3}(,\d{3})+$/.test(text)));
     const part = { name: metricName(head) || `column_${column + 1}`, hasComma };
-    if (column === time || column === clock) return { ...part, role: "time" };
+    if (column === time || (column === clock && !isExport))
+      return { ...part, role: "time" };
+    if (isExport && column === width - 1) return { ...part, role: "value" };
+    const whole = table.spaced?.get(placeOf(0, column)) ?? head;
+    if (isExport)
+      return column === 1 && head === "metric"
+        ? { ...part, role: "metric" }
+        : {
+            ...part,
+            role: "label",
+            name: known.labels.includes(whole) ? whole : labelOfColumn(whole),
+          };
     if (!texts.length) return { ...part, role: "none" };
     const kinds = new Set(texts).size,
       isFew = kinds <= 50 && kinds <= Math.max(texts.length * 0.5, 1);
@@ -260,7 +305,9 @@ export function guess(table: Table, file: string): Plan {
       return { ...part, role: "metric" };
     return {
       ...part,
-      name: labelName(head) || `column_${column + 1}`,
+      name: known.labels.includes(head)
+        ? head
+        : labelName(head) || `column_${column + 1}`,
       role: isFew && !forms[column] ? "label" : "none",
     };
   });
@@ -273,10 +320,16 @@ export function guess(table: Table, file: string): Plan {
         values[0]!.name,
       ))
   )
-    values[0]!.name = subjectOf(file);
+    values[0]!.name = subjectOf(file, known.metrics, isExport);
   // Such as "time (UTC)", which is also how Excel files from here say it.
   const isUtc = /(^|[^a-z])(utc|gmt)([^a-z]|$)/i.test(heads[time] ?? "");
-  return { hasNames, columns, form: forms[time] ?? "year", isUtc };
+  return {
+    hasNames,
+    columns,
+    form: forms[time] ?? "year",
+    isUtc,
+    ...(isExport && { isExport }),
+  };
 }
 
 /** Why this can't be imported yet, for the person who has to change it. */
@@ -292,20 +345,17 @@ export function missingIn({ columns }: Plan): string | undefined {
     return "With a column for the metric, only one column can have the values.";
   const wrong =
     !of("metric").length &&
-    values.find(({ name }) => !/^[A-Za-z0-9_.:-]{1,255}$/.test(name));
+    values.find(({ name }) => !/^[A-Za-z0-9_.:-]+$/.test(name));
   if (wrong)
     return `"${wrong.name}" can't be the name of a metric. Use letters, digits, and _ - . :`;
   if (new Set(values.map(({ name }) => name)).size < values.length)
     return "Two columns have the same metric, so one would replace the other. Give them different names.";
-  const odd = labels.find(
-    ({ name }) =>
-      !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name) || name === "__name__",
-  );
-  if (odd)
-    return `"${odd.name}" can't be the name of a label. Use letters, digits, and _`;
+  if (labels.some(({ name }) => !name)) return "Give every label a name.";
+  if (labels.some(({ name }) => name === "__name__"))
+    return '"__name__" can\'t be the name of a label, because it stands for the metric.';
   if (new Set(labels.map(({ name }) => name)).size < labels.length)
     return "Two labels have the same name. Give them different names.";
-  if (labels.length > 32) return "A series can have at most 32 labels.";
+  if (labels.length > 256) return "A series can have at most 256 labels.";
   return undefined;
 }
 
@@ -325,9 +375,18 @@ type Found = {
 
 const encoder = new TextEncoder();
 const bytesOf = (text: string) => encoder.encode(text).length;
-const isLabel = (text: string) =>
-  (text.length < 64 || bytesOf(text) <= 255) &&
-  !/[\u0000-\u001f\u007f-\u009f]/.test(text);
+/** The most bytes that the metric and all labels of a series can have together. Each label counts two more. */
+const MAX_SERIES_BYTES = 12_288;
+const isTooLong = (metric: string, labels: [string, string][]) => {
+  const texts = [metric, ...labels.flat()];
+  const letters = texts.reduce((sum, text) => sum + text.length, 0);
+  const room = MAX_SERIES_BYTES - 2 * labels.length;
+  // A letter has at most three bytes here, so most rows don't need a closer look.
+  return (
+    letters * 3 > room &&
+    texts.reduce((sum, text) => sum + bytesOf(text), 0) > room
+  );
+};
 
 /** Every point of the table, one after the other, and what can't be one. */
 export function* pointsOf(
@@ -354,25 +413,30 @@ export function* pointsOf(
       yield { row, problem: "time", text: written };
       continue;
     }
-    const own: Record<string, string> = {};
-    let bad: string | undefined;
-    for (const column of labels) {
-      const text = cells[column];
-      if (!text) continue;
-      if (isLabel(text)) own[plan.columns[column]!.name] = text;
-      else bad = text;
-    }
-    if (bad) {
-      yield { row, problem: "label", text: bad };
-      continue;
-    }
+    const pairs = labels.flatMap((column): [string, string][] => {
+      const whole = plan.isExport && table.spaced?.get(placeOf(row, column));
+      const text = whole || cells[column];
+      return text ? [[plan.columns[column]!.name, text]] : [];
+    });
+    const own = Object.fromEntries(pairs);
     const metric = metrics.length ? (cells[metrics[0]!] ?? "") : undefined;
     const said =
-      metric === undefined || /^[A-Za-z0-9_.:-]{1,255}$/.test(metric)
+      metric === undefined || /^[A-Za-z0-9_.:-]+$/.test(metric)
         ? metric
         : metricName(metric);
     if (said === "") {
       yield { row, problem: "metric", text: metric };
+      continue;
+    }
+    // With several columns of values, the one with the longest name decides for the row.
+    const longest = values.reduce((most, column) => {
+      const { name } = plan.columns[column]!;
+      return name.length > most.length ? name : most;
+    }, "");
+    if (isTooLong(said ?? longest, pairs)) {
+      const texts = pairs.map(([, text]) => text);
+      const text = texts.reduce((a, b) => (b.length > a.length ? b : a), "");
+      yield { row, problem: "label", text: text || said };
       continue;
     }
     for (const column of values) {

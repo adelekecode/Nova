@@ -43,7 +43,7 @@ const COMMANDS: [(&str, Option<Right>); 23] = [
 ];
 
 /// Those that only clients of Redis have.
-const REDIS_COMMANDS: [(&str, Option<Right>); 15] = [
+const REDIS_COMMANDS: [(&str, Option<Right>); 18] = [
     ("ECHO x", None),
     ("SELECT 0", None),
     ("CLIENT ID", None),
@@ -53,12 +53,18 @@ const REDIS_COMMANDS: [(&str, Option<Right>); 15] = [
     ("TS.MGET FILTER a=b", Some(Right::Read)),
     ("TS.RANGE mem - +", Some(Right::Read)),
     ("TS.MRANGE - + FILTER a=b", Some(Right::Read)),
+    ("TS.INFO mem", Some(Right::Read)),
     ("INFO server", Some(Right::Read)),
     ("TS.ADD mem 1 2", Some(Right::Write)),
     ("TS.MADD mem 1 2", Some(Right::Write)),
     ("TS.CREATE mem", Some(Right::Write)),
     ("TS.CREATE disk RETENTION 1000", Some(Right::Write)),
     ("TS.ADD disk 1 2 RETENTION 1000", Some(Right::Write)),
+    (
+        "TS.CREATERULE mem disk AGGREGATION avg 1000",
+        Some(Right::Admin),
+    ),
+    ("TS.DELETERULE mem disk", Some(Right::Admin)),
 ];
 
 struct Server {
@@ -268,7 +274,7 @@ async fn rights_belong_to_the_last_login() {
     let mut redis = server.connect().await;
     let hello = format!("HELLO 2 AUTH reader {}", password_of("reader"));
     redis.send(&resp(&hello)).await;
-    assert_eq!(redis.line().await, "*14");
+    assert_eq!(redis.line().await, "*18");
     let mut redis = server.connect().await;
     let login = resp(&format!("AUTH reader {}", password_of("reader")));
     let requests = login + &resp("RESET") + &resp("TS.GET cpu");

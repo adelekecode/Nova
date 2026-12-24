@@ -12,6 +12,8 @@ import {
 } from "../lib/api.ts";
 import { ago, bytes, count, plural } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
+import { joinSelector } from "../lib/selector.ts";
+import { say } from "../lib/say.ts";
 import { newKeys, useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -230,11 +232,12 @@ function State({
             , {stopped > 1 && "last "}
             <Link
               to={`explore?metric=${encodeURIComponent(first.metric)}`}
-              className="font-mono text-[0.86em] text-ink underline decoration-line-strong underline-offset-4 hover:decoration-ink"
+              className="font-mono text-[0.86em] wrap-anywhere text-ink underline decoration-line-strong underline-offset-4 hover:decoration-ink"
             >
-              {first.metric}
-              {first.labels.length > 0 &&
-                `{${first.labels.map(([name, value]) => `${name}="${value}"`).join(",")}}`}
+              {joinSelector(
+                first.metric,
+                first.labels.map(([name, value]) => ({ name, value })),
+              )}
             </Link>{" "}
             {ago(first.since)}.
           </>
@@ -362,8 +365,8 @@ function Room({
         )}
         <ul className="mt-2 grid gap-1.5 text-[13px]">
           {used.slice(0, 3).map((key) => (
-            <li key={key.id} className="flex justify-between gap-4">
-              <span className="truncate">{key.name}</span>
+            <li key={key.id} className="flex min-w-0 justify-between gap-4">
+              <span className="min-w-0 truncate">{key.name}</span>
               <span className="whitespace-nowrap text-muted">
                 {key.last_used_at
                   ? `used ${ago(key.last_used_at)}`
@@ -404,6 +407,7 @@ function Empty() {
     setError(undefined);
     try {
       await call("POST", `/databases/${database.id}/sample`);
+      say("It is being filled. The page changes by itself.");
     } catch (error) {
       setError(error);
       setBusy(false);

@@ -1,0 +1,53 @@
+# Leads to the primary.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nova.name" . }}
+  labels:
+    {{- include "nova.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "nova.selector" . | nindent 4 }}
+    statefulset.kubernetes.io/pod-name: {{ include "nova.writeTo" . }}
+  ports:
+    {{- include "nova.ports" . | nindent 4 }}
+---
+# Gives each pod a name, by which replicas find their primary, also before it is ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nova.name" . }}-pods
+  labels:
+    {{- include "nova.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "nova.selector" . | nindent 4 }}
+  ports:
+    {{- include "nova.ports" . | nindent 4 }}
+{{- if gt (int .Values.replicas) 0 }}
+---
+# Leads to every server that is ready, the primary included, so reads also work while no replica is.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nova.name" . }}-read
+  labels:
+    {{- include "nova.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "nova.selector" . | nindent 4 }}
+  ports:
+    {{- include "nova.ports" . | nindent 4 }}
+{{- end }}

@@ -60,7 +60,8 @@ timestamp  value
 
 That is the average of both hosts over the whole time. `QUERY` can also filter by regular expression, give one value for each minute, and
 compute `MIN`, `MAX`, `SUM`, `COUNT`, and `RATE`. [COMMANDS.md](docs/COMMANDS.md) describes every command, and
-[OPERATIONS.md](docs/OPERATIONS.md) how to configure, monitor, and repair a server. The
+[OPERATIONS.md](docs/OPERATIONS.md) how to configure, monitor, and repair a server.
+[What stays the same](docs/COMPATIBILITY.md) says what you can rely on when Nova is updated. The
 [guides](docs/guides/README.md) go through one task each, step by step, such as installing Nova or making room on a full
 disk. The [examples](examples/README.md) are complete programs in Python and Rust.
 
@@ -99,7 +100,7 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Deleting** | [A point, a time range, or whole series](docs/COMMANDS.md#deleting-points), for good and also on a full disk |
 | **Clients** | The usual [Redis clients](docs/REDIS.md), with guides for [Python, TypeScript, Go, and Java](clients/README.md), packages for [Node.js](clients/typescript/package/README.md) and [Python](clients/python/package/README.md), and a [library for Rust](crates/client/README.md) |
 | **HTTP** | [Write and query](docs/HTTP.md) with lines or JSON, from anything that can send a web request. Off by default |
-| **Prometheus** | Keeps what [Prometheus](docs/PROMETHEUS.md) sends for as long as you like |
+| **Prometheus and Grafana** | Keeps what [Prometheus](docs/PROMETHEUS.md) sends for as long as you like, and answers [queries in PromQL](docs/PROMQL.md), with [dashboards for Grafana](deploy/grafana/README.md) |
 | **Command line** | [`nova-cli`](docs/COMMANDS.md#command-line-client) completes commands, imports and exports files, and draws charts and live views |
 | **Rollups** | [Values per minute or hour](docs/COMMANDS.md#rollups) that Nova keeps up to date by itself, and keeps longer than the points |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
@@ -112,15 +113,8 @@ The data is in a volume, so it is still there after `docker compose down` and th
 
 ## What comes next
 
-1. **A first release,** so that Nova can be installed in one step, without building it. Everything for it is ready
-   except the decision on its version and date.
-2. **Longer names and labels,** which have to come before that release. Later, builds that people use would take
-   the new data for damaged.
-3. **Dashboards in Grafana that are ready to use.** Grafana's Prometheus data source can already
-   [show Nova's data](docs/PROMQL.md#using-it).
-4. **Protocol versions and upgrades,** so that clients and stored data keep working from one version to the next.
-
-The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
+**Protocol versions and upgrades,** so that clients and stored data keep working from one version to the next, are being
+finished now. The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 
 ## How fast is it?
 

@@ -2,8 +2,9 @@
 
 use nova_compression::{
     CodecError, MAX_BLOCK_BYTES, MAX_COLUMN_POINTS, MAX_STRINGS, TimestampCodec, ValueCodec,
-    compress_block, decode_strings, decode_timestamps, decode_timestamps_into, decode_values,
-    decode_values_into, decompress_block, encode_strings,
+    compress_block, decode_strings, decode_timestamp_runs, decode_timestamps,
+    decode_timestamps_into, decode_value_runs, decode_values, decode_values_into, decompress_block,
+    encode_strings,
 };
 use proptest::{collection::vec, prelude::*};
 
@@ -86,6 +87,33 @@ proptest! {
         }
         if let Ok(strings) = decode_strings(&encoded, count) {
             prop_assert_eq!(strings.len(), count);
+        }
+        // Runs agree with the decoder about what the bytes hold, also when they are damaged.
+        let mut runs = Vec::new();
+        match decode_timestamp_runs(&encoded, count, &mut runs) {
+            Ok(true) => {
+                prop_assert_eq!(runs.iter().map(|run| run.2).sum::<usize>(), count);
+                let timestamps = decode_timestamps(&encoded, count).unwrap();
+                let first = runs.first().map(|run| run.0);
+                prop_assert_eq!(first, timestamps.first().copied());
+            }
+            Ok(false) => prop_assert!(runs.is_empty()),
+            Err(error) => {
+                prop_assert!(runs.is_empty());
+                prop_assert_eq!(Err(error), decode_timestamps(&encoded, count).map(|_| ()));
+            }
+        }
+        let mut runs = Vec::new();
+        match decode_value_runs(&encoded, count, &mut runs) {
+            Ok(true) => {
+                prop_assert_eq!(runs.iter().map(|run| run.1).sum::<usize>(), count);
+                prop_assert!(decode_values(&encoded, count).is_ok());
+            }
+            Ok(false) => prop_assert!(runs.is_empty()),
+            Err(error) => {
+                prop_assert!(runs.is_empty());
+                prop_assert_eq!(Err(error), decode_values(&encoded, count).map(|_| ()));
+            }
         }
         if let Ok(block) = decompress_block(&encoded) {
             prop_assert!(block.len() <= MAX_BLOCK_BYTES);

@@ -1,15 +1,12 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { API_URL, type Answer, type Question, type Series } from "../lib/api.ts";
+import { bodyOf, requestSnippets } from "../lib/requests.ts";
 import { newKeys } from "../lib/session.tsx";
 import { Button, LinkButton } from "../ui/basics.tsx";
-import { requestSnippets, Snippets } from "../ui/code.tsx";
+import { Snippets } from "../ui/code.tsx";
 import { ExportMenu } from "../data/export.tsx";
 import { sheetOfSeries } from "../data/sheet.ts";
 import { CommandLine, inOrder } from "./result.tsx";
-
-/** A question with each part on a line of its own, as somebody would write it. */
-const bodyOf = (question: Question) =>
-  `{\n${Object.entries(question).map(([name, value]) => `  "${name}": ${JSON.stringify(value).replaceAll('":', '": ').replaceAll(',"', ', "').replaceAll("},{", "}, {")}`).join(",\n")}\n}`;
 
 type Props = { database: string; answer: Answer; question: Question; series: Series[]; children?: ReactNode };
 

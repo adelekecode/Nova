@@ -6,7 +6,7 @@ mod prometheus;
 
 use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
-use nova_engine::{Durability, Engine, EngineOptions};
+use nova_engine::{Description, Durability, Engine, EngineOptions, RollupFunctions};
 use nova_server::{
     Access, Addresses, HttpAddress, Monitor, Password, Right, ServerLimits, Users, describe_user,
     serve,
@@ -287,6 +287,32 @@ async fn writes_points_and_finds_them() {
     assert_eq!(&answer[..read], b"POINTS 1 1000 0.30000000000000004\n");
 }
 
+/// Only Nova writes the destination of a rule from `TS.CREATERULE`, also over HTTP.
+#[tokio::test]
+async fn writes_to_the_destination_of_a_rule_are_refused() {
+    let server = Server::start().await;
+    let (source, destination): (SeriesKey, SeriesKey) =
+        ("cpu".parse().unwrap(), "cpu_min".parse().unwrap());
+    let engine = &server.engine;
+    for key in [&source, &destination] {
+        engine
+            .create_series(key.clone(), Description::default())
+            .unwrap();
+    }
+    engine
+        .create_rule(&source, &destination, RollupFunctions::MIN, 60_000)
+        .unwrap();
+    let answer = server.write("cpu_min 5000 1\n").await;
+    assert_eq!(
+        (answer.status, answer.code()),
+        (422, "ROLLUP_OUTPUT".to_owned()),
+        "{answer:?}"
+    );
+    assert_eq!(server.write("cpu 5000 1\n").await.status, 200);
+    let found = server.query("cpu_min 0 10000").await;
+    assert_eq!(found.json(), json!({"series": []}));
+}
+
 #[tokio::test]
 async fn a_body_can_be_larger_than_a_record() {
     let server = Server::start().await;
@@ -391,10 +417,16 @@ async fn malformed_queries_are_refused() {
         ("cpu 0 1 MEDIAN", "INVALID_OPERATION"),
         ("cpu{a=~\"(\"} 0 1", "INVALID_REGEX"),
         ("cpu 0 1 LAST 0", "INVALID_LAST"),
+        // A name of a label that isn't plain is written in quotes.
+        ("cpu{!my-host} 0 1", "INVALID_MATCHER"),
     ] {
         let answer = client.post("/v1/query", "", text).await;
         assert_eq!((answer.status, &*answer.code()), (400, code), "{text}");
     }
+    let quoted = client
+        .get("/v1/query?q=cpu%7B!%22my-host%22%7D+0+1", "")
+        .await;
+    assert_eq!((quoted.status, quoted.json()), (200, json!({"series": []})));
     for path in [
         "/v1/query",
         "/v1/query?q=cpu+0+1&step=5",

@@ -1,0 +1,10 @@
+apiVersion: v2
+name: nova
+description: Nova, a time-series database, as one server or as a primary with replicas
+type: application
+# The version of this chart. That of Nova is image.tag in values.yaml.
+version: 0.1.0
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/adelekecode/Nova
+sources:
+  - https://github.com/adelekecode/Nova

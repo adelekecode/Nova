@@ -7,8 +7,8 @@ use std::{
 };
 
 use nova_protocol::{
-    parse_backup_status, parse_list, parse_result, parse_retention_list, parse_top_answer,
-    write_name,
+    AuditEntry, parse_audit, parse_backup_status, parse_list, parse_result, parse_retention_list,
+    parse_top_answer, write_name,
 };
 use nova_query::Incomplete;
 use nova_types::Point;
@@ -183,7 +183,10 @@ pub fn format_response(response: &str, output: OutputMode) -> String {
     if let Ok(names) = parse_top_answer(response) {
         return format_top(&names, output.color);
     }
-    if let Some(rest) = ["INFO ", "EXPLAIN ", "MEMORY "]
+    if let Ok(entries) = parse_audit(response) {
+        return format_audit(&entries, output.color);
+    }
+    if let Some(rest) = ["HELLO ", "INFO ", "EXPLAIN ", "MEMORY "]
         .iter()
         .find_map(|name| response.strip_prefix(name))
     {
@@ -261,6 +264,43 @@ fn format_series(response: &str, color: bool) -> Option<String> {
         ));
     }
     Some(output)
+}
+
+/// Formats the record of administrative commands, with the command last, since it can be long.
+fn format_audit(entries: &[AuditEntry], color: bool) -> String {
+    let total = colorize(color, "90", &format!("({} entries)", entries.len()));
+    if entries.is_empty() {
+        return total;
+    }
+    let mut rows = vec![["time", "user", "address", "result", "command"].map(str::to_owned)];
+    rows.extend(entries.iter().map(|entry| {
+        let address = entry.address.map(|address| address.to_string());
+        let command = match entry.count {
+            1 => entry.command.clone(),
+            count => format!("{} ({count} times)", entry.command),
+        };
+        [
+            format_time(entry.timestamp),
+            entry.user.clone().unwrap_or_else(|| "-".to_owned()),
+            address.unwrap_or_else(|| "-".to_owned()),
+            entry.result.clone(),
+            command,
+        ]
+    }));
+    let mut widths = [0; 4];
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = cell.chars().count().max(*width);
+        }
+    }
+    let mut output = String::new();
+    for row in &rows {
+        for (cell, width) in row.iter().zip(widths) {
+            let _ = write!(output, "{cell:<width$}  ");
+        }
+        let _ = writeln!(output, "{}", row[4]);
+    }
+    output + &total
 }
 
 /// Returns how many characters a timestamp takes, without writing it.
@@ -454,6 +494,27 @@ mod tests {
         ] {
             assert_eq!(format_response(response, plain_output()), expected);
         }
+    }
+
+    #[test]
+    fn shows_the_record_of_commands_in_columns() {
+        let response = "AUDIT 2 9 0 - - OK 1 \"REPLICA PROMOTE\" \
+            8 60000 ops 192.0.2.7 READ_ONLY 3 \"DELETE cpu{host=\\\"a b\\\"} ALL\"";
+        let shown = format_response(response, plain_output());
+        let mut lines = shown.lines();
+        let mut next = || lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
+        assert_eq!(next(), ["time", "user", "address", "result", "command"]);
+        assert!(next().ends_with(&["-", "-", "OK", "REPLICA", "PROMOTE"]));
+        let refused = "ops 192.0.2.7 READ_ONLY DELETE cpu{host=\"a b\"} ALL (3 times)";
+        assert!(next().join(" ").ends_with(refused), "{shown}");
+        assert_eq!(next(), ["(2", "entries)"]);
+        // The commands begin below their title.
+        let column = |text| shown.lines().find_map(|line| line.find(text));
+        assert_eq!(column("REPLICA PROMOTE"), column("command"));
+        assert_eq!(column("DELETE"), column("command"));
+
+        assert_eq!(format_response("AUDIT 0", plain_output()), "(0 entries)");
+        assert_eq!(format_response("AUDIT 1 9", plain_output()), "AUDIT 1 9");
     }
 
     #[test]

@@ -4,7 +4,6 @@ mod backup;
 mod checkpoint;
 mod commands;
 mod copies;
-mod counting;
 mod deletions;
 mod descriptions;
 #[cfg(test)]
@@ -16,11 +15,15 @@ mod files;
 mod gaps;
 mod latest;
 mod logs;
+#[cfg(test)]
+mod lost_tests;
 mod memory;
 mod merge_policy;
 mod metrics;
+mod migrate;
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod power_loss;
+mod previews;
 mod recovery;
 mod removal_policy;
 mod replication;
@@ -52,6 +55,7 @@ pub use backup::{
     BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
 };
 use checkpoint::{Checkpointer, Signals, Stage};
+pub use commands::NEWEST_COMMAND;
 use commands::{Command, Record};
 pub use copies::{
     COPIES_DIRECTORY_NAME, CopyFile, INSTALLING_DIRECTORY_NAME,
@@ -67,19 +71,26 @@ pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
 use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
+pub use files::Bytes;
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
+pub use merge_policy::MergePreview;
 use metrics::Failures;
 pub use metrics::{DamagedLog, EngineMetrics, EngineStatus};
+pub use migrate::{MigrationPlan, MigrationStep, SegmentFormat, migrate, plan_migration};
 use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
-use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
+use nova_query::{
+    Cancellation, Execution, Incomplete, Limits, Query, QueryError, QueryResult, Selection,
+    SystemClock, TimeRange,
+};
+pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
     Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment,
     LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment,
-    SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup,
+    SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup, needs,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
@@ -89,16 +100,19 @@ use nova_storage::{
 use nova_types::{
     InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
 };
+pub use previews::{Preview, PreviewError};
 pub use replication::{ChangeCursor, ChangeLine, ReplicationOptions, describe_change};
 use replication::{Following, Replication};
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
 pub use restore::{
-    AppliedLimit, DamagedBackup, RestoreOptions, RestoreReport, StillExpired, restore,
+    AllowDamage, AppliedLimit, DamagedBackup, RestoreOptions, RestoreReport, StillExpired, restore,
 };
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
-pub use rollups::{MAX_ROLLUPS, Rollup, RollupFunctions, RollupStatus};
+pub use rollups::{
+    MAX_ROLLUPS, Rollup, RollupFunctions, RollupOutput, RollupStatus, SeriesRule, SeriesRules,
+};
 use rollups::{Roller, RollupSignals, Rollups};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
@@ -258,6 +272,9 @@ struct AfterUnfinished {
 /// Lets tests observe or fail the steps of a checkpoint.
 #[derive(Default)]
 struct Hook {
+    /// Replaces the time until a log gets a mark while no writes follow.
+    #[cfg(test)]
+    mark_period: Option<Duration>,
     #[cfg(test)]
     call: Option<Box<dyn Fn(Stage) -> std::io::Result<()> + Send + Sync>>,
     /// Replaces both clocks.
@@ -791,6 +808,13 @@ pub enum EngineError {
     /// Another engine already has the data directory open.
     #[error("data directory {} is already in use by another Nova instance", .0.display())]
     DataDirectoryLocked(PathBuf),
+    /// The note `NEEDS` says that a later version of Nova wrote files that this one can't read. Nothing was changed.
+    #[error("{0}")]
+    NeedsNewerVersion(nova_storage::needs::NeedsNewer),
+    /// `migrate` stopped before a step, because a file is damaged or there isn't enough space. The message says what to
+    /// do.
+    #[error("{0}")]
+    NotMigrated(String),
 }
 
 impl EngineError {
@@ -823,6 +847,8 @@ impl EngineError {
             Self::DeletionLimit => "DELETION_LIMIT",
             Self::InvalidDeletion => "INVALID_DELETION",
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
+            Self::NeedsNewerVersion(_) => "NEEDS_NEWER_VERSION",
+            Self::NotMigrated(_) => "NOT_MIGRATED",
             Self::MissingGaps(_) => "MISSING_GAPS",
             Self::MissingRules(_) => "MISSING_RULES",
             Self::MissingDescriptions(_) => "MISSING_DESCRIPTIONS",
@@ -941,6 +967,8 @@ impl Engine {
         let keep_logs = replication.map(|replication| replication.keep_log_bytes);
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
+        // Before the first file that this build writes.
+        needs::note(directory, needs::needed(directory)).map_err(WalError::from)?;
         let healed = heal_small_files(directory)?;
         let existing = required::check(directory)?;
         let gaps = GapBook::load(directory)?;
@@ -1075,11 +1103,9 @@ impl Engine {
     /// Stores several independent writes, and makes them durable as [`Durability`] says. Only
     /// [`Durability::Always`] synchronizes each on its own.
     ///
-    /// Returns one result for each write, in order, with the number of series that it created. Large ones count
-    /// several times, see [`counted`](Self::counted), and those that
-    /// [`create_series`](Self::create_series) had created before don't count. A write that would exceed a limit on series or
-    /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
-    /// order, and only after all of them are stored.
+    /// Returns one result for each write, in order, with the number of series that it created. A write that would
+    /// exceed a limit on series or memory is refused on its own, and the others go ahead. The accepted writes
+    /// become visible in order, and only after all of them are stored.
     ///
     /// A crash during the call can leave some of the writes stored, but each one is stored
     /// completely or not at all.
@@ -1136,7 +1162,7 @@ impl Engine {
         let is_output = {
             let rules = shared.rules.get();
             let mut series = writes.iter().flat_map(PreparedWrite::series);
-            series.any(|series| rules.rollups().with_output(&series.metric).is_some())
+            series.any(|series| rules.rollups().output_of(series).is_some())
         };
         if is_output {
             return Err(writes);
@@ -1210,8 +1236,8 @@ impl Engine {
         // Clients can't change the values of rollups.
         let rules = shared.rules.get();
         let refused = writes.iter().map(|write| {
-            let mut metrics = write.series().map(|series| &series.metric);
-            let output = metrics.find_map(|metric| rules.rollups().with_output(metric));
+            let mut series = write.series();
+            let output = series.find_map(|series| rules.rollups().output_of(series));
             output.map(|rule| EngineError::RollupOutput(rule.rollup.name.clone()))
         });
         let refused: Vec<_> = refused.collect();
@@ -1219,7 +1245,7 @@ impl Engine {
         let writes = writes.filter_map(|(write, refused)| refused.is_none().then_some(write));
         let writes: Vec<_> = writes.collect();
         let mut log = shared.lock_log();
-        let (stored, new_keys) = shared.store_writes(&mut log, writes, Origin::Client)?;
+        let stored = shared.store_writes(&mut log, writes, Origin::Client)?;
         drop(log);
         let mut stored = stored.into_iter();
         let results = refused.into_iter().map(|refused| match refused {
@@ -1228,22 +1254,12 @@ impl Engine {
                 .next()
                 .expect("one result for each write that was stored"),
         });
-        let mut results: Vec<_> = results.collect();
-        // Those that were described have been counted already.
-        let mut new_keys = new_keys.into_iter();
-        for created in results.iter_mut().flatten() {
-            let keys = new_keys.by_ref().take(*created).flatten();
-            *created = keys
-                .filter(|key| shared.descriptions.get(key).is_none())
-                .map(|key| self.counted(&key))
-                .sum();
-        }
-        Ok(results)
+        Ok(results.collect())
     }
 }
 
-/// How many series each write created, or why it was refused, and which they are.
-type Stored = (Vec<Result<usize, EngineError>>, Vec<Option<Arc<SeriesKey>>>);
+/// How many series each write created, or why it was refused.
+type Stored = Vec<Result<usize, EngineError>>;
 
 /// Who writes points.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1329,21 +1345,18 @@ impl Shared {
         let frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
             .collect();
-        let mut new_keys = Vec::new();
         if let Some(mut memory) = memory {
             if let Some(full) = refused {
                 memory.warn_of_refusal(full);
             }
             memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
-            let keys = created.iter().map(|id| memory.index.shared_key(*id));
-            new_keys.extend(keys);
         }
 
         let is_full = shared.store(log, &frames, accepted, created)?;
         if is_full {
             shared.replace_log(log);
         }
-        Ok((results, new_keys))
+        Ok(results)
     }
 }
 
@@ -1377,6 +1390,30 @@ impl Engine {
         end: i64,
     ) -> Result<Vec<Point>, EngineError> {
         self.start_range(series, start, end)?.finish()
+    }
+
+    /// Returns the times in which a series may have points that can't be read, because whole segments can't be. This also
+    /// says so of a series that the engine doesn't know, since it may have been in one of them.
+    #[must_use]
+    pub fn missing_points(&self, series: &SeriesKey) -> Vec<Incomplete> {
+        let visible = self.shared.visible();
+        let (start, end) = (visible.of(series), visible.last_visible(series));
+        if start > end {
+            return Vec::new();
+        }
+        let lost = self.shared.read_memory().lost().clone();
+        lost.of_series(series, start, end).collect()
+    }
+
+    /// Returns whether there may be series with points in a range that the engine doesn't know, because segments that had
+    /// them can't be read, and nothing says which series those were.
+    #[must_use]
+    pub fn lacks_series(&self, range: TimeRange) -> bool {
+        let memory = self.shared.read_memory();
+        let lost = memory.lost();
+        !lost
+            .of_unknown_series(range.start(), range.end())
+            .is_empty()
     }
 
     /// Does the part of [`Engine::range`] that needs no disk access, so that the caller can decide
@@ -1435,6 +1472,11 @@ impl Engine {
             .add_since(earlier, series, &mut deletions);
         let id = memory.index.id(series).filter(|_| start <= end);
         let mut recent = Vec::new();
+        let missing = if start <= end && !memory.lost().is_empty() {
+            memory.lost().of_series(series, start, end).collect()
+        } else {
+            Vec::new()
+        };
         let (disk, sealed) = if let Some(id) = id {
             memory.active().read(id, start, end, &mut recent);
             (memory.disk(), memory.sealed())
@@ -1475,6 +1517,7 @@ impl Engine {
             id,
             sealed,
             recent,
+            missing,
         })
     }
 
@@ -1493,12 +1536,19 @@ impl Engine {
         limits: &Limits,
         cancellation: &Cancellation,
     ) -> Result<QueryResult, QueryError> {
+        if let Selection::Matching(selector) = query.selection() {
+            let rules = self.shared.rules.get();
+            if let Some(rule) = rules.rollups().named(&selector.metric) {
+                return self.query_rollup(rule, selector, query, limits, cancellation);
+            }
+        }
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let cutoffs = self.shared.visible();
         let deletions = self.shared.deletions();
-        let view = View::open(query, &mut execution, &cutoffs, &deletions, || {
+        let mut view = View::open(query, &mut execution, &cutoffs, &deletions, || {
             self.shared.read_memory()
         })?;
+        view.note_lost(query, &cutoffs);
         self.run_view(&view, query, execution)
     }
 
@@ -1509,6 +1559,15 @@ impl Engine {
         query: &Query,
         execution: Execution,
     ) -> Result<QueryResult, QueryError> {
+        self.read_view(view, |reader| execution.run(query, reader))
+    }
+
+    /// Reads a view. Blocks that can't be read are left out and noted.
+    fn read_view<T>(
+        &self,
+        view: &View,
+        read: impl FnOnce(&view::Reader) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
         let metrics = &self.shared.metrics;
         let reader = view.reader(&metrics.blocks_read);
         let reader = reader.with_gaps(
@@ -1516,7 +1575,7 @@ impl Engine {
             &metrics.reads_repeated,
             self.shared.now().wall,
         );
-        let result = execution.run(query, &reader);
+        let result = read(&reader);
         self.shared.report_new_gaps();
         result
     }
@@ -1603,7 +1662,7 @@ impl Engine {
         let mut log = shared.lock_log();
         let ready = match shared.disk_shortage() {
             Some(free) => Err(EngineError::DiskFull(free)),
-            None => shared.finish_command(&mut log),
+            None => shared.leave_suspect_log(&mut log),
         };
         if let Err(error) = ready {
             let failure = || {
@@ -1661,11 +1720,11 @@ impl Shared {
             let refuse = |_| Err(EngineError::DiskFull(free));
             return series.into_iter().map(refuse).collect();
         }
-        let is_output = |series: &SeriesKey| self.check_no_output(&series.metric).is_err();
+        let is_output = |series: &SeriesKey| self.check_no_output(series).is_err();
         if series.iter().any(|(series, _)| is_output(series)) {
             // This is rare, so the others can take the long way.
             let create = |(series, description): (SeriesKey, Description)| {
-                self.check_no_output(&series.metric)?;
+                self.check_no_output(&series)?;
                 let results = self.describe_now(vec![(series, description)]);
                 results.into_iter().collect()
             };
@@ -1844,11 +1903,36 @@ impl Engine {
         self.shared.busy.waited()
     }
 
+    /// Returns whether all background threads run. This takes no lock, so it never waits for a write, a merge or the
+    /// disk.
+    #[must_use]
+    pub fn is_background_running(&self) -> bool {
+        let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
+        self.checkpointer.as_ref().is_some_and(is_running)
+            && self.syncer.as_ref().is_none_or(is_running)
+            && self.roller.as_ref().is_none_or(is_running)
+            && self.shared.disk.as_ref().is_none_or(DiskWatch::is_running)
+    }
+
+    /// Holds the memory for writing until the result is dropped, as a write or a merge can.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_memory_for_writing(&self) -> impl Drop + '_ {
+        self.shared.write_memory()
+    }
+
+    /// Says what merging would do now if no new segments came, as it was last counted where segments are merged. A merge
+    /// that is running still counts. This never waits for the disk.
+    #[must_use]
+    pub fn preview_merge(&self) -> MergePreview {
+        self.shared.metrics.waiting_merges.get()
+    }
+
     /// Describes the engine's current state. This never waits for the disk.
     #[must_use]
     pub fn status(&self) -> EngineStatus {
         let failures = self.shared.lock_failures().clone();
-        let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
         let (disk_status, disk_failure) = match &self.shared.disk {
             Some(disk) => disk.status(),
             None => (None, None),
@@ -1858,6 +1942,8 @@ impl Engine {
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         let deletions = memory.deletions();
+        let waiting_merges = self.shared.metrics.waiting_merges.get();
+        let (missing_segments, unlisted_segments) = memory.missing_segments();
         EngineStatus {
             metrics: memory.index.metric_count(),
             series: memory.index.len(),
@@ -1867,17 +1953,18 @@ impl Engine {
             series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
+            merges_waiting: waiting_merges.merges,
+            merge_waiting_bytes: waiting_merges.bytes,
             unusable_segments: memory.unusable_count(),
+            missing_segments,
+            unlisted_segments,
             gaps: gap_totals.0,
             missing_points: gap_totals.1,
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
             waiting_deletions: deletions.len(),
             oldest_deletion: deletions.oldest_time(),
             unsynced_for: self.shared.unsynced_for(),
-            is_background_running: self.checkpointer.as_ref().is_some_and(is_running)
-                && self.syncer.as_ref().is_none_or(is_running)
-                && self.roller.as_ref().is_none_or(is_running)
-                && self.shared.disk.as_ref().is_none_or(DiskWatch::is_running),
+            is_background_running: self.is_background_running(),
             log_failure: failures.log,
             sync_failure: failures.sync,
             checkpoint_failure: failures.checkpoint,
@@ -1886,7 +1973,7 @@ impl Engine {
             disk: disk_status,
             disk_failure,
             is_waiting_for_room: failures.is_waiting_for_room,
-            damaged_logs: recovery::damaged_logs(&self.shared.directory),
+            damaged_logs: failures.damaged_logs,
         }
     }
 
@@ -2044,7 +2131,33 @@ impl Shared {
                 self.replace_log(&mut active);
             }
         }
+        // Also the notes about missing logs, which were written before. Notes are only ever written at the start.
+        if self.read_damaged_logs() {
+            // So that the background thread reads them again when someone deletes them.
+            self.signals.request();
+        }
         Ok(())
+    }
+
+    /// Reads the notes about damaged logs again, for the status, and returns whether there are any. If the directory
+    /// can't be read, the status keeps what it had.
+    fn read_damaged_logs(&self) -> bool {
+        match recovery::damaged_logs(&self.directory) {
+            Ok(logs) => {
+                let is_any = !logs.is_empty();
+                self.lock_failures().damaged_logs = logs;
+                is_any
+            }
+            Err(error) => {
+                warn!(%error, "failed to read the notes about damaged logs");
+                self.has_damaged_logs()
+            }
+        }
+    }
+
+    /// Returns whether the status shows notes about damaged logs.
+    fn has_damaged_logs(&self) -> bool {
+        !self.lock_failures().damaged_logs.is_empty()
     }
 
     /// Notes the logs that are missing, although later ones are there. Writes in them are lost.
@@ -2158,6 +2271,11 @@ impl Shared {
         if frames.is_empty() {
             return Ok(());
         }
+        // Callers start a new log first, but making room can fail to do that later on.
+        if log.is_suspect {
+            let error = "the log may lack something that wasn't synchronized, so nothing can be added to it";
+            return Err(io::Error::other(error).into());
+        }
         let started = Instant::now();
         let before = log.wal.bytes();
         let is_fast = self.durability == Durability::Fast;
@@ -2175,8 +2293,7 @@ impl Shared {
         drop(waiting);
         let metrics = &self.metrics;
         if let Err(error) = &result {
-            // Rolling the frames back may have failed in a way that affects earlier ones.
-            log.is_suspect |= self.lock_unsynced().oldest().is_some();
+            self.suspect_unsynced(log);
             metrics.log_failures.increment();
             self.lock_failures().log = Some(error.to_string());
         } else {
@@ -2262,8 +2379,9 @@ impl Shared {
         // The mark says that nothing follows. A new log proves that the old one was durable, so its mark has to be too.
         if !log.is_suspect {
             let waiting = self.busy.on_disk();
-            log.wal.end()?;
+            let ended = log.wal.end();
             drop(waiting);
+            ended.inspect_err(|_| self.suspect_unsynced(log))?;
             self.add_unsynced(Instant::now());
         }
         self.sync_contents(log)?;
@@ -2570,6 +2688,17 @@ pub struct RangeRead {
     /// Sealed segments in memory, in the same way.
     sealed: Vec<(Arc<Segment>, Hidden)>,
     recent: Vec<Point>,
+    /// Points that can't be read.
+    missing: Vec<Incomplete>,
+}
+
+/// The points of a series in a range, from [`RangeRead::finish_at_most`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangePoints {
+    /// Ordered by timestamp.
+    pub points: Vec<Point>,
+    /// The times in which points may be missing that can't be read.
+    pub incomplete: Vec<Incomplete>,
 }
 
 impl RangeRead {
@@ -2579,24 +2708,24 @@ impl RangeRead {
         !self.disk.is_empty()
     }
 
-    /// Returns the points ordered by timestamp. Points that can't be read are left out, because the protocols that
-    /// read this have no place to say so. Segments that can't be read at all are left out as well.
+    /// Returns the points ordered by timestamp, without those that can't be read. [`RangeRead::finish_at_most`] says
+    /// which ones those are.
     ///
     /// # Errors
     ///
     /// Returns an error if a segment cannot be read for another reason than damage.
     pub fn finish(self) -> Result<Vec<Point>, EngineError> {
         let points = self.finish_at_most(usize::MAX)?;
-        Ok(points.unwrap_or_default())
+        Ok(points.map(|read| read.points).unwrap_or_default())
     }
 
-    /// Returns the points ordered by timestamp, or `None` if there are more than `max_points`. This stops reading
-    /// soon after there are, so that the memory it takes is bounded. Points are left out as by [`RangeRead::finish`].
+    /// Returns the points ordered by timestamp, and where points are missing that can't be read. Returns `None` if there
+    /// are more than `max_points`. This stops reading soon after there are, so that the memory it takes is bounded.
     ///
     /// # Errors
     ///
     /// Returns an error if a segment cannot be read for another reason than damage.
-    pub fn finish_at_most(mut self, max_points: usize) -> Result<Option<Vec<Point>>, EngineError> {
+    pub fn finish_at_most(mut self, max_points: usize) -> Result<Option<RangePoints>, EngineError> {
         let (start, end) = (self.start, self.end);
         // Points that were written twice count twice until they are merged, so this can stop a little early.
         let too_many =
@@ -2626,6 +2755,7 @@ impl RangeRead {
                 }
             }
             let mut files = OpenFiles::default();
+            let mut spare = (Vec::new(), Vec::new());
             for block in series.blocks(start, end) {
                 if is_hidden(hidden, &block) {
                     continue;
@@ -2636,15 +2766,25 @@ impl RangeRead {
                     &mut files,
                     &block,
                     noticed_ms,
+                    std::mem::take(&mut spare),
                 );
-                let Some((timestamps, values)) = read? else {
+                let Some(columns) = read? else {
+                    let stats = block.stats();
+                    let range = TimeRange::new(stats.start.max(start), stats.end.min(end));
+                    self.missing.extend(range.ok().map(|range| Incomplete {
+                        series: self.series.clone(),
+                        range,
+                        points: Some(u64::from(stats.count)),
+                    }));
                     continue;
                 };
-                let block = timestamps.into_iter().zip(values);
+                let (timestamps, values) = &columns;
+                let block = timestamps.iter().zip(values);
                 let visible = block.filter(|(timestamp, _)| {
-                    (start..=end).contains(timestamp) && !hidden.contains(*timestamp)
+                    (start..=end).contains(*timestamp) && !hidden.contains(**timestamp)
                 });
-                points.extend(visible.map(|(timestamp, value)| Point::new(timestamp, value)));
+                points.extend(visible.map(|(timestamp, value)| Point::new(*timestamp, *value)));
+                spare = columns;
                 if too_many(&points, self.recent.len()) {
                     return Ok(None);
                 }
@@ -2665,7 +2805,10 @@ impl RangeRead {
         memory::merge(&mut points);
         // These only say that the series ended. Earlier, they can still replace another value.
         points.retain(|point| !is_stale_marker(point.value));
-        Ok(Some(points))
+        Ok(Some(RangePoints {
+            points,
+            incomplete: self.missing,
+        }))
     }
 }
 
@@ -2807,7 +2950,12 @@ fn open_active_log(
 /// so a leftover lock file never blocks a restart. Fails if the directory can't be a database.
 fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
     restore::refuse_unusable(directory)?;
-    lock_directory(directory)
+    // Before anything can be changed, and again with the lock, which a later version can have held until now.
+    let this = needs::Version::this();
+    needs::check(directory, this).map_err(EngineError::NeedsNewerVersion)?;
+    let lock = lock_directory(directory)?;
+    needs::check(directory, this).map_err(EngineError::NeedsNewerVersion)?;
+    Ok(lock)
 }
 
 /// Does the same for a directory that a backup is being restored to.
@@ -3023,6 +3171,10 @@ mod tests {
                 .unwrap()
                 .finish_at_most(max)
                 .unwrap()
+                .map(|read| {
+                    assert_eq!(read.incomplete, []);
+                    read.points
+                })
         };
         assert_eq!(read(15).unwrap().len(), 15);
         assert_eq!(read(14), None);
@@ -3032,7 +3184,7 @@ mod tests {
             .unwrap()
             .finish_at_most(3)
             .unwrap();
-        assert_eq!(end.unwrap().len(), 3);
+        assert_eq!(end.unwrap().points.len(), 3);
     }
 
     #[test]

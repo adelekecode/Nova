@@ -1,6 +1,7 @@
 import {
   readBackup,
   readBackupStatus,
+  readHello,
   readList,
   readName,
   readQuery,
@@ -11,17 +12,31 @@ import {
   unexpected,
 } from "./answers.ts";
 import { type Address, type Command, Connections, isLoginRefused, type Open } from "./connection.ts";
-import { type NovaError, NotStored, type ServerError } from "./errors.ts";
 import { checkCount, checkDuration, checkLabelName, checkText, quoted, shown } from "./names.ts";
+import { MissingFeature, type NovaError, NotStored, ServerError } from "./errors.ts";
 import { Outbox, type Owner, Packer, type Parcel } from "./outbox.ts";
 import { type Conditions, Query, selectorText } from "./query.ts";
 import { openConnection } from "./redis.ts";
-import type { Backup, Duration, Labels, Measurement, NewMeasurement, QueryAnswer, Retention, Rollup, SeriesName, Time } from "./types.ts";
+import type { Backup, Duration, Hello, Labels, Measurement, NewMeasurement, QueryAnswer, Retention, Rollup, SeriesName, Time } from "./types.ts";
 import { givenUp, measurementOf, refusedError, Writer } from "./writer.ts";
 
 const DEFAULT_PORT = 7422;
 /** How many measurements of a `writeMany` wait at once, at most. */
 const PART = 20_000;
+
+/** What a server has to be able to do for a command, if not all servers can. COMMANDS.md lists the features. */
+const FEATURES: { [command: string]: string } = {
+  QUERY: "query",
+  EXPLAIN: "query",
+  LIST: "lists",
+  TOP: "lists",
+  MEMORY: "lists",
+  RETENTION: "retention",
+  ROLLUP: "rollups",
+  DELETE: "delete",
+  BACKUP: "backup",
+  REPLICA: "replication",
+};
 
 export interface NovaOptions {
   /** The password, if the server has one. It isn't encrypted on its way. */
@@ -300,6 +315,18 @@ export class Nova {
     return readBackupStatus(await this.#read(["BACKUP", "STATUS"]));
   }
 
+  /**
+   * Which version of Nova the server has and what it can do, or nothing if it is older than this question. Another server can
+   * answer after the connection was lost.
+   *
+   * ```ts
+   * const hasRollups = (await nova.hello())?.features.includes("rollups");
+   * ```
+   */
+  async hello(): Promise<Hello | undefined> {
+    return readHello(await this.#read(["HELLO"]));
+  }
+
   /** Makes sure that the server answers. */
   async ping(): Promise<void> {
     await this.#read(["PING"]);
@@ -340,7 +367,20 @@ export class Nova {
 
   async #read(command: Command, isRepeatable?: boolean, timeout?: number): Promise<string> {
     this.#checkOpen();
-    return this.#connections.read(command, isRepeatable, timeout);
+    try {
+      return await this.#connections.read(command, isRepeatable, timeout);
+    } catch (error) {
+      throw (await this.#missingFeature(command, error)) ?? error;
+    }
+  }
+
+  /** If the server doesn't know a command, this finds out what it lacks. */
+  async #missingFeature(command: Command, error: unknown): Promise<MissingFeature | undefined> {
+    const feature = FEATURES[command[0]!.toUpperCase()];
+    if (feature === undefined || !(error instanceof ServerError) || !error.message.startsWith("unknown command")) return undefined;
+    // Without an answer, the error of the server has to do.
+    const hello = await this.hello().catch(() => undefined);
+    return hello && !hello.features.includes(feature) ? new MissingFeature(feature, hello.version) : undefined;
   }
 
   /** Reads a list to its end, in as many parts as the server makes of it. */

@@ -256,6 +256,53 @@ fn damage_in_the_database_is_told_apart_from_a_broken_backup() {
     assert_eq!(code, Some(2), "{output}");
 }
 
+/// The rest of a backup that was damaged later, on purpose: a damaged file with limits has to be named, and the command
+/// says what it did and exits with 3.
+#[test]
+fn allow_damage_restores_what_is_left() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    client.send("WRITE cpu 1 2");
+    assert_eq!(client.send("RETENTION SET cpu 9000d"), "OK");
+    assert!(client.send("BACKUP START a").starts_with("BACKUP a 1 "));
+    server.kill();
+    let backup = places.backups().join("a");
+    let segment = damage_first_block(&backup.join("segments"));
+    let rules = backup.join("RULES");
+    let mut bytes = fs::read(&rules).unwrap();
+    bytes[20] ^= 1;
+    fs::write(&rules, bytes).unwrap();
+    let restored = places.0.path().join("new");
+
+    let (code, output) = restore(&backup, &restored, &["--without", "RULES"]);
+    assert_eq!(code, Some(2), "{output}");
+    let (code, output) = restore(&backup, &restored, &[]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("--allow-damage"), "{output}");
+    let (code, output) = restore(&backup, &restored, &["--allow-damage"]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("--without RULES"), "{output}");
+    assert!(!restored.exists());
+
+    let (code, output) = restore(
+        &backup,
+        &restored,
+        &["--allow-damage", "--without", "RULES"],
+    );
+    assert_eq!(code, Some(3), "{output}");
+    let name = segment.file_name().unwrap().to_str().unwrap();
+    assert!(
+        output.contains("were damaged since the backup was made"),
+        "{output}"
+    );
+    assert!(output.contains(name), "{output}");
+    assert!(output.contains("RULES was missing or damaged"), "{output}");
+    let (code, output) = run(&["repair", "--data-dir", restored.to_str().unwrap()]);
+    assert_eq!(code, Some(2), "{output}");
+    let (_server, mut client) = places.serve(&restored);
+    assert_eq!(client.send("RETENTION"), "RETENTION forever 0");
+}
+
 /// A segment that can't be read isn't in a backup, and the script that deletes old ones must stop at it. So the backup
 /// says how many it lacks, also once the server has restarted.
 #[test]
@@ -318,6 +365,108 @@ fn a_backup_says_how_many_segments_it_lacks() {
         text.contains("the newest backup lacks the points of 1 segment of"),
         "{text}"
     );
+}
+
+/// A segment is damaged so badly that nothing says which series it had, which the server finds out at its start. Answers
+/// about series that only it had say that something is missing, and so does `/status`. Once the file and the copy of its
+/// index are back from the backup, everything is as before.
+#[test]
+fn answers_lack_series_of_a_segment_that_is_damaged_at_the_start() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    client.send("WRITE mem 12 2");
+    client.send("BACKUP START intact");
+    client.send("WRITE cpu 20 3");
+    server.kill();
+    let segment = damage_first_block(&places.data().join("segments"));
+    for path in [segment.clone(), segment.with_extension("index")] {
+        let contents = fs::read(&path).unwrap();
+        fs::write(&path, &contents[..contents.len() / 2]).unwrap();
+    }
+
+    let serve = |incomplete_answers: &str| {
+        let arguments = [
+            "--status-listen",
+            "127.0.0.1:0",
+            "--http-listen",
+            "127.0.0.1:0",
+            "--incomplete-answers",
+            incomplete_answers,
+        ];
+        let mut server = ServerProcess::spawn_with(&places.data(), &arguments);
+        let status = server.wait_for_status_address();
+        let http = server.wait_for_http_address();
+        let client = Client::open(server.wait_until_ready());
+        (server, status, http, client)
+    };
+    let (mut server, status, http, mut client) = serve("answer");
+    let answers = [
+        ("QUERY mem 0 50", "SERIES 0 INCOMPLETE 1 mem 0 50 -"),
+        (
+            "QUERY cpu 0 50",
+            "SERIES 1 cpu 1 20 3 INCOMPLETE 1 cpu 0 50 -",
+        ),
+        ("RANGE mem 0 50", "POINTS 0"),
+        ("RANGE cpu 0 50", "POINTS 1 20 3"),
+    ];
+    for (command, answer) in answers {
+        assert_eq!(client.send(command), answer, "{command}");
+    }
+    let text = get(status, "/status");
+    let problem = "problem: 1 segment can't be read, so answers lack its points. Nothing says which series it had; see \
+                   docs/guides/problems/segments-missing.md";
+    assert!(text.contains(problem), "{text}");
+    let metrics = get(status, "/metrics");
+    let counted = "nova_incomplete_answers_total 4";
+    assert!(metrics.lines().any(|line| line == counted), "{metrics}");
+    // Every other way to read points agrees with these.
+    let paths = [
+        "/v1/query?q=mem%200%2050",
+        "/prometheus/api/v1/query?query=mem&time=0.05",
+        "/prometheus/api/v1/query_range?query=mem&start=0&end=0.05&step=0.01",
+    ];
+    let redis = [
+        "TS.GET mem",
+        "TS.GET cpu",
+        "TS.RANGE cpu - +",
+        "TS.MGET FILTER host=a",
+        "TS.MRANGE - + FILTER host=a",
+        "TS.INFO cpu",
+    ];
+    for path in paths {
+        let answer = get_once(http, path);
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{path}: {answer}");
+    }
+    server.kill();
+
+    let (mut server, _, http, mut client) = serve("refuse");
+    for (command, _) in answers {
+        let answer = client.send(command);
+        assert!(answer.starts_with("ERR INCOMPLETE "), "{command}: {answer}");
+    }
+    // The first byte on a connection decides which protocol it speaks.
+    let mut redis_client = Client::open(client.0.get_ref().peer_addr().unwrap());
+    for command in redis {
+        let answer = ask_as_redis(&mut redis_client, command);
+        assert!(answer.starts_with("-INCOMPLETE "), "{command}: {answer}");
+    }
+    for path in paths {
+        let answer = get_once(http, path);
+        assert!(!answer.starts_with("HTTP/1.1 200 "), "{path}: {answer}");
+        assert!(
+            answer.contains("INCOMPLETE") || answer.contains("can't be read"),
+            "{path}: {answer}"
+        );
+    }
+    server.kill();
+
+    let name = segment.file_name().unwrap();
+    let kept = places.backups().join("intact/segments").join(name);
+    fs::copy(&kept, &segment).unwrap();
+    let (_server, status, _, mut client) = serve("refuse");
+    assert_eq!(client.send("RANGE mem 0 50"), "POINTS 1 12 2");
+    assert_eq!(client.send("QUERY mem 0 50"), "SERIES 1 mem 1 12 2");
+    assert!(!get(status, "/status").contains("segments-missing"));
 }
 
 /// The limit that a server was given isn't stored in its database, so a backup has it.
@@ -547,10 +696,35 @@ fn the_longest_names_survive_a_restart_and_a_backup() {
 fn get(address: SocketAddr, path: &str) -> String {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: nova\r\n\r\n").unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n").unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response
+}
+
+/// Reads the answer to a request over HTTP on a connection that the server closes after it.
+fn get_once(address: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+/// Sends a command as clients of Redis do, and returns the first line of the answer.
+fn ask_as_redis(client: &mut Client, command: &str) -> String {
+    let words = command.split(' ');
+    let mut request = format!("*{}\r\n", words.clone().count());
+    for word in words {
+        let _ = write!(request, "${}\r\n{word}\r\n", word.len());
+    }
+    // The last end of a line is the one that `send` adds.
+    client.send(request.trim_end_matches('\n'))
 }
 
 /// Changes a byte in the first block of the first segment in a directory, so that the block fails its checksum. In

@@ -1,8 +1,8 @@
 import { deepStrictEqual, ok, rejects, strictEqual, throws } from "node:assert";
 import { test } from "node:test";
-import { readBackup, readBackupStatus, readList, readQuery, readRetention, readRollups, splitWords } from "../src/answers.ts";
+import { readBackup, readBackupStatus, readHello, readList, readQuery, readRetention, readRollups, splitWords } from "../src/answers.ts";
 import { readSeries } from "../src/names.ts";
-import { type Duration, exists, Nova, NotConnected, not, ServerError, UnexpectedAnswer } from "../src/index.ts";
+import { type Duration, exists, MissingFeature, Nova, NotConnected, not, ServerError, UnexpectedAnswer } from "../src/index.ts";
 import { FakeServer } from "./fake.ts";
 import { NASTY } from "./nasty.ts";
 
@@ -291,4 +291,39 @@ test("addresses", () => {
   throws(() => new Nova("localhost", { password: "" }), TypeError);
   throws(() => new Nova("localhost", { user: "me" }), TypeError);
   throws(() => new Nova("localhost", { timeout: "soon" }), RangeError);
+});
+
+const UNKNOWN = new ServerError("ERR", "unknown command 'ROLLUP'. Nova only stores time series, and docs/REDIS.md lists its commands");
+const OLDER = "HELLO version=0.2.0 protocol=1 features=batch,query";
+
+test("what an older server lacks is named", async () => {
+  const { server, nova } = start(([name]) => (name === "HELLO" ? OLDER : UNKNOWN));
+  const message = "this needs a server with rollups; this one has version 0.2.0";
+  await rejects(nova.rollups(), new MissingFeature("rollups", "0.2.0"));
+  await rejects(nova.command("rollup remove x"), { name: "MissingFeature", code: "UNKNOWN_COMMAND", feature: "rollups", message });
+  deepStrictEqual(server.commands, [["ROLLUP"], ["HELLO"], ["rollup", "remove", "x"], ["HELLO"]]);
+  // The server says that it knows these, or nobody knows what it needs.
+  await rejects(async () => await nova.query("cpu"), UNKNOWN);
+  await rejects(nova.command("NOPE"), UNKNOWN);
+});
+
+test("a server that can't say what it lacks is believed", async () => {
+  for (const hello of ["HELLO version=0.1.0", UNKNOWN, new NotConnected("lost")]) {
+    const { nova } = start(([name]) => (name === "HELLO" ? hello : UNKNOWN));
+    await rejects(nova.rollups(), UNKNOWN);
+    await nova.close();
+  }
+});
+
+test("other errors ask for nothing", async () => {
+  const { server, nova } = start(() => new ServerError("SCAN_LIMIT", "too much"));
+  await rejects(nova.rollups(), { code: "SCAN_LIMIT" });
+  deepStrictEqual(server.commands, [["ROLLUP"]]);
+});
+
+test("reads what the server can do", () => {
+  deepStrictEqual(readHello(`${OLDER},time-travel mood=good`), { version: "0.2.0", protocol: 1, features: ["batch", "query", "time-travel"] });
+  strictEqual(readHello("HELLO version=0.1.0"), undefined);
+  deepStrictEqual(readHello("HELLO version=0.2.0 protocol=1 features=")?.features, []);
+  for (const wrong of ["", "OK", "HELLO protocol=1 features=batch", "HELLO version=1 protocol=x features=batch"]) throws(() => readHello(wrong), UnexpectedAnswer);
 });

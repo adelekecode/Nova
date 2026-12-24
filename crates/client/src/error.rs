@@ -2,6 +2,7 @@
 
 use std::{fmt, io, sync::Arc};
 
+use nova_protocol::Feature;
 use thiserror::Error;
 
 /// Why a request failed.
@@ -41,6 +42,14 @@ pub enum Error {
         code: String,
         /// The same for people.
         message: String,
+    },
+    /// The server doesn't know this request, because it is older than this library or was built without a part of Nova.
+    #[error("this needs a server with {feature}; this one has version {version}")]
+    MissingFeature {
+        /// What the server lacks. [`Client::hello`](crate::Client::hello) returns what it has.
+        feature: Feature,
+        /// The version of Nova that the server has.
+        version: String,
     },
     /// The connection was lost before the answer arrived.
     #[error("the connection was lost before the server answered")]

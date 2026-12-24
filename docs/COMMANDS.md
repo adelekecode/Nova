@@ -13,9 +13,14 @@ to write and query over HTTP.
 | `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
 | `QUERY <selector> <start-ms> <end-ms> [<operation>]` | Read or [aggregate](#queries) every series that matches conditions on labels |
 | `EXPLAIN QUERY ...` | Run a query and show what it cost instead of its result |
+| `EXPLAIN DELETE ...`, `EXPLAIN RETENTION SET ...`, `EXPLAIN RETENTION REMOVE ...` | Show [what the command would remove](#seeing-what-a-command-would-remove), and change nothing |
+| `EXPLAIN MERGE` | Show [which merges wait](#seeing-which-merges-wait) |
 | `RETENTION` | Show [how long points are kept](#retention) |
 | `RETENTION SET <selector> <limit>` | Set how long the points of some series are kept |
 | `RETENTION REMOVE <selector>` | Remove such a rule |
+| `ROLLUP` | Show the [rollups](#rollups), which keep values per period, such as the largest one each minute |
+| `ROLLUP SET <selector> EVERY <width> ...` | Add a rollup, or change how long its values are kept |
+| `ROLLUP REMOVE <name>` | Remove a rollup, and keep its values |
 | `LIST METRICS` | [List](#lists) the names of all metrics |
 | `LIST LABELS [<selector>]` | List the labels of all series, or of those that match |
 | `LIST VALUES <label> [<selector>]` | List the values of a label |
@@ -27,6 +32,8 @@ to write and query over HTTP.
 | `DELETE MATCHING <selector> ...` | The same for every series that matches conditions on labels |
 | `BACKUP START [<name>]` | [Copy the database](#backups) to the server's directory for backups |
 | `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
+| `AUDIT [<count>]` | Show [who carried out administrative commands](#who-did-what), and what was refused |
+| `HELLO [<version>]` | Show [what the server can do](#asking-what-a-server-can-do), and choose a version of the protocol |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 | `REPLICA` | Show the [role](#replication) of this server, how far it is behind, and its replicas, on one line |
 | `REPLICA PROMOTE [FORCE \| ALONE]` | Make a replica the [primary](#promoting-a-replica) |
@@ -83,11 +90,21 @@ how many at most, or `-` if that isn't known. It lists at most 100 of them:
 SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 60000 120000 -
 ```
 
+**A metric without labels there can stand for series that Nova doesn't know.** If a segment is damaged so badly that
+nothing says which series it had, any answer about a metric may lack some of them. Usually nothing says when its points
+were either, so every query of points says so, whatever its range, until the segment can be read again. After a backup
+that lacks such a segment was restored, the notes in it can name the time. Then only queries of that time say so. For a
+query of `cpu.usage{region="oslo"}`:
+
+```text
+SERIES 0 INCOMPLETE 1 cpu.usage -9223372036854775808 9223372036854775807 -
+```
+
 A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
-`nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into the
-error `INCOMPLETE`. `RANGE`, and commands of Redis such as `TS.RANGE`, have no place to say this, and come without the
-points that can't be read. With `AGGREGATION`, `TS.RANGE` and `TS.MRANGE` also leave out each bucket that lacks some of
-them, rather than answer a sum that is too small.
+`nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into
+the error `INCOMPLETE`, also those of the following commands. `RANGE`, and commands of Redis such as `TS.RANGE`, have
+no other way to say this, and come without the points that can't be read. With `AGGREGATION`, `TS.RANGE` and
+`TS.MRANGE` also leave out each bucket that lacks some of them, rather than answer a sum that is too small.
 
 A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
@@ -185,6 +202,8 @@ those of [queries](#queries). If several rules match a series, the one with the 
 those with as many, the one that keeps points for longer. Setting a rule with the same conditions again changes
 it, and `REMOVE` needs exactly its conditions.
 
+**Look first at what a rule would remove**, with [`EXPLAIN`](#seeing-what-a-command-would-remove) in front of the command.
+
 A rule is stored and in effect when `OK` arrives. It also applies to points that exist already: **those that are
 too old disappear from results at once, and are deleted a little later**. Until then, raising the limit brings
 them back. [When that is](OPERATIONS.md#data-expiry) depends on the server's settings.
@@ -221,7 +240,32 @@ The values are ordinary series, which queries read like all others. Their metric
 they have the labels of the series they come from: `cpu:1m:max{host="web-01"}`. The timestamp is the start of the
 period. Only Nova writes them: `WRITE`, `DELETE`, and `RETENTION SET` for them are refused with `ROLLUP_OUTPUT`.
 
-A new rollup also covers the points that exist already. Until it has caught up, its values are hidden. Points wait
+**A query can use the name like a metric,** with any function that can be calculated from what is kept:
+
+```text
+QUERY cpu:1m{region="eu"} 1765800000000 1765886400000 AVG EVERY 3600000 BY host
+```
+
+`MIN` is the smallest minimum, `MAX` the largest maximum, `SUM` the sum of the sums, `COUNT` the sum of the counts,
+and `AVG` the sum of the sums divided by the sum of the counts. The answer is what the same query over the points would
+return, except for these:
+
+- A period counts if it starts in the range, and then as a whole. A query over the points can cut a period.
+- `EVERY` must be a multiple of the width, or the query is refused with `INVALID_BUCKET`. Without `EVERY`, all periods
+  in the range are one value.
+- Each stored sum was rounded once, so the last bits of a sum or an average can differ, by at most 3 × 2⁻⁵² times the
+  sum of the absolute values. A sum that passes about 1.8 × 10³⁰⁸ can be infinite in one answer and finite in the other.
+- The periods that the rollup doesn't have yet are calculated from the points, so nothing is missing or late. That
+  includes points that have expired, but are still kept because the rollup doesn't have them yet. A late
+  point that corrects an earlier period appears with the next round, within a period and a few minutes.
+- The values stay after their points have expired.
+- If a stored sum or count can't be read, an average leaves out the periods of both, and says what it lacks.
+
+Points, `FIRST`, `LAST`, `RATE`, and a function that the rollup doesn't keep are refused with `NOT_IN_ROLLUP`, which
+names what it keeps. The values of each function can also be read one by one, such as `cpu:1m:max`.
+
+A new rollup also covers the points that exist already. Until it has caught up, its values are hidden, and a query by
+its name calculates everything from the points. Points wait
 for every rollup that selects them before they are deleted, so a rollup that falls behind keeps them on disk for
 longer. With the same name, `ROLLUP SET` can only change the limit. `ROLLUP REMOVE` keeps the values: they become
 ordinary series, and rules of `RETENTION` with their limit are added for them.
@@ -246,6 +290,23 @@ still have points that may not be in it. A time that isn't set is `-`, and a lim
 ```text
 ROLLUPS 1 cpu:1m cpu 1m MIN,MAX,SUM,COUNT 365d 1765800000000 - 0
 ```
+
+**`TS.CREATERULE`** of [Redis](REDIS.md#what-is-different) makes a rollup from one series into another that exists,
+with one function, which can also be `AVG`. Its values are the points of the destination. Its first value is that of
+the first period after the newest point that the source has when the rule is made, or of any period if the source is
+empty, so points that are written later count whatever their timestamps. The destination may already have points
+that are older than that first value, and the rule is refused if one of them isn't, with its timestamp. `ROLLUP`
+lists it under the name of the destination, with the source as its selector, and `ROLLUP REMOVE` of that name works
+like `TS.DELETERULE`: the destination keeps its values, and can be written again. Its limit is that of the
+destination when the rule was made. `TS.RANGE`, `TS.GET`, and `TS.MGET` show the value of each period as soon as the
+source has a later point, and with `LATEST` also that of the period so far. `QUERY` and `RANGE` show the values that
+the rollup has stored. Redis deletes the rule when the destination is deleted, and Nova refuses `DELETE` of the
+destination with `ROLLUP_OUTPUT` until `TS.DELETERULE`. `DELETE` of points of the source does what Redis does after
+`TS.DEL`: the values of periods that lie entirely in the range go at once, and the others are calculated again from the
+points that are left. If points of such a period are gone already, the deletion is refused with `ROLLUP_FROZEN` and
+deletes nothing, as Redis refuses it. The points of the destination from before the rule stay. A rollup with a name
+keeps its own rule, which is the same: its values follow a deletion, and a deletion that cuts a period whose points
+are gone is refused with a range that works.
 
 ## Deleting points
 
@@ -273,6 +334,8 @@ DELETE MATCHING cpu.usage{host=~"old-.*"} ALL
 series. `LIST` also knows those from [`TS.CREATE`](REDIS.md). If a series got `room="hall"` in that way, `LIST SERIES cpu{!room}`
 doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
 
+[`EXPLAIN`](#seeing-what-a-command-would-remove) in front of the command counts what it would delete, with the same rules.
+
 - When `OK` arrives, the points can't be read anymore, also not after losing power and with every `durability`. The
   answer is also `OK` if there was nothing to delete.
 - It applies to everything that was written before it, and to nothing after it. New points at the same times are kept.
@@ -286,6 +349,78 @@ doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
 - At most 10,000 deletions can wait to be carried out, 1,000 of them with `MATCHING`. Further ones are refused with
   `DELETION_LIMIT`. One deletion of a long range is faster than many of single points, because each waits for the disk.
 
+## Seeing what a command would remove
+
+With `EXPLAIN` in front, `DELETE`, `RETENTION SET` and `RETENTION REMOVE` only count what they would remove:
+
+```text
+EXPLAIN DELETE MATCHING cpu.usage{env="test"} ALL
+EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=1 blocks_lost=0 periods_removed=1440 periods_recalculated=2
+```
+
+| Field | Meaning |
+| --- | --- |
+| `series`, `points` | How many series would lose points, and how many points that can be read now couldn't be read afterwards |
+| `segments` | How many files on disk have some of these points |
+| `bytes` | The parts of these files that have nothing else. The disk gets about as much back, once the files were [written again](OPERATIONS.md#deleted-points) |
+| `returning_points` | For a rule that keeps points for longer: how many that have expired could be read again |
+| `rollups` | How many [rollups](#rollups) would lose values too, or have some calculated again |
+| `blocks_lost` | How many damaged parts of files can't be read. Their points aren't counted |
+| `periods_removed` | How many periods of these rollups the deletion covers whole, so that their values go. Each counts once for each rollup, whatever the number of series |
+| `periods_recalculated` | How many it covers in part, whose values are calculated again from the points that are left. At most two for each rollup |
+
+- It needs the same right as the command, `admin`, and changes nothing. It also works on a replica.
+- The points are counted by a query, which has the same [limits](OPERATIONS.md#configuration-file). One that would need
+  more is refused, rather than answered in part.
+- **Periods are counted without reading points,** from the times alone, between the earliest and the latest point of the
+  database. Some may have no values, so they are the most that can change. A deletion that `DELETE` would refuse with
+  `ROLLUP_FROZEN`, because a period would have to be calculated again whose points have expired, is refused here too.
+- **It shows the points of this moment.** Those that arrive before you send the command itself are removed as well. For a
+  rule, it doesn't count what expires later.
+
+## Seeing which merges wait
+
+Nova merges files on disk by itself, so there is no command for it. `EXPLAIN MERGE` shows what it would do now if no new
+files came:
+
+```text
+EXPLAIN merges=4 segments=24 points=1200000 bytes=5898240
+```
+
+| Field | Meaning |
+| --- | --- |
+| `merges` | How many merges would run, one after the other. The same as `nova_merges_waiting` |
+| `segments`, `points` | How many files that are there now would be replaced, and the points in them |
+| `bytes` | What the merges would read, the same as `nova_merge_waiting_bytes`. What one writes and a later one reads counts again |
+
+- A merge that is running still counts. Files that can't be merged now, such as damaged ones, don't.
+- A few waiting merges are normal after many writes. If the numbers keep rising, the disk doesn't keep up.
+- When memory is short, Nova may merge other files first, to need less of it.
+- It needs the right `admin`.
+
+## Who did what
+
+`AUDIT` shows the newest administrative commands, the newest first. Without a count, it shows 100 at most.
+
+```text
+AUDIT 2 8 1766540000000 anna 10.0.0.7 OK 1 "DELETE cpu.usage ALL" 7 1766539990000 sensors 10.0.0.9 NOPERM 12 DELETE
+```
+
+After the number of entries, each has seven words: its number since the server started, the time in milliseconds since
+1970, the user, the address of the client, the result, how many commands it stands for, and the command. A user or an
+address that isn't known is `-`. `nova-cli` shows a table.
+
+- **Recorded are** `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, `BACKUP START`,
+  `REPLICA PROMOTE` and `REPLICA OF`, a promotion by [automatic failover](#automatic-failover), and changed users.
+- **So are refusals:** failed logins, and commands that the user has no right to, by their name alone. Equal ones within a
+  minute are one entry with their number.
+- The result is `OK`, the code of the error, or `UNANSWERED` if the connection ended before the answer. Such a command may
+  have been carried out.
+- There is never a password in it or the value of a point. A failed login only shows a user that exists, since people
+  type passwords in place of names.
+- It needs the right `admin`. Nobody can empty the record. It is in memory, so it starts again with the server.
+  [A file](OPERATIONS.md#who-did-what) can keep it for longer.
+
 ## Backups
 
 `BACKUP START` copies the whole database while it is in use, to the directory that the server has for this.
@@ -294,7 +429,7 @@ night.
 
 ```text
 BACKUP START
-BACKUP 2026-12-14T021500Z 86400000 135266304 0 0
+BACKUP 2026-12-14T021500Z 86400000 135266304 0 0 0
 ```
 
 The answer comes **once the backup is complete, which can take hours**. It has everything that was confirmed before the
@@ -325,7 +460,7 @@ BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_
 | `last` | The name of the last one since the server started, or `none` |
 | `last_ended`, `last_took_ms` | When it ended, and how long it took |
 | `last_result` | `complete`, or the code of the error |
-| `last_unusable_segments` | How many files of the database were so damaged that it can't be opened again |
+| `last_unusable_segments` | How many segments of the database were so damaged that their points [can't be read anymore](OPERATIONS.md#damage-in-a-backup) once the server stops |
 | `newest` | The name of the newest complete backup, also from before the server started, or `none` |
 | `newest_time` | It has everything that was confirmed before this time |
 | `newest_points`, `newest_bytes`, `newest_damaged_blocks` | What is in it |
@@ -337,15 +472,16 @@ Times are in milliseconds since 1970. `nova-cli` shows them as dates.
 ## Replication
 
 A replica connects to its primary like any client, logs in as a user with the right `replicate`, and sends
-`REPLICATE 1 1`. If the primary has the setting `replication`, it answers `OK 1 <version of Nova>`, and from then on
-both send binary messages on that connection, as [RFC 0021](rfcs/0021-replication.md#the-protocol) describes. No other
-client needs this command.
+`REPLICATE <lowest> <highest>`, the versions of replication that it speaks, which are `1 1` for now. If the primary has
+the setting `replication`, it answers `OK <version> <version of Nova>` with the highest version that both speak, and
+from then on both send binary messages in it on that connection, as [RFC 0021](rfcs/0021-replication.md#the-protocol)
+describes. No other client needs this command.
 
 A replica answers reads as usual, but refuses everything that changes data with `READ_ONLY`, and names the address of
 its primary in the message. Over Redis, the code is `READONLY`, as Redis clients expect.
 
-`REPLICA` shows on one line the role of the server (`off`, `primary`, `replica`, `handing_over`, `replaced`, or
-`installing`), the position of its last change and the bytes of logs that it keeps. A replica adds its primary, whether
+`REPLICA` shows on one line the role of the server (`primary`, `replica`, `handing_over`, `replaced`, `installing`, or
+`witness`), the position of its last change and the bytes of logs that it keeps. A replica adds its primary, whether
 it is connected, how many changes and milliseconds it is behind, how many copies it got, and `clock_off_ms`: how far
 its clock is ahead of the primary's, behind if negative. `fits_primary=false` means that its clock differs from the
 primary's by more than a minute, or its default `retention` from the primary's; `/status` says which. A primary adds one
@@ -353,7 +489,10 @@ primary's by more than a minute, or its default `retention` from the primary's; 
 primary doesn't fit on its disk adds `copy_needs_bytes`, `copy_free_bytes` and `copy_next_try_ms`, a Unix time in
 milliseconds. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
 `rejoin_next_try_ms` unless only a person can go on. `replaced_changes` and `replaced_restored` count the files in
-`replaced/`. The last failure, if any, comes at the end. It needs the right `admin`.
+`replaced/`. With [automatic failover](#automatic-failover), names that start with `failover` show its mode, the term, and
+the primary that the voters chose, `voters_reachable` how many of them answer, and `lease_ms` how much longer the lease
+of a primary lasts. The last failure, if any, comes at the end. It needs the right `admin`, and without the setting
+`replication`, the answer is the error `REPLICATION_OFF`.
 
 A replica can refuse a change of its primary that it can't store with what it has, such as a rollup whose name its own
 series use already. It then gets a new copy, which has the change, by itself, and the failure says which change it
@@ -536,6 +675,50 @@ Until then, every other command is refused with `NOAUTH` and not carried out, an
 only some commands. The rest is refused with `NOPERM`. The answer to a wrong password takes a second, and the third ends the connection.
 A client can send `AUTH` and more commands without waiting: they are carried out if the password was right.
 
+## Asking what a server can do
+
+`HELLO` says which versions of Nova's protocol a server speaks, and what it can do:
+
+```text
+HELLO
+HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=audit,backup,batch,delete,describe,http,lists,previews,query,replication,retention,rollup-names,rollups,rules,timeseries
+```
+
+- **`protocol`** is the version that this connection speaks, and **`protocols`** are the oldest and the newest that the
+  server speaks. There is only version 1 so far.
+- **`HELLO <version>`** chooses the version for this connection. One that the server doesn't speak is refused with
+  `PROTOCOL_VERSION`, and nothing changes. A connection that never asks speaks version 1.
+- **`features`** are names for what the server can do. More can follow, and more names after `features`, so ignore what
+  you don't know.
+- With a [password](#logging-in), `HELLO` needs a login first. Send `AUTH`, and `HELLO` right after it.
+- Every connection can reach another server, for example through a proxy, so ask again after connecting again.
+
+**Ask for a feature before you use it, instead of comparing versions of Nova.** Every server has `PING`, `WRITE`,
+`RANGE`, `INFO`, `AUTH`, and `HELLO`. Everything else belongs to a feature:
+
+| Feature | What it stands for |
+| --- | --- |
+| `audit` | [`AUDIT`](#who-did-what) |
+| `backup` | [`BACKUP`](#backups) |
+| `batch` | `BATCH` |
+| `delete` | [`DELETE`](#deleting-points) |
+| `describe` | Labels that aren't part of the name of a series: `TS.CREATE`, and the options of `TS.ADD`, for [Redis clients](REDIS.md) |
+| `http` | [HTTP](HTTP.md), [data from Prometheus](PROMETHEUS.md), and [PromQL](PROMQL.md). They need the setting `http_listen` |
+| `lists` | [`LIST`, `TOP`](#lists), and [`MEMORY`](#what-uses-memory) |
+| `previews` | [`EXPLAIN`](#seeing-what-a-command-would-remove) in front of `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, or `MERGE` |
+| `query` | [`QUERY` and `EXPLAIN QUERY`](#queries) |
+| `replication` | [`REPLICA`](#replication), and servers that follow a primary. It has to be turned on in the settings |
+| `retention` | [`RETENTION`](#retention) |
+| `rollup-names` | [Queries](#rollups) by the name of a rollup, such as `cpu:1m`. A server without them answers that there are no series |
+| `rollups` | [`ROLLUP`](#rollups) |
+| `rules` | Rollups from one series into another, for [Redis clients](REDIS.md): `TS.CREATERULE`, `TS.DELETERULE`, and `TS.INFO` |
+| `timeseries` | The other commands of Redis for time series, such as `TS.ADD` and `TS.RANGE`, for [Redis clients](REDIS.md) |
+
+A feature that was left out when the server was built is missing. The list says what the server can do, not what your
+user may do: without the [right](OPERATIONS.md#users), a command still gets `NOPERM`. A witness only has `replication`.
+
+[What stays the same](COMPATIBILITY.md) says what you can rely on when Nova is updated.
+
 ## Formats and limits
 
 Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
@@ -544,7 +727,8 @@ Redis](REDIS.md), in which commands are sent as lists of arguments.
 **The name of the metric and all labels have at most 12,288 bytes together, where each label counts two more. There are
 at most 256 labels.** A single name or value has no limit of its own. That is about the length of the series as it is
 written, without quotes, so the longest has about 12,000 letters of English, 6,000 of Cyrillic or Arabic, or 4,000 of
-Chinese. A longer one is refused with `INVALID_LABELS`, and the message says both sizes: "the series has 13,001 bytes of
+Chinese. A longer one is refused with `INVALID_LABELS`, or `INVALID_METRIC` if the name of the metric alone is far too
+long, and the message says both sizes: "the series has 13,001 bytes of
 names and labels, and at most 12,288 are allowed". [Rollups](#rollups) may add up to 512 bytes to the names that they
 make, and queries take those. The labels of a description (`TS.CREATE … LABELS`) have the same limit, counted on their
 own. [RFC 0016](rfcs/0016-longer-names-and-labels.md) explains the numbers.
@@ -567,15 +751,16 @@ counts twice, because files need an index of them too. A write that would create
 while existing series stay writable. This stops a label holding something unique, such as a request ID, from using
 up memory.
 
-New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
-an immutable, compressed file in the `segments` directory and deletes the log. Reads use both. Small
+New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, and at the
+latest [10 seconds](OPERATIONS.md#configuration-file) after the first of them, Nova moves them to an immutable, compressed
+file in the `segments` directory and deletes the log. Reads use both. Small
 files are merged into larger ones in the background. That needs free space for the merged file, which
 can be as large as 4 GiB. A log also ends once it has 1 GiB, even if its points take less than 64 MiB in memory.
 
-Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process can take about
-20% more, and queries need memory too. On Linux, Nova
-[lowers it by itself](OPERATIONS.md#queries-at-once) if the machine or container has less than 6 GiB. **Elsewhere, set a lower
-limit yourself**, or the system can end Nova when many series or points arrive. Writes that reach the limit
+Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process takes
+more, also for queries, so [plan for twice the limit](guides/capacity.md#memory). On Linux, Nova
+[lowers it by itself](OPERATIONS.md#queries-at-once) if the machine or container has less than 8 GiB. **Elsewhere, set a
+lower limit yourself**, or the system can end Nova when many series or points arrive. Writes that reach the limit
 wait for points to move to disk. Nova keeps an index of every file in memory, with all of its series. If series
 and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
 Writes are refused with `MEMORY_LIMIT` if the disk is failing, or if series and indexes fill the memory although
@@ -618,6 +803,7 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_RETENTION` | A limit isn't `forever` or a positive whole number with a unit |
 | `INVALID_RULE`, `RULE_LIMIT`, `UNKNOWN_RULE` | A retention rule uses an invalid label name, would be one too many, or doesn't exist |
 | `INVALID_ROLLUP`, `ROLLUP_NAME`, `ROLLUP_EXISTS`, `UNKNOWN_ROLLUP` | A [rollup](#rollups) can't be added or removed like this |
+| `NOT_IN_ROLLUP` | A query by the name of a [rollup](#rollups) asks for something that can't be calculated from what it keeps |
 | `ROLLUP_OUTPUT` | Only Nova writes the values of a [rollup](#rollups); nothing was changed |
 | `ROLLUP_FROZEN` | A deletion would split a period of a [rollup](#rollups) whose points are partly gone already |
 | `DELETION_LIMIT` | Too many deletions wait for their points to be removed, or points can't be moved to disk, for example because it is failing; nothing was deleted |
@@ -627,6 +813,7 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points, or memory is [short on the machine](OPERATIONS.md#when-memory-gets-short); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `NO_BACKUP_DIRECTORY` | The server has no [`backup_dir`](OPERATIONS.md#backups), so there are no backups |
+| `INVALID_INPUT` | A [backup](#backups) can't have this name |
 | `BACKUP_RUNNING`, `BACKUP_EXISTS` | Another backup is being made, or there is one with this name |
 | `BACKUP_DISK_FULL` | There is too little space for the backup, or the database needs it. Nothing is left of the backup |
 | `BACKUP_FAILED` | Points can't be moved to disk, so the backup would miss some. [What to do](OPERATIONS.md#other-ways-to-copy-a-database) |
@@ -639,7 +826,7 @@ identifier that a client can match on without parsing the human-readable message
 | `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is. For `REPLICA OF`, the other server doesn't answer or refuses |
 | `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted: it has none yet, or a copy that is complete goes in place now. Without `FORCE`, also while it waits for a copy: the answer then says that `REPLICA PROMOTE FORCE` promotes it with the data that it has, and says what it lacks |
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
-| `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
+| `REPLICATION_OFF` | `REPLICATE` or `REPLICA` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
 | `REPLICA_TOO_OLD` | A replica of an older version can't read what its primary writes. [Upgrade it](#upgrading): it follows by itself then |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
@@ -662,7 +849,8 @@ identifier that a client can match on without parsing the human-readable message
 | `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
-| `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
+| `TOO_MANY_CONNECTIONS` | All [`max_connections`](OPERATIONS.md#configuration-file) are taken. nova-cli, Nova's Rust client and [HTTP](HTTP.md) show this code. The server itself sends `-ERR max number of clients reached` as the first line, whatever the protocol, and closes the connection. Nothing was carried out |
+| `PROTOCOL_VERSION` | `HELLO` asked for a version of the protocol that the server doesn't speak. The connection keeps the one that it had |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
@@ -822,11 +1010,13 @@ timestamp,value
 - Numbers can be read back exactly. JSON has no numbers for infinity and for values that aren't a number, so these are
   the strings `"Infinity"`, `"-Infinity"`, and `"NaN"`.
 - `RANGE` gives `timestamp` and `value`. `QUERY` adds the series, in CSV as the column `series`. `INFO`, `MEMORY`,
-  and `EXPLAIN QUERY` give an object in JSON, and the columns `name` and `value` in CSV.
+  and `EXPLAIN` give an object in JSON, and the columns `name` and `value` in CSV.
 - `RETENTION` gives `{"default":"30d","rules":[{"limit":"1d","selector":"cpu"}]}` in JSON, and the columns `selector` and
   `limit` in CSV, where the first row has no selector and is for all other series.
 - `LIST` gives `{"more":false,"names":["cpu","memory"]}` in JSON, and the column `name` in CSV, which doesn't say whether there
   are more. `TOP` gives `[{"name":"host","series":12,"values":3}]` and the columns `name`, `series`, and for labels `values`.
+- `AUDIT` gives objects with `number`, `time`, `user`, `address`, `command`, `result`, and `count` in JSON, and columns
+  with these names in CSV.
 - A refused command is `{"error":{"code":"...","message":"..."}}` in JSON. In CSV it goes to the error output.
 - `BACKUP START` and `BACKUP STATUS` give an object in JSON, and the columns `name` and `value` in CSV.
 - The exit status is 1 if the server refused a command, in every format. It is 3 if a
@@ -952,8 +1142,8 @@ tries again.
 
 The connection can also be lost after a command was sent, but before its answer arrived. Then:
 
-- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `BACKUP STATUS`, and `RETENTION` without a
-  rule are sent once more, since they don't change anything.
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `HELLO`, `BACKUP STATUS`, `AUDIT`, and
+  `RETENTION` and `ROLLUP` alone are sent once more, since they don't change anything.
 - A backup goes on without the connection, as long as the server runs. `BACKUP STATUS` shows how it ended.
 - Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
   carried out. Read the data to find out, or send the same points again. That replaces them with
@@ -975,6 +1165,9 @@ To check the connection, run:
 cargo run --release -p nova-cli -- DOCTOR
 ```
 
-It says whether the server answers and whether the password is right. The exit status is 0 if the server answers. That
-includes a server that needs a password when none was given, so that a health check works without one. It is 1 if
-the password is wrong.
+It says whether the server answers, whether the password is right, and which versions `nova-cli` and the server have. The
+exit status is 0 if the server answers. That includes a server that needs a password when none was given, so that a health
+check works without one. It is 1 if the password is wrong, or if one of them is too old for the
+[protocol](#asking-what-a-server-can-do) of the other.
+
+If a server doesn't know a command because it is older than `nova-cli`, a note below the answer says what it lacks.

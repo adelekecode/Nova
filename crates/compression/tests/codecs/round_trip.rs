@@ -2,8 +2,9 @@
 
 use nova_compression::{
     MAX_BLOCK_BYTES, MAX_COLUMN_POINTS, MAX_STRING_BYTES, MAX_STRINGS, TimestampCodec, ValueCodec,
-    compress_block, decode_strings, decode_timestamps, decode_timestamps_into, decode_values,
-    decode_values_into, decompress_block, encode_strings, encode_timestamps, encode_values,
+    compress_block, decode_strings, decode_timestamp_runs, decode_timestamps,
+    decode_timestamps_into, decode_value_runs, decode_values, decode_values_into, decompress_block,
+    encode_strings, encode_timestamps, encode_values,
 };
 use proptest::prelude::*;
 
@@ -39,6 +40,43 @@ proptest! {
             prop_assert_eq!(&words(&decoded), &column);
             prop_assert_eq!(encoded.len(), codec.encoded_len(&column_values), "{:?}", codec);
             prop_assert!(selected.len() <= encoded.len(), "{codec:?} is smaller");
+        }
+    }
+
+    /// Runs read without unpacking them hold exactly the points of the column, and only the codecs of runs give them.
+    #[test]
+    fn runs_hold_the_points_of_the_column(stamps in timestamps(150), column in value_words(150)) {
+        for codec in TimestampCodec::ALL {
+            let encoded = codec.encode(&stamps);
+            let mut runs = Vec::new();
+            let found = decode_timestamp_runs(&encoded, stamps.len(), &mut runs).unwrap();
+            prop_assert_eq!(found, codec == TimestampCodec::DeltaRuns);
+            if found {
+                let unpacked: Vec<i64> = runs
+                    .iter()
+                    .flat_map(|&(first, step, len)| {
+                        (0..i64::try_from(len).unwrap()).map(move |at| first.wrapping_add(step.wrapping_mul(at)))
+                    })
+                    .collect();
+                prop_assert_eq!(&unpacked, &stamps);
+            } else {
+                prop_assert!(runs.is_empty());
+            }
+        }
+        let column_values = values(&column);
+        for codec in ValueCodec::ALL {
+            let encoded = codec.encode(&column_values);
+            let mut runs = Vec::new();
+            let found = decode_value_runs(&encoded, column.len(), &mut runs).unwrap();
+            prop_assert_eq!(found, codec == ValueCodec::Runs);
+            if found {
+                prop_assert!(runs.iter().all(|&(_, len)| len > 0));
+                let unpacked: Vec<f64> =
+                    runs.iter().flat_map(|&(value, len)| std::iter::repeat_n(value, len)).collect();
+                prop_assert_eq!(&words(&unpacked), &column);
+            } else {
+                prop_assert!(runs.is_empty());
+            }
         }
     }
 

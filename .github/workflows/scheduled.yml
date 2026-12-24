@@ -19,6 +19,7 @@ on:
           - prometheus
           - partition
           - faults
+          - last-server
           - advisories
 
 permissions:
@@ -227,6 +228,48 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.90.0
       - run: sudo apt-get update && sudo apt-get install -y libfaketime
       - run: cargo test --locked -p nova-server --test clock --test network -- --test-threads 1
+
+  # People also update their programs before their server. Our packages and nova-cli have to work with the server of the last
+  # release then, and say clearly what it lacks. The other direction is checked for every change, in clients.yml.
+  last-server:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'last-server'
+    name: Today's clients with the server of the last release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # With all tags.
+          fetch-depth: 0
+      # Until there is a release, all other steps do nothing.
+      - id: last
+        run: scripts/last_release.sh "$RUNNER_TEMP/last" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@1.90.0
+        if: steps.last.outputs.tag != ''
+      - name: Build the last server and today's nova-cli
+        if: steps.last.outputs.tag != ''
+        run: |
+          cargo build --locked --manifest-path "$RUNNER_TEMP/last/Cargo.toml" --target-dir "$RUNNER_TEMP/last-target" -p nova-server
+          cargo build --locked -p nova-cli
+      - uses: actions/setup-python@v7.1.0
+        if: steps.last.outputs.tag != ''
+        with:
+          python-version: 3.14.11
+      - uses: actions/setup-node@v7.2.0
+        if: steps.last.outputs.tag != ''
+        with:
+          node-version: 24.24.0
+      - name: Python and Node.js
+        if: steps.last.outputs.tag != ''
+        run: |
+          pip install -r clients/python/requirements.txt
+          npm ci --ignore-scripts --prefix clients/typescript/package
+          python clients/check.py python/package typescript/package --older-server \
+            --server "$RUNNER_TEMP/last-target/debug/nova-server"
+      - name: nova-cli
+        if: ${{ !cancelled() && steps.last.outputs.tag != '' }}
+        run: scripts/check_cli.sh "$RUNNER_TEMP/last-target/debug/nova-server" target/debug/nova-cli
 
   advisories:
     # A manual start may pick this job alone. The weekly schedule runs every job.

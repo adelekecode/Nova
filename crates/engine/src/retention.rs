@@ -9,7 +9,7 @@ use std::{
 
 use nova_index::Matcher;
 use nova_storage::{Segment, StoredRule, StoredRules, load_rules};
-use nova_types::{MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
+use nova_types::{LabelSet, MetricName, Retention, Selector, SeriesKey, is_valid_label_name};
 
 use crate::{
     AppliedLimit, EngineError,
@@ -112,7 +112,7 @@ impl Rules {
 
     /// Returns how long the points of a series are kept.
     pub fn of(&self, key: &SeriesKey) -> Retention {
-        if let Some(rule) = self.rollups.with_output(&key.metric) {
+        if let Some(rule) = self.rollups.output_of(key) {
             return rule.rollup.retention;
         }
         let described = self.descriptions.retention(key);
@@ -128,7 +128,7 @@ impl Rules {
 
     /// Returns where the limit of a series comes from.
     pub fn applied_to(&self, key: &SeriesKey) -> AppliedLimit {
-        if let Some(rule) = self.rollups.with_output(&key.metric) {
+        if let Some(rule) = self.rollups.output_of(key) {
             return AppliedLimit::Rollup(rule.rollup.name.clone());
         }
         if self.descriptions.retention(key).is_some() {
@@ -238,6 +238,24 @@ impl SharedRules {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
     }
 
+    /// Returns what the rules would be after a change, and what the file would hold then, or `None` if `change` returns
+    /// false.
+    pub fn changed(
+        &self,
+        before: &Rules,
+        change: impl FnOnce(&mut Vec<RetentionRule>, &mut Rollups) -> Result<bool, EngineError>,
+    ) -> Result<Option<(Arc<Rules>, StoredRules)>, EngineError> {
+        let mut rules = before.list();
+        let mut rollups = Rollups::clone(&before.rollups);
+        if !change(&mut rules, &mut rollups)? {
+            return Ok(None);
+        }
+        let stored = self.to_stored(&rules, &rollups);
+        let descriptions = Arc::clone(&before.descriptions);
+        let rules = Rules::new(before.default, rules, Arc::new(rollups), descriptions)?;
+        Ok(Some((Arc::new(rules), stored)))
+    }
+
     /// Changes the rules, on disk first, which `store` does. Nothing changes if `change` returns false or an error.
     ///
     /// `log` runs once the new rules are known to be valid, and before they are stored, so that the log never has a
@@ -250,15 +268,9 @@ impl SharedRules {
     ) -> Result<bool, EngineError> {
         let _changing = self.hold();
         let before = self.get();
-        let mut rules = before.list();
-        let mut rollups = Rollups::clone(&before.rollups);
-        if !change(&mut rules, &mut rollups)? {
+        let Some((rules, stored)) = self.changed(&before, change)? else {
             return Ok(false);
-        }
-        let stored = self.to_stored(&rules, &rollups);
-        let descriptions = Arc::clone(&before.descriptions);
-        let rules = Rules::new(before.default, rules, Arc::new(rollups), descriptions)?;
-        let rules = Arc::new(rules);
+        };
         log()?;
         if let Err(error) = store(&stored) {
             // The new file can be in place although it isn't certain to stay. Without this, rules that
@@ -345,10 +357,17 @@ impl Cutoffs {
     }
 
     /// Returns the last timestamp of a series that reads can see. Values of rollups are hidden until their period is
-    /// complete.
+    /// complete. The points of a destination from before its rule are always visible, also while the rule catches up.
     pub fn last_visible(&self, key: &SeriesKey) -> i64 {
-        let rule = self.rollups().with_output(&key.metric);
-        rule.map_or(i64::MAX, |rule| rule.times.last_visible())
+        let rule = self.rollups().output_of(key);
+        rule.map_or(i64::MAX, |rule| {
+            let last = rule.times.last_visible();
+            if rule.destination().is_some() {
+                last.max(rule.first_series_period().saturating_sub(1))
+            } else {
+                last
+            }
+        })
     }
 
     /// Returns whether calculating this for many series of a metric can take long.
@@ -360,6 +379,15 @@ impl Cutoffs {
     /// rules nor the clock were changed in between.
     pub fn confirm(&self, earlier: &Self) -> bool {
         Arc::ptr_eq(&self.rules, &earlier.rules) && self.now >= earlier.now
+    }
+
+    /// Returns a timestamp before which all points of a metric have expired, whatever the labels of their series are, or
+    /// `i64::MIN` if that depends on the series.
+    pub fn of_all(&self, metric: &MetricName) -> i64 {
+        if self.rules.has_conditions(metric) || self.rules.descriptions.len() > 0 {
+            return i64::MIN;
+        }
+        self.of(&SeriesKey::new(metric.clone(), LabelSet::default()))
     }
 
     /// Returns a timestamp from which no point of any series has expired. Nothing from then on is ever removed.

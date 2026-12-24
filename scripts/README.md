@@ -13,7 +13,21 @@ Small helpers for development. They fail clearly, document what they need, and c
 ## Versions
 
 `python3 scripts/check_versions.py` checks that Nova and its packages for Python and Node.js have the same version,
-because they are released together. It runs in CI and only needs Python 3.11 or newer.
+because they are released together. It also checks that the READMEs name the versions of Rust and of the Redis clients that
+are tested, and that this page has every script. It runs in CI and only needs Python 3.11 or newer.
+
+## Answers that stay the same
+
+`python3 scripts/check_protocol.py origin/main` checks that no request and answer in `crates/server/tests/protocol` was
+changed or removed since that commit, because [programs rely on them](../docs/COMPATIBILITY.md). Requests can be added. It
+runs in CI and only needs Python 3.9 or newer. That the server gives these answers is a test of `nova-server`.
+
+## Working with the last release
+
+`scripts/last_release.sh DIRECTORY` writes the source of the last release into a new directory and prints its tag, or says
+that there is none yet. `scripts/check_cli.sh NOVA_SERVER NOVA_CLI` checks that a server and a `nova-cli` of different
+versions work together. CI uses both to run the clients of the last release with today's server, and once a week today's
+clients with the last server. `clients/check.py --older-server` accepts what an older server lacks, if our packages say so.
 
 ## Licenses
 
@@ -91,6 +105,24 @@ python3 scripts/compare_prometheus.py --prometheus target/prometheus --nova targ
 `get_prometheus.sh` downloads the right version for Linux on x86-64, and checks it. For other systems, unpack
 [its release](https://github.com/prometheus/prometheus/releases) yourself. The comparison only needs Python 3.10 or newer.
 
+## nova-cli in a terminal
+
+`python3 scripts/cli_terminal.py target/debug` uses `nova-cli` in a terminal as a person would, and checks that it leaves
+the terminal as it found it, however it ends. CI runs it for every change. It needs Linux or macOS.
+
+## Grafana
+
+`grafana_check.py` asks a running Grafana for every query of every panel in the
+[dashboards](../deploy/grafana/README.md), and fails if one shows nothing. Start `deploy/grafana/compose.yaml` first. CI runs
+it when these files change.
+
+## Networks that fail
+
+`sudo python3 scripts/partition.py target/release/nova-server` runs three voters of [automatic
+failover](../docs/COMMANDS.md#automatic-failover), and cuts and restores the links between them while clients write. It fails
+if two servers confirm writes at the same time, or if a confirmed write disappears. It needs Linux and root, and runs each
+week. `--trial` tries the script on any system, and cuts nothing.
+
 ## Profiling
 
 Both scripts build Nova with debugging symbols in `target/profiling`, put it under load with
@@ -123,6 +155,34 @@ answered. Reads of all points may be refused with `MEMORY_LIMIT` while memory is
 groups version 2 and root, and runs in CI. `--trial` tries the script on any system, without the limit and the other
 program.
 
+## Hours and days
+
+`python3 scripts/soak.py target/release/nova-server --hours 5 --work /var/tmp/soak` writes and reads for as long as it
+is told, with points that expire after `--retention` (1h). Each writer has series that stay and series that come and go,
+one replaced every two seconds, as containers do. Every answer is checked against what was written: each confirmed
+point with the value that follows from its series and timestamp, nothing that wasn't written, exact counts and sums, and
+no points older than the limit. Now and then it makes a backup, deletes points, changes a rollup and a rule of
+retention, and lets Redis clients connect and leave. Nova is restarted once in the middle and once at the end, and
+every series is read back whole each time.
+
+Every minute it notes Nova's memory, open files, the size and number of its files, its series, the merges that wait, and
+whether something fails, in `samples.csv`. Once the first expiry has settled, it fits a line through the samples of each
+stretch without a restart, and fails if the slope per hour is clearly above zero and above the limit: 2 MiB of memory,
+one open file, 4 MiB on disk, eight files, and 50 series per hour, each with an option such as `--limit-resident-mib`.
+They come from the first runs on GitHub. The
+table at the end gives each slope with its uncertainty and the smallest leak that the run could have seen. On Linux it
+also shows, without judging them, the slopes of the bytes that jemalloc counts in use and of those it holds: the first
+growing is a leak, and only the second growing is the allocator keeping freed pages. A run too
+short to judge exits with 2. It also fails if a write or a chore was refused, no write was confirmed for 30 seconds,
+merges waited during the whole last half, or Nova reported a fault or an unusable segment. The samples stay in the file
+also when it fails or is interrupted.
+
+It runs for five hours [every Saturday](../.github/workflows/soak.yml), and when started by hand, with a number of
+restarts and the minutes before the fit as inputs, and for half an hour on a disk that takes 20 MB
+and 200 writes per second, through `systemd-run` as in `slow_disk.sh`. Runs of days work the same way with `--hours 72`,
+on a machine of their own. `--check` tries the judging of growth with made-up samples, in a second, as the normal
+checks do. `--minutes 1` tries the rest.
+
 ## Starting again
 
 `restart.py` measures how long the server takes to start with many series, how much memory it needs until then, and
@@ -154,7 +214,10 @@ It needs Python 3.9 or newer, and the program `prometheus` of version 3.17. Its 
 
 `slow_disk.sh` shows what merging large segments costs writes. It first prepares a database with many segments that are
 not merged yet. Then it puts the same load on two servers in turns, each with a copy of that database: one that only
-moves points to disk (B), and one that also merges (C).
+moves points to disk (B), and one that also merges (C). One more client reads the latest points meanwhile, and another one older points of the prepared database, which come
+from the disk. At the end,
+each server runs once more with `--durability always`, where every write waits for a synchronization of its own, and
+once with `--durability group`, where the writes that wait share one.
 
 ```bash
 scripts/slow_disk.sh /mnt/data            # the disk as it is
@@ -181,13 +244,30 @@ If `nova-bench` warns that requests were never sent, the results only show that 
 | Variable | Default | |
 | --- | ---: | --- |
 | `RATE` | 500 | Requests per second |
+| `ALWAYS_RATE` | 100 | Requests per second in the runs with `--durability always` |
+| `GROUP_RATE` | the rate of the other runs | Requests per second in the runs with `--durability group` |
+| `READERS` | 1 | Clients that read the latest points, in every run. Each sends its next read as soon as it has an answer |
+| `DISK_READERS` | 1 | Clients that read about 100 older points of a random prepared series at a random time, in every run |
 | `DATASET` | iot | Data to write, as for `nova-bench`. Data that compresses well leaves little to merge |
 | `BATCH_SIZE` | 20 | Points in each request |
 | `CLIENTS` | 64 | Connections |
-| `SECONDS_PER_RUN` | 300 | There are six runs |
+| `SECONDS_PER_RUN` | 300 | There are ten runs |
 | `REPEATS` | 3 | How often each server is measured |
 | `SEGMENT_POINTS` | 100000 | Points after which a segment is moved to disk |
 | `PREPARED_SEGMENTS` | 64 | Segments of the prepared database, at least 8 |
 | `PREPARED_POINTS` | 10000000 | Points in each of them |
 | `PREPARE_SECONDS` | 1800 | The script stops if preparing takes longer |
 | `PORT`, `STATUS_PORT` | 17422, 17423 | Ports on this machine |
+
+## Kubernetes
+
+`python3 scripts/kubernetes_check.py chart` checks the [chart](../deploy/kubernetes/README.md) with Helm. With `cluster`
+in place of `chart`, it follows the whole guide: one server, replicas, a promotion, and the chart with encryption. It
+uses the current cluster of `kubectl` and **deletes the disks that it made there**, so give it one to throw away. CI does
+this with [kind](https://kind.sigs.k8s.io) when these files change, and once a week:
+
+```bash
+docker build --tag nova:dev .
+kind create cluster && kind load docker-image nova:dev
+python3 scripts/kubernetes_check.py cluster
+```

@@ -75,6 +75,8 @@ const KEPT_PERIOD: Duration = if cfg!(test) {
 };
 /// How many copies of indexes are written in one round, so that other work doesn't wait long.
 const COPIES_AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
+/// How often the notes about damaged logs are read again while there are any, since people delete them by hand.
+const DAMAGED_LOGS_PERIOD: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
 /// How often notes about lost points are checked again.
 const NOTES_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// When segments that can't be read are tried again, after the start or the last attempt. The last pause repeats.
@@ -529,6 +531,8 @@ pub struct Checkpointer {
     unusable_tries: usize,
     /// When to check the notes about lost points again.
     notes_at: Instant,
+    /// When the notes about damaged logs are read again, if there are any.
+    damaged_logs_at: Instant,
     settling: Settling,
     /// The log that takes new writes and when that was first seen, if it has points.
     memory_since: Option<(u64, Duration)>,
@@ -559,7 +563,7 @@ impl Checkpointer {
                 path = %segment.path.display(),
                 error = %segment.error,
                 is_known,
-                "a segment can't be read, so reads that may need it fail until it can"
+                "a segment can't be read, so reads go on without its points until it can"
             );
         }
         let unusable_at =
@@ -590,6 +594,7 @@ impl Checkpointer {
             unusable_at,
             unusable_tries: 0,
             notes_at: Instant::now(),
+            damaged_logs_at: Instant::now(),
             settling,
             memory_since: None,
             kept_removed_at: None,
@@ -597,6 +602,9 @@ impl Checkpointer {
             removal_at: None,
             refusals_seen: 0,
         };
+        // So that the status is right before the first round. Damage that no one has read yet isn't known.
+        let (segments, divided) = checkpointer.sizes_to_merge();
+        checkpointer.count_waiting(&segments, &divided);
         thread::Builder::new()
             .name("nova-checkpoint".into())
             .spawn(move || checkpointer.run())
@@ -632,6 +640,7 @@ impl Checkpointer {
             self.write_index_copies();
             // Only what nothing else could make room for.
             self.remove_kept_logs();
+            self.read_damaged_logs();
             if self.is_failing() && self.has_made_room && self.try_checkpoint() {
                 // Nothing could be merged before that, and writes may need it.
                 shared.signals.request();
@@ -809,12 +818,17 @@ impl Checkpointer {
         // After a failure, looking for points to remove has to wait as well.
         let next = self.merge_at.or(expiry_at);
         let notes_at = self.shared.gaps.has_any().then_some(self.notes_at);
+        let damaged_logs_at = self
+            .shared
+            .has_damaged_logs()
+            .then_some(self.damaged_logs_at);
         let gaps_at = self.shared.gaps.next_due().into_iter().chain(notes_at);
         let next = next
             .into_iter()
             .chain(self.removal_at)
             .chain(self.unusable_at)
             .chain(self.kept_due())
+            .chain(damaged_logs_at)
             .chain(gaps_at)
             .min();
         next.map_or(Wait::Request, Wait::RequestUntil)
@@ -957,6 +971,9 @@ impl Checkpointer {
         match nova_storage::on_disk(|| recovery::remove_oldest_kept(&self.shared.directory)) {
             Ok(Some(note)) => {
                 self.kept_removed_at = Some(Instant::now());
+                // At once and before it counts, so that the status never shows files that count as deleted.
+                self.damaged_logs_at = Instant::now();
+                self.read_damaged_logs();
                 self.shared.metrics.damaged_logs_removed.increment();
                 warn!(
                     log = note.log,
@@ -970,6 +987,17 @@ impl Checkpointer {
                 warn!(%error, "failed to delete the files kept for a damaged log on a full disk");
             }
         }
+    }
+
+    /// Reads the notes about damaged logs again when that is due, while the status shows any, so that it no longer
+    /// shows those that someone deleted. Off the memory lock, so that the status never waits for the disk.
+    fn read_damaged_logs(&mut self) {
+        let now = Instant::now();
+        if self.damaged_logs_at > now || !self.shared.has_damaged_logs() {
+            return;
+        }
+        self.damaged_logs_at = now + DAMAGED_LOGS_PERIOD;
+        self.shared.read_damaged_logs();
     }
 
     /// When kept files can be deleted next, while the disk is too full for writes.
@@ -1474,28 +1502,9 @@ impl Checkpointer {
                 removed = Err(error);
             }
             self.keep_reserve();
-            let (segments, places, in_round, older) = {
-                let files = self.shared.lock_files();
-                let in_round = files.notes.in_round().clone();
-                (
-                    files.store.segments().to_vec(),
-                    divisions(&files.store),
-                    in_round,
-                    // These stay as they are while one before them can't be read, so that the order of segments is
-                    // kept.
-                    files.store.older_than_unusable(),
-                )
-            };
-            let sizes = segments.iter().enumerate().map(|(position, segment)| {
-                let path = segment.path();
-                // This keeps it and the segments on either side of it apart.
-                if self.damaged.contains(path) || in_round.contains(path) || position < older {
-                    FINISHED_BYTES
-                } else {
-                    segment.file_bytes()
-                }
-            });
-            let divided = Divided::new(&sizes.collect::<Vec<_>>(), &places);
+            let (segments, divided) = self.sizes_to_merge();
+            // Also when this merge fails or has no room: then it still waits.
+            self.count_waiting(&segments, &divided);
             let next = self
                 .next_relief(&segments, &divided)
                 .or_else(|| next_merge(&divided.sizes));
@@ -1523,6 +1532,39 @@ impl Checkpointer {
                 return Ok(());
             }
         }
+    }
+
+    /// Counts the merges that wait, for the status and [`Engine::preview_merge`](crate::Engine::preview_merge).
+    fn count_waiting(&self, segments: &[Arc<DiskSegment>], divided: &Divided) {
+        let waiting = &self.shared.metrics.waiting_merges;
+        waiting.count(divided, |position| segments[position].points());
+    }
+
+    /// Returns the segments on disk, and their sizes as the merge policy sees them: with [`FINISHED_BYTES`] for those
+    /// that can't be merged now, and between those that no merge may join.
+    fn sizes_to_merge(&self) -> (Vec<Arc<DiskSegment>>, Divided) {
+        let (segments, places, in_round, older) = {
+            let files = self.shared.lock_files();
+            let in_round = files.notes.in_round().clone();
+            (
+                files.store.segments().to_vec(),
+                divisions(&files.store),
+                in_round,
+                // These stay as they are while one before them can't be read, so that the order of segments is kept.
+                files.store.older_than_unusable(),
+            )
+        };
+        let sizes = segments.iter().enumerate().map(|(position, segment)| {
+            let path = segment.path();
+            // This keeps it and the segments on either side of it apart.
+            if self.damaged.contains(path) || in_round.contains(path) || position < older {
+                FINISHED_BYTES
+            } else {
+                segment.file_bytes()
+            }
+        });
+        let divided = Divided::new(&sizes.collect::<Vec<_>>(), &places);
+        (segments, divided)
     }
 
     /// Returns the positions of sizes whose segments have indexes that take up memory that writes may need soon.
@@ -1906,7 +1948,9 @@ pub mod tests {
     use super::{DiskSegment, Stage};
     use crate::{
         Engine, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions, UnclearStart,
-        inspect_logs, logs, repair_logs,
+        inspect_logs, logs,
+        merge_policy::{FAN_OUT, MergePreview},
+        repair_logs,
         retention::tests::{DAY, START, Setup, let_it_run, read, wait_until, write},
     };
 
@@ -2364,6 +2408,42 @@ pub mod tests {
         assert_complete(&engine, written + 500);
         let points = u64::try_from(written + 500).unwrap();
         assert_eq!(engine.metrics().points_written.get(), points);
+    }
+
+    #[test]
+    fn a_preview_says_what_merging_then_does() {
+        let directory = tempdir().unwrap();
+        let fail = |stage| match stage {
+            Stage::Merging => Err(Error::other("injected failure")),
+            _ => Ok(()),
+        };
+        let engine = Engine::open_with_hook(directory.path(), limits(500), hook(fail)).unwrap();
+        for start in 0..FAN_OUT {
+            assert_eq!(engine.preview_merge(), MergePreview::default());
+            let first = i64::try_from(start * 500).unwrap();
+            engine.commit_one(batch(first, 500)).unwrap();
+            wait_until("a segment", || engine.disk_segment_count() == start + 1);
+        }
+        wait_until("a merge", || engine.status().merge_failure.is_some());
+        let (preview, status) = (engine.preview_merge(), engine.status());
+        let expected = MergePreview {
+            merges: 1,
+            segments: FAN_OUT,
+            points: u64::try_from(FAN_OUT * 500).unwrap(),
+            bytes: status.disk_bytes,
+        };
+        assert_eq!(preview, expected);
+        assert_eq!(preview.merges, status.merges_waiting);
+        assert_eq!(preview.bytes, status.merge_waiting_bytes);
+        drop(engine);
+
+        let engine = Engine::open_with_limits(directory.path(), limits(500)).unwrap();
+        wait_until("the merge", || engine.disk_segment_count() == 1);
+        wait_until_idle(&engine);
+        assert_eq!(engine.preview_merge(), MergePreview::default());
+        let merged = engine.shared.read_memory().disk()[0].points();
+        assert_eq!(merged, preview.points);
+        assert_complete(&engine, i64::try_from(FAN_OUT * 500).unwrap());
     }
 
     #[test]

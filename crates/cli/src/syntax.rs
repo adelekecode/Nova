@@ -15,7 +15,9 @@ pub const COMMANDS: &[&str] = &[
     "MEMORY",
     "DELETE",
     "BACKUP",
+    "AUDIT",
     "INFO",
+    "HELLO",
     "REPLICA",
     "IMPORT",
     "EXPORT",
@@ -49,7 +51,9 @@ const NEXT_WRITE: &[&str] = &["[<series> <time> <value> ...]"];
 const RANGE: &[&str] = &["<series>", "<start>", "<end>"];
 const QUERY: &[&str] = &["<selector>", "<start>", "<end>", "[<operation>]"];
 const LIVE: &[&str] = &["<selector>", "[<period>]", "[<operation>]"];
-const EXPLAIN: &[&str] = &["QUERY", "<selector>", "<start>", "<end>", "[<operation>]"];
+const EXPLAIN: &[&str] = &[
+    "QUERY <selector> <start> <end> [<operation>] | DELETE ... | RETENTION SET <selector> <limit> | RETENTION REMOVE <selector> | MERGE",
+];
 const EVERY: &[&str] = &["[EVERY <period>]", GROUPING];
 const GROUPING: &str = "[BY <label>,... | COMBINED]";
 
@@ -102,14 +106,23 @@ pub fn following(words: &[&str]) -> Following {
         "RANGE" => positional(RANGE, arguments),
         "QUERY" | "CHART" => query(arguments),
         "LIVE" => live(arguments),
+        "HELLO" if arguments.is_empty() => Following::arguments(&["[<version>]"]),
         "LATENCY" if arguments.is_empty() => Following::arguments(&["[<period>]"]),
         "EXPLAIN" => match arguments.split_first() {
             None => Following {
-                keywords: &EXPLAIN[..1],
+                keywords: &["QUERY", "DELETE", "RETENTION", "MERGE"],
                 arguments: EXPLAIN,
             },
-            Some((name, arguments)) if name.eq_ignore_ascii_case("QUERY") => query(arguments),
-            Some(_) => Following::default(),
+            Some((name, arguments)) => match name.to_ascii_uppercase().as_str() {
+                "QUERY" => query(arguments),
+                "DELETE" => delete(arguments),
+                "RETENTION" if arguments.is_empty() => Following {
+                    keywords: &["SET", "REMOVE"],
+                    arguments: &["SET <selector> <limit> | REMOVE <selector>"],
+                },
+                "RETENTION" => retention(arguments),
+                _ => Following::default(),
+            },
         },
         "RETENTION" => retention(arguments),
         "ROLLUP" => rollup(arguments),
@@ -156,6 +169,7 @@ pub fn following(words: &[&str]) -> Following {
         "LIST" => list(arguments),
         "TOP" => top(arguments),
         "MEMORY" => positional(&["[<selector>]"], arguments),
+        "AUDIT" => positional(&["[<count>]"], arguments),
         _ => Following::default(),
     }
 }
@@ -474,6 +488,28 @@ mod tests {
     }
 
     #[test]
+    fn knows_what_can_be_explained() {
+        for (words, expected) in [
+            (
+                "EXPLAIN",
+                "QUERY <selector> <start> <end> [<operation>] | DELETE ... | RETENTION SET <selector> <limit> | \
+                 RETENTION REMOVE <selector> | MERGE",
+            ),
+            ("EXPLAIN MERGE", ""),
+            ("EXPLAIN DELETE cpu", "<start> <end> | ALL"),
+            (
+                "EXPLAIN RETENTION",
+                "SET <selector> <limit> | REMOVE <selector>",
+            ),
+            ("EXPLAIN RETENTION SET cpu", "<limit>"),
+            ("EXPLAIN query cpu", "<start> <end> [<operation>]"),
+            ("EXPLAIN WRITE", ""),
+        ] {
+            assert_eq!(missing(words), expected, "{words}");
+        }
+    }
+
+    #[test]
     fn knows_what_each_command_still_needs() {
         for (words, expected) in [
             ("PING", ""),
@@ -486,9 +522,8 @@ mod tests {
             ("BATCH cpu 1 2 cpu", "<time> <value>"),
             ("RANGE cpu", "<start> <end>"),
             ("QUERY cpu 1", "<end> [<operation>]"),
-            ("EXPLAIN", "QUERY <selector> <start> <end> [<operation>]"),
-            ("EXPLAIN query cpu", "<start> <end> [<operation>]"),
-            ("EXPLAIN WRITE", ""),
+            ("AUDIT", "[<count>]"),
+            ("AUDIT 5", ""),
             ("RETENTION", "[SET <selector> <limit> | REMOVE <selector>]"),
             ("RETENTION set", "<selector> <limit>"),
             ("RETENTION SET cpu", "<limit>"),
@@ -626,6 +661,8 @@ mod tests {
     fn knows_what_a_replica_command_still_needs() {
         for (words, expected) in [
             ("REPLICA", "[PROMOTE [FORCE | ALONE] | OF <address>]"),
+            ("HELLO", "[<version>]"),
+            ("HELLO 1", ""),
             ("REPLICA promote", "[FORCE | ALONE]"),
             ("REPLICA PROMOTE FORCE", ""),
             ("REPLICA PROMOTE ALONE", ""),
@@ -684,6 +721,12 @@ mod tests {
             "RANGE cpu 1 2",
             "QUERY cpu 1 2",
             "EXPLAIN QUERY cpu 1 2 LAST 1",
+            "EXPLAIN DELETE MATCHING cpu ALL",
+            "EXPLAIN RETENTION SET cpu 1d",
+            "EXPLAIN RETENTION REMOVE cpu",
+            "EXPLAIN MERGE",
+            "AUDIT",
+            "AUDIT 5",
             "QUERY cpu 1 2 AVG EVERY 5 BY host",
             "QUERY cpu 1 2 AVG EVERY 5 COMBINED",
             "QUERY cpu 1 2 AVG BY host",

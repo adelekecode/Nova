@@ -213,7 +213,16 @@ mod tests {
 
     #[test]
     fn completes_arguments() {
-        assert_eq!(press_tab("EXPLAIN |"), ["EXPLAIN QUERY |"]);
+        assert_eq!(
+            press_tab("EXPLAIN |"),
+            [
+                "EXPLAIN QUERY |",
+                "EXPLAIN DELETE |",
+                "EXPLAIN RETENTION |",
+                "EXPLAIN MERGE|"
+            ]
+        );
+        assert_eq!(press_tab("EXPLAIN d|"), ["EXPLAIN DELETE |"]);
         assert_eq!(press_tab("RETENTION s|"), ["RETENTION SET |"]);
         assert_eq!(
             press_tab("retention set cpu |"),
@@ -260,7 +269,7 @@ mod tests {
             ("WRITE cpu ", "<time> <value>"),
             ("w", "rite <series> <time> <value>"),
             ("PIN", "G"),
-            ("EXPLAIN ", "QUERY <selector> <start> <end> [<operation>]"),
+            ("EXPLAIN QUERY ", "<selector> <start> <end> [<operation>]"),
             ("QUERY cpu 0 9 ", "[<operation>]"),
             ("QUERY cpu 0 9", " [<operation>]"),
             (

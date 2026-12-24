@@ -166,7 +166,8 @@ fn a_commit_counts_the_series_that_each_write_creates() {
         let results = engine.commit(writes).unwrap();
         results.into_iter().map(Result::unwrap).collect()
     };
-    assert_eq!(count(writes()), [1, 0, 2]);
+    // A described series counts when its first point arrives.
+    assert_eq!(count(writes()), [2, 0, 2]);
     assert_eq!(count(writes()), [0, 0, 0]);
 }
 
@@ -284,6 +285,46 @@ fn a_failed_synchronization_stops_writes_and_stores_the_points_again() {
         drop(engine);
         let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
         assert_eq!(timestamps(&engine), [0, 2]);
+    }
+}
+
+/// A failed write can cost the log a mark that wasn't synchronized. A start would cut the log there, so no later write may go
+/// into it, even while no new log can be started.
+#[test]
+fn nothing_follows_a_mark_that_a_failed_write_can_have_lost() {
+    for has_mark in [false, true] {
+        let directory = tempdir().unwrap();
+        let failing = Arc::new(Mutex::new(None));
+        let fails = Arc::clone(&failing);
+        let fail = hook(move |stage| {
+            if *fails.lock().unwrap() == Some(stage) {
+                return Err(Error::other("injected failure"));
+            }
+            Ok(())
+        });
+        let options = options(Durability::Group, 100, NEVER);
+        let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+        let log = engine.wal_path();
+        write(&engine, 0).unwrap();
+        if has_mark {
+            engine.shared.mark_log(&mut engine.shared.lock_log());
+        }
+
+        *failing.lock().unwrap() = Some(Stage::Append);
+        assert_eq!(write(&engine, 1).unwrap_err().code(), "IO");
+        *failing.lock().unwrap() = Some(Stage::LogCreating);
+        for _ in 0..2 {
+            assert_eq!(write(&engine, 2).is_err(), has_mark);
+        }
+        assert_eq!(engine.wal_path(), log);
+        *failing.lock().unwrap() = None;
+        write(&engine, 3).unwrap();
+        assert_eq!(engine.wal_path() != log, has_mark);
+        let expected: &[i64] = if has_mark { &[0, 3] } else { &[0, 2, 3] };
+        assert_eq!(timestamps(&engine), expected);
+        drop(engine);
+        let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
+        assert_eq!(timestamps(&engine), expected);
     }
 }
 
@@ -1014,9 +1055,15 @@ fn many_short_operations_dont_add_up() {
     let directory = tempdir().unwrap();
     let slow = Arc::new(AtomicBool::new(true));
     let is_slow = Arc::clone(&slow);
+    // How long one lasted at most, in microseconds: a busy machine sleeps for longer than it was asked to.
+    let slowest = Arc::new(AtomicU64::new(0));
+    let slowest_so_far = Arc::clone(&slowest);
     let engine = with_background_disk(directory.path(), little_memory(), move |waiter| {
         if matches!(waiter, Waiter::Checkpoint) && is_slow.load(SeqCst) {
+            let started = Instant::now();
             thread::sleep(Duration::from_millis(50));
+            let micros = u64::try_from(started.elapsed().as_micros()).unwrap();
+            slowest_so_far.fetch_max(micros, SeqCst);
         }
     });
     let writing = Writing::start(&engine);
@@ -1037,9 +1084,10 @@ fn many_short_operations_dont_add_up() {
         longest >= Duration::from_millis(600),
         "no write waited long: {longest:?}"
     );
+    let slowest = Duration::from_micros(slowest.load(SeqCst));
     assert!(
-        most < Duration::from_millis(200),
-        "short operations added up to {most:?}"
+        most < slowest + Duration::from_millis(150),
+        "operations of at most {slowest:?} added up to {most:?}"
     );
 }
 

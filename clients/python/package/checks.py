@@ -8,7 +8,7 @@ import time
 
 import redis
 
-from nova_timeseries import Backup, NewPoint, NotStored, Nova, Point, Retention, series_name
+from nova_timeseries import Backup, MissingFeature, NewPoint, NotStored, Nova, Point, Retention, series_name
 from nova_timeseries._answers import parse_series
 
 port, protocol = int(sys.argv[1]), int(sys.argv[2])
@@ -29,6 +29,9 @@ def check(name, test):
     try:
         test()
         print(f"ok {name}", flush=True)
+    except MissingFeature as error:
+        # Only accepted from a server that is older than this. See --older-server in check.py.
+        print(f"lacks {name}: {error}", flush=True)
     except Exception as error:
         failed = True
         print(f"FAILED {name}: {type(error).__name__}: {str(error)!r}", flush=True)
@@ -190,6 +193,15 @@ def makes_backups():
     equal((status["running"], status["last"], status["last_result"]), ("none", f"{run}-backup", "complete"))
 
 
+def says_what_it_can_do():
+    hello = nova.hello()
+    assert hello.version, hello
+    equal(hello.protocol, 1)
+    assert {"batch", "query", "rollups"} <= hello.features, hello
+    # The connection still speaks the same version of the Redis protocol.
+    equal(nova.range(kitchen, start, start), [Point(start, 21)])
+
+
 def reports_refused_points():
     # The server of these checks allows 2,000 series for a metric. See check.py.
     points = {(series_name(f"{run}.limit", id=str(number)), start, number) for number in range(2100)}
@@ -250,6 +262,7 @@ check("lists metrics, labels, values, and series", lists_names)
 check("shows the retention", shows_the_retention)
 check("keeps rollups", keeps_rollups)
 check("makes backups", makes_backups)
+check("says what the server can do", says_what_it_can_do)
 check("reports points that the server refuses", reports_refused_points)
 check("hands back points when the server is away", hands_back_points)
 check("stores points that were written while the server restarted", works_during_a_restart)

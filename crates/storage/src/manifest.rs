@@ -21,6 +21,8 @@ const VERSION: u32 = 1;
 const VERSION_WITH_REQUIRED_FILES: u32 = 2;
 /// Ends with how far each rollup is. Other builds would delete points that a rollup still needs.
 const VERSION_WITH_ROLLUPS: u32 = 3;
+/// The newest version that this build writes. See [`crate::WRITTEN_FORMATS`].
+pub(crate) const NEWEST_VERSION: u32 = VERSION_WITH_ROLLUPS;
 /// Most live segments, which bounds how much memory reading a manifest can use.
 const MAX_SEGMENTS: usize = 1 << 20;
 /// Most rollups, for the same reason.

@@ -19,6 +19,7 @@ curl -s http://127.0.0.1:7423/status
 | [Segments can't be merged or cleaned](merge-failed.md) | If a file is damaged | Make a copy, then look with `nova-server repair` |
 | [Rollups can't be calculated](rollup-failed.md) | No | Read the reason, which mostly is the disk or a limit on series |
 | [Writes can be missing from a damaged log](damaged-log.md) | **Some may be lost** | Find out what is missing, then delete the kept files |
+| [Segments can't be read](segments-missing.md) | **Yes**, if a file is damaged or gone | Find the reason in the log, and bring the file back |
 | **The disk** | | |
 | [Writes are refused, because the disk is almost full](disk-full.md) | No | Make room |
 | [The disk is filling up](disk-filling-up.md) | No | Find out what takes the space |
@@ -27,7 +28,7 @@ curl -s http://127.0.0.1:7423/status
 | [The disk doesn't answer](disk-not-answering.md) | Not yet | Check the disk, and wait |
 | **Backups** | | |
 | [The last backup failed](backup-failed.md) | No | Read the reason, which mostly is space |
-| [The database can't be opened again after a stop](segments-unusable.md) | **Yes** | **Don't stop the server.** Restore the newest backup |
+| [Points can't be read anymore after a stop](segments-unusable.md) | **Yes** | **Don't stop the server.** Restore the newest backup |
 | [The newest backup has damaged blocks or lacks segments](backup-damaged.md) | **Yes** | Keep older backups |
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
@@ -35,6 +36,7 @@ curl -s http://127.0.0.1:7423/status
 | **Encryption** | | |
 | [The certificate expires soon, or isn't valid](certificate.md) | No | Replace the certificate |
 | [Changed passwords or certificates can't be used](reload-failed.md) | No | Read the reason, and correct the file |
+| [The record of commands can't be written to its file](audit-file-failed.md) | No | Read the reason, which mostly is the disk or a missing directory |
 
 If nothing is wrong, there is no line that starts with `problem:`. The log has most of these too, with the page as
 `see`.

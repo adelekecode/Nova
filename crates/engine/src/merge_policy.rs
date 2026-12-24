@@ -1,6 +1,10 @@
 //! Chooses which segments on disk to merge.
 
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+};
 
 /// How many segments are merged into one. More would mean that points are rewritten less often, but
 /// also that reads have more segments to look at.
@@ -38,6 +42,90 @@ pub fn next_merge(sizes: &[u64]) -> Option<Range<usize>> {
         start += last + 1;
     }
     next
+}
+
+/// The merges that [`next_merge`] chooses one after the other if no new segments come.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Waiting {
+    pub merges: usize,
+    /// The bytes that all of them read. This is the work that waits: a number that keeps rising means that merges
+    /// don't keep up.
+    pub bytes: u64,
+    /// The positions of the segments that end up in the same one, for each that is left afterwards.
+    pub joined: Vec<Range<usize>>,
+}
+
+/// Goes through the merges of segments with these sizes.
+pub fn waiting(sizes: &[u64]) -> Waiting {
+    let mut sizes = sizes.to_vec();
+    let mut origins: Vec<_> = (0..sizes.len())
+        .map(|position| position..position + 1)
+        .collect();
+    let mut waiting = Waiting::default();
+    // Every merge leaves fewer segments, so this ends.
+    while let Some(range) = next_merge(&sizes) {
+        let output: u64 = sizes[range.clone()].iter().sum();
+        waiting.merges += 1;
+        waiting.bytes += output;
+        let origin = origins[range.start].start..origins[range.end - 1].end;
+        origins.splice(range.clone(), [origin]);
+        sizes.splice(range, [output]);
+    }
+    origins.retain(|origin| origin.len() > 1);
+    waiting.joined = origins;
+    waiting
+}
+
+/// What merging would do now. See [`Engine::preview_merge`](crate::Engine::preview_merge).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MergePreview {
+    /// The merges that would run one after the other if no new segments came.
+    pub merges: usize,
+    /// The segments that are on disk now, and that those merges would replace.
+    pub segments: usize,
+    /// The points in those segments.
+    pub points: u64,
+    /// The bytes that the merges would read. What one of them writes and a later one reads counts again.
+    pub bytes: u64,
+}
+
+/// The merges that wait, as the thread that merges last counted them, for anyone to read without a lock.
+#[derive(Debug, Default)]
+pub struct WaitingMerges {
+    merges: AtomicUsize,
+    segments: AtomicUsize,
+    points: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl WaitingMerges {
+    /// Counts what waits among segments of these sizes, with [`FINISHED_BYTES`] for those that can't be merged now.
+    /// `points` returns the points of the segment at a position.
+    pub fn count(&self, divided: &Divided, points: impl Fn(usize) -> u64) {
+        let waiting = waiting(&divided.sizes);
+        // No merge crosses a place without a segment, so each of these has some.
+        let joined = waiting.joined.iter();
+        let joined = joined.filter_map(|range| divided.segments(range));
+        let (mut segments, mut all_points) = (0, 0);
+        for position in joined.flatten() {
+            segments += 1;
+            all_points += points(position);
+        }
+        self.merges.store(waiting.merges, Relaxed);
+        self.segments.store(segments, Relaxed);
+        self.points.store(all_points, Relaxed);
+        self.bytes.store(waiting.bytes, Relaxed);
+    }
+
+    /// Returns what waits. The numbers can be from counts just after each other.
+    pub fn get(&self) -> MergePreview {
+        MergePreview {
+            merges: self.merges.load(Relaxed),
+            segments: self.segments.load(Relaxed),
+            points: self.points.load(Relaxed),
+            bytes: self.bytes.load(Relaxed),
+        }
+    }
 }
 
 /// Returns the positions of the segments to merge next when memory is short, or `None` if no merge would free
@@ -117,9 +205,57 @@ mod tests {
 
     use std::collections::BTreeSet;
 
-    use super::{Divided, FAN_OUT, FINISHED_BYTES, next_merge, next_relief};
+    use super::{
+        Divided, FAN_OUT, FINISHED_BYTES, MergePreview, WaitingMerges, next_merge, next_relief,
+        waiting,
+    };
 
     const MIB: u64 = 1024 * 1024;
+
+    /// Every merge that would run is counted with what it reads, also those that only become possible after others.
+    #[test]
+    fn waiting_merges_are_all_that_would_run() {
+        let waiting = |sizes: &[u64]| {
+            let waiting = waiting(sizes);
+            (waiting.merges, waiting.bytes)
+        };
+        assert_eq!(waiting(&[]), (0, 0));
+        assert_eq!(waiting(&[MIB; FAN_OUT - 1]), (0, 0));
+        assert_eq!(waiting(&[MIB; FAN_OUT]), (1, 3 * MIB));
+        // Three merges into segments of 3 MiB, then one of those.
+        assert_eq!(waiting(&[MIB; 3 * FAN_OUT]), (4, 18 * MIB));
+        // Finished segments aren't merged again, and keep those on either side apart.
+        assert_eq!(waiting(&[MIB, MIB, FINISHED_BYTES, MIB, MIB]), (0, 0));
+    }
+
+    #[test]
+    fn segments_that_would_be_replaced_count_once() {
+        let count = |sizes: &[u64], places: &[usize]| {
+            let merges = WaitingMerges::default();
+            let places = places.iter().copied().collect();
+            // Each has other points, so that the sum says which ones they are.
+            merges.count(&Divided::new(sizes, &places), |position| 1 << position);
+            merges.get()
+        };
+        assert_eq!(count(&[MIB; FAN_OUT - 1], &[]), MergePreview::default());
+        // The last segment stays as it is.
+        let all = 3 * FAN_OUT;
+        let expected = MergePreview {
+            merges: 4,
+            segments: all,
+            points: (1 << all) - 1,
+            bytes: 18 * MIB,
+        };
+        assert_eq!(count(&[MIB; 3 * FAN_OUT + 1], &[]), expected);
+        // Places that no merge can cross aren't segments.
+        let expected = MergePreview {
+            merges: 1,
+            segments: FAN_OUT,
+            points: 0b1110,
+            bytes: 3 * MIB,
+        };
+        assert_eq!(count(&[MIB; FAN_OUT + 1], &[1]), expected);
+    }
 
     #[test]
     fn no_merge_crosses_a_division() {

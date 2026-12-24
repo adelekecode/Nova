@@ -32,7 +32,9 @@ export function Details({
         <dl className="flex min-w-0 flex-1 flex-wrap gap-x-8 gap-y-2.5">
           {columns.map((column, index) => (
             <div key={index} className="max-w-full min-w-0">
-              <dt className="text-[12px] text-muted">{column.name}</dt>
+              <dt className="text-[12px] break-words text-muted">
+                {column.name}
+              </dt>
               <dd className="font-mono text-[13px] break-words">
                 {cellText(row.cells[index], column) || "–"}
               </dd>

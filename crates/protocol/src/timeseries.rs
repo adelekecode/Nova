@@ -33,14 +33,38 @@ pub enum TimeSeriesCommand {
     },
     /// Writes several points. Each can be invalid on its own.
     AddMany(Vec<Result<NewPoint, TimeSeriesError>>),
-    /// Reads the newest point of a series.
-    Get(SeriesKey),
+    /// Reads the newest point of a series. With `LATEST`, the value of the period of a rule that hasn't ended counts.
+    Get(SeriesKey, bool),
     /// Reads the points of a series.
     Range(SeriesKey, RangeOptions),
-    /// Reads the newest point of every series that is found.
-    GetMany(Search),
+    /// Reads the newest point of every series that is found, with `LATEST` as for [`TimeSeriesCommand::Get`].
+    GetMany(Search, bool),
     /// Reads the points of every series that is found.
     RangeMany(Search, RangeOptions),
+    /// Describes a series.
+    Info(SeriesKey),
+    /// Keeps one value per period of a series in another one.
+    CreateRule(Rule),
+    /// Stops keeping the values of a series in another one. Those that are there stay.
+    DeleteRule {
+        /// The series whose points the values come from.
+        source: SeriesKey,
+        /// The series with the values.
+        destination: SeriesKey,
+    },
+}
+
+/// A rule that keeps one value per period of a series in another one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    /// The series whose points the values come from.
+    pub source: SeriesKey,
+    /// The series with the values.
+    pub destination: SeriesKey,
+    /// What is calculated for each period.
+    pub function: Function,
+    /// The length of a period in milliseconds, at least 1. Periods are aligned to timestamp zero.
+    pub width_ms: i64,
 }
 
 /// A point to write.
@@ -109,6 +133,8 @@ pub struct RangeOptions {
     pub values: Option<(f64, f64)>,
     /// What to compute, instead of returning the points.
     pub aggregation: Option<Buckets>,
+    /// Whether the value of the period of a rule that hasn't ended is shown, for the destination of a rule.
+    pub latest: bool,
 }
 
 /// A function that is computed for each bucket of time.
@@ -215,9 +241,9 @@ pub fn parse(name: &str, arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
             Ok(TimeSeriesCommand::AddMany(points.collect()))
         }
         "TS.GET" => match arguments {
-            [series] => Ok(TimeSeriesCommand::Get(key(series)?)),
+            [series] => Ok(TimeSeriesCommand::Get(key(series)?, false)),
             [series, latest] if latest.eq_ignore_ascii_case("LATEST") => {
-                Ok(TimeSeriesCommand::Get(key(series)?))
+                Ok(TimeSeriesCommand::Get(key(series)?, true))
             }
             _ => Err(TimeSeriesError::WrongArity("ts.get")),
         },
@@ -240,20 +266,72 @@ pub fn parse(name: &str, arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
             }
             _ => Err(TimeSeriesError::WrongArity("ts.mrange")),
         },
+        "TS.INFO" => match arguments {
+            [series] => Ok(TimeSeriesCommand::Info(key(series)?)),
+            [_, debug] if debug.eq_ignore_ascii_case("DEBUG") => unsupported("DEBUG"),
+            _ => Err(TimeSeriesError::WrongArity("ts.info")),
+        },
+        "TS.CREATERULE" => create_rule(arguments),
+        "TS.DELETERULE" => match arguments {
+            [source, destination] => Ok(TimeSeriesCommand::DeleteRule {
+                source: key(source)?,
+                destination: key(destination)?,
+            }),
+            _ => Err(TimeSeriesError::WrongArity("ts.deleterule")),
+        },
         "TS.MGET" => {
             let mut search = PartialSearch::default();
             let mut options = Options(arguments);
+            let mut latest = false;
             while let Some(option) = options.next() {
-                if option != "LATEST" && !search.accept(&option, &mut options)? {
+                if option == "LATEST" {
+                    latest = true;
+                } else if !search.accept(&option, &mut options)? {
                     return unsupported(shown(&option));
                 }
             }
-            Ok(TimeSeriesCommand::GetMany(search.finish()?))
+            Ok(TimeSeriesCommand::GetMany(search.finish()?, latest))
         }
         _ => Err(TimeSeriesError::UnknownCommand(shown(
             name.split_ascii_whitespace().next().unwrap_or_default(),
         ))),
     }
+}
+
+/// Parses the arguments of `TS.CREATERULE`.
+fn create_rule(arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
+    let [
+        source,
+        destination,
+        aggregation,
+        function,
+        width,
+        align @ ..,
+    ] = arguments
+    else {
+        return Err(TimeSeriesError::WrongArity("ts.createrule"));
+    };
+    if align.len() > 1 {
+        return Err(TimeSeriesError::WrongArity("ts.createrule"));
+    }
+    if !aggregation.eq_ignore_ascii_case("AGGREGATION") {
+        // As in Redis.
+        return Err(TimeSeriesError::WrongArity("ts.createrule"));
+    }
+    let function = self::function(function)?;
+    let width_ms = width.parse().ok().filter(|width: &i64| *width > 0);
+    let width_ms = width_ms.ok_or(TimeSeriesError::Argument(
+        "bucketDuration must be greater than zero",
+    ))?;
+    if align.first().is_some_and(|align| *align != "0") {
+        return unsupported("an alignTimestamp other than 0");
+    }
+    Ok(TimeSeriesCommand::CreateRule(Rule {
+        source: key(source)?,
+        destination: key(destination)?,
+        function,
+        width_ms,
+    }))
 }
 
 fn key(text: &str) -> Parsed<SeriesKey> {
@@ -370,14 +448,14 @@ fn range_options(
         count: None,
         values: None,
         aggregation: None,
+        latest: false,
     };
     let mut search = None;
     let mut bucket_timestamp = None;
     let mut options = Options(words);
     while let Some(option) = options.next() {
         match &*option {
-            // This only concerns rollups.
-            "LATEST" => {}
+            "LATEST" => range.latest = true,
             "COUNT" => {
                 let count = options.number("Couldn't parse COUNT")?;
                 if count == 0 {
@@ -578,7 +656,7 @@ mod tests {
     use nova_types::{LabelFilter, Retention};
 
     use super::{
-        BucketTimestamp, Buckets, CreateOptions, NewPoint, RangeOptions, Search, ShownLabels,
+        BucketTimestamp, Buckets, CreateOptions, NewPoint, RangeOptions, Rule, Search, ShownLabels,
         TimeSeriesCommand, parse,
     };
 
@@ -608,6 +686,7 @@ mod tests {
             count: None,
             values: None,
             aggregation: None,
+            latest: false,
         }
     }
 
@@ -683,17 +762,21 @@ mod tests {
             }),
             ..range(i64::MIN, 9)
         };
-        for options in [
-            "COUNT 3 AGGREGATION avg 10 BUCKETTIMESTAMP mid",
-            "BUCKETTIMESTAMP ~ latest ALIGN 0 aggregation AVG 10 COUNT 3",
+        for (options, latest) in [
+            ("COUNT 3 AGGREGATION avg 10 BUCKETTIMESTAMP mid", false),
+            (
+                "BUCKETTIMESTAMP ~ latest ALIGN 0 aggregation AVG 10 COUNT 3",
+                true,
+            ),
         ] {
             let found = run(&format!("TS.RANGE a - 9 {options}"));
+            let expected = RangeOptions {
+                latest,
+                ..expected.clone()
+            };
             assert_eq!(
                 found,
-                Ok(TimeSeriesCommand::Range(
-                    Clone::clone(&series),
-                    expected.clone()
-                ))
+                Ok(TimeSeriesCommand::Range(Clone::clone(&series), expected))
             );
         }
         let Ok(TimeSeriesCommand::Range(_, found)) = run("TS.RANGE a 1 + FILTER_BY_VALUE -1 inf")
@@ -730,7 +813,15 @@ mod tests {
         };
         // `filter` ends the list of names, whatever its case.
         let line = line.replace("filter FILTER", "filter");
-        assert_eq!(run(&line), Ok(TimeSeriesCommand::GetMany(expected)));
+        assert_eq!(
+            run(&line),
+            Ok(TimeSeriesCommand::GetMany(expected.clone(), false))
+        );
+        // As in Redis, it comes before the filters.
+        assert_eq!(
+            run(&line.replace("TS.MGET", "TS.MGET LATEST")),
+            Ok(TimeSeriesCommand::GetMany(expected, true))
+        );
         let Ok(TimeSeriesCommand::RangeMany(search, options)) =
             run("TS.MRANGE 1 2 WITHLABELS COUNT 5 FILTER a=1")
         else {
@@ -741,6 +832,33 @@ mod tests {
     }
 
     #[test]
+    fn rules_are_created_and_deleted() {
+        let rule = |function, width_ms| {
+            TimeSeriesCommand::CreateRule(Rule {
+                source: "cpu".parse().unwrap(),
+                destination: "avg1".parse().unwrap(),
+                function,
+                width_ms,
+            })
+        };
+        assert_eq!(
+            run("TS.CREATERULE cpu avg1 AGGREGATION AVG 60000"),
+            Ok(rule(Function::Avg, 60_000))
+        );
+        assert_eq!(
+            run("ts.createrule cpu avg1 aggregation count 1 0"),
+            Ok(rule(Function::Count, 1))
+        );
+        assert_eq!(
+            run("TS.DELETERULE cpu avg1"),
+            Ok(TimeSeriesCommand::DeleteRule {
+                source: "cpu".parse().unwrap(),
+                destination: "avg1".parse().unwrap(),
+            })
+        );
+    }
+
+    #[test]
     fn what_is_not_supported_is_refused() {
         for (line, expected) in [
             (
@@ -748,9 +866,10 @@ mod tests {
                 "wrong number of arguments for 'ts.create' command",
             ),
             (
-                "TS.INFO a",
-                "unknown command 'TS.INFO'. docs/REDIS.md lists those that Nova has",
+                "TS.ALTER a",
+                "unknown command 'TS.ALTER'. docs/REDIS.md lists those that Nova has",
             ),
+            ("TS.INFO a DEBUG", "TSDB: DEBUG is not supported"),
             ("TS.CREATE a RETENTION x", "TSDB: Couldn't parse RETENTION"),
             ("TS.CREATE a LABELS x", "TSDB: Couldn't parse LABELS"),
             (
@@ -805,6 +924,34 @@ mod tests {
             (
                 "TS.MRANGE - + FILTER a=1 GROUPBY a REDUCE max",
                 "TSDB: GROUPBY is not supported",
+            ),
+            (
+                "TS.CREATERULE a b",
+                "wrong number of arguments for 'ts.createrule' command",
+            ),
+            (
+                "TS.CREATERULE a b AGGREGATION avg 60000 0 1",
+                "wrong number of arguments for 'ts.createrule' command",
+            ),
+            (
+                "TS.CREATERULE a b COUNT avg 60000",
+                "wrong number of arguments for 'ts.createrule' command",
+            ),
+            (
+                "TS.CREATERULE a b AGGREGATION std.p 60000",
+                "TSDB: AGGREGATION std.p is not supported",
+            ),
+            (
+                "TS.CREATERULE a b AGGREGATION avg 0",
+                "TSDB: bucketDuration must be greater than zero",
+            ),
+            (
+                "TS.CREATERULE a b AGGREGATION avg 60000 5",
+                "TSDB: an alignTimestamp other than 0 is not supported",
+            ),
+            (
+                "TS.DELETERULE a",
+                "wrong number of arguments for 'ts.deleterule' command",
             ),
         ] {
             assert_eq!(run(line), Err(expected.to_owned()), "{line}");

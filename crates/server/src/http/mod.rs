@@ -49,9 +49,11 @@ use tokio::{
 
 use crate::{
     LOGIN_TIMEOUT, ServerLimits, Services,
+    admin::Client,
     basic::parse_login,
     commands::Refusal,
     connection::Held,
+    hosts::is_fixed_host,
     logins::{Fingerprint, LoginError, Logins},
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
@@ -83,7 +85,7 @@ pub struct Http {
 
 impl Http {
     /// Bodies take up to a third of `waiting_bytes` together, series that recent requests named a sixteenth, and
-    /// points of requests the rest.
+    /// points of requests the rest. While memory is short on the machine, bodies and points can take less.
     pub fn new(max_body_bytes: usize, allow_any_host: bool, waiting_bytes: usize) -> Self {
         let known = waiting_bytes / 16;
         Self {
@@ -168,7 +170,7 @@ pub fn read_everything(text: &str) {
         promql::read_everything(text, &parameters);
     }
     parse_login(text);
-    text::is_fixed_host(text);
+    is_fixed_host(text);
 }
 
 /// Refuses a connection because there are too many.
@@ -285,7 +287,7 @@ struct Session<'a> {
     guest: Mutex<Option<Guest<'a>>>,
     /// The login of the last request that was allowed. Another with the same is allowed without using up the attempts of
     /// its address, which someone else can do who guesses passwords there.
-    known: Mutex<Option<Fingerprint>>,
+    known: Mutex<Option<(Fingerprint, Arc<str>)>>,
     wrong_passwords: AtomicU32,
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
@@ -383,6 +385,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "INVALID_RETENTION",
             "INVALID_RULE",
             "INVALID_TEXT",
+            "PROTOCOL_VERSION",
             "NO_PASSWORD_SET",
             "REPLICATION_OFF",
             "REPLICATION_VERSION",
@@ -393,8 +396,10 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "NOT_REPLICA",
             "CHANGES_LOST",
             "COPY_INCOMPLETE",
+            "INVALID_INPUT",
             "INVALID_ROLLUP",
             "ROLLUP_NAME",
+            "NOT_IN_ROLLUP",
             "SERIES_REFUSED",
         ],
     ),
@@ -665,7 +670,14 @@ impl<'a> Session<'a> {
             return Err(failure);
         }
         if let Some(right) = route.right.filter(|right| !rights.has(*right)) {
-            return Err(right_needed(right).into());
+            let refusal = right_needed(right);
+            let user = self.known().as_ref().map(|(_, user)| Arc::clone(user));
+            let client = self.client(user);
+            self.services
+                .monitor
+                .audit
+                .refuse(client, route.path, refusal.code);
+            return Err(refusal.into());
         }
         Ok(route.action)
     }
@@ -681,11 +693,11 @@ impl<'a> Session<'a> {
         }
         let hosts = head.headers.get_all(header::HOST).iter();
         let mut hosts = hosts.map(|host| host.to_str().unwrap_or_default());
-        let is_fixed = hosts.all(text::is_fixed_host)
+        let is_fixed = hosts.all(is_fixed_host)
             && head
                 .uri
                 .authority()
-                .is_none_or(|host| text::is_fixed_host(host.as_str()));
+                .is_none_or(|host| is_fixed_host(host.as_str()));
         if !is_fixed {
             return refuse(
                 "without a password, requests have to use an IP address or localhost, and not another name",
@@ -717,17 +729,26 @@ impl<'a> Session<'a> {
             return Err(Refusal::new("NOAUTH", message).into());
         };
         let fingerprint = logins.fingerprint(&login);
-        let is_known = *self.known() == Some(fingerprint);
+        let known = self.known().as_ref().map(|(known, _)| *known);
+        let is_known = known == Some(fingerprint);
         // The user can be gone since then.
         if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
             return Ok(rights);
         }
         let rights = self.check_login(logins, &login).await?;
-        *self.known() = Some(fingerprint);
+        *self.known() = Some((fingerprint, login.user.as_str().into()));
         Ok(rights)
     }
 
-    fn known(&self) -> MutexGuard<'_, Option<Fingerprint>> {
+    /// Says for the record who this is.
+    fn client(&self, user: Option<Arc<str>>) -> Client {
+        Client {
+            user,
+            address: Some(self.slot.address()),
+        }
+    }
+
+    fn known(&self) -> MutexGuard<'_, Option<(Fingerprint, Arc<str>)>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -759,6 +780,11 @@ impl<'a> Session<'a> {
                         "too many passwords from this address wait to be checked; try again later",
                     ),
                 };
+                let client = self.client(logins.existing_user(login));
+                self.services
+                    .monitor
+                    .audit
+                    .refuse(client, "LOGIN", refusal.code);
                 let mut failure = Failure::from(refusal);
                 let wrong = self.wrong_passwords.fetch_add(1, Ordering::Relaxed) + 1;
                 failure.is_last |= wrong >= MAX_WRONG_PASSWORDS;
@@ -783,7 +809,7 @@ impl<'a> Session<'a> {
         head: &Parts,
         body: &mut RequestBody,
         max_bytes: usize,
-    ) -> Result<(String, Received<'a>), Failure> {
+    ) -> Result<(String, Received), Failure> {
         let encoding = head.headers.get(header::CONTENT_ENCODING);
         if encoding.is_some_and(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
             let message = "compressed requests are not supported";
@@ -792,8 +818,10 @@ impl<'a> Session<'a> {
         }
         let wait = self.limits.query.timeout;
         let memory = &self.http.memory.bodies;
+        let pressure = &self.services.monitor.pressure;
         let reserved = &self.services.monitor.metrics.http_body_bytes;
-        let mut received = body.read(max_bytes, memory, wait, reserved).await?;
+        let received = body.read(max_bytes, memory, wait, pressure, reserved);
+        let mut received = received.await?;
         let text = String::from_utf8(std::mem::take(&mut received.bytes))
             .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
         Ok((text, received))
@@ -818,9 +846,10 @@ impl<'a> Session<'a> {
         };
         let bytes = memory_for(&text, is_json);
         let memory = &self.http.memory.points;
-        let memory = memory.reserve(bytes, self.limits.query.timeout).await?;
-        let metrics = &self.services.monitor.metrics;
-        let _counted = metrics.http_body_bytes.enter_many(bytes as u64);
+        let pressure = &self.services.monitor.pressure;
+        let reserved = &self.services.monitor.metrics.http_body_bytes;
+        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure, reserved);
+        let memory = memory.await?;
         // This goes on if the client leaves, and then still needs the memory.
         let parse = move || (parse(&text), memory);
         let (points, _memory) = if bytes <= MAX_BYTES_AT_ONCE {
@@ -925,7 +954,12 @@ mod tests {
         time::{Instant, sleep, timeout},
     };
 
-    use super::{Reader, STATUSES, body::MAX_BODIES_BYTES, status};
+    use super::{
+        Reader, STATUSES,
+        body::MAX_BODIES_BYTES,
+        prometheus::write::{Message, series},
+        status,
+    };
     use crate::{
         Access, Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, Users, serve,
     };
@@ -969,6 +1003,11 @@ mod tests {
 
     impl Server {
         async fn start() -> Self {
+            Self::start_with(ServerLimits::default()).await
+        }
+
+        /// All bodies together can take 8 MiB.
+        async fn start_with(limits: ServerLimits) -> Self {
             let directory = tempdir().unwrap();
             let engine = Arc::new(Engine::open(directory.path()).unwrap());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -981,7 +1020,7 @@ mod tests {
             };
             let limits = ServerLimits {
                 max_waiting_bytes: 3 * MAX_BODIES_BYTES,
-                ..ServerLimits::default()
+                ..limits
             };
             let monitor = Arc::new(Monitor::default());
             let addresses = Addresses {
@@ -1117,5 +1156,89 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         }
         assert_eq!(reserved.get(), 0);
+    }
+
+    /// A request of Prometheus with one sample for each of 2,000 series, as it sends them by default.
+    fn full_request(sender: usize) -> Vec<u8> {
+        let (sender, text) = (sender.to_string(), "x".repeat(250));
+        let names: Vec<_> = (0..2_000).map(|number| number.to_string()).collect();
+        let all = names.iter().map(|name| {
+            let labels = [("n", name.as_str()), ("sender", &sender), ("text", &text)];
+            series("full", &labels, vec![(1, 1.0)])
+        });
+        let message = Message(all.collect()).encode();
+        // The size, seven bits at a time, and then pieces that aren't compressed.
+        let mut body = Vec::new();
+        let mut size = message.len();
+        while size >= 0x80 {
+            body.push(size.to_le_bytes()[0] | 0x80);
+            size >>= 7;
+        }
+        body.push(size.to_le_bytes()[0]);
+        for piece in message.chunks(1 << 16) {
+            body.push(61 << 2);
+            body.extend(u16::try_from(piece.len() - 1).unwrap().to_le_bytes());
+            body.extend_from_slice(piece);
+        }
+        let head = format!(
+            "POST /prometheus/api/v1/write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        [head.as_bytes(), &body].concat()
+    }
+
+    /// Prometheus would lose data for good if they were refused as too large.
+    #[tokio::test]
+    async fn full_requests_wait_while_memory_is_short() {
+        const SENDERS: usize = 8;
+        let server = Server::start().await;
+        server.monitor.pressure.fix_level(2);
+        let started = Instant::now();
+        let mut streams = Vec::new();
+        for sender in 0..SENDERS {
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            let request = full_request(sender);
+            assert!(request.len() > 512 * 1024, "{}", request.len());
+            streams.push(tokio::spawn(async move {
+                stream.write_all(&request).await.unwrap();
+                rest(&mut stream, started).await.0
+            }));
+        }
+        let reserved = &server.monitor.metrics.http_body_bytes;
+        let mut most = 0;
+        while !streams.iter().all(tokio::task::JoinHandle::is_finished) {
+            most = most.max(reserved.get());
+            sleep(Duration::from_millis(1)).await;
+        }
+        for stream in streams {
+            let answer = stream.await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 204 "), "{answer}");
+        }
+        assert_eq!(server.engine.series_count(), SENDERS * 2_000);
+        // A quarter of all.
+        assert!((1..=2 * 1024 * 1024).contains(&most), "{most}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_too_long_can_come_again() {
+        let mut limits = ServerLimits::default();
+        limits.query.timeout = Duration::from_millis(300);
+        let server = Server::start_with(limits).await;
+        server.monitor.pressure.fix_level(2);
+        // More than there is now, so nothing else has room until this is too slow.
+        let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
+        let mut slow = TcpStream::connect(server.address).await.unwrap();
+        slow.write_all(head.as_bytes()).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let (answer, time) = server.write("a", 1).await;
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(answer.contains("retry-after: 1\r\n"), "{answer}");
+        assert!(answer.contains("\"code\":\"MEMORY_LIMIT\""), "{answer}");
+        assert!((290..800).contains(&time.as_millis()), "{time:?}");
+        let (answer, _) = rest(&mut slow, Instant::now()).await;
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        let (answer, _) = server.write("a", 1).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
     }
 }

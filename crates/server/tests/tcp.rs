@@ -329,6 +329,39 @@ async fn reports_structured_errors_over_tcp() {
     server.await.expect("server task");
 }
 
+#[tokio::test]
+async fn a_rollup_can_be_queried_by_its_name() {
+    let (address, shutdown, server) = start_server().await;
+    let answers = send_all(
+        address,
+        &[
+            "ROLLUP SET cpu EVERY 1m",
+            "BATCH cpu{host=\"a\"} 1000 1 cpu{host=\"a\"} 61000 3 cpu{host=\"b\"} 2000 8",
+            "QUERY cpu:1m 0 119999 AVG EVERY 120000",
+            "QUERY cpu 0 119999 AVG EVERY 120000",
+            "QUERY cpu:1m 0 119999",
+            "QUERY cpu:1m 0 119999 MAX EVERY 90000",
+        ],
+    )
+    .await;
+    assert_eq!(answers[..2], ["OK", "OK"]);
+    assert_eq!(answers[2], answers[3].replace("cpu", "cpu:1m"));
+    assert!(answers[3].contains("host"), "{}", answers[3]);
+    assert!(
+        answers[4].starts_with("ERR NOT_IN_ROLLUP "),
+        "{}",
+        answers[4]
+    );
+    assert!(
+        answers[5].starts_with("ERR INVALID_BUCKET EVERY must be a multiple of 60000"),
+        "{}",
+        answers[5]
+    );
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
 /// Otherwise, a web page could make a browser carry out commands, which it sends as the text of a form.
 #[tokio::test]
 async fn nothing_in_an_http_request_is_carried_out() {
@@ -631,6 +664,41 @@ async fn rejects_oversized_requests() {
 }
 
 #[tokio::test]
+async fn hello_says_what_the_server_speaks_and_changes_nothing() {
+    let (address, shutdown, server) = start_server().await;
+    let mut client = BufReader::new(TcpStream::connect(address).await.unwrap());
+    // All at once, between other requests, as clients send it that don't wait.
+    let requests = "WRITE cpu 1 1\nHELLO\nhello 1\r\nHELLO 2\nHELLO 0\nHELLO x\nHELLO 3 AUTH a b\nRANGE cpu 0 9\n";
+    client.write_all(requests.as_bytes()).await.unwrap();
+    let mut answers = Vec::new();
+    for _ in 0..8 {
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        answers.push(line);
+    }
+    let http = if cfg!(feature = "http") { "http," } else { "" };
+    let hello = format!(
+        "HELLO server=nova version={} protocol=1 protocols=1-1 features=audit,backup,batch,delete,describe,{http}lists,\
+         previews,query,replication,retention,rollup-names,rollups,rules,timeseries\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    let wrong = "ERR PROTOCOL_VERSION this server speaks versions 1 to 1\n";
+    let expected = [
+        "OK\n",
+        &hello,
+        &hello,
+        wrong,
+        wrong,
+        wrong,
+        "ERR WRONG_ARITY wrong number of arguments, expected HELLO [<version>]\n",
+        "POINTS 1 1 1\n",
+    ];
+    assert_eq!(answers, expected);
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
 async fn rejects_connections_over_the_limit() {
     let limits = ServerLimits {
         max_connections: 1,
@@ -657,15 +725,14 @@ async fn rejects_connections_over_the_limit() {
     let second = TcpStream::connect(address)
         .await
         .expect("connect second client");
-    let mut second_lines = BufReader::new(second).lines();
-    assert_eq!(
-        second_lines
-            .next_line()
-            .await
-            .expect("read rejection")
-            .expect("rejection response"),
-        "ERR TOO_MANY_CONNECTIONS maximum connection limit reached"
-    );
+    // The client sent nothing, and gets the exact words of Redis, which libraries for Redis look for.
+    let mut rejection = Vec::new();
+    let mut second = BufReader::new(second);
+    second
+        .read_to_end(&mut rejection)
+        .await
+        .expect("read rejection");
+    assert_eq!(rejection, b"-ERR max number of clients reached\r\n");
 
     shutdown.send(()).expect("send shutdown");
     server.await.expect("server task");

@@ -1,0 +1,2 @@
+# The files of a database are read byte for byte, so git must never change their line endings.
+*/data/** -text -diff

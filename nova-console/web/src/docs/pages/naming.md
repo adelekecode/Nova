@@ -40,6 +40,12 @@ The ID of a request, the address of a visitor, or a time as a label makes a new 
 
 If each room is on exactly one floor, then adding the label `floor` doesn't add any series. Labels only multiply if their values can be combined freely. So give a series every label that you may want to group by later, as long as it follows from the others.
 
+## How long names can be
+
+The path of a file or a whole web address fits into a label. The metric and all labels of a series can have 12,288 bytes together, where each label counts two more. That is about 12,000 letters of English, or 4,000 of Chinese. There can be 256 labels. A longer series is refused with `INVALID_LABELS`, and the message says how long it is.
+
+But every name is kept in memory, and many long ones fill it as quickly as many series do. Shorter names are also easier to read in a chart.
+
 ## If you have too many series
 
 These commands show where most of them come from. You can run them on the **Query** page:

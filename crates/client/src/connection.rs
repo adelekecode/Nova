@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use nova_protocol::{Hello, NEWEST_PROTOCOL};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -15,6 +16,9 @@ use crate::{Error, options::Options};
 
 /// How much is read at once.
 const READ_BYTES: usize = 16 * 1024;
+
+/// How servers from before `HELLO` answer it. They speak version 1 of the protocol.
+pub const UNKNOWN_COMMAND: &str = "ERR UNKNOWN_COMMAND ";
 
 /// Why not all requests have an answer. The connection can't be used after this.
 #[derive(Debug)]
@@ -100,12 +104,15 @@ impl Stream {
 
 pub struct Connection {
     stream: Stream,
+    /// What the server said that it can do, or `None` if it doesn't know `HELLO`.
+    pub hello: Option<Hello>,
     /// What has arrived, but doesn't belong to a complete answer yet.
     input: Vec<u8>,
 }
 
 impl Connection {
-    /// Connects, logs in if there is a password, and makes sure that the server has a place for the connection.
+    /// Connects, logs in if there is a password, makes sure that the server has a place for the connection, and asks
+    /// what it can do.
     ///
     /// A server without one accepts the connection, says so, and closes it. Without this check, the first
     /// request could get lost that way, and nobody would know whether it was carried out.
@@ -113,28 +120,43 @@ impl Connection {
         let (user, password) = (options.user.as_deref(), options.password.as_ref());
         let mut connection = Self {
             stream: Stream::open(options).await?,
+            hello: None,
             input: Vec::new(),
         };
         let (requests, expected): (_, &[_]) = match password {
             Some(password) => {
                 let user = user.unwrap_or("default");
-                let requests = format!("AUTH {user} {}\nPING\n", password.reveal());
+                let requests = format!("AUTH {user} {}\n", password.reveal());
                 (requests, &["OK", "PONG"])
             }
-            None => ("PING\n".to_owned(), &["PONG"]),
+            None => (String::new(), &["PONG"]),
         };
+        let requests = format!("{requests}PING\nHELLO {NEWEST_PROTOCOL}\n");
         let mut answers = Vec::new();
         let result = connection
-            .exchange(&requests, expected.len(), Duration::MAX, &mut answers)
+            .exchange(&requests, expected.len() + 1, Duration::MAX, &mut answers)
             .await;
+        // Only here, because a server without a place says so in the first line.
+        if let Some(first) = answers.first_mut() {
+            nova_protocol::read_first_line(first);
+        }
         // Something else than Nova could send back what it was sent, and that must not end up in an error.
         answers
             .retain(|answer| password.is_none_or(|password| !answer.contains(password.reveal())));
+        // Only an answer to `HELLO` can come after these.
+        if result.is_ok()
+            && let Some((hello, others)) = answers.split_last()
+            && others == expected
+        {
+            connection.hello = Hello::parse(hello);
+            if connection.hello.is_some() || hello.starts_with(UNKNOWN_COMMAND) {
+                return Ok(connection);
+            }
+        }
         let refusal = answers.iter().find(|answer| answer.starts_with("ERR "));
         match (result, refusal) {
-            (Ok(()), None) if answers == expected => Ok(connection),
             (_, Some(answer)) => Err(match Error::from_answer(answer) {
-                Some(error @ Error::Refused { .. }) if is_about_login(&error) => {
+                Some(error @ Error::Refused { .. }) if is_final(&error) => {
                     NotOpened::Refused(error)
                 }
                 _ => io::Error::new(ErrorKind::ConnectionRefused, answer.clone()).into(),
@@ -280,8 +302,10 @@ async fn exchange(
     Ok(())
 }
 
-fn is_about_login(error: &Error) -> bool {
-    const CODES: [&str; 4] = [
+/// Whether trying the same again can't help: the password is wrong, or this library is too old for the server.
+fn is_final(error: &Error) -> bool {
+    const CODES: [&str; 5] = [
+        "PROTOCOL_VERSION",
         "NOAUTH",
         "WRONGPASS",
         "TOO_MANY_ATTEMPTS",

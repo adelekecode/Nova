@@ -2,6 +2,7 @@
 
 ```text
 problem: writes can be missing from nova-00000000000000000003.wal, because a part that was synchronized is damaged. Its 1520 intact writes with 98000 points are in the database, and its files are kept with 4407296 bytes; see docs/guides/problems/damaged-log.md
+problem: the writes in nova-00000000000000000002.wal are lost, because it is missing; see docs/guides/problems/damaged-log.md
 ```
 
 At the start, Nova found a log that was damaged in a part that was already on the disk, a log whose start is damaged so
@@ -33,7 +34,8 @@ now on.
 ## When it is over
 
 Once nobody needs the damaged log anymore, delete the note next to it, whose name ends in `.damage`, and the kept files
-whose names have `.damaged-` in them. The line is gone then, and `nova_damaged_logs` is 0 again.
+whose names have `.damaged-` in them. The server can keep running: the line is gone within a second, and
+`nova_damaged_logs` is 0 again.
 
 If the disk gets so full that writes are refused, Nova deletes the kept files that it found first, and their note, by
 itself. It warns about each one in its log. Files whose points aren't in segments yet are never deleted.

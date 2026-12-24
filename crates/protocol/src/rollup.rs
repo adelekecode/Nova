@@ -15,6 +15,14 @@ const FUNCTIONS: [(Function, &str); 4] = [
     (Function::Sum, "SUM"),
     (Function::Count, "COUNT"),
 ];
+/// The functions that a rollup can have in a list, which has those of rules that `TS.CREATERULE` made too.
+const LISTED: [(Function, &str); 5] = [
+    FUNCTIONS[0],
+    FUNCTIONS[1],
+    FUNCTIONS[2],
+    FUNCTIONS[3],
+    (Function::Avg, "AVG"),
+];
 /// How many words describe a rollup in the answer.
 const WORDS: usize = 8;
 
@@ -116,20 +124,26 @@ fn parse_width(text: &str) -> Result<Retention, ParseError> {
 }
 
 fn parse_functions(text: &str) -> Result<Vec<Function>, ParseError> {
+    functions_among(text, &FUNCTIONS).ok_or(ParseError::InvalidRollup(
+        "the functions after OF can be MIN, MAX, SUM, and COUNT, with commas between them. An average is the sum \
+         divided by the count",
+    ))
+}
+
+/// Parses functions with commas between them, which must all be known.
+fn functions_among(text: &str, known: &[(Function, &str)]) -> Option<Vec<Function>> {
     let names: Vec<_> = text.split(',').collect();
     let is_known = |name: &&str| {
-        let mut known = FUNCTIONS.iter();
-        known.any(|(_, known)| name.eq_ignore_ascii_case(known))
+        known
+            .iter()
+            .any(|(_, known)| name.eq_ignore_ascii_case(known))
     };
     if !names.iter().all(is_known) {
-        return Err(ParseError::InvalidRollup(
-            "the functions after OF can be MIN, MAX, SUM, and COUNT, with commas between them. An average is the sum \
-             divided by the count",
-        ));
+        return None;
     }
     let is_named = |function: &str| names.iter().any(|name| name.eq_ignore_ascii_case(function));
-    let functions = FUNCTIONS.iter().filter(|(_, name)| is_named(name));
-    Ok(functions.map(|(function, _)| *function).collect())
+    let functions = known.iter().filter(|(_, name)| is_named(name));
+    Some(functions.map(|(function, _)| *function).collect())
 }
 
 /// A rollup and how far it is.
@@ -188,7 +202,7 @@ pub fn write_rollup_list(rollups: &[ListedRollup]) -> String {
 /// Writes functions of a rollup as they are after `OF`.
 #[must_use]
 pub fn write_functions(functions: &[Function]) -> String {
-    let known = FUNCTIONS.iter();
+    let known = LISTED.iter();
     let names = known.filter(|(function, _)| functions.contains(function));
     names.map(|(_, name)| *name).collect::<Vec<_>>().join(",")
 }
@@ -239,7 +253,7 @@ fn parse_listed(words: &[&str]) -> Option<ListedRollup> {
         definition: RollupDefinition {
             selector: selector.parse().ok()?,
             width: parse_width(width).ok()?,
-            functions: parse_functions(functions).ok()?,
+            functions: functions_among(functions, &LISTED)?,
             limit: limit.parse().ok()?,
         },
         complete: time(complete)?,
@@ -325,6 +339,9 @@ mod tests {
         let longer = text.replace(" -5 3", " -5 3 new");
         assert_eq!(parse_rollup_list(&longer).unwrap(), list);
         assert_eq!(parse_rollup_list("ROLLUPS 0").unwrap(), []);
+        // A rule that `TS.CREATERULE` made can keep the average.
+        let average = parse_rollup_list("ROLLUPS 1 b a 1m AVG forever - - 0").unwrap();
+        assert_eq!(average[0].definition.functions, [Function::Avg]);
         for text in [
             "",
             "ROLLUPS",
@@ -333,7 +350,7 @@ mod tests {
             "ROLLUPS x",
             "ROLLUPS 2 a cpu 1m SUM 1d - - 0",
             "ROLLUPS 1 a cpu 1m SUM 1d - -",
-            "ROLLUPS 1 a cpu 1m AVG 1d - - 0",
+            "ROLLUPS 1 a cpu 1m TWA 1d - - 0",
             "ROLLUPS 1 a cpu 1m SUM 1d x - 0",
             "ROLLUPS 18446744073709551615 a",
         ] {

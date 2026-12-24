@@ -84,7 +84,7 @@ impl FromIterator<Right> for Rights {
 /// Every command is named here, so that nobody can add one without deciding this.
 pub const fn right_for(request: &Request) -> Option<Right> {
     match request {
-        Request::Login(_) | Request::Connection(_) => None,
+        Request::Login(_) | Request::Connection(_) | Request::Hello => None,
         Request::Replicate(..) | Request::Vote(..) => Some(Right::Replicate),
         // It shows the ID of the stream, and a promotion changes which server takes writes.
         Request::Replica(_) => Some(Right::Admin),
@@ -104,6 +104,10 @@ pub const fn right_for(request: &Request) -> Option<Right> {
             // Keeping points for a millisecond deletes them too.
             Command::Retention(RetentionCommand::Set { .. } | RetentionCommand::Remove { .. })
             | Command::Delete(_)
+            // Only those who may carry out a command need to know what it would do.
+            | Command::Preview(_)
+            // It shows which users there are, and from where they connect.
+            | Command::Audit(_)
             // A backup has all data, and fills a disk.
             | Command::Backup(_)
             // Rollups keep points until their values are calculated, and removing one ends its values.
@@ -112,14 +116,19 @@ pub const fn right_for(request: &Request) -> Option<Right> {
             }
         },
         Request::TimeSeries(command) => match command {
-            TimeSeriesCommand::Get(_)
-            | TimeSeriesCommand::GetMany(_)
+            TimeSeriesCommand::Get(..)
+            | TimeSeriesCommand::GetMany(..)
+            | TimeSeriesCommand::Info(_)
             | TimeSeriesCommand::Range(..)
             | TimeSeriesCommand::RangeMany(..) => Some(Right::Read),
             // They can say how long a new series is kept, but change nothing about one that exists.
             TimeSeriesCommand::Create { .. }
             | TimeSeriesCommand::Add { .. }
             | TimeSeriesCommand::AddMany(_) => Some(Right::Write),
+            // As for `ROLLUP SET`: a rule keeps points until its values are calculated.
+            TimeSeriesCommand::CreateRule(_) | TimeSeriesCommand::DeleteRule { .. } => {
+                Some(Right::Admin)
+            }
         },
     }
 }
@@ -127,8 +136,9 @@ pub const fn right_for(request: &Request) -> Option<Right> {
 /// Returns whether a request changes data, which a replica refuses.
 pub const fn changes_data(request: &Request) -> bool {
     match request {
-        Request::Nova(Command::Backup(_))
+        Request::Nova(Command::Backup(_) | Command::Preview(_) | Command::Audit(_))
         | Request::Login(_)
+        | Request::Hello
         | Request::Connection(_)
         | Request::Info
         | Request::Replicate(..)
@@ -158,6 +168,21 @@ pub fn hash(password: &str) -> PasswordHash {
 /// Everyone who may connect. If there is nobody, no login is needed.
 #[derive(Clone, Debug, Default)]
 pub struct Users(BTreeMap<String, User>);
+
+/// Which users are others than before. Only their names, since nothing else about them may be shown.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UserChanges {
+    pub added: Vec<String>,
+    /// Those with other rights or passwords.
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl UserChanges {
+    pub const fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct User {
@@ -256,6 +281,30 @@ impl Users {
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Compares these with those that come after them.
+    pub(crate) fn changes(&self, later: &Self) -> UserChanges {
+        let only = |of: &Self, without: &Self| -> Vec<String> {
+            let names = of.0.keys();
+            names
+                .filter(|name| !without.0.contains_key(*name))
+                .cloned()
+                .collect()
+        };
+        let changed = self.0.iter().filter(|(name, user)| {
+            let later = later.0.get(*name);
+            later.is_some_and(|later| later != *user)
+        });
+        UserChanges {
+            added: only(later, self),
+            changed: changed.map(|(name, _)| name.clone()).collect(),
+            removed: only(self, later),
+        }
     }
 
     /// Returns each password with its user, and what that one may do.

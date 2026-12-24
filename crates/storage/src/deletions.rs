@@ -10,7 +10,8 @@
 //! Version 2 is only used if a deletion is also for values of rollups. Each deletion is then followed by the number of
 //! rollups as a `u32`, and for each of them by its name, its functions, the first and the last deleted timestamp of its
 //! values as `i64`s, and a byte that says which periods have to be calculated again: 1 for the first, 2 for the last, and
-//! 3 for both. `docs/rfcs/0019-rollups.md` describes this list.
+//! 3 for both, with 4 added if the rollup is into one series, whose key is then the name. `docs/rfcs/0019-rollups.md`
+//! describes this list.
 //!
 //! A checksum of all deletions ends the file. `docs/rfcs/0013-deleting-points.md` describes how they are used.
 
@@ -27,6 +28,8 @@ const MAGIC: [u8; 4] = *b"NVDL";
 const VERSION: u32 = 1;
 /// Builds that only know the first version would show deleted values, so they must not open it.
 const VERSION_WITH_ROLLUPS: u32 = 2;
+/// The newest version that this build writes. See [`crate::WRITTEN_FORMATS`].
+pub(crate) const NEWEST_VERSION: u32 = VERSION_WITH_ROLLUPS;
 /// Longest file that is read, which bounds the memory that this can use.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -206,7 +209,7 @@ mod tests {
         HEADER_BYTES, StoredDeletion, StoredTarget, deletions_path, load_deletions, read,
         store_deletions,
     };
-    use crate::{DeletedValues, RollupFunctions, StorageError, copies::second};
+    use crate::{DeletedValues, RollupFunctions, RollupOutput, StorageError, copies::second};
 
     fn deletions() -> Vec<StoredDeletion> {
         vec![
@@ -240,10 +243,18 @@ mod tests {
             end,
             recalculate_first: start == 0,
             recalculate_last: end == 9,
+            output: if name.contains('{') {
+                RollupOutput::Series
+            } else {
+                RollupOutput::Named
+            },
         };
         let mut deletions = deletions();
         deletions[0].rollups = vec![values("é", -1, 9)];
         deletions[1].rollups = vec![values("", 0, 0), values("cpu:1m", 0, 9)];
+        deletions[1]
+            .rollups
+            .push(values("cpu_avg{host=\"a\"}", 3, 9));
         deletions
     }
 
@@ -297,9 +308,9 @@ mod tests {
         store_deletions(directory.path(), &with_rollups()[..1]).unwrap();
         let intact = fs::read(&path).unwrap();
         for (position, value, code) in [
-            (70, 16, "UNSUPPORTED_VERSION"),
+            (70, 32, "UNSUPPORTED_VERSION"),
             (70, 0, "CORRUPT"),
-            (90, 4, "UNSUPPORTED_VERSION"),
+            (90, 8, "UNSUPPORTED_VERSION"),
             (89, 0x80, "CORRUPT"),
             (60, 0, "CORRUPT"),
         ] {

@@ -53,6 +53,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_start_time_seconds` | gauge | When the server started |
 | `nova_ready` | gauge | The same as `/ready` |
 | `nova_connections` | gauge | Open connections |
+| `nova_connections_before_login` | gauge | Those of them that still have to log in |
 | `nova_http_connections` | gauge | Those of them that use [HTTP](../HTTP.md) |
 | `nova_http_body_bytes` | gauge | Memory that is reserved for the bodies of their requests, and for the points in them |
 | `nova_prometheus_samples_total` | counter | Samples that [Prometheus](../PROMETHEUS.md) sent, by `result`: `stored` or `refused` |
@@ -79,7 +80,6 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_damaged_log_file_bytes` | gauge | Size of the files that are kept for them |
 | `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
 | `nova_copies_healed_total` | counter | Copies of small files, such as the manifest, that were missing, damaged, or older at the start, and were written again from the other copy |
-| `nova_new_series_wait_seconds_total` | counter | Time that writes waited because their address creates many series |
 | `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |
 | `nova_checkpoint_wait_seconds` | histogram | Time that a segment in memory waited until writing it to disk started |
 | `nova_checkpoint_duration_seconds` | histogram | Time to write a segment from memory to disk |
@@ -103,13 +103,19 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_rollup_late_points_total` | counter | Points that arrived after something of their period was deleted, so that no rollup has them |
 | `nova_rollup_skipped_periods_total` | counter | Periods that a rollup left as they were, because a block of their points is damaged |
 | `nova_blocks_read_total` | counter | Blocks that reads needed from disk |
+| `nova_reads_repeated_total` | counter | Blocks that were damaged when read, and were [read again](../OPERATIONS.md#repairing-damaged-segments) |
+| `nova_incomplete_answers_total` | counter | Queries whose answers lack points that can't be read, also if they were refused because of that |
 | `nova_metric_names`, `nova_series`, `nova_points` | gauge | What is stored |
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
 | `nova_memory_short` | gauge | Whether series and the indexes of segments leave so little memory that writes are refused, or may be soon |
 | `nova_memory_level` | gauge | How short memory is on the machine, from 0 to 3. Nova [uses less](../OPERATIONS.md#when-memory-gets-short) at each level |
+| `nova_allocator_allocated_bytes`, `nova_allocator_active_bytes`, `nova_allocator_resident_bytes`, `nova_allocator_retained_bytes` | gauge | Memory as jemalloc counts it, which Nova uses on Linux: in blocks in use, in the pages with such blocks, in all pages from the system, and given back to it. [How to read them](../OPERATIONS.md) |
 | `nova_series_nearly_full` | gauge | Whether 80% of the series exist that `max_series` or `max_memory_bytes` allow |
 | `nova_segments_waiting` | gauge | Segments in memory that wait for the disk |
 | `nova_segments`, `nova_segment_file_bytes` | gauge | Segments on disk |
+| `nova_merges_waiting`, `nova_merge_waiting_bytes` | gauge | Merges that would run if no new segments came, and the bytes they would read |
+| `nova_unusable_segments` | gauge | Those of them that can't be read |
+| `nova_gaps`, `nova_points_missing` | gauge | Blocks that can't be read, and the points in them |
 | `nova_log_file_bytes` | gauge | Size of all logs |
 | `nova_disk_free_bytes`, `nova_disk_size_bytes` | gauge | The disk with the database. Missing on systems that don't tell |
 | `nova_disk_limit_bytes`, `nova_disk_low` | gauge | [Limits on free space](0012-full-and-slow-disks.md#two-limits), and whether less is left, by `limit`: `warning` or `minimum` |

@@ -18,7 +18,7 @@ use crate::{
     files::{TEMPORARY_SUFFIX, sync_parent},
     gaps,
     manifest::{self, Manifest, RequiredFiles},
-    rules, store, store_deletions, store_gaps, store_no_descriptions, store_rules,
+    needs, rules, store, store_deletions, store_gaps, store_no_descriptions, store_rules,
 };
 
 /// Ends the name of a directory that is not a complete backup.
@@ -138,6 +138,19 @@ impl BackupWriter {
             self.points += segment.points();
         }
         Ok(copied)
+    }
+
+    /// Writes the note with the lowest version of Nova that reads the files of the backup, if a later one than the first
+    /// release is needed. It isn't in the list of files: like the note in a database, it is only a note, and a backup
+    /// without it, or with a damaged one, can still be restored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it can't be written.
+    pub fn add_note(&mut self, needed: needs::Version) -> Result<(), StorageError> {
+        needs::note(&self.partial, needed)
+            .map_err(|error| StorageError::io(&self.partial, error))?;
+        Ok(())
     }
 
     /// Stores the limits that operators have set. A database that requires its file of limits needs this even if there

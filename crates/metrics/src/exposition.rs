@@ -32,6 +32,7 @@ impl Exposition {
         help: &str,
         values: impl IntoIterator<Item = (Labels<'a>, impl Display)>,
     ) {
+        debug_assert!(!name.ends_with("_total"), "{name} would end with it twice");
         self.describe(name, "counter", help);
         for (labels, value) in values {
             self.sample(name, "_total", labels, None, value);
@@ -216,6 +217,13 @@ group_jobs_sum 701
         ] {
             assert!(text.lines().any(|found| found == line), "{line} in {text}");
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "jobs_total would end with it twice")]
+    fn a_counter_is_named_without_total() {
+        Exposition::default().counter("jobs_total", "Finished jobs.", 7);
     }
 
     #[test]

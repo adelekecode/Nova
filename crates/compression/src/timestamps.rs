@@ -79,6 +79,35 @@ impl TimestampCodec {
     }
 }
 
+/// Reads `count` timestamps as runs at a regular interval, without unpacking them: the first timestamp of each run,
+/// the interval to the next one, and the number of timestamps in the run. That is only possible for a column that
+/// [`TimestampCodec::DeltaRuns`] encoded. Returns `false`, with nothing added to `runs`, for any other.
+///
+/// The arithmetic wraps around like that of the decoder, so a damaged column can give timestamps out of order.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] when the bytes are not an encoding of exactly `count` timestamps, or `count` is more than
+/// [`MAX_COLUMN_POINTS`].
+pub fn decode_timestamp_runs(
+    encoded: &[u8],
+    count: usize,
+    runs: &mut Vec<(i64, i64, usize)>,
+) -> Result<bool, CodecError> {
+    if count > MAX_COLUMN_POINTS {
+        return Err(CodecError::TooManyPoints);
+    }
+    let (codec, body) = encoded.split_first().ok_or(CodecError::UnknownCodec)?;
+    if TimestampCodec::from_byte(*codec).ok_or(CodecError::UnknownCodec)?
+        != TimestampCodec::DeltaRuns
+    {
+        return Ok(false);
+    }
+    let start = runs.len();
+    delta_runs::decode_runs(body, count, runs).inspect_err(|_| runs.truncate(start))?;
+    Ok(true)
+}
+
 /// Decodes exactly enough timestamps to fill a buffer, without allocating.
 ///
 /// After an error, the contents of the buffer are unspecified.

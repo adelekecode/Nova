@@ -35,13 +35,15 @@ problems! {
     ManySeries => "many-series",
     /// Writes can be missing from a log that a start found damaged or missing.
     DamagedLog => "damaged-log",
+    /// Segments on disk can't be read, so answers lack their points.
+    SegmentsMissing => "segments-missing",
     /// Merging segments, or removing points from them, needs more space than there is.
     WaitingForRoom => "waiting-for-room",
     DiskFull => "disk-full",
     DiskFillingUp => "disk-filling-up",
     DiskNotAnswering => "disk-not-answering",
     BackupFailed => "backup-failed",
-    /// Files are damaged so that the database can't be opened again, which only a backup can find out while it runs.
+    /// Segments are damaged so that they can't be opened again, which only a backup can find out while the server runs.
     SegmentsUnusable => "segments-unusable",
     BackupDamaged => "backup-damaged",
     /// The certificate for encrypted connections has expired, will soon, or isn't valid yet.
@@ -49,6 +51,8 @@ problems! {
     /// Changed passwords, users, or certificates can't be used.
     ReloadFailed => "reload-failed",
     RollupFailed => "rollup-failed",
+    /// The file with the record of administrative commands can't be written.
+    AuditFileFailed => "audit-file-failed",
 }
 
 #[cfg(test)]

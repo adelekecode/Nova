@@ -50,8 +50,8 @@ pub struct BackupReport {
     pub path: PathBuf,
     /// What is in it.
     pub contents: Backup,
-    /// Segments of the database whose index or length the disk has damaged. The backup has them intact, but the
-    /// database can't be opened again.
+    /// Segments of the database that the disk has damaged so that they can't be opened again, not even with the copy of
+    /// their index. The backup has the index, but the database will lack their points after a restart.
     pub unusable: Vec<PathBuf>,
     /// For how long it ran.
     pub took: Duration,
@@ -123,7 +123,7 @@ pub struct EndedBackup {
     pub ended: i64,
     /// For how long it ran.
     pub took: Duration,
-    /// How many segments of the database are so damaged that it can't be opened again, see
+    /// How many segments of the database are so damaged that they can't be opened again, see
     /// [`BackupReport::unusable`].
     pub unusable: usize,
     /// Why there is no backup. Nothing if it is complete.
@@ -414,6 +414,10 @@ impl Shared {
         for path in writer.leftovers() {
             warn!(path = %path.display(), "can't remove a backup that was interrupted");
         }
+        // A copy for a replica is a backup too, so a replica gets the note with it.
+        writer
+            .add_note(nova_storage::needs::needed(&self.directory))
+            .map_err(on_backup_disk)?;
         // Without keeping the segments, which would keep their indexes in memory until the backup ends.
         let segments: u64 = self
             .lock_files()
@@ -483,8 +487,8 @@ impl Shared {
                 let path = segment.path();
                 warn!(
                     path = %path.display(),
-                    "a segment is damaged so that the database can't be opened again. Don't stop this server before \
-                     the backup is complete"
+                    "a segment and the copy of its index are damaged, so its points can't be read anymore after this \
+                     server stops. Don't stop it before the backup is complete"
                 );
                 unusable.push(path.to_owned());
             }
@@ -534,20 +538,37 @@ impl Shared {
 
     /// Waits until all logs before one have moved to segments.
     fn wait_for_segments(&self, log: u64) -> Result<(), EngineError> {
+        self.wait_until_saved(
+            log,
+            || self.check_backup_is_wanted(),
+            |failure| {
+                EngineError::BackupFailed(format!(
+                    "the backup was given up, because points can't be moved from memory to disk: {failure}. Until \
+                     that works, only a copy of the whole data directory has everything, made while the server is \
+                     stopped"
+                ))
+            },
+        )
+    }
+
+    /// Waits until all logs before one have moved to segments, while `is_wanted` says so. Gives up with `given_up` if
+    /// moving them keeps failing.
+    pub(crate) fn wait_until_saved(
+        &self,
+        log: u64,
+        is_wanted: impl Fn() -> Result<(), EngineError>,
+        given_up: impl Fn(String) -> EngineError,
+    ) -> Result<(), EngineError> {
         let mut failing_since = None;
         while self.lock_files().store.first_log() < log {
-            self.check_backup_is_wanted()?;
+            is_wanted()?;
             let failure = self.lock_failures().checkpoint.clone();
             if let Some(failure) = failure {
                 let attempts = self.metrics.checkpoint_failures.get();
                 let (since, before) =
                     *failing_since.get_or_insert_with(|| (Instant::now(), attempts));
                 if since.elapsed() >= MAX_FAILING && attempts >= before + FAILED_ATTEMPTS {
-                    return Err(EngineError::BackupFailed(format!(
-                        "the backup was given up, because points can't be moved from memory to disk: {failure}. \
-                         Until that works, only a copy of the whole data directory has everything, made while the \
-                         server is stopped"
-                    )));
+                    return Err(given_up(failure.to_string()));
                 }
             } else {
                 failing_since = None;

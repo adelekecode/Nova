@@ -33,11 +33,13 @@ import {
   missingIn,
   summarize,
   type Column,
+  type Known,
   type Plan,
   type Role,
   type Summary,
   type TimeForm,
 } from "../import/plan.ts";
+import { call, type Answer } from "../lib/api.ts";
 import { count, plural } from "../lib/format.ts";
 import { useTitle } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
@@ -53,6 +55,15 @@ const when = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
 });
+
+/** A column with the name of a label that exists is that label. Without an answer, the import works as well. */
+async function knownIn(database: string, metrics: string[] = []): Promise<Known> {
+  const command = "LIST LABELS LIMIT 1000";
+  const answer = await call<Answer>("POST", `/databases/${database}/command`, {
+    command,
+  }).catch(() => undefined);
+  return { metrics, labels: answer?.kind === "names" ? answer.names : [] };
+}
 
 /**
  * Stores what is in a CSV or an Excel file. The file is read in the browser, and only its points are sent. An import that
@@ -70,12 +81,15 @@ export function ImportPage() {
     setReading(true);
     setError(undefined);
     try {
-      const file = await open();
+      const [file, known] = await Promise.all([
+        open(),
+        knownIn(database.id, metrics.data?.metrics.map(({ name }) => name)),
+      ]);
       const table = await file.sheets[sheet]?.read();
       if (!table) throw new FileProblem("There are no sheets in this file.");
       if (!table.rows.length && sheet === 0 && file.sheets.length === 1)
         throw new FileProblem("There are no rows in this file.");
-      setLoaded({ file, sheet, table });
+      setLoaded({ file, sheet, table, known });
     } catch (error) {
       if (!(error instanceof FileProblem)) console.error(error);
       setError(
@@ -265,8 +279,8 @@ const PROBLEMS: Record<
   ],
   value: ["value isn't a number", "values aren't numbers"],
   label: [
-    "row has a label that is too long or has odd characters",
-    "rows have a label that is too long or has odd characters",
+    "row has labels that are too long",
+    "rows have labels that are too long",
   ],
   metric: [
     "row doesn't say what was measured",
@@ -287,13 +301,14 @@ function Mapping({
 }) {
   const { database } = useDatabase();
   const limits = useSession().data!.limits;
-  const { file, sheet, table } = loaded;
+  const { file, sheet, table, known } = loaded;
   const [plan, setPlan] = useState<Plan>(
     () =>
       job?.plan ??
       guess(
         table,
         file.sheets.length > 1 ? file.sheets[sheet]!.name : file.name,
+        known,
       ),
   );
   const [isShifted, setShifted] = useState(job?.isShifted ?? false);
@@ -579,7 +594,7 @@ function Preview({
                   <th
                     key={index}
                     scope="col"
-                    className={`min-w-44 border-r border-b border-line p-3 text-left font-normal last:border-r-0 ${tint[column.role]}`}
+                    className={`max-w-80 min-w-44 border-r border-b border-line p-3 text-left font-normal last:border-r-0 ${tint[column.role]}`}
                   >
                     <div className="truncate font-semibold" title={head}>
                       {head}

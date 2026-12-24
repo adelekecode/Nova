@@ -55,7 +55,25 @@ impl Server {
         options: EngineOptions,
     ) -> Self {
         let monitor = Arc::new(Monitor::default());
-        Self::start_watched(listener, directory, settings, options, monitor)
+        Self::start_watched(listener, directory, settings, options, monitor, None)
+    }
+
+    /// Starts a server that speaks other versions of replication, as another build would.
+    fn start_speaking(
+        listener: TcpListener,
+        directory: &Path,
+        settings: &ReplicationSettings,
+        speaks: super::Speaks,
+    ) -> Self {
+        let monitor = Arc::new(Monitor::default());
+        Self::start_watched(
+            listener,
+            directory,
+            settings,
+            EngineOptions::default(),
+            monitor,
+            Some(speaks),
+        )
     }
 
     /// Starts a server again in the same process, as a replica does once it received a copy: the monitor stays.
@@ -71,6 +89,7 @@ impl Server {
             settings,
             EngineOptions::default(),
             monitor,
+            None,
         )
     }
 
@@ -80,6 +99,22 @@ impl Server {
         settings: &ReplicationSettings,
         options: EngineOptions,
         monitor: Arc<Monitor>,
+        speaks: Option<super::Speaks>,
+    ) -> Self {
+        let limits = ServerLimits::default();
+        Self::start_limited(
+            listener, directory, settings, options, monitor, limits, speaks,
+        )
+    }
+
+    fn start_limited(
+        listener: TcpListener,
+        directory: &Path,
+        settings: &ReplicationSettings,
+        options: EngineOptions,
+        monitor: Arc<Monitor>,
+        limits: ServerLimits,
+        speaks: Option<super::Speaks>,
     ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
@@ -88,6 +123,12 @@ impl Server {
         };
         let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
         let hub = prepared.map(|prepared| Hub::start(prepared, &engine));
+        // Before the replica joins, which the task below begins.
+        if let (Some(hub), Some(speaks)) = (&hub, speaks) {
+            *hub.versions.speaks.lock().unwrap() = Some(speaks);
+            hub.newest_record
+                .store(speaks.newest_record, Ordering::Relaxed);
+        }
         let address = listener.local_addr().unwrap();
         let access = Access::new(&Users::new(None)).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -100,7 +141,6 @@ impl Server {
                     let _ = stopped.await;
                     Ok(())
                 };
-                let limits = ServerLimits::default();
                 let served = serve_replicated(
                     listener.into(),
                     engine,
@@ -139,6 +179,16 @@ impl Server {
         let key: SeriesKey = series.parse().unwrap();
         let points = self.engine.range(&key, i64::MIN, i64::MAX).unwrap();
         points.iter().map(|point| point.timestamp).collect()
+    }
+
+    /// The timestamps and values of a series.
+    fn points(&self, series: &str) -> Vec<(i64, f64)> {
+        let key: SeriesKey = series.parse().unwrap();
+        let points = self.engine.range(&key, i64::MIN, i64::MAX).unwrap();
+        points
+            .iter()
+            .map(|point| (point.timestamp, point.value))
+            .collect()
     }
 }
 
@@ -223,6 +273,145 @@ async fn bind_again(address: SocketAddr) -> TcpListener {
     }
 }
 
+/// What a build of the next version would speak: one more version of the protocol, and with `new_records` a newer kind
+/// of record than this one.
+fn next_version(new_records: bool) -> super::Speaks {
+    super::Speaks {
+        lowest: super::LOWEST_VERSION,
+        highest: super::VERSION + 1,
+        newest_record: NEWEST_RECORD + u8::from(new_records),
+    }
+}
+
+async fn local_listener() -> TcpListener {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+}
+
+/// A replica of the next version follows a primary of this one, with a copy first and then its changes, in the version
+/// that both speak, and has every point with its value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_replica_follows_an_older_primary() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=3).await;
+    let replica = Server::start_speaking(
+        local_listener().await,
+        replica_directory.path(),
+        &replica_settings(&primary),
+        next_version(true),
+    );
+    write(primary.address, "cpu", 4..=6).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4, 5, 6]
+    })
+    .await;
+    assert_eq!(replica.points("cpu"), primary.points("cpu"));
+    let hub = replica.hub.as_ref().unwrap();
+    assert_eq!(hub.versions.joined.load(Ordering::Relaxed), 1);
+    assert_eq!(primary_failure(&replica), None);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica of this version follows a primary of the next one, which speaks this version too and sends no kind of
+/// record that the replica doesn't know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_replica_follows_a_newer_primary_with_the_same_records() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start_speaking(
+        local_listener().await,
+        primary_directory.path(),
+        &primary_settings(),
+        next_version(false),
+    );
+    write(primary.address, "cpu", 1..=3).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 4..=6).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4, 5, 6]
+    })
+    .await;
+    assert_eq!(replica.points("cpu"), primary.points("cpu"));
+    let hub = replica.hub.as_ref().unwrap();
+    assert_eq!(hub.versions.joined.load(Ordering::Relaxed), 1);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Servers without a version in common don't replicate, and the replica says which one to upgrade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_without_a_common_version_say_which_to_upgrade() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start_speaking(
+        local_listener().await,
+        primary_directory.path(),
+        &primary_settings(),
+        super::Speaks {
+            lowest: super::VERSION + 1,
+            highest: super::VERSION + 1,
+            newest_record: NEWEST_RECORD,
+        },
+    );
+    write(primary.address, "cpu", 1..=1).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica says why it can't follow", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("REPLICATION_VERSION"))
+    })
+    .await;
+    let failure = primary_failure(&replica).unwrap();
+    assert!(failure.contains("Upgrade the replica"), "{failure}");
+    assert!(replica.timestamps("cpu").is_empty());
+    replica.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_says_that_its_primary_is_full_and_joins_once_there_is_a_place() {
+    let primary_directory = data_directory();
+    let limits = ServerLimits {
+        max_connections: 1,
+        ..ServerLimits::default()
+    };
+    let primary = Server::start_limited(
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        primary_directory.path(),
+        &primary_settings(),
+        EngineOptions::default(),
+        Arc::default(),
+        limits,
+        None,
+    );
+    write(primary.address, "cpu", 1..=3).await;
+    // The place of the connection that wrote is free a moment after it was closed.
+    let only = loop {
+        let mut only = BufReader::new(TcpStream::connect(primary.address).await.unwrap());
+        let mut answer = String::new();
+        // A connection that is refused can be closed before the command is sent, or while its answer is read.
+        let is_sent = only.write_all(b"PING\n").await.is_ok();
+        if is_sent && only.read_line(&mut answer).await.is_ok() && answer == "PONG\n" {
+            break only;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica says why it can't join", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("TOO_MANY_CONNECTIONS"))
+    })
+    .await;
+    assert!(replica.timestamps("cpu").is_empty());
+
+    drop(only);
+    wait_until("the replica has the points", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    assert_eq!(primary_failure(&replica), None);
+    replica.stop().await;
+    primary.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_follows_its_primary_and_refuses_writes() {
     let primary_directory = data_directory();
@@ -298,6 +487,14 @@ async fn replication_is_refused_where_it_cannot_work() {
         "{}",
         answers[0]
     );
+    assert!(
+        answers[0].ends_with("Upgrade the primary"),
+        "{}",
+        answers[0]
+    );
+    // A replica that speaks more versions gets the highest that both speak.
+    let answers = ask(primary.address, &["REPLICATE 1 5"]).await;
+    assert!(answers[0].starts_with("OK 1 "), "{}", answers[0]);
 
     // A replica doesn't send to others, and says where its primary is.
     let replica_directory = data_directory();
@@ -314,6 +511,38 @@ async fn replication_is_refused_where_it_cannot_work() {
     replica.stop().await;
     primary.stop().await;
     plain.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_gets_the_data_from_before_replication_was_on() {
+    let primary_directory = data_directory();
+    let alone = Server::start(primary_directory.path(), &ReplicationSettings::default()).await;
+    write(alone.address, "cpu", 1..=2).await;
+    alone.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 3..=3).await;
+
+    // The logs that give changes positions lack the first two points, so the replica asks for a copy.
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    replica.stop().await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 4..=4).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4]
+    })
+    .await;
+    replica.stop().await;
+
+    // The primary keeps its place in the stream when it starts again.
+    let position = primary.engine.replication_position();
+    primary.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    assert_eq!(primary.engine.replication_position(), position);
+    primary.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -341,6 +570,11 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
     wait_until("the replica received a copy", || hub.has_copy()).await;
     drop(hub);
     let monitor = Arc::clone(&replica.monitor);
+    // By itself: a server that is asked to stop meanwhile doesn't start again.
+    wait_until("the replica stopped to start again", || {
+        replica.task.is_finished()
+    })
+    .await;
     replica.stop().await;
     assert!(
         replica_directory
@@ -407,16 +641,8 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
         primary.engine.replication_position()
     );
     // The primary deleted the copy once it was sent.
-    let copies = primary_directory
-        .path()
-        .join(nova_engine::COPIES_DIRECTORY_NAME);
     wait_until("the primary deleted the copy", || {
-        let names = std::fs::read_dir(&copies)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name());
-        !names
-            .into_iter()
-            .any(|name| name.to_string_lossy().starts_with("copy-"))
+        !has_copies(primary_directory.path())
     })
     .await;
 
@@ -431,6 +657,15 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
 
     replica.stop().await;
     primary.stop().await;
+}
+
+/// Returns whether a primary keeps copies for replicas.
+fn has_copies(directory: &Path) -> bool {
+    let copies = directory.join(nova_engine::COPIES_DIRECTORY_NAME);
+    let mut names = std::fs::read_dir(copies)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name());
+    names.any(|name| name.to_string_lossy().starts_with("copy-"))
 }
 
 /// Returns the oldest segment in a directory of segments, if there is one.
@@ -582,6 +817,23 @@ async fn an_older_replica_is_refused_until_it_is_upgraded() {
     write(primary.address, &long, 1..=1).await;
     wait_until("the replica has the longest series", || {
         replica.timestamps(&long) == [1]
+    })
+    .await;
+    // And a rule from one series into another, which needs the third.
+    let (source, destination): (SeriesKey, SeriesKey) =
+        ("cpu".parse().unwrap(), "cpu_min".parse().unwrap());
+    let description = nova_engine::Description::default();
+    primary
+        .engine
+        .create_series(destination.clone(), description)
+        .unwrap();
+    let function = nova_engine::RollupFunctions::MIN;
+    primary
+        .engine
+        .create_rule(&source, &destination, function, 60_000)
+        .unwrap();
+    wait_until("the replica has the rule", || {
+        replica.engine.rules_of_series(&destination).source.as_ref() == Some(&source)
     })
     .await;
     replica.stop().await;
@@ -1056,6 +1308,21 @@ async fn both_sides_report_how_far_the_replica_is_behind() {
     assert!(report.connected);
     assert!(report.behind_ms.unwrap() < 3_000);
     assert_eq!(replica.monitor.readiness(), Ok(()));
+    // Also while the state is held, as it is while it is written to a disk that may hang.
+    let held = hub.lock_state();
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let answers = (
+                replica.monitor.readiness(),
+                replica.monitor.primary_readiness(),
+            );
+            let _ = answer.send(answers);
+        });
+        let answers = answered.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        assert_eq!(answers, Ok((Ok(()), Err("not the primary"))));
+    });
     // scripts/install.sh relies on this text to restart a replica.
     assert_eq!(replica.monitor.primary_readiness(), Err("not the primary"));
     assert_eq!(primary.monitor.primary_readiness(), Ok(()));
@@ -1409,13 +1676,20 @@ async fn start_voters_with_lease(
 async fn check_witness(witness: &Server) {
     let answers = ask(
         witness.address,
-        &["WRITE cpu 4 1", "RANGE cpu 0 10", "PING", "REPLICA"],
+        &[
+            "WRITE cpu 4 1",
+            "RANGE cpu 0 10",
+            "PING",
+            "REPLICA",
+            "HELLO",
+        ],
     )
     .await;
     assert!(answers[0].starts_with("ERR WITNESS "), "{answers:?}");
     assert!(answers[1].starts_with("ERR WITNESS "), "{answers:?}");
     assert_eq!(answers[2], "PONG");
     assert!(answers[3].contains("role=witness"), "{answers:?}");
+    assert!(answers[4].ends_with(" features=replication"), "{answers:?}");
     // Clients of Redis must not take a witness for the primary.
     let hello = redis_lines(witness.address, &["HELLO", "2"], "modules").await;
     assert!(!hello.iter().any(|line| line == "role"), "{hello:?}");
@@ -1423,6 +1697,13 @@ async fn check_witness(witness: &Server) {
     assert!(info.starts_with('-'), "{info}");
     // scripts/install.sh relies on this text to restart a witness.
     assert_eq!(witness.monitor.primary_readiness(), Err("not the primary"));
+    // An alert for a primary without replicas must not fire for a witness.
+    let metrics = witness.monitor.exposition();
+    assert!(!metrics.contains("\nnova_replicas "), "{metrics}");
+    assert!(
+        metrics.contains("\nnova_failover_voters_reachable "),
+        "{metrics}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1756,6 +2037,76 @@ async fn a_forced_promotion_doesnt_override_a_lease() {
     assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
     write(primary.address, "cpu", 2..=2).await;
     primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// A primary whose clock jumps ahead, as after a suspend, confirms no write from then on until it has a lease again,
+/// which a majority confirmed after the jump. Nobody else takes over meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_whose_clock_jumps_ahead_confirms_nothing_until_it_has_a_lease_again() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    let term = failover_of(&primary).term;
+    let voting = hub.voting.as_ref().unwrap();
+    // Longer than the lease and the extra second.
+    voting.clock_ahead_ms.store(10_000, Ordering::Relaxed);
+    // A write would be refused now. Its next round, within a tick, wins it a lease again.
+    assert!(hub.lease_refusal().is_some());
+    wait_for_write(primary.address, "cpu", 2).await;
+    assert_eq!(hub.role(), Role::Primary);
+    assert_eq!(failover_of(&primary).term, term);
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    drop(hub);
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// Voters whose clocks jump ahead, as if far more time had passed, keep the promise that they gave the primary: they vote
+/// for nobody for a lease and the extra second after the jump. Otherwise they would elect the replica at once, while the
+/// primary might still hold its lease by its own clock, and both would confirm writes. The primary stops here, so that
+/// its rounds don't renew the promises meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voters_whose_clocks_jump_ahead_keep_their_promise() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    wait_until("the replica has the write", || {
+        replica.timestamps("cpu") == [1]
+    })
+    .await;
+    // Its voter starts once it has a copy, and promises the primary once it hears its rounds.
+    wait_until("the replica's voter hears the primary", || {
+        failover_of(&replica).hears_primary
+    })
+    .await;
+    primary.stop().await;
+    let jumped = Instant::now();
+    for server in [&witness, &replica] {
+        let voting = server.hub.as_ref().unwrap().voting.as_ref().unwrap();
+        voting.clock_ahead_ms.store(30_000, Ordering::Relaxed);
+    }
+    // It stands at once, and votes for itself only once its promise is over, as the witness does.
+    let address = replica.address;
+    let promote = tokio::spawn(async move { ask(address, &["REPLICA PROMOTE FORCE"]).await });
+    while !failover_of(&replica).is_primary {
+        sleep(Duration::from_millis(10)).await;
+    }
+    // The lease of 1 second and the extra second, less a tick of the voters. Without waiting, they elect it within half
+    // a second.
+    let elected = jumped.elapsed();
+    assert!(elected >= Duration::from_millis(1_900), "{elected:?}");
+    let answer = promote.await.unwrap().remove(0);
+    assert_eq!(answer, "OK");
     replica.stop().await;
     witness.stop().await;
 }
@@ -2665,6 +3016,8 @@ fn small_segments() -> EngineOptions {
 async fn start_without_last_change(directory: &Path, settings: &ReplicationSettings) -> Server {
     let server = Server::start_with(directory, settings, small_segments()).await;
     wait_until("the last change is in no log", || {
+        // The server moves and deletes old logs meanwhile. The engine looks again for one that went right before it
+        // was read, and one that is gone for good is a gap, which counts as no log here.
         let last = server.engine.durable_position().unwrap().unwrap();
         server.engine.change_checksum(last).unwrap().is_none()
     })
@@ -3193,6 +3546,15 @@ async fn an_up_to_date_replica_takes_over_once_the_witness_is_back() {
         back.elapsed()
     );
     assert_eq!(replica.timestamps("cpu"), [1]);
+    let metrics = replica.monitor.exposition();
+    for line in [
+        "\nnova_failovers_total 1\n",
+        "\nnova_failover_messages_dropped_total ",
+        "\nnova_replicas 0\n",
+    ] {
+        assert!(metrics.contains(line), "{line} in:\n{metrics}");
+    }
+    assert!(!metrics.contains("_total_total"), "{metrics}");
     replica.stop().await;
     witness.stop().await;
 }
@@ -3646,6 +4008,7 @@ async fn the_voters_elect_a_forced_replica_with_its_old_data_and_the_other_follo
         &second_settings,
         EngineOptions::default(),
         monitor,
+        None,
     );
     assert_eq!(second.hub.as_ref().unwrap().role(), Role::Replica);
     wait_until("the second has the first's data", || {
@@ -3993,6 +4356,7 @@ impl Places {
             &self.settings(index),
             EngineOptions::default(),
             monitor,
+            None,
         );
         let_rejoin(&started);
         started
@@ -4190,6 +4554,7 @@ async fn a_crash_while_a_replaced_primary_sets_its_changes_aside_leaves_one_file
             &places.settings(0),
             EngineOptions::default(),
             monitor,
+            None,
         );
         assert_eq!(old.hub.as_ref().unwrap().role(), Role::Replaced);
         assert!(!unfinished.exists());
@@ -4244,6 +4609,7 @@ async fn a_replaced_primary_made_the_primary_after_a_crash_marks_its_file_restor
         &places.settings(0),
         EngineOptions::default(),
         monitor,
+        None,
     );
     let hub = Arc::clone(old.hub.as_ref().unwrap());
     assert_eq!(hub.role(), Role::Replaced);
@@ -4750,4 +5116,393 @@ async fn a_rejoin_follows_the_primary_that_the_voters_choose_during_the_copy() {
     drop(other_hub);
     old.stop().await;
     other.stop().await;
+}
+
+// How replication starts in cases that are easy to get wrong: data that was there before, a backup, writes that go on,
+// a promotion, logs that are gone, damage that a backup kept, and a directory with other data. A replica that reports
+// the right position can still lack points, so each test compares every point with its value.
+
+/// The series of these tests: a plain one, and one with labels.
+const START_SERIES: [&str; 2] = ["cpu", r#"mem{host="a b",zone="1"}"#];
+
+/// A value that follows from the timestamp, so that a wrong value shows as well as a missing point.
+fn value_at(timestamp: i64) -> f64 {
+    f64::from(i32::try_from(timestamp).unwrap()) * 0.5 + 0.25
+}
+
+/// Writes the timestamps to every series of [`START_SERIES`], with values that follow from them.
+async fn write_values(address: SocketAddr, timestamps: std::ops::RangeInclusive<i64>) {
+    let requests: Vec<_> = timestamps
+        .flat_map(|timestamp| {
+            START_SERIES
+                .iter()
+                .map(move |series| format!("WRITE {series} {timestamp} {}", value_at(timestamp)))
+        })
+        .collect();
+    let requests: Vec<_> = requests.iter().map(String::as_str).collect();
+    for answer in ask(address, &requests).await {
+        assert_eq!(answer, "OK");
+    }
+}
+
+/// Every point of every series of [`START_SERIES`].
+fn all_points(server: &Server) -> Vec<Vec<(i64, f64)>> {
+    START_SERIES
+        .iter()
+        .map(|series| server.points(series))
+        .collect()
+}
+
+/// The points that [`write_values`] writes for these timestamps.
+fn expected_points(timestamps: &[std::ops::RangeInclusive<i64>]) -> Vec<Vec<(i64, f64)>> {
+    let one: Vec<_> = timestamps
+        .iter()
+        .flat_map(Clone::clone)
+        .map(|timestamp| (timestamp, value_at(timestamp)))
+        .collect();
+    vec![one; START_SERIES.len()]
+}
+
+/// Starts a replica of `primary` in `directory`, and starts it again whenever it received a copy, which goes in place
+/// at its next start, until it has exactly the points of the primary. Says how they differ if it doesn't.
+async fn follow_until_same(primary: &Server, directory: &Path, when: &str) -> Server {
+    let settings = replica_settings(primary);
+    let mut replica = Server::start(directory, &settings).await;
+    let started = Instant::now();
+    loop {
+        let (expected, found) = (all_points(primary), all_points(&replica));
+        if expected == found {
+            return replica;
+        }
+        if replica.hub.as_ref().unwrap().has_copy() {
+            replica.stop().await;
+            replica = Server::start(directory, &settings).await;
+            continue;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let counts =
+                |points: &[Vec<(i64, f64)>]| points.iter().map(Vec::len).collect::<Vec<_>>();
+            let shown = (
+                ask(primary.address, &["REPLICA"]).await,
+                ask(replica.address, &["REPLICA"]).await,
+            );
+            panic!(
+                "{when}: the replica has {:?} points, the primary {:?}. Failure: {:?}\n{shown:?}\nprimary: \
+                 {expected:?}\nreplica: {found:?}",
+                counts(&found),
+                counts(&expected),
+                primary_failure(&replica),
+            );
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until a replica that follows already has exactly the points of the primary.
+async fn wait_for_same_points(primary: &Server, replica: &Server, when: &str) {
+    let started = Instant::now();
+    while all_points(primary) != all_points(replica) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{when}: {:?}\nprimary: {:?}\nreplica: {:?}",
+            primary_failure(replica),
+            all_points(primary),
+            all_points(replica)
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A backup of a primary is restored and made the primary. Its old replica has points that came after the backup, and
+/// is refused rather than mixing them with the restored ones. A new replica gets every point of the restored primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_backup_as_primary_gives_its_replicas_exactly_its_points() {
+    let places = data_directory();
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write_values(primary.address, 1..=10).await;
+    wait_for_same_points(&primary, &replica, "before the backup").await;
+    let backup = primary
+        .engine
+        .back_up(&backups_directory(places.path()), None)
+        .unwrap();
+    write_values(primary.address, 11..=20).await;
+    wait_for_same_points(&primary, &replica, "after the backup").await;
+    primary.stop().await;
+    replica.stop().await;
+
+    let restored_directory = places.path().join("restored");
+    nova_engine::restore(
+        &backup.path,
+        &restored_directory,
+        nova_engine::RestoreOptions::default(),
+    )
+    .unwrap();
+    let restored = Server::start(&restored_directory, &primary_settings()).await;
+    assert_eq!(all_points(&restored), expected_points(&[1..=10]));
+    write_values(restored.address, 21..=25).await;
+
+    // The restored primary starts a stream of its own, so its old replica, which has points from after the backup, is
+    // refused and says why. It keeps what it had, and nothing of the restored primary is mixed in.
+    let old_replica = Server::start(replica_directory.path(), &replica_settings(&restored)).await;
+    let rejoin = format!("REPLICA OF {}", restored.address);
+    let answer = ask(old_replica.address, &[&rejoin]).await;
+    assert!(
+        answer[0].starts_with("ERR PRIMARY_UNREACHABLE ") && answer[0].contains("OTHER_STREAM"),
+        "{answer:?}"
+    );
+    write_values(restored.address, 26..=27).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(all_points(&old_replica), expected_points(&[1..=20]));
+    old_replica.stop().await;
+
+    let new_directory = data_directory();
+    let new_replica = follow_until_same(
+        &restored,
+        new_directory.path(),
+        "a new replica of the restored primary",
+    )
+    .await;
+    new_replica.stop().await;
+    restored.stop().await;
+}
+
+/// Replication is turned on for a server with data, and a replica joins while writes go on: it ends with every point,
+/// from before replication, during the copy, and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_joins_while_writes_go_on_gets_every_point() {
+    let primary_directory = data_directory();
+    let alone = Server::start(primary_directory.path(), &ReplicationSettings::default()).await;
+    write_values(alone.address, 1..=200).await;
+    alone.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let address = primary.address;
+    let writer = tokio::spawn(async move {
+        for first in (201..=1_200).step_by(20) {
+            write_values(address, first..=first + 19).await;
+        }
+    });
+    let replica_directory = data_directory();
+    let mut replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    // A copy goes in place at the next start.
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    replica.stop().await;
+    replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    writer.await.unwrap();
+    assert_eq!(all_points(&primary), expected_points(&[1..=1_200]));
+    wait_for_same_points(&primary, &replica, "after the writes").await;
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica that got the data from before replication by a copy is promoted. A new replica of it gets all of it too,
+/// and so does one after it started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_replica_of_a_promoted_replica_gets_every_point() {
+    let primary_directory = data_directory();
+    let alone = Server::start(primary_directory.path(), &ReplicationSettings::default()).await;
+    write_values(alone.address, 1..=5).await;
+    alone.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write_values(primary.address, 6..=8).await;
+    let replica_directory = data_directory();
+    let mut replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    replica.stop().await;
+    replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_for_same_points(&primary, &replica, "before the promotion").await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica hears from its primary", || {
+        hub.fit() == Fit::Fits
+    })
+    .await;
+    drop(hub);
+
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    primary.stop().await;
+    write_values(replica.address, 9..=10).await;
+    let promoted = replica;
+    assert_eq!(all_points(&promoted), expected_points(&[1..=10]));
+
+    let new_directory = data_directory();
+    let new_replica = follow_until_same(&promoted, new_directory.path(), "a new replica").await;
+    write_values(promoted.address, 11..=12).await;
+    wait_for_same_points(&promoted, &new_replica, "after more writes").await;
+    new_replica.stop().await;
+    promoted.stop().await;
+}
+
+/// A primary that keeps no logs for replicas starts again once all of its logs are gone. A new replica gets every
+/// point, and so does one that followed before and was away meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_of_a_primary_whose_logs_are_all_gone_get_every_point() {
+    let primary_directory = data_directory();
+    let settings = ReplicationSettings {
+        log_bytes: Some(0),
+        ..primary_settings()
+    };
+    let mut options = EngineOptions::default();
+    options.limits.memory.segment_points = 2;
+    let primary = Server::start_with(primary_directory.path(), &settings, options).await;
+    let away_directory = data_directory();
+    let away = Server::start(away_directory.path(), &replica_settings(&primary)).await;
+    write_values(primary.address, 1..=3).await;
+    wait_for_same_points(&primary, &away, "the replica that goes away").await;
+    away.stop().await;
+    write_values(primary.address, 4..=9).await;
+    wait_until("the first changes are gone from the logs", || {
+        primary.engine.find_change(0).unwrap().is_none()
+    })
+    .await;
+    let address = primary.address;
+    primary.stop().await;
+    let primary = Server::start_on(
+        bind_again(address).await,
+        primary_directory.path(),
+        &settings,
+        options,
+    );
+    write_values(primary.address, 10..=10).await;
+    assert_eq!(all_points(&primary), expected_points(&[1..=10]));
+
+    for (name, directory) in [("new", data_directory()), ("away", away_directory)] {
+        let replica = follow_until_same(&primary, directory.path(), name).await;
+        replica.stop().await;
+    }
+    primary.stop().await;
+}
+
+/// A primary restored from a backup that kept a damaged block has notes of the points that it lacks. A replica gets
+/// the same notes with its copy, so that it says the same about them, and the same points.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_of_a_primary_with_lost_blocks_has_the_same_notes() {
+    let places = data_directory();
+    let original = data_directory();
+    let mut options = EngineOptions::default();
+    options.limits.memory.segment_points = 64;
+    let server =
+        Server::start_with(original.path(), &ReplicationSettings::default(), options).await;
+    write_values(server.address, 1..=400).await;
+    wait_until("points are in segments", || {
+        segment_files(original.path()).len() >= 2
+    })
+    .await;
+    server.stop().await;
+    // The disk damages a block of the first series of a segment, where the format says the block is.
+    let damaged = &segment_files(original.path())[0];
+    let position = {
+        let segment = nova_storage::Segment::open(damaged).unwrap();
+        let series = segment.series().next().unwrap();
+        let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
+        usize::try_from(block.file_range().start).unwrap()
+    };
+    let mut bytes = std::fs::read(damaged).unwrap();
+    bytes[position] ^= 1;
+    std::fs::write(damaged, bytes).unwrap();
+    let server =
+        Server::start_with(original.path(), &ReplicationSettings::default(), options).await;
+    let backup = server
+        .engine
+        .back_up(&backups_directory(places.path()), None)
+        .unwrap();
+    server.stop().await;
+    let restored_directory = places.path().join("restored");
+    let report = nova_engine::restore(
+        &backup.path,
+        &restored_directory,
+        nova_engine::RestoreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.backup.damaged_blocks(), 1, "{report:?}");
+
+    // The restored primary has the damaged block as it was. A read finds it, and a note follows some seconds later.
+    let primary = Server::start(&restored_directory, &primary_settings()).await;
+    let questions = [
+        format!("QUERY {} 0 1000", START_SERIES[0]),
+        format!("QUERY {} 0 1000 COUNT", START_SERIES[0]),
+    ];
+    let questions: Vec<_> = questions.iter().map(String::as_str).collect();
+    let first = ask(primary.address, &questions).await;
+    assert!(first[0].contains(" INCOMPLETE 1 cpu "), "{}", first[0]);
+    // The notes, without the generation of the file, which each server counts by itself.
+    let notes = |directory: &Path| {
+        nova_storage::load_gaps(directory)
+            .ok()
+            .map(|(_, notes)| notes)
+            .filter(|notes| !notes.is_empty())
+    };
+    wait_until("the primary notes the lost block", || {
+        notes(&restored_directory).is_some()
+    })
+    .await;
+    write_values(primary.address, 401..=402).await;
+    let replica_directory = data_directory();
+    let replica = follow_until_same(&primary, replica_directory.path(), "a replica").await;
+    assert_eq!(
+        notes(replica_directory.path()),
+        notes(&restored_directory),
+        "the notes of lost blocks"
+    );
+    let answers = (
+        ask(primary.address, &questions).await,
+        ask(replica.address, &questions).await,
+    );
+    assert_eq!(answers.0, answers.1);
+    assert!(
+        answers.1[0].contains(" INCOMPLETE 1 cpu "),
+        "{}",
+        answers.1[0]
+    );
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A directory for backups in `places`.
+fn backups_directory(places: &Path) -> std::path::PathBuf {
+    let directory = places.join("backups");
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+/// The segment files of a database, oldest first.
+fn segment_files(directory: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(directory.join("segments")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "seg"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// A server that was the primary of other data is started with the settings of a replica. What its file `REPLICATION`
+/// says counts after the first start, so it stays the primary of its own data, says so in `REPLICA` and in its log, and
+/// takes nothing from the other primary. Its data and the other's are never mixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_primary_of_other_data_never_mixes_it_with_another_primary() {
+    let (first_directory, other_directory) = (data_directory(), data_directory());
+    let primary = Server::start(first_directory.path(), &primary_settings()).await;
+    write_values(primary.address, 1..=5).await;
+    let other = Server::start(other_directory.path(), &primary_settings()).await;
+    write_values(other.address, 100..=105).await;
+    other.stop().await;
+
+    let other = Server::start(other_directory.path(), &replica_settings(&primary)).await;
+    write_values(primary.address, 6..=7).await;
+    // Long enough for a replica to have followed.
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(other.hub.as_ref().unwrap().role(), Role::Primary);
+    let shown = ask(other.address, &["REPLICA"]).await;
+    assert!(shown[0].starts_with("REPLICA role=primary "), "{shown:?}");
+    assert_eq!(all_points(&other), expected_points(&[100..=105]));
+    assert_eq!(all_points(&primary), expected_points(&[1..=7]));
+    other.stop().await;
+    primary.stop().await;
 }

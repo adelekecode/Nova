@@ -329,8 +329,13 @@ fn a_damaged_database_is_backed_up_as_well_as_possible() {
     // The points of the damaged block are missing from the copy, and reads go on without them.
     assert_eq!(copy.range(&key("cpu"), 0, START).unwrap(), []);
 
-    // The index, which the engine still has in memory.
+    // The index, of which there is a copy next to the segment.
     damage(&path, None, 20);
+    let report = engine.back_up(backups.path(), Some("one")).unwrap();
+    assert!(report.unusable.is_empty());
+
+    // Without it, only the engine still has the index, in memory.
+    fs::remove_file(path.with_extension("index")).unwrap();
     let report = engine.back_up(backups.path(), Some("index")).unwrap();
     assert_eq!(report.contents.damaged_blocks(), 1);
     assert_eq!(report.unusable, [path]);

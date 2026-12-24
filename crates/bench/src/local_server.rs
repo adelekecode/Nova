@@ -84,6 +84,11 @@ impl LocalServer {
         addresses.map(server).collect()
     }
 
+    /// The server's process.
+    pub fn process_id(&self) -> u32 {
+        self.process.child.id()
+    }
+
     pub fn process_usage(&self) -> anyhow::Result<ProcessUsage> {
         ProcessUsage::of(self.process.child.id())
     }

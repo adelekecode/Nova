@@ -5,13 +5,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use nova_engine::{Engine, Rollup, RollupFunctions, RollupStatus};
+use nova_engine::{Engine, EngineError, Rollup, RollupFunctions, RollupOutput, RollupStatus};
 use nova_metrics::{Exposition, Labels};
+use nova_protocol::timeseries::Rule;
 use nova_protocol::{
     ListedRollup, RollupCommand, RollupDefinition, resp::Reply, write_rollup_list,
 };
 use nova_query::Function;
-use nova_types::Retention;
+use nova_types::{Retention, SeriesKey};
 use tokio::task;
 
 use crate::{SharedEngine, commands::Refusal};
@@ -45,6 +46,49 @@ pub async fn execute(command: RollupCommand, engine: &SharedEngine) -> Result<Re
     .await
     .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
     Ok(Reply::ok())
+}
+
+/// Carries out `TS.CREATERULE` and `TS.DELETERULE`, and answers as Redis does.
+pub async fn execute_rule(command: RuleCommand, engine: &SharedEngine) -> Result<Reply, Refusal> {
+    let engine = Arc::clone(engine);
+    // Rules are stored before they apply, which blocks on the disk.
+    let result = task::spawn_blocking(move || match command {
+        RuleCommand::Create(rule) => {
+            let function = match rule.function {
+                Function::Avg => RollupFunctions::AVG,
+                Function::Min => RollupFunctions::MIN,
+                Function::Max => RollupFunctions::MAX,
+                Function::Sum => RollupFunctions::SUM,
+                Function::Count | Function::Rate => RollupFunctions::COUNT,
+            };
+            engine.create_rule(&rule.source, &rule.destination, function, rule.width_ms)
+        }
+        RuleCommand::Delete {
+            source,
+            destination,
+        } => engine.delete_rule(&source, &destination),
+    })
+    .await
+    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+    match result {
+        Ok(()) => Ok(Reply::ok()),
+        Err(EngineError::InvalidRollup(reason)) => {
+            Err(Refusal::new("ERR", format!("TSDB: {reason}")))
+        }
+        Err(EngineError::UnknownRollup(_)) => {
+            Err(Refusal::new("ERR", "TSDB: compaction rule does not exist"))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A command about a rule from one series into another.
+pub enum RuleCommand {
+    Create(Rule),
+    Delete {
+        source: SeriesKey,
+        destination: SeriesKey,
+    },
 }
 
 /// Writes the metrics of rollups.
@@ -140,6 +184,7 @@ fn rollup(definition: RollupDefinition, name: Option<String>) -> Result<Rollup, 
         width_ms,
         functions,
         retention: limit,
+        output: RollupOutput::Named,
     })
 }
 
@@ -151,9 +196,9 @@ fn listed(status: RollupStatus) -> ListedRollup {
         frozen,
         waiting_segments,
     } = status;
-    let functions = FUNCTIONS
-        .iter()
-        .filter(|(_, one)| rollup.functions.contains(*one));
+    let average = (Function::Avg, RollupFunctions::AVG);
+    let functions = FUNCTIONS.iter().chain([&average]);
+    let functions = functions.filter(|(_, one)| rollup.functions.contains(*one));
     ListedRollup {
         name: rollup.name,
         definition: RollupDefinition {

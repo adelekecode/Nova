@@ -415,19 +415,19 @@ function Points({
   const { points } = stored;
   const found = useMemo(() => labelsOf(points), [points]);
   const names = isEverything
-    ? ""
-    : [
-        ...new Set([
-          ...(labels.data ?? []).map((label) => label.name),
-          ...found,
-        ]),
-      ]
-        .sort()
-        .join("\n");
+    ? "[]"
+    : JSON.stringify(
+        [
+          ...new Set([
+            ...(labels.data ?? []).map((label) => label.name),
+            ...found,
+          ]),
+        ].sort(),
+      );
   // A row stays the same object while its point does, so that the chosen one stays chosen.
   const rowOf = useMemo(() => {
     const made = new WeakMap<StoredPoint, Row>(),
-      list = names ? names.split("\n") : [];
+      list = JSON.parse(names) as string[];
     return (point: StoredPoint) => {
       let row = made.get(point);
       if (!row)
@@ -459,7 +459,7 @@ function Points({
             { name: "labels", kind: "text" as const },
             { name: "value", kind: "number" as const },
           ]
-        : pointColumns(names ? names.split("\n") : [], false),
+        : pointColumns(JSON.parse(names) as string[], false),
       rows: points.map(rowOf),
       isStored: true,
     }),
@@ -577,7 +577,7 @@ function Points({
               onChange={(event) => setFilter(event.target.value)}
               aria-label="Find in the rows"
               placeholder="Find in the rows"
-              className="h-8 w-40 rounded-md border border-line-strong bg-surface pr-2 pl-8 text-[13px] outline-offset-0 placeholder:text-faint"
+              className="h-8 w-44 rounded-md border border-line-strong bg-surface pr-2 pl-8 text-[13px] outline-offset-0 placeholder:text-faint"
             />
           </label>
           <ExportMenu name={metric ?? "nova-live"} sheet={sheet} rows={rows} />

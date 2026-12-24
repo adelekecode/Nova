@@ -11,11 +11,13 @@ use crate::{
     bucket::Bucket,
     budget::Budget,
     merge::{Direction, Merge, POINT_BYTES, Piece, Run, count_before},
+    rollup::{RollupRead, read_rollup},
+    runs::Segment,
     summarize::{summarize, whole_periods},
 };
 
 /// Bytes a result point of an aggregation takes while it is computed and returned.
-const ROW_BYTES: u64 = size_of::<(i64, Summary)>() as u64 + POINT_BYTES;
+pub const ROW_BYTES: u64 = size_of::<(i64, Summary)>() as u64 + POINT_BYTES;
 
 /// The complete answer to a query.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +119,20 @@ impl<'a> Execution<'a> {
         &self.budget.incomplete
     }
 
+    /// Notes points that could be in the answer, but can't be read, for a caller that finds the series itself. Each is
+    /// only noted once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query would need more memory than allowed.
+    pub fn add_incomplete(&mut self, missing: &Incomplete) -> Result<(), QueryError> {
+        if self.budget.incomplete.contains(missing) {
+            return Ok(());
+        }
+        self.budget
+            .add_incomplete(&missing.series, missing.range, missing.points)
+    }
+
     pub(crate) const fn budget(&mut self) -> &mut Budget<'a> {
         &mut self.budget
     }
@@ -128,6 +144,23 @@ impl<'a> Execution<'a> {
     /// Returns the same errors as [`execute`].
     pub fn run<S: Source>(self, query: &Query, source: &S) -> Result<QueryResult, QueryError> {
         run(query, source, self.limits, self.budget)
+    }
+
+    /// Runs a query by the name of a rollup. Its selection lists the series of the points and of the values that it
+    /// needs, and its operation is one that [`RollupRead::needs`] accepted. At most `max_series` series of the source
+    /// may have either.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`execute`].
+    pub fn read_rollup<S: Source>(
+        self,
+        query: &Query,
+        read: &RollupRead,
+        max_series: usize,
+        source: &S,
+    ) -> Result<QueryResult, QueryError> {
+        read_rollup(query, read, max_series, source, self.limits, self.budget)
     }
 
     /// Computes every function that can be combined, for whole periods of `width` milliseconds and in one
@@ -212,6 +245,9 @@ pub fn find<S: Source>(
             series: pair[0].0.clone(),
             problem: "series is listed more than once",
         });
+    }
+    for lost in source.lost_series(query.selection(), query.range()) {
+        budget.add_incomplete(&lost.series, lost.range, lost.points)?;
     }
     Ok(found)
 }
@@ -329,11 +365,53 @@ pub fn add_series<S: Source>(
     rows: &mut BTreeMap<i64, Summary>,
     budget: &mut Budget,
 ) -> Result<(), QueryError> {
-    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
-    let mut buckets = Buckets {
+    let parts = Parts {
+        start: None,
+        convert: |summary| summary,
+    };
+    add_series_with(
         query,
         aggregation,
         needs,
+        parts,
+        source,
+        series,
+        rows,
+        budget,
+    )
+}
+
+/// Where the rows of [`add_series_with`] go, and what becomes of them.
+#[derive(Clone, Copy)]
+pub struct Parts {
+    /// The timestamp of the one bucket of an aggregation without a width, if it isn't the start of the range that is
+    /// read.
+    pub start: Option<i64>,
+    /// Changes each finished row before it is added.
+    pub convert: fn(Summary) -> Summary,
+}
+
+/// Like [`add_series`], for one part of what the rows need.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the same as add_series, and one more"
+)]
+pub fn add_series_with<S: Source>(
+    query: &Query,
+    aggregation: &Aggregation,
+    needs: Needs,
+    parts: Parts,
+    source: &S,
+    series: &(SeriesKey, S::Series),
+    rows: &mut BTreeMap<i64, Summary>,
+    budget: &mut Budget,
+) -> Result<(), QueryError> {
+    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?.read_runs();
+    let mut buckets = Buckets {
+        range: query.range(),
+        aggregation,
+        needs,
+        parts,
         current: None,
         rows,
     };
@@ -360,6 +438,13 @@ pub fn add_series<S: Source>(
                 }
                 buckets.add_points(timestamps, values, budget)?;
             }
+            Run::Runs(runs) => {
+                for segment in runs.segments() {
+                    if !is_stale_marker(segment.value) {
+                        buckets.add_segment(segment, budget)?;
+                    }
+                }
+            }
         }
     }
     buckets.finish(budget)?;
@@ -369,9 +454,10 @@ pub fn add_series<S: Source>(
 
 /// The buckets of one series, one after the other.
 struct Buckets<'a> {
-    query: &'a Query,
+    range: TimeRange,
     aggregation: &'a Aggregation,
     needs: Needs,
+    parts: Parts,
     current: Option<(Bucket, Partial)>,
     /// The results of the group, by the start of their bucket.
     rows: &'a mut BTreeMap<i64, Summary>,
@@ -389,7 +475,7 @@ impl Buckets<'_> {
         {
             self.finish(budget)?;
         }
-        let (width, range) = (self.aggregation.bucket_width, self.query.range());
+        let (width, range) = (self.aggregation.bucket_width, self.range);
         Ok(self.current.get_or_insert_with(|| {
             let bucket = Bucket::containing(timestamp, width, range);
             (bucket, Partial::new(self.aggregation.function, self.needs))
@@ -417,12 +503,35 @@ impl Buckets<'_> {
         Ok(())
     }
 
+    /// Adds points that share a value, at a regular interval, to their buckets without unpacking them.
+    fn add_segment(&mut self, mut segment: Segment, budget: &mut Budget) -> Result<(), QueryError> {
+        loop {
+            let (bucket, partial) = self.enter(segment.first, budget)?;
+            let count = match bucket.end.checked_add(1) {
+                Some(end) => segment.count_before(end),
+                None => segment.len,
+            };
+            partial.add_segment(&Segment {
+                len: count,
+                ..segment
+            })?;
+            if count == segment.len {
+                return Ok(());
+            }
+            segment = segment.after(count);
+        }
+    }
+
     /// Adds the current bucket to the results.
     fn finish(&mut self, budget: &mut Budget) -> Result<(), QueryError> {
         if let Some((bucket, partial)) = self.current.take()
             && let Some(summary) = partial.finish()
         {
-            add_row(self.rows, bucket.start, &summary, budget)?;
+            let start = match (self.aggregation.bucket_width, self.parts.start) {
+                (None, Some(start)) => start,
+                _ => bucket.start,
+            };
+            add_row(self.rows, start, &(self.parts.convert)(summary), budget)?;
         }
         Ok(())
     }
@@ -446,7 +555,7 @@ fn add_row(
 }
 
 /// Returns the key of the group a series belongs to. Without grouping that is its own key.
-fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
+pub fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
     let Some(names) = group_by else {
         return series.clone();
     };

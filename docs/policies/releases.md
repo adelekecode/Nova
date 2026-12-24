@@ -5,14 +5,19 @@ Nova has not had a release yet. This is the process for making one.
 ## Changelog
 
 Every pull request that changes what a user or operator sees adds a line to the Unreleased section of
-[`CHANGELOG.md`](../../CHANGELOG.md), under Added, Changed, Fixed, or Removed. Describe the effect, not
+[`CHANGELOG.md`](../../CHANGELOG.md), under Added, Changed, Deprecated, Fixed, or Removed. Describe the effect, not
 the code. Mark changes to file formats, the protocol, or guarantees with **Breaking** and say what to do
 about them.
+
+**Nothing that programs rely on is removed without being under Deprecated in an earlier release**, with what to use
+instead and the first version that can lack it. [What stays the same](../COMPATIBILITY.md) says what that covers, and for
+how long the old one has to work.
 
 ## Version numbers
 
 All crates share the version in the root `Cargo.toml`. Before 1.0, a release with a breaking change
 raises the middle number, and any other release raises the last.
+[What stays the same](../COMPATIBILITY.md#what-the-numbers-mean) explains the numbers from 1.0 on.
 
 ## What a release contains
 
@@ -45,6 +50,10 @@ Prepare, in a pull request:
 - [ ] No known issue loses or corrupts acknowledged writes.
 - [ ] A data directory written by the previous release opens, or the changelog says why not and what to
       do.
+- [ ] The clients of the last release work with this server, and the last server with these clients: the jobs in
+      `clients.yml` and `scheduled.yml` passed.
+- [ ] Everything under Removed was under Deprecated for as long as [the policy](../COMPATIBILITY.md#when-something-goes-away)
+      says.
 - [ ] `nova-bench compare` shows no unexplained regression against the previous release, measured on the
       same machine. New results are in [`benchmarks/results`](../../benchmarks/README.md).
 - [ ] The quick start in the README works as written on a clean checkout, and its Docker part on a machine

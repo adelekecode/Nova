@@ -145,6 +145,11 @@ export type Billing = {
   limits?: { free: Limits; pro: Limits };
 };
 
+/** What a database would lose when Pro ends, as far as it could be counted. */
+export type Lost = { state: "counted"; series: number; points: number; is_complete: boolean } | { state: "stopped" | "failed" };
+/** `at` is the end of what was paid for, and points from before `before` are removed then. */
+export type Ending = { ending: { at: number | null; before: number; databases: { id: string; name: string; lost: Lost }[] } | null };
+
 export type Stats = {
   points: number;
   series: number;
@@ -156,8 +161,13 @@ export type Database = {
   id: string;
   name: string;
   created_at: number;
-  state: "running" | "starting" | "stopped" | "failed";
+  state: "running" | "starting" | "stopped" | "failed" | "restoring";
+  /** While it is restored: what is in the way of its backup. If it failed: what its owner should know. */
   problem: string | null;
+  /** Since when it hasn't worked, if it failed. */
+  failed_since: number | null;
+  /** Its data was lost. `restored_from` is the time of the backup in its place, or null if it started empty. */
+  loss: { at: number; restored_from: number | null } | null;
   has_sample: boolean;
   stats: Stats | null;
 };
@@ -181,6 +191,9 @@ export type AlertState = { series: string; is_firing: boolean; since: number; va
 export type Alert = { id: string; rule: AlertRule; sentence: string; states: AlertState[] };
 export type AlertEvent = { alert: string; name: string; series: string; is_firing: boolean; value: number | null; at: number };
 export type Alerts = { alerts: Alert[]; events: AlertEvent[] };
+/** `by` is nobody for what the console did by itself. */
+export type ActivityEntry = { id: number; kind: string; name: string | null; points: number | null; at: number; by: string | null };
+export type Activity = { entries: ActivityEntry[]; has_more: boolean; kept_days: number };
 export type AlertPreview = {
   series: number;
   breached: number;

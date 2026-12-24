@@ -35,6 +35,11 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - run: python3 scripts/check_versions.py
       - run: python3 scripts/licenses.py --check
+      - run: python3 scripts/soak.py --check
+      - name: Check that answers of the protocol stay the same
+        run: |
+          git fetch --quiet --depth=1 origin main
+          python3 scripts/check_protocol.py FETCH_HEAD
       # What stores and selects data has to stay free of the rules of Prometheus, which only the server may use.
       - name: Check that the engine doesn't use PromQL
         run: |
@@ -142,6 +147,24 @@ jobs:
       - run: cargo clippy --manifest-path nova-console/server/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo test --manifest-path nova-console/server/Cargo.toml --locked
 
+  pages:
+    name: Pages of the console
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: nova-console/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.24.0
+      - run: npm ci
+      # The website and the admin site. Each build checks the types as well.
+      - run: npm run build && npm run build:admin
+        env:
+          SERVER_URL: https://server.example
+      - run: node --test "src/**/*.test.mjs"
+
   macos:
     name: Test on macOS
     runs-on: macos-latest
@@ -160,6 +183,29 @@ jobs:
       - run: cargo nextest run --workspace --all-features --profile ci
       # cargo-nextest doesn't run the examples in the documentation.
       - run: cargo test --workspace --all-features --doc
+
+  whole-console:
+    name: The whole console, with databases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          workspaces: |
+            .
+            nova-console/server
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.24.0
+      - run: cargo build --locked -p nova-server
+      - run: cargo build --locked --manifest-path nova-console/server/Cargo.toml
+      # It starts a Postgres of its own, from the programs that this image has.
+      - run: node --test --test-concurrency=1 nova-console/server/test/console.test.mjs nova-console/server/test/admin.test.mjs nova-console/server/test/ending.test.mjs nova-console/server/test/restore.test.mjs nova-console/server/test/failing.test.mjs nova-console/server/test/activity.test.mjs
+        env:
+          NOVA_SERVER: ${{ github.workspace }}/target/debug/nova-server
 
   memory:
     name: Little memory and another program that takes more

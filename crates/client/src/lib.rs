@@ -63,6 +63,11 @@
 //! as a name or a load balancer that asks the servers' `/ready?role=primary`, then reaches the new one. Other
 //! failures keep their own number of [retries](Options::retries).
 //!
+//! # Older servers
+//!
+//! A server that is older than this library may not know every request. The error is
+//! [`Error::MissingFeature`] then, which says what is missing. [`Client::hello`] tells before.
+//!
 //! # Security
 //!
 //! [`Options::password`] logs in to a server that has one. **Connections aren't encrypted**, so others in the same
@@ -95,7 +100,7 @@ pub use connection::Switched;
 #[cfg(feature = "tls")]
 pub use encryption::Encryption;
 pub use error::Error;
-pub use nova_protocol::{MAX_INCOMPLETE, QueryAnswer, RetentionList};
+pub use nova_protocol::{Feature, Hello, MAX_INCOMPLETE, QueryAnswer, RetentionList};
 pub use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
 pub use nova_types::{
     LabelMatcher, LabelSet, MatchKind, MetricName, Point, Retention, Selector, SeriesKey,
@@ -103,7 +108,7 @@ pub use nova_types::{
 pub use options::Options;
 pub use writer::Writer;
 
-use connection::Interrupted;
+use connection::{Connection, Interrupted, UNKNOWN_COMMAND};
 use pool::Pool;
 use requests::{EncodedPoint, Requests};
 
@@ -170,6 +175,32 @@ impl Client {
         let request = self.command("PING", &Command::Ping)?;
         let answer = self.ask(&request, Effect::Read).await?;
         expect(&answer, "PONG")
+    }
+
+    /// Returns which version of Nova the server has and what it can do, or `None` if it is older than this question.
+    ///
+    /// ```no_run
+    /// # async fn example(client: nova_client::Client) -> Result<(), nova_client::Error> {
+    /// use nova_client::Feature;
+    ///
+    /// let hello = client.hello().await?;
+    /// let has_rollups = hello.is_some_and(|hello| hello.has(Feature::Rollups));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Every connection asks when it is opened, so this can change after a restart of the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server can't be reached.
+    pub async fn hello(&self) -> Result<Option<Hello>, Error> {
+        // This connects again if necessary, and leaves an open connection behind.
+        self.ping().await?;
+        let mut lease = self.0.pool.take(self.options()).await?;
+        let hello = lease.connection().hello.clone();
+        lease.give_back(self.options());
+        Ok(hello)
     }
 
     /// Writes one point. A point of the same series with the same timestamp is replaced.
@@ -442,6 +473,9 @@ impl Client {
         let mut failover_pause = FIRST_PAUSE;
         loop {
             let result = self.try_send(requests, &mut answers).await;
+            if let Err(Failure::NotSent(error @ Error::MissingFeature { .. })) = result {
+                return Err(error);
+            }
             let mut refused = answers.iter().enumerate();
             let refusal =
                 refused.find_map(|(index, answer)| Some((index, Error::from_answer(answer)?)));
@@ -526,6 +560,7 @@ impl Client {
             .await;
         match result {
             Ok(()) => {
+                let missing = missing_feature(lease.connection(), requests, &answers[start..]);
                 let mut refusals = answers[start..]
                     .iter()
                     .filter_map(|answer| Error::from_answer(answer));
@@ -534,7 +569,7 @@ impl Client {
                 if !(is_from_old_primary && options.reconnect) {
                     lease.give_back(options);
                 }
-                Ok(())
+                missing.map_or(Ok(()), |error| Err(Failure::NotSent(error)))
             }
             Err(Interrupted::Unread) => {
                 let source = io::Error::new(
@@ -550,6 +585,23 @@ impl Client {
             Err(Interrupted::Timeout) => Err(Failure::Sent(Error::Timeout)),
         }
     }
+}
+
+/// Says what a server lacks that didn't know a request. The others wait for nothing, since the server has read them all.
+fn missing_feature(
+    connection: &Connection,
+    requests: &Requests,
+    answers: &[String],
+) -> Option<Error> {
+    let is_unknown = answers
+        .iter()
+        .any(|answer| answer.starts_with(UNKNOWN_COMMAND));
+    let feature = requests.feature.filter(|_| is_unknown)?;
+    let hello = connection.hello.as_ref()?;
+    (!hello.has(feature)).then(|| Error::MissingFeature {
+        feature,
+        version: hello.version.clone(),
+    })
 }
 
 /// The address, but not how many connections there are.

@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::Write,
+    fmt::Write as _,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -15,7 +15,10 @@ use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
 use crate::{
-    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, backups,
+    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
+    admin::{Audit, AuditSettings},
+    backups,
+    commands::one_line,
     logins::Logins,
     pressure::Pressure,
     problems::Problem,
@@ -41,6 +44,8 @@ pub struct Monitor {
     /// What the server listens on. Nothing until it does.
     addresses: OnceLock<ShownAddresses>,
     pub(crate) metrics: ServerMetrics,
+    /// What was done with administrative commands.
+    pub(crate) audit: Arc<Audit>,
     /// How short memory is.
     pub(crate) pressure: Pressure,
 }
@@ -133,12 +138,23 @@ impl Default for Monitor {
             reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
+            audit: Arc::default(),
             pressure: Pressure::default(),
         }
     }
 }
 
 impl Monitor {
+    /// Remembers administrative commands as the settings say. If there is a file for them, a thread that writes it
+    /// starts.
+    #[must_use]
+    pub fn new(audit: &AuditSettings) -> Self {
+        Self {
+            audit: Arc::new(Audit::new(audit)),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn start(
         &self,
         engine: &SharedEngine,
@@ -146,6 +162,9 @@ impl Monitor {
         logins: Option<Arc<Logins>>,
         replication: Option<&Arc<Hub>>,
     ) {
+        if let Some(hub) = replication {
+            hub.record_in(&self.audit);
+        }
         *self.lock_serving() = Some(Arc::new(Serving {
             engine: SharedEngine::downgrade(engine),
             limits,
@@ -235,7 +254,8 @@ impl Monitor {
             return Some((Problem::WriterStopped, WRITER_STOPPED));
         }
         let engine = self.engine();
-        let is_stopped = engine.is_some_and(|engine| !engine.status().is_background_running);
+        // Never the whole status, which waits for the memory: an orchestrator restarts a server whose check doesn't answer.
+        let is_stopped = engine.is_some_and(|engine| !engine.is_background_running());
         is_stopped.then_some((Problem::BackgroundStopped, BACKGROUND_STOPPED))
     }
 
@@ -264,7 +284,9 @@ impl Monitor {
     pub(crate) fn describe(&self) -> String {
         let mut text = String::new();
         let mut line = |name: &str, value: &dyn std::fmt::Display| {
-            writeln!(text, "{name}: {value}").expect("writing to a string never fails");
+            // Some of it comes from other servers, or names files.
+            text.push_str(&one_line(format!("{name}: {value}")));
+            text.push('\n');
         };
         line("state", &self.readiness().err().unwrap_or("ready"));
         line("version", &VERSION);
@@ -363,6 +385,8 @@ impl Monitor {
         line("points", &status.points);
         line("segments_waiting", &status.sealed_segments);
         line("segments_on_disk", &status.disk_segments);
+        line("merges_waiting", &status.merges_waiting);
+        line("merge_waiting_bytes", &status.merge_waiting_bytes);
         line("segments_unusable", &status.unusable_segments);
         line("gaps", &status.gaps);
         line("points_missing", &status.missing_points);
@@ -403,6 +427,9 @@ impl Monitor {
                 failure.replace('\n', " ")
             );
             problems.push((Problem::ReloadFailed, text));
+        }
+        if let Some(text) = self.audit.problem() {
+            problems.push((Problem::AuditFileFailed, text));
         }
         for (problem, what, failure) in [
             (
@@ -452,6 +479,7 @@ impl Monitor {
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
         }
+        problems.extend(missing_segments(status).map(|text| (Problem::SegmentsMissing, text)));
         for log in &status.damaged_logs {
             // A missing log has nothing that could be kept.
             let text = if log.writes == 0 && log.kept_bytes == 0 {
@@ -550,6 +578,7 @@ impl Monitor {
             write_engine_metrics(engine.metrics(), &mut text);
             let failing = Failing {
                 reload: self.lock_reload().is_some(),
+                audit_file: (self.audit.has_file()).then(|| self.audit.problem().is_some()),
                 replication: report.as_ref().map(Report::is_failing),
                 failover: report.as_ref().and_then(Report::is_failover_failing),
             };
@@ -570,6 +599,27 @@ impl Monitor {
 fn days_until(time: u64) -> u64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     time.saturating_sub(now.unwrap_or_default().as_secs()) / (24 * 60 * 60)
+}
+
+/// Says that segments can't be read, if there are any whose points are still needed.
+fn missing_segments(status: &EngineStatus) -> Option<String> {
+    let missing = status.missing_segments;
+    if missing == 0 {
+        return None;
+    }
+    let mut text = format!(
+        "{} can't be read, so answers lack {} points",
+        backups::segments(missing as u64),
+        if missing == 1 { "its" } else { "their" }
+    );
+    match status.unlisted_segments {
+        0 => {}
+        1 if missing == 1 => text.push_str(". Nothing says which series it had"),
+        unlisted => {
+            let _ = write!(text, ". Nothing says which series {unlisted} of them had");
+        }
+    }
+    Some(text)
 }
 
 /// Says how little space the disk has, if it has too little.
@@ -617,13 +667,14 @@ pub enum RequestKind {
     Memory,
     Delete,
     Backup,
+    Audit,
     Rollup,
     Info,
     /// `REPLICA`, which shows or changes the role in replication.
     Replica,
     /// A series was created without points.
     Create,
-    /// What clients of Redis ask about the connection itself.
+    /// `HELLO`, and what clients of Redis ask about the connection itself.
     Connection,
     /// A login, also as a part of `HELLO`.
     Auth,
@@ -646,7 +697,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 24] = [
+    const NAMES: [&str; 25] = [
         "ping",
         "write",
         "batch",
@@ -659,6 +710,7 @@ impl RequestKind {
         "memory",
         "delete",
         "backup",
+        "audit",
         "rollup",
         "info",
         "replica",
@@ -686,7 +738,7 @@ impl From<&Command> for RequestKind {
             Command::Batch { .. } => Self::Batch,
             Command::Range { .. } => Self::Range,
             Command::Query(_) => Self::Query,
-            Command::Explain(_) => Self::Explain,
+            Command::Explain(_) | Command::Preview(_) => Self::Explain,
             Command::Retention(_) => Self::Retention,
             Command::Rollup(_) => Self::Rollup,
             Command::List(_) => Self::List,
@@ -694,6 +746,7 @@ impl From<&Command> for RequestKind {
             Command::Memory(_) => Self::Memory,
             Command::Delete(_) => Self::Delete,
             Command::Backup(_) => Self::Backup,
+            Command::Audit(_) => Self::Audit,
             Command::Info => Self::Info,
         }
     }
@@ -708,7 +761,7 @@ pub struct ServerMetrics {
     /// Those that use HTTP. They are connections too.
     pub http_connections: Gauge,
     /// Memory that is reserved for the bodies of their requests.
-    pub http_body_bytes: Gauge,
+    pub http_body_bytes: Arc<Gauge>,
     #[cfg(feature = "http")]
     pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
@@ -1021,6 +1074,8 @@ fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
 #[derive(Clone, Copy)]
 struct Failing {
     reload: bool,
+    /// Only with a file for the record of commands.
+    audit_file: Option<bool>,
     /// Only with replication.
     replication: Option<bool>,
     /// Only with automatic failover.
@@ -1062,6 +1117,16 @@ fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition)
         status.sealed_segments,
     );
     text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
+    text.gauge(
+        "nova_merges_waiting",
+        "Merges of segments that would run one after the other if no new segments came.",
+        status.merges_waiting,
+    );
+    text.gauge(
+        "nova_merge_waiting_bytes",
+        "Bytes of the segments that those merges would read.",
+        status.merge_waiting_bytes,
+    );
     text.gauge(
         "nova_unusable_segments",
         "Segments on disk that can't be read. Answers that need them say that they are incomplete.",
@@ -1121,11 +1186,18 @@ fn write_failing(status: &EngineStatus, failing: Failing, text: &mut Exposition)
         ("reload", failing.reload),
         ("rollup", status.rollup_failure.is_some()),
     ];
+    let audit_file = failing
+        .audit_file
+        .map(|is_failing| ("audit_file", is_failing));
     let replication = failing
         .replication
         .map(|is_failing| ("replication", is_failing));
     let failover = failing.failover.map(|is_failing| ("failover", is_failing));
-    let failing = tasks.into_iter().chain(replication).chain(failover);
+    let failing = tasks
+        .into_iter()
+        .chain(audit_file)
+        .chain(replication)
+        .chain(failover);
     let failing: Vec<_> = failing
         .map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)))
         .collect();
@@ -1221,6 +1293,48 @@ mod tests {
         );
     }
 
+    /// An orchestrator restarts a server whose health check doesn't answer, so neither check waits for the memory, which
+    /// a write or a merge can hold.
+    #[test]
+    fn health_and_readiness_answer_while_the_memory_is_held() {
+        let directory = tempdir().unwrap();
+        let options = EngineOptions {
+            disk: DiskLimits::OFF,
+            ..EngineOptions::default()
+        };
+        let engine = Arc::new(Engine::open_with_options(directory.path(), options).unwrap());
+        let monitor = Monitor::default();
+        monitor.start(&engine, ServerLimits::default(), None, None);
+        let held = engine.hold_memory_for_writing();
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let answers = (
+                    monitor.health(),
+                    monitor.readiness(),
+                    monitor.primary_readiness(),
+                );
+                let _ = answer.send(answers);
+            });
+            let answers = answered.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            assert_eq!(answers, Ok((Ok(()), Ok(()), Ok(()))));
+        });
+    }
+
+    #[test]
+    fn every_line_of_the_status_is_its_own() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let monitor = Monitor::default();
+        monitor.start(&engine, ServerLimits::default(), None, None);
+        monitor.report_reload(Some("no file\nstate: made up\r\u{1b}[2J".to_owned()));
+        let text = monitor.describe();
+        assert!(text.contains(r"state: made up\r\u{1b}[2J"), "{text}");
+        let states = text.lines().filter(|line| line.starts_with("state: "));
+        assert_eq!(states.count(), 1, "{text}");
+    }
+
     #[test]
     fn it_shows_when_there_are_nearly_too_many_series() {
         let directory = tempdir().unwrap();
@@ -1232,6 +1346,7 @@ mod tests {
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
+            assert!(!metrics.contains("_total_total"), "{metrics}");
             metrics.contains(&format!("\nnova_series_nearly_full {is_full}\n"))
         };
         assert!(is_shown(0) && !monitor.describe().contains("problem"));

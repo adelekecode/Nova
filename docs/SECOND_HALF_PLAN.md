@@ -42,11 +42,11 @@ server, and count as open.
 | 7 Queries | 13 | 11 | 2 | | 2 | |
 | 8 Retention and compaction | 10 | 8 | 2 | | 2 | |
 | 9 Protocols and integrations | 11 | 9 | 2 | | 2 | |
-| 10 Production operations | 12 | 3 | 9 | | 6 | 3 |
+| 10 Production operations | 12 | 5 | 7 | | 4 | 3 |
 | 11 Replication | 10 | 8 | 2 | | 2 | |
 | 12 Clustering and tiering | 10 | 1 | 9 | | 2 | 7 |
 | 13 Nova 1.0 | 9 | 0 | 9 | | 6 | 3 |
-| **Total** | **163** | **122** | **41** | **1** | **27** | **14** |
+| **Total** | **163** | **124** | **39** | **1** | **25** | **14** |
 
 ### What exists of the open items
 
@@ -109,11 +109,11 @@ an RFC and several pull requests.
 | [N-31](#n-31-check-and-repair-segments) | Check and repair segments (**done**) | 1 | Medium | |
 | [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**partly done**) | 5 | Medium | |
 | [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**done**) | 3 | Large | N-14, N-31 |
-| [N-34](#n-34-faster-reads) | Faster reads | 4 | Medium | N-33 |
+| [N-34](#n-34-faster-reads) | Faster reads (**compression-aware scans done**) | 4 | Medium | N-33 |
 | [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
-| [N-37](#n-37-protocol-versions) | Protocol versions | 2 | Medium | N-17, N-27 |
-| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises | 4 | Medium | N-33, N-37 |
+| [N-37](#n-37-protocol-versions) | Protocol versions (**built**; its jobs in CI wait for the first release) | 2 | Medium | N-17, N-27 |
+| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises (**built**; the format promises wait for 1.0) | 4 | Medium | N-33, N-37 |
 | [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose | 2 | Large | N-12, N-26, N-38 |
 | [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users | 2 | Medium | N-26, N-38 |
 | [N-41](#n-41-the-replication-stream) | The replication stream (**done**, no second version to test) | 2 | Large | N-19, N-26 |
@@ -344,7 +344,7 @@ encryption needs.
 **Done.** [RFC 0013](rfcs/0013-deleting-points.md) describes it, and [COMMANDS.md](COMMANDS.md#deleting-points) how to
 use it. Deleting also works on a full disk. The manifest records that the list of deletions must exist, and since then
 also the files with limits and with the descriptions of series. Without a file that it needs, Nova doesn't start, and
-says what to do. A deletion can't be previewed yet, which is part of N-36.
+says what to do. [N-36](#n-36-preview-and-record-administrative-commands) added a preview.
 
 **Goal:** A user can delete a wrong value, a time range, or a whole series, and it stays deleted.
 
@@ -800,6 +800,9 @@ Two thirds of it create the index. `scripts/restart.py` repeats this.
 
 ### N-36: Preview and record administrative commands
 
+**Done.** [RFC 0027](rfcs/0027-previews-and-record.md) describes it, and
+[COMMANDS.md](COMMANDS.md) how to use `EXPLAIN DELETE`, `EXPLAIN RETENTION`, `EXPLAIN MERGE`, and `AUDIT`.
+
 **Goal:** An operator can see what a command would remove before it does, and who ran it afterwards.
 
 **Closes:**
@@ -823,7 +826,8 @@ Two thirds of it create the index. `scripts/restart.py` repeats this.
 
 ### N-37: Protocol versions
 
-**A design is proposed,** as [RFC 0022](rfcs/0022-protocol-versions.md), with two questions for the owner.
+**Built,** as [RFC 0022](rfcs/0022-protocol-versions.md#what-was-built) says. The policy is
+[What stays the same](COMPATIBILITY.md).
 
 **Goal:** Clients can find out what a server supports, and know what won't change. This is about Nova's own text
 protocol first, and RESP second.
@@ -852,7 +856,9 @@ isn't what limits writes. Only a measurement that shows otherwise should change 
 
 ### N-38: Upgrades and format promises
 
-**A design is proposed,** as [RFC 0023](rfcs/0023-upgrades.md), with three questions for the owner.
+**Built,** as [RFC 0023](rfcs/0023-upgrades.md) says, which the owner accepted on 24 December 2026: the note `NEEDS`,
+`nova-server migrate`, the test databases, and [the guide](guides/upgrades.md). The two items of Milestone 13 take
+effect with 1.0, and going back can be tested once there are two releases.
 
 **Goal:** Users know that a new version opens their data, and how to go back.
 
@@ -910,16 +916,17 @@ workflow.
 
 ### N-40: Guides for operators and users
 
-**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Six
-[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, and Redis clients, and CI follows
-all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. Each problem that
+**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Ten
+[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, backups, capacity, upgrades, two
+servers that take over from each other, and Redis clients, and CI follows all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. The jobs `service` and
+`service-replication` install Nova as a service of systemd on Linux, alone and as a primary, a replica, and a witness. Each problem that
 `/status` can show names [its page](guides/problems/README.md), and a test fails if one has none. **Missing:**
 
-- Guides about backups and upgrades, once these are built
-- The guide to capacity. Keeping each name once in memory and segment format 2 change how much memory and disk a series
-  needs, so numbers from before would soon be wrong
-- Running Nova as a service with systemd, which has to be tried on Linux
-- Following the pages about problems. Only those about a full disk were tried with a real one
+- Measurements for the [guide to capacity](guides/capacity.md), where it marks a number as to be measured: the memory of
+  a million series and of the segments' indexes, the log's bytes for each point, and slow disks with `group`
+- Pages about problems for a replica that can't follow, and for damage that a read finds. The pages about a damaged
+  log, a certificate, too many series, and unusable segments are followed in CI with the real problem; those about a
+  full disk and a failed backup were tried with a real one
 
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
 
@@ -1160,7 +1167,7 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | --- | ---: | --- |
 | The first release | 3 | Everyone who wants to try Nova |
 | A dedicated server, for N-47 | Decided. The owner gets it | Results that don't depend on a shared machine, and whether one writer stays |
-| N-37 protocol versions, N-38 upgrades | The questions of [RFC 0022](rfcs/0022-protocol-versions.md#questions-for-the-owner) and [RFC 0023](rfcs/0023-upgrades.md#questions-for-the-owner) | Parts of them should be in the first release |
+| N-38 upgrades | The questions of [RFC 0023](rfcs/0023-upgrades.md#questions-for-the-owner) | Parts of them should be in the first release |
 | How replication and failover behave, which is built as recommended | 6, and the questions of [RFC 0021](rfcs/0021-replication.md#questions-for-the-owner) and [RFC 0026](rfcs/0026-automatic-failover.md#questions-for-the-owner) | Announcing them as finished |
 
 **Wait for other issues:** N-46 (object storage) and the rest of N-39 wait for N-38.
@@ -1296,7 +1303,7 @@ These 14 items can't be finished by writing code now. Each has a reason, and wha
 
 | Item | Milestone | Why not yet | When |
 | --- | ---: | --- | --- |
-| "Soak tests lasting hours and days" | 2 | Needs a machine that runs for days without other work | With a rented or donated server |
+| "Soak tests lasting hours and days" | 2 | The program is written (`scripts/soak.py`) and runs for five hours every Saturday. Days need a machine that runs without other work | With a rented or donated server, or the owner's Linux server |
 | "Per-tenant quotas and resource isolation where multi-tenancy is enabled" | 10 | Nova has no tenants, and nobody has asked for them | When a user wants to share one server between customers |
 | "Kubernetes manifests, Helm chart, and operator only after process semantics stabilize" | 10 | The item itself says to wait. An operator also needs failover | After N-44, when users run Nova on Kubernetes |
 | "Release candidates and long-running upgrade tests" | 10 | Needs several releases and days of running | From the second release on |

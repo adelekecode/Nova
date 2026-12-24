@@ -85,8 +85,9 @@ not stored 1
 ## When a point is stored
 
 **A point is stored once `flush()` or `close()` has returned.** Nova has then confirmed every point that was written
-before. The end of a `with` block calls `close()`. With the usual [setting](../../../docs/OPERATIONS.md#durability) of the
-server, a confirmed point is on the disk.
+before. The end of a `with` block calls `close()`. A confirmed point stays if Nova crashes. If the machine loses power, the
+points of the last second can be lost, as with Redis. With [`durability = "group"`](../../../docs/OPERATIONS.md#durability)
+on the server, they aren't: a point is then confirmed once it is on the disk.
 
 After `write()` alone, a point is only in the memory of your program:
 
@@ -160,6 +161,9 @@ connection is lost, the backup goes on, and `backup_status()` tells how it ended
 - The order counts: if you write two values for the same series and time, the second one stays.
 - A batch is stored completely or not at all. Several batches aren't.
 - The writer has a thread of its own, and threads can share it. After `os.fork()`, create a new one.
+- **An older server** may not know every command. `MissingFeature`, which is a `redis.ResponseError`, says what it lacks.
+  To know before, look for one of the [features](../../../docs/COMMANDS.md#asking-what-a-server-can-do) in
+  `nova.hello().features`. A server from before `HELLO` had them gives `None` for `nova.hello()`.
 - An error of the server while reading is a `redis.ResponseError`, and a lost connection a `redis.ConnectionError`.
 - There is no version for `asyncio` yet.
 

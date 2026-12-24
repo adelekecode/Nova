@@ -3,6 +3,7 @@
 use std::{
     future::poll_fn,
     io::{self, ErrorKind},
+    mem,
     net::{Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
@@ -10,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use nova_protocol::{BackupCommand, Command, RetentionCommand, RollupCommand, parse, shown};
+use nova_protocol::{
+    BackupCommand, Command, Hello, RetentionCommand, RollupCommand, parse, parse_hello,
+    read_first_line, shown,
+};
 use rustix::net::sockopt;
 use thiserror::Error;
 use tokio::{
@@ -261,6 +265,11 @@ impl Client {
         }
     }
 
+    /// Asks what the server can do. Servers from before `HELLO` can't say it.
+    pub async fn hello(&mut self) -> Result<Option<Hello>, SendError> {
+        Ok(Hello::parse(&self.send("HELLO").await?))
+    }
+
     async fn open(&mut self) -> Result<Connection, SendError> {
         let opened = self.access.open().await;
         if let Err(SendError::WrongPassword { .. }) = opened {
@@ -321,20 +330,23 @@ impl Client {
 
 /// Whether a command can be sent twice without any effect on data.
 fn only_reads(command: &str) -> bool {
-    matches!(
-        parse(command),
-        Ok(Command::Ping
-            | Command::Range { .. }
-            | Command::Query(_)
-            | Command::Explain(_)
-            | Command::Retention(RetentionCommand::List)
-            | Command::Rollup(RollupCommand::List)
-            | Command::List(_)
-            | Command::Top(_)
-            | Command::Memory(_)
-            | Command::Backup(BackupCommand::Status)
-            | Command::Info)
-    )
+    parse_hello(command).is_some_and(|hello| hello.is_ok())
+        || matches!(
+            parse(command),
+            Ok(Command::Ping
+                | Command::Range { .. }
+                | Command::Query(_)
+                | Command::Explain(_)
+                | Command::Preview(_)
+                | Command::Audit(_)
+                | Command::Retention(RetentionCommand::List)
+                | Command::Rollup(RollupCommand::List)
+                | Command::List(_)
+                | Command::Top(_)
+                | Command::Memory(_)
+                | Command::Backup(BackupCommand::Status)
+                | Command::Info)
+        )
 }
 
 /// Whether the command is `REPLICA PROMOTE` or `REPLICA OF`, which the server knows but `parse` doesn't.
@@ -383,6 +395,8 @@ struct Connection {
     is_remote: bool,
     /// The server said so when it was given one.
     needs_no_password: bool,
+    /// Whether a line arrived. Only the first one can say that the server has no place for the connection.
+    has_answered: bool,
 }
 
 impl Connection {
@@ -426,6 +440,7 @@ impl Connection {
             writer,
             is_remote,
             needs_no_password: false,
+            has_answered: false,
         })
     }
 
@@ -454,6 +469,9 @@ impl Connection {
         self.reader.read_line(&mut answer).await?;
         if answer.ends_with('\n') {
             answer.truncate(answer.trim_end().len());
+            if !mem::replace(&mut self.has_answered, true) {
+                read_first_line(&mut answer);
+            }
             return Ok(answer);
         }
         sent?;
@@ -555,6 +573,7 @@ pub fn connection_hint(address: &str) -> String {
 pub mod tests {
     use std::{cell::RefCell, error::Error as _};
 
+    use nova_protocol::NO_PLACE;
     use tokio::{net::TcpListener, sync::mpsc, time::sleep};
 
     use super::{
@@ -766,6 +785,24 @@ pub mod tests {
         assert!(!client.is_connected());
         assert_eq!(client.send(WRITE).await.unwrap(), "OK");
         assert_eq!(received(commands), ["PING", WRITE]);
+    }
+
+    /// Only the first line of a connection can mean that, whether it answers a command or the login.
+    #[tokio::test]
+    async fn a_full_server_is_named_by_its_code() {
+        const MEANING: &str = "ERR TOO_MANY_CONNECTIONS maximum connection limit reached";
+        let (mut client, _commands) = client_of(&[&[NO_PLACE]]).await;
+        assert_eq!(client.send(WRITE).await.unwrap(), MEANING);
+
+        let (mut client, _commands) = client_of(&[&["PONG\n", NO_PLACE]]).await;
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
+        assert_eq!(client.send("PING").await.unwrap(), NO_PLACE.trim_end());
+
+        let (mut client, _commands) = client_of(&[&["PONG\n"], &[NO_PLACE]]).await;
+        assert_eq!(client.send("PING").await.unwrap(), "PONG");
+        let login = Login::typed(None, RIGHT).unwrap();
+        let error = client.log_in_with(login).await.unwrap_err();
+        assert!(matches!(&error, SendError::LoginFailed(answer) if answer == MEANING));
     }
 
     #[tokio::test]

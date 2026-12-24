@@ -46,7 +46,9 @@ impl RollupFunctions {
     pub const SUM: Self = Self(4);
     /// How many values there are.
     pub const COUNT: Self = Self(8);
-    /// All of them.
+    /// The sum divided by the count. Only a rollup into one series keeps it, since averages of averages are wrong.
+    pub const AVG: Self = Self(16);
+    /// All of them except [`Self::AVG`].
     pub const ALL: Self = Self::MIN.with(Self::MAX).with(Self::SUM).with(Self::COUNT);
 
     /// Returns whether all of some functions are among these.
@@ -67,15 +69,41 @@ impl RollupFunctions {
         self.0 == 0
     }
 
+    /// Returns how many there are.
+    #[must_use]
+    pub const fn len(self) -> u32 {
+        self.0.count_ones()
+    }
+
     fn decode(reader: &mut ByteReader<'_>) -> Result<Self, Unreadable> {
         let functions = Self(reader.u32()?);
-        if !Self::ALL.contains(functions) {
+        if !Self::ALL.with(Self::AVG).contains(functions) {
             return Err(Unreadable::Unknown);
         }
         if functions.is_empty() {
             return Err(Unreadable::Damaged("a rollup has no functions"));
         }
         Ok(functions)
+    }
+}
+
+/// What the values of a rollup are.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RollupOutput {
+    /// Series whose metric is the name and a function, with the labels of each series that the selector selects.
+    #[default]
+    Named,
+    /// One series, whose key is the name, with the values of one function of one series, whose key is the selector.
+    /// `TS.CREATERULE` makes these.
+    Series,
+}
+
+impl RollupOutput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Named => 0,
+            Self::Series => 1,
+        }
     }
 }
 
@@ -92,16 +120,16 @@ pub struct StoredRollup {
     pub retention_ms: u64,
     /// When it was created, in Unix milliseconds. Points that had expired by then may have been removed before.
     pub created: i64,
-    /// What is kept for each period, which is at least one function.
+    /// What is kept for each period, which is at least one function. [`RollupFunctions::AVG`] only with
+    /// [`RollupOutput::Series`], which has exactly one.
     pub functions: RollupFunctions,
+    /// What the values are.
+    pub output: RollupOutput,
     /// Which series the rule is for.
     pub selector: String,
     /// What the names of its values start with.
     pub name: String,
 }
-
-/// The only output so far: names that end with the function, and the labels of the source.
-const NAMED_OUTPUT: u8 = 0;
 
 impl StoredRollup {
     pub(crate) fn encode(&self, bytes: &mut Vec<u8>) -> Option<()> {
@@ -111,7 +139,7 @@ impl StoredRollup {
         bytes.extend_from_slice(&self.retention_ms.to_le_bytes());
         bytes.extend_from_slice(&self.created.to_le_bytes());
         bytes.extend_from_slice(&self.functions.0.to_le_bytes());
-        bytes.push(NAMED_OUTPUT);
+        bytes.push(self.output.code());
         encode_text(&self.selector, bytes)?;
         encode_text(&self.name, bytes)
     }
@@ -130,8 +158,19 @@ impl StoredRollup {
         let retention_ms = reader.u64()?;
         let created = reader.i64()?;
         let functions = RollupFunctions::decode(reader)?;
-        if reader.array()? != [NAMED_OUTPUT] {
-            return Err(Unreadable::Unknown);
+        let output = match reader.array()? {
+            [0] => RollupOutput::Named,
+            [1] => RollupOutput::Series,
+            _ => return Err(Unreadable::Unknown),
+        };
+        let fits = match output {
+            RollupOutput::Named => !functions.contains(RollupFunctions::AVG),
+            RollupOutput::Series => functions.len() == 1,
+        };
+        if !fits {
+            return Err(Unreadable::Damaged(
+                "a rollup has functions that its output can't have",
+            ));
         }
         Ok(Self {
             number,
@@ -140,6 +179,7 @@ impl StoredRollup {
             retention_ms,
             created,
             functions,
+            output,
             selector: decode_text(reader)?,
             name: decode_text(reader)?,
         })
@@ -207,10 +247,14 @@ pub struct DeletedValues {
     pub recalculate_first: bool,
     /// The same for the last period.
     pub recalculate_last: bool,
+    /// What the values are. With [`RollupOutput::Series`], the name is the key of the series that has them.
+    pub output: RollupOutput,
 }
 
 const RECALCULATE_FIRST: u8 = 1;
 const RECALCULATE_LAST: u8 = 2;
+/// The rollup is into one series.
+const INTO_SERIES: u8 = 4;
 
 impl DeletedValues {
     pub(crate) fn encode(&self, bytes: &mut Vec<u8>) -> Option<()> {
@@ -220,7 +264,8 @@ impl DeletedValues {
         bytes.extend_from_slice(&self.end.to_le_bytes());
         let first = u8::from(self.recalculate_first) * RECALCULATE_FIRST;
         let last = u8::from(self.recalculate_last) * RECALCULATE_LAST;
-        bytes.push(first | last);
+        let series = u8::from(self.output == RollupOutput::Series) * INTO_SERIES;
+        bytes.push(first | last | series);
         Some(())
     }
 
@@ -232,7 +277,7 @@ impl DeletedValues {
             return Err(Unreadable::Damaged("a deletion ends before it starts"));
         }
         let [again] = reader.array()?;
-        if again & !(RECALCULATE_FIRST | RECALCULATE_LAST) != 0 {
+        if again & !(RECALCULATE_FIRST | RECALCULATE_LAST | INTO_SERIES) != 0 {
             return Err(Unreadable::Unknown);
         }
         Ok(Self {
@@ -242,6 +287,11 @@ impl DeletedValues {
             end,
             recalculate_first: again & RECALCULATE_FIRST != 0,
             recalculate_last: again & RECALCULATE_LAST != 0,
+            output: if again & INTO_SERIES == 0 {
+                RollupOutput::Named
+            } else {
+                RollupOutput::Series
+            },
         })
     }
 }

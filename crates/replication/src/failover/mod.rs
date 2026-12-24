@@ -6,7 +6,7 @@
 //! voters, and lets their clocks run at different speeds.
 
 mod messages;
-mod votes;
+pub(crate) mod votes;
 
 use std::collections::VecDeque;
 
@@ -495,6 +495,16 @@ impl Node {
         self.quiet = quiet;
     }
 
+    /// Votes for nobody for a lease and the extra wait from `now`, as after a start: its clock jumped ahead, or it didn't
+    /// run for a while, so a promise that it gave may have been measured across the gap. A lease that it holds itself
+    /// counts by the same clock, so a jump only makes it end sooner.
+    pub fn hold_votes(&mut self, now: Millis) {
+        let timing = self.setup.timing;
+        self.no_vote_until = self
+            .no_vote_until
+            .max(now + timing.lease_ms + timing.extra_ms);
+    }
+
     /// Gives up the lease, for a planned promotion: it confirms no writes from now on, and tells the voters that they
     /// needn't wait.
     pub fn release(&mut self, now: Millis) -> Vec<Output> {
@@ -678,6 +688,20 @@ impl Node {
             },
         };
         self.broadcast(out, &VoterMessage::Beat(beat));
+        // A primary that gave up its lease says so again with every beat, until a newer term begins or it goes on: a
+        // voter that missed the first `RELEASE` would otherwise wait for the whole lease, and so would a replica that
+        // was asked to stand. Its round keeps a late copy from counting once it went on.
+        if let Some(released) = self.released
+            && released.term == self.votes.term
+            && matches!(self.role, Role::Follower)
+        {
+            self.broadcast(
+                out,
+                &VoterMessage::Release {
+                    round: released.round,
+                },
+            );
+        }
     }
 
     /// Asks the others for votes in the next term: first only whether they would, then for real.
@@ -843,7 +867,10 @@ impl Node {
                 });
                 #[cfg(test)]
                 let late = late && self.mistake != Some(Mistake::ReleaseWithoutRound);
-                if envelope.term == self.votes.term && self.primary == Some(from) && !late {
+                // A copy of one that this voter took already changes nothing, and doesn't make it stand again.
+                let taken = self.primary_seen_at == 0 && self.no_vote_until <= now;
+                if envelope.term == self.votes.term && self.primary == Some(from) && !late && !taken
+                {
                     self.no_vote_until = now;
                     self.primary_seen_at = 0;
                     let trying = match &self.role {

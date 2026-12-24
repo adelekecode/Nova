@@ -11,9 +11,9 @@ use std::{
 };
 
 use nova_storage::{
-    Backup, BackupEntry, BackupFault, BackupFile, CheckedBackup, RestoreWriter,
-    Segment as DiskSegment, StorageError, StoredRules, Wal, WalError, check_backup, disk_space,
-    load_gaps, load_rules, store_rules, sync,
+    Backup, BackupEntry, BackupFault, BackupFile, CheckedBackup, FaultReason, Gap, GapFault,
+    RestoreWriter, Segment as DiskSegment, StorageError, StoredRules, Wal, WalError, check_backup,
+    disk_space, load_gaps, load_rules, store_gaps, store_no_descriptions, store_rules, sync,
 };
 use nova_types::{Retention, Selector, SeriesKey};
 
@@ -24,6 +24,7 @@ use crate::{
     descriptions::Descriptions,
     files::{Bytes, at},
     is_hidden, lock_directory, logs,
+    required::LimitFile,
     retention::{Cutoffs, SharedRules},
     rollups::{Frozen, Needs},
     system_time,
@@ -40,6 +41,23 @@ pub struct RestoreOptions {
     pub keep_expired: bool,
     /// How much space has to be left on the disk.
     pub disk: DiskLimits,
+    /// Whether to restore what is left of a backup that was damaged since it was made, and how. Without this, such a
+    /// backup is refused.
+    pub allow_damage: Option<AllowDamage>,
+}
+
+/// What a restore does with a backup that was damaged since it was made. It copies damaged segments as they are, so that
+/// `nova-server repair` can deal with them, and leaves out those that can't be opened, with notes that say their points
+/// are missing. It still refuses a backup whose `DELETIONS`, `GAPS`, or manifest is damaged, since deleted points would
+/// be visible again, or missing ones not noticed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AllowDamage {
+    /// Whether to restore without `RULES` if it is missing or damaged. The limits and rollups in it are lost, and no
+    /// point is left out because it has expired.
+    pub without_rules: bool,
+    /// Whether to restore without `DESCRIPTIONS` if it is missing or damaged. The limits and labels that series were
+    /// created with are lost, and no point is left out because it has expired.
+    pub without_descriptions: bool,
 }
 
 /// What became of a backup.
@@ -67,6 +85,13 @@ pub struct RestoreReport {
     pub gaps: usize,
     /// How many of those say that the backup lacks a whole segment, or all points of a series in one.
     pub segment_gaps: usize,
+    /// Segments of the new database that were damaged since the backup was made, and were copied as they are.
+    pub damaged_segments: Vec<PathBuf>,
+    /// Segments of the backup that couldn't be opened and were left out, with the reason. Notes say that the new
+    /// database lacks their points, for every series and all time, since nothing else says what they had.
+    pub left_out: Vec<(PathBuf, String)>,
+    /// The files with limits that were missing or damaged in the backup, and that the new database has empty instead.
+    pub without: Vec<LimitFile>,
 }
 
 /// Points of a new database that have expired.
@@ -108,7 +133,8 @@ impl fmt::Display for DamagedBackup {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "the backup {} from Nova {} can't be restored, so nothing was written. Try another one. This is wrong:",
+            "the backup {} from Nova {} can't be restored, so nothing was written. Try another one, or if it is the only \
+             one, restore what is left of it with --allow-damage. This is wrong:",
             self.path.display(),
             self.version
         )?;
@@ -158,14 +184,20 @@ fn restore_at(
     reach: impl Fn(Step) -> io::Result<()>,
 ) -> Result<RestoreReport, EngineError> {
     let reach = |step| reach(step).map_err(|error| at(directory, error));
+    let this = nova_storage::needs::Version::this();
+    nova_storage::needs::check_backup(backup, this).map_err(EngineError::NeedsNewerVersion)?;
     let checked = check_backup(backup)?;
-    if !checked.is_intact() {
-        return Err(EngineError::DamagedBackup(Box::new(DamagedBackup {
-            path: backup.to_owned(),
-            version: checked.backup.version,
-            faults: checked.faults,
-        })));
-    }
+    let damage = match options.allow_damage {
+        _ if checked.is_intact() => Damage::default(),
+        Some(allowed) => allowed_damage(backup, &checked, allowed)?,
+        None => {
+            return Err(EngineError::DamagedBackup(Box::new(DamagedBackup {
+                path: backup.to_owned(),
+                version: checked.backup.version,
+                faults: checked.faults,
+            })));
+        }
+    };
     check_directory(backup, directory)?;
     check_room(checked.backup.bytes(), directory, options.disk)?;
 
@@ -180,9 +212,13 @@ fn restore_at(
         .and_then(|_| sync::parent(&marker))
         .map_err(|error| at(&marker, error))?;
     let _lock = lock_directory(directory)?;
+    // Before the files that need it.
+    nova_storage::needs::note(directory, nova_storage::needs::needed(backup))
+        .map_err(|error| at(directory, error))?;
     reach(Step::Marked)?;
 
-    let mut restore = Restore::start(now, backup, directory, &checked, options.keep_expired)?;
+    let keep_expired = options.keep_expired || !damage.without.is_empty();
+    let mut restore = Restore::start(now, backup, directory, &checked, keep_expired, damage)?;
     for number in restore.writer.numbers().to_vec() {
         restore.add_segment(number)?;
         reach(Step::Segment)?;
@@ -197,6 +233,102 @@ fn restore_at(
         .and_then(|()| sync::parent(&marker))
         .map_err(|error| at(&marker, error))?;
     Ok(report)
+}
+
+/// What is damaged in a backup that is restored nevertheless.
+#[derive(Debug, Default)]
+struct Damage {
+    /// Segments that aren't as they were.
+    segments: Vec<u64>,
+    /// Files with limits that are missing or damaged.
+    without: Vec<LimitFile>,
+}
+
+/// Returns what is damaged in a backup, or an error if a restore would be wrong even with what [`AllowDamage`] allows.
+fn allowed_damage(
+    backup: &Path,
+    checked: &CheckedBackup,
+    allowed: AllowDamage,
+) -> Result<Damage, EngineError> {
+    let mut damage = Damage::default();
+    let mut refused = Vec::new();
+    for fault in &checked.faults {
+        let mut entries = checked.backup.files.iter();
+        let file = entries
+            .find(|entry| entry.file.path(backup) == fault.path)
+            .map(|entry| entry.file);
+        let is_newer = matches!(
+            &fault.reason,
+            FaultReason::Unusable(StorageError::UnsupportedVersion { .. })
+        );
+        let reason = match file {
+            _ if is_newer => "this build doesn't know its format",
+            Some(BackupFile::Segment(number)) => {
+                damage.segments.push(number);
+                continue;
+            }
+            Some(BackupFile::Rules) if allowed.without_rules => {
+                damage.without.push(LimitFile::Rules);
+                continue;
+            }
+            Some(BackupFile::Descriptions) if allowed.without_descriptions => {
+                damage.without.push(LimitFile::Descriptions);
+                continue;
+            }
+            Some(BackupFile::Rules) => {
+                "to restore without the limits and rollups in it, name it with --without RULES"
+            }
+            Some(BackupFile::Descriptions) => {
+                "to restore without the limits and labels that series were created with, name it with --without \
+                 DESCRIPTIONS"
+            }
+            Some(BackupFile::Deletions) => "without it, deleted points would be visible again",
+            Some(BackupFile::Gaps) => "without it, queries wouldn't say which points are missing",
+            Some(BackupFile::Manifest) | None => "nothing can be restored without it",
+        };
+        refused.push(format!("{fault}: {reason}"));
+    }
+    if refused.is_empty() {
+        return Ok(damage);
+    }
+    Err(EngineError::RestoreRefused(format!(
+        "the backup {} can't be restored, so nothing was written. Try another one. This is wrong:\n  {}",
+        backup.display(),
+        refused.join("\n  ")
+    )))
+}
+
+/// Splits damaged segments of a backup into those that can be opened, and those that can't, which are also returned
+/// with the reason.
+fn sort_segments(backup: &Path, segments: &[u64]) -> (Vec<u64>, Vec<u64>, Vec<(PathBuf, String)>) {
+    let (mut damaged, mut unusable, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+    for &number in segments {
+        let path = BackupFile::Segment(number).path(backup);
+        match DiskSegment::open(&path) {
+            Ok(_) => damaged.push(number),
+            Err(error) => {
+                unusable.push(number);
+                left_out.push((path, error.to_string()));
+            }
+        }
+    }
+    (damaged, unusable, left_out)
+}
+
+/// Returns the note of a segment of a backup that can't be opened. A backup has no copy of its index, so nothing says
+/// which series it had, or when their points were.
+const fn left_out_note(segment: u64, noticed_ms: i64) -> Gap {
+    Gap {
+        segment,
+        block: None,
+        fault: GapFault::Unusable,
+        series: None,
+        start: i64::MIN,
+        end: i64::MAX,
+        points: u64::MAX,
+        noticed_ms,
+        summary: None,
+    }
 }
 
 /// Fails unless the directory is empty or missing, and not a part of the backup.
@@ -274,6 +406,7 @@ fn add_logs(directory: &Path, first_log: u64) -> Result<(), WalError> {
 
 struct Restore<'a> {
     backup: &'a Path,
+    directory: &'a Path,
     checked: &'a CheckedBackup,
     writer: RestoreWriter,
     deletions: Deletions,
@@ -284,6 +417,10 @@ struct Restore<'a> {
     keep: Keep,
     /// New points must not go to a log that a deletion applies to.
     first_log: u64,
+    /// Segments that aren't as they were, but can be opened.
+    damaged: Vec<u64>,
+    /// Segments that can't be opened.
+    unusable: Vec<u64>,
     report: RestoreReport,
 }
 
@@ -292,45 +429,81 @@ impl<'a> Restore<'a> {
     fn start(
         now: i64,
         backup: &'a Path,
-        directory: &Path,
+        directory: &'a Path,
         checked: &'a CheckedBackup,
         keep_expired: bool,
+        damage: Damage,
     ) -> Result<Self, EngineError> {
         let contents = &checked.backup;
         let deletions = Deletions::load(backup)?;
-        let descriptions = Arc::new(Descriptions::load_unchangeable(backup)?);
         let default = Retention::from_millis(contents.retention_ms);
-        let rules = SharedRules::load(backup, Some(default), descriptions)?;
+        // A file that is given up is empty in the new database, and read from there.
+        let without = |file| damage.without.contains(&file);
+        let from = |file| if without(file) { directory } else { backup };
+        if without(LimitFile::Descriptions) {
+            store_no_descriptions(directory)?;
+        }
+        if without(LimitFile::Rules) {
+            let stored = StoredRules {
+                default_ms: default.millis().map(std::num::NonZero::get),
+                ..StoredRules::default()
+            };
+            store_rules(directory, &stored)?;
+        }
+        let descriptions = Descriptions::load_unchangeable(from(LimitFile::Descriptions))?;
+        let rules = SharedRules::load(
+            from(LimitFile::Rules),
+            Some(default),
+            Arc::new(descriptions),
+        )?;
+
+        let (damaged, unusable, left_out) = sort_segments(backup, &damage.segments);
 
         // Notes can be of segments that the backup lacks. New segments get other numbers, so that they don't apply to
         // those.
-        let noted = load_gaps(backup)?.1.iter().map(|note| note.segment).max();
-        let next_segment = noted.map_or(0, |number| number.saturating_add(1));
+        let (generation, mut notes) = load_gaps(backup)?;
+        let highest = notes.iter().map(|note| note.segment).max();
+        let next_segment = highest.map_or(0, |number| number.saturating_add(1));
         let next_segment = next_segment.max(deletions.next_segment());
         let mut writer = RestoreWriter::start(backup, directory, next_segment)?;
         for entry in &contents.files {
-            if matches!(
-                entry.file,
-                BackupFile::Deletions | BackupFile::Descriptions | BackupFile::Gaps
-            ) {
+            let is_copied = match entry.file {
+                BackupFile::Deletions => true,
+                BackupFile::Descriptions => !without(LimitFile::Descriptions),
+                BackupFile::Gaps => unusable.is_empty(),
+                _ => false,
+            };
+            if is_copied {
                 writer.copy(entry)?;
             }
         }
-        // The limit that was in effect, even if the file has one that a setting replaced.
-        let stored = StoredRules {
-            default_ms: default.millis().map(std::num::NonZero::get),
-            ..load_rules(backup)?
-        };
-        let has_rules = contents
-            .files
-            .iter()
-            .any(|entry| entry.file == BackupFile::Rules);
-        if has_rules || stored != StoredRules::default() {
-            store_rules(directory, &stored)?;
+        if !unusable.is_empty() {
+            notes.extend(unusable.iter().map(|&number| left_out_note(number, now)));
+            store_gaps(directory, generation.saturating_add(1), &notes)?;
+        }
+        if without(LimitFile::Rules) {
+            // What they calculated is lost with them.
+            writer.forget_rollups();
+        } else {
+            // The limit that was in effect, even if the file has one that a setting replaced.
+            let stored = StoredRules {
+                default_ms: default.millis().map(std::num::NonZero::get),
+                ..load_rules(backup)?
+            };
+            let has_rules = contents
+                .files
+                .iter()
+                .any(|entry| entry.file == BackupFile::Rules);
+            if has_rules || stored != StoredRules::default() {
+                store_rules(directory, &stored)?;
+            }
         }
 
         let mut newest = i64::MIN;
         for &number in writer.numbers() {
+            if unusable.contains(&number) {
+                continue;
+            }
             let segment = DiskSegment::open(BackupFile::Segment(number).path(backup))?;
             newest = newest.max(segment.span().map_or(i64::MIN, |(_, last)| last));
         }
@@ -338,6 +511,7 @@ impl<'a> Restore<'a> {
         let needs = Needs::new(writer.numbers(), writer.rollups(), &deletions);
         Ok(Self {
             backup,
+            directory,
             checked,
             first_log: writer.first_log().max(deletions.last_log().unwrap_or(0)),
             writer,
@@ -348,6 +522,8 @@ impl<'a> Restore<'a> {
                 older: Vec::new(),
             },
             cutoffs,
+            damaged,
+            unusable,
             report: RestoreReport {
                 backup: contents.clone(),
                 points: 0,
@@ -357,17 +533,34 @@ impl<'a> Restore<'a> {
                 default_retention: default,
                 rules: checked.rules,
                 descriptions: checked.descriptions,
-                gaps: checked.gaps,
-                segment_gaps: checked.segment_gaps,
+                gaps: checked.gaps + left_out.len(),
+                segment_gaps: checked.segment_gaps + left_out.len(),
+                damaged_segments: Vec::new(),
+                left_out,
+                without: damage.without,
             },
         })
     }
 
     /// Copies a segment, writes it again without the points that have expired, or leaves it out.
     fn add_segment(&mut self, number: u64) -> Result<(), EngineError> {
+        if self.unusable.contains(&number) {
+            return Ok(());
+        }
         let entry = self.entry(number)?;
         let path = entry.file.path(self.backup);
         let segment = Arc::new(DiskSegment::open(path)?);
+        if self.damaged.contains(&number) {
+            // As it is, for `nova-server repair`. Nothing tells which of its points are intact.
+            self.writer.copy_as_it_is(entry)?;
+            let copied = entry.file.path(self.directory);
+            self.report.damaged_segments.push(copied);
+            self.report.points += segment.points();
+            if self.count_expired(&segment)? {
+                self.keep.older.push(segment);
+            }
+            return Ok(());
+        }
         let kept = if self.has_points_to_leave_out(&segment) {
             match self.rewrite(&segment) {
                 // Nothing tells which points a damaged block has, so it has to stay with all others of the segment.

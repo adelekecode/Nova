@@ -532,13 +532,24 @@ async fn ask_to_join(
     hub: &Arc<Hub>,
     options: &nova_client::Options,
 ) -> anyhow::Result<(Writer, Messages<Reader>, Option<Message>)> {
+    let (lowest, highest) = hub.versions();
     let switched = options
-        .switch_protocol("REPLICATE 1 1\n")
+        .switch_protocol(&format!("REPLICATE {lowest} {highest}\n"))
         .await
         .context("can't connect to the primary")?;
-    if !switched.answer.starts_with("OK 1 ") {
+    // It sends in the highest version that both speak, which has to be one of these.
+    let version = switched
+        .answer
+        .strip_prefix("OK ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|version| version.parse::<u32>().ok())
+        .filter(|version| (lowest..=highest).contains(version));
+    let Some(version) = version else {
         bail!("the primary refused: {}", switched.answer);
-    }
+    };
+    tracing::debug!(version, "the primary sends in this version of replication");
+    #[cfg(test)]
+    hub.versions.joined.store(version, Ordering::Relaxed);
     let mut writer = switched.writer;
     let join = {
         let hub = Arc::clone(hub);

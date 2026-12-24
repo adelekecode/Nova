@@ -8,6 +8,7 @@
 //! that a client writes waits for any of them.
 
 pub mod aside;
+mod clock;
 mod copy;
 mod failover;
 mod fit;
@@ -27,10 +28,10 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -43,7 +44,7 @@ use nova_replication::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
 
-use crate::{SharedEngine, commands::Refusal};
+use crate::{SharedEngine, admin::Audit, commands::Refusal};
 
 pub use failover::vote;
 pub use failover::{
@@ -55,16 +56,22 @@ pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
 pub use report::{Report, measure, redis_info, redis_role};
 
-/// The versions of the protocol that this server speaks.
+/// The lowest and the highest version of the protocol that this server speaks. The two sides send messages in the
+/// highest version that both speak.
+const LOWEST_VERSION: u32 = 1;
 const VERSION: u32 = 1;
 /// A primary sends to at most this many replicas at once.
 const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
 const DEFAULT_LOG_BYTES: u64 = 4 << 30;
 /// The newest kind of record in a log that this version can store. 2 has batches with long names and labels
-/// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)). A primary refuses a replica that knows fewer,
-/// since it may send such records at any time.
-const NEWEST_RECORD: u8 = 2;
+/// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)), and 3 the command for a rollup from one series
+/// into another, as `TS.CREATERULE` makes it ([RFC 0019](../../../../docs/rfcs/0019-rollups.md)). A primary refuses a
+/// replica that knows fewer, since it may send such records at any time: replicas are upgraded first, then the primary.
+/// Any change to what the log holds that an older server can't read raises it: a new kind of record, a new format of
+/// one, and also a new kind of command in a record of commands, or a new version of their format. The engine's test
+/// `every_kind_of_command_is_known_to_replication` fails when a kind of command is added.
+const NEWEST_RECORD: u8 = 3;
 /// A connection ends if the primary sends nothing for this long.
 const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 /// A connection ends if a replica confirms nothing for this long.
@@ -105,6 +112,8 @@ pub struct Prepared {
     follow: Option<nova_client::Options>,
     name: String,
     copied: Option<copy::About>,
+    /// Whether this primary may have had data before its changes had positions.
+    had_data: bool,
     max_lag_ms: Option<u64>,
     failover: Option<failover::Plan>,
     connect: Connect,
@@ -193,9 +202,9 @@ pub fn prepare(
     {
         plan.add_follows(|address| client_options(address, settings))?;
     }
-    fs::create_dir_all(directory)
-        .with_context(|| format!("failed to create {}", directory.display()))?;
-    save(&path, &state)?;
+    // Also true if an earlier start ended before the first log with positions, as its files are there.
+    let had_data = state.role == Role::Primary && has_data(directory)?;
+    save_in(directory, &path, &state)?;
     if state.role == Role::Replica {
         copy::install(directory, &path, &mut state)?;
     } else if state.role != Role::Witness {
@@ -223,6 +232,7 @@ pub fn prepare(
         follow,
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
         copied,
+        had_data,
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
     }))
@@ -247,6 +257,10 @@ impl Prepared {
         // The data of a replica can begin with a copy, whose logs don't say where the stream is.
         if let Some(copied) = &self.copied {
             options.start = copied.position.get();
+        } else if self.had_data {
+            // The data from before counts as the first change, which no log has. A new replica needs that change, so it
+            // gets a copy. From position 0, it would follow at once and never learn that it lacks the data.
+            options.start = 1;
         }
         Some(options)
     }
@@ -283,6 +297,13 @@ fn warn_if_settings_differ(state: &ReplicationState, settings: &ReplicationSetti
             "the settings for replication differ from the role in REPLICATION, which counts after the first start"
         );
     }
+}
+
+/// Stores the state in a data directory, which is created if it's missing.
+fn save_in(directory: &Path, path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
+    fs::create_dir_all(directory)
+        .with_context(|| format!("failed to create {}", directory.display()))?;
+    save(path, state)
 }
 
 /// Whether a data directory has anything in it.
@@ -398,8 +419,9 @@ pub struct Following {
     pub room: Option<copy::NoRoom>,
     /// When the primary reached which position, by its clock.
     lag: lag::Lag,
-    /// When the primary said something last.
-    heard_at: Option<Instant>,
+    /// When the primary said something last, by [`clock::steady_ms`], which goes on while the system is suspended. A
+    /// replica tells the voters how long ago that was, as it asks for votes.
+    heard_at: Option<u64>,
 }
 
 /// A replica that is connected to this primary.
@@ -424,11 +446,60 @@ struct CopyingFrom {
     copy: Option<(Position, i64)>,
 }
 
+/// The replication state, and what readiness reads of it without waiting: the lock is held while the state is written
+/// to disk, which can hang.
+struct StateCell {
+    state: Mutex<ReplicationState>,
+    /// The role and whether there is a stream, as they were when the lock was last released.
+    role: AtomicU8,
+    has_stream: AtomicBool,
+}
+
+impl StateCell {
+    fn new(state: ReplicationState) -> Self {
+        Self {
+            role: AtomicU8::new(state.role.to_byte()),
+            has_stream: AtomicBool::new(!state.stream.is_none()),
+            state: Mutex::new(state),
+        }
+    }
+}
+
+/// The locked replication state. What changed shows without the lock once this is dropped.
+struct StateGuard<'a> {
+    state: MutexGuard<'a, ReplicationState>,
+    cell: &'a StateCell,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = ReplicationState;
+
+    fn deref(&self) -> &ReplicationState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ReplicationState {
+        &mut self.state
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let cell = self.cell;
+        cell.role
+            .store(self.state.role.to_byte(), Ordering::Release);
+        cell.has_stream
+            .store(!self.state.stream.is_none(), Ordering::Release);
+    }
+}
+
 /// What every connection and task of replication shares.
 pub struct Hub {
     engine: SharedEngine,
     path: PathBuf,
-    state: Mutex<ReplicationState>,
+    state: StateCell,
     keep_log_bytes: u64,
     /// Set while clients may not change anything. Checked for each request, so it isn't behind a lock.
     read_only: AtomicBool,
@@ -469,6 +540,8 @@ pub struct Hub {
     copy_gate_opened: Condvar,
     /// What this replica knows of the primary that it gets a copy from, for what a promotion with its old data lacks.
     copying_from: Mutex<Option<CopyingFrom>>,
+    /// Where promotions by the voters are recorded. Commands of clients are recorded by their connections.
+    audit: OnceLock<Arc<Audit>>,
     /// Held by whoever writes a copy, so that a copy that begins after a promotion failed waits for the one before.
     copy_writer: Mutex<()>,
     /// Held while the file that asks for a copy is written or deleted, so that nobody drops another's names.
@@ -502,6 +575,9 @@ pub struct Hub {
     /// Whether tests keep this replica from reaching its primary, as a broken link.
     #[cfg(test)]
     pub(super) cut_from_primary: AtomicBool,
+    /// The versions of the protocol that tests make this server speak, and the one it joined in.
+    #[cfg(test)]
+    pub(super) versions: TestVersions,
     /// Whether tests make promotions fail.
     #[cfg(test)]
     pub(super) promotion_fails: AtomicBool,
@@ -546,6 +622,7 @@ impl Hub {
             follow,
             name,
             copied,
+            had_data: _,
             max_lag_ms,
             failover,
             connect,
@@ -559,7 +636,7 @@ impl Hub {
             engine: Arc::clone(engine),
             path,
             read_only: AtomicBool::new(!state.role.accepts_writes()),
-            state: Mutex::new(state),
+            state: StateCell::new(state),
             keep_log_bytes,
             durable,
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
@@ -581,6 +658,7 @@ impl Hub {
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
             copying_from: Mutex::default(),
+            audit: OnceLock::new(),
             copy_writer: Mutex::default(),
             copy_mark: Mutex::default(),
             rejoin_to: watch::Sender::new(None),
@@ -601,6 +679,8 @@ impl Hub {
             store_delay_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             cut_from_primary: AtomicBool::new(false),
+            #[cfg(test)]
+            versions: TestVersions::default(),
             #[cfg(test)]
             promotion_fails: AtomicBool::new(false),
             #[cfg(test)]
@@ -638,8 +718,15 @@ impl Hub {
         hub
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, ReplicationState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_state(&self) -> StateGuard<'_> {
+        StateGuard {
+            state: self
+                .state
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            cell: &self.state,
+        }
     }
 
     fn lock_replicas(&self) -> MutexGuard<'_, Vec<Connected>> {
@@ -707,7 +794,7 @@ impl Hub {
         let (Some(_), Some(heard_at)) = (following.primary.as_ref(), following.heard_at) else {
             return Age::Unknown;
         };
-        let since = u64::try_from(heard_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let since = clock::since_ms(heard_at);
         Age::Known(DataAge {
             lag_ms: following.lag.behind_ms(own, 0),
             since_contact_ms: since.saturating_sub(STATE_GAP_MS),
@@ -852,7 +939,7 @@ impl Hub {
     /// place, or set its own changes aside and waits for a new copy. Such a replica can't be promoted or stand.
     #[must_use]
     pub fn lacks_data(&self) -> bool {
-        self.lock_state().stream.is_none()
+        !self.state.has_stream.load(Ordering::Acquire)
             || self.has_copy()
             || self.wants_copy.load(Ordering::Relaxed)
     }
@@ -863,9 +950,10 @@ impl Hub {
         let _ = ready.wait_for(|ready| *ready).await;
     }
 
-    /// Returns the role of this server.
+    /// Returns the role of this server. This never waits, also while the state is written.
     pub fn role(&self) -> Role {
-        self.lock_state().role
+        // Only bytes of roles are stored there.
+        Role::from_byte(self.state.role.load(Ordering::Acquire)).unwrap_or(Role::Off)
     }
 
     /// Returns the replicas that are connected.
@@ -912,15 +1000,19 @@ impl Hub {
     ///
     /// # Errors
     ///
-    /// Says why it can't: the versions differ, this server isn't the primary, or all places are taken.
-    pub fn admit(&self, lowest: u32, highest: u32) -> Result<OwnedSemaphorePermit, Refusal> {
-        if !(lowest..=highest).contains(&VERSION) {
+    /// Says why it can't: the versions differ, this server isn't the primary, or all places are taken. Otherwise returns
+    /// the place and the version in which both sides send.
+    pub fn admit(&self, lowest: u32, highest: u32) -> Result<(OwnedSemaphorePermit, u32), Refusal> {
+        let (own_lowest, own_highest) = self.versions();
+        let version = highest.min(own_highest);
+        if version < lowest.max(own_lowest) {
             return Err(Refusal::new(
                 "REPLICATION_VERSION",
                 format!(
-                    "the replica speaks versions {lowest} to {highest} of replication, and this primary only {VERSION}. \
-                     Upgrade the {}",
-                    if highest < VERSION {
+                    "the replica speaks {} of replication, and this primary {}. Upgrade the {}",
+                    versions_text(lowest, highest),
+                    versions_text(own_lowest, own_highest),
+                    if highest < own_lowest {
                         "replica"
                     } else {
                         "primary"
@@ -942,12 +1034,31 @@ impl Hub {
             return Err(Refusal::new("NOT_PRIMARY", message));
         }
         drop(state);
-        Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
+        let place = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
             Refusal::new(
                 "TOO_MANY_REPLICAS",
                 format!("{MAX_REPLICAS} replicas are connected already"),
             )
-        })
+        })?;
+        Ok((place, version))
+    }
+
+    /// The lowest and the highest version of the protocol that this server speaks.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests make a server speak others")
+    )]
+    fn versions(&self) -> (u32, u32) {
+        #[cfg(test)]
+        if let Some(speaks) = *self
+            .versions
+            .speaks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return (speaks.lowest, speaks.highest);
+        }
+        (LOWEST_VERSION, VERSION)
     }
 
     /// Decides how a replica that joins goes on. Reads logs, so it runs on a thread for blocking work.
@@ -1115,7 +1226,7 @@ impl Hub {
         }
         self.note_following(|following| {
             following.lag.note(state.clock_ms, state.position);
-            following.heard_at = Some(Instant::now());
+            following.heard_at = Some(clock::steady_ms());
             following.primary = Some(state);
         });
     }
@@ -1167,7 +1278,34 @@ pub fn parse_replicate(line: &str) -> Option<Result<(u32, u32), Refusal>> {
     })
 }
 
-/// The answer that switches a connection to replication.
-pub fn accepted() -> String {
-    format!("OK {VERSION} {}", env!("CARGO_PKG_VERSION"))
+/// The answer that switches a connection to replication, in `version`.
+pub fn accepted(version: u32) -> String {
+    format!("OK {version} {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Names one version, or a range of them.
+fn versions_text(lowest: u32, highest: u32) -> String {
+    if lowest == highest {
+        format!("only version {lowest}")
+    } else {
+        format!("versions {lowest} to {highest}")
+    }
+}
+
+/// The versions of the protocol that tests make a server speak, as another build, whose newest kind of record is set in
+/// `newest_record` with them, and the version in which it last joined its primary.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct TestVersions {
+    pub speaks: Mutex<Option<Speaks>>,
+    pub joined: std::sync::atomic::AtomicU32,
+}
+
+/// What tests make a server speak, as a build of another version.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Speaks {
+    pub lowest: u32,
+    pub highest: u32,
+    pub newest_record: u8,
 }

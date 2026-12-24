@@ -2,13 +2,14 @@
 
 use std::{
     fmt::{self, Display, Write as _},
+    num::NonZeroUsize,
     sync::Arc,
 };
 
-use nova_engine::{Engine, EngineError, PreparedWrite};
+use nova_engine::{Engine, EngineError, PreparedWrite, PreviewError};
 use nova_protocol::{
-    BackupCommand, Command, DeleteCommand, DeleteTarget, ListCommand, ParseError, QueryCommand,
-    RetentionCommand, RetentionList, RollupCommand, TopCommand, resp::Reply,
+    BackupCommand, Command, DeleteCommand, DeleteTarget, ListCommand, ParseError, PreviewCommand,
+    QueryCommand, RetentionCommand, RetentionList, RollupCommand, TopCommand, resp::Reply,
     timeseries::TimeSeriesError, write_retention_list,
 };
 use nova_types::{Point, Selector, SeriesKey};
@@ -22,6 +23,9 @@ use crate::{
     timeseries::{WriteAnswer, Writes},
     writer::{CommitError, Parts},
 };
+
+/// How many entries `AUDIT` shows without a count.
+const DEFAULT_AUDIT_ENTRIES: usize = 100;
 
 /// An error response, shown as `ERR <CODE> <message>`.
 #[derive(Clone, Debug)]
@@ -55,7 +59,7 @@ impl Refusal {
 }
 
 /// Writes control characters, U+2028, and U+2029 as `\n`, `\r`, `\t`, or `\u{1b}`, and leaves the rest as it is.
-fn one_line(text: String) -> String {
+pub(crate) fn one_line(text: String) -> String {
     let is_break =
         |character: char| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}');
     if !text.contains(is_break) {
@@ -94,6 +98,12 @@ impl From<EngineError> for Refusal {
     }
 }
 
+impl From<PreviewError> for Refusal {
+    fn from(error: PreviewError) -> Self {
+        Self::new(error.code(), error)
+    }
+}
+
 impl From<CommitError> for Refusal {
     fn from(error: CommitError) -> Self {
         Self::new(error.code(), error)
@@ -124,6 +134,7 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
         Command::Range { series, start, end } => Prepared::Read(Read::Range { series, start, end }),
         Command::Query(query) => Prepared::Read(Read::Query(query, Answer::Result)),
         Command::Explain(query) => Prepared::Read(Read::Query(query, Answer::Explanation)),
+        Command::Preview(command) => Prepared::Read(Read::Preview(command)),
         Command::Retention(command) => Prepared::Read(Read::Retention(command)),
         Command::Rollup(command) => Prepared::Read(Read::Rollup(command)),
         Command::List(list) => Prepared::Read(Read::List(list)),
@@ -131,6 +142,7 @@ pub fn prepare(command: Command) -> Result<Prepared, Refusal> {
         Command::Memory(selector) => Prepared::Read(Read::Memory(selector)),
         Command::Delete(command) => Prepared::Read(Read::Delete(command)),
         Command::Backup(command) => Prepared::Read(Read::Backup(command)),
+        Command::Audit(count) => Prepared::Read(Read::Audit(count)),
         Command::Ping => Prepared::Read(Read::Ping),
         Command::Info => Prepared::Read(Read::Info),
     })
@@ -160,6 +172,7 @@ pub enum Read {
         end: i64,
     },
     Query(QueryCommand, Answer),
+    Preview(PreviewCommand),
     Retention(RetentionCommand),
     Rollup(RollupCommand),
     List(ListCommand),
@@ -167,6 +180,7 @@ pub enum Read {
     Memory(Option<Selector>),
     Delete(DeleteCommand),
     Backup(BackupCommand),
+    Audit(Option<NonZeroUsize>),
     Info,
 }
 
@@ -174,12 +188,16 @@ pub enum Read {
 /// held until the client has it.
 pub async fn execute(command: Read, services: &Services) -> Result<(Reply, Option<Held>), Refusal> {
     let Services {
-        engine, queries, ..
+        engine,
+        queries,
+        monitor,
+        ..
     } = services;
     let answered = match command {
         Read::Ping => return Ok((Reply::Simple("PONG".to_owned()), None)),
         Read::Range { series, start, end } => queries.range(series, start, end).await?,
         Read::Query(query, answer) => queries.answer(query, answer).await?,
+        Read::Preview(command) => queries.preview(command).await?,
         Read::Retention(command) => return Ok((execute_retention(command, engine).await?, None)),
         Read::Rollup(command) => return Ok((rollups::execute(command, engine).await?, None)),
         Read::List(list) => queries.list(list).await?,
@@ -187,6 +205,10 @@ pub async fn execute(command: Read, services: &Services) -> Result<(Reply, Optio
         Read::Memory(selector) => queries.memory(selector).await?,
         Read::Delete(command) => return Ok((delete(command, engine).await?, None)),
         Read::Backup(command) => return Ok((backups::execute(command, engine).await?, None)),
+        Read::Audit(count) => {
+            let count = count.map_or(DEFAULT_AUDIT_ENTRIES, NonZeroUsize::get);
+            return Ok((Reply::Bulk(monitor.audit.show(count)), None));
+        }
         Read::Info => {
             let facts = info(engine);
             let facts = facts.map(|(name, value)| format!(" {name}={value}"));
@@ -244,11 +266,16 @@ async fn execute_retention(
     if is_known {
         Ok(Reply::ok())
     } else {
-        Err(Refusal::new(
-            "UNKNOWN_RULE",
-            "there is no retention rule with exactly these conditions",
-        ))
+        Err(unknown_rule())
     }
+}
+
+/// Refuses to remove a rule that doesn't exist.
+pub fn unknown_rule() -> Refusal {
+    Refusal::new(
+        "UNKNOWN_RULE",
+        "there is no retention rule with exactly these conditions",
+    )
 }
 
 /// Deletes points. The answer comes once they can't be read anymore, also after a crash.

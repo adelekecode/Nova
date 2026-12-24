@@ -111,7 +111,9 @@ Build the measurement system before optimizing the engine.
 - [x] Dataset fixtures representing infrastructure metrics, IoT sensors, financial ticks, and
   high-cardinality labels
 - [x] End-to-end throughput, p50/p95/p99/p999 latency, memory, CPU, disk, and recovery benchmarks
-- [ ] Soak tests lasting hours and days
+- [ ] Soak tests lasting hours and days. The program is written ([soak.py](scripts/README.md#hours-and-days)) and runs
+  for five hours every Saturday, judging growth by its slope between restarts, but hasn't run yet; no run of days has
+  been made
 - [x] Flamegraph and allocation profiling scripts ([how to use them](scripts/README.md)). A flame graph hasn't been
   recorded yet
 - [x] Machine-readable benchmark results and regression thresholds
@@ -219,7 +221,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Query intermediate representation independent of wire protocols
 - [x] Time and label predicate planning
 - [x] Segment pruning using time bounds and metadata
-- [ ] Compression-aware scans
+- [x] Compression-aware scans. Blocks stored as runs of one value at regular intervals are added up without
+  unpacking them, with the same bits as adding each point ([RFC 0002](docs/rfcs/0002-query-semantics.md#runs))
 - [x] Merge of mutable memory and immutable disk results
 - [x] `LAST N` and range scans
 - [x] `min`, `max`, `sum`, `count`, `avg`, and rate-style aggregations
@@ -251,7 +254,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
   for as long as its own limit says
 - [x] Disk-space watermarks and emergency backpressure
 - [ ] Compaction throttling and observable debt
-- [ ] Administrative dry-run and explain commands
+- [x] Administrative dry-run and explain commands: [seeing what a command would remove](docs/COMMANDS.md#seeing-what-a-command-would-remove)
 
 **Exit criteria**
 
@@ -288,11 +291,12 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Point-in-time recovery boundaries
 - [x] Authentication, authorization, and TLS: a [password](docs/OPERATIONS.md#passwords),
   [users with rights](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption)
-- [ ] Audit logging for administrative actions
+- [x] Audit logging for administrative actions: [who did what](docs/OPERATIONS.md#who-did-what)
 - [ ] Per-tenant quotas and resource isolation where multi-tenancy is enabled
-- [ ] Upgrade, downgrade, and rollback procedures
-- [ ] Storage migration tooling
-- [ ] Kubernetes manifests, Helm chart, and operator only after process semantics stabilize
+- [x] Upgrade, downgrade, and rollback procedures ([the guide](docs/guides/upgrades.md))
+- [x] Storage migration tooling ([`nova-server migrate`](docs/guides/upgrades.md#bring-all-files-to-the-newest-format-optional))
+- [ ] Kubernetes manifests, Helm chart, and operator. There are [manifests and a small Helm
+  chart](deploy/kubernetes/README.md) that a test follows on a small cluster, and no operator
 - [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has
   [a page](docs/guides/problems/README.md) that says what to do, and the guide to capacity is missing
 - [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
@@ -323,8 +327,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
   [off by default](docs/COMMANDS.md#automatic-failover)
 - [x] Split-brain prevention, with automatic failover turned on. With only two servers, a person has to make sure that
   the old primary is off
-- [ ] Cross-version replication compatibility. Servers agree on a version when they connect, and there is no second
-  version to test yet
+- [ ] Cross-version replication compatibility. Servers agree on the highest version that both speak when they connect,
+  and a primary refuses at once a replica that knows fewer kinds of records, which says to upgrade the replicas first.
+  Tests pretend to be the next version; there is no second version to test with two real builds yet
 
 **Exit criteria**
 
@@ -359,14 +364,16 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 Nova 1.0 is a compatibility and trust milestone, not merely a feature milestone.
 
 - [ ] Stable storage format and published compatibility window
-- [ ] Stable protocol and client compatibility policy
-- [ ] Semantic versioning and deprecation policy
+- [x] Stable protocol and client compatibility policy ([what stays the same](docs/COMPATIBILITY.md))
+- [x] Semantic versioning and deprecation policy
+  ([how long something works that goes away](docs/COMPATIBILITY.md#when-something-goes-away))
 - [ ] At least one production-proven deployment profile
 - [ ] Published performance results and honest comparison methodology
 - [ ] Security review of exposed and persistent-format surfaces
 - [ ] Complete operator, architecture, client, and contributor documentation
 - [ ] Recovery, backup, upgrade, and fault-injection suites passing continuously
-- [ ] Governance and maintainer succession documented
+- [ ] Governance and maintainer succession documented. [Governance](GOVERNANCE.md) says how it is today, and nobody has
+  been named as a successor yet
 
 **Exit criteria**
 

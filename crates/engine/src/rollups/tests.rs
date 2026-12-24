@@ -27,10 +27,10 @@ use crate::{
     },
 };
 
-const MINUTE: i64 = 60_000;
+pub(super) const MINUTE: i64 = 60_000;
 const ALL: (i64, i64) = (i64::MIN, i64::MAX);
 
-fn rollup(selector: &str, width_ms: i64) -> Rollup {
+pub(super) fn rollup(selector: &str, width_ms: i64) -> Rollup {
     let selector = key_selector(selector);
     Rollup {
         name: Rollup::default_name(&selector.metric, width_ms),
@@ -38,10 +38,11 @@ fn rollup(selector: &str, width_ms: i64) -> Rollup {
         width_ms,
         functions: RollupFunctions::ALL,
         retention: Retention::FOREVER,
+        output: super::RollupOutput::Named,
     }
 }
 
-fn forever() -> Setup {
+pub(super) fn forever() -> Setup {
     Setup {
         retention: "forever",
         ..Setup::default()
@@ -49,7 +50,7 @@ fn forever() -> Setup {
 }
 
 /// Waits until the rollups have everything that they can have now.
-fn roll(engine: &Engine) {
+pub(super) fn roll(engine: &Engine) {
     // Values take the same way as other writes, which can lead to more segments and merges.
     for _ in 0..3 {
         let_it_run(engine);
@@ -60,13 +61,17 @@ fn roll(engine: &Engine) {
 }
 
 /// Lets enough time pass for all points to move to disk, and then to the rollups.
-fn settle(setup: &Setup, engine: &Engine) {
+pub(super) fn settle(setup: &Setup, engine: &Engine) {
     let_it_run(engine);
     setup.clock.advance(10 * MINUTE);
     roll(engine);
 }
 
-fn write_values(engine: &Engine, series: &str, points: impl IntoIterator<Item = (i64, f64)>) {
+pub(super) fn write_values(
+    engine: &Engine,
+    series: &str,
+    points: impl IntoIterator<Item = (i64, f64)>,
+) {
     let points = points.into_iter();
     let points = points.map(|(time, value)| (key(series), Point::new(time, value)));
     engine.write_batch(points.collect::<Vec<_>>()).unwrap();
@@ -234,7 +239,7 @@ fn points_expire_only_once_they_are_in_the_rollup() {
 }
 
 /// Holds up the thread at a stage while this is set.
-fn failing_at(
+pub(super) fn failing_at(
     stage: Stage,
     is_failing: &Arc<AtomicBool>,
 ) -> impl Fn(Stage) -> io::Result<()> + use<> {
@@ -943,6 +948,33 @@ fn a_restart_goes_on_where_the_rollup_was() {
     roll(&engine);
     assert_eq!((minutes(&engine, ""), status(&engine).rollup), before);
     assert_eq!(engine.metrics().rollup_points.get(), 0);
+}
+
+/// The newest points of a database in use are in memory again after a restart, and nothing says yet when the segments
+/// were closed. The values that were stored before are there all the same, from the first read on.
+#[test]
+fn a_restart_hides_no_stored_values_while_new_points_are_in_memory() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write(&engine, "cpu", (0..8).map(|point| START + point * MINUTE));
+    settle(&setup, &engine);
+    let before = minutes(&engine, "");
+    assert_eq!(before.len(), 7);
+    // Another round, so that the manifest knows how far the rollup is.
+    write(&engine, "cpu", [START + 20 * MINUTE]);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, "")[..7], before);
+    write(&engine, "cpu", [START + 30 * MINUTE]);
+    drop(engine);
+
+    let engine = setup.open(directory.path());
+    assert_eq!(minutes(&engine, "")[..7], before);
+    let signals = &engine.shared.rollup_signals;
+    signals.request();
+    wait_until("the rollups", || signals.is_idle());
+    assert_eq!(minutes(&engine, "")[..7], before);
 }
 
 #[test]

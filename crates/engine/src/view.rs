@@ -3,24 +3,27 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, btree_map},
+    collections::{HashMap, HashSet, btree_map},
+    path::PathBuf,
     sync::{Arc, RwLockReadGuard},
 };
 
 use nova_index::{IndexError, Patterns};
 use nova_metrics::Counter;
 use nova_query::{
-    ChunkInfo, Columns, Execution, Operation, Query, QueryError, Selection, Source, SourceError,
-    Statistics, TimeRange,
+    ChunkInfo, Columns, Contents, Execution, Incomplete, Operation, Query, QueryError, Runs,
+    Selection, Source, SourceError, Statistics, TimeRange,
 };
-use nova_storage::{OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError};
-use nova_types::{Selector, SeriesId, SeriesKey};
+use nova_storage::{
+    BlockPoints, MAX_BLOCK_POINTS, OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError,
+};
+use nova_types::{LabelSet, MetricName, Selector, SeriesId, SeriesKey};
 
 use crate::{
     deletions::{Deletion, Deletions, Hidden},
     gaps::{self, GapBook},
     is_hidden,
-    memory::{LeftOut, Memory, Segment, Unusable},
+    memory::{Lost, Memory, Segment},
     retention::Cutoffs,
 };
 
@@ -36,10 +39,10 @@ pub struct View {
     series: Vec<VisibleSeries>,
     /// Oldest first.
     disk: Arc<Vec<Arc<DiskSegment>>>,
-    /// Live segments that can't be read.
-    unusable: Arc<Vec<Unusable>>,
-    /// What segments had that this database never got.
-    left_out: Arc<LeftOut>,
+    /// Points of whole segments that can't be read, or that this database never got.
+    lost: Lost,
+    /// Points like those of series that aren't in the index, but that a query asks for.
+    lost_series: Vec<Incomplete>,
     /// Oldest first, and later than those on disk.
     memory: Vec<Arc<Segment>>,
 }
@@ -198,15 +201,120 @@ impl View {
         Ok(Self {
             series,
             disk: memory.disk(),
-            unusable: memory.unusable(),
-            left_out: memory.left_out(),
+            lost: memory.lost().clone(),
+            lost_series: Vec::new(),
             memory: segments,
         })
+    }
+
+    /// Notes for the answer where points can be missing of series that a query selects, but that aren't in the index. The
+    /// segments that had them can't be read, so without this, it would be as if they had never existed.
+    ///
+    /// Nothing says what the series of some segments were. Whatever a selector finds may lack such series, which then
+    /// go by the name of the metric alone.
+    pub fn note_lost(&mut self, query: &Query, cutoffs: &Cutoffs) {
+        let range = query.range();
+        match query.selection() {
+            Selection::Matching(selector) => {
+                self.note_unknown_series(&selector.metric, range, Some(cutoffs));
+            }
+            Selection::Series(keys) => {
+                let visible = |key| (cutoffs.of(key), cutoffs.last_visible(key));
+                self.note_lost_series(keys.iter().map(|key| (key, range, visible(key))));
+            }
+        }
+    }
+
+    /// Does what [`View::note_lost`] does for a selector of a metric. Without cutoffs, points of any age count.
+    pub fn note_unknown_series(
+        &mut self,
+        metric: &MetricName,
+        range: TimeRange,
+        cutoffs: Option<&Cutoffs>,
+    ) {
+        let key = SeriesKey::new(metric.clone(), LabelSet::default());
+        let (mut start, mut end) = (range.start(), range.end());
+        if let Some(cutoffs) = cutoffs {
+            start = start.max(cutoffs.of_all(metric));
+            if cutoffs.rollups().with_output(metric).is_some() {
+                end = end.min(cutoffs.last_visible(&key));
+            }
+        }
+        // A series without labels that was found says so itself.
+        if start > end || self.series.iter().any(|series| *series.key == key) {
+            return;
+        }
+        for ((start, end), points) in self.lost.of_unknown_series(start, end) {
+            if let Ok(range) = TimeRange::new(start, end) {
+                self.lost_series.push(Incomplete {
+                    series: key.clone(),
+                    range,
+                    points,
+                });
+            }
+        }
+    }
+
+    /// Does what [`View::note_lost`] does for some series, each with the times that are needed and that can be seen.
+    pub fn note_lost_series<'k>(
+        &mut self,
+        wanted: impl Iterator<Item = (&'k SeriesKey, TimeRange, (i64, i64))>,
+    ) {
+        if self.lost.is_empty() {
+            return;
+        }
+        let found: HashSet<&SeriesKey> = self.series.iter().map(|series| &*series.key).collect();
+        for (key, range, (first, last)) in wanted {
+            let (start, end) = (range.start().max(first), range.end().min(last));
+            if start <= end && !found.contains(key) {
+                self.lost_series
+                    .extend(self.lost.of_series(key, start, end));
+            }
+        }
+    }
+
+    /// Returns what was noted since the last call.
+    pub fn take_lost(&mut self) -> Vec<Incomplete> {
+        std::mem::take(&mut self.lost_series)
+    }
+
+    /// Returns whether there may be series with points in a range that nobody knows.
+    pub fn lacks_series(&self, range: TimeRange) -> bool {
+        let unknown = self.lost.of_unknown_series(range.start(), range.end());
+        !unknown.is_empty()
     }
 
     /// Returns the series, in the order in which they were found.
     pub fn series(&self) -> &[VisibleSeries] {
         &self.series
+    }
+
+    /// Returns how many bytes on disk the blocks take that have nothing but points of these series in their ranges, and
+    /// adds the segments that have any of these points.
+    pub fn measure_disk(&self, segments: &mut HashSet<PathBuf>) -> u64 {
+        let mut bytes = 0;
+        for segment in self.disk.iter() {
+            for series in &self.series {
+                let Some(stored) = segment.get(&series.key) else {
+                    continue;
+                };
+                let blocks = stored.blocks(series.start, series.end);
+                if blocks.len() == 0 {
+                    continue;
+                }
+                let hidden = Hidden::on_disk(&series.deletions, segment);
+                for block in blocks.filter(|block| !is_hidden(&hidden, block)) {
+                    let stats = block.stats();
+                    if series.start <= stats.start && stats.end <= series.end {
+                        bytes += block.file_bytes();
+                    }
+                    if !segments.contains(segment.path()) {
+                        segments.insert(segment.path().to_owned());
+                    }
+                }
+            }
+        }
+        bytes
     }
 
     /// Returns a reader that counts the blocks it reads from disk.
@@ -215,16 +323,22 @@ impl View {
             view: self,
             blocks_read,
             files: RefCell::default(),
+            spare: RefCell::default(),
             gaps: None,
         }
     }
 }
+
+/// Most columns that a reader keeps for the next blocks it reads. Each holds at most one block, 64 KiB.
+const MAX_SPARE_COLUMNS: usize = 4;
 
 /// Reads from a view.
 pub struct Reader<'a> {
     view: &'a View,
     blocks_read: &'a Counter,
     files: RefCell<OpenFiles<'a>>,
+    /// Columns of blocks that a query no longer needs, whose memory the next blocks are read into.
+    spare: RefCell<Vec<(Vec<i64>, Vec<f64>)>>,
     /// Without this, a damaged block fails the query.
     gaps: Option<LostBlocks<'a>>,
 }
@@ -320,12 +434,24 @@ impl<'a> Source for Reader<'a> {
 
     fn missing(&self, series: &Self::Series, range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
         let (start, end) = (range.start(), range.end());
-        let unusable = self.view.unusable.iter();
-        let missing = unusable.filter_map(|segment| segment.missing(&series.key, start, end));
-        let missing = missing.chain(self.view.left_out.missing(&series.key, start, end));
+        let missing = self.view.lost.of(&series.key, start, end);
         let ranges = missing
             .filter_map(|((start, end), points)| Some((TimeRange::new(start, end).ok()?, points)));
         ranges.collect()
+    }
+
+    /// Lists what was noted for the query that the view was opened for, whatever the selection.
+    fn lost_series(&self, _selection: &Selection, range: TimeRange) -> Vec<Incomplete> {
+        let lost = self.view.lost_series.iter();
+        let within = lost.filter_map(|lost| {
+            let start = lost.range.start().max(range.start());
+            let end = lost.range.end().min(range.end());
+            Some(Incomplete {
+                range: TimeRange::new(start, end).ok()?,
+                ..lost.clone()
+            })
+        });
+        within.collect()
     }
 
     fn chunks(
@@ -398,13 +524,21 @@ impl<'a> Source for Reader<'a> {
             Chunk::Disk(block, _) => {
                 self.blocks_read.increment();
                 let files = &mut self.files.borrow_mut();
+                let spare = self.spare.borrow_mut().pop().unwrap_or_default();
                 let (timestamps, values) = match &self.gaps {
-                    Some(lost) => {
-                        gaps::read_block(lost.book, lost.repeated, files, block, lost.noticed_ms)
-                            .map_err(storage_error)?
-                            .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?
-                    }
-                    None => block.read_columns(files).map_err(storage_error)?,
+                    Some(lost) => gaps::read_block(
+                        lost.book,
+                        lost.repeated,
+                        files,
+                        block,
+                        lost.noticed_ms,
+                        spare,
+                    )
+                    .map_err(storage_error)?
+                    .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?,
+                    None => block
+                        .read_columns_into(files, spare)
+                        .map_err(storage_error)?,
                 };
                 (Cow::Owned(timestamps), Cow::Owned(values))
             }
@@ -417,6 +551,44 @@ impl<'a> Source for Reader<'a> {
             }
         };
         Ok(Columns { timestamps, values })
+    }
+
+    fn recycle(&self, columns: Columns<'_>) {
+        // Only the columns of a block are worth keeping: those of memory are borrowed, and late points are few.
+        if let (Cow::Owned(timestamps), Cow::Owned(values)) = (columns.timestamps, columns.values)
+            && timestamps.capacity() <= MAX_BLOCK_POINTS
+            && values.capacity() <= MAX_BLOCK_POINTS
+        {
+            let mut spare = self.spare.borrow_mut();
+            if spare.len() < MAX_SPARE_COLUMNS {
+                spare.push((timestamps, values));
+            }
+        }
+    }
+
+    /// Reads a block on disk as runs where both its columns store them so, and everything else as [`Source::read`]
+    /// does.
+    fn read_runs(&self, chunk: &Chunk<'a>) -> Result<Contents<'_>, SourceError> {
+        let Chunk::Disk(block, _) = chunk else {
+            return self.read(chunk).map(Contents::Columns);
+        };
+        self.blocks_read.increment();
+        let files = &mut self.files.borrow_mut();
+        let points = match &self.gaps {
+            Some(lost) => {
+                gaps::read_points(lost.book, lost.repeated, files, block, lost.noticed_ms)
+                    .map_err(storage_error)?
+                    .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?
+            }
+            None => block.read_points(files).map_err(storage_error)?,
+        };
+        Ok(match points {
+            BlockPoints::Columns((timestamps, values)) => Contents::Columns(Columns {
+                timestamps: Cow::Owned(timestamps),
+                values: Cow::Owned(values),
+            }),
+            BlockPoints::Runs(timestamps, values) => Contents::Runs(Runs { timestamps, values }),
+        })
     }
 }
 

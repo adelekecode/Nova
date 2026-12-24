@@ -18,7 +18,10 @@ const READ_ONLY: &str = "ERR READ_ONLY this server is a replica; write to 10.0.0
 const REPLACED: &str = "ERR REPLACED another server took over: the replica 10.0.0.6:7422";
 const NO_MAJORITY: &str = "ERR NO_MAJORITY this server can't confirm that it is still the primary";
 
-/// A server that answers `PING`, and every other request with what `answer` returns for its number.
+const HELLO: &str =
+    "HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=batch,lists,query";
+
+/// A server that answers `PING` and `HELLO`, and every other request with what `answer` returns for its number.
 struct FakeServer {
     address: String,
     connections: Arc<AtomicUsize>,
@@ -43,6 +46,8 @@ impl FakeServer {
                     while let Ok(Some(line)) = lines.next_line().await {
                         let text = if line == "PING" {
                             "PONG"
+                        } else if line.starts_with("HELLO") {
+                            HELLO
                         } else {
                             answer(received.fetch_add(1, Ordering::SeqCst))
                         };

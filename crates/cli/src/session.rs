@@ -14,7 +14,7 @@ use crate::{
     editor::CommandHelper,
     login::{Login, auth_arguments, is_secret},
     names::Names,
-    notes::{find_note, note_about_quotes, note_about_refusal},
+    notes::{find_note, note_about_missing_feature, note_about_quotes, note_about_refusal},
     output::{OutputMode, colorize, is_refused, print_note, print_response},
     syntax::{Beginning, split},
     times::{check_deletion, now, resolve},
@@ -212,6 +212,11 @@ async fn send_command(
         {
             print_note(note, output);
         }
+        if output.notes
+            && let Some(note) = note_about_missing_feature(client, &command, &answer).await
+        {
+            print_note(&note, output);
+        }
         return Ok((Outcome::Refused, answer));
     }
     if let Some(warning) = warning_about_backup(&answer) {
@@ -244,11 +249,15 @@ fn warning_about_backup(answer: &str) -> Option<String> {
         ));
     }
     if backup.unusable_segments > 0 {
+        let segments = if backup.unusable_segments == 1 {
+            "1 segment"
+        } else {
+            &format!("{} segments", backup.unusable_segments)
+        };
         warnings.push(format!(
-            "WARNING: the database is damaged so that it can't be opened again once the server stops, in {} of its \
-             files. This backup has them intact. Check it with `nova-server check-backup` before you stop the \
-             server, and then restore it.",
-            backup.unusable_segments
+            "WARNING: the points in {segments} of the database can't be read anymore once the server stops, because \
+             the disk damaged their indexes. This backup has them. Check it with `nova-server check-backup` before \
+             you stop the server, and then restore it."
         ));
     }
     if backup.left_out_segments > 0 {

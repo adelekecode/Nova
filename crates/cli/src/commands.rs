@@ -56,6 +56,12 @@ Server commands:
   RANGE <series> <start> <end>
   QUERY <selector> <start> <end> [<operation>]
   EXPLAIN QUERY <selector> <start> <end> [<operation>]
+                       What the query costs
+  EXPLAIN DELETE ...   What the same DELETE would remove
+  EXPLAIN RETENTION SET <selector> <limit>
+  EXPLAIN RETENTION REMOVE <selector>
+                       What would expire at once
+  EXPLAIN MERGE        The merges of files on disk that wait
   RETENTION
   RETENTION SET <selector> <limit>
   RETENTION REMOVE <selector>
@@ -76,7 +82,9 @@ Server commands:
   BACKUP START [<name>]
                        Wait until a backup is complete, which can take hours
   BACKUP STATUS
+  AUDIT [<count>]      Who deleted points or changed rules, and what was refused
   INFO
+  HELLO [<version>]    Which versions of the protocol the server speaks, and what it can do
   REPLICA              The role of this server, how far it is behind, and its replicas
   REPLICA PROMOTE [FORCE | ALONE]
                        Make this replica the primary, which can take 30 seconds

@@ -14,6 +14,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use deadpool_postgres::Transaction;
 use nova_client::{Aggregation, Function, Operation, Selector, SeriesResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     App,
+    activity::Event,
     auth::User,
     channels::{self, Change, Notice},
     databases::{check_name, check_owner, find_running},
@@ -90,6 +92,9 @@ const fn yes() -> bool {
 impl Rule {
     fn check(&self) -> ApiResult<Selector> {
         check_name(&self.name)?;
+        if self.selector.chars().any(char::is_control) {
+            return Err(ApiError::invalid("A metric and its labels are one line."));
+        }
         let selector = self.selector.trim().parse::<Selector>().map_err(|_| {
             ApiError::invalid(
                 "Choose a metric, such as temperature or temperature{room=\"kitchen\"}.",
@@ -339,6 +344,38 @@ async fn check(app: &Arc<App>, stored: Stored, now: i64) {
     });
 }
 
+const EVENT: &str =
+    "INSERT INTO alert_events (alert_id, series, is_firing, value) VALUES ($1, $2, $3, $4)";
+
+/// A series whose condition holds.
+struct Judged<'a> {
+    alert: Uuid,
+    reading: &'a Reading,
+    is_firing: bool,
+    was_firing: bool,
+    since: i64,
+}
+
+impl Judged<'_> {
+    async fn store(&self, transaction: &Transaction<'_>) -> Result<(), tokio_postgres::Error> {
+        let Reading { series, value, .. } = self.reading;
+        transaction
+            .execute(
+                "INSERT INTO alert_states (alert_id, series, is_firing, since, value)
+                 VALUES ($1, $2, $3, to_timestamp($4::bigint / 1000.0), $5)
+                 ON CONFLICT (alert_id, md5(series)) DO UPDATE SET is_firing = excluded.is_firing, value = excluded.value",
+                &[&self.alert, series, &self.is_firing, &self.since, value],
+            )
+            .await?;
+        if self.is_firing && !self.was_firing {
+            transaction
+                .execute(EVENT, &[&self.alert, series, &true, value])
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Moves each series between nothing, pending, and firing, and returns what fired or resolved.
 async fn judge(
     app: &App,
@@ -347,7 +384,7 @@ async fn judge(
     now: i64,
 ) -> anyhow::Result<Vec<Change>> {
     let mut client = app.postgres.get().await?;
-    let transaction = client.transaction().await?;
+    let mut transaction = client.transaction().await?;
     let rows = transaction
         .query(
             "SELECT series, is_firing, (extract(epoch FROM since) * 1000)::bigint FROM alert_states
@@ -360,8 +397,6 @@ async fn judge(
         .map(|row| (row.get(0), (row.get(1), row.get(2))))
         .collect();
     let mut changes = Vec::new();
-    let event =
-        "INSERT INTO alert_events (alert_id, series, is_firing, value) VALUES ($1, $2, $3, $4)";
     for reading in readings {
         let known = before.remove(&reading.series);
         if !reading.is_breached {
@@ -375,7 +410,7 @@ async fn judge(
                 if was_firing {
                     transaction
                         .execute(
-                            event,
+                            EVENT,
                             &[&stored.id, &reading.series, &false, &reading.value],
                         )
                         .await?;
@@ -387,18 +422,27 @@ async fn judge(
         let since = known.map_or(now, |(_, since)| since);
         let was_firing = known.is_some_and(|(firing, _)| firing);
         let is_firing = was_firing || now - since >= stored.rule.for_ms;
-        transaction
-            .execute(
-                "INSERT INTO alert_states (alert_id, series, is_firing, since, value)
-                 VALUES ($1, $2, $3, to_timestamp($4::bigint / 1000.0), $5)
-                 ON CONFLICT (alert_id, series) DO UPDATE SET is_firing = excluded.is_firing, value = excluded.value",
-                &[&stored.id, &reading.series, &is_firing, &since, &reading.value],
-            )
-            .await?;
+        let state = Judged {
+            alert: stored.id,
+            reading,
+            is_firing,
+            was_firing,
+            since,
+        };
+        if known.is_some() {
+            state.store(&transaction).await?;
+        } else {
+            // Programs choose the names of series. If one can't be stored, the others are stored and told all the same,
+            // and the next round tries it again.
+            let part = transaction.transaction().await?;
+            if let Err(error) = state.store(&part).await {
+                part.rollback().await?;
+                warn!(alert = %stored.id, %error, "the state of a series wasn't stored");
+                continue;
+            }
+            part.commit().await?;
+        }
         if is_firing && !was_firing {
-            transaction
-                .execute(event, &[&stored.id, &reading.series, &true, &reading.value])
-                .await?;
             changes.push(Change::new(reading, true));
         }
     }
@@ -417,7 +461,7 @@ async fn judge(
         if was_firing {
             let value: Option<f64> = None;
             transaction
-                .execute(event, &[&stored.id, &series, &false, &value])
+                .execute(EVENT, &[&stored.id, &series, &false, &value])
                 .await?;
             changes.push(Change {
                 series,
@@ -587,6 +631,8 @@ pub async fn create(
         .await?
         .get(0);
     transaction.commit().await?;
+    let event = Event::AlertCreated(rule.name.trim().to_owned());
+    app.activity.tell(id, Some(&user), event);
     Ok((StatusCode::CREATED, Json(json!({ "id": alert }))))
 }
 
@@ -629,6 +675,8 @@ pub async fn change(
         .execute("DELETE FROM alert_states WHERE alert_id = $1", &[&alert])
         .await?;
     transaction.commit().await?;
+    let event = Event::AlertChanged(rule.name.trim().to_owned());
+    app.activity.tell(id, Some(&user), event);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -640,20 +688,24 @@ pub async fn delete(
     check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     let deleted = client
-        .execute(
-            "DELETE FROM alerts WHERE id = $2 AND database_id = $1",
+        .query_opt(
+            "DELETE FROM alerts WHERE id = $2 AND database_id = $1 RETURNING name",
             &[&id, &alert],
         )
         .await?;
     match deleted {
-        0 => Err(ApiError::not_found()),
-        _ => Ok(StatusCode::NO_CONTENT),
+        None => Err(ApiError::not_found()),
+        Some(row) => {
+            let event = Event::AlertDeleted(row.get(0));
+            app.activity.tell(id, Some(&user), event);
+            Ok(StatusCode::NO_CONTENT)
+        }
     }
 }
 
 /// The channels of the list that belong to this person. Others are refused, not ignored.
 async fn own_channels(
-    transaction: &deadpool_postgres::Transaction<'_>,
+    transaction: &Transaction<'_>,
     user: Uuid,
     wanted: &[Uuid],
 ) -> ApiResult<Vec<Uuid>> {
@@ -751,6 +803,10 @@ mod tests {
         wrong = rule(Condition::Below);
         wrong.selector = "not a metric!".to_owned();
         assert!(wrong.check().is_err());
+        wrong.selector = "temperature{room=\"a\nb\"}".to_owned();
+        assert!(wrong.check().is_err());
+        wrong.selector = r#"temperature{"room no."="a\nb"}"#.to_owned();
+        assert!(wrong.check().is_ok());
         wrong = rule(Condition::Above);
         wrong.threshold = f64::NAN;
         assert!(wrong.check().is_err());

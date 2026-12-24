@@ -134,6 +134,16 @@ fn stages(criterion: &mut Criterion) {
             let mut files = OpenFiles::default();
             bencher.iter(|| block.read_columns(&mut files).unwrap());
         });
+        // The same, into the memory of the columns of the block before, as queries read.
+        group.bench_function("all_until_5_into_buffer", |bencher| {
+            let mut files = OpenFiles::default();
+            let mut columns = (Vec::new(), Vec::new());
+            bencher.iter(|| {
+                columns = block
+                    .read_columns_into(&mut files, std::mem::take(&mut columns))
+                    .unwrap();
+            });
+        });
         group.finish();
     }
 }
@@ -185,7 +195,8 @@ fn queries(criterion: &mut Criterion) {
     };
     // A long time of one series, and a short time of many.
     for (size, series, points) in [("1x1000000", 1, 1_000_000), ("1000x1000", 1_000, 1_000)] {
-        for (name, shape) in [Shape::ALL[0], Shape::ALL[2]] {
+        // Values that rarely change are stored as runs, which aggregations add up without unpacking them.
+        for (name, shape) in [Shape::ALL[0], Shape::ALL[1], Shape::ALL[2]] {
             let directory = scratch_directory();
             let engine = database(directory.path(), series, points, shape);
             let mut group = criterion.benchmark_group(format!("query/{size}/{name}"));

@@ -32,7 +32,7 @@ use crate::{
 
 pub const FILE_NAME: &str = "GAPS";
 const MAGIC: [u8; 4] = *b"NVGP";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 /// The most notes that a database keeps. Beyond that, the engine joins notes into wider ones.
 pub const MAX_GAPS: usize = 10_000;
 /// The longest file of notes, which bounds the memory that reading it can use. [`Gap::stored_bytes`] says how much of

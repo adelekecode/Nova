@@ -2,6 +2,7 @@
 
 use std::{
     env::VarError,
+    fmt,
     fs::{self, File},
     io::Read as _,
     path::{Path, PathBuf},
@@ -14,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::{task::spawn_blocking, time::sleep};
 use tracing::{error, info, warn};
 
-use crate::{Access, Certificate, Monitor, Users, read_password};
+use crate::{Access, Certificate, Monitor, Users, admin, read_password, users::UserChanges};
 
 /// How often the files are read. A change is used at the second look, when it is sure to be complete.
 const INTERVAL: Duration = Duration::from_secs(10);
@@ -132,9 +133,15 @@ impl Files {
             }
             tried = current;
             let result = result.and_then(|(users, read)| {
-                access.replace(&users)?;
+                let changes = access.change(&users)?;
                 if let (Some(certificate), Some(read)) = (&certificate, read) {
                     certificate.replace(&read);
+                }
+                if !changes.is_empty() {
+                    let command = admin::Text::new(Changed(&changes));
+                    monitor
+                        .audit
+                        .record(admin::Client::default(), command, "OK");
                 }
                 Ok(())
             });
@@ -184,6 +191,26 @@ impl Files {
             Some(Sha256::digest(contents).into())
         };
         self.all().map(hash).collect()
+    }
+}
+
+/// Names the users that a change of the files changed.
+struct Changed<'a>(&'a UserChanges);
+
+impl fmt::Display for Changed<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let UserChanges {
+            added,
+            changed,
+            removed,
+        } = self.0;
+        formatter.write_str("USERS")?;
+        for (what, names) in [("added", added), ("changed", changed), ("removed", removed)] {
+            if !names.is_empty() {
+                write!(formatter, " {what}={}", names.join(","))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -296,6 +323,17 @@ mod tests {
         assert_eq!(server.log_in("default", OLD).await, Ok(Rights::ALL));
         assert!(server.log_in("other", OLD).await.is_ok());
         assert_eq!(server.log_in("reader", OLD).await, Err(LoginError::Wrong));
+
+        // The record names who changed, and nothing else about them.
+        let entries = server.monitor.audit.newest(usize::MAX);
+        let commands: Vec<_> = entries.iter().map(|entry| &*entry.command).collect();
+        assert_eq!(
+            commands,
+            [
+                "USERS added=other changed=default removed=reader",
+                "USERS changed=default",
+            ]
+        );
     }
 
     /// Reading it would take the password out of it, and the server would wait for another one.

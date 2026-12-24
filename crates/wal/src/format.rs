@@ -25,7 +25,7 @@ const START_PAYLOAD_BYTES: u32 = 4096;
 /// The checksum of the start is the same for every salt and version, because each copy ends with its own. So it says
 /// nothing about whether the copies are right.
 const START_CHECKSUM: u32 = 0xFE27_96F5;
-const VERSION: u16 = 2;
+pub(crate) const VERSION: u16 = 2;
 /// The marker, the version, the salt, and a checksum over these.
 const COPY_BYTES: usize = 12;
 /// Where the start has them. One damaged block of 4 KiB never hits both.

@@ -2,6 +2,8 @@
 
 ```text
 problem: the certificate expires in 9 days; see docs/guides/problems/certificate.md
+problem: the certificate expired 2 days ago, so clients refuse it; see docs/guides/problems/certificate.md
+problem: the certificate isn't valid yet, so clients refuse it. Check the clock of this machine; see docs/guides/problems/certificate.md
 ```
 
 The certificate in `tls_cert_file` is for [encrypted connections](../../OPERATIONS.md#encryption). Clients refuse it

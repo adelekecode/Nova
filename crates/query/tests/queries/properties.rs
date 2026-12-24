@@ -1,6 +1,6 @@
 //! Random queries over random data, compared with the reference executor.
 
-use nova_query::{Aggregation, Function, Limits, Operation, SeriesResult, TimeRange};
+use nova_query::{Aggregation, Explain, Function, Limits, Operation, SeriesResult, TimeRange};
 use nova_types::STALE_MARKER;
 use proptest::{
     collection::{btree_map, vec},
@@ -110,6 +110,75 @@ fn scenario() -> impl Strategy<Value = (Vec<TestSeries>, (i64, i64), Operation)>
     select(CENTERS.to_vec()).prop_flat_map(|center| (series(center), range(center), operation()))
 }
 
+/// Values that repeat, including some whose sums need rounding.
+fn repeated_value() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        8 => (-8_i32..8).prop_map(|quarters| f64::from(quarters) / 4.0),
+        4 => select(vec![0.1, 0.3, 1e-300, 7e15, 1e300, 9_007_199_254_740_991.0]),
+        1 => select(vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0]),
+        1 => Just(f64::from_bits(STALE_MARKER)),
+    ]
+}
+
+/// A chunk with runs of repeated values, at regular intervals with some jumps between them.
+fn chunk_of_runs(center: i64) -> impl Strategy<Value = TestChunk> {
+    let intervals = vec((1_i64..4, 1_usize..12), 1..5);
+    let values = vec((repeated_value(), 1_usize..15), 1..6);
+    (-60_i64..40, intervals, values, any::<bool>()).prop_map(
+        move |(start, intervals, values, with_statistics)| {
+            let mut timestamps = vec![center + start];
+            for (step, len) in intervals {
+                for _ in 0..len {
+                    timestamps.push(timestamps[timestamps.len() - 1] + step);
+                }
+            }
+            let values: Vec<f64> = values
+                .into_iter()
+                .flat_map(|(value, len)| std::iter::repeat_n(value, len))
+                .cycle()
+                .take(timestamps.len())
+                .collect();
+            let points: Vec<(i64, f64)> = timestamps.into_iter().zip(values).collect();
+            let chunk = TestChunk::new(&points);
+            if with_statistics {
+                chunk.with_statistics()
+            } else {
+                chunk
+            }
+        },
+    )
+}
+
+/// Series whose chunks rarely overlap, so that most are read as runs.
+fn series_of_runs(center: i64) -> impl Strategy<Value = Vec<TestSeries>> {
+    vec(vec(chunk_of_runs(center), 0..4), 1..4).prop_map(|series| {
+        (0..)
+            .zip(series)
+            .map(|(number, mut chunks)| {
+                // Places most chunks one after the other.
+                let mut end = None;
+                for chunk in &mut chunks {
+                    if let Some(end) = end
+                        && chunk.first_timestamp <= end
+                        && chunk.count % 3 != 0
+                    {
+                        let shift = end - chunk.first_timestamp + 1;
+                        chunk
+                            .timestamps
+                            .iter_mut()
+                            .for_each(|timestamp| *timestamp += shift);
+                        chunk.first_timestamp += shift;
+                        chunk.last_timestamp += shift;
+                    }
+                    end = Some(end.unwrap_or(i64::MIN).max(chunk.last_timestamp));
+                }
+                let host = format!("host-{number}");
+                (key(&[("host", host.as_str())]), chunks)
+            })
+            .collect()
+    })
+}
+
 /// Returns whether results are equal, allowing for the rounding that rates cannot avoid.
 fn equivalent(actual: &[SeriesResult], expected: &[SeriesResult]) -> bool {
     actual.len() == expected.len()
@@ -146,6 +215,31 @@ pub fn hidden_parts() -> impl Strategy<Value = Vec<(i64, i64)>> {
     prop_oneof![1 => Just(Vec::new()), 1 => ranges]
 }
 
+/// Each chunk whose points are visited goes back to the source afterwards, so that the next can be read into its
+/// memory.
+#[test]
+fn columns_go_back_to_the_source() {
+    let chunks = [(0, 9), (10, 19), (20, 29)].map(|(first, last)| {
+        let points: Vec<(i64, f64)> = (first..=last).map(|time| (time, 1.5)).collect();
+        TestChunk::new(&points)
+    });
+    let source = TestSource::new(vec![(key(&[("host", "a")]), Vec::from(chunks))]);
+    let sum = Operation::Aggregate(Aggregation {
+        function: Function::Sum,
+        bucket_width: Some(4),
+        group_by: None,
+    });
+    for operation in [Operation::Points, sum, Operation::Last(25)] {
+        source.recycled.set(0);
+        let result = run(&query((0, 29), operation.clone()), &source);
+        assert_eq!(
+            (result.explain.chunks_read, source.recycled.get()),
+            (3, 3),
+            "{operation:?}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
@@ -155,7 +249,8 @@ proptest! {
         let expected = reference::run(&query, &series);
         let chunks: usize = series.iter().map(|(_, chunks)| chunks.len()).sum();
 
-        let result = run(&query, &TestSource::new(series));
+        let source = TestSource::new(series);
+        let result = run(&query, &source);
 
         if is_rate(&operation) {
             prop_assert!(
@@ -170,8 +265,73 @@ proptest! {
             explain.chunks_read + explain.chunks_pruned + explain.chunks_from_statistics,
             chunks as u64
         );
+        // Columns go back to the source at most once.
+        prop_assert!(source.recycled.get() <= explain.chunks_read);
         let points: usize = expected.iter().map(|series| series.points.len()).sum();
         prop_assert_eq!(explain.points_returned, points as u64);
+    }
+
+    /// Adding up chunks as runs, without unpacking them, gives exactly the result of adding up their points, also in
+    /// the last digits.
+    #[test]
+    fn runs_give_the_same_results(
+        (series, range, operation) in select(vec![0, i64::MIN + 200, i64::MAX - 400])
+            .prop_flat_map(|center| {
+                // Only aggregations add up points.
+                let aggregation = operation()
+                    .prop_filter("an aggregation", |operation| matches!(operation, Operation::Aggregate(_)));
+                (series_of_runs(center), range(center), aggregation)
+            }),
+        hidden in hidden_parts(),
+    ) {
+        let query = query(range, operation.clone());
+        let expected = reference::run(&query, &series);
+        // The reference adds one value after the other without compensation, which only gives the same last digits
+        // where no sum rounds. Those digits are compared with the result of adding up the points instead.
+        let is_exact = series.iter().flat_map(|(_, chunks)| chunks).flat_map(|chunk| &chunk.values).all(|value| {
+            !value.is_finite() || (value * 4.0).fract() == 0.0 && value.abs() <= 2.0
+        });
+        let mut source = TestSource::new(series.clone());
+        let mut with_runs = TestSource::new(series);
+        with_runs.runs = true;
+        if !hidden.is_empty() {
+            // Chunks with hidden points are read as points.
+            let parts = |chunks: &Vec<TestChunk>| -> Vec<Vec<TimeRange>> {
+                chunks
+                    .iter()
+                    .map(|chunk| {
+                        hidden
+                            .iter()
+                            .map(|&(from, to)| {
+                                let start = chunk.first_timestamp.saturating_add(from);
+                                TimeRange::new(start, chunk.first_timestamp.saturating_add(to)).unwrap()
+                            })
+                            .collect()
+                    })
+                    .collect()
+            };
+            source.hidden = source.series.iter().map(|(_, chunks)| parts(chunks)).collect();
+            with_runs.hidden = source.hidden.clone();
+        }
+
+        let points = run(&query, &source);
+        let runs = run(&query, &with_runs);
+
+        prop_assert_eq!(format!("{:?}", runs.series), format!("{:?}", points.series));
+        // Runs of values that change at each point take more memory than the points, though a segment doesn't store
+        // those as runs. Everything else that a query reports is the same.
+        if hidden.is_empty() && is_exact {
+            if is_rate(&operation) {
+                prop_assert!(
+                    equivalent(&runs.series, &expected),
+                    "{:?} is not close to {:?}", runs.series, expected
+                );
+            } else {
+                prop_assert_eq!(format!("{:?}", runs.series), format!("{expected:?}"));
+            }
+        }
+        let explain = Explain { peak_memory_bytes: 0, ..runs.explain };
+        prop_assert_eq!(explain, Explain { peak_memory_bytes: 0, ..points.explain });
     }
 
     /// Hiding the start of a series, or parts of chunks, gives the result that removing the points would,

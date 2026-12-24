@@ -473,10 +473,11 @@ async fn encrypts_the_status_address() {
         listener,
         access: None,
         certificate: Some(Certificate::read(&files.certificate, &files.key).unwrap()),
+        allow_any_host: false,
     };
     tokio::spawn(serve_status(status, Arc::new(Monitor::default())));
 
-    let request = "GET /status HTTP/1.1\r\nHost: nova\r\n\r\n";
+    let request = "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n";
     let stream = TcpStream::connect(address).await.unwrap();
     let name = ServerName::try_from("localhost").unwrap();
     let stream = connector(&files.certificate).connect(name, stream).await;

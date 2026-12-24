@@ -89,6 +89,7 @@ in [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 Contributions are accepted under the project's [MIT License](LICENSE).
 
-[Maintainers and reviewers](docs/policies/maintainers.md) describes how changes are reviewed and merged.
+[Maintainers and reviewers](docs/policies/maintainers.md) describes how changes are reviewed and merged, and
+[Governance](GOVERNANCE.md) who decides, and what happens if the maintainer can't go on.
 
 By participating, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

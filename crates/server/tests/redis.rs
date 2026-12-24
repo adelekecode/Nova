@@ -68,6 +68,10 @@ async fn a_client_connects_and_uses_nova_commands() {
     let server = Server::start(ServerLimits::default()).await;
     let mut stream = server.connect().await;
     let version = env!("CARGO_PKG_VERSION");
+    let http = if cfg!(feature = "http") { "http," } else { "" };
+    let features = format!(
+        "audit,backup,batch,delete,describe,{http}lists,previews,query,replication,retention,rollup-names,rollups,rules,timeseries"
+    );
     let id = command(&["CLIENT", "ID"]);
     stream.write_all(id.as_bytes()).await.unwrap();
     let mut id = String::new();
@@ -75,9 +79,11 @@ async fn a_client_connects_and_uses_nova_commands() {
         id.push(char::from(stream.read_u8().await.unwrap()));
     }
     let hello = format!(
-        "%7\r\n$6\r\nserver\r\n$4\r\nnova\r\n$7\r\nversion\r\n${}\r\n{version}\r\n$5\r\nproto\r\n:3\r\n\
-         $2\r\nid\r\n{id}$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
-        version.len()
+        "%9\r\n$6\r\nserver\r\n$4\r\nnova\r\n$7\r\nversion\r\n${}\r\n{version}\r\n$5\r\nproto\r\n:3\r\n\
+         $2\r\nid\r\n{id}$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n\
+         $13\r\nnova_protocol\r\n:1\r\n$13\r\nnova_features\r\n${}\r\n{features}\r\n",
+        version.len(),
+        features.len()
     );
     expect(&mut stream, &command(&["HELLO", "3"]), &hello).await;
     for (words, expected) in [
@@ -192,6 +198,106 @@ async fn what_is_not_a_request_ends_the_connection() {
         let read = timeout(Duration::from_secs(20), stream.read_to_string(&mut answer));
         read.await.expect("the end in time").unwrap();
         assert_eq!(answer, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_rule_keeps_values_of_a_series_in_another() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    for (words, expected) in [
+        ("TS.CREATE a", "+OK\r\n"),
+        (
+            "TS.CREATERULE a b AGGREGATION avg 1000",
+            "-ERR TSDB: the key does not exist\r\n",
+        ),
+        ("TS.CREATE b", "+OK\r\n"),
+        ("TS.CREATERULE a b AGGREGATION avg 1000", "+OK\r\n"),
+        (
+            "TS.CREATERULE a b AGGREGATION avg 1000",
+            "-ERR TSDB: the destination key already has a src rule\r\n",
+        ),
+        (
+            "TS.CREATERULE a b AGGREGATION twa 1000",
+            "-ERR TSDB: AGGREGATION twa is not supported\r\n",
+        ),
+        (
+            "TS.DELETERULE b a",
+            "-ERR TSDB: compaction rule does not exist\r\n",
+        ),
+        ("TS.DELETERULE a b", "+OK\r\n"),
+        (
+            "TS.DELETERULE a b",
+            "-ERR TSDB: compaction rule does not exist\r\n",
+        ),
+    ] {
+        let words: Vec<_> = words.split(' ').collect();
+        expect(&mut stream, &command(&words), expected).await;
+        if words == ["TS.CREATERULE", "a", "b", "AGGREGATION", "twa", "1000"] {
+            // It is listed with the rollups, under the name of its destination.
+            let request = command(&["ROLLUP"]);
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            while !answer.ends_with(" 0\r\n") {
+                let mut byte = [0];
+                let read = timeout(Duration::from_secs(20), stream.read_exact(&mut byte));
+                read.await.expect("an answer in time").unwrap();
+                answer.push(char::from(byte[0]));
+            }
+            assert!(
+                answer.contains("\r\nROLLUPS 1 b a 1s AVG forever "),
+                "{answer}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_destination_of_a_rule_has_each_period_once_it_has_ended() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    let info_of_b = concat!(
+        "*16\r\n+totalSamples\r\n:1\r\n+firstTimestamp\r\n:1000\r\n",
+        "+lastTimestamp\r\n:1000\r\n+retentionTime\r\n:0\r\n",
+        "+duplicatePolicy\r\n$4\r\nlast\r\n+labels\r\n*1\r\n*2\r\n$4\r\nkind\r\n$4\r\nrule\r\n",
+        "+sourceKey\r\n$1\r\na\r\n+rules\r\n*0\r\n",
+    );
+    let info_of_a = concat!(
+        "*16\r\n+totalSamples\r\n:3\r\n+firstTimestamp\r\n:1000\r\n",
+        "+lastTimestamp\r\n:2000\r\n+retentionTime\r\n:0\r\n",
+        "+duplicatePolicy\r\n$4\r\nlast\r\n+labels\r\n*0\r\n",
+        "+sourceKey\r\n$-1\r\n+rules\r\n*1\r\n*4\r\n$1\r\nb\r\n:1000\r\n+SUM\r\n:0\r\n",
+    );
+    for (words, expected) in [
+        ("TS.CREATE a RETENTION 0", "+OK\r\n"),
+        ("TS.CREATE b RETENTION 0 LABELS kind rule", "+OK\r\n"),
+        ("TS.CREATERULE a b AGGREGATION sum 1000", "+OK\r\n"),
+        ("TS.MADD a 1000 1 a 1500 2", "*2\r\n:1000\r\n:1500\r\n"),
+        // The period hasn't ended, since the source has no later point.
+        ("TS.RANGE b - +", "*0\r\n"),
+        ("TS.GET b", "*0\r\n"),
+        ("TS.ADD a 2000 4", ":2000\r\n"),
+        ("TS.RANGE b - +", "*1\r\n*2\r\n:1000\r\n+3\r\n"),
+        (
+            "TS.RANGE b - + LATEST",
+            "*2\r\n*2\r\n:1000\r\n+3\r\n*2\r\n:2000\r\n+4\r\n",
+        ),
+        (
+            "TS.RANGE b - + LATEST AGGREGATION max 2000",
+            "*2\r\n*2\r\n:0\r\n+3\r\n*2\r\n:2000\r\n+4\r\n",
+        ),
+        ("TS.GET b", "*2\r\n:1000\r\n+3\r\n"),
+        ("TS.GET b LATEST", "*2\r\n:2000\r\n+4\r\n"),
+        (
+            "TS.MGET LATEST FILTER kind=rule",
+            "*1\r\n*3\r\n$1\r\nb\r\n*0\r\n*2\r\n:2000\r\n+4\r\n",
+        ),
+        ("TS.INFO b", info_of_b),
+        ("TS.INFO a", info_of_a),
+        ("TS.INFO c", "-ERR TSDB: the key does not exist\r\n"),
+    ] {
+        let words: Vec<_> = words.split(' ').collect();
+        expect(&mut stream, &command(&words), expected).await;
     }
 }
 
@@ -409,7 +515,8 @@ async fn series_are_found_by_their_labels() {
             .await
             .unwrap();
         let mut answer = Vec::new();
-        while !answer.ends_with(b"modules\r\n*0\r\n") {
+        // The features come last.
+        while !answer.ends_with(b"timeseries\r\n") {
             answer.push(stream.read_u8().await.unwrap());
         }
         let words: Vec<_> = words.split(' ').collect();

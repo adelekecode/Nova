@@ -5,6 +5,7 @@
 // local.mjs says which programs it uses.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
@@ -201,11 +202,11 @@ test("mistakes are explained", async () => {
     "INVALID_METRIC",
   ]);
   assert.deepEqual(
-    await write({ metric: "a", labels: { "b c": "d" }, value: 1 }),
+    await write({ metric: "a", labels: { "": "d" }, value: 1 }),
     [400, "INVALID_LABELS"],
   );
   assert.deepEqual(
-    await write({ metric: "a", labels: { b: "c\nWRITE x 1 1" }, value: 1 }),
+    await write({ metric: "a", labels: { __name__: "d" }, value: 1 }),
     [400, "INVALID_LABELS"],
   );
   assert.deepEqual(await write({ metric: "a", value: "1" }), [
@@ -234,7 +235,7 @@ test("mistakes are explained", async () => {
   const json = { "content-type": "application/json" };
   assert.deepEqual(await post(json, "{"), [400, "INVALID_REQUEST"]);
   assert.deepEqual(await post({}, "{}"), [415, "INVALID_REQUEST"]);
-  assert.deepEqual(await post(json, " ".repeat(1024 * 1024 + 1)), [
+  assert.deepEqual(await post(json, " ".repeat(4 * 1024 * 1024 + 1)), [
     413,
     "INVALID_REQUEST",
   ]);
@@ -377,12 +378,22 @@ test("new points arrive at once at those who watch", async () => {
 });
 
 test("the assistant writes commands that can run, and only those that read", async () => {
-  const ask = (text) =>
-    ada("POST", `/databases/${shop.id}/assistant`, {
+  // It answers in the background, and the website asks for the result.
+  const ask = async (text) => {
+    const started = await ada("POST", `/databases/${shop.id}/assistant`, {
       turns: [{ is_person: true, text }],
       result: "nothing",
       clock: "noon",
     });
+    if (started.status !== 202) return started;
+    for (;;) {
+      const path = `/jobs/${started.body.job}`;
+      const { status, body } = await ada("GET", path);
+      if (body.state !== "running") return { status, body: body.result ?? body };
+      assert.equal((await bola("GET", path)).status, 404);
+      await sleep(20);
+    }
+  };
   const answer = {
     reply: "Here it is.",
     command: "QUERY visitors -1h now LAST 1",
@@ -463,7 +474,7 @@ test("points can be imported in the console", async () => {
     status: 200,
     body: { written: 2 },
   });
-  assert.deepEqual(codeOf(await small(" ".repeat(1024 * 1024 + 1))), [
+  assert.deepEqual(codeOf(await small(" ".repeat(4 * 1024 * 1024 + 1))), [
     413,
     "INVALID_REQUEST",
   ]);
@@ -639,11 +650,17 @@ test("a database can be filled with sample data", async () => {
     ({ stats } = (await ada("GET", `/databases/${shop.id}`)).body);
   }
   assert.ok(stats.points > 15_000, JSON.stringify(stats));
-  const recent = await ada("POST", `/databases/${shop.id}/query`, {
-    metric: "visitors",
-    from: "-5m",
-    show: "count",
-  });
+  // The latest points are written last.
+  let recent;
+  for (let tries = 0; tries < 50; tries++) {
+    recent = await ada("POST", `/databases/${shop.id}/query`, {
+      metric: "visitors",
+      from: "-5m",
+      show: "count",
+    });
+    if (recent.body.series?.[0]?.points[0]?.[1] > 140) break;
+    await sleep(200);
+  }
   assert.ok(
     recent.body.series[0].points[0][1] > 140,
     JSON.stringify(recent.body),
@@ -821,13 +838,53 @@ test("requests that come too fast are slowed down", async () => {
     can_read: true,
     can_write: true,
   });
-  const answers = await Promise.all(
-    Array.from({ length: 150 }, () =>
-      api("query", made.body.key, { metric: "a" }),
-    ),
-  );
+  // Not all at once: macOS lets 128 connections wait for a program that is busy, and refuses more.
+  const answers = [];
+  const ask = async () => {
+    for (let count = 0; count < 2; count++)
+      answers.push(await api("query", made.body.key, { metric: "a" }));
+  };
+  await Promise.all(Array.from({ length: 100 }, ask));
+  assert.equal(answers.length, 200);
   assert.ok(answers.some((answer) => answer.status === 429));
   assert.ok(answers.every((answer) => [200, 429].includes(answer.status)));
+});
+
+test("an alert fires for each series, however long its name is", async () => {
+  // Random, because Postgres would make anything else short enough for its indexes.
+  const long = randomBytes(5000).toString("hex"),
+    path = `/databases/${shop.id}/alerts`;
+  const points = [long, "short", "line\nbreak"].map((name) => ({
+    metric: "waiting",
+    labels: { name },
+    value: 5,
+  }));
+  assert.deepEqual((await api("write", key, { points })).body, { written: 3 });
+  const made = await ada("POST", path, {
+    name: "Too many",
+    selector: "waiting",
+    function: "last",
+    window_ms: 3_600_000,
+    condition: "above",
+    threshold: 1,
+    for_ms: 0,
+    channel_ids: [],
+    is_enabled: true,
+  });
+  assert.equal(made.status, 201, JSON.stringify(made));
+  // Every rule is checked once a minute.
+  let states = [];
+  for (let tries = 0; tries < 140 && !states.length; tries++) {
+    await sleep(500);
+    ({ states } = (await ada("GET", path)).body.alerts[0]);
+  }
+  assert.deepEqual(
+    states.map(({ series, is_firing }) => [series, is_firing]).sort(),
+    [long, "short", "line\\nbreak"]
+      .map((name) => [`waiting{name="${name}"}`, true])
+      .sort(),
+    log,
+  );
 });
 
 test("a deleted database is gone with its files and keys", async () => {

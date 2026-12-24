@@ -1,7 +1,9 @@
 # RFC 0019: Rollups
 
-- Status: accepted on 14 December 2026. [Part 1](#rollout-of-part-1) is implemented, and
-  [COMMANDS.md](../COMMANDS.md#rollups) describes it. The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. [Part 1](#rollout-of-part-1), [part 2](#part-2-reading-by-name), and the
+  commands of [part 3](#part-3-tscreaterule) are implemented, and [COMMANDS.md](../COMMANDS.md#rollups) describes
+  them. Part 3 was compared with Redis 7.4.7 and RedisTimeSeries 1.12.6 on 24 December 2026, see
+  [below](#compared-with-redis). The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 8 (issue N-22)
 
 ## Problem
@@ -310,8 +312,8 @@ there are none, and then by entries that each start with their kind (one byte). 
 | 8 | Width in milliseconds, `u64` |
 | 8 | Limit in milliseconds, `u64`, where 0 means forever |
 | 8 | When it was created, `i64`, but not later than the newest point at that time |
-| 4 | Functions, `u32`, one bit each: 1 `MIN`, 2 `MAX`, 4 `SUM`, 8 `COUNT` |
-| 1 | What the output is, 0 for a name with the labels of the source. Other values are for part 3 |
+| 4 | Functions, `u32`, one bit each: 1 `MIN`, 2 `MAX`, 4 `SUM`, 8 `COUNT`, and 16 `AVG` for an output of 1 |
+| 1 | What the output is, 0 for a name with the labels of the source, 1 for one series of part 3 |
 | 4 and variable | Length and text of the selector |
 | 4 and variable | Length and text of the name |
 
@@ -347,7 +349,7 @@ In version 2, each deletion has a second list after its own fields, so that it s
 | 4 and variable | For each: length and text of its name |
 | 4 | Its functions, as in `RULES` |
 | 8, 8 | First and last deleted timestamp of the values, both `i64` |
-| 1 | What has to be calculated again: 1 for the first period, 2 for the last one, 3 for both, 0 for none |
+| 1 | What has to be calculated again: 1 for the first period, 2 for the last one, 3 for both, 0 for none. 4 more if the rollup is into one series of part 3, whose key the name is then |
 
 Giving each output an entry of its own would need no new version. But with four functions and three rollups, one
 deletion would take 13 of the 1,000 places for selectors, and 13 of 100 regular expressions.
@@ -427,7 +429,8 @@ series to exactly one other, with one function. The `1` in the field for the out
 | --- | --- | --- |
 | Names | Both keys have to exist | The same. The name of the destination is used as it is, without a function |
 | How long values are kept | `RETENTION` of the destination | The same. It becomes the limit of the rule |
-| Points from before the rule | Not included | The same for this command, so that nothing surprising appears |
+| Points from before the rule | Not included | The same for this command: it starts with the first period after the newest point of the source, [decision 7](#decisions) |
+| A destination with points | Allowed, with a warning that the data can disagree | Allowed if all of them are older than the first period of the rule, [decision 8](#decisions) |
 | Late points, all points still there | Calculated again | The same |
 | Late points, some already expired | Calculated from what is left | The value stays as it is |
 | A rule on a destination | Refused | The same |
@@ -436,6 +439,22 @@ series to exactly one other, with one function. The `1` in the field for the out
 | Aggregators | 15 | `avg`, `sum`, `min`, `max`, and `count` at first. Others get a clear error |
 | `align` | Any | Only 0 at first |
 | NaN | Left out, also by `count` | As in RFC 0002. Documented as a difference |
+
+### Compared with Redis
+
+On 24 December 2026, the same commands went to Redis 7.4.7 with RedisTimeSeries 1.12.6 and to Nova. They agree on
+what `TS.RANGE`, `TS.GET`, and `TS.MGET` show of a destination, with and without `LATEST` and with `AGGREGATION`, on
+points with old timestamps that are written after a rule on an empty source, and on the words of each refusal of
+`TS.CREATERULE` and `TS.DELETERULE`. They differ in these, as decided:
+
+- A point that is written after the rule into a period from before it gives that period a value in Redis, from all its
+  points, also those from before the rule. In Nova, that period has no value.
+- Redis accepts a destination with any points, and mixes them with the values. Nova refuses a point that isn't older
+  than the first value.
+- Redis deletes the rule when the destination is deleted. Nova refuses to delete it.
+- Redis accepts any `alignTimestamp`, and more aggregators. Nova refuses them as not supported.
+- `TS.INFO` of Redis also has `memoryUsage`, `chunkCount`, `chunkSize`, `chunkType`, `ignoreMaxTimeDiff`, and
+  `ignoreMaxValDiff`, and `duplicatePolicy` is nil unless it was set. Nova leaves those out, and its policy is `last`.
 
 The rows about Redis come from its documentation for `TS.CREATERULE`, `TS.ADD`, and `TS.DEL`. Nova's behavior has
 to be compared with a real Redis before this part is accepted. Each such rule is one of at most 100 rollups, which
@@ -560,6 +579,29 @@ The owner decided these on 14 December 2026:
 5. **In part 1, values may appear up to 15 minutes after their period.** Part 2 shows them at once, but part 1 already
    solves the problem of keeping history.
 6. **`TS.CREATERULE` is part 3,** after part 2.
+
+These were decided on 24 December 2026, for part 3:
+
+7. **A rule starts with the first period after the newest point of its source** when it is made, and with every
+   period if the source has no points. Points from before the rule stay out, and points that are written after it
+   count whatever their timestamps, as in Redis, whose documentation says that only samples added after the rule are
+   aggregated, by their timestamps. An import or an example that creates both series and the rule before it writes
+   points with older timestamps then works. The start is stored with the rule, so a restart or a replica doesn't move
+   it. The server's clock isn't used, since then such points would never count.
+8. **A destination may have points if all of them are older than the first period of the rule,** since none of them
+   can be replaced. Otherwise the rule is refused, with the first timestamp in the way. So a rule can be deleted and
+   made again on the same destination, which keeps its values, as rules are changed in Redis.
+9. **Every period that has ended has its value at once,** calculated from the source until the rollup has stored it.
+   A period has ended once the source has a point after it, as in Redis. With `LATEST`, the period of the newest point
+   has a value too, from the points so far.
+10. **Deleting the destination is refused while the rule is there,** where Redis deletes the rule. `TS.DELETERULE`
+    keeps the values.
+11. **Deleting points of the source reaches the destination,** as with every other rollup: the values of periods that
+    lie entirely in the deleted range go in the same step, and the others are calculated again from the points that
+    are left. Whoever deletes points expects them to be gone from the averages too. Redis calculates them again as
+    well, and refuses `TS.DEL` if points of such a period have expired, which a test with RedisTimeSeries 1.12.6
+    confirmed. Nova refuses it with `ROLLUP_FROZEN` and a range that works, as for a rollup with a name, which keeps
+    that rule. Points of the destination from before the rule are no values of it, and stay.
 
 ## Open questions
 

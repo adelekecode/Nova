@@ -729,21 +729,9 @@ impl fmt::Display for InvalidSelector {
 
 impl std::error::Error for InvalidSelector {}
 
-/// Parses a metric name, optionally followed by conditions on labels in braces:
-///
-/// | Condition | Matches series |
-/// | --- | --- |
-/// | `name="value"` | with this value |
-/// | `name!="value"` | with another value, or without the label |
-/// | `name=~"regex"` | whose whole value matches |
-/// | `name!~"regex"` | whose value doesn't match, or without the label |
-/// | `name` | with the label |
-/// | `!name` | without the label |
-///
-/// Values are written as in a [`SeriesKey`]. Label names are not checked, which is left to the query.
-/// Reads a selector as Nova stored it, in a file or a log. A name of a label that isn't
-/// [plain](is_plain_label_name) can be without quotes there, as earlier builds took such names from clients. What a
-/// client sends is read with [`Selector::from_client`].
+/// Reads a selector as Nova stored it, in a file or a log, in the syntax of [`Selector::from_client`]. The one difference
+/// is that a name of a label that isn't [plain](is_plain_label_name) can be without quotes there, as earlier builds took
+/// such names from clients. Names aren't checked further, which is left to the query.
 impl FromStr for Selector {
     type Err = InvalidSelector;
 
@@ -762,7 +750,18 @@ fn parse_selector(text: &str, is_sent: bool) -> Result<Selector, InvalidSelector
 }
 
 impl Selector {
-    /// Reads a selector that a client sent. A name of a label is [plain](is_plain_label_name), or in quotes, as in
+    /// Reads a selector that a client sent: a metric name, optionally followed by conditions on labels in braces.
+    ///
+    /// | Condition | Matches series |
+    /// | --- | --- |
+    /// | `name="value"` | with this value |
+    /// | `name!="value"` | with another value, or without the label |
+    /// | `name=~"regex"` | whose whole value matches |
+    /// | `name!~"regex"` | whose value doesn't match, or without the label |
+    /// | `name` | with the label |
+    /// | `!name` | without the label |
+    ///
+    /// Values are written as in a [`SeriesKey`]. A name of a label is [plain](is_plain_label_name), or in quotes, as in
     /// `cpu{"http route"="/"}`. So `cpu{1a}` and `cpu{a b="1"}` are refused.
     ///
     /// # Errors

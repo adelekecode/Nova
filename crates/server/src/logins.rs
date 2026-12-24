@@ -4,7 +4,7 @@
 //! notice nothing.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     net::{IpAddr, Ipv6Addr},
     sync::{
@@ -25,7 +25,7 @@ use tracing::warn;
 
 use crate::{
     password::random_bytes,
-    users::{PasswordHash, Rights, Users, hash},
+    users::{PasswordHash, Rights, UserChanges, Users, hash},
 };
 
 /// How many wrong passwords an address can try before it has to wait for each.
@@ -83,6 +83,8 @@ pub struct Logins {
     key: [u8; 32],
     /// What each user and password may do.
     rights: RwLock<HashMap<Digest, Rights>>,
+    /// The same users, to tell what a change of them changes.
+    current: Mutex<Current>,
     /// How many there are. Some have two passwords.
     users: AtomicUsize,
     /// Says that these are others now.
@@ -120,18 +122,31 @@ impl Access {
     ///
     /// Returns an error if a login is needed only before or only after this. Only a restart can change that.
     pub fn replace(&self, users: &Users) -> anyhow::Result<()> {
+        self.change(users).map(|_| ())
+    }
+
+    /// Does the same, and returns which users that changes.
+    pub(crate) fn change(&self, users: &Users) -> anyhow::Result<UserChanges> {
         ensure!(
             self.0.is_some() != users.is_empty(),
             "only a restart can add the first password or remove the last one"
         );
-        if let Some(logins) = &self.0 {
-            logins.replace(users);
-        }
-        Ok(())
+        Ok(match &self.0 {
+            Some(logins) => logins.replace(users),
+            None => UserChanges::default(),
+        })
     }
 }
 
 type Digest = [u8; 32];
+
+/// The users who may connect.
+#[derive(Default)]
+struct Current {
+    users: Users,
+    /// Digests of the names, so that the time it takes to look for one tells nothing about them.
+    names: HashSet<Digest>,
+}
 
 /// Stands for a user and a password, and says nothing about them.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -227,6 +242,7 @@ impl Logins {
         let logins = Self {
             key: random_bytes()?,
             rights: RwLock::default(),
+            current: Mutex::default(),
             users: AtomicUsize::new(0),
             changes: watch::Sender::default(),
             state: Mutex::default(),
@@ -235,8 +251,15 @@ impl Logins {
         Ok(logins)
     }
 
-    /// Accepts the passwords of these users from now on, and no others.
-    fn replace(&self, users: &Users) {
+    /// Accepts the passwords of these users from now on, and no others. Returns which users that changes.
+    fn replace(&self, users: &Users) -> UserChanges {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let changes = current.users.changes(users);
+        *current = Current {
+            users: users.clone(),
+            names: users.names().map(|name| self.name(name)).collect(),
+        };
+        drop(current);
         let rights = users
             .passwords()
             .map(|(user, hash, rights)| (digest(&self.key, user, hash), rights))
@@ -253,6 +276,22 @@ impl Logins {
         }
         drop(state);
         self.changes.send_replace(());
+        changes
+    }
+
+    fn name(&self, user: &str) -> Digest {
+        digest(&self.key, user, &PasswordHash::default())
+    }
+
+    /// Returns the name in a login if there is such a user. Anything else could be a password.
+    pub fn existing_user(&self, login: &Login) -> Option<Arc<str>> {
+        let name = self.name(&login.user);
+        let current = self.current.lock();
+        let current = current.unwrap_or_else(PoisonError::into_inner);
+        current
+            .names
+            .contains(&name)
+            .then(|| login.user.as_str().into())
     }
 
     /// Returns what a user may do who has logged in before, or nothing if that isn't possible anymore.

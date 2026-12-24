@@ -1,14 +1,13 @@
 //! The commands that clients of Redis can send. Those of Nova itself are among them.
 
 use nova_protocol::{
-    Command, Login, ParseError, parse_arguments,
+    Command, Hello, Login, ParseError, parse_arguments,
     resp::{Reply, Version},
     shown,
     timeseries::{self, TimeSeriesCommand},
 };
 
 use crate::{
-    VERSION,
     commands::Refusal,
     monitor::RequestKind,
     replication::{ReplicaCommand, parse_replica},
@@ -26,6 +25,8 @@ pub enum Request {
     Info,
     /// A user and a password.
     Login(Login),
+    /// `HELLO` in Nova's own protocol. That of Redis is a question about the connection.
+    Hello,
     /// Something about the connection, which needs no data.
     Connection(Connection),
     /// A replica asks to follow, in one of these versions of the protocol. Only in Nova's own protocol.
@@ -44,7 +45,9 @@ impl Request {
             Self::TimeSeries(command) => Prepared::kind(command),
             Self::Info => RequestKind::Info,
             Self::Login(_) => RequestKind::Auth,
-            Self::Connection(_) | Self::Replicate(..) | Self::Vote(..) => RequestKind::Connection,
+            Self::Hello | Self::Connection(_) | Self::Replicate(..) | Self::Vote(..) => {
+                RequestKind::Connection
+            }
             Self::Replica(_) => RequestKind::Replica,
         }
     }
@@ -220,13 +223,20 @@ fn unknown_command(name: &str, form: Option<&str>) -> String {
 
 impl Connection {
     /// Returns the answer, and changes the version if the client asked for that. `role` is what `HELLO` shows: `master`
-    /// or `replica`, or nothing, as on a witness.
-    pub fn answer(self, version: &mut Version, id: i64, role: Option<&str>) -> Reply {
+    /// or `replica`, or nothing, as on a witness. `nova` is what it says about Nova.
+    pub fn answer(
+        self,
+        version: &mut Version,
+        id: i64,
+        role: Option<&str>,
+        nova: impl FnOnce() -> Hello,
+    ) -> Reply {
         let text = |text: &str| Reply::Bulk(text.to_owned());
         match self {
             Self::Ping(None) => Reply::Simple("PONG".to_owned()),
             Self::Ping(Some(message)) | Self::Echo(message) => Reply::Bytes(message),
             Self::Hello(chosen, _) => {
+                let nova = nova();
                 *version = chosen.unwrap_or(*version);
                 let number = match version {
                     Version::Two => 2,
@@ -234,13 +244,18 @@ impl Connection {
                 };
                 let mut fields = vec![
                     (text("server"), text("nova")),
-                    (text("version"), text(VERSION)),
+                    (text("version"), text(&nova.version)),
                     (text("proto"), Reply::Integer(number)),
                     (text("id"), Reply::Integer(id)),
                     (text("mode"), text("standalone")),
                 ];
                 fields.extend(role.map(|role| (text("role"), text(role))));
                 fields.push((text("modules"), Reply::Array(Vec::new())));
+                // The number after `HELLO` chooses the version of Redis's protocol, so these clients can't choose that
+                // of Nova's commands.
+                let protocol = Reply::Integer(nova.protocol.into());
+                fields.push((text("nova_protocol"), protocol));
+                fields.push((text("nova_features"), text(&nova.features.join(","))));
                 Reply::Map(fields)
             }
             Self::Accept | Self::Quit => Reply::ok(),
@@ -259,11 +274,15 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use nova_protocol::{
-        Command, Login,
+        Command, Feature, Hello, Login,
         resp::{Reply, Version},
     };
 
     use super::{Connection, Request, parse_request};
+
+    fn nova() -> Hello {
+        Hello::new("0.2.0", &[Feature::Batch, Feature::Query])
+    }
 
     fn parse(words: &[&str]) -> Result<Request, String> {
         let arguments: Vec<_> = words.iter().map(|word| word.as_bytes()).collect();
@@ -426,12 +445,31 @@ mod tests {
     fn the_version_lasts_until_it_is_changed() {
         let mut version = Version::Two;
         let master = Some("master");
-        let hello = Connection::Hello(Some(Version::Three), None).answer(&mut version, 1, master);
+        let hello =
+            Connection::Hello(Some(Version::Three), None).answer(&mut version, 1, master, nova);
         assert!(matches!(hello, Reply::Map(_)));
-        Connection::Hello(None, None).answer(&mut version, 1, master);
+        Connection::Hello(None, None).answer(&mut version, 1, master, nova);
         assert_eq!(version, Version::Three);
-        Connection::Reset.answer(&mut version, 1, master);
+        Connection::Reset.answer(&mut version, 1, master, nova);
         assert_eq!(version, Version::Two);
+    }
+
+    /// They come last, after everything that Redis has too.
+    #[test]
+    fn hello_says_what_nova_can_do() {
+        let Reply::Map(fields) =
+            Connection::Hello(None, None).answer(&mut Version::Two, 1, None, nova)
+        else {
+            unreachable!()
+        };
+        let text = |text: &str| Reply::Bulk(text.to_owned());
+        assert_eq!(fields[1], (text("version"), text("0.2.0")));
+        assert_eq!(fields[fields.len() - 3].0, text("modules"));
+        let expected = [
+            (text("nova_protocol"), Reply::Integer(1)),
+            (text("nova_features"), text("batch,query")),
+        ];
+        assert_eq!(fields[fields.len() - 2..], expected);
     }
 
     /// Clients of Redis find the primary by the role. A witness shows none, as Redis's Sentinel doesn't.
@@ -439,7 +477,7 @@ mod tests {
     fn hello_shows_the_role() {
         let role_of = |role| {
             let Reply::Map(fields) =
-                Connection::Hello(None, None).answer(&mut Version::Three, 1, role)
+                Connection::Hello(None, None).answer(&mut Version::Three, 1, role, nova)
             else {
                 unreachable!()
             };

@@ -3,7 +3,8 @@ import { useLocation } from "react-router";
 import { Button } from "./basics.tsx";
 import { Icon } from "./icons.tsx";
 
-type Props = { children: ReactNode; place: string };
+type Home = { to: string; label: string };
+type Props = { children: ReactNode; place: string; home: Home };
 
 /** Shows what went wrong instead of an empty page, when a page fails while it is drawn. */
 class Catch extends Component<Props, { error?: unknown }> {
@@ -38,7 +39,7 @@ class Catch extends Component<Props, { error?: unknown }> {
           </p>
           <div className="mt-6 flex flex-wrap gap-2">
             <Button icon="play" onClick={() => location.reload()}>Load again</Button>
-            <a href="/app" className="inline-flex h-9 items-center rounded-lg px-3.5 text-sm font-semibold text-muted hover:bg-sunken hover:text-ink">Go to my databases</a>
+            <a href={this.props.home.to} className="inline-flex h-9 items-center rounded-lg px-3.5 text-sm font-semibold text-muted hover:bg-sunken hover:text-ink">{this.props.home.label}</a>
           </div>
           {!isOld && (
             <details className="mt-6 text-[13px]">
@@ -53,7 +54,7 @@ class Catch extends Component<Props, { error?: unknown }> {
 }
 
 /** Catches what fails on a page. Each page starts again when somebody goes elsewhere. */
-export function CrashGuard({ children }: { children: ReactNode }) {
+export function CrashGuard({ children, home = { to: "/app", label: "Go to my databases" } }: { children: ReactNode; home?: Home }) {
   const { pathname } = useLocation();
-  return <Catch place={pathname}>{children}</Catch>;
+  return <Catch place={pathname} home={home}>{children}</Catch>;
 }

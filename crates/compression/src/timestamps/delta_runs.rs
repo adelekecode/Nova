@@ -39,3 +39,29 @@ pub fn decode(mut body: &[u8], timestamps: &mut [i64]) -> Result<(), CodecError>
         Err(CodecError::Corrupt)
     }
 }
+
+/// Reads the runs themselves, without filling a column: the first timestamp of each run, the interval to the next one,
+/// and the number of timestamps.
+pub fn decode_runs(
+    mut body: &[u8],
+    count: usize,
+    runs: &mut Vec<(i64, i64, usize)>,
+) -> Result<(), CodecError> {
+    let mut previous = 0_i64;
+    let mut filled = 0;
+    while filled < count {
+        let delta = unzigzag(varint::read(&mut body)?);
+        let len = read_run_len(&mut body, count - filled)?;
+        let first = previous.wrapping_add(delta);
+        runs.push((first, delta, len));
+        // `len` is at most a column's points, so it fits.
+        previous =
+            first.wrapping_add(delta.wrapping_mul(i64::try_from(len - 1).unwrap_or(i64::MAX)));
+        filled += len;
+    }
+    if body.is_empty() {
+        Ok(())
+    } else {
+        Err(CodecError::Corrupt)
+    }
+}

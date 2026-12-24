@@ -13,8 +13,12 @@ use nova_types::{Retention, Selector, SeriesKey};
 use tracing::{info, warn};
 
 use crate::{
-    ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, Shared, WalError,
-    deletions::deletion_of, logs, replication::command_text, rollups::Rollups,
+    ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, RollupOutput,
+    Shared, WalError,
+    deletions::deletion_of,
+    logs,
+    replication::command_text,
+    rollups::{Rollups, series_of},
 };
 
 const DELETE_SERIES: u8 = 1;
@@ -24,12 +28,20 @@ const REMOVE_RETENTION: u8 = 4;
 const SET_ROLLUP: u8 = 5;
 const REMOVE_ROLLUP: u8 = 6;
 const CREATE_SERIES: u8 = 7;
-/// The functions of a rollup, by the bit that stands for each in a record.
-const FUNCTIONS: [RollupFunctions; 4] = [
+/// A rollup from one series into another, as `TS.CREATERULE` makes it. Its record has the keys of the source and the
+/// destination, each as its metric, the number of labels, and the name and value of each, and then the rest of that of
+/// [`SET_ROLLUP`] after the selector. As text, two of the longest keys could take more than a record can hold.
+const SET_SERIES_ROLLUP: u8 = 8;
+/// The newest kind of command in logs. See `nova_storage::WRITTEN_FORMATS`, which says what a new one asks for.
+pub const NEWEST_COMMAND: u8 = SET_SERIES_ROLLUP;
+/// The functions of a rollup, by the bit that stands for each in a record. Only a rollup into one series has the
+/// last.
+const FUNCTIONS: [RollupFunctions; 5] = [
     RollupFunctions::MIN,
     RollupFunctions::MAX,
     RollupFunctions::SUM,
     RollupFunctions::COUNT,
+    RollupFunctions::AVG,
 ];
 
 /// A change that isn't a write of points.
@@ -68,7 +80,12 @@ pub enum Command {
 
 impl Command {
     /// Returns the bytes of the record: what kind of command it is, then its parts. Text comes with its length.
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidRollup`] for a rollup into one series whose selector or name isn't the key of a
+    /// series.
+    pub fn encode(&self) -> Result<Vec<u8>, EngineError> {
         let mut writer = Writer(Vec::new());
         match self {
             Self::DeleteSeries { series, start, end } => {
@@ -100,9 +117,19 @@ impl Command {
                 writer.text(&selector.to_string());
             }
             Self::SetRollup { rollup, created } => {
-                writer.byte(SET_ROLLUP);
-                writer.text(&rollup.name);
-                writer.text(&rollup.selector.to_string());
+                match rollup.output {
+                    RollupOutput::Named => {
+                        writer.byte(SET_ROLLUP);
+                        writer.text(&rollup.name);
+                        writer.text(&rollup.selector.to_string());
+                    }
+                    RollupOutput::Series => {
+                        let (source, destination) = series_of(rollup)?;
+                        writer.byte(SET_SERIES_ROLLUP);
+                        writer.key(&source);
+                        writer.key(&destination);
+                    }
+                }
                 writer.number(rollup.width_ms);
                 let functions = FUNCTIONS.iter().enumerate();
                 let bits = functions.fold(0_u8, |bits, (bit, function)| {
@@ -136,7 +163,7 @@ impl Command {
                 }
             }
         }
-        writer.0
+        Ok(writer.0)
     }
 
     /// Reads a record that [`Command::encode`] wrote.
@@ -164,9 +191,15 @@ impl Command {
             REMOVE_RETENTION => Self::RemoveRetention {
                 selector: reader.parsed()?,
             },
-            SET_ROLLUP => {
-                let (name, selector, width_ms) =
-                    (reader.text()?, reader.parsed()?, reader.number()?);
+            code @ (SET_ROLLUP | SET_SERIES_ROLLUP) => {
+                let (named, series, known) = if code == SET_ROLLUP {
+                    let named = (reader.text()?, reader.parsed()?);
+                    (Some(named), None, FUNCTIONS.len() - 1)
+                } else {
+                    let series = (reader.key()?, reader.key()?);
+                    (None, Some(series), FUNCTIONS.len())
+                };
+                let width_ms = reader.number()?;
                 let bits = reader.byte()?;
                 let functions = FUNCTIONS.iter().enumerate();
                 let functions = functions
@@ -174,15 +207,23 @@ impl Command {
                     .fold(RollupFunctions::default(), |all, (_, function)| {
                         all.with(*function)
                     });
-                if bits >> FUNCTIONS.len() != 0 {
+                if bits >> known != 0 {
                     return Err(damaged());
                 }
-                let rollup = Rollup {
-                    name,
-                    selector,
-                    width_ms,
-                    functions,
-                    retention: reader.retention()?,
+                let retention = reader.retention()?;
+                let rollup = match (named, series) {
+                    (Some((name, selector)), _) => Rollup {
+                        name,
+                        selector,
+                        width_ms,
+                        functions,
+                        retention,
+                        output: RollupOutput::Named,
+                    },
+                    (None, Some((source, destination))) => {
+                        Rollup::into_series(&source, &destination, functions, width_ms, retention)
+                    }
+                    (None, None) => return Err(damaged()),
                 };
                 Self::SetRollup {
                     rollup,
@@ -240,7 +281,7 @@ pub enum Record<'a> {
 
 impl Command {
     /// Changes the rules as it says. Returns whether they changed.
-    fn change_rules(
+    pub fn change_rules(
         &self,
         rules: &mut Vec<RetentionRule>,
         rollups: &Rollups,
@@ -250,7 +291,7 @@ impl Command {
                 selector,
                 retention,
             } => {
-                if let Some(rule) = rollups.with_output(&selector.metric) {
+                if let Some(rule) = rollups.output_selected(selector) {
                     return Err(EngineError::RollupOutput(rule.rollup.name.clone()));
                 }
                 rules.retain(|rule| rule.selector != *selector);
@@ -291,6 +332,10 @@ impl Shared {
         record: Record<'_>,
     ) -> Result<bool, EngineError> {
         let mut in_log = matches!(record, Record::Logged);
+        // Only with replication, the log gets a record of the command.
+        if !in_log && self.replication.get().is_some() {
+            self.leave_suspect_log(log)?;
+        }
         let mut result = self.carry_out_once(log, command, record, &mut in_log);
         // The primary's log has every change that it sends, so this log needs it as well, or the positions of the two
         // differ. It can change nothing, as when the copy that the replica started from has it already.
@@ -360,7 +405,7 @@ impl Shared {
         let frame = match record {
             Record::Logged => return Ok(true),
             Record::New if self.replication.get().is_none() => return Ok(false),
-            Record::New => WalFrame::with_command(&command.encode())?,
+            Record::New => WalFrame::with_command(&command.encode()?)?,
             Record::Given(payload) => WalFrame::from_payload(payload)?,
         };
         self.append(log, std::slice::from_ref(&frame))?;
@@ -524,6 +569,20 @@ impl Reader<'_> {
         self.text()?.parse().map_err(|_| damaged())
     }
 
+    fn key(&mut self) -> Result<SeriesKey, EngineError> {
+        let metric = self.text()?;
+        let count = self.count()?;
+        let mut labels = Vec::with_capacity(count);
+        for _ in 0..count {
+            labels.push((self.text()?, self.text()?));
+        }
+        let labels: Vec<_> = labels
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        SeriesKey::from_stored(&metric, &labels).map_err(|_| damaged())
+    }
+
     fn retention(&mut self) -> Result<Retention, EngineError> {
         Ok(Retention::from_millis(self.number()?.cast_unsigned()))
     }
@@ -548,6 +607,15 @@ impl Writer {
     fn text(&mut self, text: &str) {
         self.count(text.len());
         self.0.extend_from_slice(text.as_bytes());
+    }
+
+    fn key(&mut self, key: &SeriesKey) {
+        self.text(key.metric.as_str());
+        self.count(key.labels.len());
+        for (name, value) in key.labels.iter() {
+            self.text(name);
+            self.text(value);
+        }
     }
 
     fn retention(&mut self, retention: Retention) {
@@ -591,8 +659,19 @@ mod tests {
                     width_ms: 60_000,
                     functions: RollupFunctions::MIN.with(RollupFunctions::COUNT),
                     retention: Retention::from_millis(86_400_000),
+                    output: RollupOutput::Named,
                 },
                 created: -7,
+            },
+            Command::SetRollup {
+                rollup: Rollup::into_series(
+                    &"cpu{host=\"a\"}".parse().unwrap(),
+                    &"cpu_avg".parse().unwrap(),
+                    RollupFunctions::AVG,
+                    60_000,
+                    Retention::FOREVER,
+                ),
+                created: 3,
             },
             Command::RemoveRollup {
                 name: "cpu:1m".into(),
@@ -611,7 +690,7 @@ mod tests {
             },
         ];
         for command in commands {
-            let bytes = command.encode();
+            let bytes = command.encode().unwrap();
             assert_eq!(Command::decode(&bytes).unwrap(), command);
             assert_eq!(command.deletes(), bytes[0] <= DELETE_MATCHING);
             // Every part counts: nothing may be missing, and nothing may follow.
@@ -625,6 +704,49 @@ mod tests {
             longer.push(0);
             assert_eq!(Command::decode(&longer).unwrap_err().code(), "CORRUPT");
         }
+    }
+
+    /// A rule between two of the longest keys that can be stored, with the most labels, fits into one record.
+    #[test]
+    fn a_rule_between_the_longest_keys_fits_into_a_record() {
+        use nova_types::{MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, STORED_LABEL_BYTES};
+
+        let longest = |metric: &str| {
+            let names: Vec<_> = (0..MAX_STORED_LABELS)
+                .map(|at| format!("n\"{at:03}"))
+                .collect();
+            let name_bytes: usize = names
+                .iter()
+                .map(|name| name.len() + STORED_LABEL_BYTES)
+                .sum();
+            let room = MAX_STORED_SERIES_BYTES - metric.len() - name_bytes;
+            let each = room / names.len();
+            let values = names.iter().enumerate().map(|(at, name)| {
+                let extra = if at == 0 { room % names.len() } else { 0 };
+                (name.as_str(), "\"".repeat(each + extra))
+            });
+            let values: Vec<_> = values.collect();
+            let labels: Vec<_> = values
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            SeriesKey::from_stored(metric, &labels).unwrap()
+        };
+        let (source, destination) = (longest("cpu"), longest("cpu_min"));
+        let command = Command::SetRollup {
+            rollup: Rollup::into_series(
+                &source,
+                &destination,
+                RollupFunctions::AVG,
+                60_000,
+                Retention::FOREVER,
+            ),
+            created: i64::MIN,
+        };
+        assert!(destination.to_string().len() > 2 * 12_000);
+        let bytes = command.encode().unwrap();
+        WalFrame::with_command(&bytes).unwrap();
+        assert_eq!(Command::decode(&bytes).unwrap(), command);
     }
 
     /// `DELETE MATCHING` of earlier builds took names of labels that aren't plain without quotes, and logged them so.
@@ -642,7 +764,28 @@ mod tests {
             end: 2,
         };
         assert_eq!(command, quoted);
-        assert_eq!(Command::decode(&quoted.encode()).unwrap(), quoted);
+        assert_eq!(Command::decode(&quoted.encode().unwrap()).unwrap(), quoted);
+    }
+
+    /// A replica of an older version stops at the first record of a kind of command that it doesn't know. A primary
+    /// refuses such replicas at once only if `NEWEST_RECORD` of the server's replication is raised with the new kind,
+    /// so this list changes only together with it.
+    #[test]
+    fn every_kind_of_command_is_known_to_replication() {
+        let known: Vec<u8> = (0..=u8::MAX)
+            .filter(|&kind| {
+                !matches!(
+                    Command::decode(&[kind]),
+                    Err(EngineError::Wal(WalError::UnsupportedRecord))
+                )
+            })
+            .collect();
+        assert_eq!(
+            known,
+            (1..=8).collect::<Vec<u8>>(),
+            "a new kind of command needs NEWEST_RECORD in crates/server/src/replication/mod.rs raised, since older \
+             replicas stop at its first record; raise it, then add the kind here"
+        );
     }
 
     #[test]

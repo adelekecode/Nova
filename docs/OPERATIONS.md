@@ -71,6 +71,12 @@ sudo rm /etc/systemd/system/nova-server.service /usr/local/bin/nova-server /usr/
 sudo systemctl daemon-reload
 ```
 
+### On Kubernetes
+
+[`deploy/kubernetes`](../deploy/kubernetes/README.md) has manifests and a small Helm chart, for one server and for a
+primary with replicas. Automatic failover is off in them. A test follows their guide on a cluster
+of one machine.
+
 ## Durability
 
 `--durability` selects when the server confirms a write. Killing the server never loses a confirmed write.
@@ -251,9 +257,9 @@ nobody can find the password with it.
 
 | Right | Allows |
 | --- | --- |
-| `read` | `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
+| `read` | `RANGE`, `QUERY`, `EXPLAIN QUERY`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
-| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, `BACKUP`, and `REPLICA` |
+| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `EXPLAIN` before one of these three, `EXPLAIN MERGE`, `ROLLUP SET`, `ROLLUP REMOVE`, `AUDIT`, `BACKUP`, and `REPLICA` |
 | `replicate` | `REPLICATE`, which only replicas send to their primary |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
@@ -273,6 +279,39 @@ In a container, Nova runs as user 65532, who needs to be able to read the file. 
 owner and permissions that its file has on the host. If that is the problem, the server stops with an error that names
 the file. If there is no such file, the error only shows the part of the path that exists, because the rest could be a
 password in the wrong place. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
+
+## Who did what
+
+[`AUDIT`](COMMANDS.md#who-did-what) shows who deleted points, changed rules, made a backup or changed the primary, and
+which logins and commands were refused. Nova keeps this in two or three places:
+
+- **In memory,** at most `audit_memory_bytes`. A quarter of it is for refusals, so that whoever guesses passwords can't
+  push out the rest.
+- **In its log,** where each entry is a line with the target `nova::audit`.
+- **In a file,** if you set `audit_file`, such as to `/var/log/nova/audit.json`. It outlives a restart.
+
+The file has one JSON object per line, for the commands and not for refusals:
+
+```json
+{"time":1766540000000,"number":8,"user":"anna","address":"10.0.0.7","command":"DELETE cpu.usage ALL","result":"OK"}
+```
+
+- **A line is on the disk before the client has its answer.** Only the client of that command waits for it. Points are
+  written and read as before.
+- **It takes a limited amount of space.** Before it would grow beyond `audit_file_bytes`, it gets `.1` at the end of its
+  name, in place of an earlier one. So keep room for twice as much, or let another program move it away earlier. Nova
+  creates a new one by itself.
+- **Commands go on if it can't be written,** or if its disk hasn't answered for 10 seconds, since deleting may be the way
+  out of a full disk. `/status` then has [a problem](guides/problems/audit-file-failed.md), and
+  `nova_failing{task="audit_file"}` is 1.
+- When the server stops, it doesn't wait for the file. The last command may then only be in the log.
+- Nova creates it so that only its own user can read it. Its directory has to exist and mustn't be the data directory. The
+  file can't be a symbolic link. Each server needs one of its own.
+- `nova-server repair --apply` and `nova-server restore` also add a line. They have no user and the number 0, and the
+  result `FAILED` if they didn't succeed.
+
+Whoever controls the machine can change the file. To protect it from them, send the log to another machine.
+[RFC 0027](rfcs/0027-previews-and-record.md) has the details.
 
 ## Encryption
 
@@ -359,13 +398,21 @@ scrape_configs:
       password_file: /etc/prometheus/nova-password
 ```
 
-`/health` and `/ready` stay open for load balancers. With `status_tls = true`, every request has to use `https://`. With
+`/health` and `/ready` stay open for load balancers. At most 64 connections to this address are open at a time. If
+another comes, Nova closes the one that has waited the longest without a complete request, so clients that send nothing
+can't keep a load balancer from its answer. With `status_tls = true`, every request has to use `https://`. With
 `status_allow_without_password = true`, no login is needed, for example if only Prometheus can reach the address.
+
+If only this machine can reach the address, `/metrics` and `/status` need no login, but requests have to use `localhost`
+or an IP address, and not another name. Otherwise, a web page could read them through the browser of somebody who works on
+this machine. **A proxy on the same machine** that passes on the name that its own clients use gets the status 403. Let it
+send `localhost` in the header `Host`, or allow any name with `status_allow_without_password = true`.
 
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
 or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
-machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
+machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric, and
+[deploy/grafana](../deploy/grafana/README.md#alerts) has these alerts as rules for Prometheus.
 
 ### Replicas and load balancers
 
@@ -433,9 +480,10 @@ APFS disks of 67 MB to 429 GB. `RESERVE` is larger than that: 5% of the disk, at
 of these then work: storing the list of files, moving points from memory to disk, removing expired or deleted files, and
 starting the server again. This can't be promised if another program takes the space before Nova does.
 
-This address has no password, so only use one that others can't reach. Both addresses need file handles, one
-for each connection. At startup, Nova raises its limit for open files to make room for `max_connections` and its own
-files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
+### Open files
+
+Each connection needs a file handle. At startup, Nova raises its limit for open files to make room for `max_connections`
+and its own files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
 the log says how many.
 
 ## Backups
@@ -546,8 +594,9 @@ is, so that a failing disk never leaves you without any backup. `nova-cli` then 
 3. Either restore an older backup, or stop the server and [repair](#repairing-damaged-segments) the database, which
    shows what is lost.
 
-If the index of a file is damaged, the database can't be opened again once the server has stopped, although it still
-works. The backup has the index intact, because the server has it in memory. **Don't stop the server before you have
+If the index of a segment is damaged, Nova uses [its copy](#repairing-damaged-segments). If that is damaged too, the points in
+the segment can't be read anymore once the server has stopped, although everything still works. `nova-cli` and `/status`
+say so. The backup has the index intact, because the server has it in memory. **Don't stop the server before you have
 checked this backup.** Then restore it.
 
 A file that the server can't read at all, not even from memory, can't be in a backup either. The backup has notes
@@ -559,6 +608,18 @@ they lack, as those of the server did. A replica that gets its copy from such a 
 of Nova refuse such a backup as one of a newer version.
 
 If a backup was damaged later, it isn't restored, and nothing is written. The message names the files. Try another one.
+If it is the only one, `nova-server restore --allow-damage` restores what is left:
+
+- A segment with damaged blocks is copied as it is. Run `nova-server repair` before you start the server: it says
+  which series and times are affected, and leaves them out.
+- A segment that can't be opened is left out. Nothing says which series it had, so queries of every series say that
+  they may lack points.
+- If `RULES` or `DESCRIPTIONS` is damaged, add `--without RULES` or `--without DESCRIPTIONS` to restore without the
+  limits in it, and without the rollups if it is `RULES`. No point is left out then because it has expired. Set the
+  limits again before the server deletes points by the default limit.
+- If `DELETIONS` is damaged, the backup is still refused, since deleted points would be visible again.
+
+It exits with 3.
 
 ### Other ways to copy a database
 
@@ -644,11 +705,12 @@ the start.
 
 **A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
 place, and the log names it. Reads that may need its points go on without them: if the copy of its index can still be
-read, only those of the series and times it holds lack something, and otherwise all reads of points on disk. Writes go
-on. Nova tries
-the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late after a restart costs
-nothing. Until then, older segments aren't merged and no points are removed from disk. `/status` shows
-`segments_unusable`, and `/metrics` has `nova_unusable_segments`. If the file is gone for good, restore it from a backup.
+read, only those of the series and times it holds lack something. Otherwise nothing says which series the segment had, so
+every answer may lack something, also of series that Nova doesn't know anymore. Answers [say so](COMMANDS.md#queries).
+Writes go on. Nova tries the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late
+after a restart costs nothing. Until then, older segments aren't merged and no points are removed from disk. `/status`
+shows `segments_unusable` and a [problem](guides/problems/segments-missing.md), and `/metrics` has
+`nova_unusable_segments`. If the file is gone for good, restore it from a backup.
 
 **A damaged block of points doesn't stop reads either.** A read that finds one reads it again at once, after asking the
 system to forget its cached copy, because the damage may have been in memory or in the cache. If it is still damaged,
@@ -782,11 +844,14 @@ the directory, or write `./~/` to use it.
 | `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts connections that aren't encrypted, or off if there is only tls_listen |
 | `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
 | `backup_dir` | not set | a path | Directory in which `BACKUP START` makes backups. It must exist, and should be on another disk than the data. Off by default |
+| `audit_memory_bytes` | `1MiB` | a whole number of at least 65536, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Memory for the record of administrative commands and refused logins that `AUDIT` shows, in bytes. The oldest entries make room for new ones |
+| `audit_file` | not set | a path | File that also gets a line for each administrative command, before its client has the answer. It can't be in the data directory. Off by default |
+| `audit_file_bytes` | `64MiB` | a whole number of at least 65536, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of the file in audit_file, in bytes. It is then renamed to end with `.1`, in place of an earlier one, and a new one begun |
 | `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. If there is a password and other machines can reach it, the last two need a user with the right to read |
 | `http_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts points and queries over HTTP, such as 127.0.0.1:7424. Off by default |
 | `http_max_body_bytes` | `4MiB` | a whole number of at least 1024, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of one HTTP request that writes points, in bytes |
 | `password_file` | not set | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
-| `users_file` | not set | a path | File with users that have passwords of their own, and each of the rights read, write, and admin only if they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there |
+| `users_file` | not set | a path | File with users that have passwords of their own, and each of the rights read, write, admin, and replicate only if they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there |
 | `allow_without_password` | `false` | true or false | Let everyone who can connect read and change all data |
 | `tls_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts encrypted connections, such as 0.0.0.0:7425. Off by default. It needs a certificate |
 | `tls_cert_file` | not set | a path | File with the certificate of this server and those that it was issued with, as PEM |
@@ -814,7 +879,7 @@ the directory, or write `./~/` to use it.
 | `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
 | `max_query_result_points` | `1000000` | a whole number of at least 1 | Maximum number of points one query can return |
-| `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a sixteenth of the memory is less |
+| `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a thirty-second of the memory is less |
 | `query_timeout_ms` | `30000` | a whole number of at least 1 | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
 | `incomplete_answers` | `answer` | answer or refuse | What a query answers if points that it needs can't be read: what there is, and what is missing (answer, the default), or the error INCOMPLETE (refuse) |
 | `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
@@ -899,8 +964,8 @@ memory. From that it chooses a level, and uses less at each one:
 | Level | Starts when | What Nova does | What clients see |
 | --- | --- | --- | --- |
 | 0 | | Uses the limits from the start | Nothing |
-| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory | A large answer can wait longer for room, and fail with `MEMORY_LIMIT` |
-| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `SERIES_MEMORY_LIMIT`, and a longer request `REQUEST_TOO_LARGE` |
+| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory, and so do [requests over HTTP](HTTP.md#memory-for-requests) | A large answer or a request over HTTP can wait longer for room, and fail with `MEMORY_LIMIT` |
+| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers and requests over HTTP get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused, except over HTTP | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `SERIES_MEMORY_LIMIT`, and a longer request `REQUEST_TOO_LARGE` |
 | 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once, if writing them fits in `max_memory_bytes`. Every 5 seconds, stops the query that holds the most memory, if it holds more than a quarter of `max_query_memory_bytes`. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
 
 Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when
@@ -957,14 +1022,16 @@ if a read of the last 10 minutes isn't answered.
 - It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
   give it back.
 
-In the test, Nova itself used about 300 MiB, while `memory_bytes` said 125 to 150 MiB. The rest is the program, its
-threads, and memory that was freed but is kept for later. So plan for about twice what `memory_bytes` says.
+In eight runs of the test, Nova itself mostly used about 230 MiB, and 390 MiB at most, while `memory_bytes` mostly said
+120 to 150 MiB. The rest is the program, its threads, queries, and memory that was freed but is kept for later. So
+[plan for twice `max_memory_bytes`](guides/capacity.md#memory), 512 MiB here.
 
 **What gets refused first**, as memory gets short, always with a code and the connection kept open:
 
-1. Large answers wait longer for room, and can get `MEMORY_LIMIT` (level 1).
+1. Large answers and requests over HTTP wait longer for room, and can get `MEMORY_LIMIT` (level 1). Over HTTP, it comes
+   with the status 503, after which Prometheus sends the same again.
 2. Queries over many points get `MEMORY_LIMIT`, writes that would create a series get `SERIES_MEMORY_LIMIT`, and
-   requests longer than 64 KiB get `REQUEST_TOO_LARGE` (level 2).
+   requests longer than 64 KiB get `REQUEST_TOO_LARGE`, except over HTTP (level 2).
 3. A query or read that needs more than a quarter of `max_query_memory_bytes`, 8 MiB with 1 GiB or about 200,000
    points of one series, gets `MEMORY_LIMIT`. One that started earlier and holds more than that is stopped with
    `MEMORY_LIMIT`, the largest every 5 seconds (level 3). Only a client that takes none of its answers for 5 seconds
@@ -975,7 +1042,8 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 
 **What to look at.** `/status` on the status address shows:
 
-- `memory_level`: 0 while memory is plentiful, up to 3.
+- `memory_level`: `no` while memory is plentiful, and what Nova does about it at the other levels. The metric
+  `nova_memory_level` has the number.
 - `memory_bytes`: what Nova counts, and `max_memory_bytes`.
 - `memory_allocator`: `jemalloc 5.4.0 (background_thread:true,dirty_decay_ms:1000,narenas:4); a thread of its own
   gives freed pages back` on Linux, and
@@ -985,7 +1053,7 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which
 limits Nova lowered and how many queries run at once, and when each level starts and ends.
 
-If `memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
+If `nova_memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
 other programs on it.
 
 ### Mistakes in settings

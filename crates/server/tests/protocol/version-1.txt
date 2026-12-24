@@ -1,0 +1,253 @@
+# Requests of version 1 of Nova's protocol, and exactly what the server answers. The programs of other people rely on this.
+#
+# Lines can be added, but none can be changed or removed. scripts/check_protocol.py compares this file with the one on
+# `main`. If a test fails because an answer changed, change the server and not this file. docs/COMPATIBILITY.md says what
+# may change within a version.
+#
+# The requests are sent in this order to a server with an empty database, which has a directory for backups. After each:
+#
+# = the whole answer. In it, <any> stands for one word that is different each time, <empty> for the empty one after a space
+#   at the end, and <more> for words that may be added there
+# ~ an answer that starts with this word, and has at least these names, each with a value: more may be added
+# ! the code of an error: the text after it is for people, and may change. Only what stays a mistake forever is here. A
+#   request that a later version could understand, such as one with a new function, isn't, or it could never be added
+
+# Checking the connection.
+> PING
+= PONG
+> ping
+= PONG
+> HELLO
+~ HELLO server version protocol protocols features
+> HELLO 1
+~ HELLO server version protocol protocols features
+> HELLO 0
+! PROTOCOL_VERSION
+> HELLO one
+! PROTOCOL_VERSION
+> INFO
+~ INFO version git rustc profile durability retention retention_rules metrics series memory_bytes segments points
+> AUTH secret
+! NO_PASSWORD_SET
+> AUTH ann secret
+! NO_PASSWORD_SET
+> AUTH
+! WRONG_ARITY
+
+# Mistakes. The connection stays open.
+> NOPE
+! UNKNOWN_COMMAND
+> WRITE cpu
+! WRONG_ARITY
+> WRITE cpu x 1
+! INVALID_NUMBER
+> WRITE cpu 1 x
+! INVALID_NUMBER
+> WRITE cpu} 1 1
+! INVALID_METRIC
+> WRITE cpu{host="a 1 1
+! INVALID_LABELS
+> RANGE cpu 9 1
+! INVALID_RANGE
+> RANGE
+! WRONG_ARITY
+
+# Writing, and reading one series.
+> WRITE cpu 1000 0.5
+= OK
+> WRITE cpu -5 2
+= OK
+> WRITE cpu 3000 -1e300
+= OK
+> WRITE cpu 2000 3
+= OK
+> WRITE cpu 2000 4
+= OK
+> RANGE cpu 0 2000
+= POINTS 2 1000 0.5;2000 4
+> RANGE cpu -10 9000
+= POINTS 4 -5 2;1000 0.5;2000 4;3000 -1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+> RANGE cpu 5000 9000
+= POINTS 0 <empty>
+> RANGE nothing 0 9000
+= POINTS 0 <empty>
+> BATCH mem{host="a",room="hall"} 1000 1 mem{room="hall",host="b"} 1000 3 mem{host="c"} 1000 10
+= OK
+> BATCH mem{host="a",room="hall"} 61000 2 mem{host="b",room="hall"} 61000 5
+= OK
+> BATCH mem{host="d"} 1000 1 mem{host="d"} 2000 x
+! INVALID_NUMBER
+> BATCH
+! WRONG_ARITY
+> RANGE mem{room="hall",host="a"} 0 99000
+= POINTS 2 1000 1;61000 2
+> RANGE mem{host="d"} 0 99000
+= POINTS 0 <empty>
+> RANGE mem 0 99000
+= POINTS 0 <empty>
+> WRITE disk{path="C:\\ \"x\" y"} 1 1
+= OK
+
+# Queries.
+> QUERY cpu 0 2000
+= SERIES 1 cpu 2 1000 0.5 2000 4
+> QUERY nothing 0 2000
+= SERIES 0
+> QUERY mem 0 99000
+= SERIES 3 mem{host="a",room="hall"} 2 1000 1 61000 2 mem{host="b",room="hall"} 2 1000 3 61000 5 mem{host="c"} 1 1000 10
+> QUERY mem{room="hall"} 0 99000 LAST 1
+= SERIES 2 mem{host="a",room="hall"} 1 61000 2 mem{host="b",room="hall"} 1 61000 5
+> QUERY mem{host!="a",room} 0 99000 FIRST 1
+= SERIES 1 mem{host="b",room="hall"} 1 1000 3
+> QUERY mem{!room} 0 99000
+= SERIES 1 mem{host="c"} 1 1000 10
+> QUERY mem{host=~"a|c"} 0 99000 MAX
+= SERIES 2 mem{host="a",room="hall"} 1 0 2 mem{host="c"} 1 0 10
+> QUERY mem{host!~"a|c"} 0 99000 MIN
+= SERIES 1 mem{host="b",room="hall"} 1 0 3
+> QUERY mem 0 99000 SUM BY room
+= SERIES 2 mem 1 0 10 mem{room="hall"} 1 0 11
+> QUERY mem 0 99000 COUNT COMBINED
+= SERIES 1 mem 1 0 5
+> QUERY mem 0 99000 AVG EVERY 60000 BY room
+= SERIES 2 mem 1 0 10 mem{room="hall"} 2 0 2 60000 3.5
+> QUERY mem{host="a"} 0 99000 RATE
+= SERIES 1 mem{host="a",room="hall"} 1 0 0.016666666666666666
+> QUERY disk 0 99000
+= SERIES 1 disk{path="C:\\ \"x\" y"} 1 1 1
+> QUERY mem 9 1
+! INVALID_RANGE
+> QUERY mem{host=} 0 9
+! INVALID_MATCHER
+> QUERY mem{host=~"("} 0 9
+! INVALID_REGEX
+> QUERY mem 0 9 NOPE
+! INVALID_OPERATION
+> QUERY mem 0 9 LAST 0
+! INVALID_LAST
+> QUERY mem 0 9 MAX EVERY 0
+! INVALID_BUCKET
+> EXPLAIN QUERY mem 0 99000 MAX
+~ EXPLAIN series_considered chunks_read chunks_pruned chunks_from_statistics chunks_lost points_scanned points_returned peak_memory_bytes duration_us
+
+# Lists, and what uses memory.
+> LIST METRICS
+= LIST 3 END cpu disk mem
+> LIST METRICS LIMIT 2
+= LIST 2 MORE cpu disk
+> LIST METRICS AFTER disk LIMIT 1
+= LIST 1 END mem
+> LIST METRICS AFTER zebra
+= LIST 0 END
+> LIST LABELS
+= LIST 3 END host path room
+> LIST LABELS mem{host="c"}
+= LIST 1 END host
+> LIST VALUES host
+= LIST 3 END a b c
+> LIST VALUES path
+= LIST 1 END "C:\\ \"x\" y"
+> LIST VALUES host mem{room="hall"}
+= LIST 2 END a b
+> LIST SERIES mem{room="hall"}
+= LIST 2 END mem{host="a",room="hall"} mem{host="b",room="hall"}
+> LIST
+! WRONG_ARITY
+> TOP METRICS LIMIT 1
+= TOP 1 mem 3
+> TOP LABELS LIMIT 1
+= TOP 1 host 3 3
+> TOP VALUES room
+= TOP 1 hall 2
+> MEMORY
+~ MEMORY series total_bytes index_bytes point_bytes segment_index_bytes description_bytes
+> MEMORY mem{room="hall"}
+~ MEMORY series total_bytes index_bytes point_bytes segment_index_bytes description_bytes
+
+# How long points are kept.
+> RETENTION
+= RETENTION forever 0
+> RETENTION SET logs 30d
+= OK
+> RETENTION SET logs{env="test"} 12h
+= OK
+> RETENTION SET bills forever
+= OK
+> RETENTION
+= RETENTION forever 3 bills forever logs 30d logs{env="test"} 12h
+> RETENTION REMOVE bills
+= OK
+> RETENTION REMOVE bills
+! UNKNOWN_RULE
+> RETENTION SET logs
+! WRONG_ARITY
+> RETENTION SET logs soon
+! INVALID_RETENTION
+
+# Rollups.
+> ROLLUP
+= ROLLUPS 0
+> ROLLUP SET mem EVERY 1m OF MAX,COUNT KEEP 1y
+= OK
+> ROLLUP SET temperature EVERY 1h AS hourly
+= OK
+> ROLLUP
+= ROLLUPS 2 mem:1m mem 1m MAX,COUNT 365d - - 0 hourly temperature 1h MIN,MAX,SUM,COUNT forever <any> - 0
+> QUERY mem:1m 0 99000 MAX EVERY 60000 BY room
+= SERIES 2 mem:1m 1 0 10 mem:1m{room="hall"} 2 0 3 60000 5
+> QUERY mem:1m{host="a"} 0 99000 COUNT
+= SERIES 1 mem:1m{host="a",room="hall"} 1 0 2
+> ROLLUP SET cpu EVERY 1h AS hourly
+! ROLLUP_EXISTS
+> ROLLUP SET mem EVERY 0s
+! INVALID_ROLLUP
+> ROLLUP REMOVE hourly
+= OK
+> ROLLUP REMOVE hourly
+! UNKNOWN_ROLLUP
+> WRITE mem:1m:max{host="a"} 1 1
+! ROLLUP_OUTPUT
+
+# Deleting.
+> DELETE cpu 1000 2000
+= OK
+> RANGE cpu -10 9000
+= POINTS 2 -5 2;3000 -1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+> DELETE cpu ALL
+= OK
+> RANGE cpu -10 9000
+= POINTS 0 <empty>
+> DELETE cpu ALL
+= OK
+> DELETE cpu
+! WRONG_ARITY
+> DELETE MATCHING disk{path} ALL
+= OK
+> QUERY disk 0 99000
+= SERIES 0
+
+# Backups.
+> BACKUP STATUS
+~ BACKUPS running last newest
+> BACKUP START first
+= BACKUP first <any> <any> 0 0 <more>
+> BACKUP START first
+! BACKUP_EXISTS
+> BACKUP START ../first
+! INVALID_INPUT
+> BACKUP STATUS
+~ BACKUPS running last last_ended last_took_ms last_result last_unusable_segments newest newest_time newest_points newest_bytes newest_damaged_blocks
+
+# Names of labels with any text, which are in quotes unless they only have letters, digits, _ and dots.
+> WRITE web{"http route"="/a b",service.name="shop"} 1 2
+= OK
+> RANGE web{service.name="shop","http route"="/a b"} 0 9
+= POINTS 1 1 2
+> QUERY web{"http route"=~"/a.*"} 0 9 MAX BY "http route"
+= SERIES 1 web{"http route"="/a b"} 1 0 2
+> LIST LABELS web
+= LIST 2 END "http route" service.name
+
+# Replication, which is off here.
+> REPLICA PROMOTE
+! REPLICATION_OFF

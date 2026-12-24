@@ -53,6 +53,20 @@ pub enum QueryError {
     /// The query was cancelled.
     #[error("query was cancelled")]
     Cancelled,
+    /// A query by the name of a rollup asks for something that can't be calculated from what the rollup keeps.
+    #[error("{0}")]
+    NotInRollup(String),
+    /// The buckets of a query by the name of a rollup don't consist of whole periods.
+    #[error(
+        "EVERY must be a multiple of {width} milliseconds, the length of the periods of `{name}`, such as {width} or {}",
+        width.saturating_mul(60)
+    )]
+    RollupBucket {
+        /// The name of the rollup.
+        name: String,
+        /// The length of its periods in milliseconds.
+        width: i64,
+    },
 }
 
 impl QueryError {
@@ -64,7 +78,7 @@ impl QueryError {
         match self {
             Self::InvalidRange => "INVALID_RANGE",
             Self::InvalidLast => "INVALID_LAST",
-            Self::InvalidBucket => "INVALID_BUCKET",
+            Self::InvalidBucket | Self::RollupBucket { .. } => "INVALID_BUCKET",
             Self::InvalidMatcher(_) => "INVALID_MATCHER",
             Self::InvalidGrouping(_) => "INVALID_GROUPING",
             Self::Source(error) => error.code(),
@@ -76,6 +90,7 @@ impl QueryError {
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
             Self::DeadlineExceeded(_) => "DEADLINE_EXCEEDED",
             Self::Cancelled => "CANCELLED",
+            Self::NotInRollup(_) => "NOT_IN_ROLLUP",
         }
     }
 }
