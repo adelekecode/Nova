@@ -845,7 +845,7 @@ fn redis_questions() -> Vec<Vec<String>> {
         &["TS.RANGE", CPU_A, t0, hour, "AGGREGATION", "avg", "60000"],
         &["TS.MRANGE", t0, hour, "WITHLABELS", "FILTER", "host=a"],
         &["TS.RANGE", WIND_AVG, start, end],
-        &["TS.QUERYINDEX", "site=roof"],
+        &["TS.MGET", "WITHLABELS", "FILTER", "site=roof"],
     ];
     questions
         .iter()

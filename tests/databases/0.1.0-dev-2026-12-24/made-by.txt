@@ -1,3 +1,0 @@
-version=0.1.0
-git=dcbae4f7
-profile=debug
