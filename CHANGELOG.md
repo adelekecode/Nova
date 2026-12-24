@@ -435,6 +435,12 @@ Nova has not had a release yet.
   primary could hand over to it, and a loss of power before their points were in a segment took them from the new
   primary. A replica now starts a new log after such a failure, and confirms the changes only once their points are in
   a segment.
+- **Rollups and rules count old points at once.** If another series had newer points, the periods of points that came
+  after them were missing from the destination of `TS.CREATERULE` and from queries by the name of a rollup, until the
+  next round. Afterwards, `TS.RANGE` could also show the period that hadn't ended without `LATEST`. Now the periods that
+  got points since the last round are calculated from the points, also when a point comes late, and only the points of
+  the source decide which period has ended, as in Redis. A replica still has old points in a rollup only once the
+  primary has sent the values.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
