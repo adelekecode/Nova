@@ -16,11 +16,14 @@ use crate::{
     client::Server,
     dataset::{Dataset, Generator, Order, Written},
     raw::{Command, Connection, MRANGE_LABEL, MRANGE_SERIES, RANGE_POINTS},
-    report::{LongestWaits, Measurement, ScenarioResult},
+    report::{Flood, LongestWaits, Measurement, ScenarioResult},
 };
 
 /// Timers are only accurate to a millisecond and fire late, so they are set this much early.
 const TIMER_LEAD: Duration = Duration::from_millis(1);
+
+/// New series in each request of a client that floods the server with them.
+const FLOOD_BATCH: usize = 50;
 
 /// What is sent, and when. Results are only comparable if these settings are equal.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -75,6 +78,8 @@ impl Default for Workload {
 pub struct Scenario {
     pub clients: usize,
     pub batch_size: usize,
+    /// Clients that create new series as fast as they can while the others write.
+    pub flooders: usize,
     pub warmup: Duration,
     pub duration: Duration,
     pub workload: Workload,
@@ -158,6 +163,11 @@ pub async fn run(
         .collect();
     let senders = open(shards, scenario.workload, &mut generators).await?;
     let read_clients = connect(shards, scenario.workload.readers).await?;
+    let flood_clients = connect(shards, scenario.flooders).await?;
+    // Series that no earlier run created, also on a server that was already running.
+    let run = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
 
     let start = Instant::now();
     let measured_from = SystemTime::now() + scenario.warmup;
@@ -185,6 +195,10 @@ pub async fn run(
         }
     }
     drop(latest);
+    let mut floods = JoinSet::new();
+    for (number, client) in flood_clients.into_iter().enumerate() {
+        floods.spawn(flood(client, format!("{run}-{number}"), window));
+    }
     let mut reads = JoinSet::new();
     for client in read_clients {
         let span = dataset.read_span();
@@ -205,6 +219,19 @@ pub async fn run(
         total.points += client.points;
         total.unsent += client.unsent;
     }
+    let mut total_flood = Flooding::default();
+    while let Some(client) = floods.join_next().await {
+        let client = client??;
+        total_flood.created += client.created;
+        total_flood.acknowledged_points += client.acknowledged_points;
+        for (code, count) in client.refused {
+            *total_flood.refused.entry(code).or_default() += count;
+        }
+        total_flood.first_refusal = match (total_flood.first_refusal, client.first_refusal) {
+            (Some(first), Some(other)) => Some(first.min(other)),
+            (first, other) => first.or(other),
+        };
+    }
     let mut total_reads = Reads::default();
     while let Some(client) = reads.join_next().await {
         let client = client??;
@@ -212,9 +239,21 @@ pub async fn run(
         total_reads.points += client.points;
     }
 
+    let seconds = scenario.duration.as_secs_f64();
+    let flood = (scenario.flooders > 0).then(|| Flood {
+        created_series: total_flood.created,
+        series_per_second: f64::from(u32::try_from(total_flood.created).unwrap_or(u32::MAX))
+            / seconds,
+        refused: total_flood.refused,
+        first_refusal_s: total_flood
+            .first_refusal
+            .map(|first| first.saturating_duration_since(window.from).as_secs_f64()),
+    });
     let result = ScenarioResult {
         clients: scenario.clients,
         batch_size: scenario.batch_size,
+        flooders: scenario.flooders,
+        flood,
         writes: Measurement::new(
             scenario.duration,
             total.measured,
@@ -243,7 +282,7 @@ pub async fn run(
     };
     let totals = Totals {
         requests: total.acknowledged,
-        points: total.points,
+        points: total.points + total_flood.acknowledged_points,
     };
     Ok((result, totals))
 }
@@ -561,6 +600,56 @@ async fn write(
         result.unsent += 1;
     }
     Ok(result)
+}
+
+/// What one client that floods the server with new series observed.
+#[derive(Default)]
+struct Flooding {
+    /// Series created in the measured part of the run.
+    created: usize,
+    /// Points that the server holds because of this client, including the warm-up.
+    acknowledged_points: usize,
+    /// Requests refused in the measured part, by their code.
+    refused: std::collections::BTreeMap<String, usize>,
+    /// When a request was first refused in the measured part.
+    first_refusal: Option<Instant>,
+}
+
+/// Creates new series, as many in each request as fit easily, as fast as the server answers, until the window ends.
+/// A refusal doesn't end it: the client tries again with other new series, as a client that floods a server would.
+async fn flood(client: Client, run: String, window: Window) -> anyhow::Result<Flooding> {
+    let mut result = Flooding::default();
+    let mut next = 0_u64;
+    loop {
+        let mut batch = client.batch();
+        for _ in 0..FLOOD_BATCH {
+            let key: SeriesKey =
+                format!(r#"nova_bench.flood{{run="{run}",series="{next}"}}"#).parse()?;
+            next += 1;
+            batch.add(&key, Point::new(1_700_000_000_000, 1.0))?;
+        }
+        let response = client.write_batch(&batch).await;
+        let received = Instant::now();
+        let measured = window.contains(received);
+        match response {
+            Ok(()) => {
+                result.acknowledged_points += FLOOD_BATCH;
+                if measured {
+                    result.created += FLOOD_BATCH;
+                }
+            }
+            Err(nova_client::Error::Refused { code, .. }) => {
+                if measured {
+                    *result.refused.entry(code).or_default() += 1;
+                    result.first_refusal.get_or_insert(received);
+                }
+            }
+            Err(error) => return Err(error).context("a write of new series failed"),
+        }
+        if received >= window.until {
+            return Ok(result);
+        }
+    }
 }
 
 /// Returns when a request is due, counted from the start of the run. Requests are numbered from

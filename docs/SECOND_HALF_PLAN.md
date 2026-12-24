@@ -374,8 +374,8 @@ segments and logs tells which is which.
 ### N-20: See and limit what is stored
 
 **Built, except for the benchmark.** [RFC 0011](rfcs/0011-listing-names.md) describes the lists, with measurements for
-1,000,000 series. One address can create 100,000 series at once, and then 1,000 per second
-(`max_new_series_per_second`). Long names count more than once, and some memory is kept for points. **Missing** is the
+1,000,000 series. Nova doesn't limit how fast series are created, only how many there are (`max_series`) and the
+memory that they take, of which some is always kept for points. **Missing** is the
 benchmark that shows how writes to existing series go on meanwhile.
 
 **Goal:** A user can find out which metrics and labels exist and what uses memory, and one client can't fill the

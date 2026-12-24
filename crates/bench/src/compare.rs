@@ -91,11 +91,17 @@ fn changes(baseline: &Report, candidate: &Report, threshold: f64) -> anyhow::Res
 
     let mut changes = Vec::new();
     for before in &baseline.results {
-        let name = format!("{} clients, batch {}", before.clients, before.batch_size);
+        let mut name = format!("{} clients, batch {}", before.clients, before.batch_size);
+        if before.flooders > 0 {
+            name += &format!(", {} flooding", before.flooders);
+        }
         let after = candidate
             .results
             .iter()
-            .find(|after| (after.clients, after.batch_size) == (before.clients, before.batch_size))
+            .find(|after| {
+                (after.clients, after.batch_size, after.flooders)
+                    == (before.clients, before.batch_size, before.flooders)
+            })
             .with_context(|| format!("the candidate has no result for {name}"))?;
         add_changes(
             &mut changes,
