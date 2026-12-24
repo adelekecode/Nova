@@ -166,7 +166,7 @@ impl State {
         turns
             .map(|((kept, fates), turn)| {
                 let (mut kept, mut fates) = (kept.clone(), fates.clone());
-                if turn / Unsynced::ALL.len() % 2 == 0 {
+                if (turn / Unsynced::ALL.len()).is_multiple_of(2) {
                     kept.extend(&unimportant);
                 }
                 for file in self.unsynced(true) {
