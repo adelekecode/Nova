@@ -12,8 +12,9 @@ use std::{
 
 use nova_storage::{
     Backup, BackupEntry, BackupFault, BackupFile, CheckedBackup, FaultReason, Gap, GapFault,
-    RestoreWriter, Segment as DiskSegment, StorageError, StoredRules, Wal, WalError, check_backup,
-    disk_space, load_gaps, load_rules, store_gaps, store_no_descriptions, store_rules, sync,
+    RestoreWriter, Segment as DiskSegment, SegmentTimes, StorageError, StoredRules, Wal, WalError,
+    backup_times, check_backup, disk_space, load_gaps, load_rules, store_gaps,
+    store_no_descriptions, store_rules, sync,
 };
 use nova_types::{Retention, Selector, SeriesKey};
 
@@ -316,16 +317,16 @@ fn sort_segments(backup: &Path, segments: &[u64]) -> (Vec<u64>, Vec<u64>, Vec<(P
 }
 
 /// Returns the note of a segment of a backup that can't be opened. A backup has no copy of its index, so nothing says
-/// which series it had, or when their points were.
-const fn left_out_note(segment: u64, noticed_ms: i64) -> Gap {
+/// which series it had. When their points were is known if the backup has the times of its segments.
+fn left_out_note(segment: u64, times: Option<SegmentTimes>, noticed_ms: i64) -> Gap {
     Gap {
         segment,
         block: None,
         fault: GapFault::Unusable,
         series: None,
-        start: i64::MIN,
-        end: i64::MAX,
-        points: u64::MAX,
+        start: times.map_or(i64::MIN, |times| times.first),
+        end: times.map_or(i64::MAX, |times| times.last),
+        points: times.map_or(u64::MAX, |times| times.points),
         noticed_ms,
         summary: None,
     }
@@ -478,7 +479,8 @@ impl<'a> Restore<'a> {
             }
         }
         if !unusable.is_empty() {
-            notes.extend(unusable.iter().map(|&number| left_out_note(number, now)));
+            let note = |&number| left_out_note(number, backup_times(backup, number), now);
+            notes.extend(unusable.iter().map(note));
             store_gaps(directory, generation.saturating_add(1), &notes)?;
         }
         if without(LimitFile::Rules) {

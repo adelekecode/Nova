@@ -2110,8 +2110,8 @@ pub mod tests {
         assert!(active == 0 || nova_storage::Wal::is_moved(logs::path(directory, 0)).unwrap());
         let segments = engine.shared.read_memory().disk();
         let files = list_files(&directory.join("segments")).unwrap();
-        // Each segment with the copy of its index, and both copies of the manifest.
-        assert_eq!(files.len(), 2 * segments.len() + 2, "{files:?}");
+        // Each segment with the copy of its index, both copies of the manifest, and the times of the segments.
+        assert_eq!(files.len(), 2 * segments.len() + 3, "{files:?}");
         assert_keys_are_shared(engine);
     }
 
@@ -3065,27 +3065,35 @@ pub mod tests {
             result.unwrap().incomplete
         };
 
-        // Without the copy of its index, it could have points of any series.
+        // Without the copy of its index, it could have points of any series, and without the times of all segments, at
+        // any time.
         fs::rename(&first, elsewhere(&first)).unwrap();
         fs::rename(&copy, elsewhere(&copy)).unwrap();
-        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
-        assert_eq!(
-            (
-                engine.status().unusable_segments,
-                engine.disk_segment_count()
-            ),
-            (1, 1)
-        );
-        for index in 0..SERIES.len() {
-            let [missing] = &incomplete(&engine, index, i64::MIN, i64::MAX)[..] else {
-                panic!("{index}");
-            };
+        let span = held.span().unwrap();
+        for ((start, end), points) in [(span, Some(held.points())), ((i64::MIN, i64::MAX), None)] {
+            if start == i64::MIN {
+                fs::remove_file(directory.path().join("segments/TIMES")).unwrap();
+            }
+            let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
             assert_eq!(
-                (missing.range.start(), missing.range.end(), missing.points),
-                (i64::MIN, i64::MAX, None)
+                (
+                    engine.status().unusable_segments,
+                    engine.disk_segment_count()
+                ),
+                (1, 1)
             );
+            for index in 0..SERIES.len() {
+                let [missing] = &incomplete(&engine, index, i64::MIN, i64::MAX)[..] else {
+                    panic!("{index}");
+                };
+                assert_eq!(
+                    (missing.range.start(), missing.range.end(), missing.points),
+                    (start, end, points)
+                );
+            }
+            let after = incomplete(&engine, 0, span.1 + 1, i64::MAX);
+            assert_eq!(after.is_empty(), start == span.0);
         }
-        drop(engine);
 
         // With it, only answers that need what it has say that they lack it.
         fs::rename(elsewhere(&copy), &copy).unwrap();

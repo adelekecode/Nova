@@ -98,6 +98,11 @@ Nova has not had a release yet.
 - **The server starts even if a segment is missing or can't be read.** Reads that may need its points go on without
   them, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
   `/metrics` has `nova_unusable_segments`.
+- **If a segment and the copy of its index are both lost, only answers about its time say that they lack points,** and
+  no longer all answers. Nova keeps the first and last timestamp of each segment in a small new file, `TIMES`. Notes in
+  backups have these times too, so they end once the points would have expired.
+- **What an interrupted backup left is removed again** if it already had notes about missing points or a note of the
+  version that it needs. Such a directory stayed until someone removed it.
 - **Segments are merged while one can't be read,** those from before it and those from after it. Until now, the older
   ones stayed as they were until it could be read again.
 - **A damaged block no longer fails reads.** Nova reads it again at once, without the system's cached copy, and if it

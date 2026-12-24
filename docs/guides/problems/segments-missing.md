@@ -10,7 +10,8 @@ disk isn't there, or it is damaged. Nova works without it and tries again after 
 every hour.
 
 The second sentence is only there if the copy of the index can't be read either. Then Nova doesn't know which series the
-segment had, and a series that only it has isn't found anywhere, such as in `LIST`.
+segment had, and a series that only it has isn't found anywhere, such as in `LIST`. It usually still
+knows when the points were, and only answers about that time lack something then.
 
 ## Is data at risk?
 

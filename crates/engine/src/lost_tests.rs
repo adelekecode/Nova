@@ -49,6 +49,11 @@ fn create(setup: &Setup) -> (TempDir, PathBuf) {
     (directory, segment.path().to_owned())
 }
 
+/// Removes the file with the times of all segments, which databases of earlier builds don't have.
+fn forget_times(directory: &Path) {
+    fs::remove_file(directory.join("segments/TIMES")).unwrap();
+}
+
 /// Cuts off the end of a file, where the index of a segment is.
 fn cut_short(path: &PathBuf) {
     let contents = fs::read(path).unwrap();
@@ -127,8 +132,9 @@ fn missing(series: &str, (start, end): (i64, i64)) -> Vec<Lacked> {
     vec![(series.to_owned(), start, end, None)]
 }
 
-/// Neither the segment nor the copy of its index can be read at the start, whether they are damaged or gone. Nothing
-/// knows of `mem` then, and every way to ask for it says that something may be missing.
+/// Neither the segment nor the copy of its index can be read at the start, whether they are damaged or gone, and nothing
+/// says when its points were. Nothing knows of `mem` then, and every way to ask for it says that something may be
+/// missing.
 #[test]
 fn answers_lack_series_that_nobody_knows() {
     let series = r#"mem{host="a"}"#;
@@ -144,6 +150,7 @@ fn answers_lack_series_that_nobody_knows() {
             }
             (path, contents)
         });
+        forget_times(directory.path());
         let engine = setup.open(directory.path());
         let status = engine.status();
         let segments = (status.unusable_segments, status.missing_segments);
@@ -215,6 +222,47 @@ fn answers_lack_series_that_nobody_knows() {
     }
 }
 
+/// Nobody knows which series the segment had, but the file with the times of all segments says when its points were. Then
+/// only reads of that time say that something may be missing, also in a backup of the database.
+#[test]
+fn only_reads_of_the_time_of_a_segment_lack_something() {
+    let series = r#"mem{host="a"}"#;
+    let setup = setup();
+    let (directory, path) = create(&setup);
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(path.with_extension("index")).unwrap();
+    let engine = setup.open(directory.path());
+    let places = tempdir().unwrap();
+    let backup = engine.back_up(places.path(), None).unwrap();
+    let restored = places.path().join("restored");
+    let options = RestoreOptions {
+        keep_expired: true,
+        disk: DiskLimits {
+            warn_free_bytes: Some(0),
+            min_free_bytes: Some(0),
+        },
+        allow_damage: None,
+    };
+    restore(&backup.path, &restored, options).unwrap();
+    for engine in [engine, setup.open(&restored)] {
+        assert!(!engine.has_series(&key(series)));
+        for (metric, name) in [("mem", series), ("cpu", "cpu")] {
+            let within = |name: &str, start, end| vec![(name.to_owned(), start, end, Some(4))];
+            assert_eq!(lacked(&engine, metric, ALL), within(metric, 10, 13));
+            assert_eq!(range_lacks(&engine, name, (12, 90)), within(name, 12, 13));
+            for range in [(0, 9), (14, 90)] {
+                assert_eq!(lacked(&engine, metric, range), []);
+                assert_eq!(range_lacks(&engine, name, range), []);
+            }
+        }
+        assert!(engine.lacks_series(times((0, 10))));
+        assert!(!engine.lacks_series(times((14, 90))));
+        // It can't have had a later point than this one.
+        assert_eq!(latest_lacks(&engine, "cpu"), []);
+        assert_ne!(latest_lacks(&engine, series), []);
+    }
+}
+
 /// With the copy of the index, only what the segment had is missing, and it has its names.
 #[test]
 fn answers_name_the_series_of_a_segment_with_a_copy_of_its_index() {
@@ -262,6 +310,7 @@ fn expired_points_of_unknown_series_are_not_missing() {
     let (directory, path) = create(&setup);
     fs::remove_file(&path).unwrap();
     fs::remove_file(path.with_extension("index")).unwrap();
+    forget_times(directory.path());
     let engine = setup.open(directory.path());
     engine
         .set_retention(key_selector("mem"), "1d".parse().unwrap())
@@ -289,6 +338,7 @@ fn a_restored_database_knows_the_series_that_it_lacks() {
         fs::remove_file(&path).unwrap();
         if !has_copy {
             fs::remove_file(path.with_extension("index")).unwrap();
+            forget_times(directory.path());
         }
         let engine = setup.open(directory.path());
         let places = tempdir().unwrap();
@@ -393,6 +443,7 @@ fn the_destination_of_a_rule_lacks_what_its_source_does() {
     assert!(!lacks(&setup.open(directory.path())));
     fs::remove_file(&path).unwrap();
     fs::remove_file(path.with_extension("index")).unwrap();
+    forget_times(directory.path());
     assert!(lacks(&setup.open(directory.path())));
 }
 

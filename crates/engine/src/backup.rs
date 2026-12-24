@@ -772,8 +772,8 @@ fn on_backup_disk(error: StorageError) -> EngineError {
 }
 
 /// Returns notes about the points of a segment that can't be read: one for each of its series if the copy of its index
-/// says what they are, or else one for the whole segment. Nothing else that can be read says when its points were, so
-/// that note is for all time, as the server says while it has the segment.
+/// says what they are, or else one for the whole segment. That one is for all time if nothing says when its points were,
+/// as the server says while it has the segment.
 fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
     let note = |series, start, end, points| Gap {
         segment: segment.number,
@@ -787,7 +787,12 @@ fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
         summary: None,
     };
     let Some(index) = &segment.index else {
-        return vec![note(None, i64::MIN, i64::MAX, u64::MAX)];
+        let (start, end, points) = segment
+            .times
+            .map_or((i64::MIN, i64::MAX, u64::MAX), |times| {
+                (times.first, times.last, times.points)
+            });
+        return vec![note(None, start, end, points)];
     };
     let series = index.series().filter_map(|series| {
         let (mut start, mut end, mut points) = (i64::MAX, i64::MIN, 0_u64);

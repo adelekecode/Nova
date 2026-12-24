@@ -10,7 +10,7 @@ use std::{
 
 use nova_index::{IndexLimits, SeriesIndex};
 use nova_query::{Incomplete, TimeRange};
-use nova_storage::{Gap, Segment as DiskSegment, SegmentStore, WalRecord};
+use nova_storage::{Gap, Segment as DiskSegment, SegmentStore, SegmentTimes, WalRecord};
 use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
@@ -178,13 +178,16 @@ pub struct Unusable {
     number: u64,
     /// The copy of its index, if that can be read.
     index: Option<Arc<DiskSegment>>,
+    /// When its points are and how many it has, if that is known.
+    times: Option<SegmentTimes>,
     /// Whether its file was deleted on purpose, since all of its points have expired.
     is_released: bool,
 }
 
 impl Unusable {
     /// Returns the time in which it may have points of a series within a range, and how many at most, if that is
-    /// known. Without the copy of its index, that is the whole range.
+    /// known. Without the copy of its index, that is the part of the range in which it has points of any series, or all
+    /// of it if that isn't known either.
     pub fn missing(
         &self,
         key: &SeriesKey,
@@ -192,7 +195,11 @@ impl Unusable {
         end: i64,
     ) -> Option<((i64, i64), Option<u64>)> {
         let Some(index) = &self.index else {
-            return Some(((start, end), None));
+            let Some(times) = self.times else {
+                return Some(((start, end), None));
+            };
+            let (start, end) = (times.first.max(start), times.last.min(end));
+            return (start <= end).then_some(((start, end), Some(times.points)));
         };
         let blocks = index.get(key)?.blocks(start, end);
         let (mut first, mut last, mut points) = (i64::MAX, i64::MIN, 0_u64);
@@ -280,10 +287,20 @@ impl Lost {
     /// Returns the times within a range in which there may be points of series that aren't in the index, because
     /// nothing says which ones they are, and how many at most, if that is known.
     pub fn of_unknown_series(&self, start: i64, end: i64) -> Vec<((i64, i64), Option<u64>)> {
-        if self.unusable.iter().any(|segment| segment.index.is_none()) {
+        let unlisted = self.unusable.iter();
+        let unlisted = unlisted.filter(|segment| segment.index.is_none());
+        let ranges = unlisted.map(|segment| {
+            let times = segment.times?;
+            Some((times.first, times.last, Some(times.points)))
+        });
+        let Some(mut ranges) = ranges.collect::<Option<Vec<_>>>() else {
             return vec![((start, end), None)];
+        };
+        if ranges.is_empty() {
+            return self.left_out.every.within(start, end).collect();
         }
-        self.left_out.every.within(start, end).collect()
+        ranges.extend_from_slice(&self.left_out.every.0);
+        TimeRanges::new(ranges).within(start, end).collect()
     }
 }
 
@@ -383,6 +400,7 @@ impl Memory {
         let unusable = store.unusable().iter().map(|segment| Unusable {
             number: segment.number,
             index: segment.index.clone(),
+            times: segment.times,
             is_released: segment.is_released,
         });
         self.lost.unusable = Arc::new(unusable.collect());
