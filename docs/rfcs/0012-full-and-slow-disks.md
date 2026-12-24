@@ -390,10 +390,11 @@ one without the other. Log N counts: its own position and its changes say where 
 position has to be the same, or it is damage. If it is removed, its position goes with it, and nothing after it reached
 a replica.
 
-**Earlier versions.** The mark is a kind of frame that they don't know. In the middle of a log, they take it for
-damage: they would keep log N+1 after a torn log N and call it a damaged log. So before the first mark, `NEEDS` names
-the version that writes it, as [RFC 0023](0023-upgrades.md) requires, and earlier versions refuse to open the database.
-Replicas don't get the mark, which isn't a change.
+**Earlier versions.** The mark is a kind of mark that they don't know. They don't take it for damage: they stop with
+"the log has records from a newer version of Nova", and change nothing. A start of the version before the mark would
+also not know to remove log N+1 after a torn log N. Once a version with the mark is released, `NEEDS` names it before the
+first mark, as [RFC 0023](0023-upgrades.md) requires, so that earlier versions refuse to open the database with a clear
+message. No version has been released yet, so nothing needs that now. Replicas don't get the mark, which isn't a change.
 
 **A full disk.** Log N+1 is created ahead with the reserve, as a new log is today, so a full disk never stops a
 switch. There is at most one log ahead: the switch to log N+2 waits for the mark in log N+1. If log N takes minutes to
