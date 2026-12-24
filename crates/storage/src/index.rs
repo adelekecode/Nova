@@ -5,6 +5,7 @@ use std::{ops::Range, sync::Arc};
 
 use nova_types::{
     Bounds, LabelSet, MetricName, STALE_MARKER, SeriesKey, Sum, TimeRun, ValueRun, is_stale_marker,
+    is_strictly_ascending,
 };
 
 use crate::format::{ByteReader, HEADER_BYTES};
@@ -46,7 +47,7 @@ impl BlockStats {
     fn without_sum(timestamps: &[i64], values: &[f64]) -> Option<Self> {
         if timestamps.len() > MAX_BLOCK_POINTS
             || timestamps.len() != values.len()
-            || !timestamps.is_sorted_by(|earlier, later| earlier < later)
+            || !is_strictly_ascending(timestamps)
         {
             return None;
         }

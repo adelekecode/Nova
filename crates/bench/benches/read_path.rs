@@ -22,7 +22,7 @@ use nova_query::{
     Aggregation, Cancellation, Function, Limits, Operation, Query, Statistics, TimeRange,
 };
 use nova_storage::{MAX_BLOCK_POINTS, OpenFiles, Segment, SegmentStore};
-use nova_types::{Bounds, Point, Selector, SeriesKey};
+use nova_types::{Bounds, Point, Selector, SeriesKey, is_strictly_ascending};
 use tempfile::TempDir;
 
 /// The time between two points of a series.
@@ -187,6 +187,9 @@ fn loops(criterion: &mut Criterion) {
                 .windows(2)
                 .fold(true, |all, pair| all & (pair[0] < pair[1]))
         });
+    });
+    group.bench_function("nova", |bencher| {
+        bencher.iter(|| is_strictly_ascending(black_box(&timestamps)));
     });
     group.bench_function("by_8", |bencher| {
         bencher.iter(|| ascending_by::<8>(black_box(&timestamps)))
