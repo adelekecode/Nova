@@ -265,8 +265,8 @@ const PROBLEMS: Record<
   ],
   value: ["value isn't a number", "values aren't numbers"],
   label: [
-    "row has a label that is too long or has odd characters",
-    "rows have a label that is too long or has odd characters",
+    "row has labels that are too long",
+    "rows have labels that are too long",
   ],
   metric: [
     "row doesn't say what was measured",

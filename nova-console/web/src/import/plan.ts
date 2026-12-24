@@ -292,20 +292,20 @@ export function missingIn({ columns }: Plan): string | undefined {
     return "With a column for the metric, only one column can have the values.";
   const wrong =
     !of("metric").length &&
-    values.find(({ name }) => !/^[A-Za-z0-9_.:-]{1,255}$/.test(name));
+    values.find(({ name }) => !/^[A-Za-z0-9_.:-]+$/.test(name));
   if (wrong)
     return `"${wrong.name}" can't be the name of a metric. Use letters, digits, and _ - . :`;
   if (new Set(values.map(({ name }) => name)).size < values.length)
     return "Two columns have the same metric, so one would replace the other. Give them different names.";
   const odd = labels.find(
     ({ name }) =>
-      !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name) || name === "__name__",
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name === "__name__",
   );
   if (odd)
     return `"${odd.name}" can't be the name of a label. Use letters, digits, and _`;
   if (new Set(labels.map(({ name }) => name)).size < labels.length)
     return "Two labels have the same name. Give them different names.";
-  if (labels.length > 32) return "A series can have at most 32 labels.";
+  if (labels.length > 256) return "A series can have at most 256 labels.";
   return undefined;
 }
 
@@ -325,9 +325,18 @@ type Found = {
 
 const encoder = new TextEncoder();
 const bytesOf = (text: string) => encoder.encode(text).length;
-const isLabel = (text: string) =>
-  (text.length < 64 || bytesOf(text) <= 255) &&
-  !/[\u0000-\u001f\u007f-\u009f]/.test(text);
+/** The most bytes that the metric and all labels of a series can have together. Each label counts two more. */
+const MAX_SERIES_BYTES = 12_288;
+const isTooLong = (metric: string, labels: [string, string][]) => {
+  const texts = [metric, ...labels.flat()];
+  const letters = texts.reduce((sum, text) => sum + text.length, 0);
+  const room = MAX_SERIES_BYTES - 2 * labels.length;
+  // A letter has at most three bytes here, so most rows don't need a closer look.
+  return (
+    letters * 3 > room &&
+    texts.reduce((sum, text) => sum + bytesOf(text), 0) > room
+  );
+};
 
 /** Every point of the table, one after the other, and what can't be one. */
 export function* pointsOf(
@@ -355,24 +364,29 @@ export function* pointsOf(
       continue;
     }
     const own: Record<string, string> = {};
-    let bad: string | undefined;
     for (const column of labels) {
       const text = cells[column];
-      if (!text) continue;
-      if (isLabel(text)) own[plan.columns[column]!.name] = text;
-      else bad = text;
-    }
-    if (bad) {
-      yield { row, problem: "label", text: bad };
-      continue;
+      if (text) own[plan.columns[column]!.name] = text;
     }
     const metric = metrics.length ? (cells[metrics[0]!] ?? "") : undefined;
     const said =
-      metric === undefined || /^[A-Za-z0-9_.:-]{1,255}$/.test(metric)
+      metric === undefined || /^[A-Za-z0-9_.:-]+$/.test(metric)
         ? metric
         : metricName(metric);
     if (said === "") {
       yield { row, problem: "metric", text: metric };
+      continue;
+    }
+    // With several columns of values, the one with the longest name decides for the row.
+    const longest = values.reduce((most, column) => {
+      const { name } = plan.columns[column]!;
+      return name.length > most.length ? name : most;
+    }, "");
+    const pairs = Object.entries(own);
+    if (isTooLong(said ?? longest, pairs)) {
+      const texts = pairs.map(([, text]) => text);
+      const text = texts.reduce((a, b) => (b.length > a.length ? b : a), "");
+      yield { row, problem: "label", text: text || said };
       continue;
     }
     for (const column of values) {
