@@ -19,7 +19,7 @@ use nova_storage::WalError;
 use thiserror::Error;
 use tracing::warn;
 
-use crate::{ActiveLog, Shared, checkpoint::Stage};
+use crate::{ActiveLog, EngineError, Shared, checkpoint::Stage};
 
 /// When a write is acknowledged.
 ///
@@ -292,11 +292,37 @@ impl Shared {
     ///
     /// This keeps the promise of [`Durability::Fast`] however slow the disk is. While the disk
     /// fails, it refuses writes.
-    pub fn sync_if_due(&self, log: &mut ActiveLog) -> Result<(), WalError> {
+    pub fn sync_if_due(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
+        if log.is_suspect {
+            return self.leave_suspect_log(log);
+        }
         if self.is_sync_due(log) {
             self.sync_log(log)?;
         }
         Ok(())
+    }
+
+    /// Starts a new log if a failure may have cost this one something that wasn't synchronized. Until that works, nothing
+    /// may be added: a start cuts the log where something is missing, and would lose every write after it, although those
+    /// were synchronized.
+    pub fn leave_suspect_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
+        // A new log must not hide a command that wasn't carried out. Carrying out a deletion starts one itself.
+        self.finish_command(log)?;
+        if !log.is_suspect {
+            return Ok(());
+        }
+        let result = self.try_replace_log(log);
+        if result.is_err() {
+            self.metrics.log_failures.increment();
+        }
+        self.lock_failures().log = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+
+    /// Notes that adding to the log failed. Some systems drop what they failed to write, and then report success. So
+    /// everything that wasn't synchronized before can be gone too, even if that was only a mark.
+    pub fn suspect_unsynced(&self, log: &mut ActiveLog) {
+        log.is_suspect |= self.lock_unsynced().oldest().is_some() || log.wal.has_unsynced_end();
     }
 
     /// Returns whether [`Shared::sync_if_due`] would synchronize the log.
@@ -374,6 +400,7 @@ impl Shared {
         drop(waiting);
         if let Err(error) = marked {
             warn!(%error, "failed to note in the log how far it was synchronized");
+            self.suspect_unsynced(log);
         }
         let bytes = log.wal.bytes() - before;
         self.metrics.log_bytes.add(bytes);
@@ -430,6 +457,8 @@ pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()
     } else {
         MARK_PERIOD
     };
+    #[cfg(test)]
+    let period = shared.hook.mark_period.unwrap_or(period);
     thread::Builder::new()
         .name("nova-log-sync".into())
         .spawn(move || {

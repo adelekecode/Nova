@@ -355,7 +355,7 @@ With `EXPLAIN` in front, `DELETE`, `RETENTION SET` and `RETENTION REMOVE` only c
 
 ```text
 EXPLAIN DELETE MATCHING cpu.usage{env="test"} ALL
-EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=0 blocks_lost=0
+EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=1 blocks_lost=0 periods_removed=1440 periods_recalculated=2
 ```
 
 | Field | Meaning |
@@ -366,10 +366,15 @@ EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups
 | `returning_points` | For a rule that keeps points for longer: how many that have expired could be read again |
 | `rollups` | How many [rollups](#rollups) would lose values too, or have some calculated again |
 | `blocks_lost` | How many damaged parts of files can't be read. Their points aren't counted |
+| `periods_removed` | How many periods of these rollups the deletion covers whole, so that their values go. Each counts once for each rollup, whatever the number of series |
+| `periods_recalculated` | How many it covers in part, whose values are calculated again from the points that are left. At most two for each rollup |
 
 - It needs the same right as the command, `admin`, and changes nothing. It also works on a replica.
 - The points are counted by a query, which has the same [limits](OPERATIONS.md#configuration-file). One that would need
   more is refused, rather than answered in part.
+- **Periods are counted without reading points,** from the times alone, between the earliest and the latest point of the
+  database. Some may have no values, so they are the most that can change. A deletion that `DELETE` would refuse with
+  `ROLLUP_FROZEN`, because a period would have to be calculated again whose points have expired, is refused here too.
 - **It shows the points of this moment.** Those that arrive before you send the command itself are removed as well. For a
   rule, it doesn't count what expires later.
 
@@ -407,8 +412,8 @@ address that isn't known is `-`. `nova-cli` shows a table.
 
 - **Recorded are** `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, `BACKUP START`,
   `REPLICA PROMOTE` and `REPLICA OF`, a promotion by [automatic failover](#automatic-failover), and changed users.
-- **So are refusals:** failed logins, and commands that the user has no right to, by their name alone. Equal ones within a
-  minute are one entry with their number.
+- **So are refusals:** failed logins, logins that a [`max_connections`](OPERATIONS.md#users) refused, and commands that
+  the user has no right to, by their name alone. Equal ones within a minute are one entry with their number.
 - The result is `OK`, the code of the error, or `UNANSWERED` if the connection ended before the answer. Such a command may
   have been carried out.
 - There is never a password in it or the value of a point. A failed login only shows a user that exists, since people
@@ -845,6 +850,7 @@ identifier that a client can match on without parsing the human-readable message
 | `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
+| `USER_CONNECTION_LIMIT` | The user has as many connections as its [`max_connections`](OPERATIONS.md#users) allows. The login is refused, and the connection stays, as do the user's others. Over [HTTP](HTTP.md), 503 |
 | `TOO_MANY_CONNECTIONS` | All [`max_connections`](OPERATIONS.md#configuration-file) are taken. nova-cli, Nova's Rust client and [HTTP](HTTP.md) show this code. The server itself sends `-ERR max number of clients reached` as the first line, whatever the protocol, and closes the connection. Nothing was carried out |
 | `PROTOCOL_VERSION` | `HELLO` asked for a version of the protocol that the server doesn't speak. The connection keeps the one that it had |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |

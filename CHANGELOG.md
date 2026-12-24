@@ -8,10 +8,19 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
+  whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
+  rules into another series. They are counted from the times alone, without reading points.
+  [Commands](docs/COMMANDS.md#seeing-what-a-command-would-remove)
 - **`nova-server restore --allow-damage` restores what is left of a backup that was damaged since it was made.** It
   copies damaged segments as they are for `repair`, leaves out those that can't be opened with notes that queries
   report, and with `--without RULES` or `--without DESCRIPTIONS` restores without a damaged file of limits, keeping
   every point. A damaged `DELETIONS` is still refused, so that deleted points never come back.
+- **Limits for each user.** In `users_file`, `max_connections` limits how many connections a user may have at once, and
+  `max_waiting_bytes` how much memory answers may take that its clients haven't read. Both are off unless they are set.
+  A login past `max_connections` is refused with `USER_CONNECTION_LIMIT`, counted, and on record, and the connections
+  that are there go on. `/status` and `/metrics` show both for each user that has one.
+  [Users](docs/OPERATIONS.md#users)
 - **Upgrades have rules, a guide, and a command.** [RFC 0023](docs/rfcs/0023-upgrades.md) is accepted: every version
   opens the files of every release before it, and before 1.0, going back after an upgrade means restoring the backup
   from before it. A data directory can have a file `NEEDS` with the lowest version that reads it. A version that is
@@ -301,6 +310,15 @@ Nova has not had a release yet.
   place of `ERR TOO_MANY_CONNECTIONS ...`, which libraries for Redis couldn't read. nova-cli and the Rust client still
   show the code, and the Node.js package says that all connections are taken. Update them together with the server: an
   older nova-cli takes the new line for a normal answer. [Codes](docs/COMMANDS.md#formats-and-limits)
+- **Aggregations with many buckets per series take a third to half less time.** Past 512 results in a group, the
+  results of a series are kept in order and put into the group at once, instead of each being looked up there. On a
+  Mac, an average by minute over a million points of one series took 15 ms instead of 23 ms, and 11 ms instead of 20 ms
+  where the values don't change. Answers are the same.
+- **Reading a block from disk takes 10 to 30% less time.** Queries read its bytes and decode its columns into the
+  memory of the blocks they read before, and check that its timestamps ascend eight at a time, which the processor does
+  with wide instructions. On a Mac, an hourly maximum over a million points whose values change took 2.7 ms instead of
+  3.0 ms, and reading them all 8.7 ms instead of 9.3 ms. Answers are the same.
+  [ADR 0003](docs/adr/0003-reading-blocks.md)
 - **Aggregations over values that rarely change take a fraction of the time.** A block whose values are stored as
   runs of one value at a regular interval is added up run by run, without unpacking its points, wherever no other
   block overlaps it. On a Mac, an hourly maximum over a million points of one constant series took 0.24 ms instead of
@@ -392,6 +410,16 @@ Nova has not had a release yet.
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
   for searches without a metric. A database that was restored from a backup with such gaps lists the series that the
   backup names. `/status` shows a [problem](docs/guides/problems/segments-missing.md) while a segment can't be read.
+- **`/metrics` names the takeovers `nova_failovers_total`** and the messages between voters that were dropped
+  `nova_failover_messages_dropped_total`, as the documentation says. Both names ended in `_total` twice, so an alert
+  for a takeover never fired. Change a dashboard or an alert that uses the name with `_total_total`.
+  [Alerts for a pair](docs/guides/pairs.md#on-three-machines)
+- **Only a primary shows `nova_replicas`.** A witness and a server that was replaced showed 0, which looked like a
+  primary that has no copy of its writes.
+- **A planned promotion no longer waits for the old primary's lease when its disk is slow.** While a server wrote its
+  `REPLICATION` file, its voter waited for it too: it sent no rounds and read no messages, and after more than two
+  seconds it took the pause for a clock that jumped and voted for nobody for a lease. The voter now reads what it needs
+  without waiting for the file, so a slow disk only adds the time of its writes.
 - **A backup warns of a segment with a damaged index only if its points would be lost.** Nova keeps a copy of each index
   and uses it at the next start, but the warning said that the database couldn't be opened again. It now appears only if
   the copy is damaged too, and says that the points in these segments can't be read anymore after a stop.
@@ -433,6 +461,10 @@ Nova has not had a release yet.
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
   the server was killed could be lost in the same way.
+- **Losing power after a write had failed on a full or failing disk could lose later writes, also with `group` and
+  `always`.** The failed write could cost the log a note of how far it was synchronized. The next start then cut the log
+  at that place, with everything after it. Nova now starts a new log after such a failure, and refuses writes until it
+  has one.
 - Writes could be refused with `MEMORY_LIMIT` although merging segments would have made room for them. This could
   happen with nearly full memory, if points moved to disk at that very moment. Such a write now waits for the merge.
 - After a full disk, writes could be refused with `MEMORY_LIMIT` for up to a minute longer than necessary. This could

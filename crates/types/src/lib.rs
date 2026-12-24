@@ -1,5 +1,6 @@
 //! Shared domain types used across Nova.
 
+mod ascending;
 mod bounds;
 mod marker;
 mod retention;
@@ -9,6 +10,7 @@ mod sum;
 
 use std::{borrow::Borrow, fmt, sync::Arc};
 
+pub use ascending::is_strictly_ascending;
 pub use bounds::Bounds;
 pub use marker::{STALE_MARKER, is_stale_marker};
 pub use retention::{InvalidRetention, Retention};

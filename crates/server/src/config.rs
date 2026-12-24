@@ -681,7 +681,7 @@ const UNITS: [(&str, u64); 6] = [
 ];
 
 /// Turns a size with a unit, such as `64 MiB`, into a number of bytes. Text without a unit stays as it is.
-fn without_unit(text: &str) -> Option<Cow<'_, str>> {
+pub(crate) fn without_unit(text: &str) -> Option<Cow<'_, str>> {
     let Some(start) = text.find(|letter: char| letter.is_ascii_alphabetic()) else {
         return Some(text.into());
     };

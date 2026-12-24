@@ -596,6 +596,12 @@ impl Wal {
         self.len
     }
 
+    /// Returns whether the end of the log may not be durable yet. After [`Wal::append_frames`], only a mark can be there.
+    #[must_use]
+    pub fn has_unsynced_end(&self) -> bool {
+        self.synced.len.load(Ordering::Relaxed) < self.len
+    }
+
     /// Makes an existing WAL file and its name durable.
     ///
     /// A process can end before it synchronized what it wrote. The system still has those writes, but

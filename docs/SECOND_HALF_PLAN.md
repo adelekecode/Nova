@@ -10,7 +10,7 @@ keeps its number when the order changes.
 
 **In short**
 
-- **133 of 163 items are finished, and 30 are open.** 16 of these are in issues, and the other 14 have to wait for real
+- **135 of 163 items are finished, and 28 are open.** 14 of these are in issues, and the other 14 have to wait for real
   users, long tests, special hardware, or money.
 - **What is left in most issues is a measurement, or a run on GitHub,** and not code. [The table
   below](#what-exists-of-the-open-items) says what is missing in each.
@@ -35,30 +35,28 @@ The three lines of the status legend are not counted. No item is marked `[~]` an
 | 1 Durable single node | 19 | 19 | 0 | | |
 | 2 Benchmarks and observability | 10 | 9 | 1 | | 1 |
 | 3 Memory segments | 11 | 10 | 1 | 1 | |
-| 4 Segment storage | 11 | 10 | 1 | 1 | |
+| 4 Segment storage | 11 | 11 | 0 | | |
 | 5 Compression | 11 | 11 | 0 | | |
 | 6 Labels and index | 11 | 10 | 1 | 1 | |
-| 7 Queries | 13 | 12 | 1 | 1 | |
+| 7 Queries | 13 | 13 | 0 | | |
 | 8 Retention and compaction | 10 | 9 | 1 | 1 | |
 | 9 Protocols and integrations | 11 | 11 | 0 | | |
 | 10 Production operations | 12 | 6 | 6 | 3 | 3 |
 | 11 Replication | 10 | 9 | 1 | 1 | |
 | 12 Clustering and tiering | 10 | 1 | 9 | 2 | 7 |
 | 13 Nova 1.0 | 9 | 2 | 7 | 4 | 3 |
-| **Total** | **163** | **133** | **30** | **16** | **14** |
+| **Total** | **163** | **135** | **28** | **14** | **14** |
 
 ### What exists of the open items
 
-The code of 2026-12-24 was read to find out what really exists. These are the 16 open items that are in issues. [Section
+The code of 2026-12-24 was read to find out what really exists. These are the 14 open items that are in issues. [Section
 5](#5-not-yet) has the other 14.
 
 | Milestone | Item | Issue | What exists | What is missing |
 | ---: | --- | --- | --- | --- |
 | 0 | Sanitizer and Miri | N-32 | A weekly job for each | A run that passes. Both failed on 2026-12-21, because of tests with short limits. These tests were changed, and neither job has run since |
 | 3 | Background work | N-25 | A thread of its own. It waits for room on a full disk, and syncs large files in parts | A new log makes writes wait while it is synced. [Creating it before it is needed](rfcs/0012-full-and-slow-disks.md) is the next step |
-| 4 | Memory-mapped or buffered reads | N-34 | Buffered reads | A comparison of both, and a decision record |
 | 6 | Label explosions | N-20 | Limits on series, labels, and memory, and a benchmark (`nova-bench --flood`) | Published results of the benchmark |
-| 7 | SIMD where it is justified | N-34 | Nothing | Measurements of loops that the compiler can make wide |
 | 8 | Throttling of merges | N-25 | Metrics for the work that waits, and `EXPLAIN MERGE` | A decision about `always` on slow disks. At 20 MB/s, 99% of writes took up to 54 ms during merges, and 0.8 ms without |
 | 10 | Point-in-time recovery | N-26 | The time in the log, at least once a second | The archive of logs, and a restore that stops at a moment |
 | 10 | Capacity and runbooks | N-40 | [The guide](guides/capacity.md), and a page for each problem | The guide's numbers that are marked as to be measured. Most pages weren't followed with a real problem |
@@ -122,7 +120,7 @@ an RFC and several pull requests.
 | [N-31](#n-31-check-and-repair-segments) | Check and repair segments (**done**) | 1 | Medium | |
 | [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**a weekly run that passes is missing**) | 5 | Medium | |
 | [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**done**) | 3 | Large | N-14, N-31 |
-| [N-34](#n-34-faster-reads) | Faster reads (**two of four done**) | 4 | Medium | N-33 |
+| [N-34](#n-34-faster-reads) | Faster reads (**done**) | 4 | Medium | N-33 |
 | [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands (**done**) | 2 | Medium | N-18, N-19, N-25, N-26 |
 | [N-37](#n-37-protocol-versions) | Protocol versions (**done**; its jobs in CI wait for the first release) | 2 | Medium | N-17, N-27 |
@@ -760,9 +758,9 @@ those of a full read.
 
 ### N-34: Faster reads
 
-**Partly done.** Runs of equal values are added up without being unpacked, and reads decode into memory that they use
-again. **Missing** are a comparison of ways to read files, with a decision record, and loops that the compiler can make
-wide.
+**Done.** Runs of equal values are added up without being unpacked, and reads decode into memory that they use again.
+Ways to read files and wide loops were measured. [ADR 0003](adr/0003-reading-blocks.md) says what was chosen: positioned
+reads, and wide loops only where they gain something.
 
 **Goal:** Reading history uses less memory and time, and measurements show which methods are worth it.
 
@@ -945,12 +943,16 @@ workflow.
 **Most is done:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Ten
 [guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, backups, capacity, upgrades, two
 servers that take over from each other, and Redis clients, and CI follows all but the first. Of installing, CI runs the
-steps for Docker that copy the data and go back to it. Each problem that `/status` can show names [its
-page](guides/problems/README.md), and a test fails if one has none. **Missing:**
+steps for Docker that copy the data and go back to it. The jobs `service` and `service-replication` install Nova as a
+service of systemd on Linux, alone and as a primary, a replica, and a witness. Each problem that `/status` can show names
+[its page](guides/problems/README.md), and a test fails if one has none. **Missing:**
 
 - Measurements for the [guide to capacity](guides/capacity.md), where it marks a number as to be measured: the memory of
   a million series and of the segments' indexes, the log's bytes for each point, and slow disks with `group`
-- Following the pages about problems. Only those about a full disk were tried with a real one
+- Following the pages about [damaged blocks](guides/problems/damaged-blocks.md) and a
+  [replica that can't follow](guides/problems/replica-not-following.md) with the real problem. The pages about a damaged
+  log, a certificate, too many series, and unusable segments are followed in CI with the real problem; those about a
+  full disk and a failed backup were tried with a real one
 
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
 
@@ -1384,7 +1386,7 @@ preview.
 ## 7. How this was checked
 
 **On 2026-12-24,** each open item, and each issue that wasn't marked as done, was compared with the code, the tests,
-the RFCs, and the runs on GitHub. A script counted the items again: 163, of which 133 are done. Decoding into memory
+the RFCs, and the runs on GitHub. A script counted the items again: 163, of which 135 are done. Decoding into memory
 that is used again, and the versions of the protocol, were done and still marked as open. Nothing was measured for this
 update.
 

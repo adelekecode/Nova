@@ -66,8 +66,9 @@ it's done, `https://api.<your domain>/health` answers `ok`.
 4. Set up the backups, below.
 
 The names, keys, dashboards, and alerts of the databases are in Postgres, so they are all there on the VPS, but the points
-aren't. If the server at Railway made backups, restore each database from its last one, as below. Points that were written
-after that backup are missing.
+aren't. If the server at Railway made backups, and the VPS has the same `BACKUP_` settings **before its first start**, each
+database comes back from its last one by itself. Points that were written after that backup are missing, and its owner
+is told so. Without the settings, all of them start empty.
 
 ## Backups
 
@@ -93,7 +94,26 @@ The bucket and both rules exist already for the hosted console. What is left:
 `docker compose logs server | grep backed` shows each night's backups. To try it right away, set `BACKUP_HOUR` to the
 next hour and run `sh update.sh`.
 
-### Restoring a database
+To back up one database at once, with the server stopped:
+
+```bash
+docker compose run --rm server nova-console backup <database id>
+```
+
+### What comes back by itself
+
+When the server starts and the folder of a database is missing, as after a deploy without a volume, it doesn't start that
+database empty. It puts the newest backup in its place, or the one before if that is damaged, and the owner sees from
+when it is. Programs get status 503 until then.
+
+- If the storage can't be reached, the server keeps trying, without an end. The owner can choose **Start empty** instead.
+- If the storage refuses the server, or no backup can be read, a setting is wrong. The log says so. Correct it, and start
+  the server again.
+- Without any backup, or without the `BACKUP_` settings, the database starts empty, and the owner is told.
+- The log also names databases whose files are much newer than they are. An earlier deploy probably emptied those, and
+  they are left as they are.
+
+### Restoring a database by hand
 
 The name of each backup is in the bucket, under **R2 > nova-backups > Objects**. In `/srv/nova-console`:
 
@@ -108,6 +128,7 @@ is right.
 
 ## Every day
 
+- Before an update of a server that people use, read [how it goes and how to go back](../docs/updating.md).
 - Every change on `dev` that touches the server or Nova deploys itself. Changes of the website deploy at Cloudflare.
 - Starting the new server stops the databases for a few seconds, and they write everything to disk first.
 - `docker compose logs -f server` in `/srv/nova-console` shows what happens. `sh update.sh` starts everything again.

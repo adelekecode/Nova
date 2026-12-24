@@ -3,6 +3,7 @@ import { useNavigate } from "react-router";
 import { call, messageOf } from "../lib/api.ts";
 import { count, date } from "../lib/format.ts";
 import { useTitle } from "../lib/hooks.ts";
+import { say } from "../lib/say.ts";
 import { useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -47,6 +48,7 @@ export function SettingsPage() {
     setError(undefined);
     try {
       await work();
+      if (what === "name") say("Name saved");
     } catch (error) {
       setError(error);
     }
@@ -91,13 +93,16 @@ export function SettingsPage() {
           text={
             isOn
               ? "A stopped database keeps its data, but programs can't write or ask."
-              : (database.problem ??
-                "Its data is kept. Start it to write and ask again.")
+              : database.state === "restoring"
+                ? (database.problem ??
+                  "Its backup is on the way. It starts by itself afterwards.")
+                : (database.problem ??
+                  "Its data is kept. Start it to write and ask again.")
           }
         >
           <div className="flex items-center gap-4">
             <StateLabel state={database.state} />
-            <Button
+            {database.state !== "restoring" && <Button
               look="quiet"
               icon={isOn ? "stop" : "play"}
               isBusy={busy === "state"}
@@ -111,7 +116,7 @@ export function SettingsPage() {
               }
             >
               {isOn ? "Stop" : "Start"}
-            </Button>
+            </Button>}
           </div>
         </Row>
         <Row title="History" text="Older points are removed by themselves.">
@@ -158,6 +163,7 @@ function DeleteForm({ onCancel }: { onCancel: () => void }) {
     setBusy(true);
     try {
       await call("DELETE", `/databases/${database.id}`);
+      say(`${database.name} is deleted`);
       navigate("/app");
       databases.reload();
     } catch (error) {
