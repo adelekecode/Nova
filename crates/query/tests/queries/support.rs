@@ -58,6 +58,8 @@ pub struct TestSource {
     pub lost: Vec<(usize, usize)>,
     /// What each series may have that can't be read at all.
     pub missing: Vec<Vec<(TimeRange, Option<u64>)>>,
+    /// Whether every series is found, whatever the selection, as a view of the engine does.
+    pub finds_all: bool,
 }
 
 impl TestSource {
@@ -69,6 +71,7 @@ impl TestSource {
             hidden: Vec::new(),
             lost: Vec::new(),
             missing: Vec::new(),
+            finds_all: false,
         }
     }
 
@@ -87,6 +90,13 @@ impl Source for TestSource {
         selection: &Selection,
         limit: usize,
     ) -> Result<Vec<(SeriesKey, usize)>, SourceError> {
+        if self.finds_all {
+            let all = self.series.iter().enumerate();
+            return Ok(all
+                .map(|(index, (key, _))| (key.clone(), index))
+                .take(limit)
+                .collect());
+        }
         let Selection::Matching(selector) = selection else {
             return Err(SourceError::new("UNSUPPORTED", "not with conditions"));
         };

@@ -7,6 +7,7 @@ mod lost;
 mod points;
 mod properties;
 mod reference;
+mod rollups;
 mod semantics;
 mod statistics;
 mod summaries;
