@@ -21,7 +21,7 @@ use crate::{EngineError, backup::left_out_notes, required, segments::lock_existi
 pub struct Losses {
     data_directory: PathBuf,
     segments_directory: PathBuf,
-    losses: BTreeMap<u64, Loss>,
+    segments: BTreeMap<u64, Loss>,
     _lock: File,
 }
 
@@ -86,7 +86,7 @@ pub fn find_losses(data_directory: impl AsRef<Path>) -> Result<Losses, EngineErr
     Ok(Losses {
         data_directory: data_directory.to_owned(),
         segments_directory,
-        losses,
+        segments: losses,
         _lock: lock,
     })
 }
@@ -95,7 +95,7 @@ impl Losses {
     /// Returns what is lost by the numbers of the segments.
     #[must_use]
     pub const fn all(&self) -> &BTreeMap<u64, Loss> {
-        &self.losses
+        &self.segments
     }
 
     /// Gives up the points of some segments for good, so that answers no longer say that they lack something. Returns
@@ -111,7 +111,7 @@ impl Losses {
     /// file can't be read or written.
     pub fn accept(&self, numbers: &[u64]) -> Result<Vec<PathBuf>, EngineError> {
         let numbers: HashSet<_> = numbers.iter().copied().collect();
-        let can_be_accepted = |number| self.losses.get(number).is_some_and(Loss::can_be_accepted);
+        let can_be_accepted = |number| self.segments.get(number).is_some_and(Loss::can_be_accepted);
         if !numbers.iter().all(can_be_accepted) {
             let error = StorageError::InvalidInput("not all of these segments are lost");
             return Err(error.into());
@@ -123,7 +123,7 @@ impl Losses {
     }
 
     fn waiting<'a>(&'a self, numbers: &HashSet<u64>) -> impl Iterator<Item = &'a WaitingSegment> {
-        let losses = self.losses.iter();
+        let losses = self.segments.iter();
         losses
             .filter(|(number, _)| numbers.contains(number))
             .filter_map(|(_, loss)| loss.waiting.as_ref())

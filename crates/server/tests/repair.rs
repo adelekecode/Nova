@@ -569,7 +569,7 @@ fn a_lost_segment_can_be_given_up() {
     let records = tempdir().unwrap();
     let audit = records.path().join("audit.jsonl");
     let accept = |arguments: &[&str]| {
-        let mut all = vec!["repair", "--audit-file", audit.to_str().unwrap()];
+        let mut all = vec!["--audit-file", audit.to_str().unwrap(), "repair"];
         all.extend(arguments);
         let output = run(directory.path(), &all);
         (output.status.code(), text(&output))

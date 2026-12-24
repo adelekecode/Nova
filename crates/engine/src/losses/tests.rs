@@ -129,7 +129,10 @@ fn accepting_a_loss_can_be_interrupted_at_any_step() {
                     "{what}"
                 );
                 assert_eq!(read(&engine, "cpu"), [20, 21, 22, 23]);
-                let_it_run(&engine);
+                if steps >= 2 {
+                    // Otherwise, it always has the segment left to look for.
+                    let_it_run(&engine);
+                }
                 drop(engine);
 
                 let losses = find_losses(directory.path()).unwrap();
@@ -163,7 +166,7 @@ fn a_deletion_that_waited_for_a_lost_segment_ends_with_it() {
     let (directory, path) = create(&setup);
     fs::remove_file(&path).unwrap();
     let engine = setup.open(directory.path());
-    engine.delete_series(key("cpu"), 10, 20).unwrap();
+    engine.delete_series(key("cpu"), 12, 20).unwrap();
     setup.clock.advance(DAY);
     let_it_run(&engine);
     assert_eq!(engine.shared.deletions().len(), 1);
