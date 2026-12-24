@@ -98,6 +98,9 @@ pub struct Mark {
     pub is_last: bool,
     /// The log before this one, once it was durable through its end. See [`Wal::note_previous`].
     pub previous: Option<Previous>,
+    /// The log before this one, in the start of a log that took writes before that one was durable through its end. Only
+    /// a log with this mark can have come before the end of the log before. See [`Wal::create_at`].
+    pub follows: Option<Previous>,
 }
 
 /// The log before, as a mark names it once that log is durable through its end. Writes before the mark may have come
@@ -458,10 +461,12 @@ impl Wal {
     ///
     /// Returns [`WalError::Io`] when the file cannot be created, can have writes, or isn't a regular file.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, WalError> {
-        Self::create_at(path, None)
+        Self::create_at(path, None, None)
     }
 
     /// Creates a WAL file as [`Wal::create`] does. With a position, that is its first frame, and durable with its start.
+    /// With `follows`, a mark that names the log before comes next, also durable with the start: this log takes writes
+    /// before that one is durable through its end.
     ///
     /// # Errors
     ///
@@ -469,6 +474,7 @@ impl Wal {
     pub fn create_at(
         path: impl AsRef<Path>,
         position: Option<&LogPosition>,
+        follows: Option<Previous>,
     ) -> Result<Self, WalError> {
         let path = path.as_ref();
         if file_len(path)?.is_some() && Self::has_writes(path)? {
@@ -486,6 +492,23 @@ impl Wal {
         if let Some(position) = position {
             let payload = payload::encode_position(position);
             #[expect(clippy::cast_possible_truncation, reason = "a position has 51 bytes")]
+            let header =
+                Format::Salted(salt).header(payload.len() as u32, crc32fast::hash(&payload));
+            start.extend_from_slice(&header);
+            start.extend_from_slice(&payload);
+        }
+        if let Some(follows) = follows {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let payload = payload::encode_mark(Mark {
+                synced: start.len() as u64,
+                time_ms: i64::try_from(time.as_millis()).unwrap_or(i64::MAX),
+                is_last: false,
+                previous: None,
+                follows: Some(follows),
+            });
+            #[expect(clippy::cast_possible_truncation, reason = "a mark has 39 bytes")]
             let header =
                 Format::Salted(salt).header(payload.len() as u32, crc32fast::hash(&payload));
             start.extend_from_slice(&header);
@@ -687,11 +710,20 @@ impl Wal {
         let Ok(format @ Format::Salted(_)) = reader.begin() else {
             return Ok(true);
         };
-        let offset = reader.offset();
-        let Frame::Position { len, .. } = parse(format, reader.window()?, offset, false) else {
-            return Ok(true);
-        };
-        reader.advance(len);
+        // A position, and a mark that names the log before, are part of the start.
+        for is_first in [true, false] {
+            let offset = reader.offset();
+            let window = reader.window()?;
+            if window.is_empty() {
+                return Ok(false);
+            }
+            let len = match parse(format, window, offset, false) {
+                Frame::Position { len, .. } if is_first => len,
+                Frame::Mark { mark, len, .. } if mark.follows.is_some() => len,
+                _ => return Ok(true),
+            };
+            reader.advance(len);
+        }
         Ok(!reader.window()?.is_empty())
     }
 
@@ -857,6 +889,7 @@ impl Wal {
             time_ms: i64::try_from(time.as_millis()).unwrap_or(i64::MAX),
             is_last,
             previous: None,
+            follows: None,
         })
     }
 

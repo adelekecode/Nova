@@ -763,7 +763,14 @@ fn a_new_log_replaces_one_that_an_attempt_left() {
         engine.shared.replication.get().unwrap().new_position(&log),
     );
     drop(log);
-    drop(Wal::create_at(logs::path(directory.path(), number + 1), left.as_ref()).unwrap());
+    drop(
+        Wal::create_at(
+            logs::path(directory.path(), number + 1),
+            left.as_ref(),
+            None,
+        )
+        .unwrap(),
+    );
     new_log(&engine);
     let log = engine.shared.lock_log();
     assert_eq!(log.number, number + 1);

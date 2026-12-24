@@ -1289,3 +1289,35 @@ fn no_write_is_confirmed_in_a_new_log_before_the_mark_for_the_log_before() {
         drop(engine);
     }
 }
+
+/// Earlier versions, and a switch that synchronizes the old log at once, confirm writes in a new log that has no mark,
+/// after a log that has no end. A start must keep that newer log: only a log that says from its start that it took
+/// writes before the log before was durable can have come before that log's end.
+#[test]
+fn a_start_keeps_a_newer_log_without_marks_after_a_log_without_an_end() {
+    let open = |directory: &Path| {
+        let options = options(Durability::Group, 100, NEVER);
+        Engine::open_with_options(directory, options).unwrap()
+    };
+    let (directory, other) = (tempdir().unwrap(), tempdir().unwrap());
+    let engine = open(directory.path());
+    write(&engine, 0).unwrap();
+    let first = engine.wal_path();
+    drop(engine);
+    let engine = open(other.path());
+    write(&engine, 1).unwrap();
+    let written = engine.wal_path();
+    drop(engine);
+    // What an earlier version left: the log ends without the mark that says that it is complete, and the next one has
+    // a confirmed write, but no mark that names the log before.
+    let report = inspect(&first, LogEnd::Open, UnclearStart::Refuse).unwrap();
+    assert!(!report.is_complete());
+    let second = crate::logs::path(directory.path(), 1);
+    fs::copy(written, &second).unwrap();
+    let report = inspect(&second, LogEnd::Open, UnclearStart::Refuse).unwrap();
+    assert!(report.marks.iter().all(|(_, mark)| mark.previous.is_none()));
+
+    let engine = open(directory.path());
+    assert!(second.exists());
+    assert_eq!(timestamps(&engine), [0, 1]);
+}

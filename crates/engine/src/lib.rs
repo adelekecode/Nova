@@ -2456,6 +2456,17 @@ impl Shared {
             salt,
             len: log.wal.bytes(),
         });
+        // The new log says from its start that it takes writes before this one is durable. Only such a log can a start
+        // remove after a torn one: earlier versions, and a switch that synchronized at once, confirm writes in a new
+        // log without a mark.
+        let follows = previous
+            .as_ref()
+            .filter(|_| !is_synced)
+            .map(|previous| nova_storage::Previous {
+                number: previous.number,
+                salt: previous.salt,
+                len: previous.len,
+            });
         let position = self
             .replication
             .get()
@@ -2465,7 +2476,7 @@ impl Shared {
             let _waiting = self.busy.on_disk();
             #[cfg(test)]
             self.reach(Stage::LogCreating)?;
-            Ok(Wal::create_at(&path, position.as_ref())?)
+            Ok(Wal::create_at(&path, position.as_ref(), follows)?)
         })?;
         self.reach(Stage::LogCreated)?;
         let waiting = self.busy.on_disk();

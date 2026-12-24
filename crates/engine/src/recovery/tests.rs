@@ -33,6 +33,7 @@ fn mark(synced: u64, is_last: bool) -> Mark {
         time_ms: 1_700_000_000_000,
         is_last,
         previous: None,
+        follows: None,
     }
 }
 

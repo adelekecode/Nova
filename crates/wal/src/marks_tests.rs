@@ -65,6 +65,7 @@ fn the_bytes_of_a_mark_are_fixed() {
         time_ms: 1_765_000_000_000,
         is_last: false,
         previous: None,
+        follows: None,
     };
     let payload = encode_mark(mark);
     let expected = [
@@ -105,6 +106,16 @@ fn the_bytes_of_a_mark_are_fixed() {
         ..after
     };
     assert_eq!(encode_mark(ending), encode_mark(last));
+    // The same log named in the start of a new one, before it is durable.
+    let follows = Mark {
+        previous: None,
+        follows: after.previous,
+        ..mark
+    };
+    let payload = encode_mark(follows);
+    assert_eq!(payload[2], 4);
+    assert_eq!(payload[3..], encode_mark(after)[3..]);
+    assert_eq!(decode_mark(&payload).unwrap(), follows);
 }
 
 #[test]
@@ -114,8 +125,9 @@ fn only_known_marks_of_the_right_length_are_read() {
         time_ms: 2,
         is_last: false,
         previous: None,
+        follows: None,
     });
-    for kind in [4, 255] {
+    for kind in [5, 255] {
         payload[2] = kind;
         assert!(matches!(
             decode_mark(&payload),
@@ -125,8 +137,10 @@ fn only_known_marks_of_the_right_length_are_read() {
     payload[2] = 0;
     assert!(decode_mark(&payload).unwrap_err().is_damage());
     // A mark that names the log before is longer.
-    payload[2] = 3;
-    assert!(decode_mark(&payload).unwrap_err().is_damage());
+    for kind in [3, 4] {
+        payload[2] = kind;
+        assert!(decode_mark(&payload).unwrap_err().is_damage());
+    }
     payload[2] = 1;
     for len in [3, 18] {
         assert!(

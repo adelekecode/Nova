@@ -174,8 +174,8 @@ pub static REMOVED_NEWER_LOGS: std::sync::atomic::AtomicUsize =
 /// the one before is durable through its end, and gets a mark once it is. Only the last log with writes can lack that
 /// mark, since a switch to the next one waits for it.
 ///
-/// Without the mark, the system may have written the newer log's pages but not the end of the one before. If that one
-/// ends torn, the newer log never counted: none of its writes was confirmed with `always` or `group`, and with `fast`
+/// Such a log says so from its start, which is durable before it has its name. Without the mark, the system may have
+/// written the newer log's pages but not the end of the one before. If that one ends torn, the newer log never counted: none of its writes was confirmed with `always` or `group`, and with `fast`
 /// they are within what may be lost. It is removed, and the directory synchronized, before anything cuts the log
 /// before. Damage before the last mark of the log before is damage as always, and then nothing is removed.
 ///
@@ -208,8 +208,14 @@ pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Option<Previous
     let Ok(report) = inspect(&path(directory, newer), LogEnd::Open, UnclearStart::Either) else {
         return Ok(None);
     };
-    let names = |mark: &nova_storage::Mark| mark.previous.is_some_and(|it| it.number == before);
-    if report.marks.iter().any(|(_, mark)| names(mark)) {
+    let names = |named: Option<Previous>| named.is_some_and(|it| it.number == before);
+    if report.marks.iter().any(|(_, mark)| names(mark.previous)) {
+        return Ok(None);
+    }
+    // Only a log that says from its start that it took writes before the log before was durable can have come before
+    // that log's end. Earlier versions, and a switch that synchronized the log before at once, confirmed writes in a
+    // new log without any mark, after a log without an end.
+    if !report.marks.iter().any(|(_, mark)| names(mark.follows)) {
         return Ok(None);
     }
     let before_path = path(directory, before);

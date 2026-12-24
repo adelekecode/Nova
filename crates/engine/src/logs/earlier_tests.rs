@@ -24,6 +24,8 @@ use crate::{
 
 /// Bytes of a log without writes.
 const EMPTY: u64 = 4108;
+/// Bytes of a log without writes that a switch started before the log before was durable: its start names that log.
+const FOLLOWING: u64 = EMPTY + 12 + 39;
 
 fn cpu() -> SeriesKey {
     "cpu".parse().unwrap()
@@ -153,8 +155,8 @@ fn a_new_log_without_writes_is_used_again_if_starting_it_failed() {
     // Each attempt replaces what the one before left.
     assert_eq!(attempts.load(SeqCst), 3);
     assert!(created[0].is_empty());
-    assert_eq!(created[1].len() as u64, EMPTY);
-    assert_eq!(created[2].len() as u64, EMPTY);
+    assert_eq!(created[1].len() as u64, FOLLOWING);
+    assert_eq!(created[2].len() as u64, FOLLOWING);
     assert_ne!(created[1], created[2]);
     assert_eq!(timestamps(&engine), [0, 1, 2, 3]);
     drop(engine);

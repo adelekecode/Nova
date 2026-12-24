@@ -105,7 +105,7 @@ mod tests {
     fn a_log_gives_its_position_and_each_write_in_order_without_marks() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("log.wal");
-        let mut wal = Wal::create_at(&path, Some(&position())).unwrap();
+        let mut wal = Wal::create_at(&path, Some(&position()), None).unwrap();
         assert_eq!(Wal::read_position(&path).unwrap(), Some(position()));
         let frames = [write(1), write(2), write(3)];
         wal.append_frames(&frames[..2]).unwrap();
@@ -182,7 +182,7 @@ mod tests {
     fn a_log_with_a_position_replays_and_repairs_as_before() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("log.wal");
-        let mut wal = Wal::create_at(&path, Some(&position())).unwrap();
+        let mut wal = Wal::create_at(&path, Some(&position()), None).unwrap();
         wal.append_frames(&[write(1), write(2)]).unwrap();
         drop(wal);
         let timestamps = |path| -> Vec<i64> {
@@ -212,7 +212,7 @@ mod tests {
     fn commands_are_changes_that_replay_skips_and_the_last_one_is_found() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("log.wal");
-        let mut wal = Wal::create_at(&path, Some(&position())).unwrap();
+        let mut wal = Wal::create_at(&path, Some(&position()), None).unwrap();
         assert_eq!(Wal::last_command(&path).unwrap(), None);
         let command = WalFrame::with_command(b"delete cpu").unwrap();
         assert_eq!(command.command(), Some(&b"delete cpu"[..]));
@@ -313,12 +313,12 @@ mod tests {
     fn a_log_that_holds_only_its_position_is_created_again() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("log.wal");
-        drop(Wal::create_at(&path, Some(&position())).unwrap());
+        drop(Wal::create_at(&path, Some(&position()), None).unwrap());
         let next = LogPosition {
             position: 42,
             ..position()
         };
-        let mut wal = Wal::create_at(&path, Some(&next)).unwrap();
+        let mut wal = Wal::create_at(&path, Some(&next), None).unwrap();
         assert_eq!(Wal::read_position(&path).unwrap(), Some(next));
         let only_position = std::fs::read(&path).unwrap();
         wal.append_frames(&[write(1)]).unwrap();
@@ -335,7 +335,8 @@ mod tests {
             &damaged,
         ] {
             std::fs::write(&path, log).unwrap();
-            let Err(crate::WalError::Io(error)) = Wal::create_at(&path, Some(&position())) else {
+            let Err(crate::WalError::Io(error)) = Wal::create_at(&path, Some(&position()), None)
+            else {
                 panic!("a log with {} bytes was replaced", log.len());
             };
             assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
