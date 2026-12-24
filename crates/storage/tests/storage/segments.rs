@@ -672,10 +672,9 @@ fn pages_have_to_be_in_order_and_fill_the_file() {
     assert!(error.contains("length of the file"), "{error}");
 }
 
-/// A later version of Nova will accept longer names, and any text in labels. Files of version 2 can have them
-/// already, so that they don't need another version then.
+/// Names can be long, and labels any text.
 #[test]
-fn names_can_be_longer_than_what_is_accepted_today() {
+fn names_can_be_as_long_as_every_reader_accepts() {
     let text = "x".repeat(MAX_STORED_SERIES_BYTES + 1);
     let names: Vec<_> = (0..=MAX_STORED_LABELS).map(|n| format!("{n:04}")).collect();
     let many: Vec<_> = names.iter().map(|name| (name.as_str(), "v")).collect();
@@ -701,9 +700,9 @@ fn names_can_be_longer_than_what_is_accepted_today() {
         assert!(segment.get(&series[0].0).is_some());
         assert!(verify_segment(&path).unwrap().damage.is_empty());
 
-        // In version 1, such a name is damage, as it always was.
+        // Nothing ever wrote such a name in version 1, whose files are read by the same rule.
         let (_directory, path) = segment_file(&layout::segment(1, &series, &PLAIN));
-        assert_eq!(Segment::open(path).unwrap_err().code(), "CORRUPT");
+        assert_holds(&Segment::open(path).unwrap(), &series);
     }
 
     for (metric, labels, reason) in [

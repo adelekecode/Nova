@@ -386,6 +386,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "NO_PASSWORD_SET",
             "REPLICATION_OFF",
             "REPLICATION_VERSION",
+            "REPLICA_TOO_OLD",
             "FAILOVER_OFF",
             "FAILOVER_ON",
             "WITNESS",

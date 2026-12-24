@@ -62,8 +62,9 @@ RETENTION SET cpu 7d
   one of them, because averages of averages are wrong. It is calculated from the sum and the count.
 - **The limit** is how long the values are kept, `forever` if it isn't given. It belongs to the rule. Neither the
   default limit of the database nor a rule of `RETENTION` applies to rollups.
-- **The name** is the metric and the width if it isn't given, such as `cpu:1m`. A name after `AS` has at most 255
-  bytes.
+- **The name** is the metric and the width if it isn't given, such as `cpu:1m`. With the function, a name can
+  have at most 512 bytes more than the metric of its series, because of the
+  [labels that it is stored with](#names-that-get-longer).
 
 The values are ordinary series with the labels of the series they come from. The metric is the name and the
 function: `cpu:1m:max{host="web-01"}`. The timestamp is the start of the period. They are stored, compressed,

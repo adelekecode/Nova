@@ -91,6 +91,14 @@ fn open_with_limit(setup: &Setup, directory: &Path, retention: &'static str) -> 
     setup.open(directory)
 }
 
+/// Refuses merges, for tests with three segments of the same size, which would be merged sooner or later.
+fn keep_every_segment(stage: Stage) -> io::Result<()> {
+    match stage {
+        Stage::MergeWritten => Err(io::Error::other("this test keeps every segment")),
+        _ => Ok(()),
+    }
+}
+
 /// Writes points that get a segment of their own.
 fn write_segment(engine: &Engine, series: &str, timestamps: &[i64]) {
     let count = engine.disk_segment_count();
@@ -131,7 +139,7 @@ fn required(directory: &Path) -> RequiredFiles {
 fn a_backup_with_more_notes_than_fit_joins_them() {
     let places = Places::new();
     let setup = setup("forever");
-    let engine = setup.open(&places.data());
+    let engine = setup.open_with(&places.data(), keep_every_segment);
     for first in [10, 20, 30, 40] {
         write_segment(&engine, "cpu", &[first, first + 1, first + 2, first + 3]);
     }
@@ -351,10 +359,7 @@ fn points_that_have_expired_do_not_come_back() {
     let setup = setup("1d");
     // Three segments of the same size would be merged into one, sooner or later, so that the backup could have
     // one or three.
-    let engine = setup.open_with(&places.data(), |stage| match stage {
-        Stage::MergeWritten => Err(io::Error::other("this test keeps every segment")),
-        _ => Ok(()),
-    });
+    let engine = setup.open_with(&places.data(), keep_every_segment);
     let old = START - DAY;
     write_segment(&engine, "cpu", &[old, old + 1, old + 2, old + 3]);
     write_segment(&engine, "cpu", &[old + 4, old + 5, START, START + 1]);
@@ -548,7 +553,7 @@ fn a_limit_is_only_stored_if_there_is_one() {
 fn an_interrupted_restore_is_never_opened() {
     let places = Places::new();
     let setup = setup("1d");
-    let engine = setup.open(&places.data());
+    let engine = setup.open_with(&places.data(), keep_every_segment);
     let old = START - DAY;
     write_segment(&engine, "cpu", &[old - 4, old - 3, old - 2, old - 1]);
     write_segment(&engine, "cpu", &[old - 1, START, START + 1, START + 2]);

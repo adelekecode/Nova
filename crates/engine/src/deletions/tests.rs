@@ -17,7 +17,7 @@ use nova_query::{
     SystemClock, TimeRange,
 };
 use nova_storage::{WalFrame, WalRecord};
-use nova_types::{LabelMatcher, Listed, MatchKind, NameKind, Point, Selector};
+use nova_types::{LabelMatcher, LabelSet, Listed, MatchKind, NameKind, Point, Selector, SeriesKey};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
@@ -350,6 +350,49 @@ fn points_ranges_and_series_can_be_deleted() {
     check(&setup.open(directory.path()));
 }
 
+/// Selects the series of `cpu` that have a label.
+fn with_label(name: &str) -> Selector {
+    Selector {
+        matchers: vec![LabelMatcher {
+            name: name.into(),
+            kind: MatchKind::Exists,
+            value: String::new(),
+        }],
+        ..key_selector("cpu")
+    }
+}
+
+/// Names of labels can be any text, which is stored so that it means the same after a restart.
+#[test]
+fn any_name_of_a_label_means_itself_after_a_restart() {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let engine = setup.open(directory.path());
+    let names = ["a=\"b\",c", "a}", "two\nlines", "a"];
+    let series = names.map(|name| {
+        let labels = LabelSet::new([(name, "b")]).unwrap();
+        SeriesKey::new(key("cpu").metric, labels)
+    });
+    for series in &series {
+        engine.write(series.clone(), &Point::new(1, 1.0)).unwrap();
+    }
+    for name in &names[..3] {
+        engine
+            .delete_matching(with_label(name), ALL.0, ALL.1)
+            .unwrap();
+    }
+    let check = |engine: &Engine| {
+        let left = series.each_ref().map(|series| {
+            let points = engine.range(series, ALL.0, ALL.1).unwrap();
+            points.len()
+        });
+        assert_eq!(left, [0, 0, 0, 1]);
+    };
+    check(&engine);
+    drop(engine);
+    check(&setup.open(directory.path()));
+}
+
 #[test]
 fn deletions_that_make_no_sense_are_refused() {
     let directory = tempdir().unwrap();
@@ -360,19 +403,9 @@ fn deletions_that_make_no_sense_are_refused() {
     assert_eq!(code(delete(&engine, "*cpu", (2, 1))), "INVALID_RANGE");
     let selector = r#"*cpu{a=~"("}"#;
     assert_eq!(code(delete(&engine, selector, ALL)), "INVALID_REGEX");
-    // As text, these would mean something else after a restart, or nothing.
-    for name in ["a=\"b\",c", "", "a}"] {
-        let selector = Selector {
-            matchers: vec![LabelMatcher {
-                name: name.into(),
-                kind: MatchKind::Exists,
-                value: String::new(),
-            }],
-            ..key_selector("cpu")
-        };
-        let result = engine.delete_matching(selector, ALL.0, ALL.1);
-        assert_eq!(code(result), "INVALID_DELETION", "{name}");
-    }
+    // As text, it would mean nothing after a restart.
+    let result = engine.delete_matching(with_label(""), ALL.0, ALL.1);
+    assert_eq!(code(result), "INVALID_DELETION");
     // Nothing was changed, and the database can still be used by earlier versions.
     assert!(!directory.path().join("DELETIONS").exists());
     assert_eq!(engine.metrics().deletions.get(), 0);

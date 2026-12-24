@@ -99,7 +99,9 @@ fn rules_are_limited_and_checked() {
     let error = many(MAX_RULE_PATTERNS + 1, &pattern).unwrap_err();
     assert!(matches!(error, EngineError::RuleLimit));
 
-    let error = many(1, &|_| r#"cpu{1="a"}"#.into()).unwrap_err();
+    let mut unnamed = rule(r#"cpu{a="b"}"#, "1d");
+    unnamed.selector.matchers[0].name.clear();
+    let error = rules_of(Retention::FOREVER, vec![unnamed]).unwrap_err();
     assert_eq!(error.code(), "INVALID_RULE");
     let error = many(1, &|_| r#"cpu{a=~"("}"#.into()).unwrap_err();
     assert!(matches!(error, EngineError::Index(_)));
