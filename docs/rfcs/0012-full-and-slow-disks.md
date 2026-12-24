@@ -359,8 +359,20 @@ its length. Writes before the mark may have come before log N was durable. Write
   of them was confirmed with `always` or `group`, and with `fast` they are within what may be lost: writes wait once
   the oldest unsynced one is `max_unsynced_ms` old, and the switch doesn't change that clock.
 
-A start never drops log N+1 when log N rotted, since log N+1 then has the mark: writes in it were confirmed only after
-the mark was durable.
+Four cases need care:
+
+1. **Rot in log N, and no mark in log N+1.** Log N can hold confirmed writes from before its end while the mark isn't
+   durable yet. They are protected by log N's own marks of what was synchronized, as in any log today: damage before
+   the last of them stays damage, also without a mark in log N+1, and then log N+1 is not removed. Only what comes after
+   that mark can be a torn end.
+2. **A crash during the start that removes log N+1.** The order is: remove log N+1, synchronize the directory, and only
+   then cut log N at its last whole write or add to it. The other way round, a second power loss could leave a shorter
+   log N that looks whole beside a log N+1 that doesn't belong to it.
+3. **Log N is whole, and log N+1 has no mark**, so log N+1 is read too. Before the start confirms anything or serves a
+   replica, it synchronizes log N and writes the mark.
+4. **Log N is gone, and the mark in log N+1 names it.** That's normal if the manifest begins after log N, since a
+   checkpoint retired it, and a missing log otherwise. The same holds for logs that a backup keeps, and for `restore
+   --logs`, which reads them one after the other. The mark says nothing about points.
 
 **What a start removes has gone nowhere else.**
 
@@ -389,8 +401,9 @@ sync, log N+1 takes writes until then, beyond its usual size, and memory decides
 
 **The first test.** `power_loss.rs` loses any part of what isn't synchronized, in each file on its own: everything, half
 of what was added, zeros, or a mix of pages, in every combination for up to three files. So log N short with log N+1
-whole is among its states. Before any speed is measured, it has to find two mistakes made on purpose: a switch
-without the mark, and writes confirmed before the mark is synced.
+whole is among its states. It also loses power again during a start that removes log N+1. Before any speed is
+measured, it has to find three mistakes made on purpose: a switch without the mark, writes confirmed before the mark is
+synced, and log N cut before log N+1 is removed.
 
 Then it is measured as above: the longest wait at 20 MB/s has to get clearly shorter, and fast disks must not get
 slower. It is built on its own branch, and nothing of it is used until both hold.
