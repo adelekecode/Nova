@@ -1339,6 +1339,72 @@ mod tests {
         assert_eq!(reserved.get(), 0);
     }
 
+    /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are.
+    #[tokio::test]
+    async fn parameters_for_prometheus_count_until_it_is_their_turn() {
+        let limits = ServerLimits {
+            max_concurrent_queries: Some(1),
+            ..ServerLimits::default()
+        };
+        let server = Server::start_with(limits).await;
+        server.write("cpu", 1).await;
+        let turns = Arc::clone(server.monitor.turns.get().unwrap());
+        let turn = turns.acquire().await.unwrap();
+        let started = Instant::now();
+        let ask = async |path: &str, form: &str| {
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            let request = format!(
+                "POST /prometheus/api/v1/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}",
+                form.len()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream
+        };
+        let nested = |depth: usize| {
+            let (open, close) = ("(".repeat(depth), ")".repeat(depth));
+            format!("time=1&query={open}cpu{close}")
+        };
+        let forms = [
+            ("labels", "match[]=cpu&".repeat(5_000), "200"),
+            (
+                "query",
+                format!("time=1&query=cpu{}", "%2Bcpu".repeat(20)),
+                "200",
+            ),
+            ("query", nested(64), "200"),
+            ("query", nested(65), "400"),
+        ];
+        let mut streams = Vec::new();
+        for (path, form, _) in &forms {
+            streams.push(ask(path, form).await);
+        }
+        let sent: usize = forms.iter().map(|(_, form, _)| form.len()).sum();
+        let reserved = &server.monitor.metrics.http_body_bytes;
+        let is_counted = async {
+            while reserved.get() != sent as u64 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let is_counted = timeout(Duration::from_secs(20), is_counted).await;
+        assert!(is_counted.is_ok(), "{} of {sent}", reserved.get());
+
+        // A mistake in the parameters is answered without a turn.
+        let mut wrong = ask("query", "time=never&query=cpu").await;
+        let (answer, _) = rest(&mut wrong, started).await;
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+
+        drop(turn);
+        for (mut stream, (_, _, status)) in streams.into_iter().zip(&forms) {
+            let (answer, _) = rest(&mut stream, started).await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{answer}"
+            );
+        }
+        assert_eq!(reserved.get(), 0);
+    }
+
     #[tokio::test]
     async fn a_request_that_waits_too_long_can_come_again() {
         let mut limits = ServerLimits::default();

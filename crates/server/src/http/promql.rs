@@ -87,30 +87,38 @@ impl Session<'_> {
         body: &mut RequestBody,
         endpoint: Endpoint,
     ) -> Result<Response<Answer>, Failure> {
-        let malformed = || Refusal::new("INVALID_ARGUMENT", "the parameters are malformed");
-        let mut parameters = Vec::new();
-        // Keeps the memory reserved until there is an answer.
-        let mut received = None;
-        if head.method == Method::POST {
+        let (form, received) = if head.method == Method::POST {
             // In a form, each byte can take up to three.
             let max_bytes = self.limits.max_request_bytes.saturating_mul(3);
-            let (form, memory) = self.read(head, body, max_bytes).await?;
-            parameters = parse_parameters(&form).ok_or_else(malformed)?;
-            received = Some(memory);
-        }
-        let address = head.uri.query().unwrap_or_default();
-        parameters.extend(parse_parameters(address).ok_or_else(malformed)?);
-        let request = Request::read(endpoint, &parameters, now())?;
-        drop(parameters);
+            let (form, received) = self.read(head, body, max_bytes).await?;
+            (form, Some(received))
+        } else {
+            (String::new(), None)
+        };
+        let (address, now) = (head.uri.clone(), now());
+        let read = move |form: &str| {
+            let malformed = || Refusal::new("INVALID_ARGUMENT", "the parameters are malformed");
+            let mut parameters = parse_parameters(form).ok_or_else(malformed)?;
+            let address = address.query().unwrap_or_default();
+            parameters.extend(parse_parameters(address).ok_or_else(malformed)?);
+            Ok::<_, Failure>(Request::read(endpoint.clone(), &parameters, now)?)
+        };
+        // What is wrong with the parameters is said at once, but only their text is kept until it is this request's turn.
+        // Many short ones take several times as much memory.
+        let timeout = read(&form)?.timeout();
 
         let user = self.user_waiting();
         let queries = self.services.queries.for_user(user.as_ref());
-        let queries = match request.timeout() {
+        let queries = match timeout {
             Some(timeout) => queries.within(timeout),
             None => queries.into_owned(),
         };
         let max_text_bytes = self.limits.max_request_bytes;
         let answer = queries.run((), 0, move |runner, ()| {
+            let request = read(&form).map_err(|failure| failure.refusal)?;
+            // Once the text is gone, its memory is free for others.
+            drop(form);
+            drop(received);
             let answer = request.answer(&Context {
                 engine: &runner.engine,
                 limits: &runner.limits,
@@ -124,7 +132,6 @@ impl Session<'_> {
             Ok(answer)
         });
         let Answered { answer, room } = answer.await.map_err(Failure::from_answer)?;
-        drop(received);
         if let Err(nova_prometheus_api::Failure {
             unsupported: Some(name),
             ..
