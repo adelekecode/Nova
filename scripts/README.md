@@ -131,7 +131,8 @@ SIGKILL. Every answer is checked against what was written: each confirmed point 
 written, exact counts and sums, and no points older than the limit. It notes Nova's memory, open files, and the size and
 number of its files every minute in `samples.csv`. Once the first expiry has settled, it fails if they grew by more than
 25% and a little more, if writes became much slower, if a write was refused or none was confirmed for 30 seconds, or if
-Nova started much slower at the end. It runs for five hours in the weekly checks. `--minutes 1` tries the script.
+Nova started much slower at the end. It runs for five hours in the weekly checks, and for half an hour on a disk that
+takes 20 MB and 200 writes per second, through `systemd-run` as in `slow_disk.sh`. `--minutes 1` tries the script.
 
 ## Starting again
 
