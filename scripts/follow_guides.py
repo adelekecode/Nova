@@ -135,9 +135,11 @@ class Guide:
     def run(self, command):
         # Without a terminal, redis-cli prints its answers in another form.
         command = re.sub(r"^redis-cli ", "redis-cli --no-raw ", command)
+        # As in a terminal, the arguments of the shell don't have the command. On Linux, `pkill -f` would find it there, and
+        # stop the shell too.
         done = subprocess.run(
-            self.local(command), shell=True, cwd=self.directory, env=self.environment, text=True, timeout=TIMEOUT,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            ["/bin/sh", "-c", 'eval "$GUIDE_LINE"'], cwd=self.directory, text=True, timeout=TIMEOUT,
+            env={**self.environment, "GUIDE_LINE": self.local(command)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )  # fmt: skip
         return self.named(done.stdout), done.returncode
 
