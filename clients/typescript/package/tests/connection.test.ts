@@ -122,7 +122,7 @@ test("a connection that ends in the middle", async (context) => {
 });
 
 test("something that isn't Nova, or has too many connections", async (context) => {
-  for (const greeting of ["ERR TOO_MANY_CONNECTIONS maximum connection limit reached\n", "HTTP/1.1 400 Bad Request\r\n\r\n", ""]) {
+  for (const greeting of ["-ERR max number of clients reached\r\n", "HTTP/1.1 400 Bad Request\r\n\r\n", ""]) {
     const port = await listen(context, undefined, (socket) => socket.end(greeting));
     await rejects(openConnection(at(port)), (error: Error) => {
       ok(error instanceof NotConnected);
@@ -131,6 +131,15 @@ test("something that isn't Nova, or has too many connections", async (context) =
       return true;
     });
   }
+});
+
+test("a server without a place isn't one that refuses the login", async (context) => {
+  const port = await listen(context, (_command, socket) => void socket.end("-ERR max number of clients reached\r\n"));
+  await rejects(openConnection(at(port)), (error: Error) => {
+    ok(error instanceof NotConnected);
+    strictEqual(error.message, `can't connect to Nova at 127.0.0.1:${port}: all its connections are taken`);
+    return true;
+  });
 });
 
 test("errors of the system say what is wrong", async () => {

@@ -8,6 +8,8 @@ import { unexpected } from "./answers.ts";
 const CONNECT_TIMEOUT = 5000;
 /** A wrong password takes a second, and others may wait for theirs. */
 const LOGIN_TIMEOUT = 10_000;
+/** What a server without a place for the connection sends, as Redis does, before it reads anything. */
+const NO_PLACE = "ERR max number of clients reached";
 
 export async function openConnection({ host, port, user, password }: Address, loginTimeout = LOGIN_TIMEOUT): Promise<Connection> {
   const client = createClient({
@@ -49,6 +51,10 @@ class RedisConnection implements Connection {
       await this.#client.connect();
     } catch (error) {
       this.#client.destroy();
+      // It looks like the answer to the login, but another attempt can succeed.
+      if (error instanceof ErrorReply && error.message === NO_PLACE) {
+        throw new NotConnected(`can't connect to Nova at ${this.#name}: all its connections are taken`);
+      }
       if (error instanceof ErrorReply) throw loginError(serverError(error));
       throw this.#explain(error, `can't connect to Nova at ${this.#name}`, ": it ended the connection. Perhaps it has too many, or isn't Nova");
     } finally {

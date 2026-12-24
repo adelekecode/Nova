@@ -703,6 +703,35 @@ async fn clients_share_a_server_that_has_no_place_left() {
     first.write(&cpu(), Point::new(2, 1.0)).await.unwrap();
 }
 
+/// A write that got no connection wasn't sent, so it can be repeated without a doubt.
+#[tokio::test]
+async fn a_write_that_a_full_server_refused_is_not_uncertain() {
+    let directory = tempdir().unwrap();
+    let limits = ServerLimits {
+        max_connections: 1,
+        client_idle_timeout: Duration::from_secs(1),
+        ..ServerLimits::default()
+    };
+    let server = Server::start_at("127.0.0.1:0", directory.path(), limits).await;
+    let options = Options::new(server.address.to_string());
+    let first = options.clone().retries(0).connect().await.unwrap();
+    sleep(limits.client_idle_timeout).await;
+    let second = options.retries(5).connect().await.unwrap();
+    second.write(&cpu(), Point::new(1, 1.0)).await.unwrap();
+
+    // The server closed its connection for the second client, and has no place for another one.
+    let error = first.write(&cpu(), Point::new(2, 1.0)).await.unwrap_err();
+    assert!(matches!(error, Error::Connect { .. }), "{error}");
+    assert!(!error.is_uncertain());
+    let source = std::error::Error::source(&error).unwrap().to_string();
+    assert_eq!(
+        source,
+        "ERR TOO_MANY_CONNECTIONS maximum connection limit reached"
+    );
+    let points = second.range(&cpu(), ALL).await.unwrap();
+    assert_eq!(points, [Point::new(1, 1.0)]);
+}
+
 #[tokio::test]
 async fn refusals_are_reported() {
     let directory = tempdir().unwrap();

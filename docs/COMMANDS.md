@@ -662,7 +662,7 @@ identifier that a client can match on without parsing the human-readable message
 | `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
-| `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
+| `TOO_MANY_CONNECTIONS` | All [`max_connections`](OPERATIONS.md#configuration-file) are taken. nova-cli, Nova's Rust client and [HTTP](HTTP.md) show this code. The server itself sends `-ERR max number of clients reached` as the first line, whatever the protocol, and closes the connection. Nothing was carried out |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |

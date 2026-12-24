@@ -81,6 +81,18 @@ impl Server {
         options: EngineOptions,
         monitor: Arc<Monitor>,
     ) -> Self {
+        let limits = ServerLimits::default();
+        Self::start_limited(listener, directory, settings, options, monitor, limits)
+    }
+
+    fn start_limited(
+        listener: TcpListener,
+        directory: &Path,
+        settings: &ReplicationSettings,
+        options: EngineOptions,
+        monitor: Arc<Monitor>,
+        limits: ServerLimits,
+    ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
             replication: prepared.as_ref().and_then(super::Prepared::engine_options),
@@ -100,7 +112,6 @@ impl Server {
                     let _ = stopped.await;
                     Ok(())
                 };
-                let limits = ServerLimits::default();
                 let served = serve_replicated(
                     listener.into(),
                     engine,
@@ -221,6 +232,46 @@ async fn bind_again(address: SocketAddr) -> TcpListener {
             result => return result.unwrap(),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_says_that_its_primary_is_full_and_joins_once_there_is_a_place() {
+    let primary_directory = data_directory();
+    let limits = ServerLimits {
+        max_connections: 1,
+        ..ServerLimits::default()
+    };
+    let primary = Server::start_limited(
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        primary_directory.path(),
+        &primary_settings(),
+        EngineOptions::default(),
+        Arc::default(),
+        limits,
+    );
+    write(primary.address, "cpu", 1..=3).await;
+    let mut only = BufReader::new(TcpStream::connect(primary.address).await.unwrap());
+    only.write_all(b"PING\n").await.unwrap();
+    let mut answer = String::new();
+    only.read_line(&mut answer).await.unwrap();
+    assert_eq!(answer, "PONG\n");
+
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica says why it can't join", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("TOO_MANY_CONNECTIONS"))
+    })
+    .await;
+    assert!(replica.timestamps("cpu").is_empty());
+
+    drop(only);
+    wait_until("the replica has the points", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    assert_eq!(primary_failure(&replica), None);
+    replica.stop().await;
+    primary.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

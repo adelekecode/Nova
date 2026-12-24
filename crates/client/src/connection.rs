@@ -127,6 +127,10 @@ impl Connection {
         let result = connection
             .exchange(&requests, expected.len(), Duration::MAX, &mut answers)
             .await;
+        // Only here, because a server without a place says so in the first line.
+        if let Some(first) = answers.first_mut() {
+            nova_protocol::read_first_line(first);
+        }
         // Something else than Nova could send back what it was sent, and that must not end up in an error.
         answers
             .retain(|answer| password.is_none_or(|password| !answer.contains(password.reveal())));
