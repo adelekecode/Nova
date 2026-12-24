@@ -9,23 +9,30 @@ use nova_fuzz::{Input, contents, layout, write_file};
 use nova_storage::{Backup, BackupEntry, BackupFile};
 
 /// The paths that are valid, besides those of segments.
-const FILES: [(&str, BackupFile); 4] = [
+const FILES: [(&str, BackupFile); 5] = [
     ("RULES", BackupFile::Rules),
     ("DELETIONS", BackupFile::Deletions),
     ("DESCRIPTIONS", BackupFile::Descriptions),
     ("segments/MANIFEST", BackupFile::Manifest),
+    ("GAPS", BackupFile::Gaps),
 ];
+/// The version of a list with notes of gaps. Others have version 1.
+const WITH_GAPS: u32 = 2;
 
 fuzz_target!(|input: &[u8]| {
     let mut input = Input(input);
     let kind = input.byte();
-    let version = u32::from(input.byte() % 8 == 7) + 1;
+    let version = match input.byte() {
+        255 => 3,
+        byte if byte % 8 == 7 => WITH_GAPS,
+        _ => 1,
+    };
 
     let file = match kind % 4 {
         3 => input.0.to_vec(),
         // Random bytes rarely have a valid path, so most inputs choose between some.
         0 => with_checksums(version, input.0),
-        _ => with_checksums(version, &body(&mut input)),
+        _ => with_checksums(version, &body(version, &mut input)),
     };
     let path = write_file("BACKUP", &file);
     let directory = path.parent().expect("a file has a directory");
@@ -62,7 +69,7 @@ fn text(body: &mut Vec<u8>, text: &[u8]) {
 }
 
 /// Builds a list that is mostly valid.
-fn body(input: &mut Input) -> Vec<u8> {
+fn body(version: u32, input: &mut Input) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend(input.number().to_le_bytes());
     body.extend(input.number().to_le_bytes());
@@ -77,12 +84,16 @@ fn body(input: &mut Input) -> Vec<u8> {
             _ if position == 0 => b"segments/MANIFEST".to_vec(),
             0 => input.bytes().to_vec(),
             1..=4 => FILES[usize::from(kind) - 1].0.as_bytes().to_vec(),
+            5 if version == WITH_GAPS => b"GAPS".to_vec(),
             _ => format!("segments/{:020}.seg", input.number()).into_bytes(),
         };
         text(&mut body, &path);
         body.extend(input.number().to_le_bytes());
         body.extend([input.byte(); 4]);
         body.extend(u32::from(input.byte() / 128).to_le_bytes());
+    }
+    if version == WITH_GAPS {
+        body.extend(u64::from(input.byte() / 64).to_le_bytes());
     }
     if input.byte() % 8 == 7 {
         body.push(input.byte());
@@ -112,7 +123,11 @@ fn read_text<'a>(body: &mut &'a [u8]) -> Option<&'a str> {
 
 /// Reads the file as RFC 0020 describes it, or returns `None` if any part of it is wrong.
 fn read(file: &[u8]) -> Option<Backup> {
-    let body = file.strip_prefix(&layout::header(*b"NVBK", 1)[..])?;
+    let read_as = |version| {
+        let body = file.strip_prefix(&layout::header(*b"NVBK", version)[..])?;
+        Some((version, body))
+    };
+    let (format, body) = read_as(1).or_else(|| read_as(WITH_GAPS))?;
     let (mut body, checksum) = body.split_last_chunk()?;
     if u32::from_le_bytes(*checksum) != crc32fast::hash(body) {
         return None;
@@ -138,7 +153,10 @@ fn read(file: &[u8]) -> Option<Backup> {
         }
         files.push(entry);
     }
+    let has_gaps = format == WITH_GAPS;
+    let left_out_segments = if has_gaps { number(body)? } else { 0 };
     let is_valid = body.is_empty()
+        && paths.contains("GAPS") == has_gaps
         && paths.contains("segments/MANIFEST")
         && !version.chars().any(char::is_control);
     is_valid.then_some(Backup {
@@ -147,6 +165,7 @@ fn read(file: &[u8]) -> Option<Backup> {
         version,
         points,
         files,
+        left_out_segments,
     })
 }
 

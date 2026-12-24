@@ -135,7 +135,7 @@ fn series(input: &mut Input) -> Vec<Series> {
             1 => key(&metric, &[("host", "a")]),
             2 => key(&metric, &[("host", "a"), ("region", "são")]),
             3 => key(&metric, &[("host", "b")]),
-            // The rest only fits into version 2, up to the limits that it has.
+            // The rest was never written in version 1, up to the limits that readers have.
             4 => stored_key(&metric, &[("host", "b\n")]),
             5 => stored_key(&metric, &[("service.name", "\0"), ("é", "\u{85}")]),
             6 => {
