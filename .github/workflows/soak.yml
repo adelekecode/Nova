@@ -1,0 +1,63 @@
+# Runs Nova for hours under load and checks every answer and its growth, once a week and by hand. See scripts/README.md.
+name: Soak
+
+on:
+  # Saturdays, when no other weekly check runs.
+  schedule:
+    - cron: "13 7 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    name: Soak for five hours
+    runs-on: ubuntu-24.04
+    # The build takes a few minutes, the run five hours, and the last start and read a few more.
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - run: cargo build --release --locked -p nova-server
+      - run: python3 scripts/soak.py target/release/nova-server --hours 5 --work "$RUNNER_TEMP/soak"
+      - name: Keep the log and the samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak
+          path: |
+            ${{ runner.temp }}/soak/nova.log
+            ${{ runner.temp }}/soak/samples.csv
+          if-no-files-found: ignore
+
+  # The same checks for half an hour on a disk that takes 20 MB and 200 writes per second, as a cheap disk in the cloud:
+  # merges and expiry compete with writes for it, and restarts read back every series. The limit applies to the
+  # program and Nova, through a control group.
+  slow-soak:
+    name: Soak for half an hour on a slow disk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - run: cargo build --release --locked -p nova-server
+      - run: |
+          disk="$RUNNER_TEMP/slow-soak"
+          mkdir "$disk"
+          sudo systemd-run --quiet --scope "--uid=$(id -u)" \
+            -p "IOWriteBandwidthMax=$disk 20M" -p "IOWriteIOPSMax=$disk 200" \
+            python3 scripts/soak.py target/release/nova-server --minutes 30 --retention 5m --expiry-delay-ms 5000 \
+            --settle-minutes 8 --restart-settle-minutes 3 --sample-seconds 20 --work "$disk/work"
+      - name: Keep the log and the samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slow-soak
+          path: |
+            ${{ runner.temp }}/slow-soak/work/nova.log
+            ${{ runner.temp }}/slow-soak/work/samples.csv
+          if-no-files-found: ignore
