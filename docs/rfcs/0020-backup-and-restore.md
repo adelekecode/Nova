@@ -422,9 +422,14 @@ backups.
 **Logs have the time already.** Every salted log has marks: after each synchronization, in front of the next writes,
 Nova writes how far the log is durable and the time, in milliseconds. With `durability = fast`, a log is synchronized
 at least once in `max_unsynced_ms`, a second by default, and with the other modes after every commit. So there is a mark
-at least once a second while writes come, as Redis's `#TS` lines, and **no new kind of record is needed**. Logs keep
-their format, `NEWEST_RECORD` of replication and `NEEDS` stay, and earlier builds read archived logs as any other.
-Marks aren't changes, so they don't count in positions.
+about once a second while writes come, as Redis's `#TS` lines, and **no new kind of record is needed**. Logs keep their
+format, `NEWEST_RECORD` of replication and `NEEDS` stay, and earlier builds read archived logs as any other. Marks
+aren't changes, so they don't count in positions. A mark takes its time right before the write that follows it, so a
+quiet period stays exact.
+
+**A second is the usual distance, not a promise.** A mark only comes once the log is durable further. While a
+synchronization takes longer, on a slow disk, or fails, marks are further apart, and so are the places where a restore
+can stop. Every restore prints the distance between the two marks around the place where it stopped.
 
 ### Restoring
 
@@ -440,15 +445,20 @@ the logs, so they come back in their order, with the limits of that moment.
   most common need after an accident, and the last second before it has no later mark.
 - **With `--until`, it stops in front of the first mark that is later than the moment.** It never cuts a write or a
   batch. Writes between the last mark before the moment and the first one after it may be from after the moment: the
-  precision is the distance of marks, a second at most while writes come.
+  precision is the distance of marks, usually a second while writes come.
+- **A moment after the last mark is the end of the logs,** if the live log of the old data directory is there and its
+  end is intact: nothing was written between the last write and the moment. A server that got its last write at
+  10:00 and is restored to 13:00 is restored to the end, and the restore says "the last write is from about 10:00".
 - **Clocks go back and jump.** Marks are taken as they are, in the order of the log, so the rule stays the same: the
   first mark later than the moment ends the restore. If the clock was a day ahead for a minute, every moment of that
   day stops at the start of that minute, and the writes from then on aren't restored. That is never more than was
   asked for. The restore says when marks went back or jumped by more than a minute after the place where it stopped,
   with the moments around it. `--until-position <log>:<byte>` stops in front of an exact place instead, which the
   output of every restore names.
-- **It always prints where it really stopped:** the time of the last mark before it, the log and the byte, and how many
-  changes it replayed.
+- **It always prints where it really stopped:** the time of the last mark before it, the distance to the next one, the
+  log and the byte, and how many changes it replayed.
+- **The old data directory is only read.** The restore takes the lock that the server takes, so it refuses while the
+  server runs there, and while it reads, that server can't start.
 
 ### A history of its own
 
@@ -457,10 +467,17 @@ Positions of replication fit this: every archived log begins with the ID of its 
 
 - **The archive needs positions.** With `log_archive_max_bytes`, a server without replication gets a stream ID as a
   primary does (in `REPLICATION`, with the role `off`), and writes positions into its logs. Nothing else of replication
-  starts.
+  starts. If replication starts later, the stream goes on.
+- **Data from before isn't in the logs.** A server that turns the archive on with data counts that data as the first
+  change, which no log has, as a new primary with data does: its first position is 1, not 0. So the logs never seem to
+  reach back to the beginning. Only a backup made after that fits the archive, and a restore from an older one says
+  so. A new replica of such a server gets a copy, and never follows from a position whose earlier data it lacks.
+- **Turning the archive off ends its stream.** Logs written without it have no positions, so the archive and the file
+  `REPLICATION` with the role `off` are deleted. Turned on again, the archive begins with a new stream, at position 1.
 - **A backup notes where its logs begin:** an unlisted file `POSITION`, like `NEEDS`, with the stream, the term and the
-  position of its first log. Earlier builds ignore it. A restore with `--logs` refuses logs of another stream, and a
-  gap in the positions.
+  position of its first log, and a checksum of its own. Earlier builds ignore it. A damaged one counts as missing: the
+  backup alone can still be restored, and with `--logs` it is refused. A restore with `--logs` also refuses logs of
+  another stream, and a gap in the positions.
 - **A restored database gets a new stream ID,** and its logs numbers after the last log that was replayed. Its replicas
   need a copy, as after any restore.
 - **A replica can keep an archive of its own.** Its logs have the positions of its primary's stream, so its archive
@@ -473,7 +490,9 @@ The restore refuses and writes nothing. Every refusal names the nearest moment t
 | Case | The message says |
 | --- | --- |
 | The moment is before the backup | The backup is from X. Choose an older one |
-| The moment is after the last mark | The logs reach until Y. Without `--until`, everything is restored |
+| The moment is in the future | It is now X |
+| The moment is after the last mark, and the live log is missing or its end damaged | The logs reach until Y, and writes after it may be missing |
+| The backup is older than the archive, or has no intact `POSITION` | The archive begins at X. Choose a backup made after it |
 | A log is missing in between, or of another stream | Which one, and the last moment before it |
 | A log is damaged | Where, and the last moment before the damage |
 
@@ -485,6 +504,7 @@ There is no option to go past a gap.
 - A random test with a model: random writes, deletions, limits, and steps of the clock, also back and forward; every
   second that the archive reaches is restored and compared with the model at that mark.
 - A restore of a restored database never takes the logs of the first history.
+- A new replica of a server whose archive began over data, or was off for a while, gets a copy and every point (built).
 
 ## Failure modes
 
