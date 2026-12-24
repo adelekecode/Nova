@@ -125,9 +125,9 @@ pub struct ServerLimits {
     pub query: Limits,
     /// What a query answers if points that it needs can't be read.
     pub incomplete_answers: IncompleteAnswers,
-    /// How much memory answers that wait for clients may take together, without the first 64 KiB of each. Bodies
-    /// of requests over HTTP may take half as much together, and their points as much. Nova lowers it on machines
-    /// with little memory.
+    /// How much memory answers that wait for clients may take together, without the first 64 KiB of each. Requests
+    /// over HTTP may take as much again, for their bodies, their points, and the series that they named. Nova lowers
+    /// it on machines with little memory.
     pub max_waiting_bytes: usize,
 }
 
