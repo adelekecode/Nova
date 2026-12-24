@@ -74,7 +74,9 @@ use metrics::Failures;
 pub use metrics::{DamagedLog, EngineMetrics, EngineStatus};
 use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
-use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
+use nova_query::{
+    Cancellation, Execution, Limits, Query, QueryError, QueryResult, Selection, SystemClock,
+};
 pub use nova_storage::{
     Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment,
     LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment,
@@ -1477,6 +1479,12 @@ impl Engine {
         limits: &Limits,
         cancellation: &Cancellation,
     ) -> Result<QueryResult, QueryError> {
+        if let Selection::Matching(selector) = query.selection() {
+            let rules = self.shared.rules.get();
+            if let Some(rule) = rules.rollups().named(&selector.metric) {
+                return self.query_rollup(rule, selector, query, limits, cancellation);
+            }
+        }
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let cutoffs = self.shared.visible();
         let deletions = self.shared.deletions();
@@ -1493,6 +1501,15 @@ impl Engine {
         query: &Query,
         execution: Execution,
     ) -> Result<QueryResult, QueryError> {
+        self.read_view(view, |reader| execution.run(query, reader))
+    }
+
+    /// Reads a view. Blocks that can't be read are left out and noted.
+    fn read_view<T>(
+        &self,
+        view: &View,
+        read: impl FnOnce(&view::Reader) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
         let metrics = &self.shared.metrics;
         let reader = view.reader(&metrics.blocks_read);
         let reader = reader.with_gaps(
@@ -1500,7 +1517,7 @@ impl Engine {
             &metrics.reads_repeated,
             self.shared.now().wall,
         );
-        let result = execution.run(query, &reader);
+        let result = read(&reader);
         self.shared.report_new_gaps();
         result
     }

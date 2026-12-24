@@ -329,6 +329,39 @@ async fn reports_structured_errors_over_tcp() {
     server.await.expect("server task");
 }
 
+#[tokio::test]
+async fn a_rollup_can_be_queried_by_its_name() {
+    let (address, shutdown, server) = start_server().await;
+    let answers = send_all(
+        address,
+        &[
+            "ROLLUP SET cpu EVERY 1m",
+            "BATCH cpu{host=\"a\"} 1000 1 cpu{host=\"a\"} 61000 3 cpu{host=\"b\"} 2000 8",
+            "QUERY cpu:1m 0 119999 AVG EVERY 120000",
+            "QUERY cpu 0 119999 AVG EVERY 120000",
+            "QUERY cpu:1m 0 119999",
+            "QUERY cpu:1m 0 119999 MAX EVERY 90000",
+        ],
+    )
+    .await;
+    assert_eq!(answers[..2], ["OK", "OK"]);
+    assert_eq!(answers[2], answers[3].replace("cpu", "cpu:1m"));
+    assert!(answers[3].contains("host"), "{}", answers[3]);
+    assert!(
+        answers[4].starts_with("ERR NOT_IN_ROLLUP "),
+        "{}",
+        answers[4]
+    );
+    assert!(
+        answers[5].starts_with("ERR INVALID_BUCKET EVERY must be a multiple of 60000"),
+        "{}",
+        answers[5]
+    );
+
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
 /// Otherwise, a web page could make a browser carry out commands, which it sends as the text of a form.
 #[tokio::test]
 async fn nothing_in_an_http_request_is_carried_out() {
