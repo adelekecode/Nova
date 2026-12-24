@@ -1,11 +1,17 @@
 //! Result calculation and output.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
-use crate::{load::Workload, local_server::ServerSettings};
+use crate::{
+    load::{FloodMode, Workload},
+    local_server::ServerSettings,
+};
 use nova_engine::Durability;
 
 /// Everything needed to interpret and compare a run.
@@ -96,11 +102,14 @@ impl Report {
 pub struct ScenarioResult {
     pub clients: usize,
     pub batch_size: usize,
-    /// Clients that created new series as fast as they could meanwhile.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub flooders: usize,
+    /// What a client did that created new series as fast as it could, in the middle third of the measurement.
+    #[serde(default, skip_serializing_if = "FloodMode::is_none")]
+    pub flood_mode: FloodMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flood: Option<Flood>,
+    /// The other clients' writes and reads in each third of the measurement: before, during, and after the flood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phases: Option<Phases>,
     #[serde(flatten)]
     pub writes: Measurement,
     /// Writes that were due, but that the server was too far behind to be sent. Their latencies are
@@ -120,6 +129,79 @@ pub struct ScenarioResult {
     pub longest_waits: LongestWaits,
 }
 
+/// What the client that created new series achieved.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Flood {
+    /// Series that were created.
+    pub created_series: usize,
+    /// Series per second, over the time that the flood ran.
+    pub series_per_second: f64,
+    /// Requests that were refused, by their code.
+    pub refused: BTreeMap<String, usize>,
+    /// Seconds from the start of the flood until the first refusal, if there was one.
+    pub first_refusal_s: Option<f64>,
+    /// Requests of `churn` that deleted the series of an earlier request, and those of them that were refused.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deletions: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub refused_deletions: usize,
+    /// What the server's process had in memory. Only known for a server that `nova-bench` started itself.
+    pub server_memory: ServerMemory,
+}
+
+impl Flood {
+    fn print(&self, mode: FloodMode) {
+        let refused: Vec<_> = self
+            .refused
+            .iter()
+            .map(|(code, count)| format!("{count} {code}"))
+            .collect();
+        let refused = if refused.is_empty() {
+            "none".to_owned()
+        } else {
+            refused.join(", ")
+        };
+        let first = self.first_refusal_s.map_or_else(String::new, |seconds| {
+            format!(", the first after {seconds:.2} s")
+        });
+        println!(
+            "{:>14} {mode:?}: {} series created, {:.0} per second; refused: {refused}{first}",
+            "flood", self.created_series, self.series_per_second,
+        );
+        if self.deletions > 0 {
+            println!(
+                "{:>14} {} requests deleted earlier series, {} of them refused",
+                "", self.deletions, self.refused_deletions
+            );
+        }
+        let memory = &self.server_memory;
+        let shown = |bytes: Option<u64>| {
+            bytes.map_or_else(|| "?".to_owned(), |bytes| format!("{:.1}", mib(bytes)))
+        };
+        if memory.most.is_some() {
+            println!(
+                "{:>14} server memory MiB: limit {}, at first refusal {}, most {}, at end {}",
+                "",
+                shown(memory.limit),
+                shown(memory.at_first_refusal),
+                shown(memory.most),
+                shown(memory.at_end)
+            );
+        }
+    }
+}
+
+/// Memory of the server's process, as the system reports it, in bytes.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ServerMemory {
+    /// What the server may use for series and points, if `nova-bench` set it.
+    pub limit: Option<u64>,
+    /// At the first refusal, at most, and at the end of the measurement.
+    pub at_first_refusal: Option<u64>,
+    pub most: Option<u64>,
+    pub at_end: Option<u64>,
+}
+
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde passes a reference"
@@ -128,17 +210,20 @@ const fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
-/// What the clients that created new series achieved in the measured part of a scenario.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Flood {
-    /// Series that were created.
-    pub created_series: usize,
-    /// Series per second.
-    pub series_per_second: f64,
-    /// Requests that were refused, by their code.
-    pub refused: std::collections::BTreeMap<String, usize>,
-    /// Seconds from the start of the measurement until the first refusal, if there was one.
-    pub first_refusal_s: Option<f64>,
+/// The other clients' writes and reads before, during, and after a flood, each over a third of the measurement.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Phases {
+    pub before: Phase,
+    pub during: Phase,
+    pub after: Phase,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Phase {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<Measurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Measurement>,
 }
 
 /// The longest wait for a write in every second of a scenario.
@@ -180,26 +265,21 @@ impl ScenarioResult {
             println!("{:>14} {}", "reads", reads.row());
         }
         if let Some(flood) = &self.flood {
-            let refused: Vec<_> = flood
-                .refused
-                .iter()
-                .map(|(code, count)| format!("{count} {code}"))
-                .collect();
-            let first = flood.first_refusal_s.map_or_else(String::new, |seconds| {
-                format!(", the first after {seconds:.1} s")
-            });
-            println!(
-                "{:>14} {} clients created {} series, {:.0} per second; refused: {}{first}",
-                "flood",
-                self.flooders,
-                flood.created_series,
-                flood.series_per_second,
-                if refused.is_empty() {
-                    "none".to_owned()
-                } else {
-                    refused.join(", ")
-                },
-            );
+            flood.print(self.flood_mode);
+        }
+        if let Some(phases) = &self.phases {
+            for (name, phase) in [
+                ("before", &phases.before),
+                ("during", &phases.during),
+                ("after", &phases.after),
+            ] {
+                if let Some(writes) = &phase.writes {
+                    println!("{:>14} {}", format!("{name} writes"), writes.row());
+                }
+                if let Some(reads) = &phase.reads {
+                    println!("{:>14} {}", format!("{name} reads"), reads.row());
+                }
+            }
         }
         if self.unsent_requests > 0 {
             println!(

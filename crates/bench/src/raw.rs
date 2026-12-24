@@ -229,6 +229,18 @@ impl Connection {
         Ok(())
     }
 
+    /// Sends one request in Nova's own protocol, and returns its answer as it is, also if the request was refused.
+    pub async fn ask(&mut self, words: &[&str]) -> anyhow::Result<String> {
+        ensure!(
+            self.expected.is_empty(),
+            "other requests wait for their answers"
+        );
+        encode(words, false, &mut self.requests);
+        self.writer.write_all(self.requests.as_bytes()).await?;
+        self.requests.clear();
+        self.read_line().await
+    }
+
     /// Reads a line, and returns it without the line break.
     async fn read_line(&mut self) -> anyhow::Result<String> {
         self.answer.clear();

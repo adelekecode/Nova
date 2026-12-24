@@ -21,7 +21,7 @@ use clap::{Args, Parser, Subcommand, value_parser};
 
 use client::{Server, ServerInfo, server_info};
 use dataset::{Dataset, Order};
-use load::{Scenario, Totals, Workload};
+use load::{FloodMode, Process, Scenario, Totals, Workload};
 use local_server::{LocalServer, ProcessUsage, ServerSettings};
 use nova_client::Encryption;
 use nova_server::{PASSWORD_VARIABLE, read_password};
@@ -88,10 +88,12 @@ struct LoadArguments {
     /// Numbers of concurrent clients to test.
     #[arg(long, value_delimiter = ',', default_value = "1,4,16")]
     clients: Vec<usize>,
-    /// Numbers of clients to test that create new series as fast as they can while the others write to theirs, to
-    /// show what a client that floods the server with series takes from the others. Each request has 50.
-    #[arg(long, value_delimiter = ',', default_value = "0")]
-    flooders: Vec<usize>,
+    /// What a client does that creates new series as fast as it can, 50 in each request, in the middle third of the
+    /// measurement: nothing (`none`), go on after it is refused (`keep`), stop at the first refusal (`stop`), or delete
+    /// older series so that they come and go (`churn`). Each one given is a combination of its own. The results show
+    /// the others' writes and reads before, during, and after it, and the memory of a temporary server.
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "none")]
+    flood: Vec<FloodMode>,
     /// Numbers of points per request to test. One uses `WRITE`, more use `BATCH`. Defaults to
     /// 1,10,37, or to 1,10,20 for datasets with longer metric names.
     #[arg(long, value_delimiter = ',')]
@@ -241,18 +243,18 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
 
     let mut report: Option<Report> = None;
     for &batch_size in &arguments.batch_sizes {
-        for (&clients, &flooders) in pairs(&arguments.clients, &arguments.flooders) {
+        for (&clients, &flood) in pairs(&arguments.clients, &arguments.flood) {
             let scenario = Scenario {
                 clients,
                 batch_size,
-                flooders,
+                flood,
                 warmup: Duration::from_secs(arguments.warmup_seconds),
                 duration: Duration::from_secs(arguments.seconds),
                 workload: arguments.workload(),
             };
             let (server, result) = match &running_server {
                 Some(server) => {
-                    let (result, _) = run(server, scenario).await?;
+                    let (result, _) = run(server, scenario, None).await?;
                     (server_info(server).await?, result)
                 }
                 // A fresh database per scenario keeps earlier runs from affecting later ones.
@@ -289,10 +291,7 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
 
 /// Every combination of the two lists, with the second one changing fastest, so that runs with and without flooding
 /// are next to each other.
-fn pairs<'a>(
-    first: &'a [usize],
-    second: &'a [usize],
-) -> impl Iterator<Item = (&'a usize, &'a usize)> {
+fn pairs<'a, A, B>(first: &'a [A], second: &'a [B]) -> impl Iterator<Item = (&'a A, &'a B)> {
     first
         .iter()
         .flat_map(move |a| second.iter().map(move |b| (a, b)))
@@ -305,16 +304,20 @@ async fn run_on_new_server(
     scenario: Scenario,
 ) -> anyhow::Result<(ServerInfo, ScenarioResult)> {
     let mut server = LocalServer::start(&arguments.data_dir, arguments.server)?;
-    let (mut result, totals) = run(&server.servers(), scenario).await?;
+    let process = Process {
+        id: server.process_id(),
+        memory_limit_bytes: arguments.server.max_memory_mib.map(|mib| mib * 1024 * 1024),
+    };
+    let (mut result, totals) = run(&server.servers(), scenario, Some(process)).await?;
     // Read usage first, because counting points also takes processor time.
     let process = server
         .process_usage()
         .inspect_err(|error| eprintln!("warning: server usage is unknown: {error:#}"))
         .ok();
-    let info = server_with_points(&server.servers(), totals.points).await?;
+    let info = server_with_points(&server.servers(), &totals).await?;
 
     let restart = server.restart()?;
-    server_with_points(&server.servers(), totals.points)
+    server_with_points(&server.servers(), &totals)
         .await
         .context("after a restart")?;
     server.stop()?;
@@ -332,9 +335,13 @@ async fn run_on_new_server(
 }
 
 /// Runs a scenario, and adds what it cost this program.
-async fn run(servers: &[Server], scenario: Scenario) -> anyhow::Result<(ScenarioResult, Totals)> {
+async fn run(
+    servers: &[Server],
+    scenario: Scenario,
+    process: Option<Process>,
+) -> anyhow::Result<(ScenarioResult, Totals)> {
     let before = own_cpu_seconds();
-    let (mut result, totals) = load::run(servers, scenario).await?;
+    let (mut result, totals) = load::run(servers, scenario, process).await?;
     if let (Some(before), Some(after)) = (before, own_cpu_seconds()) {
         let cpu_seconds = after - before;
         result.client_usage = Some(ClientUsage {
@@ -351,10 +358,13 @@ fn own_cpu_seconds() -> Option<f64> {
     usage.ok().map(|usage| usage.cpu_seconds)
 }
 
-async fn server_with_points(servers: &[Server], expected: usize) -> anyhow::Result<ServerInfo> {
+/// Returns what the server says of itself, after checking that it holds every acknowledged point, unless points were
+/// deleted.
+async fn server_with_points(servers: &[Server], totals: &Totals) -> anyhow::Result<ServerInfo> {
+    let expected = totals.points;
     let info = server_info(servers).await?;
     ensure!(
-        info.points == expected,
+        !totals.is_exact || info.points == expected,
         "server holds {} points, but {expected} were acknowledged",
         info.points
     );
