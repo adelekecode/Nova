@@ -778,7 +778,7 @@ async fn queries_select_and_aggregate_series() {
             "ERR INVALID_OPERATION expected FIRST <count>, LAST <count>, or MIN, MAX, SUM, COUNT, AVG, or RATE with optional EVERY <ms> and BY <label>,... or COMBINED",
             r#"ERR INVALID_REGEX invalid regular expression for label "host": unclosed group"#,
             r#"ERR INVALID_MATCHER conditions must be written as {name="value",...} with =, !=, =~, or !~, or as name or !name"#,
-            r#"ERR INVALID_MATCHER invalid label name in selector: "1a""#,
+            r#"ERR INVALID_MATCHER a name of a label that isn't of the form [A-Za-z_][A-Za-z0-9_.]* is written in quotes, as in {"http route"="/"}"#,
         ]
     );
 
