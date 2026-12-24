@@ -2683,6 +2683,7 @@ impl RangeRead {
                 }
             }
             let mut files = OpenFiles::default();
+            let mut spare = (Vec::new(), Vec::new());
             for block in series.blocks(start, end) {
                 if is_hidden(hidden, &block) {
                     continue;
@@ -2693,15 +2694,18 @@ impl RangeRead {
                     &mut files,
                     &block,
                     noticed_ms,
+                    std::mem::take(&mut spare),
                 );
-                let Some((timestamps, values)) = read? else {
+                let Some(columns) = read? else {
                     continue;
                 };
-                let block = timestamps.into_iter().zip(values);
+                let (timestamps, values) = &columns;
+                let block = timestamps.iter().zip(values);
                 let visible = block.filter(|(timestamp, _)| {
-                    (start..=end).contains(timestamp) && !hidden.contains(*timestamp)
+                    (start..=end).contains(*timestamp) && !hidden.contains(**timestamp)
                 });
-                points.extend(visible.map(|(timestamp, value)| Point::new(timestamp, value)));
+                points.extend(visible.map(|(timestamp, value)| Point::new(*timestamp, *value)));
+                spare = columns;
                 if too_many(&points, self.recent.len()) {
                     return Ok(None);
                 }

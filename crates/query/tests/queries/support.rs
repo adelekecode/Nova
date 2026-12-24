@@ -62,6 +62,8 @@ pub struct TestSource {
     pub finds_all: bool,
     /// Whether chunks are read as runs where they can be.
     pub runs: bool,
+    /// How many columns queries gave back.
+    pub recycled: std::cell::Cell<u64>,
 }
 
 impl TestSource {
@@ -75,6 +77,7 @@ impl TestSource {
             missing: Vec::new(),
             finds_all: false,
             runs: false,
+            recycled: std::cell::Cell::new(0),
         }
     }
 
@@ -180,6 +183,11 @@ impl Source for TestSource {
                 values: Cow::Owned(chunk.values.clone()),
             }
         })
+    }
+
+    fn recycle(&self, columns: Columns<'_>) {
+        drop(columns);
+        self.recycled.set(self.recycled.get() + 1);
     }
 
     fn read_runs(&self, chunk: &(usize, usize)) -> Result<Contents<'_>, SourceError> {

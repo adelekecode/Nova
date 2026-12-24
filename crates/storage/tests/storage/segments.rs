@@ -170,14 +170,29 @@ fn damage_to_any_byte_is_reported_and_affects_only_its_block() {
                 assert_eq!((report.series, report.blocks), (3, 4));
 
                 let segment = Segment::open(&path).unwrap();
+                // One pair of columns for all blocks, whose lengths differ.
+                let (mut files, mut columns) = (OpenFiles::default(), (Vec::new(), Vec::new()));
                 for (key, expected) in &series {
                     let found = segment.get(key).unwrap().blocks(i64::MIN, i64::MAX);
                     for (block, (found, points)) in found.zip(expected).enumerate() {
+                        let into =
+                            found.read_columns_into(&mut files, std::mem::take(&mut columns));
                         match found.read() {
-                            Ok(found) => assert_eq!(bits(&found), bits(points)),
+                            Ok(found) => {
+                                assert_eq!(bits(&found), bits(points));
+                                columns = into.unwrap();
+                                let read: Vec<_> = columns
+                                    .0
+                                    .iter()
+                                    .zip(&columns.1)
+                                    .map(|(time, value)| Point::new(*time, *value))
+                                    .collect();
+                                assert_eq!(bits(&read), bits(points));
+                            }
                             Err(error) => {
                                 assert_eq!(error.code(), "CORRUPT");
                                 assert_eq!((key, block), (&damage.series, damage.block));
+                                assert_eq!(into.unwrap_err().code(), "CORRUPT");
                             }
                         }
                     }

@@ -134,6 +134,16 @@ fn stages(criterion: &mut Criterion) {
             let mut files = OpenFiles::default();
             bencher.iter(|| block.read_columns(&mut files).unwrap());
         });
+        // The same, into the memory of the columns of the block before, as queries read.
+        group.bench_function("all_until_5_into_buffer", |bencher| {
+            let mut files = OpenFiles::default();
+            let mut columns = (Vec::new(), Vec::new());
+            bencher.iter(|| {
+                columns = block
+                    .read_columns_into(&mut files, std::mem::take(&mut columns))
+                    .unwrap();
+            });
+        });
         group.finish();
     }
 }

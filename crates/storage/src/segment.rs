@@ -14,7 +14,8 @@ use std::{
 };
 
 use nova_compression::{
-    CodecError, decode_timestamp_runs, decode_timestamps, decode_value_runs, decode_values,
+    CodecError, decode_timestamp_runs, decode_timestamps, decode_timestamps_into,
+    decode_value_runs, decode_values, decode_values_into,
 };
 use nova_types::{Point, SeriesKey, TimeRun, ValueRun};
 
@@ -428,14 +429,14 @@ impl<'a> SegmentSeries<'a> {
         if blocks.len() == 0 {
             return Ok(points);
         }
-        let file = open_file(self.segment.path())?;
+        let mut files = OpenFiles::default();
+        let mut columns = Columns::default();
         for block in blocks {
-            points.extend(
-                block
-                    .read_from(&file)?
-                    .into_iter()
-                    .filter(|point| (start..=end).contains(&point.timestamp)),
-            );
+            columns = block.read_into(&mut files, columns, true)?;
+            let (timestamps, values) = &columns;
+            let block = timestamps.iter().zip(values);
+            let in_range = block.filter(|(timestamp, _)| (start..=end).contains(*timestamp));
+            points.extend(in_range.map(|(timestamp, value)| Point::new(*timestamp, *value)));
         }
         Ok(points)
     }
@@ -509,10 +510,53 @@ impl<'a> SegmentBlock<'a> {
     ///
     /// Returns the same errors as [`SegmentBlock::read_columns`].
     pub fn read_points(&self, files: &mut OpenFiles<'a>) -> Result<BlockPoints, StorageError> {
-        let file = files.get(self.series.segment)?;
+        let (file, bytes) = files.get_with_buffer(self.series.segment)?;
         let entry = self.entry();
-        let bytes = self.read_bytes(self.series.segment.path(), file, entry.bytes())?;
-        decode_points(&bytes, entry).map_err(|fault| self.damaged(fault).into())
+        self.read_bytes_into(file, bytes)?;
+        decode_points(bytes, entry).map_err(|fault| self.damaged(fault).into())
+    }
+
+    /// Reads all points of the block like [`SegmentBlock::read_columns`], into the memory of other columns, and
+    /// returns them. Reading many blocks so allocates only for the first one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SegmentBlock::read_columns`]. The columns are lost then.
+    pub fn read_columns_into(
+        &self,
+        files: &mut OpenFiles<'a>,
+        columns: Columns,
+    ) -> Result<Columns, StorageError> {
+        self.read_into(files, columns, false)
+    }
+
+    fn read_into(
+        &self,
+        files: &mut OpenFiles<'a>,
+        columns: Columns,
+        compare_sum: bool,
+    ) -> Result<Columns, StorageError> {
+        let (file, bytes) = files.get_with_buffer(self.series.segment)?;
+        self.read_bytes_into(file, bytes)?;
+        decode_block_into(bytes, self.entry(), compare_sum, columns)
+            .map_err(|fault| self.damaged(fault).into())
+    }
+
+    /// Like [`SegmentBlock::read_bytes`], into a buffer that keeps its memory.
+    fn read_bytes_into(&self, file: &File, bytes: &mut Vec<u8>) -> Result<(), StorageError> {
+        let path = self.series.segment.path();
+        let range = self.entry().bytes();
+        let len = usize::try_from(range.end - range.start)
+            .map_err(|_| StorageError::damaged(path, "a part is too large for this platform"))?;
+        // Bytes that are there already are overwritten, not cleared first.
+        bytes.resize(len, 0);
+        match Positioned::read_at(file, bytes, range.start) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+                Err(self.damaged(BlockFault::Missing).into())
+            }
+            Err(error) => Err(StorageError::io(path, error)),
+        }
     }
 
     /// Like [`SegmentBlock::read_columns`], but reads the bytes as often as [`damaged::read_part_again`] does, after
@@ -636,28 +680,43 @@ impl<'a> SegmentBlock<'a> {
 }
 
 /// Keeps files open between reads of blocks, since opening one takes a good part of the time that
-/// reading a block does.
+/// reading a block does, and the memory that the bytes of the last block took.
 #[derive(Debug, Default)]
-pub struct OpenFiles<'a>(Vec<(&'a Segment, File)>);
+pub struct OpenFiles<'a> {
+    files: Vec<(&'a Segment, File)>,
+    bytes: Vec<u8>,
+}
 
 impl<'a> OpenFiles<'a> {
     /// Returns the file of a segment, closing another one if too many are open.
     fn get(&mut self, segment: &'a Segment) -> Result<&File, StorageError> {
+        let position = self.position(segment)?;
+        Ok(&self.files[position].1)
+    }
+
+    /// Like [`OpenFiles::get`], with the buffer for the bytes of a block.
+    fn get_with_buffer(
+        &mut self,
+        segment: &'a Segment,
+    ) -> Result<(&File, &mut Vec<u8>), StorageError> {
+        let position = self.position(segment)?;
+        Ok((&self.files[position].1, &mut self.bytes))
+    }
+
+    fn position(&mut self, segment: &'a Segment) -> Result<usize, StorageError> {
         let found = self
-            .0
+            .files
             .iter()
             .position(|(open, _)| std::ptr::eq(*open, segment));
-        let position = if let Some(position) = found {
-            position
-        } else {
-            let file = open_file(segment.path())?;
-            if self.0.len() == MAX_OPEN_FILES {
-                self.0.remove(0);
-            }
-            self.0.push((segment, file));
-            self.0.len() - 1
-        };
-        Ok(&self.0[position].1)
+        if let Some(position) = found {
+            return Ok(position);
+        }
+        let file = open_file(segment.path())?;
+        if self.files.len() == MAX_OPEN_FILES {
+            self.files.remove(0);
+        }
+        self.files.push((segment, file));
+        Ok(self.files.len() - 1)
     }
 }
 
@@ -896,6 +955,30 @@ fn decode_block(
     let stats = entry.stats();
     let (timestamps, values) = decode_columns(columns, stats.count as usize)?;
     // Range reads and aggregates rely on the statistics, so they have to describe these points.
+    if !stats.describe(&timestamps, &values, compare_sum) {
+        return Err(BlockFault::Points);
+    }
+    Ok((timestamps, values))
+}
+
+/// Like [`decode_block`], into the memory of other columns.
+fn decode_block_into(
+    bytes: &[u8],
+    entry: &BlockEntry,
+    compare_sum: bool,
+    (mut timestamps, mut values): Columns,
+) -> Result<Columns, BlockFault> {
+    let (encoded_timestamps, encoded_values) = intact_columns(bytes, entry)?;
+    let stats = entry.stats();
+    let count = stats.count as usize;
+    if count > MAX_BLOCK_POINTS {
+        return Err(BlockFault::Points);
+    }
+    // A buffer that already has this length, as most do, isn't written twice.
+    timestamps.resize(count, 0);
+    values.resize(count, 0.0);
+    decode_timestamps_into(encoded_timestamps, &mut timestamps).map_err(BlockFault::Column)?;
+    decode_values_into(encoded_values, &mut values).map_err(BlockFault::Column)?;
     if !stats.describe(&timestamps, &values, compare_sum) {
         return Err(BlockFault::Points);
     }

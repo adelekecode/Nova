@@ -235,7 +235,7 @@ impl<'a, S: Source> Merge<'a, S> {
         debug_assert!(self.direction == Direction::OldestFirst);
         if let Some(lent) = self.lent.take() {
             if lent.remaining.is_empty() {
-                budget.release_memory(lent.bytes);
+                give_back(self.source, lent, budget);
             } else {
                 self.active.push(lent);
             }
@@ -262,7 +262,7 @@ impl<'a, S: Source> Merge<'a, S> {
         {
             budget.tick()?;
             if !older.advance() {
-                budget.release_memory(PeekMut::pop(older).bytes);
+                give_back(self.source, PeekMut::pop(older), budget);
             }
         }
         // Until here, no other chunk has a point. Both can only begin later than this one.
@@ -301,7 +301,7 @@ impl<'a, S: Source> Merge<'a, S> {
         {
             budget.tick()?;
             if !cursor.advance() {
-                budget.release_memory(PeekMut::pop(cursor).bytes);
+                give_back(self.source, PeekMut::pop(cursor), budget);
             }
         }
         Ok(Some(Piece::Point(point)))
@@ -319,7 +319,7 @@ impl<'a, S: Source> Merge<'a, S> {
             budget.explain.chunks_pruned += self.pending.len() as u64;
             self.pending.clear();
             for cursor in self.active.drain() {
-                budget.release_memory(cursor.bytes);
+                give_back(self.source, cursor, budget);
             }
             return;
         };
@@ -328,7 +328,7 @@ impl<'a, S: Source> Merge<'a, S> {
             && cursor.key < timestamp
         {
             if !cursor.skip_to(timestamp) {
-                budget.release_memory(PeekMut::pop(cursor).bytes);
+                give_back(self.source, PeekMut::pop(cursor), budget);
             }
         }
     }
@@ -336,8 +336,8 @@ impl<'a, S: Source> Merge<'a, S> {
     /// Accounts for chunks that were never needed and memory that is still held.
     pub fn close(self, budget: &mut Budget) {
         budget.explain.chunks_pruned += self.pending.len() as u64;
-        for cursor in self.active.iter().chain(&self.lent) {
-            budget.release_memory(cursor.bytes);
+        for cursor in self.active.into_iter().chain(self.lent) {
+            give_back(self.source, cursor, budget);
         }
         budget.release_memory(self.list_bytes + self.runs_bytes);
     }
@@ -440,6 +440,12 @@ impl<'a, S: Source> Merge<'a, S> {
         }
         Ok(())
     }
+}
+
+/// Releases the memory of a cursor that is done, and gives its columns back to the source.
+fn give_back<S: Source>(source: &S, cursor: Cursor<'_>, budget: &mut Budget) {
+    budget.release_memory(cursor.bytes);
+    source.recycle(cursor.columns);
 }
 
 /// Removes the points in some ranges, which are in order and don't overlap.

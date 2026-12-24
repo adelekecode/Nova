@@ -95,6 +95,12 @@ pub trait Source {
     fn read_runs(&self, chunk: &Self::Chunk) -> Result<Contents<'_>, SourceError> {
         self.read(chunk).map(Contents::Columns)
     }
+
+    /// Takes back the columns of a chunk that a query no longer needs, so that the next chunk can be read into
+    /// their memory. By default, they are dropped.
+    fn recycle(&self, columns: Columns<'_>) {
+        drop(columns);
+    }
 }
 
 /// A chunk's points, from [`Source::read_runs`].

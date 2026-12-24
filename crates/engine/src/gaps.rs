@@ -229,23 +229,24 @@ impl State {
     }
 }
 
-/// Reads a block for a query, and reads it once more if it looks damaged. Returns `None` if its points are lost, for
-/// now or for good. Other errors say nothing about the data, and fail the read.
+/// Reads a block for a query into the memory of other columns, and reads it once more if it looks damaged. Returns
+/// `None` if its points are lost, for now or for good. Other errors say nothing about the data, and fail the read.
 pub fn read_block<'a>(
     gaps: &GapBook,
     repeated: &Counter,
     files: &mut OpenFiles<'a>,
     block: &SegmentBlock<'a>,
     noticed_ms: i64,
+    spare: Columns,
 ) -> Result<Option<Columns>, StorageError> {
     let lost = Lost {
         gaps,
         repeated,
         noticed_ms,
     };
-    read_with(&lost, files, block, SegmentBlock::read_columns, |columns| {
-        columns
-    })
+    let read =
+        |block: &SegmentBlock<'a>, files: &mut OpenFiles<'a>| block.read_columns_into(files, spare);
+    read_with(&lost, files, block, read, |columns| columns)
 }
 
 /// Like [`read_block`], but returns runs where the block stores them, as [`SegmentBlock::read_points`] does.

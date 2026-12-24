@@ -14,7 +14,9 @@ use nova_query::{
     ChunkInfo, Columns, Contents, Execution, Operation, Query, QueryError, Runs, Selection, Source,
     SourceError, Statistics, TimeRange,
 };
-use nova_storage::{BlockPoints, OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError};
+use nova_storage::{
+    BlockPoints, MAX_BLOCK_POINTS, OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError,
+};
 use nova_types::{Selector, SeriesId, SeriesKey};
 
 use crate::{
@@ -244,16 +246,22 @@ impl View {
             view: self,
             blocks_read,
             files: RefCell::default(),
+            spare: RefCell::default(),
             gaps: None,
         }
     }
 }
+
+/// Most columns that a reader keeps for the next blocks it reads. Each holds at most one block, 64 KiB.
+const MAX_SPARE_COLUMNS: usize = 4;
 
 /// Reads from a view.
 pub struct Reader<'a> {
     view: &'a View,
     blocks_read: &'a Counter,
     files: RefCell<OpenFiles<'a>>,
+    /// Columns of blocks that a query no longer needs, whose memory the next blocks are read into.
+    spare: RefCell<Vec<(Vec<i64>, Vec<f64>)>>,
     /// Without this, a damaged block fails the query.
     gaps: Option<LostBlocks<'a>>,
 }
@@ -427,13 +435,21 @@ impl<'a> Source for Reader<'a> {
             Chunk::Disk(block, _) => {
                 self.blocks_read.increment();
                 let files = &mut self.files.borrow_mut();
+                let spare = self.spare.borrow_mut().pop().unwrap_or_default();
                 let (timestamps, values) = match &self.gaps {
-                    Some(lost) => {
-                        gaps::read_block(lost.book, lost.repeated, files, block, lost.noticed_ms)
-                            .map_err(storage_error)?
-                            .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?
-                    }
-                    None => block.read_columns(files).map_err(storage_error)?,
+                    Some(lost) => gaps::read_block(
+                        lost.book,
+                        lost.repeated,
+                        files,
+                        block,
+                        lost.noticed_ms,
+                        spare,
+                    )
+                    .map_err(storage_error)?
+                    .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?,
+                    None => block
+                        .read_columns_into(files, spare)
+                        .map_err(storage_error)?,
                 };
                 (Cow::Owned(timestamps), Cow::Owned(values))
             }
@@ -446,6 +462,19 @@ impl<'a> Source for Reader<'a> {
             }
         };
         Ok(Columns { timestamps, values })
+    }
+
+    fn recycle(&self, columns: Columns<'_>) {
+        // Only the columns of a block are worth keeping: those of memory are borrowed, and late points are few.
+        if let (Cow::Owned(timestamps), Cow::Owned(values)) = (columns.timestamps, columns.values)
+            && timestamps.capacity() <= MAX_BLOCK_POINTS
+            && values.capacity() <= MAX_BLOCK_POINTS
+        {
+            let mut spare = self.spare.borrow_mut();
+            if spare.len() < MAX_SPARE_COLUMNS {
+                spare.push((timestamps, values));
+            }
+        }
     }
 
     /// Reads a block on disk as runs where both its columns store them so, and everything else as [`Source::read`]

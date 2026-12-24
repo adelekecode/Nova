@@ -215,6 +215,31 @@ pub fn hidden_parts() -> impl Strategy<Value = Vec<(i64, i64)>> {
     prop_oneof![1 => Just(Vec::new()), 1 => ranges]
 }
 
+/// Each chunk whose points are visited goes back to the source afterwards, so that the next can be read into its
+/// memory.
+#[test]
+fn columns_go_back_to_the_source() {
+    let chunks = [(0, 9), (10, 19), (20, 29)].map(|(first, last)| {
+        let points: Vec<(i64, f64)> = (first..=last).map(|time| (time, 1.5)).collect();
+        TestChunk::new(&points)
+    });
+    let source = TestSource::new(vec![(key(&[("host", "a")]), Vec::from(chunks))]);
+    let sum = Operation::Aggregate(Aggregation {
+        function: Function::Sum,
+        bucket_width: Some(4),
+        group_by: None,
+    });
+    for operation in [Operation::Points, sum, Operation::Last(25)] {
+        source.recycled.set(0);
+        let result = run(&query((0, 29), operation.clone()), &source);
+        assert_eq!(
+            (result.explain.chunks_read, source.recycled.get()),
+            (3, 3),
+            "{operation:?}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
@@ -224,7 +249,8 @@ proptest! {
         let expected = reference::run(&query, &series);
         let chunks: usize = series.iter().map(|(_, chunks)| chunks.len()).sum();
 
-        let result = run(&query, &TestSource::new(series));
+        let source = TestSource::new(series);
+        let result = run(&query, &source);
 
         if is_rate(&operation) {
             prop_assert!(
@@ -239,6 +265,8 @@ proptest! {
             explain.chunks_read + explain.chunks_pruned + explain.chunks_from_statistics,
             chunks as u64
         );
+        // Columns go back to the source at most once.
+        prop_assert!(source.recycled.get() <= explain.chunks_read);
         let points: usize = expected.iter().map(|series| series.points.len()).sum();
         prop_assert_eq!(explain.points_returned, points as u64);
     }
