@@ -1308,7 +1308,7 @@ async fn follow_elected(
                 && matches!(plan.follows.get(voter), Some(Some(_)))
             {
                 *following = Some(voter);
-                hub.rejoin(&address);
+                hub.rejoin(&address, term);
             }
             replaced
         }

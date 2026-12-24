@@ -591,7 +591,8 @@ network with the fast durability, it almost always has changes of its own, so a 
   written, the replica compares the bytes that the copy's header lists, and `min_free_disk_bytes`, with what the disk
   has free. Without the room it writes nothing, shows `DISK_FULL` with both numbers in `REPLICA` and `/status`, and asks
   again after a minute, doubling up to an hour, since each request makes the primary prepare a copy. It asks at once
-  when the disk has the room.
+  when the disk has the room. Setting its own changes aside asks nothing of the primary, so after a full disk there it
+  tries again after a second, doubling up to a minute. Meanwhile `REPLICA OF` makes it follow another server at once.
 - **Crashes.** A file of changes is written to `.changes.new`, synchronized, and renamed; at a start, what ends in
   `.new` is deleted. A set-aside that finds a complete file of the same term with the same changes uses it again, so a
   crash leaves one file. `COPY_WANTED` names the files whose changes are still in the data: a replaced server keeps it at a

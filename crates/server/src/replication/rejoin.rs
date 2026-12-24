@@ -196,6 +196,12 @@ impl Hub {
 
     /// [`Hub::set_aside`], on a thread for blocking work.
     fn set_aside_now(&self, address: &str, terms: &Terms) -> Result<String, NotSetAside> {
+        #[cfg(test)]
+        if self.aside_disk_full.load(Ordering::Relaxed) {
+            return Err(NotSetAside::Failed(
+                io::Error::from(io::ErrorKind::StorageFull).into(),
+            ));
+        }
         let (shared, term) = {
             let state = self.lock_state();
             (state.terms.shared_with(terms), state.terms.last().number)
@@ -298,14 +304,18 @@ pub struct Failing {
 }
 
 impl Hub {
-    /// Has this server, which the voters replaced, follow the primary at `address` that they chose. The task that
-    /// follows the primary does, as `REPLICA OF` would.
-    pub(super) fn rejoin(&self, address: &str) {
+    /// Has this server, which the voters replaced in `term`, follow the primary at `address` that they chose. The task
+    /// that follows the primary does, as `REPLICA OF` would. Each takeover has a term of its own, so a server that takes
+    /// over again, after this one was the primary in between, counts as new.
+    pub(super) fn rejoin(&self, address: &str, term: u64) {
         self.rejoin_to.send_if_modified(|to| {
-            if to.as_deref() == Some(address) {
+            if to
+                .as_ref()
+                .is_some_and(|(was, to)| *was == term && to == address)
+            {
                 return false;
             }
-            *to = Some(address.to_owned());
+            *to = Some((term, address.to_owned()));
             true
         });
     }
@@ -333,10 +343,10 @@ impl Hub {
     /// follow that.
     pub(super) async fn follow_latest(
         self: &Arc<Self>,
-        to: &mut tokio::sync::watch::Receiver<Option<String>>,
+        to: &mut tokio::sync::watch::Receiver<Option<(u64, String)>>,
         address: &str,
     ) {
-        let Some(latest) = to.borrow_and_update().clone() else {
+        let Some((_, latest)) = to.borrow_and_update().clone() else {
             return;
         };
         if latest == address {

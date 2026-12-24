@@ -471,8 +471,9 @@ pub struct Hub {
     copy_writer: Mutex<()>,
     /// Held while the file that asks for a copy is written or deleted, so that nobody drops another's names.
     copy_mark: Mutex<()>,
-    /// The primary that the voters chose, which this server follows by itself once it was replaced.
-    rejoin_to: watch::Sender<Option<String>>,
+    /// The term of the takeover and the primary that the voters chose then, which this server follows by itself once it
+    /// was replaced. The same server can take over again in a later term.
+    rejoin_to: watch::Sender<Option<(u64, String)>>,
     /// Why this replaced server can't follow that primary yet, and when it tries again.
     rejoin_failing: Mutex<Option<rejoin::Failing>>,
     /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
@@ -509,6 +510,9 @@ pub struct Hub {
     /// server need. Tests of that let it.
     #[cfg(test)]
     pub(super) rejoin_held: AtomicBool,
+    /// Whether tests make setting changes aside for a rejoin fail, as a disk that is full.
+    #[cfg(test)]
+    pub(super) aside_disk_full: AtomicBool,
     /// After which step tests make setting changes aside for a rejoin end, as if the server crashed there: 1 once the
     /// file is written, 2 once the file asking for a copy is.
     #[cfg(test)]
@@ -598,6 +602,8 @@ impl Hub {
             free_bytes: std::sync::Mutex::new(None),
             #[cfg(test)]
             rejoin_held: AtomicBool::new(true),
+            #[cfg(test)]
+            aside_disk_full: AtomicBool::new(false),
             #[cfg(test)]
             rejoin_crashes_after: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
