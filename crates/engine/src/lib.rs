@@ -1845,11 +1845,29 @@ impl Engine {
         self.shared.busy.waited()
     }
 
+    /// Returns whether all background threads run. This takes no lock, so it never waits for a write, a merge or the
+    /// disk.
+    #[must_use]
+    pub fn is_background_running(&self) -> bool {
+        let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
+        self.checkpointer.as_ref().is_some_and(is_running)
+            && self.syncer.as_ref().is_none_or(is_running)
+            && self.roller.as_ref().is_none_or(is_running)
+            && self.shared.disk.as_ref().is_none_or(DiskWatch::is_running)
+    }
+
+    /// Holds the memory for writing until the result is dropped, as a write or a merge can.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_memory_for_writing(&self) -> impl Drop + '_ {
+        self.shared.write_memory()
+    }
+
     /// Describes the engine's current state. This never waits for the disk.
     #[must_use]
     pub fn status(&self) -> EngineStatus {
         let failures = self.shared.lock_failures().clone();
-        let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
         let (disk_status, disk_failure) = match &self.shared.disk {
             Some(disk) => disk.status(),
             None => (None, None),
@@ -1878,10 +1896,7 @@ impl Engine {
             waiting_deletions: deletions.len(),
             oldest_deletion: deletions.oldest_time(),
             unsynced_for: self.shared.unsynced_for(),
-            is_background_running: self.checkpointer.as_ref().is_some_and(is_running)
-                && self.syncer.as_ref().is_none_or(is_running)
-                && self.roller.as_ref().is_none_or(is_running)
-                && self.shared.disk.as_ref().is_none_or(DiskWatch::is_running),
+            is_background_running: self.is_background_running(),
             log_failure: failures.log,
             sync_failure: failures.sync,
             checkpoint_failure: failures.checkpoint,

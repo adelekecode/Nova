@@ -50,6 +50,7 @@ tikv-jemalloc-ctl.workspace = true
 tikv-jemallocator.workspace = true
 
 [dev-dependencies]
+nova-engine = { workspace = true, features = ["test-hooks"] }
 nova-storage.workspace = true
 nova-wal = { workspace = true, features = ["earlier-format"] }
 rcgen.workspace = true
