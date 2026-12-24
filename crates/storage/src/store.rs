@@ -120,24 +120,13 @@ impl SegmentStore {
                 Err(error)
                     if is_damage(&error) || matches!(error, StorageError::MissingSegment(_)) =>
                 {
-                    let index = Segment::open_index_copy(path.clone(), &mut share).ok();
-                    let index = index.map(Arc::new);
                     // An earlier build may have changed the manifest since, and used the number of another segment.
                     let stored = stored
                         .as_ref()
                         .filter(|stored| stored.generation == manifest.generation);
-                    let known = match &index {
-                        Some(index) => SegmentTimes::of(index),
-                        None => stored.and_then(|stored| stored.segments.get(&number).copied()),
-                    };
-                    unusable.push(UnusableSegment {
-                        number,
-                        path,
-                        error,
-                        index,
-                        times: known,
-                        is_released: false,
-                    });
+                    let segment = UnusableSegment::find(number, path, error, stored, &mut share);
+                    let known = segment.times;
+                    unusable.push(segment);
                     known
                 }
                 Err(error) => return Err(error),
@@ -878,6 +867,33 @@ pub struct UnusableSegment {
     pub times: Option<SegmentTimes>,
     /// Whether its file was deleted on purpose, or will be once nothing uses it anymore. See [`SegmentStore::release`].
     pub is_released: bool,
+}
+
+impl UnusableSegment {
+    /// Finds out what is known about a segment that can't be read because of `error`. `stored` has times that are up to
+    /// date.
+    fn find(
+        number: u64,
+        path: PathBuf,
+        error: StorageError,
+        stored: Option<&Times>,
+        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Self {
+        let index = Segment::open_index_copy(path.clone(), share).ok();
+        let index = index.map(Arc::new);
+        let times = match &index {
+            Some(index) => SegmentTimes::of(index),
+            None => stored.and_then(|stored| stored.segments.get(&number).copied()),
+        };
+        Self {
+            number,
+            path,
+            error,
+            index,
+            times,
+            is_released: false,
+        }
+    }
 }
 
 struct ListedFile {
