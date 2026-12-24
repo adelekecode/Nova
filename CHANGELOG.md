@@ -12,6 +12,10 @@ Nova has not had a release yet.
   one after the other if no new segments came, and `nova_merge_waiting_bytes` what they would read. Numbers that keep
   rising mean that merging doesn't keep up with the writes.
   [Metrics](docs/rfcs/0006-health-and-metrics.md)
+- **`TS.CREATERULE` and `TS.DELETERULE`** keep one value per period of a series in another one, with `avg`, `sum`,
+  `min`, `max` or `count`, as a rollup that `ROLLUP` lists under the name of the destination. The destination has to
+  exist without points, and only Nova writes it while the rule is there. The first value is that of the first period
+  after the rule. Other aggregators and an `alignTimestamp` other than 0 are refused as not supported.
 - **A query can read a rollup by its name**, such as `QUERY cpu:1m{region="eu"} … AVG EVERY 3600000 BY host`, with
   `MIN`, `MAX`, `SUM`, `COUNT` and `AVG`. The periods that the rollup doesn't have yet are calculated from the points,
   so nothing is missing or late, and the answer is what the same query over the points returns, except that a period

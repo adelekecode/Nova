@@ -280,6 +280,12 @@ still have points that may not be in it. A time that isn't set is `-`, and a lim
 ROLLUPS 1 cpu:1m cpu 1m MIN,MAX,SUM,COUNT 365d 1765800000000 - 0
 ```
 
+**`TS.CREATERULE`** of [Redis](REDIS.md#what-is-different) makes a rollup from one series into another that exists
+and has no points, with one function, which can also be `AVG`. Its values are the points of the destination, and its
+first value is that of the first period that starts after the rule was made. `ROLLUP` lists it under the name of the
+destination, with the source as its selector, and `ROLLUP REMOVE` of that name works like `TS.DELETERULE`: the
+destination keeps its values, and can be written again. Its limit is that of the destination when the rule was made.
+
 ## Deleting points
 
 `DELETE` removes points for good. **It can't be undone**, so look at them with the same series and range first:

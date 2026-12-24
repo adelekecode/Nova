@@ -1,7 +1,9 @@
 # RFC 0019: Rollups
 
-- Status: accepted on 14 December 2026. [Part 1](#rollout-of-part-1) and [part 2](#part-2-reading-by-name) are
-  implemented, and [COMMANDS.md](../COMMANDS.md#rollups) describes them. The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. [Part 1](#rollout-of-part-1), [part 2](#part-2-reading-by-name), and the
+  commands of [part 3](#part-3-tscreaterule) are implemented, and [COMMANDS.md](../COMMANDS.md#rollups) describes
+  them. Reading the newest values of a destination with Redis commands, and the comparison with a real Redis, are
+  not done yet. The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 8 (issue N-22)
 
 ## Problem
@@ -310,8 +312,8 @@ there are none, and then by entries that each start with their kind (one byte). 
 | 8 | Width in milliseconds, `u64` |
 | 8 | Limit in milliseconds, `u64`, where 0 means forever |
 | 8 | When it was created, `i64`, but not later than the newest point at that time |
-| 4 | Functions, `u32`, one bit each: 1 `MIN`, 2 `MAX`, 4 `SUM`, 8 `COUNT` |
-| 1 | What the output is, 0 for a name with the labels of the source. Other values are for part 3 |
+| 4 | Functions, `u32`, one bit each: 1 `MIN`, 2 `MAX`, 4 `SUM`, 8 `COUNT`, and 16 `AVG` for an output of 1 |
+| 1 | What the output is, 0 for a name with the labels of the source, 1 for one series of part 3 |
 | 4 and variable | Length and text of the selector |
 | 4 and variable | Length and text of the name |
 

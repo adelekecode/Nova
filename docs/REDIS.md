@@ -41,6 +41,8 @@ If the server [has a password](OPERATIONS.md#passwords), set it in your client a
 | `TS.MGET FILTER condition ...` | `LATEST`, `WITHLABELS`, `SELECTED_LABELS` |
 | `TS.RANGE key from to` | `LATEST`, `COUNT`, `FILTER_BY_VALUE`, `AGGREGATION`, `BUCKETTIMESTAMP`, `ALIGN 0` |
 | `TS.MRANGE from to FILTER condition ...` | The same, and `WITHLABELS`, `SELECTED_LABELS` |
+| `TS.CREATERULE source destination AGGREGATION aggregator width` | `avg`, `sum`, `min`, `max`, `count`, and an `alignTimestamp` of 0 |
+| `TS.DELETERULE source destination` | |
 | `PING`, `ECHO`, `HELLO`, `QUIT`, `RESET` | `AUTH` and `SETNAME` of `HELLO` |
 | `AUTH` | With or without the name of a user. Without one, it is `default` |
 | `SELECT 0` | |
@@ -74,7 +76,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **`TS.MADD` to a key that doesn't exist** | An error in the place of that point | Creates the series, as `TS.ADD` does |
 | **`TS.MADD` with an error in some points** | | The answer has an error in their place. The others are stored |
 | **Negative timestamps** | Refused | Allowed, for times before 1970 |
-| **`ENCODING`, `CHUNK_SIZE`, `LATEST`** | Change how points are stored or read | Accepted, but change nothing. Nova always compresses, and has no rollups yet |
+| **`ENCODING`, `CHUNK_SIZE`, `LATEST`** | Change how points are stored or read | Accepted, but change nothing. Nova always compresses, and the destination of a rule has no value for a period that hasn't ended |
 | **Labels in Nova's own commands** | | `LIST`, `TOP`, and `MEMORY` know those from `LABELS` too. `QUERY`, `RETENTION SET`, and `DELETE MATCHING` only know the labels in the key. So [check with `QUERY`](COMMANDS.md#deleting-points) what `DELETE MATCHING` would delete, not with `LIST` |
 | **`MEMORY`** | `MEMORY STATS`, `DOCTOR`, `USAGE`, ... | Nova's own [command](COMMANDS.md#what-uses-memory). What follows it is the name of a metric, so `MEMORY STATS` isn't an error |
 | **Aggregation** | Many functions | `avg`, `sum`, `min`, `max`, `count` |
@@ -83,7 +85,9 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **Points that can't be read** | | Left out. With `AGGREGATION`, so is each bucket that lacks some of them, since its sum or maximum could be wrong. If the newest points of a series can't be read, `TS.GET` and `TS.MGET` answer the newest one that can, without saying so. [`QUERY`](COMMANDS.md#queries), also with `LAST`, says which points are missing |
 | **`ALIGN`** | Any time | Only 0, the default. Buckets start at multiples of their width |
 | **`EMPTY`, `FILTER_BY_TS`, `GROUPBY`, `IGNORE`** | Supported | Refused. [`QUERY ... BY`](COMMANDS.md#queries) can replace `GROUPBY` |
-| **Other `TS.` commands** | `TS.REVRANGE`, `TS.DEL`, `TS.INFO`, `TS.ALTER`, `TS.INCRBY`, `TS.QUERYINDEX`, rules, ... | Unknown commands. [`DELETE`](COMMANDS.md#deleting-points) can replace `TS.DEL`. |
+| **Compaction rules** | A value is calculated as points arrive, and a bucket ends when a point of a later one arrives | A [rollup](COMMANDS.md#rollups) from one series into another. A value is calculated in the background once its period has ended, from all its points, and points that arrive late change it. The first value is that of the first period that starts after the rule was made. Both series have to exist, and the destination must have no points and be part of no other rule. From then on only Nova writes it, so `TS.ADD` and `DELETE` of it are refused with `ROLLUP_OUTPUT` instead of making it disagree with its source. Its values are kept as long as its retention when the rule was made. `ROLLUP` lists the rule under the name of the destination, and `ROLLUP REMOVE` of that name is the same as `TS.DELETERULE`, which keeps the values. Deleting points of the source leaves the values as they are. A rule is one of at most 100 rollups |
+| **NaN in a rule** | Left out, also by `count` | Counted as for [queries](COMMANDS.md#queries) |
+| **Other `TS.` commands** | `TS.REVRANGE`, `TS.DEL`, `TS.INFO`, `TS.ALTER`, `TS.INCRBY`, `TS.QUERYINDEX`, ... | Unknown commands. [`DELETE`](COMMANDS.md#deleting-points) can replace `TS.DEL`. |
 | **Creating a deleted series again** | At once | After `DELETE ... ALL`, the series counts as existing until its points are removed from disk, for up to a day. Until then, `TS.CREATE` is refused, and `TS.ADD` ignores `LABELS` and `RETENTION`, as for any key that exists |
 | **Transactions** | `MULTI` and `EXEC` | Refused. Use a pipeline without a transaction, such as `pipeline(transaction=False)` in Python |
 | **Databases** | 16 | Only database 0 |

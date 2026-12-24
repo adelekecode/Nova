@@ -262,35 +262,7 @@ pub fn parse(name: &str, arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
             }
             _ => Err(TimeSeriesError::WrongArity("ts.mrange")),
         },
-        "TS.CREATERULE" => match arguments {
-            [
-                source,
-                destination,
-                aggregation,
-                function,
-                width,
-                align @ ..,
-            ] if align.len() <= 1 => {
-                if !aggregation.eq_ignore_ascii_case("AGGREGATION") {
-                    return wrong("AGGREGATION is required");
-                }
-                let function = self::function(function)?;
-                let width_ms = width.parse().ok().filter(|width: &i64| *width > 0);
-                let width_ms = width_ms.ok_or(TimeSeriesError::Argument(
-                    "bucketDuration must be greater than zero",
-                ))?;
-                if align.first().is_some_and(|align| *align != "0") {
-                    return unsupported("an alignTimestamp other than 0");
-                }
-                Ok(TimeSeriesCommand::CreateRule(Rule {
-                    source: key(source)?,
-                    destination: key(destination)?,
-                    function,
-                    width_ms,
-                }))
-            }
-            _ => Err(TimeSeriesError::WrongArity("ts.createrule")),
-        },
+        "TS.CREATERULE" => create_rule(arguments),
         "TS.DELETERULE" => match arguments {
             [source, destination] => Ok(TimeSeriesCommand::DeleteRule {
                 source: key(source)?,
@@ -312,6 +284,41 @@ pub fn parse(name: &str, arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
             name.split_ascii_whitespace().next().unwrap_or_default(),
         ))),
     }
+}
+
+/// Parses the arguments of `TS.CREATERULE`.
+fn create_rule(arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
+    let [
+        source,
+        destination,
+        aggregation,
+        function,
+        width,
+        align @ ..,
+    ] = arguments
+    else {
+        return Err(TimeSeriesError::WrongArity("ts.createrule"));
+    };
+    if align.len() > 1 {
+        return Err(TimeSeriesError::WrongArity("ts.createrule"));
+    }
+    if !aggregation.eq_ignore_ascii_case("AGGREGATION") {
+        return wrong("AGGREGATION is required");
+    }
+    let function = self::function(function)?;
+    let width_ms = width.parse().ok().filter(|width: &i64| *width > 0);
+    let width_ms = width_ms.ok_or(TimeSeriesError::Argument(
+        "bucketDuration must be greater than zero",
+    ))?;
+    if align.first().is_some_and(|align| *align != "0") {
+        return unsupported("an alignTimestamp other than 0");
+    }
+    Ok(TimeSeriesCommand::CreateRule(Rule {
+        source: key(source)?,
+        destination: key(destination)?,
+        function,
+        width_ms,
+    }))
 }
 
 fn key(text: &str) -> Parsed<SeriesKey> {
