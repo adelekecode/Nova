@@ -38,7 +38,7 @@ use tokio::{
 
 use crate::{
     LOGIN_TIMEOUT, ServerLimits, Services, TLS_FIRST_BYTE,
-    admin::{self, Client, Description, Running},
+    admin::{self, Client, Description, Running, Written},
     commands::{self, Prepared, Refusal},
     logins::{Fingerprint, LoginError},
     monitor::RequestKind,
@@ -387,6 +387,8 @@ struct Session<'a, R, W> {
     user: Option<Arc<str>>,
     /// The administrative command that is carried out now.
     recorded: Option<Running>,
+    /// Says when that command is in the file with the record, which is before its client has the answer.
+    written: Option<Written>,
     /// What the answers that were not sent take of the memory for those of all clients.
     reservation: Reservation<'a>,
     /// Tells this connection apart from all others since the server started.
@@ -482,6 +484,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             needs_flush: false,
             user: None,
             recorded: None,
+            written: None,
             reservation: Reservation {
                 total: &services.unsent,
                 bytes: 0,
@@ -525,7 +528,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 }
             }
             self.input.consume(request.length);
-            if self.carry_out(request.command).await? {
+            let is_last = self.carry_out(request.command).await?;
+            self.wait_for_record().await;
+            if is_last {
                 return Ok(true);
             }
             if self.pending_bytes >= MAX_PENDING_BYTES || self.creation_bytes >= MAX_CREATION_BYTES
@@ -664,7 +669,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 | redis::Request::Connection(_)
                 | redis::Request::Vote(..)
                 | redis::Request::Replica(_)
-                | redis::Request::Nova(Command::Ping)
+                | redis::Request::Nova(Command::Ping | Command::Audit(_))
         );
         (!allowed && hub.is_witness()).then(|| {
             Refusal::new(
@@ -1075,9 +1080,21 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             metrics.count_error(kind, refusal.code);
         }
         if let Some(command) = self.recorded.take() {
-            command.finish(result.as_ref().err().map(|refusal| refusal.code));
+            self.written = command.finish(result.as_ref().err().map(|refusal| refusal.code));
         }
         self.answer(result);
+    }
+
+    /// Waits until the last command is in the file with the record, if there is one. Its disk may not answer, so this has
+    /// an end. After that, `/status` reports it.
+    async fn wait_for_record(&mut self) {
+        let Some(written) = self.written.take() else {
+            return;
+        };
+        tokio::select! {
+            _ = timeout(admin::PATIENCE, written) => {}
+            _ = self.shutdown.wait_for(|is_stopping| *is_stopping) => {}
+        }
     }
 
     /// Says for the record who this is.
@@ -1603,8 +1620,8 @@ mod tests {
         Session, Unsent, Writes, creation_bytes, serve,
     };
     use crate::{
-        Access, Password, Right, ServerLimits, Services, Users, describe_user, monitor::Monitor,
-        serve_with_limits_until_shutdown, slots::Slots,
+        Access, Password, Right, ServerLimits, Services, Users, admin::Audit, describe_user,
+        monitor::Monitor, serve_with_limits_until_shutdown, slots::Slots,
     };
 
     /// Otherwise, a client could make the server keep far more than it sent.
@@ -1732,6 +1749,95 @@ mod tests {
                 "anna REPLICA PROMOTE FORCE REPLICATION_OFF 1",
             ]
         );
+    }
+
+    /// A client has its answer once its command is in the file, and nobody else waits for that.
+    #[tokio::test]
+    async fn only_the_client_of_a_command_waits_for_the_file() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let (go_on, blocked) = std::sync::mpsc::channel();
+        let mut monitor = Monitor::default();
+        monitor.audit = Arc::new(Audit::with_writer(move |line| {
+            if line.is_some() {
+                let _ = blocked.recv();
+            }
+            Ok(())
+        }));
+        let monitor = Arc::new(monitor);
+        let limits = ServerLimits::default();
+        let (services, _) = Services::start(&engine, limits, None, &monitor, None);
+        let services = &services;
+        let slots = &Slots::new(4, Duration::from_secs(60), false);
+        let (stop, stopping) = watch::channel(false);
+        let ask = |requests: &'static [u8]| {
+            let stopping = stopping.clone();
+            async move {
+                let slot = slots.enter([192, 0, 2, 7].into()).unwrap();
+                let mut answers = Vec::new();
+                let served = serve(requests, &mut answers, services, stopping, limits, &slot);
+                served.await.unwrap();
+                String::from_utf8(answers).unwrap()
+            }
+        };
+        let short = Duration::from_millis(300);
+
+        let mut deletion = Box::pin(ask(b"DELETE cpu ALL\nPING\n"));
+        timeout(short, &mut deletion).await.unwrap_err();
+        // Refusals aren't in the file either.
+        assert_eq!(
+            ask(b"WRITE cpu 1 2\nINFO x\nPING\n").await.lines().count(),
+            3
+        );
+        go_on.send(()).unwrap();
+        assert_eq!(deletion.await, "OK\nPONG\n");
+
+        let mut deletion = Box::pin(ask(b"DELETE cpu ALL\n"));
+        timeout(short, &mut deletion).await.unwrap_err();
+        stop.send(true).unwrap();
+        assert_eq!(timeout(short, deletion).await.unwrap(), "OK\n");
+    }
+
+    #[tokio::test]
+    async fn previews_change_nothing_and_say_what_would_be_removed() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let monitor = Arc::new(Monitor::default());
+        let limits = ServerLimits::default();
+        let (services, _) = Services::start(&engine, limits, None, &monitor, None);
+        let slots = Slots::new(1, Duration::from_secs(60), true);
+        let slot = slots.enter([192, 0, 2, 7].into()).unwrap();
+        let (_shutdown, receiver) = watch::channel(false);
+        let requests = b"BATCH cpu 1 2 cpu 2 3 mem 1 4\nEXPLAIN DELETE cpu 2 9\n\
+            EXPLAIN DELETE MATCHING cpu{!host} ALL\nEXPLAIN DELETE cpu 9 2\n\
+            EXPLAIN RETENTION SET cpu 1d\nEXPLAIN RETENTION REMOVE cpu\nRETENTION\nDELETE cpu 2 9\n\
+            EXPLAIN DELETE cpu ALL\nAUDIT\n";
+        let mut answers = Vec::new();
+        serve(
+            &requests[..],
+            &mut answers,
+            &services,
+            receiver,
+            limits,
+            &slot,
+        )
+        .await
+        .unwrap();
+        let answers = String::from_utf8(answers).unwrap();
+        let answers: Vec<_> = answers.lines().collect();
+        let rest = "segments=0 bytes=0 returning_points=0 rollups=0 blocks_lost=0";
+        assert_eq!(answers[1], format!("EXPLAIN series=1 points=1 {rest}"));
+        assert_eq!(answers[2], format!("EXPLAIN series=1 points=2 {rest}"));
+        assert!(answers[3].starts_with("ERR INVALID_RANGE "));
+        assert_eq!(answers[4], format!("EXPLAIN series=1 points=2 {rest}"));
+        assert!(answers[5].starts_with("ERR UNKNOWN_RULE "));
+        assert_eq!(answers[6], "RETENTION forever 0");
+        assert_eq!(answers[7], "OK");
+        assert_eq!(answers[8], format!("EXPLAIN series=1 points=1 {rest}"));
+        let entries = nova_protocol::parse_audit(answers[9]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "DELETE cpu 2 9");
+        assert_eq!(entries[0].address, Some([192, 0, 2, 7].into()));
     }
 
     /// People type a password in place of a name, and clients send values that nobody else may see.

@@ -330,6 +330,8 @@ fn only_reads(command: &str) -> bool {
             | Command::Range { .. }
             | Command::Query(_)
             | Command::Explain(_)
+            | Command::Preview(_)
+            | Command::Audit(_)
             | Command::Retention(RetentionCommand::List)
             | Command::Rollup(RollupCommand::List)
             | Command::List(_)

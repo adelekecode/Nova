@@ -344,7 +344,7 @@ encryption needs.
 **Done.** [RFC 0013](rfcs/0013-deleting-points.md) describes it, and [COMMANDS.md](COMMANDS.md#deleting-points) how to
 use it. Deleting also works on a full disk. The manifest records that the list of deletions must exist, and since then
 also the files with limits and with the descriptions of series. Without a file that it needs, Nova doesn't start, and
-says what to do. A deletion can't be previewed yet, which is part of N-36.
+says what to do. [N-36](#n-36-preview-and-record-administrative-commands) added a preview.
 
 **Goal:** A user can delete a wrong value, a time range, or a whole series, and it stays deleted.
 
@@ -799,6 +799,9 @@ seconds with 100,000 series, 0.8 to 0.9 with 300,000, and 3 to 8 with 1,000,000.
 Two thirds of it create the index. `scripts/restart.py` repeats this.
 
 ### N-36: Preview and record administrative commands
+
+**Done, except for a preview of merging.** [RFC 0027](rfcs/0027-previews-and-record.md) describes it, and
+[COMMANDS.md](COMMANDS.md) how to use `EXPLAIN DELETE`, `EXPLAIN RETENTION`, and `AUDIT`.
 
 **Goal:** An operator can see what a command would remove before it does, and who ran it afterwards.
 

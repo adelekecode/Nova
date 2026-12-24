@@ -15,7 +15,7 @@ use nova_protocol::Command;
 
 use crate::{
     Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
-    admin::Audit,
+    admin::{Audit, AuditSettings},
     backups,
     commands::one_line,
     logins::Logins,
@@ -144,6 +144,16 @@ impl Default for Monitor {
 }
 
 impl Monitor {
+    /// Remembers administrative commands as the settings say. If there is a file for them, a thread that writes it
+    /// starts.
+    #[must_use]
+    pub fn new(audit: &AuditSettings) -> Self {
+        Self {
+            audit: Arc::new(Audit::new(audit)),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn start(
         &self,
         engine: &SharedEngine,
@@ -417,6 +427,9 @@ impl Monitor {
             );
             problems.push((Problem::ReloadFailed, text));
         }
+        if let Some(text) = self.audit.problem() {
+            problems.push((Problem::AuditFileFailed, text));
+        }
         for (problem, what, failure) in [
             (
                 Problem::WriteFailed,
@@ -563,6 +576,7 @@ impl Monitor {
             write_engine_metrics(engine.metrics(), &mut text);
             let failing = Failing {
                 reload: self.lock_reload().is_some(),
+                audit_file: (self.audit.has_file()).then(|| self.audit.problem().is_some()),
                 replication: report.as_ref().map(Report::is_failing),
                 failover: report.as_ref().and_then(Report::is_failover_failing),
             };
@@ -630,6 +644,7 @@ pub enum RequestKind {
     Memory,
     Delete,
     Backup,
+    Audit,
     Rollup,
     Info,
     /// `REPLICA`, which shows or changes the role in replication.
@@ -659,7 +674,7 @@ pub enum RequestKind {
 
 impl RequestKind {
     /// The names, in the order of the variants.
-    const NAMES: [&str; 24] = [
+    const NAMES: [&str; 25] = [
         "ping",
         "write",
         "batch",
@@ -672,6 +687,7 @@ impl RequestKind {
         "memory",
         "delete",
         "backup",
+        "audit",
         "rollup",
         "info",
         "replica",
@@ -699,7 +715,7 @@ impl From<&Command> for RequestKind {
             Command::Batch { .. } => Self::Batch,
             Command::Range { .. } => Self::Range,
             Command::Query(_) => Self::Query,
-            Command::Explain(_) => Self::Explain,
+            Command::Explain(_) | Command::Preview(_) => Self::Explain,
             Command::Retention(_) => Self::Retention,
             Command::Rollup(_) => Self::Rollup,
             Command::List(_) => Self::List,
@@ -707,6 +723,7 @@ impl From<&Command> for RequestKind {
             Command::Memory(_) => Self::Memory,
             Command::Delete(_) => Self::Delete,
             Command::Backup(_) => Self::Backup,
+            Command::Audit(_) => Self::Audit,
             Command::Info => Self::Info,
         }
     }
@@ -1034,6 +1051,8 @@ fn write_removal_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
 #[derive(Clone, Copy)]
 struct Failing {
     reload: bool,
+    /// Only with a file for the record of commands.
+    audit_file: Option<bool>,
     /// Only with replication.
     replication: Option<bool>,
     /// Only with automatic failover.
@@ -1144,11 +1163,18 @@ fn write_failing(status: &EngineStatus, failing: Failing, text: &mut Exposition)
         ("reload", failing.reload),
         ("rollup", status.rollup_failure.is_some()),
     ];
+    let audit_file = failing
+        .audit_file
+        .map(|is_failing| ("audit_file", is_failing));
     let replication = failing
         .replication
         .map(|is_failing| ("replication", is_failing));
     let failover = failing.failover.map(|is_failing| ("failover", is_failing));
-    let failing = tasks.into_iter().chain(replication).chain(failover);
+    let failing = tasks
+        .into_iter()
+        .chain(audit_file)
+        .chain(replication)
+        .chain(failover);
     let failing: Vec<_> = failing
         .map(|(task, is_failing)| ([("task", task)], u8::from(is_failing)))
         .collect();

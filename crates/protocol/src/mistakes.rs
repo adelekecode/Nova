@@ -21,6 +21,8 @@ pub(crate) mod forms {
     pub const QUERY_TEXT: &str = "<selector> <start> <end> [<operation>]";
     pub const POINT: &str = "<series> <timestamp-ms> <value>";
     pub const EXPLAIN: &str = "EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]";
+    pub const EXPLAIN_ANY: &str = "EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>], EXPLAIN DELETE and \
+         what follows DELETE, EXPLAIN RETENTION SET <selector> <limit>, or EXPLAIN RETENTION REMOVE <selector>";
     pub const RETENTION: &str =
         "RETENTION, RETENTION SET <selector> <limit>, or RETENTION REMOVE <selector>";
     pub const RETENTION_SET: &str = "RETENTION SET <selector> <limit>";
@@ -40,6 +42,7 @@ pub(crate) mod forms {
     pub const BACKUP: &str = "BACKUP START [<name>], or BACKUP STATUS";
     pub const BACKUP_START: &str = "BACKUP START [<name>]";
     pub const BACKUP_STATUS: &str = "BACKUP STATUS";
+    pub const AUDIT: &str = "AUDIT [<count>]";
 }
 
 /// A word that should be a number and isn't one.
@@ -167,7 +170,9 @@ mod tests {
             ),
             (
                 "EXPLAIN RANGE cpu 1 2",
-                "unknown command, expected EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]",
+                "unknown command, expected EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>], EXPLAIN DELETE \
+                 and what follows DELETE, EXPLAIN RETENTION SET <selector> <limit>, or EXPLAIN RETENTION REMOVE \
+                 <selector>",
             ),
             (
                 "GET cpu",

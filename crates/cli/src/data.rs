@@ -6,8 +6,8 @@
 use std::fmt::{self, Write as _};
 
 use nova_protocol::{
-    NameList, QueryAnswer, RetentionList, parse_backup, parse_backup_status, parse_list,
-    parse_result, parse_retention_list, parse_top_answer,
+    AuditEntry, NameList, QueryAnswer, RetentionList, parse_audit, parse_backup,
+    parse_backup_status, parse_list, parse_result, parse_retention_list, parse_top_answer,
 };
 use nova_types::{Point, SeriesKey};
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
@@ -33,6 +33,8 @@ pub enum Answer<'a> {
     Names(NameList),
     /// What `TOP` found, with one or two numbers each.
     Top(Vec<(String, Vec<usize>)>),
+    /// Who carried out administrative commands.
+    Audit(Vec<AuditEntry>),
     /// Anything else, such as `OK`.
     Text(&'a str),
 }
@@ -57,6 +59,7 @@ impl<'a> Answer<'a> {
             "RETENTION" => parse_retention_list(answer).ok().map(Self::Retention),
             "LIST" => parse_list(answer).ok().map(Self::Names),
             "TOP" => parse_top_answer(answer).ok().map(Self::Top),
+            "AUDIT" => parse_audit(answer).ok().map(Self::Audit),
             _ => None,
         };
         parsed.unwrap_or(Self::Text(answer))
@@ -105,6 +108,20 @@ impl<'a> Answer<'a> {
                     entry
                 });
                 serde_json::to_string(&names.collect::<Vec<_>>())
+            }
+            Self::Audit(entries) => {
+                let entries = entries.iter().map(|entry| {
+                    json!({
+                        "number": entry.number,
+                        "time": entry.timestamp,
+                        "user": entry.user,
+                        "address": entry.address,
+                        "command": entry.command,
+                        "result": entry.result,
+                        "count": entry.count,
+                    })
+                });
+                serde_json::to_string(&entries.collect::<Vec<_>>())
             }
             Self::Text(text) => serde_json::to_string(text),
         };
@@ -173,6 +190,25 @@ impl<'a> Answer<'a> {
                     for number in numbers {
                         write_to(&mut csv, format_args!(",{number}"));
                     }
+                }
+            }
+            Self::Audit(entries) => {
+                csv.push_str("number,time,user,address,command,result,count");
+                for entry in entries {
+                    let address = entry.address.map(|address| address.to_string());
+                    write_to(
+                        &mut csv,
+                        format_args!(
+                            "\n{},{},{},{},{},{},{}",
+                            entry.number,
+                            entry.timestamp,
+                            csv_field(entry.user.as_deref().unwrap_or_default()),
+                            address.unwrap_or_default(),
+                            csv_field(&entry.command),
+                            csv_field(&entry.result),
+                            entry.count
+                        ),
+                    );
                 }
             }
             Self::Text(text) => csv = csv_field(text),
@@ -440,6 +476,19 @@ mod tests {
                 r#"TOP 2 host 12 3 "a b" 1 1"#,
                 r#"[{"name":"host","series":12,"values":3},{"name":"a b","series":1,"values":1}]"#,
                 Some("name,series,values\nhost,12,3\na b,1,1"),
+            ),
+            (
+                r#"AUDIT 2 9 5 - - OK 1 "REPLICA PROMOTE" 8 4 ops 192.0.2.7 READ_ONLY 3 "DELETE a, ALL""#,
+                r#"[{"address":null,"command":"REPLICA PROMOTE","count":1,"number":9,"result":"OK","time":5,"user":null},{"address":"192.0.2.7","command":"DELETE a, ALL","count":3,"number":8,"result":"READ_ONLY","time":4,"user":"ops"}]"#,
+                Some(
+                    "number,time,user,address,command,result,count\n9,5,,,REPLICA PROMOTE,OK,1\n\
+                     8,4,ops,192.0.2.7,\"DELETE a, ALL\",READ_ONLY,3",
+                ),
+            ),
+            (
+                "AUDIT 0",
+                "[]",
+                Some("number,time,user,address,command,result,count"),
             ),
             (
                 "TOP 1 cpu 5",

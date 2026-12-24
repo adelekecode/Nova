@@ -6,8 +6,8 @@ use nova_query::Limits;
 use nova_types::Retention;
 
 use super::{
-    EngineOptions, IncompleteAnswers, Kind, Loader, ServerConfig, ServerLimits, UNITS, add_options,
-    did_you_mean, load_config, load_config_with, settings,
+    AuditSettings, EngineOptions, IncompleteAnswers, Kind, Loader, ServerConfig, ServerLimits,
+    UNITS, add_options, did_you_mean, load_config, load_config_with, settings,
 };
 
 type Change = fn(&mut ServerConfig);
@@ -16,10 +16,13 @@ type Change = fn(&mut ServerConfig);
 /// depend on all of this**, so only add to it. A setting that no longer has an effect moves to `RETIRED`, so that
 /// files and environments with it still work.
 #[rustfmt::skip]
-const SETTINGS: [(&str, &str, &str, Change); 31] = [
+const SETTINGS: [(&str, &str, &str, Change); 34] = [
     ("listen", "a:1", "b:2", |config| config.listen = "b:2".into()),
     ("data_dir", "/a", "/b", |config| config.data_dir = "/b".into()),
     ("backup_dir", "/a", "/b", |config| config.backup_dir = Some("/b".into())),
+    ("audit_memory_bytes", "70000", "80000", |config| config.audit.memory_bytes = 80_000),
+    ("audit_file", "/a", "/b", |config| config.audit.file = Some("/b".into())),
+    ("audit_file_bytes", "70000", "80000", |config| config.audit.file_bytes = 80_000),
     ("status_listen", "a:1", "b:2", |config| config.status_listen = Some("b:2".into())),
     ("http_listen", "a:1", "b:2", |config| config.http_listen = Some("b:2".into())),
     ("http_max_body_bytes", "2000", "3000", |config| config.http_max_body_bytes = 3_000),
@@ -116,6 +119,11 @@ fn defaults_stay_the_same() {
         listen: "127.0.0.1:7422".into(),
         data_dir: "./nova-data".into(),
         backup_dir: None,
+        audit: AuditSettings {
+            memory_bytes: 1_048_576,
+            file: None,
+            file_bytes: 67_108_864,
+        },
         status_listen: None,
         http_listen: None,
         http_max_body_bytes: 4_194_304,

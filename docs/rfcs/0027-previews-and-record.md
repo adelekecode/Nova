@@ -63,14 +63,15 @@ differs in three places:
 The answer is one line, as for `EXPLAIN QUERY`:
 
 ```text
-EXPLAIN series=12 points=34000 segments=3 bytes=81920
+EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=0 blocks_lost=0
 ```
 
 `series` counts those with at least one such point. `points` are those that a query could read before the command
 and not after it, so a point that was replaced counts once. `segments` and `bytes` are the files on disk that have
 some of them, and the blocks in these that have nothing else, which is what the disk gets back. Points that are only
 in memory so far count in `points` alone. For a rule, `returning_points` says how many expired points could be read
-again.
+again. `rollups` counts those that would lose values too, and `blocks_lost` the damaged blocks whose points are missing
+in the count.
 
 **The same code.** A deletion is previewed with the same matching as the real one, and a rule with the same `Rules`
 that the command would store. What is then counted goes through a query, so it has the same limits:
@@ -163,8 +164,8 @@ inside the data directory is refused at the start, where `repair`, `restore`, an
   same problem. A mistake in the settings is refused, as always.
 - **The disk with the file hangs:** the client has its answer after 10 seconds, and `/status` reports the problem.
   Everyone else notices nothing.
-- **The server stops while a line is written:** it doesn't wait. A client that has its answer has its line in the file,
-  unless a problem was reported. The entry of one without an answer may only be in the log.
+- **The server stops while a line is written:** it doesn't wait. The entry of the last command may then only be in the
+  log. In all other cases, a client that has its answer has its line in the file, or `/status` reports a problem.
 - **A crash between the command and its entry:** the client had no answer. The server log has the line of the engine
   for a deletion.
 - **A file that ends in the middle of a line,** after a crash: the next entry begins on a new line.

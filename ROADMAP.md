@@ -288,7 +288,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Point-in-time recovery boundaries
 - [x] Authentication, authorization, and TLS: a [password](docs/OPERATIONS.md#passwords),
   [users with rights](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption)
-- [ ] Audit logging for administrative actions
+- [x] Audit logging for administrative actions: [who did what](docs/OPERATIONS.md#who-did-what)
 - [ ] Per-tenant quotas and resource isolation where multi-tenancy is enabled
 - [ ] Upgrade, downgrade, and rollback procedures
 - [ ] Storage migration tooling

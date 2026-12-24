@@ -19,6 +19,13 @@ Nova has not had a release yet.
   keep are refused with `NOT_IN_ROLLUP`, and an `EVERY` that isn't a multiple of the width with `INVALID_BUCKET`.
   Writes to the name of a rollup without a colon, as `AS` can give it, are refused with `ROLLUP_OUTPUT` now too.
   [Rollups](docs/COMMANDS.md#rollups)
+- **You can see what a command would remove before you send it.** `EXPLAIN` in front of `DELETE`, `RETENTION SET` or
+  `RETENTION REMOVE` counts the series, points, files and bytes concerned, and changes nothing.
+  [How to read it](docs/COMMANDS.md#seeing-what-a-command-would-remove)
+- **Nova records who carried out administrative commands.** `AUDIT` shows who deleted points or changed rules, when, from
+  where and with which result, and which logins and commands were refused, without passwords or values. Each is a line in
+  the log too, and in a file of its own with `audit_file`. [How to use it](docs/OPERATIONS.md#who-did-what),
+  [RFC 0027](docs/rfcs/0027-previews-and-record.md)
 - **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
   `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
   in, and catches up after it was away. When the primary no longer has the logs that a replica needs, it sends a copy of

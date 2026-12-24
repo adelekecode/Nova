@@ -218,7 +218,7 @@ pub fn check_backup_directory(
 }
 
 /// Returns where a path leads, also if its last parts don't exist.
-fn resolve(path: &Path) -> PathBuf {
+pub fn resolve(path: &Path) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let resolved = path.ancestors().find_map(|ancestor| {
         let rest = path.strip_prefix(ancestor).ok()?;

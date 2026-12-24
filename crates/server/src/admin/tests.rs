@@ -5,8 +5,17 @@ use std::{
 
 use nova_protocol::parse;
 
-use super::{Audit, Client, Description, ENTRY_BYTES, MAX_TEXT_BYTES, Part, Text, describe};
+use super::{
+    Audit, AuditSettings, Client, Description, ENTRY_BYTES, MAX_TEXT_BYTES, Part, Text, describe,
+};
 use crate::{redis::Request, replication::parse_replica};
+
+fn with_memory(memory_bytes: usize) -> Audit {
+    Audit::new(&AuditSettings {
+        memory_bytes,
+        ..AuditSettings::default()
+    })
+}
 
 fn client(user: &str) -> Client {
     Client {
@@ -154,7 +163,7 @@ fn equal_refusals_within_a_minute_are_one_entry() {
 
 #[test]
 fn guessing_passwords_pushes_out_no_command() {
-    let audit = Audit::new(16 * 1024);
+    let audit = with_memory(16 * 1024);
     audit.record(client("anna"), Text::new("DELETE cpu ALL"), "OK");
     for number in 0..10_000 {
         audit.refuse(client(&format!("user-{number}")), "LOGIN", "WRONGPASS");
@@ -180,7 +189,7 @@ fn memory_never_exceeds_the_limit() {
     // An empty list keeps room for a few.
     let empty = 4 * size_of::<Box<super::Entry>>();
     for max_bytes in [0, 300, 2_000, 16_000, 100_000] {
-        let audit = Audit::new(max_bytes);
+        let audit = with_memory(max_bytes);
         let mut random = 7_u32;
         for number in 0..3_000 {
             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

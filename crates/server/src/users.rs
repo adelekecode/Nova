@@ -104,6 +104,10 @@ pub const fn right_for(request: &Request) -> Option<Right> {
             // Keeping points for a millisecond deletes them too.
             Command::Retention(RetentionCommand::Set { .. } | RetentionCommand::Remove { .. })
             | Command::Delete(_)
+            // Only those who may carry out a command need to know what it would do.
+            | Command::Preview(_)
+            // It shows which users there are, and from where they connect.
+            | Command::Audit(_)
             // A backup has all data, and fills a disk.
             | Command::Backup(_)
             // Rollups keep points until their values are calculated, and removing one ends its values.
@@ -127,7 +131,7 @@ pub const fn right_for(request: &Request) -> Option<Right> {
 /// Returns whether a request changes data, which a replica refuses.
 pub const fn changes_data(request: &Request) -> bool {
     match request {
-        Request::Nova(Command::Backup(_))
+        Request::Nova(Command::Backup(_) | Command::Preview(_) | Command::Audit(_))
         | Request::Login(_)
         | Request::Connection(_)
         | Request::Info

@@ -49,6 +49,8 @@ problems! {
     /// Changed passwords, users, or certificates can't be used.
     ReloadFailed => "reload-failed",
     RollupFailed => "rollup-failed",
+    /// The file with the record of administrative commands can't be written.
+    AuditFileFailed => "audit-file-failed",
 }
 
 #[cfg(test)]

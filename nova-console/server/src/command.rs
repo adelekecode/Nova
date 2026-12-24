@@ -284,6 +284,12 @@ fn read(text: &str) -> ApiResult<(String, Command)> {
     Ok((text, command))
 }
 
+/// The answers to commands that only read, but show what nobody can do here.
+const NO_PREVIEW: &str = "Points can't be deleted here yet, and how long they are kept can't be changed, so there is \
+    nothing to preview. EXPLAIN shows what a query costs, as in EXPLAIN QUERY cpu -1h now.";
+const NO_AUDIT: &str = "AUDIT only works on a server of your own. There, it shows who deleted points or changed \
+    rules.";
+
 /// Says what is wrong with a command, without running it. Those that change something count as wrong.
 pub fn check_reading(text: &str) -> ApiResult<()> {
     match read(text)?.1 {
@@ -296,6 +302,8 @@ pub fn check_reading(text: &str) -> ApiResult<()> {
         | Command::Explain(_)
         | Command::Ping
         | Command::Retention(RetentionCommand::List) => Ok(()),
+        Command::Preview(_) => Err(ApiError::invalid(NO_PREVIEW)),
+        Command::Audit(_) => Err(ApiError::invalid(NO_AUDIT)),
         _ => Err(ApiError::invalid("Only commands that read are allowed.")),
     }
 }
@@ -390,6 +398,12 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
         }
         Command::Backup(_) => {
             return Err(ApiError::invalid("Backups can't be made here."));
+        }
+        Command::Preview(_) => {
+            return Err(ApiError::invalid(NO_PREVIEW));
+        }
+        Command::Audit(_) => {
+            return Err(ApiError::invalid(NO_AUDIT));
         }
         Command::Rollup(_) => {
             return Err(ApiError::invalid("Rollups can't be used here yet."));
@@ -853,6 +867,20 @@ mod tests {
         ] {
             assert_eq!(with_absolute_times(typed, NOW), sent);
         }
+    }
+
+    #[test]
+    fn commands_for_a_server_of_your_own_are_explained() {
+        for (command, expected) in [
+            ("EXPLAIN DELETE cpu ALL", "nothing to preview"),
+            ("EXPLAIN RETENTION SET cpu 1d", "nothing to preview"),
+            ("AUDIT", "on a server of your own"),
+        ] {
+            let refusal = check_reading(command).unwrap_err();
+            assert!(refusal.message.contains(expected), "{}", refusal.message);
+            assert!(!refusal.message.contains("  "), "{}", refusal.message);
+        }
+        assert!(check_reading("EXPLAIN QUERY cpu -1h now").is_ok());
     }
 
     #[test]

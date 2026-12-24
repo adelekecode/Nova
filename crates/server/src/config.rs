@@ -20,7 +20,7 @@ use nova_types::Retention;
 use toml::de::{DeTable, DeValue};
 
 use crate::{
-    IncompleteAnswers, PASSWORD_VARIABLE, ServerLimits,
+    AuditSettings, IncompleteAnswers, PASSWORD_VARIABLE, ServerLimits,
     concurrency::usable_memory,
     replication::{FailoverMode, ReplicationSettings, Voters},
 };
@@ -42,6 +42,8 @@ pub struct ServerConfig {
     /// Directory for the backups that clients ask for, if any. See
     /// [`check_backup_directory`](crate::check_backup_directory).
     pub backup_dir: Option<PathBuf>,
+    /// Where administrative commands are recorded.
+    pub audit: AuditSettings,
     /// Address on which Nova answers HTTP requests for its health and metrics, if any.
     pub status_listen: Option<String>,
     /// Address on which Nova answers HTTP requests that write points and run queries, if any.
@@ -85,6 +87,7 @@ impl Default for ServerConfig {
             listen: "127.0.0.1:7422".to_owned(),
             data_dir: PathBuf::from("./nova-data"),
             backup_dir: None,
+            audit: AuditSettings::default(),
             status_listen: None,
             http_listen: None,
             http_max_body_bytes: 4 * 1024 * 1024,
@@ -131,6 +134,28 @@ fn settings() -> Vec<Setting> {
              data. Off by default",
             |config| &mut config.backup_dir,
         ),
+        setting(
+            "audit_memory_bytes",
+            "Memory for the record of administrative commands and refused logins that `AUDIT` shows, in bytes. The oldest \
+             entries make room for new ones",
+            |config| &mut config.audit.memory_bytes,
+        )
+        .in_bytes()
+        .at_least(64 << 10),
+        setting(
+            "audit_file",
+            "File that also gets a line for each administrative command, before its client has the answer. It can't be \
+             in the data directory. Off by default",
+            |config| &mut config.audit.file,
+        ),
+        setting(
+            "audit_file_bytes",
+            "Maximum size of the file in audit_file, in bytes. It is then renamed to end with `.1`, in place of an \
+             earlier one, and a new one begun",
+            |config| &mut config.audit.file_bytes,
+        )
+        .in_bytes()
+        .at_least(64 << 10),
         setting(
             "status_listen",
             "Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by \
@@ -1091,6 +1116,9 @@ impl Loader {
         expand("data_dir", &mut self.config.data_dir);
         if let Some(path) = &mut self.config.password_file {
             expand("password_file", path);
+        }
+        if let Some(path) = &mut self.config.audit.file {
+            expand("audit_file", path);
         }
     }
 

@@ -256,9 +256,9 @@ nobody can find the password with it.
 
 | Right | Allows |
 | --- | --- |
-| `read` | `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
+| `read` | `RANGE`, `QUERY`, `EXPLAIN QUERY`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
-| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, `BACKUP`, and `REPLICA` |
+| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `EXPLAIN` before one of these three, `ROLLUP SET`, `ROLLUP REMOVE`, `AUDIT`, `BACKUP`, and `REPLICA` |
 | `replicate` | `REPLICATE`, which only replicas send to their primary |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
@@ -278,6 +278,39 @@ In a container, Nova runs as user 65532, who needs to be able to read the file. 
 owner and permissions that its file has on the host. If that is the problem, the server stops with an error that names
 the file. If there is no such file, the error only shows the part of the path that exists, because the rest could be a
 password in the wrong place. [RFC 0010](rfcs/0010-passwords-and-encryption.md) has the details, and what is planned.
+
+## Who did what
+
+[`AUDIT`](COMMANDS.md#who-did-what) shows who deleted points, changed rules, made a backup or changed the primary, and
+which logins and commands were refused. Nova keeps this in two or three places:
+
+- **In memory,** at most `audit_memory_bytes`. A quarter of it is for refusals, so that whoever guesses passwords can't
+  push out the rest.
+- **In its log,** where each entry is a line with the target `nova::audit`.
+- **In a file,** if you set `audit_file`, such as to `/var/log/nova/audit.json`. It outlives a restart.
+
+The file has one JSON object per line, for the commands and not for refusals:
+
+```json
+{"time":1766540000000,"number":8,"user":"anna","address":"10.0.0.7","command":"DELETE cpu.usage ALL","result":"OK"}
+```
+
+- **A line is on the disk before the client has its answer.** Only the client of that command waits for it. Points are
+  written and read as before.
+- **It takes a limited amount of space.** Before it would grow beyond `audit_file_bytes`, it gets `.1` at the end of its
+  name, in place of an earlier one. So keep room for twice as much, or let another program move it away earlier. Nova
+  creates a new one by itself.
+- **Commands go on if it can't be written,** or if its disk hasn't answered for 10 seconds, since deleting may be the way
+  out of a full disk. `/status` then has [a problem](guides/problems/audit-file-failed.md), and
+  `nova_failing{task="audit_file"}` is 1.
+- When the server stops, it doesn't wait for the file. The last command may then only be in the log.
+- Nova creates it so that only its own user can read it. Its directory has to exist and mustn't be the data directory. The
+  file can't be a symbolic link. Each server needs one of its own.
+- `nova-server repair --apply` and `nova-server restore` also add a line. They have no user and the number 0, and the
+  result `FAILED` if they didn't succeed.
+
+Whoever controls the machine can change the file. To protect it from them, send the log to another machine.
+[RFC 0027](rfcs/0027-previews-and-record.md) has the details.
 
 ## Encryption
 
@@ -795,6 +828,9 @@ the directory, or write `./~/` to use it.
 | `listen` | `127.0.0.1:7422` | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts connections that aren't encrypted, or off if there is only tls_listen |
 | `data_dir` | `./nova-data` | a path | Directory containing durable Nova data |
 | `backup_dir` | not set | a path | Directory in which `BACKUP START` makes backups. It must exist, and should be on another disk than the data. Off by default |
+| `audit_memory_bytes` | `1MiB` | a whole number of at least 65536, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Memory for the record of administrative commands and refused logins that `AUDIT` shows, in bytes. The oldest entries make room for new ones |
+| `audit_file` | not set | a path | File that also gets a line for each administrative command, before its client has the answer. It can't be in the data directory. Off by default |
+| `audit_file_bytes` | `64MiB` | a whole number of at least 65536, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of the file in audit_file, in bytes. It is then renamed to end with `.1`, in place of an earlier one, and a new one begun |
 | `status_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova answers HTTP requests for /health, /ready, /metrics, and /status. Off by default. If there is a password and other machines can reach it, the last two need a user with the right to read |
 | `http_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts points and queries over HTTP, such as 127.0.0.1:7424. Off by default |
 | `http_max_body_bytes` | `4MiB` | a whole number of at least 1024, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of one HTTP request that writes points, in bytes |

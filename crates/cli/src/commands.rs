@@ -56,6 +56,11 @@ Server commands:
   RANGE <series> <start> <end>
   QUERY <selector> <start> <end> [<operation>]
   EXPLAIN QUERY <selector> <start> <end> [<operation>]
+                       What the query costs
+  EXPLAIN DELETE ...   What the same DELETE would remove
+  EXPLAIN RETENTION SET <selector> <limit>
+  EXPLAIN RETENTION REMOVE <selector>
+                       What would expire at once
   RETENTION
   RETENTION SET <selector> <limit>
   RETENTION REMOVE <selector>
@@ -76,6 +81,7 @@ Server commands:
   BACKUP START [<name>]
                        Wait until a backup is complete, which can take hours
   BACKUP STATUS
+  AUDIT [<count>]      Who deleted points or changed rules, and what was refused
   INFO
   REPLICA              The role of this server, how far it is behind, and its replicas
   REPLICA PROMOTE [FORCE | ALONE]

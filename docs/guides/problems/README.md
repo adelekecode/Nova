@@ -35,6 +35,7 @@ curl -s http://127.0.0.1:7423/status
 | **Encryption** | | |
 | [The certificate expires soon, or isn't valid](certificate.md) | No | Replace the certificate |
 | [Changed passwords or certificates can't be used](reload-failed.md) | No | Read the reason, and correct the file |
+| [The record of commands can't be written to its file](audit-file-failed.md) | No | Read the reason, which mostly is the disk or a missing directory |
 
 If nothing is wrong, there is no line that starts with `problem:`. The log has most of these too, with the page as
 `see`.

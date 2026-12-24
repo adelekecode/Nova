@@ -38,6 +38,7 @@ mod writer;
 
 use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
+pub use admin::{AuditSettings, check_audit_file, record_offline};
 use anyhow::Context;
 pub use backups::check_backup_directory;
 pub use concurrency::{ConcurrentQueries, start_runtime};

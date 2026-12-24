@@ -13,6 +13,7 @@ to write and query over HTTP.
 | `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
 | `QUERY <selector> <start-ms> <end-ms> [<operation>]` | Read or [aggregate](#queries) every series that matches conditions on labels |
 | `EXPLAIN QUERY ...` | Run a query and show what it cost instead of its result |
+| `EXPLAIN DELETE ...`, `EXPLAIN RETENTION SET ...`, `EXPLAIN RETENTION REMOVE ...` | Show [what the command would remove](#seeing-what-a-command-would-remove), and change nothing |
 | `RETENTION` | Show [how long points are kept](#retention) |
 | `RETENTION SET <selector> <limit>` | Set how long the points of some series are kept |
 | `RETENTION REMOVE <selector>` | Remove such a rule |
@@ -30,6 +31,7 @@ to write and query over HTTP.
 | `DELETE MATCHING <selector> ...` | The same for every series that matches conditions on labels |
 | `BACKUP START [<name>]` | [Copy the database](#backups) to the server's directory for backups |
 | `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
+| `AUDIT [<count>]` | Show [who carried out administrative commands](#who-did-what), and what was refused |
 | `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
 | `REPLICA` | Show the [role](#replication) of this server, how far it is behind, and its replicas, on one line |
 | `REPLICA PROMOTE [FORCE \| ALONE]` | Make a replica the [primary](#promoting-a-replica) |
@@ -188,6 +190,8 @@ those of [queries](#queries). If several rules match a series, the one with the 
 those with as many, the one that keeps points for longer. Setting a rule with the same conditions again changes
 it, and `REMOVE` needs exactly its conditions.
 
+**Look first at what a rule would remove**, with [`EXPLAIN`](#seeing-what-a-command-would-remove) in front of the command.
+
 A rule is stored and in effect when `OK` arrives. It also applies to points that exist already: **those that are
 too old disappear from results at once, and are deleted a little later**. Until then, raising the limit brings
 them back. [When that is](OPERATIONS.md#data-expiry) depends on the server's settings.
@@ -301,6 +305,8 @@ DELETE MATCHING cpu.usage{host=~"old-.*"} ALL
 series. `LIST` also knows those from [`TS.CREATE`](REDIS.md). If a series got `room="hall"` in that way, `LIST SERIES cpu{!room}`
 doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
 
+[`EXPLAIN`](#seeing-what-a-command-would-remove) in front of the command counts what it would delete, with the same rules.
+
 - When `OK` arrives, the points can't be read anymore, also not after losing power and with every `durability`. The
   answer is also `OK` if there was nothing to delete.
 - It applies to everything that was written before it, and to nothing after it. New points at the same times are kept.
@@ -313,6 +319,53 @@ doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
   the next time. Send it again if the points should be gone, or restart the server and look at them if they shouldn't.
 - At most 10,000 deletions can wait to be carried out, 1,000 of them with `MATCHING`. Further ones are refused with
   `DELETION_LIMIT`. One deletion of a long range is faster than many of single points, because each waits for the disk.
+
+## Seeing what a command would remove
+
+With `EXPLAIN` in front, `DELETE`, `RETENTION SET` and `RETENTION REMOVE` only count what they would remove:
+
+```text
+EXPLAIN DELETE MATCHING cpu.usage{env="test"} ALL
+EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=0 blocks_lost=0
+```
+
+| Field | Meaning |
+| --- | --- |
+| `series`, `points` | How many series would lose points, and how many points that can be read now couldn't be read afterwards |
+| `segments` | How many files on disk have some of these points |
+| `bytes` | The parts of these files that have nothing else. The disk gets about as much back, once the files were [written again](OPERATIONS.md#deleted-points) |
+| `returning_points` | For a rule that keeps points for longer: how many that have expired could be read again |
+| `rollups` | How many [rollups](#rollups) would lose values too, or have some calculated again |
+| `blocks_lost` | How many damaged parts of files can't be read. Their points aren't counted |
+
+- It needs the same right as the command, `admin`, and changes nothing. It also works on a replica.
+- The points are counted by a query, which has the same [limits](OPERATIONS.md#configuration-file). One that would need
+  more is refused, rather than answered in part.
+- **It shows the points of this moment.** Those that arrive before you send the command itself are removed as well. For a
+  rule, it doesn't count what expires later.
+
+## Who did what
+
+`AUDIT` shows the newest administrative commands, the newest first. Without a count, it shows 100 at most.
+
+```text
+AUDIT 2 8 1766540000000 anna 10.0.0.7 OK 1 "DELETE cpu.usage ALL" 7 1766539990000 sensors 10.0.0.9 NOPERM 12 DELETE
+```
+
+After the number of entries, each has seven words: its number since the server started, the time in milliseconds since
+1970, the user, the address of the client, the result, how many commands it stands for, and the command. A user or an
+address that isn't known is `-`. `nova-cli` shows a table.
+
+- **Recorded are** `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, `BACKUP START`,
+  `REPLICA PROMOTE` and `REPLICA OF`, a promotion by [automatic failover](#automatic-failover), and changed users.
+- **So are refusals:** failed logins, and commands that the user has no right to, by their name alone. Equal ones within a
+  minute are one entry with their number.
+- The result is `OK`, the code of the error, or `UNANSWERED` if the connection ended before the answer. Such a command may
+  have been carried out.
+- There is never a password in it or the value of a point. A failed login only shows a user that exists, since people
+  type passwords in place of names.
+- It needs the right `admin`. Nobody can empty the record. It is in memory, so it starts again with the server.
+  [A file](OPERATIONS.md#who-did-what) can keep it for longer.
 
 ## Backups
 
@@ -857,11 +910,13 @@ timestamp,value
 - Numbers can be read back exactly. JSON has no numbers for infinity and for values that aren't a number, so these are
   the strings `"Infinity"`, `"-Infinity"`, and `"NaN"`.
 - `RANGE` gives `timestamp` and `value`. `QUERY` adds the series, in CSV as the column `series`. `INFO`, `MEMORY`,
-  and `EXPLAIN QUERY` give an object in JSON, and the columns `name` and `value` in CSV.
+  and `EXPLAIN` give an object in JSON, and the columns `name` and `value` in CSV.
 - `RETENTION` gives `{"default":"30d","rules":[{"limit":"1d","selector":"cpu"}]}` in JSON, and the columns `selector` and
   `limit` in CSV, where the first row has no selector and is for all other series.
 - `LIST` gives `{"more":false,"names":["cpu","memory"]}` in JSON, and the column `name` in CSV, which doesn't say whether there
   are more. `TOP` gives `[{"name":"host","series":12,"values":3}]` and the columns `name`, `series`, and for labels `values`.
+- `AUDIT` gives objects with `number`, `time`, `user`, `address`, `command`, `result`, and `count` in JSON, and columns
+  with these names in CSV.
 - A refused command is `{"error":{"code":"...","message":"..."}}` in JSON. In CSV it goes to the error output.
 - `BACKUP START` and `BACKUP STATUS` give an object in JSON, and the columns `name` and `value` in CSV.
 - The exit status is 1 if the server refused a command, in every format. It is 3 if a
@@ -987,8 +1042,8 @@ tries again.
 
 The connection can also be lost after a command was sent, but before its answer arrived. Then:
 
-- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `BACKUP STATUS`, and `RETENTION` and `ROLLUP`
-  alone are sent once more, since they don't change anything.
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `BACKUP STATUS`, `AUDIT`, and `RETENTION` and
+  `ROLLUP` alone are sent once more, since they don't change anything.
 - A backup goes on without the connection, as long as the server runs. `BACKUP STATUS` shows how it ended.
 - Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
   carried out. Read the data to find out, or send the same points again. That replaces them with

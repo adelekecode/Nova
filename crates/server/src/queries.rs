@@ -15,10 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_engine::{EngineError, MemoryUse, Names};
+use nova_engine::{EngineError, MemoryUse, Names, Preview};
 use nova_protocol::{
-    ListCommand, NameList, QueryCommand, TopCommand, resp::Reply, write_list, write_result,
-    write_top,
+    DeleteCommand, DeleteTarget, ListCommand, NameList, PreviewCommand, QueryCommand, TopCommand,
+    resp::Reply, write_list, write_result, write_top,
 };
 use nova_query::{Cancellation, Incomplete, Limits, Query, QueryError, QueryResult, TimeRange};
 use nova_types::{Point, Selector, SeriesKey};
@@ -30,7 +30,7 @@ use tokio::{
 
 use crate::{
     Monitor, SharedEngine,
-    commands::Refusal,
+    commands::{Refusal, unknown_rule},
     connection::{Held, Unsent},
 };
 
@@ -357,6 +357,11 @@ impl Queries {
         .await
     }
 
+    /// Counts what a command would remove, without carrying it out. Dropping the future stops the work.
+    pub async fn preview(&self, command: PreviewCommand) -> Result<Answered<String>, Refusal> {
+        self.run(move |runner| runner.preview(command)).await
+    }
+
     /// Returns how much memory the database or some series use. Dropping the future stops the work.
     pub async fn memory(&self, selector: Option<Selector>) -> Result<Answered<String>, Refusal> {
         self.run(move |runner| {
@@ -569,6 +574,41 @@ impl QueryRunner {
             answer.push(' ');
         }
         Ok(answer)
+    }
+
+    /// Counts what a command would remove, and returns the answer to `EXPLAIN` before it.
+    fn preview(&self, command: PreviewCommand) -> Result<String, Refusal> {
+        let (engine, limits, cancellation) = (&self.engine, &self.limits, &self.cancellation);
+        let Preview {
+            series,
+            points,
+            segments,
+            bytes,
+            returning_points,
+            rollups,
+            blocks_lost,
+        } = match command {
+            PreviewCommand::Delete(DeleteCommand { target, start, end }) => match target {
+                DeleteTarget::Series(series) => {
+                    engine.preview_delete_series(series, start, end, limits, cancellation)
+                }
+                DeleteTarget::Matching(selector) => {
+                    engine.preview_delete_matching(selector, start, end, limits, cancellation)
+                }
+            },
+            PreviewCommand::SetRetention {
+                selector,
+                retention,
+            } => engine.preview_set_retention(selector, retention, limits, cancellation),
+            PreviewCommand::RemoveRetention { selector } => engine
+                .preview_remove_retention(selector, limits, cancellation)?
+                .ok_or_else(unknown_rule)
+                .map(Ok)?,
+        }?;
+        Ok(format!(
+            "EXPLAIN series={series} points={points} segments={segments} bytes={bytes} \
+             returning_points={returning_points} rollups={rollups} blocks_lost={blocks_lost}"
+        ))
     }
 
     /// Returns how many names to answer with at most.

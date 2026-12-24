@@ -20,10 +20,10 @@ use nova_engine::{
 };
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Hub, Monitor, OFF, PASSWORD_VARIABLE,
-    Password, Right, ServerConfig, StatusAddress, Users, add_options, check_backup_directory,
-    check_exposure, check_http, describe_user, heaps, is_reachable, load_config,
-    prepare_replication, print_banner, print_changes, serve_replicated, serve_status,
-    start_runtime,
+    Password, Right, ServerConfig, StatusAddress, Users, add_options, check_audit_file,
+    check_backup_directory, check_exposure, check_http, describe_user, heaps, is_reachable,
+    load_config, prepare_replication, print_banner, print_changes, record_offline,
+    serve_replicated, serve_status, start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -217,9 +217,16 @@ async fn execute(
             assume_log_format,
             without,
         }) => {
+            check_audit_file(&config.audit, &config.data_dir)?;
             let (directory, retention) = (&config.data_dir, config.engine.retention);
             if let Some(file) = without {
-                return repair_command::run_without(directory, retention, file.into(), apply);
+                let file = file.into();
+                let result = repair_command::run_without(directory, retention, file, apply);
+                if apply {
+                    let command = format_args!("repair --apply, without {file}");
+                    record_offline(&config.audit, command, result.is_ok());
+                }
+                return result;
             }
             let options = RepairOptions {
                 unknown: if drop_unknown_records {
@@ -233,13 +240,26 @@ async fn execute(
                     None => UnclearStart::Refuse,
                 },
             };
-            return repair_command::run(directory, retention, apply, options);
+            let result = repair_command::run(directory, retention, apply, options);
+            if apply {
+                let command = if drop_unknown_records {
+                    "repair --apply --drop-unknown-records"
+                } else {
+                    "repair --apply"
+                };
+                record_offline(&config.audit, command, result.is_ok());
+            }
+            return result;
         }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
         }
         Some(Command::Restore { path, keep_expired }) => {
-            return backup_commands::restore(&path, &config, keep_expired);
+            check_audit_file(&config.audit, &config.data_dir)?;
+            let result = backup_commands::restore(&path, &config, keep_expired);
+            let command = format!("restore {}", path.display());
+            record_offline(&config.audit, command, result.is_ok());
+            return result;
         }
         Some(Command::CheckConfig) => {
             for warning in warnings {
@@ -364,6 +384,7 @@ async fn prepare(config: &ServerConfig) -> anyhow::Result<Prepared> {
     {
         warn!("{warning}");
     }
+    check_audit_file(&config.audit, &config.data_dir)?;
     Ok(Prepared {
         files,
         users,
@@ -473,7 +494,7 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
 
     // Register handlers before reporting readiness, so an early signal still shuts down cleanly.
     let shutdown = shutdown_signal()?;
-    let monitor = Arc::new(Monitor::default());
+    let monitor = Arc::new(Monitor::new(&config.audit));
     let access = Access::new(&users)?;
     tokio::spawn(files.watch(access.clone(), certificate.clone(), Arc::clone(&monitor)));
     // Before opening the engine, since replaying logs can take a while.

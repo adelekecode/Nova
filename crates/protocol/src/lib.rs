@@ -1,12 +1,14 @@
 //! Nova's intentionally small v0.1 text protocol.
 
 mod arguments;
+mod audit;
 mod backup;
 mod delete;
 mod full;
 mod list;
 mod login;
 mod mistakes;
+mod preview;
 #[cfg(test)]
 mod properties;
 mod query;
@@ -17,9 +19,10 @@ mod size;
 pub mod times;
 pub mod timeseries;
 
-use std::str::FromStr;
+use std::{num::NonZeroUsize, str::FromStr};
 
 pub use arguments::parse_arguments;
+pub use audit::{AuditEntry, MalformedAudit, parse_audit, write_audit};
 pub use backup::{
     BackupCommand, CompleteBackup, MalformedBackup, parse_backup, parse_backup_status,
     write_backup, write_backup_status,
@@ -31,6 +34,7 @@ pub use login::{DEFAULT_USER, Login, parse_auth};
 pub use mistakes::{InvalidNumber, shown};
 use mistakes::{Number, forms};
 use nova_types::{InvalidRetention, InvalidSelector, InvalidSeries, Point, Selector, SeriesKey};
+pub use preview::PreviewCommand;
 pub use query::{
     MAX_INCOMPLETE, MalformedResult, QueryAnswer, QueryCommand, estimated_bytes, parse_query,
     parse_result, write_result, write_value,
@@ -89,6 +93,8 @@ pub enum Command {
     Query(QueryCommand),
     /// Run a query and report what it cost instead of its result.
     Explain(QueryCommand),
+    /// Show what a command would remove, without carrying it out.
+    Preview(PreviewCommand),
     /// Show or change how long points are kept.
     Retention(RetentionCommand),
     /// Show, add, or remove values that are kept for each period.
@@ -103,6 +109,8 @@ pub enum Command {
     Delete(DeleteCommand),
     /// Make a copy of the database, or show how far that is.
     Backup(BackupCommand),
+    /// Show the newest administrative commands, or this many of them.
+    Audit(Option<NonZeroUsize>),
     /// Engine statistics.
     Info,
 }
@@ -243,7 +251,8 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
             Some((name, arguments)) if name.eq_ignore_ascii_case("QUERY") => {
                 query::parse(arguments, forms::EXPLAIN).map(Command::Explain)
             }
-            _ => Err(ParseError::UnknownCommand(Some(forms::EXPLAIN))),
+            Some((name, arguments)) => preview::parse(name, arguments).map(Command::Preview),
+            None => Err(ParseError::UnknownCommand(Some(forms::EXPLAIN_ANY))),
         },
         "RETENTION" => retention::parse(arguments).map(Command::Retention),
         "ROLLUP" => rollup::parse(arguments).map(Command::Rollup),
@@ -252,6 +261,7 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
         "MEMORY" => size::parse_memory(arguments).map(Command::Memory),
         "DELETE" => delete::parse(arguments).map(Command::Delete),
         "BACKUP" => backup::parse(arguments).map(Command::Backup),
+        "AUDIT" => audit::parse(arguments).map(Command::Audit),
         _ => Err(ParseError::UnknownCommand(None)),
     }
 }
