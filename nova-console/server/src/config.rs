@@ -220,7 +220,7 @@ impl Config {
 }
 
 /// Reads a setting. An empty one counts as missing.
-fn setting(name: &str) -> Option<String> {
+pub fn setting(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 

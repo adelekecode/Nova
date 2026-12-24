@@ -10,6 +10,7 @@ mod backup;
 mod billing;
 mod cache;
 mod channels;
+mod check_backups;
 mod claude;
 mod command;
 mod config;
@@ -92,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
         Some("backup") => return backup::by_hand(&arguments[1..]).await,
+        Some("check-backups") => return check_backups::by_hand(&arguments[1..]).await,
         Some("restore") => return restore::by_hand(&arguments[1..]).await,
         _ => {}
     }

@@ -121,6 +121,22 @@ The bucket and both rules exist already for the hosted console. What is left:
 `docker compose logs server | grep backed` shows each night's backups. To try it right away, set `BACKUP_HOUR` to the
 next hour and run `sh update.sh`.
 
+To try the storage without waiting for the night, and without touching any database:
+
+```bash
+docker compose run --rm server nova-console check-backups
+```
+
+It stores a small encrypted file in `backups/check/`, copies it under a second name, lists both, downloads the copy, and
+decrypts and compares it. For each step it says whether that worked, or what the storage answered. It prints no keys, and
+both files stay until the rules of the bucket delete them. It can't see those rules, and it doesn't read older backups,
+so it doesn't notice if those need another `BACKUP_KEY`. On the computer where `.env` was set up, this does the same from
+this folder:
+
+```bash
+cargo run --manifest-path ../server/Cargo.toml -- check-backups
+```
+
 To back up one database at once, with the server stopped:
 
 ```bash

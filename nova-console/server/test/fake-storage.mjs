@@ -27,7 +27,8 @@ function isSigned(request, url, secret) {
 
 /**
  * `files` can be changed. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do.
- * `mode` is "normal", "down", "refusing", or "slow", which sends little at a time.
+ * `mode` is "normal", "down", "refusing", "slow", which sends little at a time, or "copying badly", which notices only
+ * after a good status that a copy didn't work.
  */
 export async function fakeStorage(port, secret, bucket) {
   const storage = { files: new Map(), mode: "normal", asked: [], changed: [], pageSize: 1000, keepMs: Infinity };
@@ -54,6 +55,7 @@ export async function fakeStorage(port, secret, bucket) {
       if (source !== undefined) {
         const file = storage.files.get(source.replace(`/${bucket}/`, ""));
         if (!file || !/SignedHeaders=[^,]*x-amz-copy-source/.test(request.headers.authorization)) return fail(answer, 404, "NoSuchKey");
+        if (storage.mode === "copying badly") return fail(answer, 200, "InternalError");
         storage.changed.push(name);
         storage.files.set(name, file);
         stored.set(name, Date.now());

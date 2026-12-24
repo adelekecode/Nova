@@ -56,7 +56,7 @@ const STARTS_WITHIN: Duration = Duration::from_secs(30);
 pub struct Backups {
     /// Such as `https://<account>.r2.cloudflarestorage.com`.
     url: Url,
-    bucket: String,
+    pub bucket: String,
     access_key_id: String,
     secret_access_key: String,
     pub key: [u8; 32],
@@ -219,7 +219,9 @@ async fn keep_last_good(
     let now = time::now();
     if now - good.stored_at >= STORED_AGAIN_AFTER * day() {
         let again = good.again(now);
-        copy(http, backups, database, &good.name, &again).await?;
+        let (from, to) = (&good.name, &again);
+        let (from, to) = (Backups::name(database, from), Backups::name(database, to));
+        copy(http, backups, &from, &to).await?;
         info!(%database, name = again, "the last good backup is stored again, so that it isn't deleted");
     }
     Ok(Some(good.at))
@@ -425,7 +427,7 @@ fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
 }
 
 /// Packs a folder into one encrypted file: the magic bytes, the nonce, and then the encrypted parts of a `.tar.gz`.
-fn pack(folder: &Path, to: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
+pub fn pack(folder: &Path, to: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
     let mut file = BufWriter::new(File::create(to)?);
     let mut nonce = [0; NONCE];
     getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("no random numbers: {error}"))?;
@@ -613,7 +615,7 @@ fn broken() -> io::Error {
 }
 
 /// Sends a file and returns its size.
-async fn upload(
+pub async fn upload(
     http: &reqwest::Client,
     backups: &Backups,
     name: &str,
@@ -763,12 +765,26 @@ pub async fn list(
     backups: &Backups,
     database: Uuid,
 ) -> Result<Vec<Stored>, Trouble> {
-    let folder = Backups::folder(database);
-    let mut found: Vec<Stored> = Vec::new();
+    let files = list_folder(http, backups, &Backups::folder(database)).await?;
+    let mut found: Vec<Stored> = files
+        .iter()
+        .filter_map(|(name, bytes)| Stored::read(name.strip_suffix(".nbk")?, *bytes))
+        .collect();
+    sort(&mut found);
+    Ok(found)
+}
+
+/// The names in a folder, without the folder, and how many bytes each has.
+pub async fn list_folder(
+    http: &reqwest::Client,
+    backups: &Backups,
+    folder: &str,
+) -> Result<Vec<(String, u64)>, Trouble> {
+    let mut found = Vec::new();
     let mut after = String::new();
     loop {
         // In the order of their names, as the signature needs them.
-        let mut query = vec![("list-type", "2"), ("prefix", folder.as_str())];
+        let mut query = vec![("list-type", "2"), ("prefix", folder)];
         if !after.is_empty() {
             query.push(("start-after", after.as_str()));
         }
@@ -791,9 +807,8 @@ pub async fn list(
         found.extend(
             between(&page, "<Contents>", "</Contents>").filter_map(|entry| {
                 let name = between(entry, "<Key>", "</Key>").next()?;
-                let name = name.strip_prefix(&folder)?.strip_suffix(".nbk")?;
                 let bytes = between(entry, "<Size>", "</Size>").next()?.parse().ok()?;
-                Stored::read(name, bytes)
+                Some((name.strip_prefix(folder)?.to_owned(), bytes))
             }),
         );
         let last = between(&page, "<Key>", "</Key>").last().unwrap_or("");
@@ -802,7 +817,6 @@ pub async fn list(
         }
         after = last.to_owned();
     }
-    sort(&mut found);
     Ok(found)
 }
 
@@ -812,20 +826,18 @@ fn sort(backups: &mut [Stored]) {
     });
 }
 
-/// Stores a backup under another name as well, without sending it again.
-async fn copy(
+/// Stores a file under another name as well, without sending it again.
+pub async fn copy(
     http: &reqwest::Client,
     backups: &Backups,
-    database: Uuid,
     from: &str,
     to: &str,
 ) -> anyhow::Result<()> {
-    let source = format!("/{}/{}", backups.bucket, Backups::name(database, from));
-    let to = Backups::name(database, to);
+    let source = format!("/{}/{from}", backups.bucket);
     let (url, headers) = sign_copy(
         backups,
         &Method::PUT,
-        Some(&to),
+        Some(to),
         &[],
         time::now(),
         Some(&source),
@@ -1052,45 +1064,6 @@ mod tests {
             std::env::temp_dir().join(format!("nova-backup-test-{name}-{}", Uuid::new_v4()));
         fs::create_dir_all(&folder).unwrap();
         folder
-    }
-
-    /// Sends a backup to the real storage and reads it back, with the settings in `nova-console/deploy/.env`:
-    /// `cargo test real_storage -- --ignored --nocapture`. It leaves the file under `checks/`, which no lock holds.
-    #[tokio::test]
-    #[ignore = "needs the BACKUP_ settings and the internet"]
-    async fn real_storage() {
-        let _ = dotenvy::from_path("../deploy/.env");
-        let setting = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        };
-        let backups = Backups::load(setting).unwrap().expect("BACKUP_URL is set");
-        let source = folder("real-source");
-        let large: Vec<u8> = (0..3 * PART + 17)
-            .map(|index| (index * 13 % 251) as u8)
-            .collect();
-        fs::write(source.join("segment"), &large).unwrap();
-        let work = folder("real-work");
-        let (packed, fetched, back) = (
-            work.join("up.nbk"),
-            work.join("down.nbk"),
-            work.join("back"),
-        );
-        pack(&source, &packed, &backups.key).unwrap();
-        let name = format!("checks/server-test-{}.nbk", Uuid::new_v4());
-        let http = reqwest::Client::new();
-        let bytes = upload(&http, &backups, &name, &packed).await.unwrap();
-        let answer = download(&http, &backups, &name, &fetched).await.unwrap();
-        answer.unwrap();
-        // The list needs another signature. This one is of a database that doesn't exist.
-        assert_eq!(list(&http, &backups, Uuid::new_v4()).await.unwrap(), []);
-        assert_eq!(fs::read(&fetched).unwrap(), fs::read(&packed).unwrap());
-        unpack(&fetched, &back, &backups.key).unwrap();
-        assert_eq!(fs::read(back.join("segment")).unwrap(), large);
-        println!("stored and read back {bytes} bytes as {name}");
-        let _ = fs::remove_dir_all(source);
-        let _ = fs::remove_dir_all(work);
     }
 
     #[test]
