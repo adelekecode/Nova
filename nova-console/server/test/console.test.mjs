@@ -832,11 +832,14 @@ test("requests that come too fast are slowed down", async () => {
     can_read: true,
     can_write: true,
   });
-  const answers = await Promise.all(
-    Array.from({ length: 150 }, () =>
-      api("query", made.body.key, { metric: "a" }),
-    ),
-  );
+  // Not all at once: macOS lets 128 connections wait for a program that is busy, and refuses more.
+  const answers = [];
+  const ask = async () => {
+    for (let count = 0; count < 2; count++)
+      answers.push(await api("query", made.body.key, { metric: "a" }));
+  };
+  await Promise.all(Array.from({ length: 100 }, ask));
+  assert.equal(answers.length, 200);
   assert.ok(answers.some((answer) => answer.status === 429));
   assert.ok(answers.every((answer) => [200, 429].includes(answer.status)));
 });

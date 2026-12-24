@@ -176,6 +176,29 @@ jobs:
       # cargo-nextest doesn't run the examples in the documentation.
       - run: cargo test --workspace --all-features --doc
 
+  whole-console:
+    name: The whole console, with databases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          workspaces: |
+            .
+            nova-console/server
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.24.0
+      - run: cargo build --locked -p nova-server
+      - run: cargo build --locked --manifest-path nova-console/server/Cargo.toml
+      # It starts a Postgres of its own, from the programs that this image has.
+      - run: node --test nova-console/server/test/console.test.mjs
+        env:
+          NOVA_SERVER: ${{ github.workspace }}/target/debug/nova-server
+
   memory:
     name: Little memory and another program that takes more
     runs-on: ubuntu-24.04
