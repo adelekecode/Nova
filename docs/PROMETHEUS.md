@@ -85,6 +85,12 @@ SERIES_REFUSED: Nova stored 1997 of 2000 samples. Refused: 3 samples in 3 series
 
 Nothing is ever shortened, because two series could become one that way.
 
+**While the machine is short of memory, samples of new series are lost.** Nova then creates no series, refuses their
+samples with `series_limit`, and Prometheus drops them. Series that exist already go on, which is why Nova doesn't refuse
+the whole request. You see it when `nova_memory_level` is 2 or more, and in the line `memory_level` of `/status`. [When
+memory gets short](OPERATIONS.md#when-memory-gets-short) says what to do. Afterwards the new series appear by themselves,
+since Prometheus sends each one again with its next scrape. What it sent before that stays missing.
+
 This leaves out one metric, and one label of all others, before Prometheus sends them:
 
 ```yaml

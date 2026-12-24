@@ -157,7 +157,7 @@ pub fn problems(status: &BackupStatus) -> Vec<(Problem, String)> {
 }
 
 /// Writes a number of segments, with the word for them.
-fn segments(number: u64) -> String {
+pub fn segments(number: u64) -> String {
     match number {
         1 => "1 segment".to_owned(),
         number => format!("{number} segments"),

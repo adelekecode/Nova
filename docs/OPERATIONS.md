@@ -411,7 +411,8 @@ send `localhost` in the header `Host`, or allow any name with `status_allow_with
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
 or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
-machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
+machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric, and
+[deploy/grafana](../deploy/grafana/README.md#alerts) has these alerts as rules for Prometheus.
 
 ### Replicas and load balancers
 
@@ -704,11 +705,12 @@ the start.
 
 **A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
 place, and the log names it. Reads that may need its points go on without them: if the copy of its index can still be
-read, only those of the series and times it holds lack something, and otherwise all reads of points on disk. Writes go
-on. Nova tries
-the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late after a restart costs
-nothing. Until then, older segments aren't merged and no points are removed from disk. `/status` shows
-`segments_unusable`, and `/metrics` has `nova_unusable_segments`. If the file is gone for good, restore it from a backup.
+read, only those of the series and times it holds lack something. Otherwise nothing says which series the segment had, so
+every answer may lack something, also of series that Nova doesn't know anymore. Answers [say so](COMMANDS.md#queries).
+Writes go on. Nova tries the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late
+after a restart costs nothing. Until then, older segments aren't merged and no points are removed from disk. `/status`
+shows `segments_unusable` and a [problem](guides/problems/segments-missing.md), and `/metrics` has
+`nova_unusable_segments`. If the file is gone for good, restore it from a backup.
 
 **A damaged block of points doesn't stop reads either.** A read that finds one reads it again at once, after asking the
 system to forget its cached copy, because the damage may have been in memory or in the cache. If it is still damaged,
@@ -1020,8 +1022,9 @@ if a read of the last 10 minutes isn't answered.
 - It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
   give it back.
 
-In the test, Nova itself used about 300 MiB, while `memory_bytes` said 125 to 150 MiB. The rest is the program, its
-threads, and memory that was freed but is kept for later. So plan for about twice what `memory_bytes` says.
+In eight runs of the test, Nova itself mostly used about 230 MiB, and 390 MiB at most, while `memory_bytes` mostly said
+120 to 150 MiB. The rest is the program, its threads, queries, and memory that was freed but is kept for later. So
+[plan for twice `max_memory_bytes`](guides/capacity.md#memory), 512 MiB here.
 
 **What gets refused first**, as memory gets short, always with a code and the connection kept open:
 
@@ -1039,7 +1042,8 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 
 **What to look at.** `/status` on the status address shows:
 
-- `memory_level`: 0 while memory is plentiful, up to 3.
+- `memory_level`: `no` while memory is plentiful, and what Nova does about it at the other levels. The metric
+  `nova_memory_level` has the number.
 - `memory_bytes`: what Nova counts, and `max_memory_bytes`.
 - `memory_allocator`: `jemalloc 5.4.0 (background_thread:true,dirty_decay_ms:1000,narenas:4); a thread of its own
   gives freed pages back` on Linux, and
@@ -1049,7 +1053,7 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which
 limits Nova lowered and how many queries run at once, and when each level starts and ends.
 
-If `memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
+If `nova_memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
 other programs on it.
 
 ### Mistakes in settings

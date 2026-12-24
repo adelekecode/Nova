@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -478,6 +479,7 @@ impl Monitor {
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
         }
+        problems.extend(missing_segments(status).map(|text| (Problem::SegmentsMissing, text)));
         for log in &status.damaged_logs {
             // A missing log has nothing that could be kept.
             let text = if log.writes == 0 && log.kept_bytes == 0 {
@@ -597,6 +599,27 @@ impl Monitor {
 fn days_until(time: u64) -> u64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     time.saturating_sub(now.unwrap_or_default().as_secs()) / (24 * 60 * 60)
+}
+
+/// Says that segments can't be read, if there are any whose points are still needed.
+fn missing_segments(status: &EngineStatus) -> Option<String> {
+    let missing = status.missing_segments;
+    if missing == 0 {
+        return None;
+    }
+    let mut text = format!(
+        "{} can't be read, so answers lack {} points",
+        backups::segments(missing as u64),
+        if missing == 1 { "its" } else { "their" }
+    );
+    match status.unlisted_segments {
+        0 => {}
+        1 if missing == 1 => text.push_str(". Nothing says which series it had"),
+        unlisted => {
+            let _ = write!(text, ". Nothing says which series {unlisted} of them had");
+        }
+    }
+    Some(text)
 }
 
 /// Says how little space the disk has, if it has too little.
@@ -738,7 +761,7 @@ pub struct ServerMetrics {
     /// Those that use HTTP. They are connections too.
     pub http_connections: Gauge,
     /// Memory that is reserved for the bodies of their requests.
-    pub http_body_bytes: Gauge,
+    pub http_body_bytes: Arc<Gauge>,
     #[cfg(feature = "http")]
     pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
@@ -1323,6 +1346,7 @@ mod tests {
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
+            assert!(!metrics.contains("_total_total"), "{metrics}");
             metrics.contains(&format!("\nnova_series_nearly_full {is_full}\n"))
         };
         assert!(is_shown(0) && !monitor.describe().contains("problem"));

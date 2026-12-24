@@ -63,7 +63,7 @@ differs in three places:
 The answer is one line, as for `EXPLAIN QUERY`:
 
 ```text
-EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=0 blocks_lost=0
+EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups=0 blocks_lost=0 periods_removed=0 periods_recalculated=0
 ```
 
 `series` counts those with at least one such point. `points` are those that a query could read before the command
@@ -72,6 +72,13 @@ some of them, and the blocks in these that have nothing else, which is what the 
 in memory so far count in `points` alone. For a rule, `returning_points` says how many expired points could be read
 again. `rollups` counts those that would lose values too, and `blocks_lost` the damaged blocks whose points are missing
 in the count.
+
+For rollups and rules into another series, a deletion takes away the values of the periods that it covers whole, and
+calculates again those that it covers in part. `periods_removed` and `periods_recalculated` count them, once for each
+rollup, from the times of the deletion and of the rollup alone, without reading a point: only periods between the
+earliest and the latest point of the database count, but some of these may have no value, so they are the most that can
+change. A deletion that would have to calculate again a period whose points have expired is refused with
+`ROLLUP_FROZEN`, and so is its `EXPLAIN`.
 
 **The same code.** A deletion is previewed with the same matching as the real one, and a rule with the same `Rules`
 that the command would store. What is then counted goes through a query, so it has the same limits:

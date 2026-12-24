@@ -21,7 +21,7 @@ use clap::{Args, Parser, Subcommand, value_parser};
 
 use client::{Server, ServerInfo, server_info};
 use dataset::{Dataset, Order};
-use load::{FloodMode, Process, Scenario, Totals, Workload};
+use load::{DiskReads, FloodMode, Process, Scenario, Totals, Workload};
 use local_server::{LocalServer, ProcessUsage, ServerSettings};
 use nova_client::Encryption;
 use nova_server::{PASSWORD_VARIABLE, read_password};
@@ -129,6 +129,19 @@ struct LoadArguments {
     /// Clients that repeatedly read recent data with `RANGE` while the others write.
     #[arg(long, default_value_t = 0)]
     readers: usize,
+    /// Clients that read older points of data written before, such as by an earlier run with --dataset, so that they
+    /// come from the disk. Each read is of a random series at a random time. Needs --disk-span-ms.
+    #[arg(long, default_value_t = 0, requires = "disk_span_ms")]
+    disk_readers: usize,
+    /// The data that the clients of --disk-readers read.
+    #[arg(long, value_enum, default_value = "financial")]
+    disk_dataset: Dataset,
+    /// How many clients wrote that data.
+    #[arg(long, default_value_t = 16)]
+    disk_clients: usize,
+    /// How far after its first point every series of that data has points, in milliseconds.
+    #[arg(long)]
+    disk_span_ms: Option<i64>,
     /// What each request does. `ping` shows what a request costs without any data, `range`, `ts-range`, and
     /// `ts-mrange` read 10,000 points at once, and `connect` opens a new connection for each request.
     #[arg(long, value_enum, default_value_t)]
@@ -148,6 +161,15 @@ impl LoadArguments {
             rate: self.rate,
             burst: self.burst,
             readers: self.readers,
+            disk_reads: match self.disk_span_ms {
+                Some(span_ms) if self.disk_readers > 0 => Some(DiskReads {
+                    readers: self.disk_readers,
+                    dataset: self.disk_dataset,
+                    clients: self.disk_clients,
+                    span_ms,
+                }),
+                _ => None,
+            },
             command: self.command,
             pipeline: self.pipeline,
         }

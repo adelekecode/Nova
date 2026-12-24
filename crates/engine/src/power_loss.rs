@@ -927,6 +927,8 @@ struct Test {
     leaves_all_readable: bool,
     /// How often a merged segment was given up for room.
     given_up: Arc<AtomicUsize>,
+    /// How often the log gets a mark while no writes follow, if it isn't the usual period.
+    mark_period: Option<Duration>,
 }
 
 impl Test {
@@ -948,6 +950,7 @@ impl Test {
             expected,
             leaves_all_readable: false,
             given_up: Arc::default(),
+            mark_period: None,
         }
     }
 
@@ -966,6 +969,7 @@ impl Test {
                 Ok(())
             })),
             clock: Some(Box::new(move || now)),
+            mark_period: self.mark_period,
             ..Hook::default()
         };
         let opened = Engine::open_with_hook(&disk.database(), self.options, hook);
@@ -1346,20 +1350,24 @@ fn merged_expiry_steps() -> Vec<Step> {
 /// by itself, and keeps everything else.
 #[test]
 fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room() {
-    room_is_made_with_the_power(expiry_steps());
+    // The log gets its marks at once, and not only if the test happens to be slow. A mark isn't synchronized by itself. If
+    // the disk is full for the write after it, the system can drop the mark too, and what is confirmed later must not
+    // end up behind the hole.
+    room_is_made_with_the_power(expiry_steps(), Some(Duration::from_millis(1)));
 }
 
 /// A merged segment that the manifest can't list takes the room that it needs. Giving it up makes room again, also when
 /// power is lost before, after, or between the two copies of the manifest.
 #[test]
 fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up() {
-    let given_up = room_is_made_with_the_power(merged_expiry_steps());
+    let given_up = room_is_made_with_the_power(merged_expiry_steps(), None);
     assert!(given_up > 0);
 }
 
 /// Returns how often a merged segment was given up.
-fn room_is_made_with_the_power(steps: Vec<Step>) -> usize {
+fn room_is_made_with_the_power(steps: Vec<Step>, mark_period: Option<Duration>) -> usize {
     let mut test = Test::new(steps);
+    test.mark_period = mark_period;
     test.options.expiry_delay = Duration::ZERO;
     test.leaves_all_readable = true;
     let (mut images, mut seen) = (Vec::new(), HashSet::new());

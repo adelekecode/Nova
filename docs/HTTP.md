@@ -104,6 +104,7 @@ for at most 100 series, the time in which points are missing, and how many at mo
 
 A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
 Answers that the stored statistics of the lost points still give exactly don't get the field.
+Empty `labels` can stand for [series that Nova doesn't know](COMMANDS.md#queries).
 [Damaged segments](OPERATIONS.md#repairing-damaged-segments) says where this comes from, and the setting
 `incomplete_answers` can refuse such queries with the error `INCOMPLETE` instead.
 

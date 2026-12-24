@@ -502,11 +502,14 @@ impl Report {
             both.map(|(changes, ms)| (vec![(Vec::new(), changes)], vec![(Vec::new(), ms)]))
                 .unwrap_or_default()
         } else {
-            text.gauge(
-                "nova_replicas",
-                "Replicas that are connected.",
-                self.replicas.len(),
-            );
+            // A witness has no replicas, and neither has a server that was replaced. A 0 would look like a problem.
+            if matches!(self.role, Role::Primary | Role::HandingOver) {
+                text.gauge(
+                    "nova_replicas",
+                    "Replicas that are connected.",
+                    self.replicas.len(),
+                );
+            }
             self.replicas
                 .iter()
                 .map(|replica| {
@@ -559,12 +562,12 @@ impl FailoverReport {
             self.reachable,
         );
         text.counter(
-            "nova_failovers_total",
+            "nova_failovers",
             "Elections that this server won.",
             self.wins,
         );
         text.counter(
-            "nova_failover_messages_dropped_total",
+            "nova_failover_messages_dropped",
             "Messages for other voters that were dropped, since their connection was too slow.",
             self.dropped,
         );
