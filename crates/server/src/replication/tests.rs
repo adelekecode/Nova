@@ -2124,7 +2124,7 @@ async fn a_change_is_confirmed_only_with_a_lease() {
     assert!(answer.starts_with("ERR NO_MAJORITY "), "{answer}");
     *voting.lease_checks_left.lock().unwrap() = None;
     // Both were carried out here, as the answers say they may have been.
-    assert_eq!(primary.timestamps("cpu"), []);
+    assert!(primary.timestamps("cpu").is_empty());
     let again = ask(primary.address, &[create]).await.remove(0);
     assert!(again.contains("already exists"), "{again}");
     // Writing a point again with its time changes nothing.
@@ -3292,9 +3292,9 @@ async fn a_replica_that_is_behind_answers_without_the_change_and_both_say_how_fa
     let primary = Server::start(primary_directory.path(), &primary_settings()).await;
     write(primary.address, "cpu", 1..=5).await;
     let is_held = Arc::new(AtomicBool::new(false));
-    let (link, task) = hold_back(primary.address, Arc::clone(&is_held)).await;
+    let (proxy, task) = hold_back(primary.address, Arc::clone(&is_held)).await;
     let settings = ReplicationSettings {
-        replica_of: Some(link.to_string()),
+        replica_of: Some(proxy.to_string()),
         ..replica_settings(&primary)
     };
     let replica = Server::start(replica_directory.path(), &settings).await;
