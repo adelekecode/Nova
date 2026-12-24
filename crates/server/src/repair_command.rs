@@ -266,7 +266,7 @@ fn print_loss(number: u64, loss: &Loss, most: usize) {
         None => {
             println!(
                 "Reason          They were lost before, here or where this database was copied from"
-            )
+            );
         }
     }
     let noticed = loss.notes.iter().map(|note| note.noticed_ms).min();
