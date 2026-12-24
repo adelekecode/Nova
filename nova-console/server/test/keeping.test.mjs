@@ -180,26 +180,26 @@ test("backups of a healthy database go as always, and so do all of a deleted one
 });
 
 test("their owners are told since when, and which backup is kept", async () => {
-  const { state, damage, kept_backup } = await about(damaged);
+  const { state, damage, kept_backup } = await inState(damaged, "running");
   assert.equal(state, "running");
   assert.ok(Math.abs(damage.since - damagedAt) < 60_000);
   assert.equal(kept_backup, timeOf(lastGood.get(damaged)));
-  assert.equal((await about(damaged)).damage.since, damage.since);
-  const failed = await about(broken);
+  assert.equal((await inState(damaged, "running")).damage.since, damage.since);
+  const failed = await inState(broken, "failed");
   assert.equal(failed.damage, null);
   assert.equal(failed.kept_backup, timeOf(lastGood.get(broken)));
-  assert.deepEqual([(await about(healthy)).damage, (await about(healthy)).kept_backup], [null, null]);
+  assert.deepEqual([(await inState(healthy, "running")).damage, (await inState(healthy, "running")).kept_backup], [null, null]);
 });
 
 test("the admin site tells of the same databases, and of backups that can't be looked after, also after a restart", async () => {
   const { faults, server: { backups } } = await admin("overview?range=24h");
   assert.deepEqual([faults.damaged, faults.damaged_kept, faults.damaged_without_backup, faults.unkept], [1, 1, 0, 0]);
-  assert.equal(faults.damaged_since, (await about(damaged)).damage.since);
+  assert.equal(faults.damaged_since, (await inState(damaged, "running")).damage.since);
   assert.ok(Date.now() - backups.last.at < 60_000);
   const good = timeOf(lastGood.get(damaged));
   const { damaged_since, kept_backup, kept_problem } = await inAdmin(damaged);
   assert.deepEqual([damaged_since, kept_backup, kept_problem], [faults.damaged_since, good, null]);
-  assert.equal((await inAdmin(broken)).kept_backup, timeOf(lastGood.get(broken)));
+  assert.equal(await until("the kept backup of the broken one", async () => (await inAdmin(broken)).kept_backup), timeOf(lastGood.get(broken)));
   const { damaged_since: none, kept_backup: neither } = await inAdmin(healthy);
   assert.deepEqual([none, neither], [null, null]);
 
@@ -220,14 +220,14 @@ test("the admin site tells of the same databases, and of backups that can't be l
   assert.match(found.kept_problem, /403 Forbidden SignatureDoesNotMatch/);
   // The admin learns which one it was. Its owner isn't told that it is there while that isn't sure.
   assert.equal(found.kept_backup, good);
-  assert.equal((await about(damaged)).kept_backup, null);
+  assert.equal((await inState(damaged, "running")).kept_backup, null);
   const everything = JSON.stringify([during, later, await admin("databases")]);
   for (const secret of [SECRET, withBackups.BACKUP_KEY, withBackups.BACKUP_ACCESS_KEY_ID]) assert.ok(!everything.includes(secret));
 
   await stopConsole();
   await startConsole(true);
   await until("a night with the storage", async () => (await inAdmin(damaged)).kept_problem === null);
-  assert.equal((await about(damaged)).kept_backup, good);
+  assert.equal((await inState(damaged, "running")).kept_backup, good);
 });
 
 test("restoring the last good backup brings everything back", async () => {
