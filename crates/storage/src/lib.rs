@@ -66,8 +66,8 @@ pub use descriptions::{
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
 pub use gaps::{
-    GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS, MAX_GAPS_BYTES, gaps_path, load_gaps,
-    store_gaps,
+    Covered, GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS, MAX_GAPS_BYTES, gaps_path,
+    load_gaps, repeats_blocks, store_gaps,
 };
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use lost::{FoundUnusable, find_unusable_segments, keep_lost_files, remove_lost_segments};
@@ -79,9 +79,9 @@ pub use nova_wal::{
     WalError, WalFrame, WalRecord, cut, inspect, read_changes, read_for_start, repair, sync,
 };
 pub use repair::{
-    CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MigratedSegment,
-    MisdescribedBlock, RepairedSegment, SegmentCheck, check_segments, live_segments,
-    migrate_segment, repair_segments,
+    CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LossNotes, LostBlock,
+    MigratedSegment, MisdescribedBlock, RepairedSegment, SegmentCheck, check_segments,
+    live_segments, migrate_segment, repair_segments,
 };
 pub use restore::RestoreWriter;
 pub use rollups::{DeletedValues, RollupFunctions, RollupOutput, RollupProgress, StoredRollup};
@@ -92,6 +92,8 @@ pub use segment::{
 };
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
-pub use store::{ListedSegment, SegmentStore, UnusableSegment, segment_number};
+pub use store::{
+    ListedSegment, SegmentStore, UnusableSegment, live_segment_numbers, segment_number,
+};
 pub use times::{SegmentTimes, backup_times};
 pub use watch::{OperationWatch, on_disk, watch_thread};

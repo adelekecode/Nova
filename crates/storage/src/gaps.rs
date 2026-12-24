@@ -17,6 +17,7 @@
 //! | If so, its count as a `u64`, and its sum, minimum, maximum, and last value as `f64` | 40 |
 
 use std::{
+    collections::HashMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -168,6 +169,65 @@ impl Gap {
         let summary = if self.summary.is_some() { 40 } else { 0 };
         8 + 8 + 1 + 1 + series + 16 + 8 + 8 + 1 + summary
     }
+}
+
+/// What notes say about each series of each segment, to find notes that say nothing more than others.
+#[derive(Debug, Default)]
+pub struct Covered(HashMap<(u64, SeriesKey), Vec<(i64, i64)>>);
+
+impl Covered {
+    /// Collects what these notes say about single series. Notes about all series of a segment count for nothing here.
+    pub fn by<'a>(notes: impl IntoIterator<Item = &'a Gap>) -> Self {
+        let mut times: HashMap<_, Vec<_>> = HashMap::new();
+        for note in notes {
+            if let Some(key) = &note.series {
+                let entry = times.entry((note.segment, key.clone())).or_default();
+                entry.push((note.start, note.end));
+            }
+        }
+        for spans in times.values_mut() {
+            spans.sort_unstable();
+        }
+        Self(times)
+    }
+
+    /// Returns whether the notes say at least what this one says: about its segment and its series, in all of its time.
+    #[must_use]
+    pub fn covers(&self, note: &Gap) -> bool {
+        let Some(key) = &note.series else {
+            return false;
+        };
+        let Some(spans) = self.0.get(&(note.segment, key.clone())) else {
+            return false;
+        };
+        // The first time that nothing covers yet.
+        let mut next = note.start;
+        for &(start, end) in spans {
+            if start > next {
+                break;
+            }
+            match end.checked_add(1) {
+                Some(after) => next = next.max(after),
+                None => return true,
+            }
+            if next > note.end {
+                return true;
+            }
+        }
+        next > note.end
+    }
+}
+
+/// Returns whether a note without a block only repeats what notes of blocks say, so that it can go: its segment can be
+/// read, and `blocks`, the notes of blocks, cover its series in all of its time. A repair that was cut short leaves
+/// such notes, and the next one notes the same again.
+///
+/// Any other note without a block of a segment that can be read stays. The notes of blocks that didn't fit into the file
+/// become such notes, and joined notes take the highest number of those that they join. `readable` is in ascending
+/// order.
+#[must_use]
+pub fn repeats_blocks(note: &Gap, blocks: &Covered, readable: &[u64]) -> bool {
+    note.block.is_none() && readable.binary_search(&note.segment).is_ok() && blocks.covers(note)
 }
 
 /// Returns where the notes of a database are.

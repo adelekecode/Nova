@@ -824,6 +824,13 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   as well.
 - **Deleted points stay deleted.** They don't count as lost, and the new segment doesn't have them. The original still
   does.
+- **Answers go on saying what was lost.** Before the new segment takes the place of the damaged one, `--apply` writes
+  into `GAPS` which series lack points, from when to when, and how many at most. Queries then still say that they are
+  incomplete there, and `/status` counts the points in `points_missing`, after restarts, merges, and a backup and its
+  restore too. A note goes once all of its points would have expired or clients deleted them, or once you
+  [accept the loss](#accepting-a-loss) under the number of the damaged segment. If the repair stops before the new
+  segment is in place, the notes of the damaged blocks still count, and the next start forgets the new ones, so
+  nothing counts twice. Repeat the repair then.
 - **A query that works doesn't show that a block is intact.** Queries such as `SUM` or `MAX` can often use what the file
   says about a block without reading it. Only this command reads every block.
 - **There is no way back to an earlier version of Nova after a repair.** `--apply` writes the newest format of segments,
@@ -855,9 +862,10 @@ only the logs, see
 ### Accepting a loss
 
 Nova waits for a segment that can't be read, and answers say that they may lack its points. A database that was
-restored with `--allow-damage` says the same about the segments that the backup lacked. Both end by themselves once the
-points would have expired, but with the limit `forever` that is never. If no backup has the points, you can give them
-up. Stop the server, and let `repair` list what is lost:
+restored with `--allow-damage` says the same about the segments that the backup lacked, and so does one about the
+blocks that [`repair --apply`](#repairing-damaged-segments) left out, under the number of the segment they were in.
+All of these end by themselves once the points would have expired, but with the limit `forever` that is never. If no
+backup has the points, you can give them up. Stop the server, and let `repair` list what is lost:
 
 ```text
 Lost segment    17
