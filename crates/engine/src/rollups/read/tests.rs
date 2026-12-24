@@ -5,12 +5,18 @@ use nova_query::{
 use nova_types::{MetricName, SeriesKey};
 use tempfile::tempdir;
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use crate::{
     Engine,
+    checkpoint::Stage,
     retention::tests::{DAY, HOUR, START, Setup, key_selector, write},
     rollups::{
         Rollup, RollupFunctions,
-        tests::{MINUTE, forever, rollup, settle, write_values},
+        tests::{MINUTE, failing_at, forever, roll, rollup, settle, write_values},
     },
 };
 
@@ -210,6 +216,36 @@ fn values_can_be_read_by_name_after_their_points_are_gone() {
         answer(sums, "cpu:1h"),
         [(key("cpu:1h"), expected.collect())]
     );
+}
+
+#[test]
+fn points_that_expired_before_the_rollup_has_them_still_count() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let is_failing = Arc::new(AtomicBool::new(true));
+    let engine = setup.open_with(
+        directory.path(),
+        failing_at(Stage::RollupWritten, &is_failing),
+    );
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write_values(&engine, "cpu", (1..=4).map(|point| (START + point, 1.0)));
+    write(&engine, "other", [START + HOUR]);
+    settle(&setup, &engine);
+    // The points have expired, but the rollup that is held up keeps them.
+    setup.clock.advance(3 * DAY);
+    write(&engine, "other", [setup.clock.now().wall]);
+    settle(&setup, &engine);
+    let all = (START - DAY, START + DAY);
+    let points = ask(&engine, "cpu", all, Function::Count, None, None).unwrap();
+    assert!(points.series.is_empty());
+    let expected = [(key("cpu:1m"), vec![(START - DAY, 4.0_f64.to_bits())])];
+    let counted = ask(&engine, "cpu:1m", all, Function::Count, None, None).unwrap();
+    assert_eq!(answer(counted, "cpu:1m"), expected);
+    // Once the rollup has them, the same comes from what it stored.
+    is_failing.store(false, Ordering::SeqCst);
+    roll(&engine);
+    let counted = ask(&engine, "cpu:1m", all, Function::Count, None, None).unwrap();
+    assert_eq!(answer(counted, "cpu:1m"), expected);
 }
 
 #[test]

@@ -238,7 +238,7 @@ fn points_expire_only_once_they_are_in_the_rollup() {
 }
 
 /// Holds up the thread at a stage while this is set.
-fn failing_at(
+pub(super) fn failing_at(
     stage: Stage,
     is_failing: &Arc<AtomicBool>,
 ) -> impl Fn(Stage) -> io::Result<()> + use<> {

@@ -15,6 +15,7 @@ use nova_types::{Selector, SeriesKey};
 use super::{RollupFunctions, RollupRule, SERIES_PER_LOCK};
 use crate::{
     Engine,
+    retention::Rules,
     view::{Found, View, Visible, index_error},
 };
 
@@ -94,9 +95,14 @@ impl Engine {
         }
         let cutoffs = self.shared.visible();
         let deletions = self.shared.deletions();
-        let visible = wanted
-            .iter()
-            .map(|(key, _)| Visible::new(key, &cutoffs, &deletions));
+        let rules = self.shared.rules.get();
+        let visible = wanted.iter().map(|(key, _)| {
+            let mut visible = Visible::new(key, &cutoffs, &deletions);
+            if key.metric == read.points {
+                visible.start = visible.start.min(kept_for(rule, &rules, key));
+            }
+            visible
+        });
         let visible: Vec<_> = visible.collect();
         let memory = self.shared.read_memory();
         let found = wanted
@@ -159,6 +165,13 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// Returns the first timestamp of the points that a rollup calculates values from, also if they have expired since:
+/// they are kept on disk until it has stored those values. So a period after the stored ones has all its points,
+/// as when the rollup calculates it.
+fn kept_for(rule: &RollupRule, rules: &Rules, key: &SeriesKey) -> i64 {
+    rule.first_whole_period(rules.of(key).cutoff(rule.created))
 }
 
 #[cfg(test)]
