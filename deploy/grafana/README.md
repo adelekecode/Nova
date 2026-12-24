@@ -52,8 +52,8 @@ The data of Nova and Grafana is in volumes, so it is still there after `docker c
 ## In a Grafana of your own
 
 1. Start Nova with an [address for HTTP](../../docs/HTTP.md).
-2. In Grafana, add a data source of the type *Prometheus* with the address `http://<nova>:7424/prometheus`. If Nova has a
-   password, enter it under *Basic auth* with a [user](../../docs/OPERATIONS.md#users) that may only read, such as
+2. In Grafana, add a data source of the type *Prometheus* with the address `http://<nova>:7424/prometheus`. If Nova has
+   a password, enter it under *Basic auth* with a [user](../../docs/OPERATIONS.md#users) that may only read, such as
    `grafana`. `default` may also write and delete. Set *Scrape interval* to how often your programs write, because
    Grafana computes `$__rate_interval` from it.
 3. Import the files in [`dashboards`](dashboards), and choose that data source at the top of each.
