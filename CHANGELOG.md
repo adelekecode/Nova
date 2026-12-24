@@ -268,6 +268,12 @@ Nova has not had a release yet.
   place of `ERR TOO_MANY_CONNECTIONS ...`, which libraries for Redis couldn't read. nova-cli and the Rust client still
   show the code, and the Node.js package says that all connections are taken. Update them together with the server: an
   older nova-cli takes the new line for a normal answer. [Codes](docs/COMMANDS.md#formats-and-limits)
+- **Aggregations over values that rarely change take a fraction of the time.** A block whose values are stored as
+  runs of one value at a regular interval is added up run by run, without unpacking its points, wherever no other
+  block overlaps it. On a Mac, an hourly maximum over a million points of one constant series took 0.24 ms instead of
+  2.1 ms, and a rate 0.13 ms instead of 8 ms. Answers are the same to the last bit: a sum of a repeated value is
+  worked out directly only where no step of adding it one value after the other would round.
+  [RFC 0002](docs/rfcs/0002-query-semantics.md#runs)
 - **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
   named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
   number rather than by their whole name. Points that come a little late, as they do when several clients write at

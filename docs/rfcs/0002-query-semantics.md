@@ -191,6 +191,14 @@ Blocks on disk have all of these except the first value ([RFC 0014](0014-segment
 version 1 have no sum and no last value, and don't say how many notes there are. So `sum`, `avg`, `count`, and the last
 point read them.
 
+### Runs
+
+A block whose timestamps are stored as regular intervals and whose values as runs of one value can be read as those
+runs. An aggregation reads a chunk this way if no other chunk in the range overlaps it and none of its points is
+hidden by a deletion. It adds each stretch of points that share a value and an interval to its buckets at once. The
+result has the same bits as adding the points one after the other: a sum of a repeated value is computed directly only
+where none of the partial sums rounds, and one addition after the other otherwise.
+
 ## Limits
 
 Each query has limits on the number of series, points scanned, result points, estimated memory, and
