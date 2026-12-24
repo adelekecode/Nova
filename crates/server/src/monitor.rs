@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::Write,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -16,6 +15,7 @@ use nova_protocol::Command;
 
 use crate::{
     Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, backups,
+    commands::one_line,
     logins::Logins,
     pressure::Pressure,
     problems::Problem,
@@ -265,7 +265,9 @@ impl Monitor {
     pub(crate) fn describe(&self) -> String {
         let mut text = String::new();
         let mut line = |name: &str, value: &dyn std::fmt::Display| {
-            writeln!(text, "{name}: {value}").expect("writing to a string never fails");
+            // Some of it comes from other servers, or names files.
+            text.push_str(&one_line(format!("{name}: {value}")));
+            text.push('\n');
         };
         line("state", &self.readiness().err().unwrap_or("ready"));
         line("version", &VERSION);
@@ -1261,6 +1263,19 @@ mod tests {
             drop(held);
             assert_eq!(answers, Ok((Ok(()), Ok(()), Ok(()))));
         });
+    }
+
+    #[test]
+    fn every_line_of_the_status_is_its_own() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let monitor = Monitor::default();
+        monitor.start(&engine, ServerLimits::default(), None, None);
+        monitor.report_reload(Some("no file\nstate: made up\r\u{1b}[2J".to_owned()));
+        let text = monitor.describe();
+        assert!(text.contains(r"state: made up\r\u{1b}[2J"), "{text}");
+        let states = text.lines().filter(|line| line.starts_with("state: "));
+        assert_eq!(states.count(), 1, "{text}");
     }
 
     #[test]

@@ -55,7 +55,7 @@ impl Refusal {
 }
 
 /// Writes control characters, U+2028, and U+2029 as `\n`, `\r`, `\t`, or `\u{1b}`, and leaves the rest as it is.
-fn one_line(text: String) -> String {
+pub(crate) fn one_line(text: String) -> String {
     let is_break =
         |character: char| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}');
     if !text.contains(is_break) {

@@ -42,7 +42,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use super::{Hub, ReplicationState, clock, encrypt, is_local};
+use super::{Hub, ReplicationState, clock, encrypt, frames::heard, is_local};
 use crate::commands::Refusal;
 
 /// The versions of the messages between voters that this server speaks. Version 2 added the round to `RELEASE`, which
@@ -867,7 +867,7 @@ impl<R: AsyncRead + Unpin> Messages<R> {
         loop {
             if let Some((envelope, message, used)) = decode_voter(&self.input)? {
                 self.input.drain(..used);
-                return Ok(Some((envelope, message)));
+                return Ok(Some((envelope, tidy(message))));
             }
             self.input.reserve(READ_BYTES);
             if self.reader.read_buf(&mut self.input).await? == 0 {
@@ -877,6 +877,26 @@ impl<R: AsyncRead + Unpin> Messages<R> {
                 bail!("the connection ended in the middle of a message");
             }
         }
+    }
+}
+
+/// Shortens the texts in a message of another voter, which can have any characters.
+fn tidy(message: VoterMessage) -> VoterMessage {
+    match message {
+        VoterMessage::NewPrimary {
+            term,
+            term_id,
+            address,
+        } => VoterMessage::NewPrimary {
+            term,
+            term_id,
+            address: heard(address),
+        },
+        VoterMessage::Refused { refusal, text } => VoterMessage::Refused {
+            refusal,
+            text: heard(text),
+        },
+        message => message,
     }
 }
 
@@ -1740,5 +1760,42 @@ mod tests {
         settings.voters = "192.0.2.1:7001,127.0.0.1:7002,192.0.2.3:7003".parse().ok();
         fails(&settings, "voters_tls");
         assert!(" , ".parse::<Voters>().is_err());
+    }
+
+    /// It goes into the log and into the answer to `REPLICA PROMOTE`.
+    #[tokio::test]
+    async fn what_another_voter_says_is_one_line_that_is_not_long() {
+        let envelope = Envelope {
+            stream: StreamId::from_bytes([7; 16]),
+            voters: VotersChecksum::of(&["a"]),
+            term: 3,
+            sender: nova_replication::ServerId::from_bytes([7; 16]),
+        };
+        let mut bytes = Vec::new();
+        for address in [
+            "10.0.0.7:7422".to_owned(),
+            "a\nb".to_owned(),
+            "x".repeat(9999),
+        ] {
+            let message = VoterMessage::NewPrimary {
+                term: 3,
+                term_id: TermId::from_bytes([7; 16]),
+                address,
+            };
+            encode_voter(&envelope, &message, &mut bytes);
+        }
+        let mut messages = Messages {
+            reader: &bytes[..],
+            input: Vec::new(),
+        };
+        let mut addresses = Vec::new();
+        while let Some((_, message)) = messages.next().await.unwrap() {
+            let VoterMessage::NewPrimary { address, .. } = message else {
+                panic!("another message arrived: {message:?}");
+            };
+            addresses.push(address);
+        }
+        assert_eq!(addresses[..2], ["10.0.0.7:7422", "a\\nb"]);
+        assert!(addresses[2].len() < 3000 && addresses[2].ends_with("x..."));
     }
 }

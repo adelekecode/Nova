@@ -1,4 +1,4 @@
-//! CSV files. Every record is one line, since nothing that Nova stores contains a line break.
+//! CSV files. Every record is one line, since a series is written with escapes for line breaks.
 
 use std::borrow::Cow;
 
