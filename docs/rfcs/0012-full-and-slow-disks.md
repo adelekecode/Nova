@@ -323,9 +323,91 @@ exact, but none of them meets the condition. Parts stay at a fixed 4 MiB, as in 
 
 ### Next step: a new log without waiting
 
-A new log could be created and synced before it is needed, outside the lock that writes need. Only the sync of the old
-log's end would remain while writes wait. This changes what a start may find in the directory, an empty log that
-nothing refers to yet, so it belongs with the start and the log's format, and isn't built.
+This is a design, not built yet. Today a new log starts with three syncs while writes wait for the lock of the log: the
+old log with its end, the new file with its start, and the directory with its name. Each can wait behind a part of a
+merge on its way to the disk.
+
+**What Redis does.** Redis starts a new file of its log only when it rewrites the log. In `openNewIncrAofForAppend` it
+opens the new file without syncing it, writes its list of files with a sync, a rename and a sync of the directory, and
+hands the sync and close of the old file to its background thread. With `appendfsync everysec`, every sync of the log
+runs in that thread. A write waits only when a sync is still running and is more than 2 seconds late, and then it is
+written anyway and counted in `aof_delayed_fsync`. With `always`, it syncs before answering, while all clients wait.
+
+**The change.**
+
+- The background thread creates log N+1 ahead of time, with its start, the sync of the file and of the directory, as
+  soon as log N takes writes. That's two of the three syncs out of the lock. A start already treats an empty log at the
+  end as part of the open one.
+- Under the lock, the switch writes the end of log N and the position at the front of log N+1, without a sync.
+- The thread that syncs the log syncs log N through its end, then adds the mark below to log N+1. Writes with `fast`
+  no longer wait for the switch, and they are the ones whose longest waits of 200 to 250 ms come from it. Writes with
+  `always` and `group` wait for the mark as they wait for any sync.
+
+**What a crash can leave.** The order of the syncs doesn't decide the order on the disk: once a write is in the
+system's memory, the system may write it whenever it likes. So after a power loss, log N can end short or torn while log
+N+1 has whole writes. A start has to tell that from damage, and never confuse the two.
+
+**The mark.** As soon as log N is durable through its end, a frame is added to log N+1 that names log N, its salt and
+its length. Writes before the mark may have come before log N was durable. Writes after it came later.
+
+- A write in log N+1 counts as synced, for `always` and `group` and for replicas, only once log N+1 is synced through
+  the mark. Until then, log N+1 has nothing that anybody was told is safe.
+- A start that finds the mark expects log N whole through the length that it names. If log N is shorter or damaged
+  there, it was damaged after it was durable, and the rules for [damaged logs](../OPERATIONS.md#a-damaged-log) apply as today.
+- A start that finds no whole mark treats log N as the last log is treated today: it ends at its last whole write. If
+  that is its end, nothing is missing, and log N+1 is read too. Otherwise log N+1 is removed with all its writes. None
+  of them was confirmed with `always` or `group`, and with `fast` they are within what may be lost: writes wait once
+  the oldest unsynced one is `max_unsynced_ms` old, and the switch doesn't change that clock.
+
+Four cases need care:
+
+1. **Rot in log N, and no mark in log N+1.** Log N can hold confirmed writes from before its end while the mark isn't
+   durable yet. They are protected by log N's own marks of what was synchronized, as in any log today: damage before
+   the last of them stays damage, also without a mark in log N+1, and then log N+1 is not removed. Only what comes after
+   that mark can be a torn end.
+2. **A crash during the start that removes log N+1.** The order is: remove log N+1, synchronize the directory, and only
+   then cut log N at its last whole write or add to it. The other way round, a second power loss could leave a shorter
+   log N that looks whole beside a log N+1 that doesn't belong to it.
+3. **Log N is whole, and log N+1 has no mark**, so log N+1 is read too. Before the start confirms anything or serves a
+   replica, it synchronizes log N and writes the mark.
+4. **Log N is gone, and the mark in log N+1 names it.** That's normal if the manifest begins after log N, since a
+   checkpoint retired it, and a missing log otherwise. The same holds for logs that a backup keeps, and for `restore
+   --logs`, which reads them one after the other. The mark says nothing about points.
+
+**What a start removes has gone nowhere else.**
+
+- Replicas: they are sent what is synced, and log N, which is no longer the log that takes writes, counts as synced only
+  as far as it is. Today every log but the newest is sent whole, which would no longer hold. Log N+1 is sent only
+  through the mark.
+- Segments: the points of log N are sealed at the switch, and the background thread writes them to a segment only once
+  log N is durable. Points of log N+1 are sealed only at the next switch, which waits for the mark.
+- Rollups: they read points in memory too, but their values are written to the log after those points, and the
+  manifest records a round only after `sync_log`. That now means synced through the mark, so a round's values never
+  outlive the points that they came from.
+
+**Positions.** The end of log N and the position at the front of log N+1 are both written unsynced, so a start can find
+one without the other. Log N counts: its own position and its changes say where it ends. If log N+1 is kept, its
+position has to be the same, or it is damage. If it is removed, its position goes with it, and nothing after it reached
+a replica.
+
+**Earlier versions.** The mark is a kind of mark that they don't know. They don't take it for damage: they stop with
+"the log has records from a newer version of Nova", and change nothing. A start of the version before the mark would
+also not know to remove log N+1 after a torn log N. Once a version with the mark is released, `NEEDS` names it before the
+first mark, as [RFC 0023](0023-upgrades.md) requires, so that earlier versions refuse to open the database with a clear
+message. No version has been released yet, so nothing needs that now. Replicas don't get the mark, which isn't a change.
+
+**A full disk.** Log N+1 is created ahead with the reserve, as a new log is today, so a full disk never stops a
+switch. There is at most one log ahead: the switch to log N+2 waits for the mark in log N+1. If log N takes minutes to
+sync, log N+1 takes writes until then, beyond its usual size, and memory decides when writes wait, as today.
+
+**The first test.** `power_loss.rs` loses any part of what isn't synchronized, in each file on its own: everything, half
+of what was added, zeros, or a mix of pages, in every combination for up to three files. So log N short with log N+1
+whole is among its states. It also loses power again during a start that removes log N+1. Before any speed is
+measured, it has to find three mistakes made on purpose: a switch without the mark, writes confirmed before the mark is
+synced, and log N cut before log N+1 is removed.
+
+Then it is measured as above: the longest wait at 20 MB/s has to get clearly shorter, and fast disks must not get
+slower. It is built on its own branch, and nothing of it is used until both hold.
 
 ### Reads, and syncs for every write
 
@@ -347,12 +429,48 @@ merges took longer than in the runs above. In milliseconds, the middle of three 
 **Reads of recent points don't wait for merges.** They come from memory. One read in one run waited 121 ms.
 
 **Reads of older points from the disk** are measured since a later change: another client reads about 100 points of a
-random prepared series at a random time, in every run. Their columns follow here with the next runs.
+random prepared series at a random time, in every run. Their numbers are in the next table.
 
 **With `always`, merges cost writes on a slow disk.** Every write waits for a sync, and every sync can wait for a part
 of a merge, so 99% of writes waited up to 54 ms at 20 MB/s, against 0.81 without merges. At 125 MB/s there was no
 difference. Without a limit, the machine was too uneven to say anything: with `always` and without merges, 99% of
 writes waited 296 ms.
+
+### `group`, and reads of older points
+
+Run 51584981734 at c3457e41 added a run with `group`, at 500 requests per second from 64 clients, and the client that
+reads older points from the disk. In milliseconds, 99% and the longest, the middle of three runs for `fast` and one run
+for the others:
+
+| Disk | | Writes | Reads of recent points | Reads from the disk |
+| --- | --- | ---: | ---: | ---: |
+| 20 MB/s, 200 operations/s | `fast`, without merges | 0.31, 178 | 0.33, 114 | 0.34, 114 |
+| | `fast`, with merges | 36, 266 | 0.32, 194 | 0.35, 194 |
+| | `group`, without merges | 253, 459 | 0.32, 22 | 0.33, 22 |
+| | `group`, with merges | 288, 751 | 0.31, 22 | 0.34, 192 |
+| | `always`, without merges | 1,295, 1,759 | 0.22, 18 | 0.32, 18 |
+| | `always`, with merges | 1,494, 2,065 | 0.26, 22 | 0.32, 22 |
+| 125 MB/s, 3,000 operations/s | `fast`, without merges | 0.32, 20 | 0.42, 18 | 0.41, 18 |
+| | `fast`, with merges | 0.37, 23 | 0.38, 23 | 0.43, 25 |
+| | `group`, without merges | 3.9, 23 | 0.44, 18 | 0.43, 17 |
+| | `group`, with merges | 3.8, 22 | 0.39, 20 | 0.45, 20 |
+| | `always`, without merges | 2.8, 16 | 0.29, 16 | 0.39, 16 |
+| | `always`, with merges | 2.8, 16 | 0.32, 15 | 0.41, 15 |
+
+**At 20 MB/s, `always` no longer kept up.** 99% of its syncs took less than 100 ms, but at 100 requests per second
+they queued, and 99% of writes waited 1.3 to 1.5 seconds, against 0.81 and 54 ms in the runs above. The load differs
+only by the client that reads older points, which competes for the disk's 200 operations per second. The same client
+made `fast` with merges wait 36 ms for 99% of writes, against 0.38. On such a disk, one client that reads from it is
+enough to take the room that syncs need.
+
+**`group` waits for a sync of its own**, so at 20 MB/s 99% of writes waited about 250 to 290 ms. At 125 MB/s it was
+4 ms, close to `always`.
+
+**Reads don't wait for writes.** At 20 MB/s, 99% of reads from the disk took 0.35 ms or less, also with `always`.
+Their longest waits, up to 194 ms, came with merges, as with reads of recent points.
+
+Without a limit, the machine was again too uneven: `always` waited 3.8 ms for 99% of writes without merges and 7.3 ms
+with them, `group` 3.3 and 12.5 ms.
 
 ## Failure modes
 

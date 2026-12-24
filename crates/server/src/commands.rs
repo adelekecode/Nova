@@ -18,7 +18,7 @@ use tokio::task;
 use crate::{
     GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION, backups,
     connection::Held,
-    queries::Answer,
+    queries::{Answer, Queries},
     rollups,
     timeseries::{WriteAnswer, Writes},
     writer::{CommitError, Parts},
@@ -186,12 +186,13 @@ pub enum Read {
 
 /// Carries out a command that doesn't write points. Returns the memory that was taken for a long answer, which is
 /// held until the client has it.
-pub async fn execute(command: Read, services: &Services) -> Result<(Reply, Option<Held>), Refusal> {
+pub async fn execute(
+    command: Read,
+    services: &Services,
+    queries: &Queries,
+) -> Result<(Reply, Option<Held>), Refusal> {
     let Services {
-        engine,
-        queries,
-        monitor,
-        ..
+        engine, monitor, ..
     } = services;
     let answered = match command {
         Read::Ping => return Ok((Reply::Simple("PONG".to_owned()), None)),

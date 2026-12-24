@@ -632,6 +632,12 @@ impl Hub {
         self.set_read_only(true);
         let mut handing_over = state.clone();
         handing_over.role = Role::HandingOver;
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(
+            self.test
+                .save_delay_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ));
         save(&self.path, &handing_over)?;
         *state = handing_over;
         drop(state);

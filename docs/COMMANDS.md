@@ -426,8 +426,8 @@ address that isn't known is `-`. `nova-cli` shows a table.
 
 - **Recorded are** `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP SET`, `ROLLUP REMOVE`, `BACKUP START`,
   `REPLICA PROMOTE` and `REPLICA OF`, a promotion by [automatic failover](#automatic-failover), and changed users.
-- **So are refusals:** failed logins, and commands that the user has no right to, by their name alone. Equal ones within a
-  minute are one entry with their number.
+- **So are refusals:** failed logins, logins that a [`max_connections`](OPERATIONS.md#users) refused, and commands that
+  the user has no right to, by their name alone. Equal ones within a minute are one entry with their number.
 - The result is `OK`, the code of the error, or `UNANSWERED` if the connection ended before the answer. Such a command may
   have been carried out.
 - There is never a password in it or the value of a point. A failed login only shows a user that exists, since people
@@ -863,6 +863,7 @@ identifier that a client can match on without parsing the human-readable message
 | `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
+| `USER_CONNECTION_LIMIT` | The user has as many connections as its [`max_connections`](OPERATIONS.md#users) allows. The login is refused, and the connection stays, as do the user's others. Over [HTTP](HTTP.md), 503 |
 | `TOO_MANY_CONNECTIONS` | All [`max_connections`](OPERATIONS.md#configuration-file) are taken. nova-cli, Nova's Rust client and [HTTP](HTTP.md) show this code. The server itself sends `-ERR max number of clients reached` as the first line, whatever the protocol, and closes the connection. Nothing was carried out |
 | `PROTOCOL_VERSION` | `HELLO` asked for a version of the protocol that the server doesn't speak. The connection keeps the one that it had |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |

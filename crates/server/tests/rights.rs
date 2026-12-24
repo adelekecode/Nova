@@ -77,18 +77,22 @@ struct Server {
 impl Server {
     /// Starts a server with a user for each set of rights, whose password is the same as the name.
     async fn start(users: &[(&str, &[Right])], owner: Option<&str>) -> Self {
-        let directory = tempdir().unwrap();
         let owner = owner.map(|password| Password::new(password.to_owned()).unwrap());
         let mut known = Users::new(owner.as_ref());
         if !users.is_empty() {
             known = with_users(known, users);
         }
+        Self::start_with(&known).await
+    }
+
+    async fn start_with(known: &Users) -> Self {
+        let directory = tempdir().unwrap();
         let data = directory.path().join("data");
         let engine = Arc::new(Engine::open(data).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let shared = Arc::clone(&engine);
-        let access = Access::new(&known).unwrap();
+        let access = Access::new(known).unwrap();
         let used = access.clone();
         tokio::spawn(async move {
             let monitor = Arc::new(Monitor::default());
@@ -122,9 +126,14 @@ impl Server {
 
 /// Adds users, whose password is the same as the name.
 fn with_users(known: Users, users: &[(&str, &[Right])]) -> Users {
+    with_limited_users(known, users, "")
+}
+
+/// Adds users, whose password is the same as the name, each with the same settings besides its rights.
+fn with_limited_users(known: Users, users: &[(&str, &[Right])], settings: &str) -> Users {
     let entries = users.iter().map(|(name, rights)| {
         let password = Password::new(password_of(name)).unwrap();
-        describe_user(name, rights, &password).unwrap()
+        describe_user(name, rights, &password).unwrap() + settings
     });
     let directory = tempdir().unwrap();
     let file = directory.path().join("users.toml");
@@ -398,4 +407,58 @@ async fn changed_users_count_at_once() {
     // Otherwise, everyone could connect, or nobody could who does now.
     assert!(server.access.replace(&Users::new(None)).is_err());
     assert_eq!(stays.ask("WRITE cpu 4 2").await, "OK");
+}
+
+/// As at `maxclients` in Redis, a new login is refused, and the connections there keep going. One program of a team
+/// that opens too many can't push out the others.
+#[tokio::test]
+async fn a_user_with_as_many_connections_as_it_may_cant_log_in_more() {
+    let users: &[(&str, &[Right])] = &[
+        ("team", &[Right::Read]),
+        ("other", &[Right::Read, Right::Admin]),
+    ];
+    let known = with_limited_users(Users::new(None), users, "max_connections = 2\n");
+    let server = Server::start_with(&known).await;
+    let mut first = server.log_in("team").await;
+    let second = server.log_in("team").await;
+    let login = format!("AUTH team {}", password_of("team"));
+    let mut third = server.connect().await;
+    assert_eq!(
+        third.ask(&login).await,
+        "ERR USER_CONNECTION_LIMIT the user team has 2 connections already, as many as its max_connections allows"
+    );
+    // The connection stays, and can log in as someone else, who finds the refusal on record.
+    let other = format!("AUTH other {}", password_of("other"));
+    assert_eq!(third.ask(&other).await, "OK");
+    let audit = third.ask("AUDIT").await;
+    assert!(audit.contains("team"), "{audit}");
+    assert!(audit.contains("USER_CONNECTION_LIMIT 1 LOGIN"), "{audit}");
+    // Logging in again as the same user takes no other place.
+    assert_eq!(first.ask(&login).await, "OK");
+    assert!(
+        first.ask("RANGE cpu 0 9").await.starts_with("POINTS "),
+        "the first works on"
+    );
+
+    // A place is free again when a connection ends, or when it logs in as someone else.
+    drop(second);
+    let mut fourth = server.connect().await;
+    let until = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let answer = fourth.ask(&login).await;
+        if answer == "OK" {
+            break;
+        }
+        assert!(answer.contains("USER_CONNECTION_LIMIT"), "{answer}");
+        assert!(tokio::time::Instant::now() < until, "the place is freed");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(third.ask(&login).await.contains("USER_CONNECTION_LIMIT"));
+    assert_eq!(
+        first
+            .ask(&format!("AUTH other {}", password_of("other")))
+            .await,
+        "OK"
+    );
+    assert_eq!(third.ask(&login).await, "OK");
 }

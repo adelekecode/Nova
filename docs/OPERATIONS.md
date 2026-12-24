@@ -270,6 +270,37 @@ nobody can find the password with it.
 - A user can have two passwords. To change one without an interruption, add the new hash to the list, change the
   programs, and remove the old hash. A mistake in the file keeps the server from starting, and the error names the line.
 - A file can have 1,000 users. Their names have 1 to 64 letters, digits, `_`, `-`, or `.`.
+
+**Limits for a user.** A user can have limits of its own, so that one program, or one team, can't take what the others
+need. Both are off unless they are set:
+
+```toml
+[users.dashboards]
+rights = ["read"]
+password_sha256 = ["9d2e..."]
+max_connections = 50
+max_waiting_bytes = "16 MiB"
+```
+
+- `max_connections` is how many connections may be logged in as the user at once, with every protocol, also HTTP.
+  Another login as the user is refused with `USER_CONNECTION_LIMIT`, which names the user and the limit. The connection
+  stays, and can log in as someone else. Connections that are there are never closed for a new one: otherwise, one
+  program that opens too many would push out the healthy ones of the same user. This is what Redis does at
+  `maxclients`, for all clients together.
+- `max_waiting_bytes` is how much memory answers may take that the user's clients haven't read yet, counted as for all
+  clients together, without the first 64 KiB of each connection. Past it, the user's connections stop reading requests
+  until their clients have read answers, and queries of the user wait for room, as they do when the memory of all
+  clients is full. One answer of the user at a time goes on without room, so that the user's clients can't wait for
+  each other, but only where all clients have room too: however many users wait, at most one answer is over the limit
+  of all clients.
+  Redis has a limit of this kind for each client (`client-output-buffer-limit`), and closes the connection past it.
+- Neither limits how many requests or points a user sends: a busy program is as fast as before.
+- A refused login is counted in `/metrics`, and is in the [record](#who-did-what) with `LOGIN`. A
+  lower limit, after the file was read again, closes no connection, and the counts go on.
+- `/status` has a line for each user with a limit, such as `user_dashboards: 12 connections of 50, 0 refused, 2048
+  bytes waiting of 16777216`, and `/metrics` has the same by `user`: `nova_user_connections`,
+  `nova_user_max_connections`, `nova_user_connections_refused_total`, `nova_user_waiting_bytes`, and
+  `nova_user_max_waiting_bytes`. Users without limits are left out, so that many users don't make them long.
 - With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
 
 **Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
