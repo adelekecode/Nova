@@ -33,7 +33,7 @@ In JSON, a quote inside of text needs a backslash: `"QUERY temperature{room=\"ki
 | `INFO` | The state of the database | `facts` |
 | `PING` | `PONG`, if the database runs | `text` |
 
-[All commands](commands) has every detail. Over HTTP, commands can only read. To write, use [`/v1/write`](write). On the **Query** page of the console, `WRITE` and `BATCH` work too. How long points are kept can't be changed in the console yet.
+[All commands](commands) has every detail. Over HTTP, commands can only read. To write, use [`/v1/write`](write). On the **Query** page of the console, `WRITE` and `BATCH` work too. How long points are kept can't be changed in the console yet. `EXPLAIN` in front of any other command than `QUERY`, `AUDIT`, and `HELLO` need [a Nova of your own](run).
 
 ## Times
 
