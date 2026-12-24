@@ -59,7 +59,8 @@ async function viaKey(path, key, body) {
   return { status: answer.status, body: await answer.json() };
 }
 const until = async (what, isTrue) => {
-  for (let tries = 0; tries < 600; tries++) {
+  // A build for tests unpacks slowly, and more so on a busy machine.
+  for (let tries = 0; tries < 2400; tries++) {
     const found = await isTrue();
     if (found) return found;
     await sleep(50);

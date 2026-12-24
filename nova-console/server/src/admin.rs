@@ -317,7 +317,7 @@ pub async fn overview(
     };
     let used = used.await.map_err(|error| error.message);
     let sizes = sizes(&app).await.unwrap_or_default();
-    let sum = |sizes: &HashMap<Uuid, f64>| total(sizes.values());
+    let sum = |sizes: &HashMap<Uuid, f64>| add_up(sizes.values());
     let config = &app.config;
     Ok(Json(json!({
         "now": to, "from": from, "to": to, "width": width,
@@ -353,7 +353,7 @@ pub async fn overview(
 }
 
 /// Rust's own sum of no numbers at all is -0, which people would see.
-fn total<'a>(numbers: impl Iterator<Item = &'a f64>) -> f64 {
+fn add_up<'a>(numbers: impl Iterator<Item = &'a f64>) -> f64 {
     numbers.fold(0.0, |sum, number| sum + number)
 }
 
@@ -525,7 +525,7 @@ pub async fn people(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<Val
             "signed_in_at": row.get::<_, i64>(6),
             "plan": app.cache.plan(row.get(0)),
             "databases": databases.len(),
-            "points": total(databases.iter().filter_map(|id| points.get(id))),
+            "points": add_up(databases.iter().filter_map(|id| points.get(id))),
             "subscription": row.get::<_, Option<String>>(8),
             "is_ending": row.get::<_, bool>(9),
         })
