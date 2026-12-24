@@ -202,7 +202,8 @@ its copies no extra disk space where the file system can share it, as with APFS 
 `prometheus.py` starts a real Prometheus that sends its data to Nova. Nova is killed, stopped, and seems to have a full
 disk meanwhile. In the end, both must have the same samples, except for the series that Nova can't store. Then
 Prometheus sends as a user that may only use some metrics: Nova must have all samples of those, refuse the others as
-Prometheus counts them, and show that user no other metric in PromQL. It takes about two and a half minutes, and runs
+Prometheus counts them, and show that user no other metric or label in what the Prometheus data source of Grafana asks:
+metadata, names, labels, series, and queries. It takes about two and a half minutes, and runs
 [every night](../.github/workflows/prometheus.yml).
 
 ```bash

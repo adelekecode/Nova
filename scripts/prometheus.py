@@ -529,17 +529,64 @@ def check_limited(arguments, folder):
             if nova.samples(other):
                 problems.append(f"{other} was stored, though the user may not use it")
         team = "Basic " + base64.b64encode(f"team:{team_password}".encode()).decode()
-        address = f"http://127.0.0.1:{nova.port}/prometheus/api/v1/label/__name__/values"
-        request = urllib.request.Request(address, headers={"Authorization": team})
-        with urllib.request.urlopen(request, timeout=60) as answer:
-            names = json.load(answer)["data"]
-        if not names or not set(names) <= set(ALLOWED):
-            problems.append(f"PromQL shows the user other metrics: {names[:5]}")
+        problems += ask_as_grafana(nova.port, team, until)
         return problems
     finally:
         prometheus.process.kill()
         prometheus.process.wait()
         nova.stop(signal.SIGKILL)
+
+
+# The labels of the user's metrics. The others have more.
+ALLOWED_LABELS = {"__name__", "instance", "job", "le"}
+
+
+def ask_as_grafana(port, login, until):
+    """Asks what the Prometheus data source of Grafana asks for a dashboard and its query editor, and returns what is
+    wrong: each answer may only have the user's metrics and their labels."""
+    base = f"http://127.0.0.1:{port}/prometheus/api/v1/"
+    start, end = until / 1000 - 600, until / 1000
+
+    def call(path, parameters=(), post=False):
+        body = urllib.parse.urlencode(list(parameters)).encode()
+        headers = {"Authorization": login}
+        if post:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            request = urllib.request.Request(base + path, body, headers)
+        else:
+            request = urllib.request.Request(f"{base}{path}?{body.decode()}", headers=headers)
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            found = json.load(answer)
+        if found.get("status") != "success":
+            raise ValueError(f"{path}: {found}")
+        return found["data"]
+
+    span = [("start", start), ("end", end)]
+    names = set()
+    problems = []
+    call("status/buildinfo")
+    names |= set(call("metadata"))
+    names |= set(call("label/__name__/values", span))
+    labels = set(call("labels", span))
+    every = [("match[]", '{__name__=~".+"}'), *span]
+    for series in call("series", every):
+        names.add(series["__name__"])
+        labels |= series.keys()
+    queries = ['count by (__name__) ({__name__=~".+"})', "up", "test_many", "scrape_duration_seconds"]
+    for query in queries:
+        for one in call("query", [("query", query), ("time", end)], post=True)["result"]:
+            names.add(one["metric"].get("__name__", ""))
+    waves = call("query_range", [("query", "test_wave"), ("step", 1), *span], post=True)["result"]
+    if not waves or not waves[0]["values"]:
+        problems.append("Grafana would show no values of test_wave")
+    rate = 'histogram_quantile(0.9, sum by (le) (rate(test_seconds_bucket[1m])))'
+    call("query_range", [("query", rate), ("step", 15), *span], post=True)
+    names.discard("")
+    if not names <= set(ALLOWED) or not set(ALLOWED) & names:
+        problems.append(f"Grafana would show the user these metrics: {sorted(names)[:10]}")
+    if not labels <= ALLOWED_LABELS:
+        problems.append(f"Grafana would show the user labels of other metrics: {sorted(labels - ALLOWED_LABELS)[:10]}")
+    return problems
 
 
 def step(what, seconds):
