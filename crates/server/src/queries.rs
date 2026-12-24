@@ -188,17 +188,20 @@ impl Queries {
         limits: Limits,
         monitor: Arc<Monitor>,
     ) -> Self {
-        let permits = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
+        let concurrency = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
+        let permits = Arc::new(Semaphore::new(concurrency));
+        #[cfg(all(test, feature = "http"))]
+        let _ = monitor.turns.set(Arc::clone(&permits));
         Self {
             engine,
-            permits: Arc::new(Semaphore::new(permits)),
+            permits,
             limits,
             monitor,
             incomplete: IncompleteAnswers::default(),
             unsent: Arc::default(),
             user: None,
             wait: Duration::from_secs(60),
-            concurrency: permits,
+            concurrency,
             withheld: Arc::default(),
             running: Arc::default(),
             next_id: Arc::default(),
@@ -310,14 +313,22 @@ impl Queries {
         point_bytes: u64,
         write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
     ) -> Result<Answered<T>, Refusal> {
-        let query = validate(command).map_err(|error| Refusal::new(error.code(), error))?;
-        self.run(move |reader| {
-            let started = Instant::now();
-            let result = reader.query(&query)?;
-            reader.check_answer(&result, point_bytes)?;
-            Ok(write(&result, started))
-        })
-        .await
+        let query = validate(command)?;
+        self.run(move |reader| reader.answer(&query, point_bytes, write))
+            .await
+    }
+
+    /// Does the same as [`Queries::answer_with`] for a query that is only read once it is its turn, since it can take
+    /// many times as much memory as its text. What `read` holds is free again after that.
+    #[cfg(feature = "http")]
+    pub async fn answer_later<T: Measured + Send + 'static>(
+        &self,
+        read: impl FnOnce() -> Result<Query, Refusal> + Send + 'static,
+        point_bytes: u64,
+        write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
+    ) -> Result<Answered<T>, Refusal> {
+        self.run(move |reader| reader.answer(&read()?, point_bytes, write))
+            .await
     }
 
     /// Returns the response to `RANGE`, which has the same limits as a query. Dropping the future stops the read.
@@ -558,6 +569,19 @@ pub struct QueryRunner {
 }
 
 impl QueryRunner {
+    /// Runs a query, and returns what becomes of its result. See [`Queries::answer_with`].
+    fn answer<T>(
+        &self,
+        query: &Query,
+        point_bytes: u64,
+        write: impl FnOnce(&QueryResult, Instant) -> T,
+    ) -> Result<T, Refusal> {
+        let started = Instant::now();
+        let result = self.query(query)?;
+        self.check_answer(&result, point_bytes)?;
+        Ok(write(&result, started))
+    }
+
     /// Reads the points of one series from `start` to `end` and returns the response to `RANGE`.
     fn range(&self, series: &SeriesKey, start: i64, end: i64) -> Result<String, Refusal> {
         let refuse = |error: QueryError| Refusal::new(error.code(), error);
@@ -719,9 +743,11 @@ impl QueryRunner {
     }
 }
 
-fn validate(command: QueryCommand) -> Result<Query, QueryError> {
-    let range = TimeRange::new(command.start, command.end)?;
-    Query::new(command.selector, range, command.operation)
+/// Returns the query that a command asks for.
+pub fn validate(command: QueryCommand) -> Result<Query, Refusal> {
+    let query = TimeRange::new(command.start, command.end)
+        .and_then(|range| Query::new(command.selector, range, command.operation));
+    query.map_err(|error| Refusal::new(error.code(), error))
 }
 
 fn explain(result: &QueryResult, started: Instant) -> String {

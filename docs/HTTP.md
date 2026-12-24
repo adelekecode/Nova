@@ -198,8 +198,9 @@ least 16 MiB ([limits on a machine with little memory](OPERATIONS.md#queries-at-
 | Series that recent requests named | a sixteenth | 8 MiB | 4 MiB |
 
 A request takes its place before Nova reads the body: as much as `Content-Length` says, or the largest size that is
-allowed if it says nothing. So clients that send many requests at once should send `Content-Length`. Points can take
-several times as much memory as their text.
+allowed if it says nothing, until the body is there. So clients that send many requests at once should send
+`Content-Length`. Points can take several times as much memory as their text. The text of a query in a body keeps its
+place while the query waits for its turn.
 
 If there is no room, the request waits for up to `query_timeout_ms`. Then it gets the status 503 with the code
 `MEMORY_LIMIT`, and nothing of it was stored. [Metrics](OPERATIONS.md#clients-held-up-by-a-limit) tell how often either

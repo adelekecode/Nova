@@ -57,7 +57,7 @@ use crate::{
     hosts::is_fixed_host,
     logins::{Fingerprint, LoginError, Logins, Seat},
     monitor::RequestKind,
-    queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
+    queries::{Answered, JSON_POINT_BYTES, NO_ROOM, validate},
     slots::Slot,
     users::{Right, Rights, right_needed},
 };
@@ -935,25 +935,38 @@ impl<'a> Session<'a> {
         body: &mut RequestBody,
     ) -> Result<Response<Answer>, Failure> {
         let max_bytes = self.limits.max_request_bytes;
-        let text = if head.method == Method::GET {
-            read_query(head.uri.query().unwrap_or_default())?
+        let (text, received) = if head.method == Method::GET {
+            (read_query(head.uri.query().unwrap_or_default())?, None)
         } else {
             refuse_parameters(head)?;
-            self.read(head, body, max_bytes).await?.0
+            let (text, received) = self.read(head, body, max_bytes).await?;
+            (text, Some(received))
         };
-        let text = text.trim_ascii();
-        if text.len() > max_bytes {
+        if text.trim_ascii().len() > max_bytes {
             return Err(too_large(max_bytes));
         }
-        if text.contains(['\n', '\r']) {
+        if text.trim_ascii().contains(['\n', '\r']) {
             let message = "a query has to be on one line";
             return Err(Refusal::new("INVALID_ARGUMENT", message).into());
         }
-        let command = parse_query(text, now()).map_err(Refusal::from)?;
+        let now = now();
+        let read = move |text: &str| {
+            let command = parse_query(text.trim_ascii(), now).map_err(Refusal::from)?;
+            validate(command)
+        };
+        // What is wrong is said at once, but only the text is kept until it is this query's turn.
+        read(&text)?;
+        let read = move || {
+            let query = read(&text);
+            // Once the text is gone, its memory is free for others.
+            drop(text);
+            drop(received);
+            query
+        };
         let user = self.user_waiting();
         let queries = self.services.queries.for_user(user.as_ref());
         let answered = queries
-            .answer_with(command, JSON_POINT_BYTES, |result, _| {
+            .answer_later(read, JSON_POINT_BYTES, |result, _| {
                 json::write_result(&result.series, &result.incomplete)
             })
             .await;
@@ -1285,6 +1298,66 @@ mod tests {
         assert_eq!(server.engine.series_count(), SENDERS * 2_000);
         // A quarter of all.
         assert!((1..=2 * 1024 * 1024).contains(&most), "{most}");
+    }
+
+    /// Queries that wait for their turn hold their text, and nothing that isn't counted.
+    #[tokio::test]
+    async fn the_text_of_a_query_counts_until_it_is_its_turn() {
+        const QUERIES: usize = 20;
+        let limits = ServerLimits {
+            max_concurrent_queries: Some(1),
+            ..ServerLimits::default()
+        };
+        let server = Server::start_with(limits).await;
+        server.write("cpu", 1).await;
+        let turns = Arc::clone(server.monitor.turns.get().unwrap());
+        let turn = turns.acquire().await.unwrap();
+
+        let started = Instant::now();
+        let mut streams = Vec::new();
+        let mut sent = 0;
+        for number in 0..QUERIES {
+            let text = format!("cpu{{{}n}} 0 10", "n,".repeat(1_000 * (number + 1)));
+            sent += text.len();
+            let head = "POST /v1/query HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
+            // Also those that don't say how long they are.
+            let request = if number % 2 == 0 {
+                format!("{head}Content-Length: {}\r\n\r\n{text}", text.len())
+            } else {
+                let length = text.len();
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n{length:x}\r\n{text}\r\n0\r\n\r\n")
+            };
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            streams.push(stream);
+        }
+        let held = || reserved(&server);
+        let is_counted = async {
+            while held() != sent {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let is_counted = timeout(Duration::from_secs(20), is_counted).await;
+        assert!(is_counted.is_ok(), "{} of {sent}", held());
+        // It stays like that for as long as they wait.
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(held(), sent);
+
+        // A mistake is answered without a turn.
+        let mut wrong = TcpStream::connect(server.address).await.unwrap();
+        let request = "POST /v1/query HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                       Content-Length: 8\r\n\r\ncpu 10 0";
+        wrong.write_all(request.as_bytes()).await.unwrap();
+        let (answer, _) = rest(&mut wrong, started).await;
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+
+        drop(turn);
+        for mut stream in streams {
+            let (answer, _) = rest(&mut stream, started).await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            assert!(answer.contains("[1,1"), "{answer}");
+        }
+        assert_eq!(held(), 0);
     }
 
     #[tokio::test]

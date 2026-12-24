@@ -283,15 +283,17 @@ impl RequestBody {
             return Err(too_large(max_bytes));
         }
         let size = announced.unwrap_or(max_bytes);
-        let room = memory.reserve(size, wait, pressure).await?;
+        let mut room = memory.reserve(size, wait, pressure).await?;
         let bytes = Vec::with_capacity(announced.unwrap_or(0));
         let too_large = || too_large(max_bytes);
-        Ok(Received {
-            bytes: self
-                .collect(bytes, usize::MAX, max_bytes, too_large)
-                .await?,
-            _room: room,
-        })
+        let bytes = self.collect(bytes, usize::MAX, max_bytes, too_large);
+        let mut bytes = bytes.await?;
+        if announced.is_none() {
+            // Nobody knew how much it would be.
+            bytes.shrink_to_fit();
+            drop(room.split_off(bytes.len()));
+        }
+        Ok(Received { bytes, _room: room })
     }
 
     /// Reads only as much as needed for the first few bytes. There are fewer if the body is shorter.
