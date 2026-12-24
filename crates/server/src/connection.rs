@@ -2217,22 +2217,25 @@ mod tests {
 
     /// Many users whose answers are larger than their share, while all clients have no room: at most one answer
     /// more than all clients may have is on its way, and each connection finishes. Each goes on as a connection does
-    /// that waits for room.
+    /// that waits for room. How many go on at once is up to chance, since the answers of those that wait for the turn of
+    /// their user take room as well.
     #[tokio::test(start_paused = true)]
     async fn turns_of_many_users_take_no_more_than_one_answer_of_all_clients() {
         const ANSWER: usize = 150;
         let total: &'static Unsent = Box::leak(Box::new(Unsent::new(1000)));
         let on_their_way = Arc::new(AtomicUsize::new(0));
         let most = Arc::new(AtomicUsize::new(0));
+        let fullest = Arc::new(AtomicUsize::new(0));
         let mut connections = JoinSet::new();
         for _ in 0..20 {
             let user = Arc::new(Unsent::new(usize::MAX));
             user.set_limit(100);
             for _ in 0..2 {
-                let (user, on_their_way, most) = (
+                let (user, on_their_way, most, fullest) = (
                     Arc::clone(&user),
                     Arc::clone(&on_their_way),
                     Arc::clone(&most),
+                    Arc::clone(&fullest),
                 );
                 connections.spawn(async move {
                     let mut reservation = Reservation::new(total);
@@ -2251,6 +2254,7 @@ mod tests {
                     }
                     let now = on_their_way.fetch_add(ANSWER, Ordering::SeqCst) + ANSWER;
                     most.fetch_max(now, Ordering::SeqCst);
+                    fullest.fetch_max(total.bytes(), Ordering::SeqCst);
                     // The client reads the answer.
                     time::sleep(Duration::from_millis(1)).await;
                     on_their_way.fetch_sub(ANSWER, Ordering::SeqCst);
@@ -2266,8 +2270,10 @@ mod tests {
         time::timeout(Duration::from_secs(600), all)
             .await
             .expect("all of them finish");
-        let most = most.load(Ordering::SeqCst);
-        assert!((900..=1000 + ANSWER).contains(&most), "{most}");
+        let (most, fullest) = (most.load(Ordering::SeqCst), fullest.load(Ordering::SeqCst));
+        assert!(most <= 1000 + ANSWER, "{most} on their way");
+        // Otherwise, nothing was tested.
+        assert_eq!(fullest, 900, "there was room for one more");
         assert_eq!(total.bytes(), 0);
     }
 
