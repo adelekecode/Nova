@@ -338,6 +338,27 @@ async fn metrics_follow_the_format() {
     assert!(families.len() > 30);
 }
 
+/// People choose what to alert on from the list in RFC 0006, which says that it has every metric.
+#[tokio::test]
+async fn every_metric_is_documented() {
+    let server = Server::start(ServerLimits::default()).await;
+    let (_, metrics) = get(server.status, "/metrics").await;
+    let documentation = include_str!("../../../docs/rfcs/0006-health-and-metrics.md");
+
+    let names: Vec<_> = metrics
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    assert!(names.len() > 50, "{names:?}");
+    for name in names {
+        let is_listed = ["`", "_info`", "_total`", "{", "_total{"]
+            .iter()
+            .any(|end| documentation.contains(&format!("`{name}{end}")));
+        assert!(is_listed, "{name} isn't in RFC 0006");
+    }
+}
+
 #[tokio::test]
 async fn other_requests_are_refused() {
     let status = Server::prepare().await.status;

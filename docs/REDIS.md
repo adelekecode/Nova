@@ -42,7 +42,7 @@ If the server [has a password](OPERATIONS.md#passwords), set it in your client a
 | `TS.RANGE key from to` | `LATEST`, `COUNT`, `FILTER_BY_VALUE`, `AGGREGATION`, `BUCKETTIMESTAMP`, `ALIGN 0` |
 | `TS.MRANGE from to FILTER condition ...` | The same, and `WITHLABELS`, `SELECTED_LABELS` |
 | `PING`, `ECHO`, `HELLO`, `QUIT`, `RESET` | `AUTH` and `SETNAME` of `HELLO` |
-| `AUTH` | With or without the user `default` |
+| `AUTH` | With or without the name of a user. Without one, it is `default` |
 | `SELECT 0` | |
 | `CLIENT` | `ID`, `GETNAME`, `SETNAME`, `SETINFO` |
 | `INFO` | Any section, which makes no difference |
@@ -87,7 +87,7 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **Creating a deleted series again** | At once | After `DELETE ... ALL`, the series counts as existing until its points are removed from disk, for up to a day. Until then, `TS.CREATE` is refused, and `TS.ADD` ignores `LABELS` and `RETENTION`, as for any key that exists |
 | **Transactions** | `MULTI` and `EXEC` | Refused. Use a pipeline without a transaction, such as `pipeline(transaction=False)` in Python |
 | **Databases** | 16 | Only database 0 |
-| **Users** | Many, with rights | Only `default`, who can do everything |
+| **Users** | Many, with rights for commands and keys. `ACL` changes them | Many, in a [file](OPERATIONS.md#users). Their rights are to read, to write, to administer, and to replicate, each for the whole database. There is no `ACL` |
 | **Wrong passwords** | Answered at once | Answered after a second. The third ends the connection |
 | **Errors** | `ERR` or another code, and a text | The same. Nova's own commands also have [more codes](COMMANDS.md#formats-and-limits), such as `INVALID_NUMBER` |
 | **Too many connections** | `-ERR max number of clients reached`, and the connection is closed | The same words |

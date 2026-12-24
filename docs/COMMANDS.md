@@ -16,6 +16,9 @@ to write and query over HTTP.
 | `RETENTION` | Show [how long points are kept](#retention) |
 | `RETENTION SET <selector> <limit>` | Set how long the points of some series are kept |
 | `RETENTION REMOVE <selector>` | Remove such a rule |
+| `ROLLUP` | Show the [rollups](#rollups), which keep values per period, such as the largest one each minute |
+| `ROLLUP SET <selector> EVERY <width> ...` | Add a rollup, or change how long its values are kept |
+| `ROLLUP REMOVE <name>` | Remove a rollup, and keep its values |
 | `LIST METRICS` | [List](#lists) the names of all metrics |
 | `LIST LABELS [<selector>]` | List the labels of all series, or of those that match |
 | `LIST VALUES <label> [<selector>]` | List the values of a label |
@@ -319,7 +322,7 @@ night.
 
 ```text
 BACKUP START
-BACKUP 2026-12-14T021500Z 86400000 135266304 0 0
+BACKUP 2026-12-14T021500Z 86400000 135266304 0 0 0
 ```
 
 The answer comes **once the backup is complete, which can take hours**. It has everything that was confirmed before the
@@ -369,8 +372,8 @@ client needs this command.
 A replica answers reads as usual, but refuses everything that changes data with `READ_ONLY`, and names the address of
 its primary in the message. Over Redis, the code is `READONLY`, as Redis clients expect.
 
-`REPLICA` shows on one line the role of the server (`off`, `primary`, `replica`, `handing_over`, `replaced`, or
-`installing`), the position of its last change and the bytes of logs that it keeps. A replica adds its primary, whether
+`REPLICA` shows on one line the role of the server (`primary`, `replica`, `handing_over`, `replaced`, `installing`, or
+`witness`), the position of its last change and the bytes of logs that it keeps. A replica adds its primary, whether
 it is connected, how many changes and milliseconds it is behind, how many copies it got, and `clock_off_ms`: how far
 its clock is ahead of the primary's, behind if negative. `fits_primary=false` means that its clock differs from the
 primary's by more than a minute, or its default `retention` from the primary's; `/status` says which. A primary adds one
@@ -378,7 +381,10 @@ primary's by more than a minute, or its default `retention` from the primary's; 
 primary doesn't fit on its disk adds `copy_needs_bytes`, `copy_free_bytes` and `copy_next_try_ms`, a Unix time in
 milliseconds. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
 `rejoin_next_try_ms` unless only a person can go on. `replaced_changes` and `replaced_restored` count the files in
-`replaced/`. The last failure, if any, comes at the end. It needs the right `admin`.
+`replaced/`. With [automatic failover](#automatic-failover), names that start with `failover` show its mode, the term, and
+the primary that the voters chose, `voters_reachable` how many of them answer, and `lease_ms` how much longer the lease
+of a primary lasts. The last failure, if any, comes at the end. It needs the right `admin`, and without the setting
+`replication`, the answer is the error `REPLICATION_OFF`.
 
 A replica can refuse a change of its primary that it can't store with what it has, such as a rollup whose name its own
 series use already. It then gets a new copy, which has the change, by itself, and the failure says which change it
@@ -569,7 +575,8 @@ Redis](REDIS.md), in which commands are sent as lists of arguments.
 **The name of the metric and all labels have at most 12,288 bytes together, where each label counts two more. There are
 at most 256 labels.** A single name or value has no limit of its own. That is about the length of the series as it is
 written, without quotes, so the longest has about 12,000 letters of English, 6,000 of Cyrillic or Arabic, or 4,000 of
-Chinese. A longer one is refused with `INVALID_LABELS`, and the message says both sizes: "the series has 13,001 bytes of
+Chinese. A longer one is refused with `INVALID_LABELS`, or `INVALID_METRIC` if the name of the metric alone is far too
+long, and the message says both sizes: "the series has 13,001 bytes of
 names and labels, and at most 12,288 are allowed". [Rollups](#rollups) may add up to 512 bytes to the names that they
 make, and queries take those. The labels of a description (`TS.CREATE … LABELS`) have the same limit, counted on their
 own. [RFC 0016](rfcs/0016-longer-names-and-labels.md) explains the numbers.
@@ -592,14 +599,15 @@ counts twice, because files need an index of them too. A write that would create
 while existing series stay writable. This stops a label holding something unique, such as a request ID, from using
 up memory.
 
-New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, Nova moves them to
-an immutable, compressed file in the `segments` directory and deletes the log. Reads use both. Small
+New points are kept in memory and in the log. After every 1,000,000 points or 64 MiB, and at the
+latest [10 seconds](OPERATIONS.md#configuration-file) after the first of them, Nova moves them to an immutable, compressed
+file in the `segments` directory and deletes the log. Reads use both. Small
 files are merged into larger ones in the background. That needs free space for the merged file, which
 can be as large as 4 GiB. A log also ends once it has 1 GiB, even if its points take less than 64 MiB in memory.
 
 Memory for points and series is limited to about 2 GiB (`max_memory_bytes`). The process can take about
 20% more, and queries need memory too. On Linux, Nova
-[lowers it by itself](OPERATIONS.md#queries-at-once) if the machine or container has less than 6 GiB. **Elsewhere, set a lower
+[lowers it by itself](OPERATIONS.md#queries-at-once) if the machine or container has less than 8 GiB. **Elsewhere, set a lower
 limit yourself**, or the system can end Nova when many series or points arrive. Writes that reach the limit
 wait for points to move to disk. Nova keeps an index of every file in memory, with all of its series. If series
 and indexes take up three quarters of the limit, files are merged earlier, which rewrites more and frees memory.
@@ -653,6 +661,7 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points, or memory is [short on the machine](OPERATIONS.md#when-memory-gets-short); nothing was written |
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `NO_BACKUP_DIRECTORY` | The server has no [`backup_dir`](OPERATIONS.md#backups), so there are no backups |
+| `INVALID_INPUT` | A [backup](#backups) can't have this name |
 | `BACKUP_RUNNING`, `BACKUP_EXISTS` | Another backup is being made, or there is one with this name |
 | `BACKUP_DISK_FULL` | There is too little space for the backup, or the database needs it. Nothing is left of the backup |
 | `BACKUP_FAILED` | Points can't be moved to disk, so the backup would miss some. [What to do](OPERATIONS.md#other-ways-to-copy-a-database) |
@@ -665,7 +674,7 @@ identifier that a client can match on without parsing the human-readable message
 | `PRIMARY_UNREACHABLE` | The primary doesn't answer, so a replica can't take over without losing writes. The message says how recent its data is. For `REPLICA OF`, the other server doesn't answer or refuses |
 | `COPY_INCOMPLETE` | The replica doesn't have all the data of its primary yet, so it can't be promoted: it has none yet, or a copy that is complete goes in place now. Without `FORCE`, also while it waits for a copy: the answer then says that `REPLICA PROMOTE FORCE` promotes it with the data that it has, and says what it lacks |
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
-| `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
+| `REPLICATION_OFF` | `REPLICATE` or `REPLICA` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
 | `REPLICA_TOO_OLD` | A replica of an older version can't read what its primary writes. [Upgrade it](#upgrading): it follows by itself then |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
@@ -978,8 +987,8 @@ tries again.
 
 The connection can also be lost after a command was sent, but before its answer arrived. Then:
 
-- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `BACKUP STATUS`, and `RETENTION` without a
-  rule are sent once more, since they don't change anything.
+- `PING`, `RANGE`, `QUERY`, `EXPLAIN`, `LIST`, `TOP`, `MEMORY`, `INFO`, `BACKUP STATUS`, and `RETENTION` and `ROLLUP`
+  alone are sent once more, since they don't change anything.
 - A backup goes on without the connection, as long as the server runs. `BACKUP STATUS` shows how it ended.
 - Any other command is **not** sent again, and the CLI says that it doesn't know whether the command was
   carried out. Read the data to find out, or send the same points again. That replaces them with

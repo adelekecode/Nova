@@ -445,9 +445,10 @@ APFS disks of 67 MB to 429 GB. `RESERVE` is larger than that: 5% of the disk, at
 of these then work: storing the list of files, moving points from memory to disk, removing expired or deleted files, and
 starting the server again. This can't be promised if another program takes the space before Nova does.
 
-This address has no password, so only use one that others can't reach. Both addresses need file handles, one
-for each connection. At startup, Nova raises its limit for open files to make room for `max_connections` and its own
-files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
+### Open files
+
+Each connection needs a file handle. At startup, Nova raises its limit for open files to make room for `max_connections`
+and its own files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
 the log says how many.
 
 ## Backups
@@ -798,7 +799,7 @@ the directory, or write `./~/` to use it.
 | `http_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts points and queries over HTTP, such as 127.0.0.1:7424. Off by default |
 | `http_max_body_bytes` | `4MiB` | a whole number of at least 1024, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Maximum size of one HTTP request that writes points, in bytes |
 | `password_file` | not set | a path | File that contains the password which clients need. Without one, Nova only accepts connections from this machine. It can also be in the environment variable `NOVA_PASSWORD`, but not in an option, since other users of the machine can see those |
-| `users_file` | not set | a path | File with users that have passwords of their own, and each of the rights read, write, and admin only if they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there |
+| `users_file` | not set | a path | File with users that have passwords of their own, and each of the rights read, write, admin, and replicate only if they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there |
 | `allow_without_password` | `false` | true or false | Let everyone who can connect read and change all data |
 | `tls_listen` | not set | a host and a port, such as 127.0.0.1:7422 | Address on which Nova accepts encrypted connections, such as 0.0.0.0:7425. Off by default. It needs a certificate |
 | `tls_cert_file` | not set | a path | File with the certificate of this server and those that it was issued with, as PEM |
@@ -826,7 +827,7 @@ the directory, or write `./~/` to use it.
 | `max_query_series` | `10000` | a whole number of at least 1 | Maximum number of series one query can select |
 | `max_query_scanned_points` | `50000000` | a whole number of at least 1 | Maximum number of points one query can read |
 | `max_query_result_points` | `1000000` | a whole number of at least 1 | Maximum number of points one query can return |
-| `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a sixteenth of the memory is less |
+| `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a thirty-second of the memory is less |
 | `query_timeout_ms` | `30000` | a whole number of at least 1 | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
 | `incomplete_answers` | `answer` | answer or refuse | What a query answers if points that it needs can't be read: what there is, and what is missing (answer, the default), or the error INCOMPLETE (refuse) |
 | `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |

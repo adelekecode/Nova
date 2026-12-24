@@ -52,7 +52,7 @@ enum Command {
     ///
     /// With a user, also print what has to be in the file with the users. That only has a hash, so keep the password.
     Password {
-        /// The name of a user with 1 to 64 letters, digits, _, -, or .
+        /// The name of a user, with 1 to 64 letters, digits, dots, _, or -
         #[arg(long, requires = "rights")]
         user: Option<String>,
         /// What the user may do, such as read,write

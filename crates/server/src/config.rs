@@ -159,7 +159,7 @@ fn settings() -> Vec<Setting> {
         ),
         setting(
             "users_file",
-            "File with users that have passwords of their own, and each of the rights read, write, and admin only if \
+            "File with users that have passwords of their own, and each of the rights read, write, admin, and replicate only if \
              they need it. `nova-server password --user <name> --rights <rights>` prints what belongs there",
             |config| &mut config.users_file,
         ),
@@ -341,7 +341,7 @@ fn settings() -> Vec<Setting> {
         setting(
             "max_query_memory_bytes",
             "Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a \
-             sixteenth of the memory is less",
+             thirty-second of the memory is less",
             |config| &mut config.limits.query.max_memory_bytes,
         )
         .in_bytes()
