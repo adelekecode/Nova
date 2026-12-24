@@ -1680,7 +1680,11 @@ impl Shared {
             let _ = self.reach(Stage::Describe);
             is_known
         };
-        let has_room = |bytes| self.read_memory().check_room_with(bytes);
+        // Compacting needs the index to itself, so only a refusal waits for that.
+        let has_room = |bytes| match self.read_memory().check_room_with(bytes) {
+            Err(EngineError::SeriesMemoryLimit { .. }) => self.write_memory().make_room_with(bytes),
+            checked => checked,
+        };
         let limited = series.iter().map(|(series, description)| {
             let limit = description.retention;
             limit.map(|_| series.clone())

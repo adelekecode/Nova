@@ -80,7 +80,7 @@ impl SeriesIndex {
         Some(key_bytes(key) + tables + metric + labels.sum::<usize>())
     }
 
-    /// Estimates what adding a series does to `content_bytes`.
+    /// Estimates what adding a series does to `content_bytes`, before it is added.
     pub(crate) fn growth_bytes(&self, key: &SeriesKey) -> usize {
         let metric = if self.metrics.contains_key(&key.metric) {
             POSTING_BYTES
@@ -191,7 +191,17 @@ pub fn most_series_bytes(key: &SeriesKey, more_labels: &[(String, String)]) -> u
 
 /// What a table entry refers to, without the entry itself.
 fn entry_bytes(name: &str, postings: &Postings) -> usize {
-    allocated(name.len()) + allocated(postings.allocated_bytes())
+    text_bytes(name) + list_bytes(postings)
+}
+
+/// What the text of a name or value takes.
+pub(crate) const fn text_bytes(text: &str) -> usize {
+    allocated(text.len())
+}
+
+/// What a posting list takes now, which grows only when its capacity does.
+pub(crate) const fn list_bytes(postings: &Postings) -> usize {
+    allocated(postings.allocated_bytes())
 }
 
 /// Hash tables leave an eighth of their slots empty and keep a byte of metadata for each.
@@ -219,7 +229,7 @@ fn tree_growth<K, V>(tree: &BTreeMap<K, V>, added: usize) -> usize {
 }
 
 /// Nodes of a tree are partly empty, and the nodes above them take a little space too.
-fn tree_bytes<K, V>(tree: &BTreeMap<K, V>) -> usize {
+pub(crate) fn tree_bytes<K, V>(tree: &BTreeMap<K, V>) -> usize {
     tree_entries(tree.len()) * tree_entry_bytes::<K, V>()
 }
 
@@ -385,6 +395,41 @@ mod tests {
             }
             check(&index);
         }
+    }
+
+    /// The running estimate is the exact sum after every change, so series that come and go never make it drift, and
+    /// compacting leaves it where it would be with only the series that are left.
+    #[test]
+    fn running_estimate_is_exact_while_series_come_and_go() {
+        let key = |number: usize| {
+            let metric = MetricName::new(format!("metric-{}", number % 3)).unwrap();
+            let labels = LabelSet::new([
+                ("host", format!("web-{}", number % 50)),
+                ("pod", number.to_string()),
+            ])
+            .unwrap();
+            SeriesKey::new(metric, labels)
+        };
+        let mut index = SeriesIndex::default();
+        let mut live = std::collections::VecDeque::new();
+        for number in 0..5_000 {
+            live.push_back(index.get_or_create(&key(number)).unwrap());
+            if live.len() > 100 {
+                index.remove(live.pop_front().unwrap());
+            }
+            assert_eq!(
+                index.approximate_bytes(),
+                index.memory_bytes(),
+                "after series {number}"
+            );
+        }
+        index.compact();
+        assert_eq!(index.approximate_bytes(), index.memory_bytes());
+        let mut fresh = SeriesIndex::default();
+        for &id in &live {
+            fresh.share(index.key(id).unwrap().clone());
+        }
+        assert!(index.approximate_bytes() <= fresh.approximate_bytes() * 2);
     }
 
     #[test]

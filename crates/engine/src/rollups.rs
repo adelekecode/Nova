@@ -662,7 +662,15 @@ impl Shared {
                 limit: series,
             }));
         }
-        memory.check_room_with(memory.description_bytes + 2 * bytes)
+        match memory.check_room_with(memory.description_bytes + 2 * bytes) {
+            Err(EngineError::SeriesMemoryLimit { .. }) => {
+                drop(memory);
+                let mut memory = self.write_memory();
+                let description_bytes = memory.description_bytes;
+                memory.make_room_with(description_bytes + 2 * bytes)
+            }
+            checked => checked,
+        }
     }
 
     /// Returns whether points of a series that a rollup selects aren't on disk yet.

@@ -313,7 +313,7 @@ impl Memory {
             return Ok(known);
         }
         let mut found = Hints::new(hints);
-        self.check_room_for_series()?;
+        self.make_room_for_series()?;
         if is_careful {
             let series = records.iter().map(|record| &record.series);
             self.check_room(bytes + self.index.growth_bytes_of_all(series))?;
@@ -326,7 +326,7 @@ impl Memory {
                 let id = if let Some(id) = self.find(series, hint) {
                     id
                 } else {
-                    self.check_room_for_series()?;
+                    self.make_room_for_series()?;
                     let id = self.index.get_or_create(series)?;
                     created.push(id);
                     if let Some(hint) = hint {
@@ -384,6 +384,24 @@ impl Memory {
             return Err(EngineError::SeriesMemoryLimit { limit });
         }
         Ok(())
+    }
+
+    /// Does the same, but first compacts the index if the series would be refused and removed series take enough of
+    /// it that this may give room. Only creating series calls it, so writes to series that exist never wait for it.
+    pub fn make_room_for_series(&mut self) -> Result<(), EngineError> {
+        self.make_room_with(self.description_bytes)
+    }
+
+    /// Does the same for when the descriptions of series take this many bytes.
+    pub fn make_room_with(&mut self, description_bytes: usize) -> Result<(), EngineError> {
+        let checked = self.check_room_with(description_bytes);
+        if matches!(checked, Err(EngineError::SeriesMemoryLimit { .. }))
+            && self.index.is_worth_compacting()
+        {
+            self.index.compact();
+            return self.check_room_with(description_bytes);
+        }
+        checked
     }
 
     /// Returns how much memory counts for series if their descriptions take this many bytes, and how much can.
@@ -1036,9 +1054,11 @@ pub fn merge(points: &mut Vec<Point>) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
 
-    use nova_types::{Point, STALE_MARKER, SeriesId};
+    use nova_index::IndexLimits;
+    use nova_storage::WalRecord;
+    use nova_types::{Point, STALE_MARKER, SeriesId, SeriesKey};
     use proptest::prelude::*;
 
     use super::{Memory, MemoryLimits, Segment, merge};
@@ -1168,6 +1188,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Creates a series through the path that writes take.
+    fn create(memory: &mut Memory, number: usize) -> Result<SeriesId, &'static str> {
+        let series: SeriesKey = format!(
+            r#"cpu{{host="web-{number:06}",region="eu-{}"}}"#,
+            number % 3
+        )
+        .parse()
+        .unwrap();
+        let records = [WalRecord {
+            series,
+            point: Point::new(0, 1.0),
+        }];
+        let mut created = Vec::new();
+        let resolved = memory.resolve((&records, &[]), 0, false, &mut created);
+        resolved
+            .map(|resolved| resolved[0].0)
+            .map_err(|error| error.code())
+    }
+
+    /// Series that come and go near the limit are never refused while they fit: what removed series leave behind is
+    /// compacted away first. One that really doesn't fit still is.
+    #[test]
+    fn series_that_come_and_go_near_the_limit_are_not_refused() {
+        let limits = MemoryLimits {
+            total_bytes: 512 * 1024,
+            ..MemoryLimits::default()
+        };
+        let mut memory = Memory::new(limits);
+        memory.limit_series(IndexLimits::default());
+        let mut live = VecDeque::new();
+        let fill = |memory: &mut Memory, live: &mut VecDeque<SeriesId>, next: &mut usize| loop {
+            match create(memory, *next) {
+                Ok(id) => live.push_back(id),
+                Err(code) => break code,
+            }
+            *next += 1;
+        };
+        let mut next = 0;
+        assert_eq!(
+            fill(&mut memory, &mut live, &mut next),
+            "SERIES_MEMORY_LIMIT"
+        );
+        let most = live.len();
+        assert!(most > 500, "{most}");
+
+        // Removed series that are not compacted yet take less than an eighth of the series, so a quarter is enough room.
+        while live.len() > most / 4 * 3 {
+            memory.index.remove(live.pop_front().unwrap());
+        }
+        for _ in 0..10 * most {
+            let id =
+                create(&mut memory, next).unwrap_or_else(|code| panic!("series {next}: {code}"));
+            next += 1;
+            live.push_back(id);
+            memory.index.remove(live.pop_front().unwrap());
+        }
+
+        assert_eq!(
+            fill(&mut memory, &mut live, &mut next),
+            "SERIES_MEMORY_LIMIT"
+        );
+        let again = live.len();
+        assert!(
+            (most / 8 * 7..=most / 8 * 9).contains(&again),
+            "{again} of {most}"
+        );
     }
 
     #[test]

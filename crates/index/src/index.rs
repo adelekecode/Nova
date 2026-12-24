@@ -211,20 +211,38 @@ impl SeriesIndex {
         self.tombstones
     }
 
+    /// Returns whether removed series take a part of the memory that compacting would give back, about an eighth of
+    /// the series. Compacting visits every series, so this keeps it to once per that many removals.
+    #[must_use]
+    pub fn is_worth_compacting(&self) -> bool {
+        self.tombstones > 0 && self.tombstones >= self.len() / 8
+    }
+
     /// Adds a series that does not exist yet, under the next identifier.
     fn insert(&mut self, key: SeriesKey) -> Arc<SeriesKey> {
         let id = SeriesId(self.next_id);
         self.next_id += 1;
-        self.content_bytes += self.growth_bytes(&key);
+        // What each list and tree takes after the series is added, less what it took before, so that removing the
+        // series and compacting gives back exactly what was counted.
+        let mut bytes = memory::key_bytes(&key);
+        if !self.metrics.contains_key(&key.metric) {
+            bytes += memory::text_bytes(key.metric.as_str());
+        }
         let postings = self.metrics.entry(key.metric.clone()).or_default();
+        let before = memory::list_bytes(postings);
         postings.push(id);
+        bytes += memory::list_bytes(postings) - before;
         if postings.live() == 1 {
             self.live_metrics += 1;
         }
         for (name, value) in key.labels.iter() {
+            if !self.labels.contains_key(name) {
+                bytes += memory::text_bytes(name);
+            }
             let label = self.labels.entry(name.to_owned()).or_default();
-            label.push(value, id);
+            bytes += label.push(value, id);
         }
+        self.content_bytes += bytes;
         let key = Arc::new(key);
         self.ids.insert(Arc::clone(&key), id);
         self.keys.insert(id, Arc::clone(&key));
@@ -269,13 +287,22 @@ fn shrink<K: Eq + Hash, V, S: BuildHasher>(table: &mut HashMap<K, V, S>) {
 }
 
 impl Label {
-    fn push(&mut self, value: &str, id: SeriesId) {
+    /// Adds a series with this label, and returns how much more memory the label takes now.
+    fn push(&mut self, value: &str, id: SeriesId) -> usize {
+        let before = memory::list_bytes(&self.series) + memory::tree_bytes(&self.values);
         self.series.push(id);
+        let is_new = !self.values.contains_key(value);
         let postings = self.values.entry(value.to_owned()).or_default();
+        let list_before = memory::list_bytes(postings);
         postings.push(id);
+        let mut bytes = memory::list_bytes(postings) - list_before;
+        if is_new {
+            bytes += memory::text_bytes(value);
+        }
         if postings.live() == 1 {
             self.live_values += 1;
         }
+        bytes + memory::list_bytes(&self.series) + memory::tree_bytes(&self.values) - before
     }
 
     fn remove_one(&mut self, value: &str) {
