@@ -325,6 +325,7 @@ impl View {
             files: RefCell::default(),
             spare: RefCell::default(),
             gaps: None,
+            damaged: Vec::new(),
         }
     }
 }
@@ -340,32 +341,19 @@ pub struct Reader<'a> {
     /// Columns of blocks that a query no longer needs, whose memory the next blocks are read into.
     spare: RefCell<Vec<(Vec<i64>, Vec<f64>)>>,
     /// Without this, a damaged block fails the query.
-    gaps: Option<LostBlocks<'a>>,
-}
-
-/// What a reader needs to go on without blocks that can't be read.
-struct LostBlocks<'a> {
-    book: &'a GapBook,
-    /// Counts blocks that were read again.
-    repeated: &'a Counter,
-    /// When the query started, in Unix milliseconds.
-    noticed_ms: i64,
+    gaps: Option<gaps::Lost<'a>>,
+    /// The number of each segment on disk of which a read found blocks damaged, in the order of the view's.
+    damaged: Vec<Option<u64>>,
 }
 
 impl<'a> Reader<'a> {
     /// Goes on without blocks that can't be read, and notes them in a book.
     #[must_use]
-    pub const fn with_gaps(
-        mut self,
-        book: &'a GapBook,
-        repeated: &'a Counter,
-        noticed_ms: i64,
-    ) -> Self {
-        self.gaps = Some(LostBlocks {
-            book,
-            repeated,
-            noticed_ms,
-        });
+    pub fn with_gaps(mut self, book: &'a GapBook, repeated: &'a Counter, noticed_ms: i64) -> Self {
+        let lost = gaps::Lost::new(book, repeated, noticed_ms);
+        let disk = self.view.disk.iter();
+        self.damaged = disk.map(|segment| lost.damaged_number(segment)).collect();
+        self.gaps = Some(lost);
         self
     }
 }
@@ -463,10 +451,11 @@ impl<'a> Source for Reader<'a> {
     ) -> Result<Vec<ChunkInfo<Chunk<'a>>>, SourceError> {
         let (start, end) = (range.start(), range.end());
         let mut chunks = Vec::new();
-        for segment in self.view.disk.iter() {
+        for (number, segment) in self.view.disk.iter().enumerate() {
             let Some(series) = segment.get(key) else {
                 continue;
             };
+            let damaged = self.damaged.get(number).copied().flatten();
             let hidden = Hidden::on_disk(deletions, segment);
             let blocks = series.blocks(start, end);
             let visible = blocks.filter(|block| !is_hidden(&hidden, block));
@@ -474,8 +463,9 @@ impl<'a> Source for Reader<'a> {
                 let stats = block.stats();
                 // The totals of a block that a read found damaged count no more than its points: a query reads it, and
                 // says that they are missing.
-                let is_found = |lost: &LostBlocks<'_>| gaps::is_found(lost.book, &block);
-                let is_damaged = self.gaps.as_ref().is_some_and(is_found);
+                let is_damaged = damaged
+                    .zip(self.gaps.as_ref())
+                    .is_some_and(|(number, lost)| lost.has_at(number, block.file_range().start));
                 ChunkInfo {
                     chunk: Chunk::Disk(block, hidden.within(stats.start, stats.end)),
                     first_timestamp: stats.start,
@@ -530,16 +520,9 @@ impl<'a> Source for Reader<'a> {
                 let files = &mut self.files.borrow_mut();
                 let spare = self.spare.borrow_mut().pop().unwrap_or_default();
                 let (timestamps, values) = match &self.gaps {
-                    Some(lost) => gaps::read_block(
-                        lost.book,
-                        lost.repeated,
-                        files,
-                        block,
-                        lost.noticed_ms,
-                        spare,
-                    )
-                    .map_err(storage_error)?
-                    .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?,
+                    Some(lost) => gaps::read_block(lost, files, block, spare)
+                        .map_err(storage_error)?
+                        .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?,
                     None => block
                         .read_columns_into(files, spare)
                         .map_err(storage_error)?,
@@ -579,11 +562,9 @@ impl<'a> Source for Reader<'a> {
         self.blocks_read.increment();
         let files = &mut self.files.borrow_mut();
         let points = match &self.gaps {
-            Some(lost) => {
-                gaps::read_points(lost.book, lost.repeated, files, block, lost.noticed_ms)
-                    .map_err(storage_error)?
-                    .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?
-            }
+            Some(lost) => gaps::read_points(lost, files, block)
+                .map_err(storage_error)?
+                .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?,
             None => block.read_points(files).map_err(storage_error)?,
         };
         Ok(match points {

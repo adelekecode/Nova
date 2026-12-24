@@ -2743,7 +2743,11 @@ impl RangeRead {
         }
         let mut points = Vec::new();
         let shared = &self.shared;
-        let noticed_ms = shared.now().wall;
+        let lost = gaps::Lost::new(
+            &shared.gaps,
+            &shared.metrics.reads_repeated,
+            shared.now().wall,
+        );
         for (segment, hidden) in &self.disk {
             let Some(series) = segment.get(&self.series) else {
                 continue;
@@ -2768,14 +2772,7 @@ impl RangeRead {
                 if is_hidden(hidden, &block) {
                     continue;
                 }
-                let read = gaps::read_block(
-                    &shared.gaps,
-                    &shared.metrics.reads_repeated,
-                    &mut files,
-                    &block,
-                    noticed_ms,
-                    std::mem::take(&mut spare),
-                );
+                let read = gaps::read_block(&lost, &mut files, &block, std::mem::take(&mut spare));
                 let Some(columns) = read? else {
                     let stats = block.stats();
                     let range = TimeRange::new(stats.start.max(start), stats.end.min(end));
