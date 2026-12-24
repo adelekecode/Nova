@@ -379,6 +379,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A planned promotion no longer waits for the old primary's lease when its disk is slow.** While a server wrote its
+  `REPLICATION` file, its voter waited for it too: it sent no rounds and read no messages, and after more than two
+  seconds it took the pause for a clock that jumped and voted for nobody for a lease. The voter now reads what it needs
+  without waiting for the file, so a slow disk only adds the time of its writes.
 - **A backup warns of a segment with a damaged index only if its points would be lost.** Nova keeps a copy of each index
   and uses it at the next start, but the warning said that the database couldn't be opened again. It now appears only if
   the copy is damaged too, and says that the points in these segments can't be read anymore after a stop.
