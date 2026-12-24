@@ -92,7 +92,7 @@ enum Command {
     /// Bring every file of a stopped server to the newest formats at once.
     ///
     /// Nobody has to: a new version reads the files of earlier ones, and writes its own formats as it goes. Without
-    /// --apply, this only shows what it would do. It stops below min_free_disk_bytes, can be interrupted at any step and
+    /// --apply, this only shows what it would do. It stops below `min_free_disk_bytes`, can be interrupted at any step and
     /// run again, and changes nothing if a file is damaged: run `repair` first then. Exits with 0 when everything has the
     /// newest format, or nothing was asked to change, and with 1 on errors.
     Migrate {

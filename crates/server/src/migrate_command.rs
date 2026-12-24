@@ -24,7 +24,7 @@ pub fn run(config: &ServerConfig, apply: bool) -> anyhow::Result<ExitCode> {
     println!();
     migrate(directory, options, |step| match step {
         MigrationStep::Noted(version) => {
-            println!("Noted in NEEDS that Nova {version} or later is needed.")
+            println!("Noted in NEEDS that Nova {version} or later is needed.");
         }
         MigrationStep::LogsMoved => println!("Moved the points of the logs to segments."),
         MigrationStep::Segment {
