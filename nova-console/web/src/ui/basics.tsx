@@ -116,7 +116,7 @@ export function Segments<T extends string>({ label, options, value, onChange }: 
   return (
     <div role="group" aria-label={label} className="inline-flex rounded-md bg-sunken p-0.5">
       {options.map(([option, name]) => (
-        <button key={option} type="button" aria-pressed={option === value} onClick={() => onChange(option)} className={`min-h-7 rounded-[5px] px-2.5 py-1 text-[13px] leading-tight font-semibold transition-colors ${option === value ? "bg-surface text-ink shadow-[0_0_0_1px_var(--line)]" : "text-muted hover:text-ink"}`}>
+        <button key={option} type="button" aria-pressed={option === value} onClick={() => onChange(option)} className={`min-h-7 rounded-[calc(var(--radius-md)-1px)] px-2.5 py-1 text-[13px] leading-tight font-semibold transition-colors ${option === value ? "bg-surface text-ink shadow-[0_0_0_1px_var(--line)]" : "text-muted hover:text-ink"}`}>
           {name}
         </button>
       ))}
