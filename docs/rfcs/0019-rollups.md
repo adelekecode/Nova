@@ -599,8 +599,9 @@ These were decided on 24 December 2026, for part 3:
 11. **Deleting points of the source reaches the destination,** as with every other rollup: the values of periods that
     lie entirely in the deleted range go in the same step, and the others are calculated again from the points that
     are left. Whoever deletes points expects them to be gone from the averages too. Redis calculates them again as
-    well, and refuses `TS.DEL` if points of such a period have expired. Nova refuses it with `ROLLUP_FROZEN` by its
-    own rule for that. Points of the destination from before the rule are no values of it, and stay.
+    well, and refuses `TS.DEL` if points of such a period have expired, which a test with RedisTimeSeries 1.12.6
+    confirmed. Nova refuses it with `ROLLUP_FROZEN` and a range that works, as for a rollup with a name, which keeps
+    that rule. Points of the destination from before the rule are no values of it, and stay.
 
 ## Open questions
 

@@ -290,8 +290,12 @@ like `TS.DELETERULE`: the destination keeps its values, and can be written again
 destination when the rule was made. `TS.RANGE`, `TS.GET`, and `TS.MGET` show the value of each period as soon as the
 source has a later point, and with `LATEST` also that of the period so far. `QUERY` and `RANGE` show the values that
 the rollup has stored. Redis deletes the rule when the destination is deleted, and Nova refuses `DELETE` of the
-destination with `ROLLUP_OUTPUT` until `TS.DELETERULE`. `DELETE` of points of the source reaches the destination as
-with every rollup, but not its points from before the rule.
+destination with `ROLLUP_OUTPUT` until `TS.DELETERULE`. `DELETE` of points of the source does what Redis does after
+`TS.DEL`: the values of periods that lie entirely in the range go at once, and the others are calculated again from the
+points that are left. If points of such a period are gone already, the deletion is refused with `ROLLUP_FROZEN` and
+deletes nothing, as Redis refuses it. The points of the destination from before the rule stay. A rollup with a name
+keeps its own rule, which is the same: its values follow a deletion, and a deletion that cuts a period whose points
+are gone is refused with a range that works.
 
 ## Deleting points
 
