@@ -40,6 +40,8 @@ const MAX_PATTERNS: usize = 100;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Most segments of memory that can wait for the disk when a deletion starts another one.
 const MAX_WAITING_SEGMENTS: usize = 8;
+/// How often a deletion lets go of the log to wait for segments to reach the disk, before it waits with it.
+const TRIES_WITHOUT_LOG: usize = 4;
 /// After this time, a segment is rewritten even if few of its points were deleted. The rest of a day is for
 /// getting it done.
 pub const DUE_AFTER_MS: i64 = 23 * 60 * 60 * 1000;
@@ -640,10 +642,19 @@ impl Shared {
         self.check_no_output(target.metric())?;
 
         // Each deletion between two writes adds a segment, however small. Waiting for them to reach the disk keeps
-        // their number low. It mostly happens here, where no write has to wait as well.
+        // their number low. It happens without the log, so that writes go on meanwhile, also when other deletions
+        // crowded memory again before this one got the log. Only after some tries does it wait with the log, as a
+        // record from the replication stream does, so that it can't wait forever.
         let is_crowded = || self.read_memory().sealed_count() >= MAX_WAITING_SEGMENTS;
-        self.signals.wait_for_progress(|_| !is_crowded());
         let mut log = self.lock_log();
+        for _ in 0..TRIES_WITHOUT_LOG {
+            if !is_crowded() {
+                break;
+            }
+            drop(log);
+            self.signals.wait_for_progress(|_| !is_crowded());
+            log = self.lock_log();
+        }
         self.finish_command(&mut log)?;
         self.carry_out(&mut log, command, record)?;
         Ok(())
