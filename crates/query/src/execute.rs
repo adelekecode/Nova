@@ -1,6 +1,9 @@
 //! Running a query against a source.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, btree_map::Entry},
+};
 
 use nova_types::{Point, SeriesKey, is_stale_marker};
 
@@ -413,6 +416,7 @@ pub fn add_series_with<S: Source>(
         needs,
         parts,
         current: None,
+        fresh: rows.is_empty().then(Vec::new),
         rows,
     };
     while let Some(run) = merge.next_run(budget)? {
@@ -448,6 +452,7 @@ pub fn add_series_with<S: Source>(
         }
     }
     buckets.finish(budget)?;
+    buckets.flush(budget);
     merge.close(budget);
     Ok(())
 }
@@ -461,6 +466,18 @@ struct Buckets<'a> {
     current: Option<(Bucket, Partial)>,
     /// The results of the group, by the start of their bucket.
     rows: &'a mut BTreeMap<i64, Summary>,
+    /// The results of this series, in ascending order, while the group had none before it. They go into `rows` at
+    /// once when the series is done, which saves looking up the place of each one in it.
+    fresh: Option<Vec<(i64, Summary)>>,
+}
+
+impl Drop for Buckets<'_> {
+    /// Keeps the results of a series that stopped early.
+    fn drop(&mut self) {
+        if let Some(fresh) = self.fresh.take() {
+            *self.rows = fresh.into_iter().collect();
+        }
+    }
 }
 
 impl Buckets<'_> {
@@ -531,9 +548,50 @@ impl Buckets<'_> {
                 (None, Some(start)) => start,
                 _ => bucket.start,
             };
-            add_row(self.rows, start, &(self.parts.convert)(summary), budget)?;
+            self.add_row(start, &(self.parts.convert)(summary), budget)?;
         }
         Ok(())
+    }
+
+    /// Adds a result to the group.
+    fn add_row(
+        &mut self,
+        timestamp: i64,
+        summary: &Summary,
+        budget: &mut Budget,
+    ) -> Result<(), QueryError> {
+        let Some(fresh) = &mut self.fresh else {
+            return add_row(self.rows, timestamp, summary, budget);
+        };
+        match fresh.last_mut() {
+            None => {}
+            Some((last, row)) => match timestamp.cmp(last) {
+                Ordering::Greater => {}
+                Ordering::Equal => return row.merge(summary),
+                Ordering::Less => {
+                    self.flush(budget);
+                    return add_row(self.rows, timestamp, summary, budget);
+                }
+            },
+        }
+        budget.return_point()?;
+        budget.hold_memory(ROW_BYTES)?;
+        if fresh.len() == fresh.capacity() {
+            let more = fresh.capacity().max(64);
+            budget.hold_memory((more * size_of::<(i64, Summary)>()) as u64)?;
+            fresh.reserve_exact(more);
+        }
+        fresh.push((timestamp, *summary));
+        Ok(())
+    }
+
+    /// Puts the results held aside into the group, which had none before, all at once.
+    fn flush(&mut self, budget: &mut Budget) {
+        if let Some(fresh) = self.fresh.take() {
+            let bytes = (fresh.capacity() * size_of::<(i64, Summary)>()) as u64;
+            *self.rows = fresh.into_iter().collect();
+            budget.release_memory(bytes);
+        }
     }
 }
 
