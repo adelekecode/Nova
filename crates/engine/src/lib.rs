@@ -4,7 +4,6 @@ mod backup;
 mod checkpoint;
 mod commands;
 mod copies;
-mod counting;
 mod deletions;
 mod descriptions;
 #[cfg(test)]
@@ -1075,9 +1074,7 @@ impl Engine {
     /// Stores several independent writes, and makes them durable as [`Durability`] says. Only
     /// [`Durability::Always`] synchronizes each on its own.
     ///
-    /// Returns one result for each write, in order, with the number of series that it created. Large ones count
-    /// several times, see [`counted`](Self::counted), and those that
-    /// [`create_series`](Self::create_series) had created before don't count. A write that would exceed a limit on series or
+    /// Returns one result for each write, in order, with the number of series that it created. A write that would exceed a limit on series or
     /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
     /// order, and only after all of them are stored.
     ///
@@ -1219,7 +1216,7 @@ impl Engine {
         let writes = writes.filter_map(|(write, refused)| refused.is_none().then_some(write));
         let writes: Vec<_> = writes.collect();
         let mut log = shared.lock_log();
-        let (stored, new_keys) = shared.store_writes(&mut log, writes, Origin::Client)?;
+        let stored = shared.store_writes(&mut log, writes, Origin::Client)?;
         drop(log);
         let mut stored = stored.into_iter();
         let results = refused.into_iter().map(|refused| match refused {
@@ -1228,22 +1225,12 @@ impl Engine {
                 .next()
                 .expect("one result for each write that was stored"),
         });
-        let mut results: Vec<_> = results.collect();
-        // Those that were described have been counted already.
-        let mut new_keys = new_keys.into_iter();
-        for created in results.iter_mut().flatten() {
-            let keys = new_keys.by_ref().take(*created).flatten();
-            *created = keys
-                .filter(|key| shared.descriptions.get(key).is_none())
-                .map(|key| self.counted(&key))
-                .sum();
-        }
-        Ok(results)
+        Ok(results.collect())
     }
 }
 
-/// How many series each write created, or why it was refused, and which they are.
-type Stored = (Vec<Result<usize, EngineError>>, Vec<Option<Arc<SeriesKey>>>);
+/// How many series each write created, or why it was refused.
+type Stored = Vec<Result<usize, EngineError>>;
 
 /// Who writes points.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1329,21 +1316,18 @@ impl Shared {
         let frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
             .collect();
-        let mut new_keys = Vec::new();
         if let Some(mut memory) = memory {
             if let Some(full) = refused {
                 memory.warn_of_refusal(full);
             }
             memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
-            let keys = created.iter().map(|id| memory.index.shared_key(*id));
-            new_keys.extend(keys);
         }
 
         let is_full = shared.store(log, &frames, accepted, created)?;
         if is_full {
             shared.replace_log(log);
         }
-        Ok((results, new_keys))
+        Ok(results)
     }
 }
 
