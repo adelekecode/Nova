@@ -52,9 +52,12 @@ nova 0.3.0
 2. Each build looks at it before it opens the database. If the version is higher than its own, it stops:
 
 ```text
-NEEDS_NEWER_VERSION This database needs Nova 0.3.0 or later, and this is 0.2.1. Nothing was changed.
-Install 0.3.0, or restore a backup from before the upgrade.
+Error: this database needs Nova 0.3.0 or later, and this is 0.2.1. Nothing was changed. Install 0.3.0, or restore a
+backup from before the upgrade
 ```
+
+The error's code is `NEEDS_NEWER_VERSION`, as for any error of the engine, but none of the programs that open a
+database prints codes as they stop, so the message has to say everything.
 
 - **It is only a note.** If it is missing or unreadable, the build goes on and looks at the files, which protect
   themselves as they do today.
@@ -129,7 +132,7 @@ back after using it. The documentation of the feature says so, as that of `DELET
 - **CI opens a copy of each** with the new build, compares all answers, writes to it, restarts, and compares again. Then
   it does the same after `migrate --apply`.
 - **Going back:** CI lets the new build write to the database of the last release, and opens it with the program of that
-  release. It either works and has all points, or ends with `NEEDS_NEWER_VERSION`. The changelog must say which.
+  release. It either works and has all points, or stops with the message above. The changelog must say which.
 - `migrate` is stopped at every step and started again. Losing power is simulated as for merges.
 - `NEEDS` with a higher, the same, and a lower version, empty, damaged, and with more lines.
 
@@ -165,7 +168,7 @@ byte.
   With the answers below, that costs nothing. Before 1.0, going back means the backup anyway, and from 1.0 on, the
   version before reads what a release writes, so `WRITTEN` names that version.
 - **The check** comes before the lock of the data directory and again with it, so every way of opening a database stops
-  with `NEEDS_NEWER_VERSION` and changes nothing: the server, `repair`, `segments`, and `migrate`. A missing, empty or
+  with that message and changes nothing: the server, `repair`, `segments`, and `migrate`. A missing, empty or
   damaged note never stops anything. A damaged one is written again with the version of the build that has just read
   the files.
 - **Backups** have the note next to their files, without it being in the list of `BACKUP`, so that a backup without it,

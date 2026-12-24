@@ -1946,6 +1946,11 @@ impl Engine {
         let deletions = memory.deletions();
         let waiting_merges = self.shared.metrics.waiting_merges.get();
         let (missing_segments, unlisted_segments) = memory.missing_segments();
+        let numbers: Vec<_> = disk
+            .iter()
+            .filter_map(|segment| nova_storage::segment_number(segment))
+            .collect();
+        let damaged_blocks = self.shared.gaps.damaged_blocks(&numbers);
         EngineStatus {
             metrics: memory.index.metric_count(),
             series: memory.index.len(),
@@ -1962,6 +1967,7 @@ impl Engine {
             unlisted_segments,
             gaps: gap_totals.0,
             missing_points: gap_totals.1,
+            damaged_blocks,
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
             waiting_deletions: deletions.len(),
             oldest_deletion: deletions.oldest_time(),

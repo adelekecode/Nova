@@ -52,9 +52,9 @@ use crate::{
     admin::Client,
     basic::parse_login,
     commands::Refusal,
-    connection::Held,
+    connection::{Held, Unsent, user_connection_limit},
     hosts::is_fixed_host,
-    logins::{Fingerprint, LoginError, Logins},
+    logins::{Fingerprint, LoginError, Logins, Seat},
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
     slots::Slot,
@@ -225,6 +225,7 @@ pub async fn serve(
             _counted: metrics.connections_before_login.enter(),
         })),
         known: Mutex::default(),
+        seat: Mutex::default(),
         wrong_passwords: AtomicU32::new(0),
         is_evicted: AtomicBool::new(false),
         progress: progress.clone(),
@@ -288,6 +289,8 @@ struct Session<'a> {
     /// The login of the last request that was allowed. Another with the same is allowed without using up the attempts of
     /// its address, which someone else can do who guesses passwords there.
     known: Mutex<Option<(Fingerprint, Arc<str>)>>,
+    /// Counts this connection for the `max_connections` of the user of the last request that was allowed.
+    seat: Mutex<Option<Seat>>,
     wrong_passwords: AtomicU32,
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
@@ -438,6 +441,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
         &[
             "DEADLINE_EXCEEDED",
             "TOO_MANY_CONNECTIONS",
+            "USER_CONNECTION_LIMIT",
             "DISK_FULL",
             "DELETION_LIMIT",
             "BACKUP_RUNNING",
@@ -733,9 +737,11 @@ impl<'a> Session<'a> {
         let is_known = known == Some(fingerprint);
         // The user can be gone since then.
         if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
+            self.take_seat(logins, fingerprint)?;
             return Ok(rights);
         }
         let rights = self.check_login(logins, &login).await?;
+        self.take_seat(logins, fingerprint)?;
         *self.known() = Some((fingerprint, login.user.as_str().into()));
         Ok(rights)
     }
@@ -745,6 +751,43 @@ impl<'a> Session<'a> {
         Client {
             user,
             address: Some(self.slot.address()),
+        }
+    }
+
+    /// What the answers of the user of the last request that was allowed take, if it logged in.
+    fn user_waiting(&self) -> Option<Arc<Unsent>> {
+        let seat = self.seat.lock().unwrap_or_else(PoisonError::into_inner);
+        seat.as_ref()
+            .map(|seat| Arc::clone(seat.account().waiting()))
+    }
+
+    /// Counts the connection for the user of a login, unless it is counted for that one already. Fails if the user has
+    /// as many connections as it may.
+    fn take_seat(&self, logins: &Logins, fingerprint: Fingerprint) -> Result<(), Refusal> {
+        let Some(account) = logins.account(fingerprint) else {
+            return Ok(());
+        };
+        let mut seat = self.seat.lock().unwrap_or_else(PoisonError::into_inner);
+        if seat
+            .as_ref()
+            .is_some_and(|seat| Arc::ptr_eq(seat.account(), &account))
+        {
+            return Ok(());
+        }
+        match account.take_seat() {
+            Ok(taken) => {
+                *seat = Some(taken);
+                Ok(())
+            }
+            Err(max) => {
+                let refusal = user_connection_limit(&account, max);
+                let client = self.client(Some(account.name().into()));
+                self.services
+                    .monitor
+                    .audit
+                    .refuse(client, "LOGIN", refusal.code);
+                Err(refusal)
+            }
         }
     }
 
@@ -901,7 +944,8 @@ impl<'a> Session<'a> {
             return Err(Refusal::new("INVALID_ARGUMENT", message).into());
         }
         let command = parse_query(text, now()).map_err(Refusal::from)?;
-        let queries = &self.services.queries;
+        let user = self.user_waiting();
+        let queries = self.services.queries.for_user(user.as_ref());
         let answered = queries
             .answer_with(command, JSON_POINT_BYTES, |result, _| {
                 json::write_result(&result.series, &result.incomplete)

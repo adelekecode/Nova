@@ -94,20 +94,18 @@ pub trait Source {
     /// interval and of repeated values, if the chunk stores them so. Aggregations read this way the chunks that overlap
     /// no other and have nothing hidden, and add up the runs without unpacking them.
     ///
-    /// By default, this reads the columns.
+    /// A source that stores no runs returns `self.read(chunk).map(Contents::Columns)`. This and
+    /// [`Source::recycle`] have no default, so that a source that wraps another can't leave them out by mistake and
+    /// make its queries take the slow way.
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`Source::read`].
-    fn read_runs(&self, chunk: &Self::Chunk) -> Result<Contents<'_>, SourceError> {
-        self.read(chunk).map(Contents::Columns)
-    }
+    fn read_runs(&self, chunk: &Self::Chunk) -> Result<Contents<'_>, SourceError>;
 
     /// Takes back the columns of a chunk that a query no longer needs, so that the next chunk can be read into
-    /// their memory. By default, they are dropped.
-    fn recycle(&self, columns: Columns<'_>) {
-        drop(columns);
-    }
+    /// their memory. A source that doesn't reuse them drops them.
+    fn recycle(&self, columns: Columns<'_>);
 }
 
 /// A chunk's points, from [`Source::read_runs`].
