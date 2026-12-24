@@ -33,7 +33,7 @@ nova-protocol.workspace = true
 nova-query.workspace = true
 nova-replication.workspace = true
 nova-types.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "system"] }
+rustix = { workspace = true, features = ["fs", "process", "system", "time"] }
 rustls = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

@@ -206,7 +206,7 @@ impl Hub {
             let address = self.primary_address();
             let mut following = self.lock_following();
             let heard = following.primary.as_ref().map(|state| state.position);
-            let heard_ms_ago = following.heard_at.map(|at| millis(at.elapsed()));
+            let heard_ms_ago = following.heard_at.map(super::clock::since_ms);
             let since = heard_ms_ago.unwrap_or(0);
             let behind_ms = heard.map(|_| following.lag.behind_ms(own, since));
             PrimaryReport {
@@ -311,10 +311,6 @@ impl Hub {
             _ => Ok(()),
         }
     }
-}
-
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl Report {

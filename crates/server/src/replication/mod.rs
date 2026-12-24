@@ -8,6 +8,7 @@
 //! that a client writes waits for any of them.
 
 pub mod aside;
+mod clock;
 mod copy;
 mod failover;
 mod fit;
@@ -30,7 +31,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -398,8 +399,9 @@ pub struct Following {
     pub room: Option<copy::NoRoom>,
     /// When the primary reached which position, by its clock.
     lag: lag::Lag,
-    /// When the primary said something last.
-    heard_at: Option<Instant>,
+    /// When the primary said something last, by [`clock::steady_ms`], which goes on while the system is suspended. A
+    /// replica tells the voters how long ago that was, as it asks for votes.
+    heard_at: Option<u64>,
 }
 
 /// A replica that is connected to this primary.
@@ -707,7 +709,7 @@ impl Hub {
         let (Some(_), Some(heard_at)) = (following.primary.as_ref(), following.heard_at) else {
             return Age::Unknown;
         };
-        let since = u64::try_from(heard_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let since = clock::since_ms(heard_at);
         Age::Known(DataAge {
             lag_ms: following.lag.behind_ms(own, 0),
             since_contact_ms: since.saturating_sub(STATE_GAP_MS),
@@ -1115,7 +1117,7 @@ impl Hub {
         }
         self.note_following(|following| {
             following.lag.note(state.clock_ms, state.position);
-            following.heard_at = Some(Instant::now());
+            following.heard_at = Some(clock::steady_ms());
             following.primary = Some(state);
         });
     }
