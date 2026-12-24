@@ -449,7 +449,13 @@ fn kept_logs_go_before_writes_are_refused_on_a_full_disk() {
     commit(&engine, 100, 1.0);
     engine.move_logs_to_segments().unwrap();
     let kept = directory.path().join(logs::KEPT_DIRECTORY_NAME);
-    assert_eq!(fs::read_dir(&kept).unwrap().count(), 1);
+    let count = || fs::read_dir(&kept).map_or(0, Iterator::count);
+    // The background thread may be moving it at the same time.
+    let started = Instant::now();
+    while count() == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "a kept log");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     disk.set_free(0);
     let started = Instant::now();
@@ -457,7 +463,7 @@ fn kept_logs_go_before_writes_are_refused_on_a_full_disk() {
         assert!(started.elapsed() < Duration::from_secs(10), "a look at the disk");
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(fs::read_dir(&kept).unwrap().count(), 0);
+    assert_eq!(count(), 0);
     let result = engine.commit_group(vec![write(200, 2.0)]);
     assert_eq!(result.unwrap_err().code(), "DISK_FULL");
 }
