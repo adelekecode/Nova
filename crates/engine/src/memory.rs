@@ -95,6 +95,8 @@ pub struct Memory {
     /// What was deleted, but may still be in some of the segments. Kept here so that whoever locks the memory sees
     /// segments and deletions that belong together.
     deletions: Arc<Deletions>,
+    /// How far each rollup is with the segments on disk. Kept here for the same reason.
+    rollups: Arc<Vec<RollupPlace>>,
     /// Points of whole segments that can't be read, or that this database never got.
     lost: Lost,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
@@ -108,6 +110,35 @@ pub struct Memory {
     /// When the log last said that there are nearly too many series.
     warned_of_series: Option<Instant>,
     limits: MemoryLimits,
+}
+
+/// How far a rollup is with the segments on disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RollupPlace {
+    /// The number of the rollup.
+    pub number: u64,
+    /// How many of the segments, from the oldest on, have no points that it lacks.
+    pub done: usize,
+    /// Until when its values can't be calculated again, because some of the points may be gone.
+    pub frozen: i64,
+}
+
+impl RollupPlace {
+    /// That of a rollup that isn't known yet.
+    const fn new(number: u64) -> Self {
+        Self {
+            number,
+            done: 0,
+            frozen: i64::MIN,
+        }
+    }
+
+    /// Finds that of a rollup.
+    pub fn find(places: &[Self], number: u64) -> Self {
+        let mut places = places.iter();
+        let place = places.find(|place| place.number == number);
+        place.copied().unwrap_or(Self::new(number))
+    }
 }
 
 /// What fills the memory when a write is refused, in bytes.
@@ -385,6 +416,7 @@ impl Memory {
             refuses_series: false,
             description_bytes: 0,
             deletions: Arc::default(),
+            rollups: Arc::default(),
             lost: Lost::default(),
             storing: Mutex::default(),
             warned: None,
@@ -472,6 +504,24 @@ impl Memory {
 
     pub fn set_deletions(&mut self, deletions: Arc<Deletions>) {
         self.deletions = deletions;
+    }
+
+    /// Returns how far each rollup is with the segments on disk.
+    pub const fn rollups(&self) -> &Arc<Vec<RollupPlace>> {
+        &self.rollups
+    }
+
+    pub fn set_rollups(&mut self, places: Vec<RollupPlace>) {
+        self.rollups = Arc::new(places);
+    }
+
+    /// Returns whether a segment that a rollup isn't done with has a point before some time, of any series.
+    pub fn has_late_points(&self, rollup: u64, time: i64) -> bool {
+        let done = RollupPlace::find(&self.rollups, rollup).done;
+        let mut on_disk = self.disk.iter().skip(done);
+        let mut in_memory = self.segments();
+        in_memory.any(|segment| segment.oldest.is_some_and(|oldest| oldest < time))
+            || on_disk.any(|segment| segment.span().is_some_and(|(oldest, _)| oldest < time))
     }
 
     /// Records which log the next points are from. There must be none yet that aren't sealed.
@@ -1097,6 +1147,32 @@ impl Segment {
         buffer.map_or_else(btree_map::Range::default, |buffer| {
             buffer.late.range(start..=end)
         })
+    }
+
+    /// Calls `found` with the start of each period between `start` and `end` in which a series has points, in order.
+    /// `period` returns the first and the last timestamp of a period.
+    pub fn periods(
+        &self,
+        id: SeriesId,
+        (start, end): (i64, i64),
+        period: impl Fn(i64) -> (i64, i64),
+        mut found: impl FnMut(i64),
+    ) {
+        let (mut in_order, _) = self.in_order(id, start, end);
+        let mut from = start;
+        while from <= end {
+            let late = self.late(id, from, end).next().map(|(&time, _)| time);
+            let Some(next) = in_order.first().copied().into_iter().chain(late).min() else {
+                return;
+            };
+            let (first, last) = period(next);
+            found(first);
+            in_order = &in_order[in_order.partition_point(|&time| time <= last)..];
+            let Some(after) = last.checked_add(1) else {
+                return;
+            };
+            from = after;
+        }
     }
 
     /// Copies the points of one series from `start` to `end` out of another segment. Only the `last`

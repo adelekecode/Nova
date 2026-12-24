@@ -2,9 +2,10 @@
 //! and `TS.MGET`.
 //!
 //! As in Redis, every period that has ended has its value at once: a period has ended once the source has a point
-//! after it. The values that the rollup hasn't stored yet are calculated from the source, from the same points that it
-//! uses, as a query by the name of a rollup does. With `LATEST`, the period of the newest point of the source has a value
-//! too, from the points so far.
+//! after it, whatever the timestamps of its points and of those of other series are. The values that the rollup hasn't
+//! stored yet, or that lack points which came since, are calculated from the source, from the same points that it uses, as
+//! a query by the name of a rollup does. With `LATEST`, the period of the newest point of the source has a value too, from
+//! the points so far.
 
 use std::sync::Arc;
 
@@ -14,7 +15,10 @@ use nova_query::{
 };
 use nova_types::{MetricName, Point, SeriesKey};
 
-use super::{RollupFunctions, RollupRule};
+use super::{
+    RollupFunctions, RollupRule,
+    late::{Late, Run, joined},
+};
 use crate::Engine;
 
 /// The newest value of a destination, if it has one, and what it may lack.
@@ -112,20 +116,12 @@ impl Engine {
         let Some(rule) = self.destination_rule(destination) else {
             return Ok(None);
         };
-        let boundary = boundary(&rule);
-        let stored =
-            TimeRange::new(range.start(), range.end().min(boundary.saturating_sub(1))).ok();
-        let first = rule.first_whole_period(range.start());
         let selection = Selection::Series(vec![destination.clone()]);
         let query = Query::new(selection, range, operation.clone())?;
-        let (mut result, incomplete) = self.read_destination(
-            &rule,
-            stored,
-            |last| TimeRange::new(first.max(boundary), range.end().min(last)).ok(),
-            latest,
-            (limits, cancellation),
-            |source| Execution::new(limits, &SystemClock, cancellation).run(&query, source),
-        )?;
+        let (mut result, incomplete) =
+            self.read_destination(&rule, range, latest, (limits, cancellation), |source| {
+                Execution::new(limits, &SystemClock, cancellation).run(&query, source)
+            })?;
         result.incomplete.extend(incomplete);
         Ok(Some(result))
     }
@@ -146,22 +142,13 @@ impl Engine {
         let Some(rule) = self.destination_rule(destination) else {
             return Ok(None);
         };
-        let boundary = boundary(&rule);
-        let stored = TimeRange::new(i64::MIN, boundary.saturating_sub(1)).ok();
+        let range = TimeRange::new(i64::MIN, i64::MAX)?;
         let selection = Selection::Series(vec![destination.clone()]);
-        let query = Query::new(
-            selection,
-            TimeRange::new(i64::MIN, i64::MAX)?,
-            Operation::Last(1),
-        )?;
-        let (result, mut incomplete) = self.read_destination(
-            &rule,
-            stored,
-            |last| TimeRange::new(boundary, last).ok(),
-            latest,
-            (limits, cancellation),
-            |source| Execution::new(limits, &SystemClock, cancellation).run(&query, source),
-        )?;
+        let query = Query::new(selection, range, Operation::Last(1))?;
+        let (result, mut incomplete) =
+            self.read_destination(&rule, range, latest, (limits, cancellation), |source| {
+                Execution::new(limits, &SystemClock, cancellation).run(&query, source)
+            })?;
         incomplete.extend(result.incomplete);
         let found = result
             .series
@@ -171,15 +158,14 @@ impl Engine {
         Ok(Some((newest, incomplete)))
     }
 
-    /// Calculates the values of the periods that start in the range that `calculated` returns, given the start of the
-    /// last period that has a value, and answers with a source that has them after the stored values in `stored`. Those
-    /// are read chunk by chunk, as those of any series, so a long history takes no more memory than elsewhere. Returns
-    /// the answer and the periods that couldn't be calculated.
+    /// Finds what the destination of a rule has for the periods that start in a range, and answers with a source that has
+    /// it: the stored values, which are read chunk by chunk, as those of any series, so that a long history takes no more
+    /// memory than elsewhere, and the values that are calculated instead. Returns the answer and the periods that
+    /// couldn't be calculated.
     fn read_destination<T>(
         &self,
         rule: &RollupRule,
-        stored: Option<TimeRange>,
-        calculated: impl Fn(i64) -> Option<TimeRange>,
+        range: TimeRange,
         latest: bool,
         (limits, cancellation): (&Limits, &Cancellation),
         answer: impl FnOnce(&WithPoints<'_, crate::view::Reader<'_>>) -> Result<T, QueryError>,
@@ -188,92 +174,142 @@ impl Engine {
         let destination = rule.destination().expect("a rule into one series");
         let width = rule.rollup.width_ms;
         let read = self.latest(&source, limits, cancellation)?;
-        let newest = read.latest;
-        // As in Redis, a period has ended once the source has a point after it.
-        let last = newest.and_then(|point| {
-            let period = rule.period(point.timestamp);
-            if latest {
-                Some(period)
-            } else {
-                period.checked_sub(width)
-            }
-        });
-        let calculated = |last| {
-            let range = calculated(last)?;
-            let start = range.start().max(rule.first_series_period());
-            TimeRange::new(start, range.end()).ok()
-        };
-        // If points of the source can't be read, later ones than the newest may be among them. So the periods after the
-        // last one here may have values that nobody can calculate.
-        let after = last.map_or(i64::MIN, |last| last.saturating_add(width));
-        let unknown = read.incomplete.iter().filter_map(|gap| {
-            let wanted = calculated(i64::MAX)?;
-            let start = rule.period(gap.range.start()).max(after);
-            let end = rule.period(gap.range.end());
-            Some(Incomplete {
-                series: destination.clone(),
-                range: TimeRange::new(start.max(wanted.start()), end.min(wanted.end())).ok()?,
-                points: None,
-            })
-        });
-        let unknown: Vec<_> = unknown.collect();
-        let calculated = last.and_then(calculated);
+        let boundary = boundary(rule);
+        let first = rule.first_whole_period(range.start());
+        let first = first.max(rule.first_series_period());
+        let stored = TimeRange::new(range.start(), range.end().min(boundary.saturating_sub(1)));
+        // Without a point that has not expired, some can still wait for the rollup, and the newest of them is needed.
+        let end = read.latest.as_ref().map_or(i64::MAX, |_| range.end());
         let mut wanted = Vec::new();
-        if let Some(range) = stored {
+        if let Ok(range) = stored {
             wanted.push((Arc::new(destination.clone()), range));
         }
-        if let Some(range) = calculated {
-            let points = TimeRange::new(range.start(), range.end().saturating_add(width - 1))?;
-            wanted.push((Arc::new(source.clone()), points));
+        if let Ok(range) = TimeRange::new(first, rule.period_end(end)) {
+            wanted.push((Arc::new(source.clone()), range));
         }
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let view = self.capture_for_rollup(rule, wanted, |key| *key == source, &mut execution)?;
+        let rules = self.shared.rules.get();
+        let now = self.shared.now().wall;
         self.read_view(&view, |reader| {
-            let (mut values, mut incomplete) = (Vec::new(), unknown);
-            if let Some(range) = calculated {
-                let operation = Operation::Aggregate(Aggregation {
-                    function: function_of(rule),
-                    bucket_width: Some(width),
-                    group_by: None,
-                });
-                let points = TimeRange::new(range.start(), range.end().saturating_add(width - 1))?;
-                let selection = Selection::Series(vec![source.clone()]);
-                let query = Query::new(selection, points, operation)?;
-                let result =
-                    Execution::new(limits, &SystemClock, cancellation).run(&query, reader)?;
-                // A period that lacks points is left out, as the rollup leaves it out, and said to be missing.
-                let gaps: Vec<_> = result
-                    .incomplete
-                    .iter()
-                    .filter(|gap| gap.series == source)
-                    .map(|gap| (rule.period(gap.range.start()), rule.period(gap.range.end())))
-                    .collect();
-                let found = result
-                    .series
-                    .into_iter()
-                    .find(|series| series.key == source);
-                values = found
-                    .map(|series| series.points)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|point| range.contains(point.timestamp))
-                    .filter(|point| {
-                        let mut gaps = gaps.iter();
-                        !gaps.any(|(start, end)| (*start..=*end).contains(&point.timestamp))
-                    })
-                    .collect();
+            let newest = match &read.latest {
+                Some(point) => Some(point.timestamp),
+                None => newest_of(&source, reader, limits, cancellation)?,
+            };
+            let late = Late::new(&view, rule, &rules, stored.ok(), now);
+            // As in Redis, a period has ended once the source has a point after it. One whose points are partly gone
+            // has too, since its value stays as it is.
+            let open = newest.map(|newest| rule.period(newest));
+            let open = open.filter(|open| *open >= late.first_known(&source));
+            let last = if latest || open.is_none() {
+                newest.map(|newest| rule.period(newest))
+            } else {
+                open.and_then(|open| open.checked_sub(width))
+            };
+
+            // Those that have points which the rollup lacks, and all those that it can't have yet.
+            let mut runs = Vec::new();
+            let mut views = view.series().iter();
+            if let Some(series) = views.find(|series| *series.key() == source) {
+                runs.extend(late.of(series)?.iter().map(|run| (run.start(), run.end())));
+            }
+            let first_new = first.max(boundary);
+            runs.push((first_new, rule.period(range.end())));
+            let runs = runs.into_iter().filter_map(|(first, until)| {
+                let until = until.min(last?);
+                (first <= until).then_some((first, until))
+            });
+
+            let (mut values, mut replaced) = (Vec::new(), Vec::new());
+            let mut incomplete = Vec::new();
+            for run in runs {
+                execution.check()?;
+                let (points, gaps) = calculate(rule, &source, run, reader, (limits, cancellation))?;
+                values.extend(points);
+                // A period that lacks points keeps its stored value, or is left out, as the rollup leaves it out. The
+                // answer says that something is missing.
+                replaced.extend(late.without(run, &gaps));
                 for (start, end) in gaps {
-                    incomplete.push(Incomplete {
-                        series: destination.clone(),
-                        range: TimeRange::new(start, end)?,
-                        points: None,
-                    });
+                    incomplete.push(missing(destination, start, end)?);
                 }
             }
-            let source = WithPoints::new(reader, destination.clone(), &values);
+            if !latest && let Some(open) = open {
+                replaced.push((open, open));
+            }
+            // If points of the source can't be read, later ones than the newest may be among them. So the periods after
+            // the last one here may have values that nobody can calculate.
+            let after = last.map_or(i64::MIN, |last| last.saturating_add(width));
+            for gap in &read.incomplete {
+                let start = rule.period(gap.range.start()).max(after).max(first_new);
+                let end = rule.period(gap.range.end()).min(range.end());
+                if start <= end {
+                    incomplete.push(missing(destination, start, end)?);
+                }
+            }
+
+            let replaced = joined(replaced, width).into_iter();
+            let replaced = replaced.filter_map(|(first, last)| TimeRange::new(first, last).ok());
+            let source = WithPoints::new(reader, destination.clone(), &values, replaced.collect());
             Ok((answer(&source)?, incomplete))
         })
     }
+}
+
+/// Returns the timestamp of the newest point of a series that a view has, also if it has expired.
+fn newest_of(
+    series: &SeriesKey,
+    reader: &crate::view::Reader<'_>,
+    limits: &Limits,
+    cancellation: &Cancellation,
+) -> Result<Option<i64>, QueryError> {
+    let selection = Selection::Series(vec![series.clone()]);
+    let range = TimeRange::new(i64::MIN, i64::MAX)?;
+    let query = Query::new(selection, range, Operation::Last(1))?;
+    let result = Execution::new(limits, &SystemClock, cancellation).run(&query, reader)?;
+    let mut found = result.series.into_iter();
+    let found = found.find(|found| found.key == *series);
+    Ok(found.and_then(|found| Some(found.points.last()?.timestamp)))
+}
+
+/// Calculates the values of some periods from the points of a source. Returns them with the periods that lack points,
+/// which have none.
+fn calculate(
+    rule: &RollupRule,
+    source: &SeriesKey,
+    (first, last): Run,
+    reader: &crate::view::Reader<'_>,
+    (limits, cancellation): (&Limits, &Cancellation),
+) -> Result<(Vec<Point>, Vec<Run>), QueryError> {
+    let operation = Operation::Aggregate(Aggregation {
+        function: function_of(rule),
+        bucket_width: Some(rule.rollup.width_ms),
+        group_by: None,
+    });
+    let points = TimeRange::new(first, rule.period_end(last))?;
+    let selection = Selection::Series(vec![source.clone()]);
+    let query = Query::new(selection, points, operation)?;
+    let result = Execution::new(limits, &SystemClock, cancellation).run(&query, reader)?;
+    let gaps = result.incomplete.iter();
+    let gaps = gaps.filter(|gap| gap.series == *source);
+    let gaps: Vec<_> = gaps
+        .map(|gap| (rule.period(gap.range.start()), rule.period(gap.range.end())))
+        .collect();
+    let mut found = result.series.into_iter();
+    let found = found.find(|series| series.key == *source);
+    let mut values = found.map(|series| series.points).unwrap_or_default();
+    values.retain(|point| {
+        let is_missing = |(start, end): &Run| (*start..=*end).contains(&point.timestamp);
+        (first..=last).contains(&point.timestamp) && !gaps.iter().any(is_missing)
+    });
+    Ok((values, gaps))
+}
+
+fn missing(destination: &SeriesKey, start: i64, end: i64) -> Result<Incomplete, QueryError> {
+    Ok(Incomplete {
+        series: destination.clone(),
+        range: TimeRange::new(start, end)?,
+        points: None,
+    })
 }
 
 /// Returns the first timestamp after the stored values of a rule. Points of the destination from before the rule are

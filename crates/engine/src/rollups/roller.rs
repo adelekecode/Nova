@@ -159,6 +159,7 @@ impl Roller {
     /// Makes sure that the store knows every rollup, shows the values that are there already, and starts to calculate.
     pub fn start(shared: Arc<Shared>) -> Result<JoinHandle<()>, EngineError> {
         shared.add_rollups_to_store()?;
+        shared.update_rollup_places();
         shared.show_stored_values();
         let roller = Self {
             shared,
@@ -246,6 +247,7 @@ impl Roller {
         }
         shared.finish_removing_rollups()?;
         shared.add_rollups_to_store()?;
+        shared.update_rollup_places();
         if shared.is_following() {
             // The values come from the primary, as writes, and only once it has calculated them.
             shared.show_followed_values();
@@ -424,6 +426,7 @@ impl Work {
             return Ok(());
         };
         self.complete = self.complete.max(complete);
+        rule.times.set_followed(false);
         if let Some(newest) = shared.newest() {
             rule.show_complete(self.complete, newest);
         }
@@ -577,6 +580,8 @@ impl Shared {
         if !segments.is_empty() {
             let files = &mut *files;
             self.with_reserve(|| Ok(files.store.finish_rollup_round(number, &segments)?))?;
+            let places = Self::rollup_places(files, self.read_memory().disk_segments());
+            self.write_memory().set_rollups(places);
             self.reach(Stage::RollupRecorded)?;
         }
         Ok(!is_held)
