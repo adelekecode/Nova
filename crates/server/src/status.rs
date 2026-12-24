@@ -20,6 +20,7 @@ use tracing::debug;
 
 use crate::{
     Access, Certificate, Language, accept,
+    admin::Client,
     basic::parse_login,
     hosts::is_fixed_host,
     is_reachable,
@@ -203,7 +204,7 @@ async fn answer(
         if rules.needs_fixed_host && !headers(&head, "Host").all(is_fixed_host) {
             response = self::response("403 Forbidden", TEXT, OTHER_HOST, true);
         } else if let Some(access) = &rules.access
-            && let Err(refusal) = log_in(&head, peer, access).await
+            && let Err(refusal) = log_in(&head, peer, access, monitor).await
         {
             response = refusal;
         }
@@ -213,7 +214,12 @@ async fn answer(
 }
 
 /// Checks whether whoever sent this request may read everything.
-async fn log_in(head: &[u8], peer: SocketAddr, access: &Access) -> Result<(), Response> {
+async fn log_in(
+    head: &[u8],
+    peer: SocketAddr,
+    access: &Access,
+    monitor: &Monitor,
+) -> Result<(), Response> {
     let refusal = |status, text| Err(response(status, TEXT, text, true));
     let Some(logins) = &access.0 else {
         return Ok(());
@@ -222,17 +228,33 @@ async fn log_in(head: &[u8], peer: SocketAddr, access: &Access) -> Result<(), Re
         let text = "a user with the right to read is needed\n";
         return refusal(UNAUTHORIZED, text);
     };
+    let refused = |command, code| {
+        let client = Client {
+            user: logins.existing_user(&login),
+            address: Some(peer.ip()),
+        };
+        monitor.audit.refuse(client, command, code);
+    };
     match logins.check(Origin::new(peer.ip()), &login).await {
         Ok(rights) if rights.has(Right::Read) => Ok(()),
-        Ok(_) => refusal(
-            "403 Forbidden",
-            "this needs the right `read`, which your user doesn't have\n",
-        ),
-        Err(LoginError::Wrong) => refusal(UNAUTHORIZED, "the user or the password is wrong\n"),
-        Err(LoginError::TooMany) => refusal(
-            "429 Too Many Requests",
-            "too many passwords from this address wait to be checked\n",
-        ),
+        Ok(_) => {
+            refused("STATUS", "NOPERM");
+            refusal(
+                "403 Forbidden",
+                "this needs the right `read`, which your user doesn't have\n",
+            )
+        }
+        Err(LoginError::Wrong) => {
+            refused("LOGIN", "WRONGPASS");
+            refusal(UNAUTHORIZED, "the user or the password is wrong\n")
+        }
+        Err(LoginError::TooMany) => {
+            refused("LOGIN", "TOO_MANY_ATTEMPTS");
+            refusal(
+                "429 Too Many Requests",
+                "too many passwords from this address wait to be checked\n",
+            )
+        }
     }
 }
 

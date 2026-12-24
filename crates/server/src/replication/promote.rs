@@ -16,7 +16,10 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use super::{CopyingFrom, Hub, Report, fit::Fit, save};
-use crate::commands::Refusal;
+use crate::{
+    admin::{self, Audit},
+    commands::Refusal,
+};
 
 /// How long a replica waits for the last changes of its primary before it gives up a planned promotion.
 pub const TAKE_OVER_TIME: Duration = Duration::from_secs(30);
@@ -117,6 +120,11 @@ impl Promotion {
 }
 
 impl Hub {
+    /// Says where to record that the voters made this server the primary.
+    pub fn record_in(&self, audit: &Arc<Audit>) {
+        let _ = self.audit.set(Arc::clone(audit));
+    }
+
     /// Carries out `REPLICA` or `REPLICA PROMOTE`.
     ///
     /// # Errors
@@ -555,6 +563,10 @@ impl Hub {
         *state = promoted;
         drop(state);
         drop(gate);
+        if let (Some((number, _)), Some(audit)) = (elected, self.audit.get()) {
+            let command = admin::Text::new(format_args!("PROMOTED BY VOTERS term={number}"));
+            audit.record(admin::Client::default(), command, "OK");
+        }
         {
             // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data, also
             // when it was replaced or handed over. A crash leaves what the next start finishes.

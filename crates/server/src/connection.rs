@@ -38,6 +38,7 @@ use tokio::{
 
 use crate::{
     LOGIN_TIMEOUT, ServerLimits, Services, TLS_FIRST_BYTE,
+    admin::{self, Client, Description, Running},
     commands::{self, Prepared, Refusal},
     logins::{Fingerprint, LoginError},
     monitor::RequestKind,
@@ -45,7 +46,7 @@ use crate::{
     replication,
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    users::{Rights, changes_data, right_for, right_needed},
+    users::{Right, Rights, changes_data, right_for, right_needed},
     writer::{Collected, Collector, CommitError, Parts},
 };
 
@@ -382,6 +383,10 @@ struct Session<'a, R, W> {
     sent: usize,
     /// Whether the writer may still have a part of those.
     needs_flush: bool,
+    /// Who has logged in.
+    user: Option<Arc<str>>,
+    /// The administrative command that is carried out now.
+    recorded: Option<Running>,
     /// What the answers that were not sent take of the memory for those of all clients.
     reservation: Reservation<'a>,
     /// Tells this connection apart from all others since the server started.
@@ -475,6 +480,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             output: Vec::new(),
             sent: 0,
             needs_flush: false,
+            user: None,
+            recorded: None,
             reservation: Reservation {
                 total: &services.unsent,
                 bytes: 0,
@@ -575,9 +582,27 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
         };
         // Nobody has looked at the data yet, so the answer says nothing about what there is.
-        if let Some(right) = right_for(&request).filter(|right| !self.rights.has(*right)) {
-            self.refuse(request.kind(), right_needed(right)).await;
+        let right = right_for(&request);
+        if let Some(right) = right.filter(|right| !self.rights.has(*right)) {
+            let refusal = right_needed(right);
+            // Somebody who hasn't logged in gets this for everything.
+            if self.known.is_some() {
+                let audit = &self.services.monitor.audit;
+                audit.refuse(
+                    self.client(),
+                    admin::describe(&request).name(),
+                    refusal.code,
+                );
+            }
+            self.refuse(request.kind(), refusal).await;
             return Ok(false);
+        }
+        if right == Some(Right::Admin)
+            && let Description::Administrative { text, .. } = admin::describe(&request)
+        {
+            // The answers before this one are none of its own.
+            self.finish_writes().await;
+            self.recorded = Some(self.services.monitor.audit.begin(self.client(), text));
         }
         if let Some(refusal) = self.refuse_on_witness(&request) {
             self.refuse(request.kind(), refusal).await;
@@ -1049,7 +1074,18 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             let metrics = &self.services.monitor.metrics;
             metrics.count_error(kind, refusal.code);
         }
+        if let Some(command) = self.recorded.take() {
+            command.finish(result.as_ref().err().map(|refusal| refusal.code));
+        }
         self.answer(result);
+    }
+
+    /// Says for the record who this is.
+    fn client(&self) -> Client {
+        Client {
+            user: self.user.clone(),
+            address: Some(self.slot.address()),
+        }
     }
 
     /// Answers a question about the connection. Returns whether it has to end.
@@ -1139,13 +1175,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 self.guest = None;
                 self.rights = rights;
                 self.known = Some(known);
+                self.user = Some(login.user.as_str().into());
                 Ok(LoginResult::Done)
             }
             Err(error) => {
                 if let Some(guest) = &mut self.guest {
                     guest.until += before.elapsed();
                 }
-                Ok(LoginResult::Refused(match error {
+                let refusal = match error {
                     LoginError::Wrong => {
                         self.wrong_passwords += 1;
                         Refusal::new("WRONGPASS", "the user or the password is wrong")
@@ -1154,7 +1191,16 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                         TOO_MANY_ATTEMPTS,
                         "too many passwords from this address wait to be checked; try again later",
                     ),
-                }))
+                };
+                let client = Client {
+                    user: logins.existing_user(login),
+                    address: Some(self.slot.address()),
+                };
+                self.services
+                    .monitor
+                    .audit
+                    .refuse(client, "LOGIN", refusal.code);
+                Ok(LoginResult::Refused(refusal))
             }
         }
     }
@@ -1167,6 +1213,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         self.slot.join_guests();
         self.rights = Rights::default();
         self.known = None;
+        self.user = None;
         self.guest = Some(Guest {
             until: start + LOGIN_TIMEOUT,
             _counted: self
@@ -1538,7 +1585,7 @@ fn parse_line(line: &str) -> Result<redis::Request, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use std::{future, sync::Arc, time::Duration};
+    use std::{fs, future, sync::Arc, time::Duration};
 
     use nova_engine::{Engine, PreparedWrite};
     use nova_types::Point;
@@ -1556,7 +1603,8 @@ mod tests {
         Session, Unsent, Writes, creation_bytes, serve,
     };
     use crate::{
-        ServerLimits, Services, logins::Origin, serve_with_limits_until_shutdown, slots::Slots,
+        Access, Password, Right, ServerLimits, Services, Users, describe_user, monitor::Monitor,
+        serve_with_limits_until_shutdown, slots::Slots,
     };
 
     /// Otherwise, a client could make the server keep far more than it sent.
@@ -1603,7 +1651,7 @@ mod tests {
                     .map(|word| format!("${}\r\n{word}\r\n", word.len()));
                 request.extend(words.flat_map(String::into_bytes));
             }
-            let slot = slots.enter(Origin::new([127, 0, 0, 1].into())).unwrap();
+            let slot = slots.enter([127, 0, 0, 1].into()).unwrap();
             let (_shutdown, receiver) = watch::channel(false);
             let mut session = Session::new(
                 request.as_slice(),
@@ -1631,6 +1679,84 @@ mod tests {
             session.send().await.unwrap();
             assert_eq!(session.writer, b"+OK\r\n".repeat(count));
         }
+    }
+
+    /// Sends requests over one connection, and returns what the record says about them, the oldest first: the user, the
+    /// command, its result, and how many there were.
+    async fn recorded(requests: &[u8], rights: &[Right]) -> Vec<String> {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let file = directory.path().join("users.toml");
+        let password = Password::new(PASSWORD.to_owned()).unwrap();
+        fs::write(&file, describe_user("anna", rights, &password).unwrap()).unwrap();
+        let users = Users::default().with_file(&file).unwrap();
+        let access = Access::new(&users).unwrap();
+        let monitor = Arc::new(Monitor::default());
+        let limits = ServerLimits::default();
+        let (services, _) = Services::start(&engine, limits, access.0, &monitor, None);
+        let slots = Slots::new(1, Duration::from_secs(60), true);
+        let slot = slots.enter([192, 0, 2, 7].into()).unwrap();
+        let (_shutdown, receiver) = watch::channel(false);
+        serve(requests, Vec::new(), &services, receiver, limits, &slot)
+            .await
+            .unwrap();
+        let entries = monitor.audit.newest(usize::MAX);
+        let shown = format!("{entries:?}");
+        assert!(!shown.contains(PASSWORD), "{shown}");
+        let lines = entries.iter().rev().map(|entry| {
+            assert_eq!(entry.client.address, Some([192, 0, 2, 7].into()));
+            let user = entry.client.user.as_deref().unwrap_or("-");
+            format!("{user} {} {} {}", entry.command, entry.result, entry.count)
+        });
+        lines.collect()
+    }
+
+    const PASSWORD: &str = "a-secret-of-anna";
+
+    #[tokio::test]
+    async fn administrative_commands_are_recorded_with_their_user_and_result() {
+        let requests = format!(
+            "AUTH anna {PASSWORD}\nWRITE cpu 1 48.25\nDELETE cpu 1 5\nEXPLAIN QUERY cpu 1 5 COUNT\n\
+             RETENTION SET cpu 30d\nRETENTION\nRETENTION REMOVE mem\nDELETE cpu 5 1\nBACKUP START\n\
+             REPLICA PROMOTE FORCE\nREPLICA\n"
+        );
+        let all = [Right::Read, Right::Write, Right::Admin];
+        assert_eq!(
+            recorded(requests.as_bytes(), &all).await,
+            [
+                "anna DELETE cpu 1 5 OK 1",
+                "anna RETENTION SET cpu 30d OK 1",
+                "anna RETENTION REMOVE mem UNKNOWN_RULE 1",
+                "anna DELETE cpu 5 1 INVALID_RANGE 1",
+                "anna BACKUP START NO_BACKUP_DIRECTORY 1",
+                "anna REPLICA PROMOTE FORCE REPLICATION_OFF 1",
+            ]
+        );
+    }
+
+    /// People type a password in place of a name, and clients send values that nobody else may see.
+    #[tokio::test]
+    async fn refusals_are_recorded_without_what_may_be_secret() {
+        let requests = format!(
+            "AUTH {PASSWORD} x\nAUTH anna x\nAUTH anna {PASSWORD}\nWRITE cpu 1 48.25\nWRITE cpu 2 48.25\n\
+             DELETE cpu{{key=\"{PASSWORD}\"}} ALL\n"
+        );
+        assert_eq!(
+            recorded(requests.as_bytes(), &[Right::Read]).await,
+            [
+                "- LOGIN WRONGPASS 1",
+                "anna LOGIN WRONGPASS 1",
+                "anna WRITE NOPERM 2",
+                "anna DELETE NOPERM 1",
+            ]
+        );
+        let hello = format!(
+            "*5\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$4\r\nanna\r\n$17\r\n{PASSWORD}x\r\n"
+        );
+        assert_eq!(
+            recorded(hello.as_bytes(), &[Right::Read]).await,
+            ["anna LOGIN WRONGPASS 1"]
+        );
     }
 
     #[test]
@@ -1672,7 +1798,7 @@ mod tests {
         };
         let (services, _) = Services::start(&engine, limits, None, &Arc::default(), None);
         let slots = Slots::new(1, idle_timeout, false);
-        let slot = slots.enter(Origin::new([127, 0, 0, 1].into())).unwrap();
+        let slot = slots.enter([127, 0, 0, 1].into()).unwrap();
         let (_shutdown, receiver) = watch::channel(false);
         let (end, stream) = duplex(1_000);
         let (reader, writer) = split(stream);

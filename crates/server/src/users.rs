@@ -159,6 +159,21 @@ pub fn hash(password: &str) -> PasswordHash {
 #[derive(Clone, Debug, Default)]
 pub struct Users(BTreeMap<String, User>);
 
+/// Which users are others than before. Only their names, since nothing else about them may be shown.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UserChanges {
+    pub added: Vec<String>,
+    /// Those with other rights or passwords.
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl UserChanges {
+    pub const fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct User {
     rights: Rights,
@@ -256,6 +271,30 @@ impl Users {
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Compares these with those that come after them.
+    pub(crate) fn changes(&self, later: &Self) -> UserChanges {
+        let only = |of: &Self, without: &Self| -> Vec<String> {
+            let names = of.0.keys();
+            names
+                .filter(|name| !without.0.contains_key(*name))
+                .cloned()
+                .collect()
+        };
+        let changed = self.0.iter().filter(|(name, user)| {
+            let later = later.0.get(*name);
+            later.is_some_and(|later| later != *user)
+        });
+        UserChanges {
+            added: only(later, self),
+            changed: changed.map(|(name, _)| name.clone()).collect(),
+            removed: only(self, later),
+        }
     }
 
     /// Returns each password with its user, and what that one may do.

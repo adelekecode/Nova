@@ -28,7 +28,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
@@ -44,7 +44,7 @@ use nova_replication::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
 
-use crate::{SharedEngine, commands::Refusal};
+use crate::{SharedEngine, admin::Audit, commands::Refusal};
 
 pub use failover::vote;
 pub use failover::{
@@ -534,6 +534,8 @@ pub struct Hub {
     copy_gate_opened: Condvar,
     /// What this replica knows of the primary that it gets a copy from, for what a promotion with its old data lacks.
     copying_from: Mutex<Option<CopyingFrom>>,
+    /// Where promotions by the voters are recorded. Commands of clients are recorded by their connections.
+    audit: OnceLock<Arc<Audit>>,
     /// Held by whoever writes a copy, so that a copy that begins after a promotion failed waits for the one before.
     copy_writer: Mutex<()>,
     /// Held while the file that asks for a copy is written or deleted, so that nobody drops another's names.
@@ -647,6 +649,7 @@ impl Hub {
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
             copying_from: Mutex::default(),
+            audit: OnceLock::new(),
             copy_writer: Mutex::default(),
             copy_mark: Mutex::default(),
             rejoin_to: watch::Sender::new(None),

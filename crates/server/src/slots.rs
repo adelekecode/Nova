@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    net::IpAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -63,7 +64,8 @@ impl Slots {
 
     /// Returns a place for a new connection, or `None` if every other one is in use. This may ask the
     /// connection that has been idle for the longest time to close.
-    pub fn enter(self: &Arc<Self>, origin: Origin) -> Option<Slot> {
+    pub fn enter(self: &Arc<Self>, address: IpAddr) -> Option<Slot> {
+        let origin = Origin::new(address);
         let mut state = lock(&self.state);
         if self.needs_login {
             self.make_room_for_guest(&mut state);
@@ -84,6 +86,7 @@ impl Slots {
         Some(Slot {
             slots: Arc::clone(self),
             id,
+            address,
             origin,
             accepted: time::Instant::now(),
             waiting,
@@ -141,6 +144,7 @@ impl Slots {
 pub struct Slot {
     slots: Arc<Slots>,
     id: u64,
+    address: IpAddr,
     origin: Origin,
     accepted: time::Instant,
     waiting: Arc<Waiting>,
@@ -166,7 +170,12 @@ impl Slot {
         true
     }
 
-    /// Returns where the client connects from.
+    /// Returns the address of the client.
+    pub const fn address(&self) -> IpAddr {
+        self.address
+    }
+
+    /// Returns where the client connects from, for counting.
     pub const fn origin(&self) -> Origin {
         self.origin
     }
@@ -211,60 +220,60 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::{thread::sleep, time::Duration};
+    use std::{net::IpAddr, thread::sleep, time::Duration};
 
-    use super::{MAX_GUESTS, Origin, Slots};
+    use super::{MAX_GUESTS, Slots};
 
     const TIMEOUT: Duration = Duration::from_millis(10);
 
-    fn origin(number: u8) -> Origin {
-        Origin::new([10, 0, 0, number].into())
+    fn address(number: u8) -> IpAddr {
+        [10, 0, 0, number].into()
     }
 
     #[test]
     fn the_longest_idle_connection_makes_room() {
         let slots = Slots::new(3, TIMEOUT, false);
-        let [working, first, second] = [(); 3].map(|()| slots.enter(origin(1)).unwrap());
+        let [working, first, second] = [(); 3].map(|()| slots.enter(address(1)).unwrap());
         assert!(working.begin());
         first.wait();
         sleep(TIMEOUT);
         second.wait();
         // Waiting on doesn't make it younger.
         first.wait();
-        let new = slots.enter(origin(1)).unwrap();
+        let new = slots.enter(address(1)).unwrap();
         assert!(!first.begin());
         assert!(second.begin() && working.begin());
 
         // None of the others has been idle for long enough.
         new.wait();
-        assert!(slots.enter(origin(1)).is_none());
+        assert!(slots.enter(address(1)).is_none());
         // The evicted one has no place to give back.
         drop(first);
-        assert!(slots.enter(origin(1)).is_none());
+        assert!(slots.enter(address(1)).is_none());
         drop(second);
-        assert!(slots.enter(origin(1)).is_some());
+        assert!(slots.enter(address(1)).is_some());
     }
 
     #[test]
     fn a_request_in_time_keeps_the_connection() {
         let slots = Slots::new(1, TIMEOUT, false);
-        let only = slots.enter(origin(1)).unwrap();
+        let only = slots.enter(address(1)).unwrap();
         only.wait();
         sleep(TIMEOUT);
         assert!(only.begin());
-        assert!(slots.enter(origin(1)).is_none());
+        assert!(slots.enter(address(1)).is_none());
         only.wait();
-        assert!(slots.enter(origin(1)).is_none());
+        assert!(slots.enter(address(1)).is_none());
     }
 
     #[test]
     fn guests_only_push_out_those_from_the_same_address() {
         let slots = Slots::new(1_000, TIMEOUT, true);
-        let quiet = slots.enter(origin(1)).unwrap();
-        let client = slots.enter(origin(2)).unwrap();
+        let quiet = slots.enter(address(1)).unwrap();
+        let client = slots.enter(address(2)).unwrap();
         assert!(client.leave_guests());
         let attackers: Vec<_> = (0..MAX_GUESTS * 3)
-            .map(|_| slots.enter(origin(2)).unwrap())
+            .map(|_| slots.enter(address(2)).unwrap())
             .collect();
         let open: Vec<_> = attackers.iter().map(super::Slot::begin).collect();
         let evicted = MAX_GUESTS * 2 + 1;
@@ -289,7 +298,7 @@ mod tests {
     #[test]
     fn half_of_the_places_are_not_for_guests() {
         let slots = Slots::new(4, TIMEOUT, true);
-        let guests = [1, 2, 3].map(|number| slots.enter(origin(number)).unwrap());
+        let guests = [1, 2, 3].map(|number| slots.enter(address(number)).unwrap());
         assert!(!guests[0].begin(), "the oldest of those with one each");
         assert!(guests[1].begin() && guests[2].begin());
     }

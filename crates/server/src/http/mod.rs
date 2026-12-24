@@ -49,6 +49,7 @@ use tokio::{
 
 use crate::{
     LOGIN_TIMEOUT, ServerLimits, Services,
+    admin::Client,
     basic::parse_login,
     commands::Refusal,
     connection::Held,
@@ -286,7 +287,7 @@ struct Session<'a> {
     guest: Mutex<Option<Guest<'a>>>,
     /// The login of the last request that was allowed. Another with the same is allowed without using up the attempts of
     /// its address, which someone else can do who guesses passwords there.
-    known: Mutex<Option<Fingerprint>>,
+    known: Mutex<Option<(Fingerprint, Arc<str>)>>,
     wrong_passwords: AtomicU32,
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
@@ -668,7 +669,14 @@ impl<'a> Session<'a> {
             return Err(failure);
         }
         if let Some(right) = route.right.filter(|right| !rights.has(*right)) {
-            return Err(right_needed(right).into());
+            let refusal = right_needed(right);
+            let user = self.known().as_ref().map(|(_, user)| Arc::clone(user));
+            let client = self.client(user);
+            self.services
+                .monitor
+                .audit
+                .refuse(client, route.path, refusal.code);
+            return Err(refusal.into());
         }
         Ok(route.action)
     }
@@ -720,17 +728,26 @@ impl<'a> Session<'a> {
             return Err(Refusal::new("NOAUTH", message).into());
         };
         let fingerprint = logins.fingerprint(&login);
-        let is_known = *self.known() == Some(fingerprint);
+        let known = self.known().as_ref().map(|(known, _)| *known);
+        let is_known = known == Some(fingerprint);
         // The user can be gone since then.
         if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
             return Ok(rights);
         }
         let rights = self.check_login(logins, &login).await?;
-        *self.known() = Some(fingerprint);
+        *self.known() = Some((fingerprint, login.user.as_str().into()));
         Ok(rights)
     }
 
-    fn known(&self) -> MutexGuard<'_, Option<Fingerprint>> {
+    /// Says for the record who this is.
+    fn client(&self, user: Option<Arc<str>>) -> Client {
+        Client {
+            user,
+            address: Some(self.slot.address()),
+        }
+    }
+
+    fn known(&self) -> MutexGuard<'_, Option<(Fingerprint, Arc<str>)>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -762,6 +779,11 @@ impl<'a> Session<'a> {
                         "too many passwords from this address wait to be checked; try again later",
                     ),
                 };
+                let client = self.client(logins.existing_user(login));
+                self.services
+                    .monitor
+                    .audit
+                    .refuse(client, "LOGIN", refusal.code);
                 let mut failure = Failure::from(refusal);
                 let wrong = self.wrong_passwords.fetch_add(1, Ordering::Relaxed) + 1;
                 failure.is_last |= wrong >= MAX_WRONG_PASSWORDS;

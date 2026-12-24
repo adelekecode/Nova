@@ -14,7 +14,9 @@ use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
 use crate::{
-    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION, backups,
+    Certificate, GIT_SHA, PROFILE, RUSTC_VERSION, ServerLimits, SharedEngine, VERSION,
+    admin::Audit,
+    backups,
     commands::one_line,
     logins::Logins,
     pressure::Pressure,
@@ -41,6 +43,8 @@ pub struct Monitor {
     /// What the server listens on. Nothing until it does.
     addresses: OnceLock<ShownAddresses>,
     pub(crate) metrics: ServerMetrics,
+    /// What was done with administrative commands.
+    pub(crate) audit: Arc<Audit>,
     /// How short memory is.
     pub(crate) pressure: Pressure,
 }
@@ -133,6 +137,7 @@ impl Default for Monitor {
             reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
+            audit: Arc::default(),
             pressure: Pressure::default(),
         }
     }
@@ -146,6 +151,9 @@ impl Monitor {
         logins: Option<Arc<Logins>>,
         replication: Option<&Arc<Hub>>,
     ) {
+        if let Some(hub) = replication {
+            hub.record_in(&self.audit);
+        }
         *self.lock_serving() = Some(Arc::new(Serving {
             engine: SharedEngine::downgrade(engine),
             limits,
