@@ -192,10 +192,10 @@ fn loops(criterion: &mut Criterion) {
         bencher.iter(|| is_strictly_ascending(black_box(&timestamps)));
     });
     group.bench_function("by_8", |bencher| {
-        bencher.iter(|| ascending_by::<8>(black_box(&timestamps)))
+        bencher.iter(|| ascending_by::<8>(black_box(&timestamps)));
     });
     group.bench_function("by_32", |bencher| {
-        bencher.iter(|| ascending_by::<32>(black_box(&timestamps)))
+        bencher.iter(|| ascending_by::<32>(black_box(&timestamps)));
     });
     group.finish();
     let mut group = criterion.benchmark_group("loops/bounds");
@@ -203,7 +203,7 @@ fn loops(criterion: &mut Criterion) {
     for (name, shape) in [Shape::ALL[2], Shape::ALL[3]] {
         let values: Vec<f64> = shape.points(count).map(|point| point.value).collect();
         group.bench_function(name, |bencher| {
-            bencher.iter(|| Bounds::of(black_box(&values)))
+            bencher.iter(|| Bounds::of(black_box(&values)));
         });
     }
     group.finish();
