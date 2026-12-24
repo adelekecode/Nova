@@ -2,6 +2,7 @@
 
 ```text
 problem: writes can be missing from nova-00000000000000000003.wal, because a part that was synchronized is damaged. Its 1520 intact writes with 98000 points are in the database, and its files are kept with 4407296 bytes; see docs/guides/problems/damaged-log.md
+problem: the writes in nova-00000000000000000002.wal are lost, because it is missing; see docs/guides/problems/damaged-log.md
 ```
 
 At the start, Nova found a log that was damaged in a part that was already on the disk, a log whose start is damaged so

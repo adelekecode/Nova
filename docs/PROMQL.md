@@ -53,6 +53,8 @@ curl --get http://127.0.0.1:7424/prometheus/api/v1/query --data-urlencode 'query
 
 - **`start` and `end` have no effect on lists.** They show everything that is stored, also what has no points in this time.
 - **Labels that only [`TS.CREATE`](REDIS.md) stored** can't be used in PromQL, and aren't in lists.
+- **The name of a [rollup](COMMANDS.md#rollups), such as `cpu:1m`, only works in `QUERY`.** In PromQL, nothing is found for
+  it. Use the series of its functions, such as `cpu:1m:max`, whose newest period is missing for a few minutes.
 - The answer has no notes such as that a name doesn't look like a counter.
 - An [error](#errors) never comes with a part of the result.
 - **Points that can't be read are left out, and `warnings` names them**, as Grafana shows: the series, and the time in
@@ -71,13 +73,13 @@ The text starts with the [code](COMMANDS.md) that other clients get, if there is
 | Status | `errorType` | Meaning |
 | --- | --- | --- |
 | 400 | `bad_data` | The query or another parameter is wrong, or something in it isn't supported |
-| 401, 403, 429 | `bad_data` | As [for all requests](HTTP.md#errors) |
+| 401, 403, 405, 408, 413, 429 | `bad_data` | As [for all requests](HTTP.md#errors) |
 | 404 | `not_found` | Nova doesn't answer this |
 | 422 | `execution` | A [limit](#limits) doesn't allow it, or it isn't clear which series belong together |
 | 500 | `internal` | The server has a problem, such as a damaged file |
 | 503 | `timeout`, `unavailable` | The time was over, or the server is busy |
 
-The metric `nova_promql_unsupported` counts which functions were asked for and are missing.
+The metric `nova_promql_unsupported_total` counts what was asked for and is missing, by name.
 
 ## What is supported
 
@@ -159,7 +161,7 @@ Texts in quotes have to be UTF-8. Prometheus also accepts `"\xff"`, which is a s
 
 | What | Limit |
 | --- | --- |
-| Text of a query | 256 KiB |
+| Text of a query | 256 KiB, or about 16 KiB in an address |
 | Nesting of brackets, functions, signs, and `^` | 64 levels |
 | Functions, operators, selectors, conditions, and labels in a query | 1,000 |
 | Patterns in a query | 100 |

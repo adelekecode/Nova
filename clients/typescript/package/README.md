@@ -94,9 +94,12 @@ await nova.write("temperature", { room: "kitchen" }, 21.5, timestamp);  // With 
 await nova.writeMany([{ metric: "temperature", labels: { room: "kitchen" }, value: 21.5, timestamp }]);
 ```
 
-**`await` means stored.** Nova has then confirmed it. With the usual [setting](../../../docs/OPERATIONS.md#durability) of the
-server, it is on the disk. That takes some milliseconds, so don't wait for one after the other if you have many: `write` sends
-together what you ask for at the same time, and `writeMany` takes thousands at once.
+**`await` means stored.** Nova has then confirmed it, and it stays if Nova crashes. If the machine loses power, the numbers of
+the last second can be lost, as with Redis. With [`durability = "group"`](../../../docs/OPERATIONS.md#durability) on the server,
+they aren't: a number is then confirmed once it is on the disk, which takes some milliseconds.
+
+Don't wait for one after the other if you have many: `write` sends together what you ask for at the same time, and `writeMany`
+takes thousands at once.
 
 In a web server, visitors shouldn't have to wait for this. Leave out `await`, but always look at errors:
 

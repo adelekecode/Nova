@@ -85,8 +85,9 @@ not stored 1
 ## When a point is stored
 
 **A point is stored once `flush()` or `close()` has returned.** Nova has then confirmed every point that was written
-before. The end of a `with` block calls `close()`. With the usual [setting](../../../docs/OPERATIONS.md#durability) of the
-server, a confirmed point is on the disk.
+before. The end of a `with` block calls `close()`. A confirmed point stays if Nova crashes. If the machine loses power, the
+points of the last second can be lost, as with Redis. With [`durability = "group"`](../../../docs/OPERATIONS.md#durability)
+on the server, they aren't: a point is then confirmed once it is on the disk.
 
 After `write()` alone, a point is only in the memory of your program:
 

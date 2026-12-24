@@ -64,7 +64,8 @@ memory_bytes: 0 of 1073741824
 ## 4. Change something later
 
 Change the file, check it, and restart the server: Ctrl-C or `SIGTERM`, and then the same command again. Nova reads its
-settings only when it starts. Confirmed points are kept, and `nova-cli` and most clients connect again by themselves.
+settings only when it starts. Only [passwords, users, and certificates](../OPERATIONS.md#changes-without-a-restart) can
+change while it runs. Confirmed points are kept, and `nova-cli` and most clients connect again by themselves.
 
 ## One setting in three places
 

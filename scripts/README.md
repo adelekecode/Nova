@@ -13,7 +13,8 @@ Small helpers for development. They fail clearly, document what they need, and c
 ## Versions
 
 `python3 scripts/check_versions.py` checks that Nova and its packages for Python and Node.js have the same version,
-because they are released together. It runs in CI and only needs Python 3.11 or newer.
+because they are released together. It also checks that the READMEs name the versions of Rust and of the Redis clients that
+are tested, and that this page has every script. It runs in CI and only needs Python 3.11 or newer.
 
 ## Answers that stay the same
 
@@ -103,6 +104,24 @@ python3 scripts/compare_prometheus.py --prometheus target/prometheus --nova targ
 
 `get_prometheus.sh` downloads the right version for Linux on x86-64, and checks it. For other systems, unpack
 [its release](https://github.com/prometheus/prometheus/releases) yourself. The comparison only needs Python 3.10 or newer.
+
+## nova-cli in a terminal
+
+`python3 scripts/cli_terminal.py target/debug` uses `nova-cli` in a terminal as a person would, and checks that it leaves
+the terminal as it found it, however it ends. CI runs it for every change. It needs Linux or macOS.
+
+## Grafana
+
+`grafana_check.py` asks a running Grafana for every query of every panel in the
+[dashboards](../deploy/grafana/README.md), and fails if one shows nothing. Start `deploy/grafana/compose.yaml` first. CI runs
+it when these files change.
+
+## Networks that fail
+
+`sudo python3 scripts/partition.py target/release/nova-server` runs three voters of [automatic
+failover](../docs/COMMANDS.md#automatic-failover), and cuts and restores the links between them while clients write. It fails
+if two servers confirm writes at the same time, or if a confirmed write disappears. It needs Linux and root, and runs each
+week. `--trial` tries the script on any system, and cuts nothing.
 
 ## Profiling
 
