@@ -51,9 +51,12 @@ Asking again is always safe. So is writing again, if every point has a [`time`](
 | `SCAN_LIMIT`, `RESULT_LIMIT` | 422 | A question needs to read too many points, or its answer would have too many |
 | `DEADLINE_EXCEEDED` | 422 | A question took too long |
 | `TOO_MANY_REQUESTS` | 429 | More [requests per second](limits#requests) than allowed |
+| `INTERNAL` | 500 | Something is broken on our side, and our log says what. Send the same again a little later |
 | `DATABASE_UNAVAILABLE` | 503 | The database isn't running or didn't answer. The text says which. If it isn't running, the request did nothing: send it again later |
-| `MEMORY_LIMIT` | 503 | The memory is full, or a question needs too much of it |
+| `MEMORY_LIMIT` | 422 | A question needs too much memory. Ask about a shorter time or fewer series, or for one value `every` hour instead of every minute |
+| `MEMORY_LIMIT` | 503 | There is no room in the memory at the moment, for points or for an answer. Send the same again a little later |
 | `DISK_FULL` | 503 | The disk of our server is almost full. This goes away without you |
+| `IO` | 503 | The database couldn't use its files on our server. Send the same again a little later |
 | `DATABASE_FULL` | 507 | All [disk space](limits#space) is used |
 
 A [command](run-commands) can also have the codes of Nova itself, such as `UNKNOWN_COMMAND`. [All commands](commands#formats-and-limits) lists them. New codes can be added, so treat one that you don't know by its status.

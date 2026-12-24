@@ -55,7 +55,7 @@ async fn store_sizes(instances: &Instances) -> anyhow::Result<()> {
     let sizes = running
         .filter(|(id, _)| *id != SYSTEM)
         .map(|(id, instance)| async move {
-            let (disk, memory) = tokio::join!(instance.disk_bytes(), instance.memory_bytes());
+            let (disk, memory) = tokio::join!(instance.disk_bytes(), instance.memory_bytes(id));
             (id, disk, memory.unwrap_or(0))
         });
     let mut points = Vec::new();

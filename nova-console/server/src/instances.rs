@@ -31,6 +31,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
+    error::is_not_let_in,
     limits::{Limits, Plan, RateLimit},
     live::Live,
     reports::Reports,
@@ -733,8 +734,16 @@ impl Instance {
         bytes
     }
 
-    pub async fn memory_bytes(&self) -> Option<u64> {
-        let info = self.client.info().await.ok()?;
+    /// Asked every minute, so this is also how a database is found that doesn't let the console in any more.
+    pub async fn memory_bytes(&self, id: Uuid) -> Option<u64> {
+        let info = match self.client.info().await {
+            Ok(info) => info,
+            Err(nova_client::Error::Refused { code, message }) if is_not_let_in(&code) => {
+                error!(database = %id, code, message, "a database doesn't let the console in, so nobody reaches it");
+                return None;
+            }
+            Err(_) => return None,
+        };
         let fact = info.iter().find(|(name, _)| name == "memory_bytes");
         fact?.1.parse().ok()
     }
@@ -748,6 +757,13 @@ impl Instance {
 
 fn lost(error: io::Error) -> nova_client::Error {
     nova_client::Error::Lost(Arc::new(error))
+}
+
+fn refused(code: &str, message: &str) -> nova_client::Error {
+    nova_client::Error::Refused {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    }
 }
 
 /// Logs in, sends one line, and returns the answer to it.
@@ -766,6 +782,12 @@ async fn exchange(
         (Err(error), Ok(())) => return Err(error),
     };
     nova_protocol::read_first_line(&mut login);
+    if let Some(error) = login.strip_prefix("ERR ") {
+        let (code, message) = error.split_once(' ').unwrap_or((error, ""));
+        if is_not_let_in(code) {
+            return Err(refused(code, message));
+        }
+    }
     if login != "OK" {
         // Nothing is wrong with the command, so whoever sent it isn't told this as the answer to it.
         warn!(answer = login, "a database refused the console");
@@ -778,10 +800,7 @@ async fn exchange(
     match answer.strip_prefix("ERR ") {
         Some(error) => {
             let (code, message) = error.split_once(' ').unwrap_or((error, ""));
-            Err(nova_client::Error::Refused {
-                code: code.to_owned(),
-                message: message.to_owned(),
-            })
+            Err(refused(code, message))
         }
         None => Ok(answer),
     }
@@ -795,10 +814,8 @@ async fn next_answer<R: AsyncRead + Unpin>(
     answers.read_until(b'\n', &mut line).await.map_err(lost)?;
     if line.pop_if(|last| *last == b'\n').is_none() {
         if answers.get_ref().limit() == 0 {
-            return Err(nova_client::Error::Refused {
-                code: "RESULT_LIMIT".to_owned(),
-                message: "the answer is too long. Ask for less, for example with LIMIT".to_owned(),
-            });
+            let message = "the answer is too long. Ask for less, for example with LIMIT";
+            return Err(refused("RESULT_LIMIT", message));
         }
         return Err(lost(io::ErrorKind::UnexpectedEof.into()));
     }
@@ -1005,6 +1022,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use uuid::Uuid;
 
+    use crate::error::ApiError;
+
     use super::{
         Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, SAID_AGAIN, State, Trouble, Why, error_in,
         exchange, is_logged, pause,
@@ -1130,19 +1149,24 @@ mod tests {
         assert_eq!((&*code, &*message), ("SCAN_LIMIT", "too much"));
     }
 
-    /// Otherwise a full server looks like one that is gone, and a wrong password like a mistake in the command.
+    /// Otherwise what is wrong with the console looks like a mistake in the command.
     #[tokio::test]
     async fn a_refused_login_is_no_answer_to_the_command() {
         for (answers, reason) in [
             (nova_protocol::NO_PLACE, "TOO_MANY_CONNECTIONS"),
-            ("ERR WRONGPASS no\nERR NOAUTH log in\n", "WRONGPASS"),
-            ("ERR WRONGPASS no\n", "WRONGPASS"),
             // Something else than Nova.
             ("HTTP/1.1 400 Bad Request\nOK\n", "HTTP/1.1"),
         ] {
             let error = ask(answers).await.unwrap_err();
             assert!(matches!(error, Error::Lost(_)), "{error:?}");
             assert!(format!("{error:?}").contains(reason), "{error:?}");
+        }
+        for answers in [
+            "ERR WRONGPASS no\nERR NOAUTH log in\n",
+            "ERR WRONGPASS no\n",
+        ] {
+            let error = ApiError::from(ask(answers).await.unwrap_err());
+            assert_eq!((error.status.as_u16(), &*error.code), (500, "INTERNAL"));
         }
     }
 
