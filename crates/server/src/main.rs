@@ -163,7 +163,7 @@ enum Command {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "UPPER")]
 enum LostFile {
-    /// Limits set with RETENTION SET.
+    /// Limits set with RETENTION SET, and rollups.
     Rules,
     /// Limits and labels of series created by Redis clients.
     Descriptions,
