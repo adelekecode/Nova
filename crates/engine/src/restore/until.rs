@@ -250,23 +250,36 @@ fn lock_old(old: &Path) -> Result<Option<File>, EngineError> {
     let this = nova_storage::needs::Version::this();
     nova_storage::needs::check(old, this).map_err(EngineError::NeedsNewerVersion)?;
     let path = old.join(crate::LOCK_FILE_NAME);
-    let opened = match OpenOptions::new().read(true).open(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path),
-        opened => opened,
-    };
-    let file = match opened {
+    let file = match OpenOptions::new().read(true).open(&path) {
         Ok(file) => file,
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied
-            ) =>
-        {
-            return Ok(None);
+        // Only a directory without a lock file, where none can be created, is read without a lock.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let created = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path);
+            match created {
+                Ok(file) => file,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(WalError::from(error).into()),
+            }
+        }
+        // A server of another user may run there.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            return refuse(format!(
+                "{} can't be read by this user, so it can't be locked, and a server may run there. Run the restore as \
+                 {}, who can read it",
+                path.display(),
+                owner(&path)
+            ));
         }
         Err(error) => return Err(WalError::from(error).into()),
     };
@@ -275,6 +288,32 @@ fn lock_old(old: &Path) -> Result<Option<File>, EngineError> {
         Err(TryLockError::WouldBlock) => Err(EngineError::DataDirectoryLocked(old.to_path_buf())),
         Err(TryLockError::Error(error)) => Err(WalError::from(error).into()),
     }
+}
+
+/// Names the owner of a file where users have numbers.
+#[cfg(not(unix))]
+fn owner(_path: &Path) -> String {
+    "its owner".to_owned()
+}
+
+/// Names the user who owns a file: by name where `/etc/passwd` has it, as on Linux, and otherwise by number.
+#[cfg(unix)]
+fn owner(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(uid) = std::fs::metadata(path).map(|metadata| metadata.uid()) else {
+        return "its owner".to_owned();
+    };
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let name = passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        (fields.nth(1)?.parse() == Ok(uid)).then(|| name.to_owned())
+    });
+    name.map_or_else(
+        || format!("the user with ID {uid}"),
+        |name| format!("{name} (ID {uid})"),
+    )
 }
 
 /// Refuses a moment before the backup or in the future.
@@ -840,6 +879,25 @@ mod tests {
             names.sort();
             names
         };
+        // A lock file that this user can't read: a server of another user may run there.
+        let lock = old.path().join(crate::LOCK_FILE_NAME);
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+        let logs = RestoreLogs {
+            directory: old.path().to_owned(),
+            until: Until::End,
+        };
+        let refused = places.path().join("refused");
+        let error =
+            restore_with_logs(&backup, &refused, RestoreOptions::default(), &logs).unwrap_err();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(error.code(), "RESTORE_REFUSED", "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(crate::LOCK_FILE_NAME) && message.contains("ID "),
+            "{message}"
+        );
+        assert!(!refused.exists());
+
         for (directory, is_unlocked) in [(old.path().to_owned(), false), (copy, true)] {
             set_mode(&directory, 0o555);
             let before = listed(&directory);

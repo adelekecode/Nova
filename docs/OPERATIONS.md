@@ -720,7 +720,9 @@ Someone deleted `cpu.usage` on 14 December at about 14:00, and the nightly backu
    too. Take a moment a little before it, here 13:59:11.
 
 2. **Stop the server.** The restore reads the old data directory and takes its lock, so it refuses while the server runs
-   there. It never changes anything in it.
+   there. It never changes anything in it. A copy that can't be written, such as a mounted snapshot, is read without a
+   lock if it has no lock file. If the lock file is there but this user can't read it, the restore refuses and names
+   the user who can.
 
 3. **Restore the backup and the logs after it, up to that moment,** into a new directory, with the settings of the
    server:
