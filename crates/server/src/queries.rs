@@ -4,6 +4,7 @@
 //! of both, and leaves processor time for writes. Others wait their turn.
 
 use std::{
+    borrow::Cow,
     fmt::{self, Write},
     mem,
     num::NonZeroUsize,
@@ -106,6 +107,8 @@ pub struct Queries {
     incomplete: IncompleteAnswers,
     /// Answers that wait for clients, of which those of queries are a part.
     unsent: Arc<Unsent>,
+    /// Those of the user who asks, if it logged in.
+    user: Option<Arc<Unsent>>,
     /// How long a finished query waits for room for its answer.
     wait: Duration,
     /// How many can run at once while memory isn't short.
@@ -193,6 +196,7 @@ impl Queries {
             monitor,
             incomplete: IncompleteAnswers::default(),
             unsent: Arc::default(),
+            user: None,
             wait: Duration::from_secs(60),
             concurrency: permits,
             withheld: Arc::default(),
@@ -253,6 +257,17 @@ impl Queries {
             unsent,
             wait,
             ..self
+        }
+    }
+
+    /// Returns the same queue, whose answers also count for a user, if there is one.
+    pub fn for_user(&self, user: Option<&Arc<Unsent>>) -> Cow<'_, Self> {
+        match user {
+            None => Cow::Borrowed(self),
+            Some(user) => Cow::Owned(Self {
+                user: Some(Arc::clone(user)),
+                ..self.clone()
+            }),
         }
     }
 
@@ -488,7 +503,8 @@ impl Queries {
             return Err(Refusal::new("MEMORY_LIMIT", STOPPED));
         }
         let answer = answer?;
-        let room = self.unsent.hold(answer.answer_bytes(), self.wait).await;
+        let (user, bytes) = (self.user.as_ref(), answer.answer_bytes());
+        let room = self.unsent.hold_for(user, bytes, self.wait).await;
         drop(permit);
         let Some(room) = room else {
             return Err(Refusal::new("MEMORY_LIMIT", NO_ROOM));

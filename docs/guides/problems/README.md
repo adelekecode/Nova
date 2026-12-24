@@ -19,6 +19,7 @@ curl -s http://127.0.0.1:7423/status
 | [Segments can't be merged or cleaned](merge-failed.md) | If a file is damaged | Make a copy, then look with `nova-server repair` |
 | [Rollups can't be calculated](rollup-failed.md) | No | Read the reason, which mostly is the disk or a limit on series |
 | [Writes can be missing from a damaged log](damaged-log.md) | **Some may be lost** | Find out what is missing, then delete the kept files |
+| [Blocks of segments are damaged](damaged-blocks.md) | **Yes**, their points | Make a copy, then repair |
 | [Segments can't be read](segments-missing.md) | **Yes**, if a file is damaged or gone | Find the reason in the log, and bring the file back |
 | **The disk** | | |
 | [Writes are refused, because the disk is almost full](disk-full.md) | No | Make room |
@@ -30,6 +31,8 @@ curl -s http://127.0.0.1:7423/status
 | [The last backup failed](backup-failed.md) | No | Read the reason, which mostly is space |
 | [Points can't be read anymore after a stop](segments-unusable.md) | **Yes** | **Don't stop the server.** Restore the newest backup |
 | [The newest backup has damaged blocks or lacks segments](backup-damaged.md) | **Yes** | Keep older backups |
+| **Replication** | | |
+| [A replica doesn't follow its primary](replica-not-following.md) | Not on the primary | Read the reason, which mostly is the network or space |
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
 | [There are nearly too many series](many-series.md) | No | Find out where the series come from |

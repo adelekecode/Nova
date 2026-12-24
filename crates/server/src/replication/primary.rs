@@ -94,6 +94,7 @@ pub async fn serve_replica(
                         }
                     }
                     Some(Message::TakeOver) if handed_over.is_none() => {
+                        hub.note_step(|| format!("primary: TAKEOVER from {name}"));
                         let Some(last) = begin_handover(&hub).await? else {
                             let text = "this server isn't the primary anymore, or hands over to another replica";
                             return refuse(&mut writer, Refusal::NotPrimary, text).await;
@@ -106,6 +107,7 @@ pub async fn serve_replica(
                             cursor.position
                         );
                         send(&mut writer, &Message::Last(last)).await?;
+                        hub.note_step(|| format!("primary: LAST {last} sent, {confirmed} confirmed"));
                         handed_over = Some(last);
                         // It confirms no more writes, so the voters needn't wait for its lease to end, once the replica
                         // has everything.

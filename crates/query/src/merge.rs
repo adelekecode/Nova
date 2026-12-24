@@ -482,7 +482,7 @@ fn verify<C>(info: &ChunkInfo<C>, columns: &Columns) -> Result<(), &'static str>
     {
         return Err("chunk covers a different time span than its description");
     }
-    if !timestamps.is_sorted_by(|a, b| a < b) {
+    if !nova_types::is_strictly_ascending(timestamps) {
         return Err("chunk timestamps are not strictly ascending");
     }
     Ok(())

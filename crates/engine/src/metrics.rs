@@ -113,6 +113,9 @@ pub struct EngineStatus {
     pub gaps: usize,
     /// How many points those can have at most.
     pub missing_points: u64,
+    /// Blocks of segments in use that can't be read, with or without a note, and how many points they can have at most.
+    /// `nova-server repair` takes them out of the segment, which ends this, while their notes stay.
+    pub damaged_blocks: (usize, u64),
     /// Size of the segments on disk.
     pub disk_bytes: u64,
     /// Deletions whose points may still be in some file. Reads don't show those points.

@@ -217,6 +217,21 @@ impl GapBook {
         (gaps.count(), points)
     }
 
+    /// Returns how many blocks of these segments can't be read, and how many points they can have at most. Segments
+    /// that can't be opened at all aren't counted.
+    pub fn damaged_blocks(&self, segments: &[u64]) -> (usize, u64) {
+        let state = self.lock();
+        let blocks = state
+            .notes
+            .iter()
+            .chain(state.suspects.iter().map(|suspect| &suspect.gap))
+            .filter(|gap| gap.block.is_some() && gap.fault != GapFault::Unusable)
+            .filter(|gap| segments.contains(&gap.segment));
+        blocks.fold((0, 0), |(count, points), gap| {
+            (count + 1, points.saturating_add(gap.points))
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }

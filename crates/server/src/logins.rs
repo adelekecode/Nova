@@ -9,7 +9,7 @@ use std::{
     net::{IpAddr, Ipv6Addr},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -24,8 +24,9 @@ use tokio::{
 use tracing::warn;
 
 use crate::{
+    connection::Unsent,
     password::random_bytes,
-    users::{PasswordHash, Rights, UserChanges, Users, hash},
+    users::{PasswordHash, Rights, UserChanges, UserLimits, Users, hash},
 };
 
 /// How many wrong passwords an address can try before it has to wait for each.
@@ -85,6 +86,10 @@ pub struct Logins {
     rights: RwLock<HashMap<Digest, Rights>>,
     /// The same users, to tell what a change of them changes.
     current: Mutex<Current>,
+    /// The user of each password.
+    accounts: RwLock<HashMap<Digest, Arc<Account>>>,
+    /// Each user, also after the file was read again, so that what its connections hold stays counted.
+    by_name: Mutex<HashMap<String, Arc<Account>>>,
     /// How many there are. Some have two passwords.
     users: AtomicUsize,
     /// Says that these are others now.
@@ -243,6 +248,8 @@ impl Logins {
             key: random_bytes()?,
             rights: RwLock::default(),
             current: Mutex::default(),
+            accounts: RwLock::default(),
+            by_name: Mutex::default(),
             users: AtomicUsize::new(0),
             changes: watch::Sender::default(),
             state: Mutex::default(),
@@ -265,6 +272,25 @@ impl Logins {
             .map(|(user, hash, rights)| (digest(&self.key, user, hash), rights))
             .collect();
         *self.rights.write().unwrap_or_else(PoisonError::into_inner) = rights;
+        let mut by_name = self.by_name.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::take(&mut *by_name);
+        for (name, limits) in users.limits() {
+            let account = old
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(Account::new(name)));
+            account.set_limits(limits);
+            by_name.insert(name.to_owned(), account);
+        }
+        let accounts = users.passwords().filter_map(|(user, hash, _)| {
+            let account = by_name.get(user)?;
+            Some((digest(&self.key, user, hash), Arc::clone(account)))
+        });
+        *self
+            .accounts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = accounts.collect();
+        drop(by_name);
         self.users.store(users.len(), Ordering::Relaxed);
         // A password that was wrong can be right now.
         let mut state = self.lock();
@@ -302,6 +328,20 @@ impl Logins {
 
     pub fn users(&self) -> usize {
         self.users.load(Ordering::Relaxed)
+    }
+
+    /// Returns the user who logged in with a password, unless that isn't possible anymore.
+    pub fn account(&self, Fingerprint(digest): Fingerprint) -> Option<Arc<Account>> {
+        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        accounts.get(&digest).cloned()
+    }
+
+    /// Returns every user, in the order of their names.
+    pub fn accounts(&self) -> Vec<Arc<Account>> {
+        let by_name = self.by_name.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut accounts: Vec<_> = by_name.values().cloned().collect();
+        accounts.sort_by(|one, other| one.name.cmp(&other.name));
+        accounts
     }
 
     /// Tells when [`Self::rights`] could have another answer.
@@ -397,6 +437,110 @@ impl Logins {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What the connections of one user hold together, and its limits for that.
+#[derive(Debug)]
+pub struct Account {
+    name: String,
+    /// What the answers of its connections take that wait for their clients, and its `max_waiting_bytes`. Counted
+    /// also without a limit, so that one can be set while connections are there.
+    waiting: Arc<Unsent>,
+    /// Zero if there is no limit.
+    max_connections: AtomicUsize,
+    connections: AtomicUsize,
+    /// How many logins were refused because of `max_connections`.
+    refused: AtomicU64,
+    /// Zero if there is no limit.
+    max_waiting_bytes: AtomicUsize,
+}
+
+impl Account {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            waiting: Arc::new(Unsent::new(usize::MAX)),
+            max_connections: AtomicUsize::new(0),
+            connections: AtomicUsize::new(0),
+            refused: AtomicU64::new(0),
+            max_waiting_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn set_limits(&self, limits: UserLimits) {
+        let max = limits.max_connections.unwrap_or(0);
+        self.max_connections.store(max, Ordering::Relaxed);
+        let max = limits.max_waiting_bytes.unwrap_or(0);
+        self.max_waiting_bytes.store(max, Ordering::Relaxed);
+        self.waiting
+            .set_limit(limits.max_waiting_bytes.unwrap_or(usize::MAX));
+    }
+
+    /// What the answers of the user's connections take that wait for their clients.
+    pub const fn waiting(&self) -> &Arc<Unsent> {
+        &self.waiting
+    }
+
+    pub fn max_waiting_bytes(&self) -> Option<usize> {
+        Some(self.max_waiting_bytes.load(Ordering::Relaxed)).filter(|&max| max > 0)
+    }
+
+    /// Whether the user has a limit of its own.
+    pub fn is_limited(&self) -> bool {
+        self.max_connections().is_some() || self.max_waiting_bytes().is_some()
+    }
+
+    pub fn max_connections(&self) -> Option<usize> {
+        Some(self.max_connections.load(Ordering::Relaxed)).filter(|&max| max > 0)
+    }
+
+    /// How many connections are logged in as the user.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
+    }
+
+    /// How many logins were refused since the start because the user had as many connections as it may.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Counts one more connection of the user, unless it has as many as it may. Then the refusal is counted, and the
+    /// limit returned. A lower limit doesn't end connections that are there, as in Redis.
+    pub fn take_seat(self: &Arc<Self>) -> Result<Seat, usize> {
+        let max = self.max_connections();
+        let added = self
+            .connections
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                max.is_none_or(|max| count < max).then_some(count + 1)
+            });
+        match (added, max) {
+            (Ok(_), _) | (Err(_), None) => Ok(Seat(Arc::clone(self))),
+            (Err(_), Some(max)) => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                Err(max)
+            }
+        }
+    }
+}
+
+/// One connection that is logged in as a user. It counts until it is dropped.
+#[derive(Debug)]
+pub struct Seat(Arc<Account>);
+
+impl Seat {
+    pub const fn account(&self) -> &Arc<Account> {
+        &self.0
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -640,5 +784,52 @@ mod tests {
         assert_eq!(attempts.count(now), None);
         assert_eq!(attempts.count(now + LOG_PERIOD / 2), None);
         assert_eq!(attempts.count(now + LOG_PERIOD), Some(3));
+    }
+
+    #[test]
+    fn seats_are_counted_by_user_also_after_the_file_is_read_again() {
+        let password = Password::new(RIGHT.to_owned()).unwrap();
+        let read = |limit: &str| {
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("users.toml");
+            let user = crate::users::describe_user("team", &[Right::Read], &password).unwrap();
+            std::fs::write(&file, format!("{user}{limit}")).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let logins = Logins::new(&read("max_connections = 1\n")).unwrap();
+        let login = Login::parse(["team", RIGHT]).unwrap();
+        let account = logins.account(logins.fingerprint(&login)).unwrap();
+        assert_eq!(account.max_connections(), Some(1));
+        let seat = account.take_seat().unwrap();
+        assert_eq!(account.take_seat().unwrap_err(), 1);
+        assert_eq!((account.connections(), account.refused()), (1, 1));
+
+        // A higher limit lets one more in, and the seat there stays counted.
+        logins.replace(&read("max_connections = 2\n"));
+        let again = logins.account(logins.fingerprint(&login)).unwrap();
+        assert!(Arc::ptr_eq(&account, &again));
+        let other = again.take_seat().unwrap();
+        assert!(again.take_seat().is_err());
+        drop((seat, other));
+        assert_eq!(again.connections(), 0);
+
+        // Without a limit, nothing is refused, and what was refused stays counted.
+        logins.replace(&read(""));
+        let seats: Vec<_> = (0..5).map(|_| again.take_seat().unwrap()).collect();
+        assert_eq!(
+            (
+                again.connections(),
+                again.refused(),
+                again.max_connections()
+            ),
+            (5, 2, None)
+        );
+        drop(seats);
+        let names: Vec<_> = logins
+            .accounts()
+            .iter()
+            .map(|account| account.name().to_owned())
+            .collect();
+        assert_eq!(names, ["team"]);
     }
 }
