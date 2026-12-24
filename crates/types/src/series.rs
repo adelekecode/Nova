@@ -446,7 +446,8 @@ fn parse_code(characters: &mut std::str::Chars<'_>) -> Option<char> {
     let rest = characters.as_str().strip_prefix('{')?;
     let end = rest.find('}')?;
     let digits = &rest[..end];
-    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return None;
     }
     let character = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
@@ -464,7 +465,12 @@ impl fmt::Display for SeriesKey {
         }
         for (index, (name, value)) in self.labels.iter().enumerate() {
             let separator = if index == 0 { '{' } else { ',' };
-            write!(formatter, "{separator}{}=\"{}\"", label_name(name), escape(value))?;
+            write!(
+                formatter,
+                "{separator}{}=\"{}\"",
+                label_name(name),
+                escape(value)
+            )?;
         }
         formatter.write_str("}")
     }
@@ -568,7 +574,8 @@ pub fn escape(text: &str) -> Cow<'_, str> {
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
             character if needs(character) => {
-                write!(escaped, "\\u{{{:x}}}", u32::from(character)).expect("writing to a string never fails");
+                write!(escaped, "\\u{{{:x}}}", u32::from(character))
+                    .expect("writing to a string never fails");
             }
             character => escaped.push(character),
         }
@@ -765,7 +772,12 @@ impl fmt::Display for Selector {
                     continue;
                 }
             };
-            write!(formatter, "{}{operator}\"{}\"", label_name(name), escape(value))?;
+            write!(
+                formatter,
+                "{}{operator}\"{}\"",
+                label_name(name),
+                escape(value)
+            )?;
         }
         formatter.write_str("}")
     }
@@ -848,8 +860,8 @@ fn parse_matcher(text: &str) -> Result<(LabelMatcher, &str), InvalidSelector> {
 mod tests {
     use super::{
         InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABELS, MAX_STORED_LABELS,
-        MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES,
-        Selector, SeriesKey, escape, label_name, parse_label_names, shortened, write_label_names,
+        MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES, Selector,
+        SeriesKey, escape, label_name, parse_label_names, shortened, write_label_names,
     };
     use crate::{InvalidMetricName, MetricName};
 
@@ -968,9 +980,12 @@ mod tests {
     fn a_client_writes_at_most_12288_bytes_of_names() {
         // 3 bytes of metric, 1 of name, 2 for the label, and the rest is the value.
         let key = |value_bytes: usize| -> SeriesKey {
-            format!(r#"cpu{{a="{}"}}"#, "é".repeat(value_bytes / 2) + &"x".repeat(value_bytes % 2))
-                .parse()
-                .unwrap()
+            format!(
+                r#"cpu{{a="{}"}}"#,
+                "é".repeat(value_bytes / 2) + &"x".repeat(value_bytes % 2)
+            )
+            .parse()
+            .unwrap()
         };
         let most = key(MAX_WRITTEN_SERIES_BYTES - 6);
         assert_eq!(most.stored_bytes(), 12_288);
@@ -989,7 +1004,10 @@ mod tests {
             "the series has 12,289 bytes of names and labels, and at most 12,288 are allowed"
         );
         // A selector or a key that a query names can be as long as a rollup makes it.
-        let rollup = format!("cpu:1m:count{{a=\"{}\"}}", "x".repeat(MAX_WRITTEN_SERIES_BYTES));
+        let rollup = format!(
+            "cpu:1m:count{{a=\"{}\"}}",
+            "x".repeat(MAX_WRITTEN_SERIES_BYTES)
+        );
         assert!(rollup.parse::<SeriesKey>().is_ok());
         assert!(rollup.parse::<Selector>().is_ok());
     }
@@ -1004,14 +1022,23 @@ mod tests {
 
     #[test]
     fn names_of_labels_in_a_list_can_have_any_text() {
-        let names = ["host", "service.name", "http route", "a,b", "say \"hi\"\n", "_x9"];
+        let names = [
+            "host",
+            "service.name",
+            "http route",
+            "a,b",
+            "say \"hi\"\n",
+            "_x9",
+        ];
         let written = write_label_names(names);
         assert_eq!(
             written,
             r#"host,service.name,"http route","a,b","say \"hi\"\n",_x9"#
         );
         assert_eq!(parse_label_names(&written).unwrap(), names);
-        let invalid = ["", "a,", ",a", "a,,b", "\"\"", "\"a\"b", "\"a", "9a", "a b", "a-b"];
+        let invalid = [
+            "", "a,", ",a", "a,,b", "\"\"", "\"a\"b", "\"a", "9a", "a b", "a-b",
+        ];
         for invalid in invalid {
             assert_eq!(parse_label_names(invalid), None, "{invalid}");
         }

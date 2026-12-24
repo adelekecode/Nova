@@ -3,7 +3,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 use nova_query::{Cancellation, Limits, Operation, Query, Selection, TimeRange};
 use nova_storage::{DescriptionFile, StoredDescription};
 use nova_types::{
-    LabelFilter, MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, Point, Retention, STORED_LABEL_BYTES, SeriesKey,
+    LabelFilter, MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, Point, Retention, STORED_LABEL_BYTES,
+    SeriesKey,
 };
 use proptest::{collection::vec, option, prelude::*, sample::Index, sample::select};
 use tempfile::tempdir;
@@ -434,10 +435,7 @@ fn series() -> impl Strategy<Value = SeriesKey> {
 }
 
 fn description() -> impl Strategy<Value = Description> {
-    let labels = vec(
-        (name(OLD_NAME_BYTES), name(OLD_VALUE_BYTES)),
-        0..4,
-    );
+    let labels = vec((name(OLD_NAME_BYTES), name(OLD_VALUE_BYTES)), 0..4);
     let millis = prop_oneof![Just(0), Just(u64::MAX), any::<u64>()];
     (option::of(millis), labels).prop_map(|(millis, labels)| Description {
         retention: millis.map(Retention::from_millis),

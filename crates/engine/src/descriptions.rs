@@ -19,8 +19,8 @@ use std::{
 
 use nova_storage::{DescriptionFile, StorageError, StoredDescription, read_descriptions};
 use nova_types::{
-    Counted, InvalidLabels, LabelFilter, MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, STORED_LABEL_BYTES,
-    MatchKind, MetricName, NameKind, RESERVED_LABEL, Retention, Selector, SeriesKey,
+    Counted, InvalidLabels, LabelFilter, MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, MatchKind,
+    MetricName, NameKind, RESERVED_LABEL, Retention, STORED_LABEL_BYTES, Selector, SeriesKey,
 };
 use tracing::warn;
 

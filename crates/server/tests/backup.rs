@@ -521,11 +521,18 @@ fn the_longest_names_survive_a_restart_and_a_backup() {
     let before = questions.clone().map(|question| client.send(&question));
     assert_eq!(before[0], format!("LIST 1 END {series}"));
     assert_eq!(before[1], "POINTS 1 1 2.5");
-    assert!(before[2].starts_with(r#"SERIES 1 m{"http route"="a\nb"#), "{}", before[2]);
+    assert!(
+        before[2].starts_with(r#"SERIES 1 m{"http route"="a\nb"#),
+        "{}",
+        before[2]
+    );
 
     server.kill();
     let (mut server, mut client) = places.serve(&places.data());
-    assert_eq!(questions.clone().map(|question| client.send(&question)), before);
+    assert_eq!(
+        questions.clone().map(|question| client.send(&question)),
+        before
+    );
     let answer = client.send("BACKUP START long");
     assert!(answer.starts_with("BACKUP long 1 "), "{answer}");
     server.kill();
