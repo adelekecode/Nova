@@ -28,6 +28,11 @@ prepared_segments=${PREPARED_SEGMENTS:-64}
 prepared_points=${PREPARED_POINTS:-10000000}
 prepare_seconds=${PREPARE_SECONDS:-1800}
 requests=${RATE:-500}
+# With a synchronization for every write, which a disk with 200 operations per second can take.
+always_requests=${ALWAYS_RATE:-100}
+# A client that reads the latest points of one series after another while the others write, in every run. It
+# waits for nothing but its answers, so more would take processors from the server.
+readers=${READERS:-1}
 # Not the default of nova-bench, whose values never change. Segments would then be almost empty.
 dataset=${DATASET:-iot}
 clients=${CLIENTS:-64}
@@ -91,7 +96,8 @@ mkdir -p "$output"
     echo "commit: $(git rev-parse HEAD)$([[ -z $(git status --porcelain) ]] || echo ", with changes")"
     echo "system: $(uname -srm)"
     echo "disk: ${bandwidth:-no limit on} bytes/s, ${operations:-no limit on} operations/s"
-    echo "load: $requests requests/s with $points points of $dataset from $clients clients for $seconds s"
+    echo "load: $requests requests/s with $points points of $dataset from $clients clients for $seconds s," \
+        "and $readers clients that read; $always_requests requests/s with durability always"
     echo "segments: $segment_points points"
     df "$directory"
 } | tee "$output/README.txt"
@@ -184,7 +190,8 @@ size_of() {
     du -sk "$1" | awk '{ print int($1 / 1024) }'
 }
 
-# Runs the load on a copy of the prepared database. Takes the name of the run, the server, and its options.
+# Runs the load on a copy of the prepared database. Takes the name of the run, the server, and its options. The
+# variable rate can set another number of requests per second.
 measure() {
     local name=$1 binary=$2
     shift 2
@@ -196,7 +203,7 @@ measure() {
 
     echo "== $name" | tee -a "$output/results.txt"
     target/release/nova-bench --address "$address" --clients "$clients" --batch-sizes "$points" \
-        --dataset "$dataset" --rate "$requests" --seconds "$seconds" --warmup-seconds 5 \
+        --dataset "$dataset" --rate "${rate:-$requests}" --readers "$readers" --seconds "$seconds" --warmup-seconds 5 \
         --json "$output/$name.json" --longest-waits "$output/$name.csv" | tee -a "$output/results.txt"
     curl --silent --fail "http://$status/metrics" >"$output/$name.metrics"
     grep -E '^nova_(checkpoint|merge)_((duration|wait)_seconds_(sum|count)|written_bytes)|^nova_memory_wait' \
@@ -224,20 +231,25 @@ summarize() {
 import json, pathlib, re, statistics, sys
 
 output = pathlib.Path(sys.argv[1])
-print(f"{'middle of all runs':20} {'p50 ms':>9} {'p99 ms':>9} {'p99.9 ms':>9} {'longest ms':>11} {'memory wait s':>14} {'checkpoint wait s':>18}")
-for server in ["b-checkpoints", "c-merges"]:
+print(f"{'middle of all runs':20} {'p50 ms':>9} {'p99 ms':>9} {'p99.9 ms':>9} {'longest ms':>11} {'reads p99 ms':>13} {'longest read ms':>16} {'memory wait s':>14} {'checkpoint wait s':>18}")
+for server in ["b-checkpoints", "c-merges", "b-always", "c-always"]:
     rows = []
     for path in sorted(output.glob(f"{server}-*.json")):
-        writes = json.loads(path.read_text())["results"][0]
+        result = json.loads(path.read_text())["results"][0]
+        reads = result.get("reads") or {"p99_ms": float("nan"), "max_ms": float("nan")}
         metrics = dict(re.findall(r"^(\w+) (\S+)$", path.with_suffix(".metrics").read_text(), re.M))
         moved = float(metrics["nova_checkpoint_wait_seconds_count"])
         rows.append([
-            *(writes[name] for name in ["p50_ms", "p99_ms", "p999_ms", "max_ms"]),
+            *(result[name] for name in ["p50_ms", "p99_ms", "p999_ms", "max_ms"]),
+            reads["p99_ms"],
+            reads["max_ms"],
             float(metrics["nova_memory_wait_seconds_total"]),
             float(metrics["nova_checkpoint_wait_seconds_sum"]) / max(moved, 1),
         ])
+    if not rows:
+        continue
     middle = [statistics.median(column) for column in zip(*rows)]
-    print("{:20} {:9.2f} {:9.2f} {:9.2f} {:11.1f} {:14.1f} {:18.2f}".format(server, *middle))
+    print("{:20} {:9.2f} {:9.2f} {:9.2f} {:11.1f} {:13.2f} {:16.1f} {:14.1f} {:18.2f}".format(server, *middle))
 PYTHON
 }
 
@@ -256,6 +268,12 @@ for ((repeat = 1; repeat <= repeats; repeat++)); do
     echo "largest merged file: $merged MiB" | tee -a "$output/results.txt"
     ((merged * 2 >= size)) || fail "run C didn't get to the largest merge; use longer runs"
 done
+# Once each, with every write synchronized before it is confirmed.
+rate=$always_requests measure b-always-1 "$without_merges" --max-segment-points "$segment_points" --durability always
+[[ $(count b-always-1 merge) == 0 ]] || fail "run B merged segments"
+rate=$always_requests measure c-always-1 target/release/nova-server --max-segment-points "$segment_points" \
+    --durability always
+echo "largest merged file: $(largest_merge c-always-1) MiB" | tee -a "$output/results.txt"
 
 summarize | tee -a "$output/results.txt"
 echo "Saved $output"

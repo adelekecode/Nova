@@ -211,7 +211,8 @@ It needs Python 3.9 or newer, and the program `prometheus` of version 3.17. Its 
 
 `slow_disk.sh` shows what merging large segments costs writes. It first prepares a database with many segments that are
 not merged yet. Then it puts the same load on two servers in turns, each with a copy of that database: one that only
-moves points to disk (B), and one that also merges (C).
+moves points to disk (B), and one that also merges (C). One more client reads the latest points meanwhile. At the end,
+each server runs once more with `--durability always`, where every write waits for a synchronization of its own.
 
 ```bash
 scripts/slow_disk.sh /mnt/data            # the disk as it is
@@ -238,10 +239,12 @@ If `nova-bench` warns that requests were never sent, the results only show that 
 | Variable | Default | |
 | --- | ---: | --- |
 | `RATE` | 500 | Requests per second |
+| `ALWAYS_RATE` | 100 | Requests per second in the runs with `--durability always` |
+| `READERS` | 1 | Clients that read the latest points, in every run. Each sends its next read as soon as it has an answer |
 | `DATASET` | iot | Data to write, as for `nova-bench`. Data that compresses well leaves little to merge |
 | `BATCH_SIZE` | 20 | Points in each request |
 | `CLIENTS` | 64 | Connections |
-| `SECONDS_PER_RUN` | 300 | There are six runs |
+| `SECONDS_PER_RUN` | 300 | There are eight runs |
 | `REPEATS` | 3 | How often each server is measured |
 | `SEGMENT_POINTS` | 100000 | Points after which a segment is moved to disk |
 | `PREPARED_SEGMENTS` | 64 | Segments of the prepared database, at least 8 |
