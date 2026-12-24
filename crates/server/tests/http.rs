@@ -1174,3 +1174,123 @@ async fn a_user_with_metrics_only_reaches_those() {
     let answer = client.get("/prometheus/api/v1/labels", &admin).await;
     assert!(answer.body.contains("secret"), "{answer:?}");
 }
+
+/// Starts a server with the user `team`, which may only use the metrics `team_*`, and `admin`. Returns the headers
+/// with which they log in.
+async fn start_with_team() -> (Server, String, String, TempDir) {
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    let entry = |name: &str, rights: &[Right]| {
+        let password = Password::new(format!("the-password-of-{name}")).unwrap();
+        describe_user(name, rights, &password).unwrap()
+    };
+    let text = entry("team", &[Right::Read, Right::Write])
+        + "metrics = [\"team_*\"]\n"
+        + &entry("admin", &[Right::Read, Right::Write, Right::Admin]);
+    std::fs::write(&file, text).unwrap();
+    let settings = Settings {
+        users: Some(Users::default().with_file(&file).unwrap()),
+        ..Settings::default()
+    };
+    let server = Server::start_with(settings).await;
+    let login = |name: &str| {
+        let pair = format!("{name}:the-password-of-{name}");
+        format!("Authorization: Basic {}\r\n", base64(&pair))
+    };
+    (server, login("team"), login("admin"), directory)
+}
+
+/// A name outside the metrics of a user is in no answer to it, nor in a header or an error, whatever it asks.
+#[tokio::test]
+async fn names_outside_a_users_metrics_are_in_no_answer() {
+    const HIDDEN: [&str; 2] = ["zq_unique_metric", "zq_unique_value"];
+    let (server, team, admin, _directory) = start_with_team().await;
+    let mut client = server.connect().await;
+    let written = "zq_unique_metric{a=\"b\",zq_unique_label=\"zq_unique_value\"} 1000 2\n\
+                   team_cpu{a=\"b\"} 1000 2\nother{a=\"zq_unique_value\"} 1000 2\n";
+    let answer = client.post("/v1/write", &admin, written).await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+
+    let posts = [
+        ("/v1/write", "team_cpu{a=\"b\"} 2000 3\n"),
+        ("/v1/write", "other_cpu 2000 3\n"),
+        ("/v1/write", "not a line"),
+        ("/v1/query", "team_cpu 0 9999"),
+        ("/v1/query", "team_missing 0 9999"),
+        ("/v1/query", "other_cpu 0 9999"),
+        ("/v1/query", "nonsense"),
+        ("/prometheus/api/v1/query", "query=%7Ba%3D%22b%22%7D&time=2"),
+        (
+            "/prometheus/api/v1/series",
+            "match%5B%5D=%7Ba%3D~%22.%2B%22%7D",
+        ),
+        ("/prometheus/api/v1/labels", ""),
+    ];
+    let encoded = |text: &str| {
+        text.replace('{', "%7B")
+            .replace('}', "%7D")
+            .replace('"', "%22")
+    };
+    let queries = [
+        "team_cpu",
+        "{a=\"b\"}",
+        "{a=~\".+\"}",
+        "{__name__=~\".+\"}",
+        "count by (__name__, zq_unique_label) ({a=~\".*\"})",
+        "{a=\"zq_unique_value\"}",
+        "nonsense(",
+    ];
+    let mut gets: Vec<String> = Vec::new();
+    for query in queries {
+        let query = encoded(query).replace('+', "%2B").replace(' ', "%20");
+        gets.push(format!("/prometheus/api/v1/query?query={query}&time=2"));
+        gets.push(format!(
+            "/prometheus/api/v1/query_range?query={query}&start=0&end=2&step=1"
+        ));
+        gets.push(format!("/prometheus/api/v1/series?match[]={query}").replace("[]", "%5B%5D"));
+        gets.push(format!("/prometheus/api/v1/labels?match%5B%5D={query}"));
+    }
+    for listed in ["__name__", "a", "zq_unique_label"] {
+        gets.push(format!("/prometheus/api/v1/label/{listed}/values"));
+    }
+    for path in [
+        "/prometheus/api/v1/labels",
+        "/prometheus/api/v1/status/buildinfo",
+        "/prometheus/api/v1/metadata",
+        "/prometheus/api/v1/rules",
+        "/prometheus/api/v1/nothing",
+        "/health",
+        "/ready",
+        "/nothing",
+    ] {
+        gets.push(path.to_owned());
+    }
+    let mut answers = Vec::new();
+    for (path, body) in posts {
+        let answer = client.post(path, &team, body).await;
+        answers.push((format!("POST {path} {body}"), answer));
+        client = server.connect().await;
+    }
+    for path in &gets {
+        let answer = client.get(path, &team).await;
+        answers.push((format!("GET {path}"), answer));
+        client = server.connect().await;
+    }
+    for series in [
+        prometheus::series("team_up", &[("a", "b")], vec![(1, 1.0)]),
+        prometheus::series("other_up", &[("a", "b")], vec![(1, 1.0)]),
+    ] {
+        let answer = prometheus::send_as(&mut client, &team, vec![series]).await;
+        answers.push(("remote write".to_owned(), answer));
+        client = server.connect().await;
+    }
+    for (asked, answer) in &answers {
+        for hidden in HIDDEN {
+            let whole = format!("{}{}", answer.head, answer.body);
+            assert!(!whole.contains(hidden), "{asked}: {answer:?}");
+        }
+    }
+    // The admin, who may use every metric, finds them, so that the test isn't empty.
+    let answer = client.get("/prometheus/api/v1/labels", &admin).await;
+    assert!(answer.body.contains("zq_unique_label"), "{answer:?}");
+}

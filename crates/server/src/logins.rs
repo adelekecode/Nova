@@ -279,8 +279,7 @@ impl Logins {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| Arc::new(Account::new(name)));
-            account.set_limits(limits);
-            account.set_metrics(metrics);
+            account.set(limits, metrics);
             by_name.insert(name.to_owned(), account);
         }
         let accounts = users.passwords().filter_map(|(user, hash, _)| {
@@ -455,8 +454,18 @@ pub struct Account {
     refused: AtomicU64,
     /// Zero if there is no limit.
     max_waiting_bytes: AtomicUsize,
-    /// The only metrics that it may use, if there is a limit.
+    /// The only metrics that it may use, if there is a limit. The limits above change only while this is locked for
+    /// writing, so that [`Account::settings`] has those of one reading of the users file.
     metrics: RwLock<Option<Arc<MetricPatterns>>>,
+}
+
+/// The limits and the metrics of a user, as one reading of the users file has them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Settings {
+    pub max_connections: Option<usize>,
+    pub max_waiting_bytes: Option<usize>,
+    /// The only metrics that the user may use, if there is a limit.
+    pub metrics: Option<Arc<MetricPatterns>>,
 }
 
 impl Account {
@@ -472,14 +481,26 @@ impl Account {
         }
     }
 
-    /// Returns the only metrics that the user may use, as the users file says now, if there is a limit.
-    pub fn metrics(&self) -> Option<Arc<MetricPatterns>> {
+    /// Returns the limits and the metrics of the user, all of them as the same reading of the users file has them. A
+    /// request takes them once, so that a reload while it runs can't give it some of each.
+    pub fn settings(&self) -> Settings {
         let metrics = self.metrics.read().unwrap_or_else(PoisonError::into_inner);
-        metrics.clone()
+        Settings {
+            max_connections: self.max_connections(),
+            max_waiting_bytes: self.max_waiting_bytes(),
+            metrics: metrics.clone(),
+        }
     }
 
-    fn set_metrics(&self, metrics: Option<&Arc<MetricPatterns>>) {
+    /// Returns the only metrics that the user may use, as the users file says now, if there is a limit.
+    pub fn metrics(&self) -> Option<Arc<MetricPatterns>> {
+        self.settings().metrics
+    }
+
+    /// Changes the limits and the metrics at once.
+    fn set(&self, limits: UserLimits, metrics: Option<&Arc<MetricPatterns>>) {
         let mut current = self.metrics.write().unwrap_or_else(PoisonError::into_inner);
+        self.set_limits(limits);
         *current = metrics.cloned();
     }
 
@@ -846,5 +867,42 @@ mod tests {
             .map(|account| account.name().to_owned())
             .collect();
         assert_eq!(names, ["team"]);
+    }
+
+    /// Whoever reads the settings of a user while the users file is read again gets those of one reading, never the
+    /// limits of one and the metrics of the other.
+    #[test]
+    fn settings_come_from_one_reading_of_the_users_file() {
+        let password = Password::new(RIGHT.to_owned()).unwrap();
+        let read = |settings: &str| {
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("users.toml");
+            let user = crate::users::describe_user("team", &[Right::Read], &password).unwrap();
+            std::fs::write(&file, format!("{user}{settings}")).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let one = read("max_waiting_bytes = 100\nmax_connections = 1\nmetrics = [\"a_*\"]\n");
+        let other = read("max_waiting_bytes = 200\nmax_connections = 2\nmetrics = [\"b_*\"]\n");
+        let logins = Logins::new(&one).unwrap();
+        let login = Login::parse(["team", RIGHT]).unwrap();
+        let account = logins.account(logins.fingerprint(&login)).unwrap();
+        let first = account.settings();
+        logins.replace(&other);
+        let second = account.settings();
+        assert_ne!(first, second);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2_000 {
+                    logins.replace(&one);
+                    logins.replace(&other);
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            while !stop.load(Ordering::Relaxed) {
+                let settings = account.settings();
+                assert!(settings == first || settings == second, "{settings:?}");
+            }
+        });
     }
 }

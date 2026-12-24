@@ -167,6 +167,17 @@ impl Client {
     }
 }
 
+/// What `INFO` shows a user that may only use some metrics: only facts about the server, so that a count of all series
+/// that is added later isn't shown.
+const ABOUT_THE_SERVER: [&str; 6] = [
+    "version",
+    "git",
+    "rustc",
+    "profile",
+    "durability",
+    "retention",
+];
+
 /// Encodes a command as clients of Redis do.
 fn resp(command: &str) -> String {
     let words: Vec<_> = command.split(' ').collect();
@@ -590,10 +601,11 @@ async fn a_user_with_metrics_sees_only_those() {
         assert_eq!(client.ask(command).await, expected, "{command}");
     }
     let info = client.ask("INFO").await;
-    assert!(
-        info.contains(" retention=") && !info.contains(" series="),
-        "{info}"
-    );
+    let names = info
+        .split(' ')
+        .skip(1)
+        .map(|fact| fact.split('=').next().unwrap());
+    assert_eq!(names.collect::<Vec<_>>(), ABOUT_THE_SERVER, "{info}");
     let retention = client.ask("RETENTION").await;
     assert!(
         retention.starts_with("RETENTION ") && retention.contains(" 1 team_cpu "),
@@ -603,9 +615,27 @@ async fn a_user_with_metrics_sees_only_those() {
     assert!(rollups.starts_with("ROLLUPS 1 "), "{rollups}");
     let mut redis = server.connect().await;
     let login = resp(&format!("AUTH team {}", password_of("team")));
-    redis.send(&(login + &resp("TS.MGET FILTER a=b"))).await;
+    redis
+        .send(&(login.clone() + &resp("TS.MGET FILTER a=b")))
+        .await;
     assert_eq!(redis.line().await, "+OK");
     assert_eq!(redis.line().await, "*1", "only the series of the user");
+    let mut redis = server.connect().await;
+    redis.send(&(login + &resp("INFO"))).await;
+    assert_eq!(redis.line().await, "+OK");
+    let size: usize = redis.line().await[1..].parse().unwrap();
+    let mut names = Vec::new();
+    let mut read = 0;
+    while read < size {
+        let line = redis.line().await;
+        read += line.len() + 2;
+        if let Some((name, _)) = line.split_once(':') {
+            names.push(name.to_owned());
+        }
+    }
+    // And the role, of replication.
+    assert_eq!(names[..6], ABOUT_THE_SERVER, "INFO of Redis");
+    assert_eq!(names[6..], ["role"], "INFO of Redis");
 
     // A rollup with a name that the user may use, whose values are made of another's points, is refused as that
     // metric would be, and isn't listed.
@@ -622,4 +652,42 @@ async fn a_user_with_metrics_sees_only_those() {
     // The refusals are on record.
     let audit = admin.ask("AUDIT").await;
     assert!(audit.contains("NOPERM"), "{audit}");
+}
+
+/// A rollup can have a name outside the metrics of a user, while its values are in a metric that the user may use.
+/// What refuses a write there doesn't name it.
+#[tokio::test]
+async fn a_refused_write_into_a_rollup_names_no_other_metric() {
+    let team: &[(&str, &[Right])] = &[("team", &[Right::Read, Right::Write])];
+    let metrics = "metrics = [\"team_*\", \"*:max\"]\n";
+    let known = with_limited_users(Users::new(None), team, metrics);
+    let known = with_users(known, &[("admin", &ALL)]);
+    let server = Server::start_with(&known).await;
+    let mut admin = server.log_in("admin").await;
+    for command in [
+        "WRITE team_cpu 1 2",
+        "ROLLUP SET team_cpu EVERY 1h OF MAX AS zq_secret",
+    ] {
+        let answer = admin.ask(command).await;
+        assert!(!answer.starts_with("ERR"), "{command}: {answer}");
+    }
+    let answer = admin.ask("WRITE zq_secret:max 1 2").await;
+    assert!(answer.contains("zq_secret"), "the admin is told: {answer}");
+    let mut client = server.log_in("team").await;
+    let answer = client.ask("WRITE zq_secret:max 1 2").await;
+    assert_eq!(
+        answer,
+        "ERR ROLLUP_OUTPUT the series has values of a rollup, which only Nova itself can change"
+    );
+    let mut redis = server.connect().await;
+    let login = resp(&format!("AUTH team {}", password_of("team")));
+    redis
+        .send(&(login + &resp("TS.ADD zq_secret:max 1 2")))
+        .await;
+    assert_eq!(redis.line().await, "+OK");
+    let answer = redis.line().await;
+    assert!(
+        answer.starts_with("-ROLLUP_OUTPUT ") && !answer.contains("zq_secret"),
+        "{answer}"
+    );
 }
