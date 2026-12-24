@@ -19,9 +19,9 @@ use std::{
 
 use nova_metrics::Counter;
 use nova_storage::{
-    BlockFault, BlockPoints, Gap, GapFault, GapSummary, MAX_GAPS, OpenFiles,
+    BlockFault, BlockPoints, Covered, Gap, GapFault, GapSummary, MAX_GAPS, OpenFiles,
     Segment as DiskSegment, SegmentBlock, SegmentStore, StorageError, damaged, load_gaps,
-    segment_number, store_gaps,
+    repeats_blocks, segment_number, store_gaps,
 };
 use nova_types::SeriesKey;
 use tracing::warn;
@@ -104,17 +104,19 @@ impl GapBook {
     /// Settles the notes with the live segments, also those that can't be read, and those that can, each in ascending
     /// order. Returns all notes if some went.
     ///
-    /// Notes of blocks of other segments go, since a repair or a merge replaced them. So do notes without a block of
-    /// segments that can be read: a repair wrote them before it was cut short, before the manifest no longer had the
-    /// segment. The notes of its blocks still say what they would, and the next repair notes it again. Kept, they would
-    /// count twice once the segment is gone for another reason, such as a merge or expiry.
+    /// Notes of blocks of other segments go, since a repair or a merge replaced them. So do notes without a block that
+    /// only repeat what notes of blocks of a segment that can be read say: a repair wrote them before it was cut short,
+    /// before the manifest no longer had the segment, and the next repair notes them again. Kept, they would count twice.
+    /// See [`repeats_blocks`] for those that stay.
     pub fn settle(&self, live: &[u64], readable: &[u64]) -> Option<Vec<Gap>> {
         let is_live = |note: &Gap| live.binary_search(&note.segment).is_ok();
-        let is_unread = |note: &Gap| readable.binary_search(&note.segment).is_err();
         let mut state = self.lock();
         let before = state.notes.len() + state.wide.len();
         state.notes.retain(is_live);
-        state.wide.retain(is_unread);
+        let blocks = Covered::by(&state.notes);
+        state
+            .wide
+            .retain(|note| !repeats_blocks(note, &blocks, readable));
         self.count
             .store(state.notes.len() + state.suspects.len(), Ordering::Relaxed);
         (state.notes.len() + state.wide.len() < before).then(|| state.all())
@@ -449,7 +451,7 @@ fn fault_of(error: &StorageError) -> GapFault {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use nova_storage::{Gap, GapFault, store_gaps};
     use tempfile::tempdir;
 
@@ -469,8 +471,9 @@ mod tests {
         }
     }
 
-    /// Notes of blocks of segments that are gone go, and so do notes without a block of segments that can be read, which
-    /// a repair that was cut short left. Those of segments that are gone or can't be read stay.
+    /// Notes of blocks of segments that are gone go, and so do notes without a block that only repeat notes of blocks of
+    /// a segment that can be read, which a repair that was cut short left. Those that say more stay, also with the number
+    /// of such a segment, and so do those of segments that are gone or can't be read.
     #[test]
     fn notes_settle_with_the_segments() {
         let directory = tempdir().unwrap();
@@ -481,6 +484,11 @@ mod tests {
             note(2, None, "mem", 200),
             note(3, None, "disk", 300),
             note(7, None, "net", 400),
+            note(2, None, "mem", 205),
+            Gap {
+                series: None,
+                ..note(2, None, "all", 200)
+            },
         ];
         store_gaps(directory.path(), 1, &notes).unwrap();
         let book = GapBook::load(directory.path()).unwrap();
@@ -492,10 +500,59 @@ mod tests {
         let all = book.settle(&[2, 7], &[2]).unwrap();
         assert_eq!(
             segments(all),
-            [(2, Some(8)), (1, None), (3, None), (7, None)]
+            [
+                (2, Some(8)),
+                (1, None),
+                (3, None),
+                (7, None),
+                (2, None),
+                (2, None)
+            ]
         );
-        assert_eq!(segments(book.wide()), [(1, None), (3, None), (7, None)]);
-        assert_eq!(book.totals(), (4, 20));
+        let wide = book.wide();
+        assert_eq!(wide[3].end, 205);
+        assert_eq!(wide[4].series, None);
+        assert_eq!(book.totals(), (6, 30));
         assert!(book.settle(&[2, 7], &[2]).is_none());
+    }
+
+    /// Returns whether some note says that points of a note's series may be missing in all of its time.
+    pub fn covered(notes: &[Gap], note: &Gap) -> bool {
+        notes.iter().any(|other| {
+            (other.series.is_none() || other.series == note.series)
+                && other.start <= note.start
+                && note.end <= other.end
+        })
+    }
+
+    /// More notes than fit into the file, of lost segments and of one that can be read, are joined, and the joined ones
+    /// can have the number of that segment. Starts never forget them.
+    #[test]
+    fn joined_notes_stay_after_every_start() {
+        let directory = tempdir().unwrap();
+        let live = 1_000_000;
+        let mut notes: Vec<_> = (1..=(super::MAX_WIDE as u64 + 100))
+            .map(|segment| note(segment, None, "gone", i64::try_from(segment).unwrap() * 100))
+            .collect();
+        // Notes of blocks of it that didn't fit into the file.
+        notes.push(note(live, None, "cpu", 50));
+        notes.push(note(live, None, "mem", 70));
+        let fitted = super::fit(notes.clone());
+        assert!(
+            fitted
+                .iter()
+                .any(|note| note.segment == live && note.series.is_none())
+        );
+        store_gaps(directory.path(), 1, &fitted).unwrap();
+        for _ in 0..2 {
+            let book = GapBook::load(directory.path()).unwrap();
+            if let Some(all) = book.settle(&[live], &[live]) {
+                store_gaps(directory.path(), book.next_generation(), &all).unwrap();
+            }
+            let wide = book.wide();
+            for note in &notes {
+                assert!(covered(&wide, note), "{note:?}");
+            }
+        }
     }
 }

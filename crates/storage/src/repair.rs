@@ -16,9 +16,9 @@ use std::{
 use nova_types::{Point, SeriesKey};
 
 use crate::{
-    BlockFault, BlockStats, DamagedBlock, Gap, GapFault, OpenFiles, RequiredFiles, Segment,
-    SegmentBlock, SegmentStore, StorageError, files, load_gaps, segment::Columns, store,
-    store_gaps, verify_segment,
+    BlockFault, BlockStats, Covered, DamagedBlock, Gap, GapFault, OpenFiles, RequiredFiles,
+    Segment, SegmentBlock, SegmentStore, StorageError, files, load_gaps, repeats_blocks,
+    segment::Columns, store, store_gaps, verify_segment,
 };
 
 /// Most points in [`EarlierValues::first`].
@@ -445,7 +445,17 @@ pub fn repair_segments(
         // neither loses the loss nor counts it twice.
         let carried = carry_notes(number, &lost, &stored, notes.noticed_ms);
         let earlier = stored.len();
-        stored.retain(|note| note.block.is_some() || note.segment != number);
+        // What a repair that was cut short noted goes, also of other segments that are still in use: notes of their
+        // blocks say the same, and a repair notes it again. So does what this notes again of this segment. Notes that
+        // say more, such as those that join others, stay, also if they have the number of this segment.
+        let mut readable = store.numbers();
+        readable.sort_unstable();
+        let blocks = Covered::by(stored.iter().filter(|note| note.block.is_some()));
+        let again = Covered::by(&carried);
+        let is_left = |note: &Gap| {
+            repeats_blocks(note, &blocks, &readable) || (note.block.is_none() && again.covers(note))
+        };
+        stored.retain(|note| !is_left(note));
         if !carried.is_empty() || stored.len() < earlier {
             stored.extend(carried);
             stored = (notes.fit)(stored, number);

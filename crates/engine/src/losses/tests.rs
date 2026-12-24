@@ -249,15 +249,20 @@ fn notes_of_a_segment_that_a_repair_has_yet_to_replace_are_no_loss() {
     let setup = setup();
     let (directory, path) = create(&setup);
     let number: u64 = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
-    let notes = [note(number, None, "cpu"), note(OTHER, None, "other")];
+    // The note of the block that the repair left out, as it would be without its block.
+    let notes = [
+        note(number, Some(12), "cpu"),
+        note(number, None, "cpu"),
+        note(OTHER, None, "other"),
+    ];
     store_gaps(directory.path(), 1, &notes).unwrap();
     let losses = find_losses(directory.path()).unwrap();
     assert_eq!(losses.all().keys().copied().collect::<Vec<_>>(), [OTHER]);
     assert!(losses.accept(&[number]).is_err());
     drop(losses);
     let engine = setup.open(directory.path());
-    assert!(!lacks(&engine, "cpu") && lacks(&engine, "other"));
-    assert_eq!(engine.status().gaps, 1);
-    // The start forgot them, since the next repair notes them again.
-    assert_eq!(load_gaps(directory.path()).unwrap().1, notes[1..]);
+    assert!(lacks(&engine, "other"));
+    // The start forgot it, since the next repair notes it again.
+    let (_, stored) = load_gaps(directory.path()).unwrap();
+    assert!(!stored.contains(&notes[1]) && stored.contains(&notes[2]));
 }

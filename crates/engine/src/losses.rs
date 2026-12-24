@@ -10,8 +10,8 @@ use std::{
 };
 
 use nova_storage::{
-    Gap, StorageError, UnusableSegment, find_unusable_segments, keep_lost_files,
-    live_segment_numbers, load_gaps, remove_lost_segments, store_gaps,
+    Covered, Gap, StorageError, UnusableSegment, find_unusable_segments, keep_lost_files,
+    live_segment_numbers, load_gaps, remove_lost_segments, repeats_blocks, store_gaps,
 };
 
 use crate::{EngineError, backup::left_out_notes, required, segments::lock_existing, system_time};
@@ -22,6 +22,9 @@ pub struct Losses {
     data_directory: PathBuf,
     segments_directory: PathBuf,
     segments: BTreeMap<u64, Loss>,
+    /// The live segments that can be read, in ascending order. Accepting a loss of one of them ends only the notes that
+    /// say what it is, since the segment stays.
+    readable: Vec<u64>,
     _lock: File,
 }
 
@@ -82,11 +85,11 @@ pub fn find_losses(data_directory: impl AsRef<Path>) -> Result<Losses, EngineErr
     }
     let (_, notes) = load_gaps(data_directory)?;
     // Those of blocks are about segments that can be read otherwise, which a repair writes again. So are notes without a
-    // block of segments that can be read: a repair that stopped before the manifest no longer had the segment wrote
-    // them, and until one is done, the notes of the blocks count instead.
+    // block that only repeat them, which a repair that was cut short left: until one is done, the notes of the blocks
+    // count instead.
     readable.sort_unstable();
-    let is_lost =
-        |note: &Gap| note.block.is_none() && readable.binary_search(&note.segment).is_err();
+    let blocks = Covered::by(notes.iter().filter(|note| note.block.is_some()));
+    let is_lost = |note: &Gap| note.block.is_none() && !repeats_blocks(note, &blocks, &readable);
     for note in notes.into_iter().filter(is_lost) {
         losses.entry(note.segment).or_default().notes.push(note);
     }
@@ -94,6 +97,7 @@ pub fn find_losses(data_directory: impl AsRef<Path>) -> Result<Losses, EngineErr
         data_directory: data_directory.to_owned(),
         segments_directory,
         segments: losses,
+        readable,
         _lock: lock,
     })
 }
@@ -155,11 +159,23 @@ impl Losses {
         Ok(())
     }
 
-    /// Also ends notes of blocks of these segments. The next start would do that for a segment that is gone.
+    /// Also ends notes of blocks of these segments, if they are gone. The next start would do that too. Of a segment
+    /// that can be read and stays, only the notes that say what is lost of it end, such as one that joins those of
+    /// several segments that didn't fit into the file and has the highest number of theirs.
     fn end_notes(&self, numbers: &HashSet<u64>) -> Result<(), EngineError> {
         let (generation, mut notes) = load_gaps(&self.data_directory)?;
         let before = notes.len();
-        notes.retain(|note| !numbers.contains(&note.segment));
+        let ends = |note: &Gap| {
+            if !numbers.contains(&note.segment) {
+                return false;
+            }
+            if self.readable.binary_search(&note.segment).is_err() {
+                return true;
+            }
+            let loss = self.segments.get(&note.segment);
+            loss.is_some_and(|loss| loss.notes.contains(note))
+        };
+        notes.retain(|note| !ends(note));
         if notes.len() < before {
             store_gaps(&self.data_directory, generation.saturating_add(1), &notes)?;
         }
