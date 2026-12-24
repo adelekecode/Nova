@@ -282,6 +282,32 @@ nova-server repair --data-dir ./nova-data --accept-loss 17
   that happens once in years. A server whose answers are all refused loses nothing by a stop, and one that only marks
   them can wait for a quiet hour.
 
+**By the server, after a week.** A segment whose file is missing, or whose file and copy of its index are both
+damaged, can't come back unless someone puts a file back. Waiting for it forever keeps merges, rollups, and expiry
+waiting too. So a running server does what `--accept-loss` does to the manifest and the files, by itself, once it has
+tried for `give_up_lost_files_days`, 7 by default, and 0 for never. Redis does nothing like this: it reads its files
+only at the start, and refuses to start with damage that isn't at the end of its log, until a person repairs it. A
+server that keeps running with a hole in its data has to close that hole some time, and a week gives people time to
+act.
+
+- **Only hours of failed tries count.** The server tries every hour, by the clock that never jumps, and keeps the count
+  per segment in `segments/WAITING`, a small file with a checksum, written once an hour. A server that was off, or a
+  clock that was set, adds nothing, and a missing or damaged file only starts the count again. One successful read
+  ends it.
+- **The same test as for `--accept-loss`,** and more: the manifest must be readable again and still list the segment,
+  and some other segment must still be readable, if there is one. Otherwise the disk is more likely at fault than the
+  segment, and the count stands still, with a warning.
+- **The notes stay.** Unlike `--accept-loss`, it writes notes about the segment's points, as a restore does for a
+  segment that a backup lacked, so answers and `INFO` still say what is missing. They end by the usual rules, or by
+  `--accept-loss` under the same number.
+- **Three steps, each durable before the next:** the notes, then the second names of the files, then the manifest. A
+  stop in between leaves the segment in the manifest. The count still says that its time is up, so the first try
+  after the start does all three again, and its notes replace the same notes from before.
+- **It says so early and leaves a record.** `/status` and the log name the file and the time from the first hour that
+  counts, the log again a day before, and the record of administrative commands gets an entry once it happens.
+- **Replicas decide for their own files.** A replica writes its own segments from the changes it gets, so the other
+  server of the pair still has the points, and a new copy from it brings them back.
+
 ### While a segment is waited for
 
 A segment that can't be read may come back, such as from a disk that wasn't there, so it keeps its place in the

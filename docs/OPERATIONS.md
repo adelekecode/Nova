@@ -893,6 +893,11 @@ know before:
 - An interrupted command can be repeated. Until then, answers go on to say what they may lack.
 - Each replica that got the same notes with its copy needs the same step.
 
+A running server takes out a segment whose file stays missing or damaged by itself after
+[`give_up_lost_files_days`](#configuration-file), 7 by default, of failed tries, and keeps its files the same way. Its
+notes stay then, so answers still say what they lack until you accept the loss as above. See
+[segments that can't be read](guides/problems/segments-missing.md#after-a-week).
+
 ## Listing segments
 
 With the server stopped, this lists every segment in use, oldest first, with its size, its number of series and

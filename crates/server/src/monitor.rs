@@ -1245,6 +1245,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.copies_healed.get(),
     );
     text.counter(
+        "nova_segments_given_up",
+        "Segments whose files stayed missing or damaged for so long that they were given up while the server ran.",
+        metrics.segments_given_up.get(),
+    );
+    text.counter(
         "nova_log_cut_bytes",
         "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
         metrics.log_bytes_cut.get(),
