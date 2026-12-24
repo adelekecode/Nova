@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007_long_series.sql"),
     include_str!("../migrations/0008_restored.sql"),
     include_str!("../migrations/0009_activity.sql"),
+    include_str!("../migrations/0010_admin.sql"),
 ];
 /// Any number, as long as every console uses the same.
 const MIGRATION_LOCK: i64 = 0x6e6f_7661;

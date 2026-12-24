@@ -1,6 +1,7 @@
 // Starts a server with a Postgres of its own and a stand-in for GitHub, all on this machine.
 //
-// Run it to work on the website without Docker and without keys. `npm run dev` in ../web shows the website:
+// Run it to work on the website without Docker and without keys. `npm run dev` in ../web shows the website,
+// and `npm run dev:admin` the admin site:
 //
 //   node nova-console/server/test/local.mjs [directory for the data]
 //
@@ -83,10 +84,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     child = await startServer({
       port: 4401, webUrl: "http://localhost:4400", databaseUrl: postgres.url, data, githubPort: 4499,
+      // Ada is an admin, and Bola isn't.
+      settings: { ADMIN_GITHUB_IDS: "1", ADMIN_URL: "http://localhost:4410" },
       log: (text) => process.stdout.write(text),
     });
     child.on("exit", () => postgres.stop());
     console.log("Sign in at http://localhost:4400/signin as ada. `curl localhost:4499/next/2` changes to bola, /next/1 back.");
+    console.log("The admin site, with `npm run dev:admin`, is at http://localhost:4410. Only ada gets in.");
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

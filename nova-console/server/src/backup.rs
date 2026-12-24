@@ -52,7 +52,7 @@ pub struct Backups {
     secret_access_key: String,
     pub key: [u8; 32],
     /// Of the day, in UTC.
-    hour: i64,
+    pub hour: i64,
 }
 
 impl Backups {
@@ -124,11 +124,15 @@ pub async fn keep(app: Arc<App>) {
                 Ok(None) => {}
                 Err(error) => {
                     failed += 1;
-                    warn!(%database, error = format!("{error:#}"), "a database wasn't backed up");
+                    let error = format!("{error:#}");
+                    warn!(%database, error, "a database wasn't backed up");
+                    let what = "It wasn't backed up";
+                    app.instances.reports.add(database, what, &error);
                 }
             }
         }
         info!(done, failed, "the backups of tonight are finished");
+        app.instances.reports.finish_night(done, failed);
     }
 }
 

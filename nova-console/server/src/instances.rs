@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::{
     limits::{Limits, Plan, RateLimit},
     live::Live,
+    reports::Reports,
     secret,
     time::{self, DAY},
 };
@@ -125,6 +126,7 @@ impl Why {
 /// What went wrong with a database since it last ran well.
 struct Trouble {
     since: i64,
+    reason: String,
     said: String,
     said_at: Instant,
     /// How often it was the same since then.
@@ -148,6 +150,7 @@ impl Trouble {
             .map_or((time::now(), 0), |before| (before.since, before.repeated));
         *trouble = Some(Self {
             since,
+            reason: reason.to_owned(),
             said,
             said_at: now,
             repeated: 0,
@@ -182,7 +185,14 @@ impl Slot {
     }
 
     /// Remembers a failure, puts it in the log unless it is there already, and returns since when there are any.
-    fn fail(&mut self, id: Uuid, what: &str, reason: &str, log: &str) -> i64 {
+    fn fail(
+        &mut self,
+        id: Uuid,
+        reports: &Reports,
+        what: &'static str,
+        reason: &str,
+        log: &str,
+    ) -> i64 {
         self.instance = None;
         self.stop = None;
         self.restarts += 1;
@@ -194,6 +204,7 @@ impl Slot {
                 not_logged = left_out,
                 "{what}. It is tried again and again, and logged again after a day, or when the reason changes"
             );
+            reports.add(id, what, reason);
         }
         self.trouble
             .as_ref()
@@ -231,6 +242,7 @@ pub struct Instances {
     ended: mpsc::UnboundedSender<Ended>,
     attempts: AtomicU64,
     retries: Semaphore,
+    pub reports: Arc<Reports>,
     /// Which plan the owner of a database has. Set once, when everything else is ready.
     plans: std::sync::OnceLock<Box<dyn Fn(Uuid) -> Plan + Send + Sync>>,
 }
@@ -264,6 +276,7 @@ impl Instances {
             ended,
             attempts: AtomicU64::new(1),
             retries: Semaphore::new(RETRIES_AT_ONCE),
+            reports: Arc::default(),
             plans: std::sync::OnceLock::new(),
         });
         let supervisor = Arc::downgrade(&instances);
@@ -295,6 +308,12 @@ impl Instances {
         self.slots()
             .get(&id)
             .map_or(State::Stopped, |slot| slot.state.clone())
+    }
+
+    /// Why a database doesn't run, with paths and everything else that only helps those who run the console.
+    pub fn reason(&self, id: Uuid) -> Option<String> {
+        let slots = self.slots();
+        Some(slots.get(&id)?.trouble.as_ref()?.reason.clone())
     }
 
     pub fn get(&self, id: Uuid) -> Option<Arc<Instance>> {
@@ -428,7 +447,7 @@ impl Instances {
             Err(error) => {
                 if let Some(slot) = self.slots().get_mut(&id) {
                     let what = "a database didn't start";
-                    let since = slot.fail(id, what, &error.reason, &error.log);
+                    let since = slot.fail(id, &self.reports, what, &error.reason, &error.log);
                     let why = match is_missing {
                         true => Why::FilesAreMissing,
                         false => Why::DoesNotStart,
@@ -511,7 +530,7 @@ impl Instances {
                     slot.restarts = 0;
                     slot.trouble = None;
                 }
-                let since = slot.fail(id, "a database ended by itself", reason, log);
+                let since = slot.fail(id, &self.reports, "a database ended by itself", reason, log);
                 slot.state = match slot.restarts > MAX_RESTARTS {
                     true => State::Failed {
                         since,
@@ -599,8 +618,8 @@ impl Instances {
         }
         let log = Arc::new(Mutex::new(VecDeque::new()));
         let readers = [
-            collect_log(id, child.stdout.take(), &log),
-            collect_log(id, child.stderr.take(), &log),
+            collect_log(id, &self.reports, child.stdout.take(), &log),
+            collect_log(id, &self.reports, child.stderr.take(), &log),
         ];
 
         let client = match timeout(START_TIMEOUT, connect(&mut child, &address, &password)).await {
@@ -868,11 +887,12 @@ fn terminate(child: &Child) {
 /// points in the damaged part.
 fn collect_log(
     id: Uuid,
+    reports: &Arc<Reports>,
     output: Option<impl AsyncRead + Unpin + Send + 'static>,
     log: &Arc<Mutex<VecDeque<String>>>,
 ) -> Option<JoinHandle<()>> {
     let output = output?;
-    let log = Arc::clone(log);
+    let (log, reports) = (Arc::clone(log), Arc::clone(reports));
     Some(tokio::spawn(async move {
         let mut lines = BufReader::new(output).lines();
         let mut told = HashSet::new();
@@ -882,6 +902,7 @@ fn collect_log(
                 let kind: String = problem.chars().filter(|c| !c.is_ascii_digit()).collect();
                 if told.len() < MAX_ERRORS_TOLD && told.insert(kind) {
                     error!(database = %id, problem, "a database reports an error");
+                    reports.add(id, "a database reports an error", problem);
                 }
             }
             let mut log = lock(&log);
@@ -891,6 +912,16 @@ fn collect_log(
             log.push_back(line);
         }
     }))
+}
+
+/// Whether a line is from Nova's log, which has a time and a level at the beginning of each.
+fn is_logged(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    words.next().is_some_and(|time| time.ends_with('Z'))
+        && matches!(
+            words.next(),
+            Some("TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR")
+        )
 }
 
 /// What an error in Nova's log says, without its time. Other lines have none.
@@ -934,7 +965,9 @@ async fn last_words(
     // Nova names the error in the end, and what caused it in the lines after that.
     let error = lines.iter().rposition(|line| line.starts_with("Error: "));
     let error = error.map(|at| {
-        let error = lines.iter().skip(at).map(|line| line.trim());
+        // What it logged can arrive between those, as that comes another way.
+        let error = lines.iter().skip(at).filter(|line| !is_logged(line));
+        let error = error.map(|line| line.trim());
         error.filter(|line| !line.is_empty()).collect::<Vec<_>>()
     });
     let reason = match error {
@@ -974,7 +1007,7 @@ mod tests {
 
     use super::{
         Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, SAID_AGAIN, State, Trouble, Why, error_in,
-        exchange, pause,
+        exchange, is_logged, pause,
     };
 
     #[test]
@@ -989,6 +1022,10 @@ mod tests {
             "ERROR",
         ] {
             assert_eq!(error_in(line), None, "{line}");
+        }
+        assert!(is_logged(line));
+        for line in ["Error: failed to open", "    /data/RULES is damaged", ""] {
+            assert!(!is_logged(line), "{line}");
         }
     }
 

@@ -86,7 +86,7 @@ Then look at the log, from its start:
 database would keep a deployment from everybody. So look for `a database didn't start` instead. The server tries again by
 itself, after a few seconds at first and then every 15 minutes, and logs the same failure only once a day. The owner of
 the database sees on its page since when it hasn't worked, and programs get status 503 and can send their request again
-later. Neither of them sees the reason.
+later. Neither of them sees the reason. The admin site has it, if there is one.
 
 Compare the numbers from step 5 as well, and write a point to a database of your own and read it again.
 

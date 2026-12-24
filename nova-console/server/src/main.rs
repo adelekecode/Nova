@@ -2,6 +2,7 @@
 
 mod account;
 mod activity;
+mod admin;
 mod alerts;
 mod assistant;
 mod auth;
@@ -26,6 +27,7 @@ mod limits;
 mod live;
 mod news;
 mod overview;
+mod reports;
 mod restore;
 mod sample;
 mod secret;
@@ -74,6 +76,8 @@ pub struct App {
     http: reqwest::Client,
     jobs: jobs::Jobs,
     activity: activity::Activity,
+    place: storage::Place,
+    started_at: i64,
 }
 
 #[tokio::main]
@@ -115,6 +119,8 @@ async fn main() -> anyhow::Result<()> {
         http,
         jobs: jobs::Jobs::default(),
         activity,
+        place: storage::find(instances.root()),
+        started_at: time::now(),
     });
     tokio::spawn(activity::keep(Arc::clone(&app), told));
     // From now on, a database starts with the limits of its owner's plan.
@@ -136,10 +142,17 @@ async fn main() -> anyhow::Result<()> {
     if app.config.github.is_none() {
         warn!("nobody can sign in: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set");
     }
+    if let Some(admins) = &app.config.admins {
+        info!(github_ids = ?admins.github_ids, "the admin site is at {}", admins.origin());
+    }
     if app.config.claude.is_none() {
         info!("there is no assistant: ANTHROPIC_API_KEY is not set");
     }
-    let is_kept = storage::tell(app.instances.root(), app.config.backups.is_some());
+    let is_kept = storage::tell(
+        app.place,
+        app.instances.root(),
+        app.config.backups.is_some(),
+    );
     // Before anything can start a database, as starting one without its files makes it an empty one.
     let lost = restore::find_lost(&app)
         .await
@@ -285,6 +298,14 @@ fn router(app: Arc<App>) -> Router {
             Arc::clone(&app),
             only_from_the_website,
         ));
+    // Apart from the console, so that neither can be used with the other's session.
+    let admin = Router::new()
+        .route("/session", get(admin::session).delete(admin::sign_out))
+        .route("/overview", get(admin::overview))
+        .route("/databases", get(admin::databases))
+        .route("/people", get(admin::people))
+        .route("/activity", get(admin::activity))
+        .fallback(async || ApiError::not_found());
     let public = Router::new()
         .route("/write", post(gateway::write))
         .route("/query", post(gateway::query))
@@ -297,10 +318,13 @@ fn router(app: Arc<App>) -> Router {
     let website = app.config.web_origin();
     Router::new()
         .nest("/api", console)
+        .nest("/api/admin", admin)
         .nest("/v1", public)
         .nest("/demo", demo)
         .route("/auth/github", get(auth::start))
         .route("/auth/github/callback", get(auth::callback))
+        .route("/auth/admin", get(admin::start))
+        .route("/auth/admin/finish", get(admin::finish))
         .route("/health", get(async || "ok"))
         // Bachs calls this itself, with a signature in place of a cookie.
         .route("/billing/webhook", post(billing::webhook))
