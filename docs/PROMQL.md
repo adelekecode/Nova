@@ -54,7 +54,8 @@ curl --get http://127.0.0.1:7424/prometheus/api/v1/query --data-urlencode 'query
 - **`start` and `end` have no effect on lists.** They show everything that is stored, also what has no points in this time.
 - **Labels that only [`TS.CREATE`](REDIS.md) stored** can't be used in PromQL, and aren't in lists.
 - **The name of a [rollup](COMMANDS.md#rollups), such as `cpu:1m`, only works in `QUERY`.** In PromQL, nothing is found for
-  it. Use the series of its functions, such as `cpu:1m:max`, whose newest period is missing for a few minutes.
+  it, as for any name that doesn't exist, and `warnings` says which names do. Use the series of its functions, such as
+  `cpu:1m:max`, whose newest period is missing for a few minutes.
 - The answer has no notes such as that a name doesn't look like a counter.
 - An [error](#errors) never comes with a part of the result.
 - **Points that can't be read are left out, and `warnings` names them**, as Grafana shows: the series, and the time in
