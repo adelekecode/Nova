@@ -36,9 +36,11 @@ export async function fakeStorage(port, secret, bucket) {
     for (const [name, at] of stored) if (Date.now() - at > storage.keepMs) stored.delete(name), storage.files.delete(name);
   };
   const rules = setInterval(deleteOld, 100);
-  const fail = (answer, status, code) => answer.writeHead(status).end(`<?xml version="1.0"?><Error><Code>${code}</Code></Error>`);
   const server = createServer(async (request, answer) => {
     const url = new URL(request.url, "http://storage");
+    // As AWS does it, whose answer names the key that signed.
+    const keyId = /Credential=([^/]+)/.exec(request.headers.authorization ?? "")?.[1];
+    const fail = (answer, status, code) => answer.writeHead(status).end(`<?xml version="1.0"?><Error><Code>${code}</Code><AWSAccessKeyId>${keyId}</AWSAccessKeyId></Error>`);
     storage.asked.push(`${request.method} ${request.url}`);
     if (storage.mode === "down") return fail(answer, 503, "ServiceUnavailable");
     if (storage.mode === "refusing" || !isSigned(request, url, secret)) return fail(answer, 403, "SignatureDoesNotMatch");

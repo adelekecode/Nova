@@ -206,6 +206,8 @@ test("the admin site tells of the same databases, and of backups that can't be l
   storage.mode = "refusing";
   await until("a night without the storage", async () => (await inAdmin(damaged)).kept_problem);
   await until("the end of that night", async () => (await admin("overview?range=24h")).server.backups.last.failed > 0);
+  const during = await admin("overview?range=24h");
+  assert.ok(during.reports.some(({ what, reason }) => what === "It wasn't backed up" && reason === "the storage answered 403 Forbidden SignatureDoesNotMatch"), JSON.stringify(during.reports));
   await stopConsole();
   storage.mode = "normal";
   await startConsole(false);
@@ -219,7 +221,7 @@ test("the admin site tells of the same databases, and of backups that can't be l
   // The admin learns which one it was. Its owner isn't told that it is there while that isn't sure.
   assert.equal(found.kept_backup, good);
   assert.equal((await about(damaged)).kept_backup, null);
-  const everything = JSON.stringify([later, await admin("databases")]);
+  const everything = JSON.stringify([during, later, await admin("databases")]);
   for (const secret of [SECRET, withBackups.BACKUP_KEY, withBackups.BACKUP_ACCESS_KEY_ID]) assert.ok(!everything.includes(secret));
 
   await stopConsole();

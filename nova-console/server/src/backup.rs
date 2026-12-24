@@ -631,11 +631,8 @@ async fn upload(
         .send()
         .await?;
     if !response.status().is_success() {
-        let status = response.status();
-        bail!(
-            "the storage answered {status}: {}",
-            response.text().await.unwrap_or_default()
-        );
+        // Not all that it says, as that can name keys.
+        bail!("{}", Trouble::from(response).await);
     }
     Ok(bytes)
 }
