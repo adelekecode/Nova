@@ -233,20 +233,22 @@ pub async fn execute(
 
 /// The facts of [`info`] that are about all series, and that a user that may only use some metrics doesn't get. The
 /// number of rules for retention is one, since they name metrics of all users.
-const TOTALS: [&str; 6] = [
-    "retention_rules",
-    "metrics",
-    "series",
-    "memory_bytes",
-    "segments",
-    "points",
+/// The facts of `INFO` that are about the server, and not about series. Only these are shown to a user that may only
+/// use some metrics, so that a count that is added later is left out for it until it is put here.
+const ABOUT_THE_SERVER: [&str; 6] = [
+    "version",
+    "git",
+    "rustc",
+    "profile",
+    "durability",
+    "retention",
 ];
 
-/// Returns what [`info`] returns, without the facts about all series if the user may only use some metrics.
+/// Returns what [`info`] returns, with only the facts about the server if the user may only use some metrics.
 pub fn info_for(engine: &Engine, limited: bool) -> Vec<(&'static str, String)> {
     let facts = info(engine).into_iter();
     facts
-        .filter(|(name, _)| !(limited && TOTALS.contains(name)))
+        .filter(|(name, _)| !limited || ABOUT_THE_SERVER.contains(name))
         .collect()
 }
 

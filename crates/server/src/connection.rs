@@ -48,7 +48,7 @@ use crate::{
     replication, rollups,
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    users::{Right, Rights, View, changes_data, check_metrics, right_for, right_needed},
+    users::{self, Right, Rights, View, changes_data, check_metrics, right_for, right_needed},
     writer::{Collected, Collector, CommitError, Parts},
 };
 
@@ -782,7 +782,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         };
         // Nobody has looked at the data yet, so the answer says nothing about what there is.
         let right = right_for(&request);
-        let patterns = self.seat.as_ref().and_then(|seat| seat.account().metrics());
+        // From the account that the connection is counted for, read once, as its limits.
+        let settings = self.seat.as_ref().map(|seat| seat.account().settings());
+        let patterns = settings.and_then(|settings| settings.metrics);
         let derived = || self.services.engine.derived_metrics();
         self.view = patterns.map(|patterns| Arc::new(View::new(patterns, &derived())));
         let refusal = right
@@ -1315,6 +1317,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
 
     /// Answers a request, and counts it.
     fn finish(&mut self, kind: RequestKind, started: Instant, result: Result<Reply, Refusal>) {
+        let view = self.view.as_deref();
+        let result = result.map_err(|refusal| users::as_seen_with(refusal, view));
         let metrics = self.services.monitor.metrics.request(kind);
         metrics.duration.record(started.elapsed());
         if let Err(refusal) = &result {

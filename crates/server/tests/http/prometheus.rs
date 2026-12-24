@@ -10,7 +10,8 @@ use super::{Answer, Client, LOGIN, PASSWORD, Server, Settings, WRONG_LOGIN};
 
 #[path = "../../../prometheus/tests/reading/write.rs"]
 mod write;
-use write::{Message, Series, field, number, series};
+pub use write::series;
+use write::{Message, Series, field, number};
 
 const PATH: &str = "/prometheus/api/v1/write";
 const HEADERS: &str = "Content-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\n\
@@ -52,6 +53,15 @@ async fn send(client: &mut Client, message: &[u8]) -> Answer {
 /// Sends one sample on a connection that is open already, with a login, which is a complete line or nothing.
 pub async fn send_one(client: &mut Client, login: &str) -> Answer {
     let body = compress(&Message(vec![series("prometheus_up", &[], vec![(1, 1.0)])]).encode());
+    client
+        .send(request(&format!("{HEADERS}{login}"), &body))
+        .await;
+    client.answer().await
+}
+
+/// Sends series on a connection that is open already, with a login, which is a complete line.
+pub async fn send_as(client: &mut Client, login: &str, series: Vec<Series>) -> Answer {
+    let body = compress(&Message(series).encode());
     client
         .send(request(&format!("{HEADERS}{login}"), &body))
         .await;

@@ -325,11 +325,13 @@ metrics = ["team_a_*", "shared_uptime"]
   metrics too: `LIST METRICS`, `LIST LABELS`, `LIST VALUES`, and `TOP`. Without a selector, `LIST LABELS`,
   `LIST VALUES`, `TOP LABELS`, and `TOP VALUES` go through every series of those metrics, which takes about as long as
   `LIST SERIES` of each.
-- `INFO` leaves out the numbers about all series, and the section on replication has only the role. `RETENTION` and
-  `ROLLUP` show only the rules and rollups of the user's metrics, and `TS.INFO` leaves out rules from or into series
-  of other metrics.
+- `INFO` shows only what is about the server, not about series: `version`, `git`, `rustc`, `profile`, `durability`,
+  and `retention`. The section on replication has only the role. `RETENTION` and `ROLLUP` show only the rules and
+  rollups of the user's metrics, and `TS.INFO` leaves out rules from or into series of other metrics.
 - From Prometheus, the samples of other metrics are refused with the reason `not_allowed`, and the others are stored,
   as for other reasons.
+- An error names only what the user sent. A write into the values of a rollup is refused with `ROLLUP_OUTPUT`
+  without the name of the rollup, which can be outside the user's metrics.
 - The values of a rollup are made of the points of the metric that it selects. If that is a metric that the user may
   not use, the name and the values of the rollup are as if they weren't there, also if the user may use that name.
 - `MEMORY` without a selector, `/metrics`, and `/status` are about all series, and are refused with `NOPERM`.

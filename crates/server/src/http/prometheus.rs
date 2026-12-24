@@ -28,7 +28,10 @@ use super::{
     refuse_parameters,
     store::{Outcome, Piece, Source, Writer},
 };
-use crate::{commands::Refusal, users::View};
+use crate::{
+    commands::Refusal,
+    users::{View, as_seen_with},
+};
 
 /// What the header `Accept` says if a request has another type.
 const ACCEPTED: &str = "application/x-protobuf;proto=prometheus.WriteRequest";
@@ -113,7 +116,7 @@ impl Session<'_> {
         counted.stored.add(stored as u64);
         if let Some(refusal) = failure {
             // All of it comes again, and what was refused is only counted then.
-            return Err(refusal.into());
+            return Err(as_seen_with(refusal, view).into());
         }
         let refused = samples.refused;
         counted.refuse(&refused);

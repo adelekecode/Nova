@@ -54,11 +54,11 @@ use crate::{
     commands::Refusal,
     connection::{Held, Unsent, user_connection_limit},
     hosts::is_fixed_host,
-    logins::{Fingerprint, LoginError, Logins, Seat},
+    logins::{Account, Fingerprint, LoginError, Logins, Seat},
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
     slots::Slot,
-    users::{Right, Rights, View, metric_not_allowed, right_needed},
+    users::{self, Right, Rights, View, metric_not_allowed, right_needed},
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -756,21 +756,22 @@ impl<'a> Session<'a> {
         let fingerprint = logins.fingerprint(&login);
         let known = self.known().as_ref().map(|(known, _)| *known);
         let is_known = known == Some(fingerprint);
-        // The view is the one that the users file has now.
-        let view = || {
-            let patterns = logins.account(fingerprint)?.metrics()?;
+        // The view is the one that the users file has now, for the account that the connection is counted for, so that
+        // its limits and its metrics are of the same reading of that file.
+        let view = |account: Option<Arc<Account>>| {
+            let patterns = account?.settings().metrics?;
             let derived = self.services.engine.derived_metrics();
             Some(Arc::new(View::new(patterns, &derived)))
         };
         // The user can be gone since then.
         if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
-            self.take_seat(logins, fingerprint)?;
-            return Ok((rights, view()));
+            let account = self.take_seat(logins, fingerprint)?;
+            return Ok((rights, view(account)));
         }
         let rights = self.check_login(logins, &login).await?;
-        self.take_seat(logins, fingerprint)?;
+        let account = self.take_seat(logins, fingerprint)?;
         *self.known() = Some((fingerprint, login.user.as_str().into()));
-        Ok((rights, view()))
+        Ok((rights, view(account)))
     }
 
     /// Says for the record who this is.
@@ -788,23 +789,27 @@ impl<'a> Session<'a> {
             .map(|seat| Arc::clone(seat.account().waiting()))
     }
 
-    /// Counts the connection for the user of a login, unless it is counted for that one already. Fails if the user has
-    /// as many connections as it may.
-    fn take_seat(&self, logins: &Logins, fingerprint: Fingerprint) -> Result<(), Refusal> {
+    /// Counts the connection for the user of a login, unless it is counted for that one already, and returns its
+    /// account. Fails if the user has as many connections as it may.
+    fn take_seat(
+        &self,
+        logins: &Logins,
+        fingerprint: Fingerprint,
+    ) -> Result<Option<Arc<Account>>, Refusal> {
         let Some(account) = logins.account(fingerprint) else {
-            return Ok(());
+            return Ok(None);
         };
         let mut seat = self.seat.lock().unwrap_or_else(PoisonError::into_inner);
         if seat
             .as_ref()
             .is_some_and(|seat| Arc::ptr_eq(seat.account(), &account))
         {
-            return Ok(());
+            return Ok(Some(account));
         }
         match account.take_seat() {
             Ok(taken) => {
                 *seat = Some(taken);
-                Ok(())
+                Ok(Some(account))
             }
             Err(max) => {
                 let refusal = user_connection_limit(&account, max);
@@ -950,7 +955,7 @@ impl<'a> Session<'a> {
             failure,
         } = writer.store(&mut points.stored()).await;
         if let Some(refusal) = failure.or(limit) {
-            let mut failure = Failure::from(refusal);
+            let mut failure = Failure::from(users::as_seen_with(refusal, view));
             failure.points = Some(stored);
             return Err(failure);
         }

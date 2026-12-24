@@ -230,6 +230,19 @@ impl View {
     }
 }
 
+/// Returns a refusal as a user with a view may see it. A rollup can have a name outside the view also if its values
+/// are made of the user's metrics, so its name is left out.
+#[must_use]
+pub fn as_seen_with(refusal: Refusal, view: Option<&View>) -> Refusal {
+    match (refusal.code, view) {
+        ("ROLLUP_OUTPUT", Some(_)) => Refusal::new(
+            refusal.code,
+            "the series has values of a rollup, which only Nova itself can change",
+        ),
+        _ => refusal,
+    }
+}
+
 /// Returns whether a whole text matches a pattern in which `*` stands for any text.
 fn matches_pattern(pattern: &str, text: &str) -> bool {
     let mut parts = pattern.split('*');
