@@ -293,19 +293,26 @@ class Load:
 
     def count(self, kind, answer):
         words = answer.split(" ")
-        code = f"ERR {words[1]}" if answer.startswith("ERR") and len(words) > 1 else words[0]
+        if answer.startswith("lost"):
+            code = answer
+        elif answer.startswith("ERR") and len(words) > 1:
+            code = f"ERR {words[1]}"
+        else:
+            code = words[0]
         with self.lock:
             self.answers[kind, code] += 1
 
     def run(self, kind, work, timeout=120):
         """Calls `work` with a connection again and again, and opens it again when it is lost."""
-        client = None
+        client, opened_in = None, 0
         while not self.stop.is_set():
             try:
-                client = client or Client(self.nova.address, timeout)
+                if client is None:
+                    client, opened_in = Client(self.nova.address, timeout), len(self.nova.starts)
                 work(client)
             except OSError as error:
-                if not self.restarting.is_set():
+                # A connection to a Nova that was restarted since is expected to be lost.
+                if not self.restarting.is_set() and opened_in == len(self.nova.starts):
                     self.count(kind, f"lost: {type(error).__name__}")
                 if client:
                     client.close()
@@ -505,10 +512,11 @@ class Load:
     # Work that people do now and then. Every answer must be right, and any refusal is a failure.
 
     def chore_answer(self, kind, answer, good):
-        self.count(kind, answer[:30])
         if not good(answer):
+            self.count(kind, answer[:30])
             self.fail(f"{kind} was answered {answer[:200]}")
         else:
+            self.count(kind, "right")
             self.checks[kind] += 1
 
     def backup(self, client, round_number):
@@ -529,7 +537,8 @@ class Load:
 
     def deletion(self, client, round_number):
         name = f'soak.doomed{{round="{round_number}"}}'
-        first = now_ms() - 60_000
+        # Just now, so that no retention can take them before the check.
+        first = now_ms() - 20
         points = " ".join(f"{name} {first + step} {value(name, first + step)}" for step in range(20))
         self.chore_answer("deletion", client.send(f"BATCH {points}"), lambda text: text == "OK")
         self.chore_answer("deletion", client.send(f"DELETE {name} {first + 5} {first + 9}"),
