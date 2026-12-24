@@ -1074,9 +1074,9 @@ impl Engine {
     /// Stores several independent writes, and makes them durable as [`Durability`] says. Only
     /// [`Durability::Always`] synchronizes each on its own.
     ///
-    /// Returns one result for each write, in order, with the number of series that it created. A write that would exceed a limit on series or
-    /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
-    /// order, and only after all of them are stored.
+    /// Returns one result for each write, in order, with the number of series that it created. A write that would
+    /// exceed a limit on series or memory is refused on its own, and the others go ahead. The accepted writes
+    /// become visible in order, and only after all of them are stored.
     ///
     /// A crash during the call can leave some of the writes stored, but each one is stored
     /// completely or not at all.
