@@ -1,0 +1,12 @@
+{{- $name := include "nova.name" . -}}
+Nova is at {{ $name }}.{{ .Release.Namespace }}:{{ if .Values.tls.secretName }}7425, encrypted{{ else }}7422, not encrypted{{ end }}.
+{{- if gt (int .Values.replicas) 0 }}
+Reads that may be a little older can go to {{ $name }}-read instead.
+
+AUTOMATIC FAILOVER IS OFF. If the primary is lost for good, no server accepts writes until you promote a replica:
+deploy/kubernetes/README.md says how.
+{{- end }}
+
+To look into it:
+
+  kubectl exec -it -n {{ .Release.Namespace }} {{ include "nova.writeTo" . }} -- nova-cli

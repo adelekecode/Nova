@@ -1,0 +1,75 @@
+# Nova has no released image yet. Build one and push it to a registry that your cluster can read, as
+# deploy/kubernetes/README.md says.
+image:
+  repository: nova
+  tag: dev
+  pullPolicy: IfNotPresent
+  # The version of the primary, if it isn't the same. For an upgrade, replicas come first: set `tag` to the new version
+  # and this to the old one, and remove it once the replicas are ready.
+  primaryTag: ""
+imagePullSecrets: []
+
+# Required. The name of a Secret with the key `password`, and with replicas also `users.toml` and `replica-password`.
+# deploy/kubernetes/README.md says how to make it. The chart never makes a password itself, and none belongs in here.
+existingSecret: ""
+
+# How many replicas follow the primary, up to 8. With 0, there is one server.
+#
+# AUTOMATIC FAILOVER IS OFF, and this chart can't turn it on: if the primary is lost for good, no server accepts writes
+# until you promote a replica.
+replicas: 0
+
+# For after a promotion: the pod that is the primary now, such as nova-replica-0. The Service for writes leads there, and
+# all others that start with an empty disk follow it. This promotes nothing. Empty for the first primary.
+writeTo: ""
+
+replication:
+  # Replicas get their password and all data from the primary. Without tls, that isn't encrypted, so with replicas you
+  # have to say here that nobody else can read on the network between your pods.
+  allowUnencrypted: false
+  # A replica that is further behind than this many milliseconds isn't ready, and gets no reads. 0 sets no limit. Use
+  # 1000 or more.
+  maxLagMs: 0
+
+# Encrypts all connections, if there is a Secret with a certificate: tls.crt and tls.key, as cert-manager makes them.
+# With replicas, the certificate has to be for the names of the Services and pods, which the README lists.
+tls:
+  secretName: ""
+  # The key in that Secret with the certificate that replicas trust. Empty to trust those of public issuers.
+  caKey: ca.crt
+
+# Points and queries over HTTP, on port 7424.
+http:
+  enabled: false
+
+storage:
+  size: 20Gi
+  # Empty for the default of the cluster.
+  className: ""
+
+# Nova sees the limit of the memory, and lowers its own limits to fit.
+resources:
+  requests:
+    cpu: 500m
+    memory: 2Gi
+  limits:
+    memory: 2Gi
+
+# Any other setting of docs/OPERATIONS.md#configuration-file by its name, such as `retention: 30d`.
+settings: {}
+
+# More volumes for each server, such as one for backups, and where they are in its files.
+extraVolumes: []
+extraVolumeMounts: []
+
+service:
+  type: ClusterIP
+  annotations: {}
+
+# Nova gives clients up to 5 seconds, and then writes everything in memory to disk.
+terminationGracePeriodSeconds: 120
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

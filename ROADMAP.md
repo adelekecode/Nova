@@ -292,7 +292,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Per-tenant quotas and resource isolation where multi-tenancy is enabled
 - [ ] Upgrade, downgrade, and rollback procedures
 - [ ] Storage migration tooling
-- [ ] Kubernetes manifests, Helm chart, and operator only after process semantics stabilize
+- [ ] Kubernetes manifests, Helm chart, and operator. There are [manifests and a small Helm
+  chart](deploy/kubernetes/README.md) that nobody has tried on a cluster yet, and no operator
 - [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has
   [a page](docs/guides/problems/README.md) that says what to do, and the guide to capacity is missing
 - [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
