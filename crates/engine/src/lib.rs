@@ -1890,7 +1890,7 @@ impl Engine {
             disk: disk_status,
             disk_failure,
             is_waiting_for_room: failures.is_waiting_for_room,
-            damaged_logs: recovery::damaged_logs(&self.shared.directory),
+            damaged_logs: failures.damaged_logs,
         }
     }
 
@@ -2048,7 +2048,33 @@ impl Shared {
                 self.replace_log(&mut active);
             }
         }
+        // Also the notes about missing logs, which were written before. Notes are only ever written at the start.
+        if self.read_damaged_logs() {
+            // So that the background thread reads them again when someone deletes them.
+            self.signals.request();
+        }
         Ok(())
+    }
+
+    /// Reads the notes about damaged logs again, for the status, and returns whether there are any. If the directory
+    /// can't be read, the status keeps what it had.
+    fn read_damaged_logs(&self) -> bool {
+        match recovery::damaged_logs(&self.directory) {
+            Ok(logs) => {
+                let is_any = !logs.is_empty();
+                self.lock_failures().damaged_logs = logs;
+                is_any
+            }
+            Err(error) => {
+                warn!(%error, "failed to read the notes about damaged logs");
+                self.has_damaged_logs()
+            }
+        }
+    }
+
+    /// Returns whether the status shows notes about damaged logs.
+    fn has_damaged_logs(&self) -> bool {
+        !self.lock_failures().damaged_logs.is_empty()
     }
 
     /// Notes the logs that are missing, although later ones are there. Writes in them are lost.

@@ -75,6 +75,8 @@ const KEPT_PERIOD: Duration = if cfg!(test) {
 };
 /// How many copies of indexes are written in one round, so that other work doesn't wait long.
 const COPIES_AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
+/// How often the notes about damaged logs are read again while there are any, since people delete them by hand.
+const DAMAGED_LOGS_PERIOD: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
 /// How often notes about lost points are checked again.
 const NOTES_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// When segments that can't be read are tried again, after the start or the last attempt. The last pause repeats.
@@ -529,6 +531,8 @@ pub struct Checkpointer {
     unusable_tries: usize,
     /// When to check the notes about lost points again.
     notes_at: Instant,
+    /// When the notes about damaged logs are read again, if there are any.
+    damaged_logs_at: Instant,
     settling: Settling,
     /// The log that takes new writes and when that was first seen, if it has points.
     memory_since: Option<(u64, Duration)>,
@@ -590,6 +594,7 @@ impl Checkpointer {
             unusable_at,
             unusable_tries: 0,
             notes_at: Instant::now(),
+            damaged_logs_at: Instant::now(),
             settling,
             memory_since: None,
             kept_removed_at: None,
@@ -639,6 +644,7 @@ impl Checkpointer {
             self.write_index_copies();
             // Only what nothing else could make room for.
             self.remove_kept_logs();
+            self.read_damaged_logs();
             if self.is_failing() && self.has_made_room && self.try_checkpoint() {
                 // Nothing could be merged before that, and writes may need it.
                 shared.signals.request();
@@ -816,12 +822,17 @@ impl Checkpointer {
         // After a failure, looking for points to remove has to wait as well.
         let next = self.merge_at.or(expiry_at);
         let notes_at = self.shared.gaps.has_any().then_some(self.notes_at);
+        let damaged_logs_at = self
+            .shared
+            .has_damaged_logs()
+            .then_some(self.damaged_logs_at);
         let gaps_at = self.shared.gaps.next_due().into_iter().chain(notes_at);
         let next = next
             .into_iter()
             .chain(self.removal_at)
             .chain(self.unusable_at)
             .chain(self.kept_due())
+            .chain(damaged_logs_at)
             .chain(gaps_at)
             .min();
         next.map_or(Wait::Request, Wait::RequestUntil)
@@ -964,6 +975,8 @@ impl Checkpointer {
         match nova_storage::on_disk(|| recovery::remove_oldest_kept(&self.shared.directory)) {
             Ok(Some(note)) => {
                 self.kept_removed_at = Some(Instant::now());
+                // At once, so that the status no longer shows it.
+                self.damaged_logs_at = Instant::now();
                 self.shared.metrics.damaged_logs_removed.increment();
                 warn!(
                     log = note.log,
@@ -977,6 +990,17 @@ impl Checkpointer {
                 warn!(%error, "failed to delete the files kept for a damaged log on a full disk");
             }
         }
+    }
+
+    /// Reads the notes about damaged logs again when that is due, while the status shows any, so that it no longer
+    /// shows those that someone deleted. Off the memory lock, so that the status never waits for the disk.
+    fn read_damaged_logs(&mut self) {
+        let now = Instant::now();
+        if self.damaged_logs_at > now || !self.shared.has_damaged_logs() {
+            return;
+        }
+        self.damaged_logs_at = now + DAMAGED_LOGS_PERIOD;
+        self.shared.read_damaged_logs();
     }
 
     /// When kept files can be deleted next, while the disk is too full for writes.
