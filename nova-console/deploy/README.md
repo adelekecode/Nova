@@ -104,6 +104,10 @@ only sees those without a mark.
 The bucket needs its rules to keep backups for more than 3 days, or the last good one is gone before it is stored again.
 A copy takes as much room as the backup, and up to three of them exist at a time.
 
+A full disk ends this too early. Nova then deletes the files that it kept for damaged logs, the oldest first. Without
+them the database counts as whole again, although points are missing, and its last good backup is gone after at most 8
+days. If you want that backup, restore it before then, or download it.
+
 The bucket and both rules exist already for the hosted console. What is left:
 
 1. In Cloudflare: **R2 > Manage API tokens > Create Account API token**. Permission **Object Read & Write**, for the

@@ -26,7 +26,8 @@ function isSigned(request, url, secret) {
 }
 
 /**
- * `files` can be changed. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do. `mode` is "normal", "down", "refusing", or "slow", which sends little at a time.
+ * `files` can be changed. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do.
+ * `mode` is "normal", "down", "refusing", or "slow", which sends little at a time.
  */
 export async function fakeStorage(port, secret, bucket) {
   const storage = { files: new Map(), mode: "normal", asked: [], changed: [], pageSize: 1000, keepMs: Infinity };
