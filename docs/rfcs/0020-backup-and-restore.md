@@ -259,7 +259,7 @@ nova-server repair --data-dir ./nova-data --accept-loss 17
   is no word for all of them, so that everyone looks at the list first.
 - **It ends the notes of that segment** that have no block. For a segment that is still in the manifest but can't be
   opened, it also takes it out, and keeps the file with `.lost-1` added to its name. That matters as much: while such a
-  segment is waited for, nothing older is merged and no points are removed from disk.
+  segment is waited for, no points are removed from disk.
 - **Without `--apply`, it only says what would change:** also that earlier values can become visible again, where the
   lost points had replaced them, and that older backups may still have them.
 - **There is always a record.** The output names each note, and the [record of administrative

@@ -707,9 +707,9 @@ place, and the log names it. Reads that may need its points go on without them: 
 read, only those of the series and times it holds lack something. Otherwise nothing says which series the segment had, so
 every answer may lack something, also of series that Nova doesn't know anymore. Answers [say so](COMMANDS.md#queries).
 Writes go on. Nova tries the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late
-after a restart costs nothing. Until then, older segments aren't merged and no points are removed from disk. `/status`
-shows `segments_unusable` and a [problem](guides/problems/segments-missing.md), and `/metrics` has
-`nova_unusable_segments`. If the file is gone for good, restore it from a backup.
+after a restart costs nothing. Until then, segments from before it aren't merged with those from after it, and no points
+are removed from disk. `/status` shows `segments_unusable` and a [problem](guides/problems/segments-missing.md), and
+`/metrics` has `nova_unusable_segments`. If the file is gone for good, restore it from a backup.
 
 **A damaged block of points doesn't stop reads either.** A read that finds one reads it again at once, after asking the
 system to forget its cached copy, because the damage may have been in memory or in the cache. If it is still damaged,

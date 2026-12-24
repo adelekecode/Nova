@@ -1601,21 +1601,19 @@ impl Checkpointer {
     /// Returns the segments on disk, and their sizes as the merge policy sees them: with [`FINISHED_BYTES`] for those
     /// that can't be merged now, and between those that no merge may join.
     fn sizes_to_merge(&self) -> (Vec<Arc<DiskSegment>>, Divided) {
-        let (segments, places, in_round, older) = {
+        let (segments, places, in_round) = {
             let files = self.shared.lock_files();
             let in_round = files.notes.in_round().clone();
             (
                 files.store.segments().to_vec(),
                 divisions(&files.store),
                 in_round,
-                // These stay as they are while one before them can't be read, so that the order of segments is kept.
-                files.store.older_than_unusable(),
             )
         };
-        let sizes = segments.iter().enumerate().map(|(position, segment)| {
+        let sizes = segments.iter().map(|segment| {
             let path = segment.path();
             // This keeps it and the segments on either side of it apart.
-            if self.damaged.contains(path) || in_round.contains(path) || position < older {
+            if self.damaged.contains(path) || in_round.contains(path) {
                 FINISHED_BYTES
             } else {
                 segment.file_bytes()
@@ -1999,14 +1997,15 @@ pub mod tests {
     };
 
     use nova_query::{Cancellation, Limits, Query, Selection, TimeRange};
+    use nova_storage::SegmentStore;
     use nova_types::{Point, SeriesKey};
     use proptest::prelude::*;
     use tempfile::{TempDir, tempdir};
 
     use super::{DiskSegment, Stage};
     use crate::{
-        Engine, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions, UnclearStart,
-        inspect_logs, logs,
+        Engine, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions,
+        SEGMENTS_DIRECTORY_NAME, UnclearStart, inspect_logs, logs,
         merge_policy::{FAN_OUT, MergePreview},
         repair_logs,
         retention::tests::{DAY, START, Setup, let_it_run, read, wait_until, write},
@@ -3127,6 +3126,96 @@ pub mod tests {
         drop(engine);
         let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
         check(&engine, &model, "after a restart");
+    }
+
+    /// Segments on both sides of one that can't be read are merged, but never across it. Every segment has other values
+    /// for the same points, so any change of their order would show, at the latest once all of them can be read.
+    #[test]
+    fn segments_around_one_that_cant_be_read_are_merged_among_themselves() {
+        const SEGMENTS: usize = 2 * FAN_OUT + 1;
+        let name = |path: &Path| path.file_name().unwrap().to_owned();
+        for lost in (0..SEGMENTS)
+            .map(|position| vec![position])
+            .chain([vec![1, FAN_OUT + 1], vec![FAN_OUT, FAN_OUT + 1]])
+        {
+            for has_index_copy in [true, false] {
+                let context = format!("without {lost:?}, copies {has_index_copy}");
+                let directory = tempdir().unwrap();
+                drop(Engine::open_with_limits(directory.path(), limits(1_000)).unwrap());
+                let (mut all, mut without) = (Model::new(), Model::new());
+                let mut paths = Vec::new();
+                let segments = directory.path().join(SEGMENTS_DIRECTORY_NAME);
+                let mut store = SegmentStore::open(&segments).unwrap();
+                for position in 0..SEGMENTS {
+                    let mut writer = store.create_segment().unwrap();
+                    let value = f64::from(u32::try_from(position).unwrap());
+                    // Each also has a point that no other has.
+                    let own = 20 + i64::try_from(position).unwrap();
+                    let mut order: Vec<_> = (0..SERIES.len()).collect();
+                    order.sort_by_key(|&index| series(index));
+                    for index in order {
+                        let timestamps = [3, 7, 11, own];
+                        for timestamp in timestamps {
+                            all.insert((index, timestamp), value);
+                            if !lost.contains(&position) {
+                                without.insert((index, timestamp), value);
+                            }
+                        }
+                        let points = timestamps.map(|timestamp| Point::new(timestamp, value));
+                        writer.add_series(&Arc::new(series(index)), points).unwrap();
+                    }
+                    let segment = Arc::new(writer.finish().unwrap());
+                    paths.push(segment.path().to_owned());
+                    let first_log = store.first_log();
+                    store.commit(&[segment], first_log).unwrap();
+                }
+                drop(store);
+                let elsewhere = directory.path().join("elsewhere");
+                fs::create_dir(&elsewhere).unwrap();
+                let mut moved = Vec::new();
+                for &position in &lost {
+                    let path = &paths[position];
+                    fs::rename(path, elsewhere.join(name(path))).unwrap();
+                    moved.push(path.clone());
+                    if !has_index_copy {
+                        // It is only read at a start, so it stays away.
+                        fs::remove_file(path.with_extension("index")).ok();
+                    }
+                }
+
+                let engine = Engine::open_with_limits(directory.path(), limits(1_000)).unwrap();
+                // Each stretch between those that are lost is merged by itself.
+                let (mut stretches, mut can_merge, mut start) = (0, false, 0);
+                for end in lost.iter().copied().chain([SEGMENTS]) {
+                    stretches += usize::from(end > start);
+                    can_merge |= end - start >= FAN_OUT;
+                    start = end + 1;
+                }
+                let before = SEGMENTS - lost.len();
+                wait_until(&format!("merges {context}"), || {
+                    engine.preview_merge().merges == 0
+                        && (!can_merge || engine.disk_segment_count() < before)
+                        && engine.shared.signals.is_waiting()
+                });
+                let left = engine.disk_segment_count();
+                assert!(left >= stretches, "{context}: {left}");
+                assert_eq!(engine.status().unusable_segments, lost.len(), "{context}");
+                check(&engine, &without, &context);
+
+                for path in &moved {
+                    fs::rename(elsewhere.join(name(path)), path).unwrap();
+                }
+                wait_until("the segments to be read again", || {
+                    engine.status().unusable_segments == 0
+                });
+                check(&engine, &all, &format!("{context}, once they are back"));
+                let_it_run(&engine);
+                check(&engine, &all, &format!("{context}, merged"));
+                drop(engine);
+                let engine = Engine::open_with_limits(directory.path(), limits(1_000)).unwrap();
+                check(&engine, &all, &format!("{context}, after a restart"));
+            }
+        }
     }
 
     proptest! {

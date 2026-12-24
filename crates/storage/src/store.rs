@@ -310,21 +310,19 @@ impl SegmentStore {
         opened
     }
 
-    /// Returns how many of [`SegmentStore::segments`] are older than the newest segment that can't be read. A merge of
-    /// those could change which of two values of a point is newer once it can be read again.
-    #[must_use]
-    pub fn older_than_unusable(&self) -> usize {
-        let is_unusable = |number: &u64| {
-            self.unusable
-                .iter()
-                .any(|segment| segment.number == *number)
-        };
-        let live = &self.manifest.segments;
-        let newest = live.iter().rposition(is_unusable).unwrap_or(0);
-        live[..newest]
-            .iter()
-            .filter(|number| !is_unusable(number))
-            .count()
+    /// Returns where the segments that can't be read belong among [`SegmentStore::segments`]: for each of them, how many
+    /// of those are older. A merge of segments from both sides of such a place could change which of two values of a
+    /// point is newer once it can be read again, and [`SegmentStore::replace`] refuses it.
+    pub fn unusable_places(&self) -> impl Iterator<Item = usize> {
+        let mut older = 0;
+        let live = self.manifest.segments.iter();
+        live.filter_map(move |number| {
+            if self.is_unusable(*number) {
+                return Some(older);
+            }
+            older += 1;
+            None
+        })
     }
 
     /// Returns the number of the first log that has to be replayed. Everything in the logs before
