@@ -4,7 +4,8 @@ use std::{fs, path::Path, sync::Arc};
 
 use nova_storage::{
     Backup, BackupFile, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, RestoreWriter,
-    RollupFunctions, SegmentStore, StorageError, StoredDeletion, StoredDescription, StoredRollup,
+    RollupFunctions, RollupOutput, SegmentStore, StorageError, StoredDeletion, StoredDescription,
+    StoredRollup,
     StoredRule, StoredRules, StoredTarget, check_backup, load_deletions, load_rules,
     read_descriptions,
 };
@@ -390,6 +391,7 @@ fn rules_with_rollup(number: u64) -> StoredRules {
         retention_ms: 0,
         created: 0,
         functions: RollupFunctions::ALL,
+        output: RollupOutput::Named,
         selector: "cpu".to_owned(),
         name: "cpu:1m".to_owned(),
     };

@@ -3,7 +3,7 @@
 use std::fs;
 
 use nova_storage::{
-    RollupFunctions, StoredRollup, StoredRule, StoredRules, load_rules, store_rules,
+    RollupFunctions, RollupOutput, StoredRollup, StoredRule, StoredRules, load_rules, store_rules,
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
 use tempfile::tempdir;
@@ -19,10 +19,16 @@ fn rollup() -> impl Strategy<Value = StoredRollup> {
         RollupFunctions::SUM,
         RollupFunctions::COUNT,
     ];
-    let functions = prop::sample::subsequence(functions.to_vec(), 1..=4).prop_map(|functions| {
+    let named = prop::sample::subsequence(functions.to_vec(), 1..=4).prop_map(|functions| {
         let none = RollupFunctions::default();
-        functions.into_iter().fold(none, RollupFunctions::with)
+        let functions = functions.into_iter().fold(none, RollupFunctions::with);
+        (functions, RollupOutput::Named)
     });
+    // A rollup into one series has exactly one function, which can be the average.
+    let mut one = functions.to_vec();
+    one.push(RollupFunctions::AVG);
+    let series = prop::sample::select(one).prop_map(|function| (function, RollupOutput::Series));
+    let functions = prop_oneof![named, series];
     (
         text(),
         text(),
@@ -31,7 +37,13 @@ fn rollup() -> impl Strategy<Value = StoredRollup> {
         any::<(u64, i64, bool)>(),
     )
         .prop_map(
-            |(selector, name, functions, width_ms, (retention_ms, created, is_removed))| {
+            |(
+                selector,
+                name,
+                (functions, output),
+                width_ms,
+                (retention_ms, created, is_removed),
+            )| {
                 StoredRollup {
                     number: 0,
                     is_removed,
@@ -39,6 +51,7 @@ fn rollup() -> impl Strategy<Value = StoredRollup> {
                     retention_ms,
                     created,
                     functions,
+                    output,
                     selector,
                     name,
                 }

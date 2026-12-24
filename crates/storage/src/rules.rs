@@ -226,7 +226,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{FILE_NAME, HEADER_BYTES, StoredRule, StoredRules, load_rules, read, store_rules};
-    use crate::{RollupFunctions, StorageError, StoredRollup, copies::second, format};
+    use crate::{
+        RollupFunctions, RollupOutput, StorageError, StoredRollup, copies::second, format,
+    };
 
     fn rules() -> Vec<StoredRule> {
         [("cpu", 1000), (r#"cpu{host="wéb 1"}"#, 0), ("", u64::MAX)]
@@ -245,6 +247,7 @@ mod tests {
             retention_ms: 5 * number,
             created: -2,
             functions: RollupFunctions::MIN.with(RollupFunctions::COUNT),
+            output: RollupOutput::Named,
             selector: "cpu".to_owned(),
             name: "wéb".to_owned(),
         }
@@ -344,6 +347,9 @@ mod tests {
             rollup[position] = value;
             rollup.to_vec()
         };
+        // One function of one series, as `TS.CREATERULE` makes it.
+        let mut into_series = changed(34, 16);
+        into_series[38] = 1;
         for (next, entries, code) in [
             (0_u64, default.to_vec(), None),
             (1, default.to_vec(), Some("CORRUPT")),
@@ -368,8 +374,11 @@ mod tests {
             (1, changed(9, 2), Some("UNSUPPORTED_VERSION")),
             (1, changed(10, 0), Some("CORRUPT")),
             (1, changed(34, 0), Some("CORRUPT")),
-            (1, changed(34, 16), Some("UNSUPPORTED_VERSION")),
-            (1, changed(38, 1), Some("UNSUPPORTED_VERSION")),
+            (1, changed(34, 16), Some("CORRUPT")),
+            (1, changed(34, 32), Some("UNSUPPORTED_VERSION")),
+            (1, changed(38, 1), Some("CORRUPT")),
+            (1, into_series, None),
+            (1, changed(38, 2), Some("UNSUPPORTED_VERSION")),
             (1, changed(39, 1), Some("CORRUPT")),
         ] {
             let mut bytes = format::header(*b"NVRL", 2).to_vec();
