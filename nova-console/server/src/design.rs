@@ -178,6 +178,8 @@ fn messages_of(asked: Asked, database: &str) -> ApiResult<Vec<Value>> {
             let mut text = format!("<database>\n{database}</database>\n");
             if !dashboard.is_empty() {
                 let charts = serde_json::to_string(&dashboard).map_err(anyhow::Error::from)?;
+                // The same in JSON, but nothing in it can end the tag.
+                let charts = charts.replace('<', "\\u003c");
                 let _ = writeln!(text, "<dashboard>\n{charts}\n</dashboard>");
             }
             let clock = clock.as_deref().unwrap_or("unknown");

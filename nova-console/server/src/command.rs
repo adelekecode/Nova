@@ -4,6 +4,7 @@
 //! means, not by how it is written.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     time::Instant,
 };
@@ -53,6 +54,17 @@ enum Outcome {
     Text {
         text: String,
     },
+}
+
+/// A name as it is, or in quotes if it would otherwise be several lines and could look like something else.
+fn one_line(name: &str) -> Cow<'_, str> {
+    if name
+        .contains(|letter: char| letter.is_control() || matches!(letter, '\u{2028}' | '\u{2029}'))
+    {
+        Cow::Owned(format!("\"{}\"", escape(name)))
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 impl Answer {
@@ -109,13 +121,14 @@ impl Answer {
             }
             Outcome::Names { names, has_more } => {
                 let more = if *has_more { ", and more" } else { "" };
+                let names: Vec<_> = names.iter().map(|name| one_line(name)).collect();
                 let _ = writeln!(text, "{}{more}", names.join(", "));
             }
             Outcome::Counts { columns, rows } => {
                 let _ = writeln!(text, "{}", columns.join(", "));
                 for (name, numbers) in rows.iter().take(60) {
                     let numbers: Vec<String> = numbers.iter().map(ToString::to_string).collect();
-                    let _ = writeln!(text, "{name}: {}", numbers.join(", "));
+                    let _ = writeln!(text, "{}: {}", one_line(name), numbers.join(", "));
                 }
             }
             Outcome::Facts { facts } => {
