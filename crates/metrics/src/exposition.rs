@@ -220,6 +220,13 @@ group_jobs_sum 701
     }
 
     #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "jobs_total would end with it twice")]
+    fn a_counter_is_named_without_total() {
+        Exposition::default().counter("jobs_total", "Finished jobs.", 7);
+    }
+
+    #[test]
     fn text_cannot_break_out_of_its_place() {
         let mut text = Exposition::default();
         text.gauges("g", "a\nb", [(&[("l", "q\"\\\n} 1")][..], 1)]);

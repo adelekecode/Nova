@@ -3553,6 +3553,7 @@ async fn an_up_to_date_replica_takes_over_once_the_witness_is_back() {
     ] {
         assert!(metrics.contains(line), "{line} in:\n{metrics}");
     }
+    assert!(!metrics.contains("_total_total"), "{metrics}");
     replica.stop().await;
     witness.stop().await;
 }

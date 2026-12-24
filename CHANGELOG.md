@@ -396,6 +396,12 @@ Nova has not had a release yet.
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
   for searches without a metric. A database that was restored from a backup with such gaps lists the series that the
   backup names. `/status` shows a [problem](docs/guides/problems/segments-missing.md) while a segment can't be read.
+- **`/metrics` names the takeovers `nova_failovers_total`** and the messages between voters that were dropped
+  `nova_failover_messages_dropped_total`, as the documentation says. Both names ended in `_total` twice, so an alert
+  for a takeover never fired. Change a dashboard or an alert that uses the name with `_total_total`.
+  [Alerts for a pair](docs/guides/pairs.md#on-three-machines)
+- **Only a primary shows `nova_replicas`.** A witness and a server that was replaced showed 0, which looked like a
+  primary that has no copy of its writes.
 - **A backup warns of a segment with a damaged index only if its points would be lost.** Nova keeps a copy of each index
   and uses it at the next start, but the warning said that the database couldn't be opened again. It now appears only if
   the copy is damaged too, and says that the points in these segments can't be read anymore after a stop.
