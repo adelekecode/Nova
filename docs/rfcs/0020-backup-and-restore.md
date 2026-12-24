@@ -242,10 +242,10 @@ errors. If it says neither which series nor when, that is every answer about poi
 - A backup doesn't copy notes that have ended by these rules, and a replica ends its own.
 
 **By a person: proposed, not built.** With `forever` as a limit, or without a time, only a person can say that the
-points are gone. Others do this in two ways. Redis doesn't start with a damaged file. `redis-check-aof --fix` cuts it
-while the server is stopped, and its documentation doesn't mention any record of what was lost. Ceph and Elasticsearch
-have a command for it that names what is lost and says so in its words: `mark_unfound_lost`, and
-`allocate_empty_primary` with `accept_data_loss`.
+points are gone. Others do this in two ways. Redis doesn't start with a file that is damaged in the middle.
+`redis-check-aof --fix` cuts it off there while the server is stopped, and its documentation doesn't mention any record
+of what was lost. Ceph and Elasticsearch have a command for it that names what is lost and says so in its words:
+`mark_unfound_lost`, and `allocate_empty_primary` with `accept_data_loss`.
 
 `nova-server repair` already gives up a lost file on purpose, with `--without RULES`. It gets one more option of that
 kind:
