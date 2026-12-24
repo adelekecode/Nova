@@ -15,7 +15,7 @@ No. Refused writes are missing until they are sent again, and everything else is
 ## What to do
 
 1. If the machine has memory to spare, set a higher `max_memory_bytes` in the [settings](../settings.md), and restart.
-   The process can take about 20% more than that.
+   The process can take [twice as much](../capacity.md#memory).
 2. Find out where the series come from:
 
    ```bash

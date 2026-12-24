@@ -1021,8 +1021,9 @@ if a read of the last 10 minutes isn't answered.
 - It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
   give it back.
 
-In the test, Nova itself used about 300 MiB, while `memory_bytes` said 125 to 150 MiB. The rest is the program, its
-threads, and memory that was freed but is kept for later. So plan for about twice what `memory_bytes` says.
+In eight runs of the test, Nova itself mostly used about 230 MiB, and 390 MiB at most, while `memory_bytes` mostly said
+120 to 150 MiB. The rest is the program, its threads, queries, and memory that was freed but is kept for later. So
+[plan for twice `max_memory_bytes`](guides/capacity.md#memory), 512 MiB here.
 
 **What gets refused first**, as memory gets short, always with a code and the connection kept open:
 
@@ -1040,7 +1041,8 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 
 **What to look at.** `/status` on the status address shows:
 
-- `memory_level`: 0 while memory is plentiful, up to 3.
+- `memory_level`: `no` while memory is plentiful, and what Nova does about it at the other levels. The metric
+  `nova_memory_level` has the number.
 - `memory_bytes`: what Nova counts, and `max_memory_bytes`.
 - `memory_allocator`: `jemalloc 5.4.0 (background_thread:true,dirty_decay_ms:1000,narenas:4); a thread of its own
   gives freed pages back` on Linux, and
@@ -1050,7 +1052,7 @@ makes. Once memory is back, the levels go down one at a time after 30 calm secon
 The metrics are `nova_memory_level`, `nova_memory_bytes` and `nova_memory_limit_bytes`. The log says at the start which
 limits Nova lowered and how many queries run at once, and when each level starts and ends.
 
-If `memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
+If `nova_memory_level` stays above 0 for a long time, or new series are refused, the machine needs more memory, or fewer
 other programs on it.
 
 ### Mistakes in settings
