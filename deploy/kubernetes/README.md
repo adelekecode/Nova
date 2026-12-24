@@ -86,8 +86,15 @@ The disks have 20 GiB, and each server 2 GiB of memory. Change both before the f
 later, and only with some storage classes. Nova sees the limit of the memory and [lowers its own to
 fit](../../docs/OPERATIONS.md#when-memory-gets-short).
 
-**From one server to replicas:** add `users.toml` and `replica-password` to the Secret, and apply
-`primary-and-replicas.yaml` over `single.yaml`. The data stays. The server starts again once.
+**From one server to replicas:** make `users.toml` and `replica-password` as [above](#2-a-secret-with-the-password), and
+add them to the Secret. The password in it stays. Then apply the other file over `single.yaml`. The data stays too, and
+the server starts again once.
+
+```bash
+kubectl create secret generic nova --from-file=users.toml --from-file=replica-password \
+  --dry-run=client --output=yaml | kubectl apply --server-side -f -
+kubectl apply -f deploy/kubernetes/primary-and-replicas.yaml
+```
 
 ## What Kubernetes asks Nova
 
@@ -176,9 +183,10 @@ data. The chart encrypts all connections, those of replicas included, with a cer
 helm install nova deploy/kubernetes/chart --set existingSecret=nova --set tls.secretName=nova-tls
 ```
 
-Clients then use port 7425. The certificate has to be for each name that somebody connects to. With replicas and the
-release `nova`, that is `nova`, `nova-read`, and `*.nova-pods`, and the longer forms that your clients use, such as
-`nova.default.svc`. The key `ca.crt` has the certificate that replicas trust. If it isn't in the Secret, set
+Clients then use port 7425. The certificate has to be for each name that somebody connects to. With two replicas and the
+release `nova`, that is `nova`, `nova-read`, `nova-0.nova-pods`, `nova-replica-0.nova-pods`, and
+`nova-replica-1.nova-pods`, and the longer forms that your clients use, such as `nova.default.svc`. **Name each pod:**
+replicas don't accept `*.nova-pods`, because too little follows the `*`. The key `ca.crt` has the certificate that replicas trust. If it isn't in the Secret, set
 `tls.caKey` to the empty text, and they trust public issuers. Nova uses a new certificate without a restart.
 
 ## Backups

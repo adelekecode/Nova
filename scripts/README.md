@@ -191,3 +191,16 @@ If `nova-bench` warns that requests were never sent, the results only show that 
 | `PREPARED_POINTS` | 10000000 | Points in each of them |
 | `PREPARE_SECONDS` | 1800 | The script stops if preparing takes longer |
 | `PORT`, `STATUS_PORT` | 17422, 17423 | Ports on this machine |
+
+## Kubernetes
+
+`python3 scripts/kubernetes_check.py chart` checks the [chart](../deploy/kubernetes/README.md) with Helm. With `cluster`
+in place of `chart`, it follows the whole guide: one server, replicas, a promotion, and the chart with encryption. It
+uses the current cluster of `kubectl` and **deletes the disks that it made there**, so give it one to throw away. CI does
+this with [kind](https://kind.sigs.k8s.io) when these files change, and once a week:
+
+```bash
+docker build --tag nova:dev .
+kind create cluster && kind load docker-image nova:dev
+python3 scripts/kubernetes_check.py cluster
+```
