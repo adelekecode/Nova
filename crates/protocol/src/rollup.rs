@@ -339,6 +339,9 @@ mod tests {
         let longer = text.replace(" -5 3", " -5 3 new");
         assert_eq!(parse_rollup_list(&longer).unwrap(), list);
         assert_eq!(parse_rollup_list("ROLLUPS 0").unwrap(), []);
+        // A rule that `TS.CREATERULE` made can keep the average.
+        let average = parse_rollup_list("ROLLUPS 1 b a 1m AVG forever - - 0").unwrap();
+        assert_eq!(average[0].definition.functions, [Function::Avg]);
         for text in [
             "",
             "ROLLUPS",
@@ -347,7 +350,7 @@ mod tests {
             "ROLLUPS x",
             "ROLLUPS 2 a cpu 1m SUM 1d - - 0",
             "ROLLUPS 1 a cpu 1m SUM 1d - -",
-            "ROLLUPS 1 a cpu 1m AVG 1d - - 0",
+            "ROLLUPS 1 a cpu 1m TWA 1d - - 0",
             "ROLLUPS 1 a cpu 1m SUM 1d x - 0",
             "ROLLUPS 18446744073709551615 a",
         ] {

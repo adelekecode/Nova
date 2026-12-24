@@ -649,6 +649,10 @@ impl Shared {
         let rules = self.rules.get();
         let mut existing = rules.rollups().active();
         if let Some(existing) = existing.find(|existing| existing.rollup.name == name) {
+            // A destination has one rule, as in Redis, which refuses to make it twice too.
+            if rule.series.is_some() && matches!(record, Record::New) {
+                self.check_new_rollup(rules.rollups(), &rule)?;
+            }
             let is_same = Rollup {
                 retention: rule.rollup.retention,
                 ..existing.rollup.clone()

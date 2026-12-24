@@ -196,6 +196,57 @@ async fn what_is_not_a_request_ends_the_connection() {
 }
 
 #[tokio::test]
+async fn a_rule_keeps_values_of_a_series_in_another() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    for (words, expected) in [
+        ("TS.CREATE a", "+OK\r\n"),
+        (
+            "TS.CREATERULE a b AGGREGATION avg 1000",
+            "-ERR TSDB: the destination doesn't exist\r\n",
+        ),
+        ("TS.CREATE b", "+OK\r\n"),
+        ("TS.CREATERULE a b AGGREGATION avg 1000", "+OK\r\n"),
+        (
+            "TS.CREATERULE a b AGGREGATION avg 1000",
+            "-ERR TSDB: the destination is already the source or the destination of a rule\r\n",
+        ),
+        (
+            "TS.CREATERULE a b AGGREGATION twa 1000",
+            "-ERR TSDB: AGGREGATION twa is not supported\r\n",
+        ),
+        (
+            "TS.DELETERULE b a",
+            "-ERR TSDB: compaction rule does not exist\r\n",
+        ),
+        ("TS.DELETERULE a b", "+OK\r\n"),
+        (
+            "TS.DELETERULE a b",
+            "-ERR TSDB: compaction rule does not exist\r\n",
+        ),
+    ] {
+        let words: Vec<_> = words.split(' ').collect();
+        expect(&mut stream, &command(&words), expected).await;
+        if words == ["TS.CREATERULE", "a", "b", "AGGREGATION", "twa", "1000"] {
+            // It is listed with the rollups, under the name of its destination.
+            let request = command(&["ROLLUP"]);
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            while !answer.ends_with(" 0\r\n") {
+                let mut byte = [0];
+                let read = timeout(Duration::from_secs(20), stream.read_exact(&mut byte));
+                read.await.expect("an answer in time").unwrap();
+                answer.push(char::from(byte[0]));
+            }
+            assert!(
+                answer.contains("\r\nROLLUPS 1 b a 1s AVG forever "),
+                "{answer}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn series_are_created_written_and_read() {
     let server = Server::start(ServerLimits::default()).await;
     let mut stream = server.connect().await;

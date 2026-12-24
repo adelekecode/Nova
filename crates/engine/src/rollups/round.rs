@@ -335,9 +335,10 @@ impl<'a> Round<'a> {
         // After the view. So whatever is removed from now on is still in it, and whatever was removed before is noticed.
         let frozen = self.shared.frozen_time(self.rule.number);
         let mut start = frozen.max(limit.cutoff(self.rule.created));
-        // One that `TS.CREATERULE` made has no values of points from before it, so that nothing surprising appears.
+        // One that `TS.CREATERULE` made has no values of points from before it, so it starts with the period after
+        // the one in which it was created.
         if self.rule.destination().is_some() {
-            start = start.max(self.rule.created);
+            start = start.max(self.rule.created.saturating_add(1));
         }
         let start = self.rule.first_whole_period(start);
 

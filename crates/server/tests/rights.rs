@@ -43,7 +43,7 @@ const COMMANDS: [(&str, Option<Right>); 23] = [
 ];
 
 /// Those that only clients of Redis have.
-const REDIS_COMMANDS: [(&str, Option<Right>); 15] = [
+const REDIS_COMMANDS: [(&str, Option<Right>); 17] = [
     ("ECHO x", None),
     ("SELECT 0", None),
     ("CLIENT ID", None),
@@ -59,6 +59,11 @@ const REDIS_COMMANDS: [(&str, Option<Right>); 15] = [
     ("TS.CREATE mem", Some(Right::Write)),
     ("TS.CREATE disk RETENTION 1000", Some(Right::Write)),
     ("TS.ADD disk 1 2 RETENTION 1000", Some(Right::Write)),
+    (
+        "TS.CREATERULE mem disk AGGREGATION avg 1000",
+        Some(Right::Admin),
+    ),
+    ("TS.DELETERULE mem disk", Some(Right::Admin)),
 ];
 
 struct Server {
