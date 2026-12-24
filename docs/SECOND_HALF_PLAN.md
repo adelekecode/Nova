@@ -1296,7 +1296,7 @@ These 14 items can't be finished by writing code now. Each has a reason, and wha
 
 | Item | Milestone | Why not yet | When |
 | --- | ---: | --- | --- |
-| "Soak tests lasting hours and days" | 2 | Needs a machine that runs for days without other work | With a rented or donated server |
+| "Soak tests lasting hours and days" | 2 | The program is written (`scripts/soak.py`) and runs for five hours in the weekly checks. Days need a machine that runs without other work | With a rented or donated server, or the owner's Linux server |
 | "Per-tenant quotas and resource isolation where multi-tenancy is enabled" | 10 | Nova has no tenants, and nobody has asked for them | When a user wants to share one server between customers |
 | "Kubernetes manifests, Helm chart, and operator only after process semantics stabilize" | 10 | The item itself says to wait. An operator also needs failover | After N-44, when users run Nova on Kubernetes |
 | "Release candidates and long-running upgrade tests" | 10 | Needs several releases and days of running | From the second release on |

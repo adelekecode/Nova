@@ -123,6 +123,16 @@ answered. Reads of all points may be refused with `MEMORY_LIMIT` while memory is
 groups version 2 and root, and runs in CI. `--trial` tries the script on any system, without the limit and the other
 program.
 
+## Hours and days
+
+`python3 scripts/soak.py target/release/nova-server --hours 24 --work /var/tmp/soak` writes and reads for as long as it
+is told, with points that expire after `--retention` (1h), and restarts Nova every hour, by turns with SIGTERM and
+SIGKILL. Every answer is checked against what was written: each confirmed point with its value, nothing that wasn't
+written, exact counts and sums, and no points older than the limit. It notes Nova's memory, open files, and the size and
+number of its files every minute in `samples.csv`. Once the first expiry has settled, it fails if they grew by more than
+25% and a little more, if writes became much slower, if a write was refused or none was confirmed for 30 seconds, or if
+Nova started much slower at the end. It runs for five hours in the weekly checks. `--minutes 1` tries the script.
+
 ## Starting again
 
 `restart.py` measures how long the server takes to start with many series, how much memory it needs until then, and
