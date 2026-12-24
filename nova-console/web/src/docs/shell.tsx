@@ -61,7 +61,7 @@ export function Shell({ openSearch, isSearching, closeSearch, children }: { open
   useEffect(() => { const current = side.current?.querySelector<HTMLElement>("[aria-current=page]"); if (current && side.current) side.current.scrollTop = Math.max(0, current.offsetTop - side.current.clientHeight / 2); }, []);
   return (
     <div className="min-h-svh bg-surface">
-      <a href="#content" className="sr-only z-40 rounded-md bg-button px-4 py-2 text-on-button focus:not-sr-only focus:fixed focus:top-3 focus:left-3">Skip to the text</a>
+      <a href="#content" className="sr-only z-40 rounded-md bg-button text-on-button focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:px-4 focus:py-2">Skip to the text</a>
       <header className="sticky top-0 z-20 border-b border-line bg-surface">
         <div className="mx-auto flex h-14 max-w-[90rem] items-center gap-2 px-3 sm:px-5 lg:px-8">
           <IconButton icon="menu" label="Pages" className="lg:hidden" onClick={() => setMenuOpen(true)} />

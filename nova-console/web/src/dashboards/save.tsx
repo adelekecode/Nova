@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { call, get, messageOf, type Chart, type Dashboard, type SavedQuery } from "../lib/api.ts";
 import { useResource } from "../lib/hooks.ts";
+import { say } from "../lib/say.ts";
 import { Button, Dialog, Field, LinkButton, Menu, menuItem, Problem, Select } from "../ui/basics.tsx";
 import { Command } from "../ui/code.tsx";
 import { Icon } from "../ui/icons.tsx";
@@ -42,6 +43,7 @@ function NameForm({ database, command, onClose }: { database: string; command: s
     setError(undefined);
     try {
       await call("POST", `/databases/${database}/saved`, { name, command });
+      say(`${name} is saved`);
       onClose();
     } catch (error) {
       setError(error);
@@ -85,6 +87,7 @@ function PinForm({ database, command, onClose }: { database: string; command: st
         const { id } = await call<{ id: string }>("POST", `/databases/${database}/dashboards`, { name, charts: [chart] });
         setAdded({ id, name });
       }
+      say(`It is on ${target?.name ?? name} now`);
     } catch (error) { setError(error); }
     setBusy(false);
   };
@@ -94,7 +97,7 @@ function PinForm({ database, command, onClose }: { database: string; command: st
       <div>
         <p className="flex items-start gap-2.5"><Icon name="check" className="mt-0.5 text-good" /><span>It is on <b className="font-semibold">{added.name}</b> now, and stays up to date there.</span></p>
         <div className="mt-6 flex justify-end gap-2">
-          <Button look="quiet" onClick={onClose}>Stay here</Button>
+          <Button look="quiet" onClick={onClose} autoFocus>Stay here</Button>
           <LinkButton to={`/app/${database}/dashboards/${added.id}`}>Open the dashboard</LinkButton>
         </div>
       </div>

@@ -1,6 +1,8 @@
 //! How much each database is used, stored in a Nova database of the console's own.
 
-use std::{ops::RangeInclusive, sync::Arc, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::HashMap, ops::RangeInclusive, sync::Arc, sync::atomic::Ordering, time::Duration,
+};
 
 use nova_client::{Aggregation, Function, LabelSet, MetricName, Operation, Point, SeriesKey};
 use uuid::Uuid;
@@ -96,6 +98,49 @@ pub async fn store(instances: &Instances) -> anyhow::Result<()> {
         system.client.write_many(points).await?;
     }
     Ok(())
+}
+
+/// Returns one value of all databases together for each period of `width` milliseconds.
+pub async fn read_all(
+    system: &Instance,
+    metric: &str,
+    function: Function,
+    range: RangeInclusive<i64>,
+    width: i64,
+) -> ApiResult<Vec<(i64, f64)>> {
+    let selector = metric.parse();
+    let selector = selector.map_err(|error| anyhow::anyhow!("{error}"))?;
+    let operation = Operation::Aggregate(Aggregation {
+        function,
+        bucket_width: Some(width),
+        group_by: Some(Vec::new()),
+    });
+    let results = system.client.query(&selector, range, operation).await?;
+    let points = results.into_iter().flat_map(|series| series.points);
+    Ok(points.map(|point| (point.timestamp, point.value)).collect())
+}
+
+/// Returns one value of the whole range for each database. Those that nobody used are left out.
+pub async fn read_each(
+    system: &Instance,
+    metric: &str,
+    function: Function,
+    range: RangeInclusive<i64>,
+) -> ApiResult<HashMap<Uuid, f64>> {
+    let selector = metric.parse();
+    let selector = selector.map_err(|error| anyhow::anyhow!("{error}"))?;
+    let operation = Operation::Aggregate(Aggregation {
+        function,
+        bucket_width: None,
+        group_by: None,
+    });
+    let results = system.client.query(&selector, range, operation).await?;
+    let each = results.into_iter().filter_map(|series| {
+        let mut labels = series.key.labels.iter();
+        let (_, id) = labels.find(|(name, _)| *name == "database")?;
+        Some((id.parse().ok()?, series.points.first()?.value))
+    });
+    Ok(each.collect())
 }
 
 /// Returns one value for each period of `width` milliseconds. Periods without any use are left out.

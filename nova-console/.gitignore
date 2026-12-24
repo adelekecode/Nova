@@ -6,6 +6,7 @@
 /server/target/
 node_modules/
 dist/
+dist-admin/
 .wrangler/
 /server/data-local/
 # What only the VPS has.
