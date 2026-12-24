@@ -310,6 +310,13 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **On a slow disk, writes waited up to a minute while Nova merged files.** A merged file was synchronized only once it
+  was complete, so up to a gigabyte waited in memory, and the next writes waited for all of it. Large files are now
+  synchronized in parts of 4 MiB while they are written. On a disk that takes 20 MB a second, the longest wait of a write
+  went from 51 seconds to 0.2.
+- **With `failover = "on"`, a primary whose disk hung in the background could stay primary** while its writes waited for
+  room in memory. It now counts that wait as it does for a disk that hangs while it writes the log, so a replica takes
+  over.
 - **A replica that refused a change of its primary never followed again** until a person gave it a new copy. Such a
   change, for example a rollup whose name the replica's own series use already, can never be stored where it was
   refused. The replica now gets a new copy by itself, which has the change. If that happens again right after the copy,
