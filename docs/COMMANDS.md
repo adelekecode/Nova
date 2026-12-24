@@ -892,7 +892,9 @@ How both behave:
 - Importing a file again is safe, because points that are stored already are replaced with themselves. Lines in InfluxDB's
   format without a timestamp are the exception: they get a new one each time, and are stored again.
 - An import sends several batches at once, over up to 16 connections. A batch takes at most 16 KiB in the server's log,
-  which is at most 96 KiB as text, so a server with default limits accepts it. If a file has several lines for the same timestamp of a
+  which is at most 96 KiB as text, so a server with default limits accepts it. When memory is short, the server takes
+  requests of up to 64 KiB only (see [when memory gets short](OPERATIONS.md#when-memory-gets-short)), so a batch whose names have very
+  many escapes can be refused with `REQUEST_TOO_LARGE` then. If a file has several lines for the same timestamp of a
   series, the last one counts, as if they had been written one after the other.
 - If the connection is lost during an import, the CLI reports the lines whose points may or may not be stored.
 - Points that are older than their [limit](#retention) are imported and counted like all others, but they have expired
