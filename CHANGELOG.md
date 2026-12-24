@@ -29,6 +29,9 @@ Nova has not had a release yet.
   with `repeat_writes`. After `NO_MAJORITY` their errors say that the points may have been stored, and
   `is_uncertain()` is true. In Node.js, the code of `READONLY` is `READ_ONLY`, as in the rest of Nova.
   [Clients and replicas](clients/README.md#replicas)
+- **Files for Kubernetes**: plain manifests and a small Helm chart, for one server and for a primary with replicas. A
+  replica is promoted by hand, since automatic failover is off in them. They haven't run on a cluster yet.
+  [How to use them](deploy/kubernetes/README.md)
 - **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
   never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
   `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
