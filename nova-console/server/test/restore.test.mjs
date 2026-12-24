@@ -283,6 +283,47 @@ test("without any backup it starts empty and says so, and a stopped one stays st
   assert.match(log, /there are no backups, as BACKUP_URL is not set/);
 });
 
+test("a backup that doesn't fit leaves nothing behind, and the other databases go on", async () => {
+  const large = await databaseOf("large", 1), small = await databaseOf("small", 2), kept = await databaseOf("kept", 3);
+  await stopConsole();
+  // Zeros need next to no room while they are packed, so the download still fits, and what is in it doesn't.
+  writeFileSync(join(folderOf(large), "filler"), Buffer.alloc(8_000_000));
+  const backup = await backUp(large);
+  assert.ok(storage.files.get(`backups/${large.id}/${backup}.nbk`).length < 1_000_000);
+  await backUp(small);
+  const room = 64 * 1024 * 1024;
+  for (const [free, isFetched] of [[room + 4_000_000, true], [room, false]]) {
+    lose(...[large, small].filter((database) => existsSync(folderOf(database))));
+    storage.asked = [];
+    await startConsole({ ...withBackups, TEST_FREE_BYTES: `${free}` });
+    cookie = large.cookie;
+    const { state, problem } = await until("a problem", async () => {
+      const found = await about(large);
+      return found.problem && found;
+    });
+    assert.equal(state, "restoring");
+    assert.match(problem, /enough free space/);
+    assert.match(log, new RegExp(`the disk has ${free} left`));
+    assert.equal(storage.asked.some((asked) => asked.includes(`${backup}.nbk`)), isFetched);
+    // One that is running isn't touched by any of this, and one that fits comes back.
+    cookie = kept.cookie;
+    await running(kept);
+    assert.equal((await write(kept, 4)).status, 200);
+    cookie = small.cookie;
+    if (isFetched) {
+      await running(small);
+      assert.deepEqual(await valuesIn(small), [2]);
+    } else await until("a problem", async () => (await about(small)).problem);
+    await until("an empty folder", () => !readdirSync(join(folders, ".backups")).length);
+    assert.ok(!existsSync(folderOf(large)));
+    await stopConsole();
+  }
+  await startConsole();
+  cookie = large.cookie;
+  await running(large);
+  assert.deepEqual(await valuesIn(large), [1]);
+});
+
 test("one that an earlier deploy emptied is only told in the log", async () => {
   const database = await databaseOf("earlier", 1);
   await stopConsole();

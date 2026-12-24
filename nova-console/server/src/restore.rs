@@ -375,9 +375,22 @@ fn is_of_this_machine(error: &anyhow::Error) -> bool {
         .any(|error| error.raw_os_error().is_some())
 }
 
+/// The bytes that this program can still write.
+fn free_bytes(folder: &Path) -> io::Result<u64> {
+    // For tests, which can't fill a disk. A program that is built for use doesn't have it.
+    #[cfg(debug_assertions)]
+    if let Some(free) = std::env::var("TEST_FREE_BYTES")
+        .ok()
+        .and_then(|free| free.parse().ok())
+    {
+        return Ok(free);
+    }
+    let about = rustix::fs::statvfs(folder)?;
+    Ok(about.f_bavail.saturating_mul(about.f_frsize))
+}
+
 fn has_room(folder: &Path, needed: u64) -> Result<(), Problem> {
-    let about = rustix::fs::statvfs(folder).map_err(|error| Problem::Other(error.into()))?;
-    let free = about.f_bavail.saturating_mul(about.f_frsize);
+    let free = free_bytes(folder).map_err(|error| Problem::Other(error.into()))?;
     if free < needed.saturating_add(ROOM) {
         return Err(Problem::NoRoom { needed, free });
     }
