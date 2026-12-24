@@ -15,7 +15,7 @@ pub use series::{
     ADDED_SERIES_BYTES, Counted, IdHasher, IdMap, InvalidLabels, InvalidSelector, InvalidSeries,
     LabelFilter, LabelMatcher, LabelSet, Listed, MAX_LABELS, MAX_STORED_LABELS,
     MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, NameKind, RESERVED_LABEL,
-    STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey, escape, is_plain_label_name,
+    STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey, cut, escape, is_plain_label_name,
     is_valid_label_name, label_name, parse_label_names, quote, shortened, unquote,
     write_label_names,
 };
