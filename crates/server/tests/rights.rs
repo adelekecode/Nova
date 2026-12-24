@@ -852,6 +852,31 @@ async fn a_user_that_comes_back_has_its_new_metrics_and_limits() {
     assert!(answer.contains("has 1 connections already"), "{answer}");
 }
 
+/// A name that a rollup calculates from another metric is refused to a user whose metrics it fits, from the next
+/// command on, and readable again once the rollup is removed, since its values stay as ordinary series.
+#[tokio::test]
+async fn a_name_calculated_from_other_metrics_is_refused_until_its_rollup_is_removed() {
+    let team: &[(&str, &[Right])] = &[("team", &[Right::Read, Right::Write])];
+    let known = with_limited_users(Users::new(None), team, "metrics = [\"team_*\"]\n");
+    let server = Server::start_with(&with_users(known, &[("admin", &ALL)])).await;
+    let mut admin = server.log_in("admin").await;
+    let mut client = server.log_in("team").await;
+    let range = "RANGE team_copy:max 0 9";
+    assert!(client.ask(range).await.starts_with("POINTS "));
+    for command in [
+        "WRITE other_cpu 1 2",
+        "ROLLUP SET other_cpu EVERY 1h OF MAX AS team_copy",
+    ] {
+        let answer = admin.ask(command).await;
+        assert!(!answer.starts_with("ERR"), "{command}: {answer}");
+    }
+    let answer = client.ask(range).await;
+    assert!(answer.starts_with("ERR NOPERM "), "{answer}");
+    assert_eq!(admin.ask("ROLLUP REMOVE team_copy").await, "OK");
+    let answer = client.ask(range).await;
+    assert!(answer.starts_with("POINTS "), "{answer}");
+}
+
 /// Only `admin`, as in [`start_with_team`].
 fn users_without_team() -> Users {
     with_users(Users::new(None), &[("admin", &ALL)])

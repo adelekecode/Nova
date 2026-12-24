@@ -216,6 +216,18 @@ impl View {
         }
     }
 
+    /// Returns the patterns of the metrics that the user may use.
+    #[must_use]
+    pub const fn patterns(&self) -> &Arc<MetricPatterns> {
+        &self.patterns
+    }
+
+    /// Returns the metrics that fit the patterns, but whose values are calculated from points of others.
+    #[must_use]
+    pub const fn hidden(&self) -> &HashSet<String> {
+        &self.hidden
+    }
+
     /// Returns whether the user may use a metric.
     #[must_use]
     pub fn allows(&self, metric: &str) -> bool {

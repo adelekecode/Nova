@@ -1581,6 +1581,13 @@ impl Engine {
         result
     }
 
+    /// Returns a number that rises with each change of the rules, also of rollups. What [`Self::derived_metrics`]
+    /// returns after it is at least as new.
+    #[must_use]
+    pub fn rules_changes(&self) -> u64 {
+        self.shared.rules.changes()
+    }
+
     /// Returns each metric whose values are calculated from points of another metric, with that one, for every
     /// rollup: its name and its values, or the metric of the series into which it calculates.
     #[must_use]

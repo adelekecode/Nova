@@ -757,11 +757,7 @@ impl<'a> Session<'a> {
         let is_known = known == Some(fingerprint);
         // The view is the one that the users file has now, for the account that the connection is counted for, so that
         // its limits and its metrics are of the same reading of that file.
-        let view = |account: &Account| {
-            let patterns = account.settings().metrics?;
-            let derived = self.services.engine.derived_metrics();
-            Some(Arc::new(View::new(patterns, &derived)))
-        };
+        let view = |account: &Account| account.view(&self.services.engine);
         // The user can be gone since then. Rights and account are of one reading of the users file.
         if let Some(entry) = logins.entry(fingerprint).filter(|_| is_known) {
             self.take_seat(&entry.account)?;

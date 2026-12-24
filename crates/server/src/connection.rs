@@ -782,11 +782,12 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         };
         // Nobody has looked at the data yet, so the answer says nothing about what there is.
         let right = right_for(&request);
-        // From the account that the connection is counted for, read once, as its limits.
-        let settings = self.seat.as_ref().map(|seat| seat.account().settings());
-        let patterns = settings.and_then(|settings| settings.metrics);
-        let derived = || self.services.engine.derived_metrics();
-        self.view = patterns.map(|patterns| Arc::new(View::new(patterns, &derived())));
+        // Of the account that the connection is counted for, as the users file and the rules are now.
+        let engine = &self.services.engine;
+        self.view = self
+            .seat
+            .as_ref()
+            .and_then(|seat| seat.account().view(engine));
         let refusal = right
             .filter(|right| !self.rights.has(*right))
             .map(right_needed);

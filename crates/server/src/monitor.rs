@@ -321,6 +321,13 @@ impl Monitor {
                         &describe_account(account),
                     );
                 }
+                // Names that such a user can learn exist, although it may not read them.
+                for account in logins.accounts() {
+                    if let Some(hidden) = account.view(&engine).as_deref().and_then(describe_hidden)
+                    {
+                        line(&format!("user_{}_hidden", account.name()), &hidden);
+                    }
+                }
             }
             if let Some(addresses) = self.addresses.get() {
                 describe_addresses(addresses, &mut line);
@@ -1002,6 +1009,26 @@ fn describe_account(account: &Account) -> String {
         account.refused(),
         limit(account.max_waiting_bytes()),
     )
+}
+
+/// Says which names fit the metrics of a user but are calculated from others, at most ten of them, or nothing if there
+/// are none.
+fn describe_hidden(view: &crate::users::View) -> Option<String> {
+    let mut names: Vec<_> = view.hidden().iter().map(String::as_str).collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort_unstable();
+    let count = names.len();
+    let mut text = names[..count.min(10)].join(", ");
+    if count > 10 {
+        text.push_str(" and ");
+        text.push_str(&(count - 10).to_string());
+        text.push_str(" more");
+    }
+    Some(format!(
+        "{text}: fit its metrics, but are calculated from others, so it is refused them and can learn only that they exist"
+    ))
 }
 
 /// Writes what the users with limits hold. Users without any are left out, so that many of them don't make it long.

@@ -334,8 +334,13 @@ metrics = ["team_a_*", "shared_uptime"]
   without the name of the rollup, which can be outside the user's metrics.
 - The values of a rollup are made of the points of the metric that it selects. If that is a metric that the user may
   not use, the name and the values of the rollup are refused with `NOPERM` as another metric is, also if the user's
-  patterns fit that name, and lists leave them out. An empty answer would say that there are no points. So the user
-  can learn this one thing: that a name that fits its patterns is used for values made of another metric.
+  patterns fit that name, and lists leave them out. An empty answer would say that there are no points. So such a
+  user can learn that the name exists, and a name outside its patterns avoids that. `ROLLUP SET` and `TS.CREATERULE`
+  allow such a name, since that can be what is wanted. The log warns once for each user and name, at the start, after
+  the users file was read again, and after the rule was made, and `/status` has a line such as `user_team_a_hidden:
+  team_a_max: fit its metrics, but are calculated from others, ...`.
+- `ROLLUP REMOVE` and `TS.DELETERULE` keep the values as ordinary series. A user whose patterns fit their name can
+  read them from then on, although they are made of the points of another metric. The log warns about that too.
 - Numbers about the whole server are left out: `INFO` has none, and `ROLLUP` writes `-` for the segments that a
   rollup waits for. What such a user still learns of the server as a whole is what every client has to know: that it
   is full, when `SERIES_LIMIT`, `MEMORY_LIMIT`, or `DISK_FULL` refuses a write, with the limit that the settings name,
@@ -346,7 +351,8 @@ metrics = ["team_a_*", "shared_uptime"]
 - A refusal is in the [record](#who-did-what), with the user and the command. The limit is the one that the file has
   at the time of each request: after the file was read again, the next request of a connection that is there already
   has the new one, with the limits of the same reading. A request that runs keeps the metrics with which it started.
-  A user that is removed is told so, and its connections end.
+  A user that is removed is told so, and its connections end. One that is removed and added again before its
+  connection sends anything again is a new user: the connection gets its metrics and limits, and counts for it.
 - Redis limits keys in the same way, with patterns such as `~team_a:*` in its users' rules, but finds series by labels
   across all keys, so that `TS.MGET` and `TS.MRANGE` show others' series there. In Nova, they show only the user's
   own.

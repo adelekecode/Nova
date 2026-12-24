@@ -15,7 +15,9 @@ use std::{
 };
 
 use anyhow::ensure;
+use nova_engine::Engine;
 use nova_protocol::Login;
+use nova_types::MetricName;
 use sha2::{Digest as _, Sha256};
 use tokio::{
     sync::watch,
@@ -26,7 +28,7 @@ use tracing::warn;
 use crate::{
     connection::Unsent,
     password::random_bytes,
-    users::{MetricPatterns, PasswordHash, Rights, UserChanges, UserLimits, Users, hash},
+    users::{MetricPatterns, PasswordHash, Rights, UserChanges, UserLimits, Users, View, hash},
 };
 
 /// How many wrong passwords an address can try before it has to wait for each.
@@ -328,6 +330,28 @@ impl Logins {
         self.users.load(Ordering::Relaxed)
     }
 
+    /// Makes the views of users that may only use some metrics again whenever the rules or the users file change, so
+    /// that the log says at once what that changes for them, also for those that send nothing.
+    pub async fn watch_views(self: Arc<Self>, engine: Arc<Engine>) {
+        let mut users = self.changes();
+        let mut seen = None;
+        loop {
+            let changes = engine.rules_changes();
+            if seen != Some(changes) || users.has_changed().unwrap_or(false) {
+                users.mark_unchanged();
+                seen = Some(changes);
+                for account in self.accounts() {
+                    account.view(&engine);
+                }
+            }
+            // Rules also change through replication, which says nothing, and reading the number is cheap.
+            tokio::select! {
+                _ = users.changed() => {}
+                () = sleep(PERIOD) => {}
+            }
+        }
+    }
+
     /// Returns every user, in the order of their names.
     pub fn accounts(&self) -> Vec<Arc<Account>> {
         let by_name = self.by_name.lock().unwrap_or_else(PoisonError::into_inner);
@@ -450,6 +474,8 @@ pub struct Account {
     /// The only metrics that it may use, if there is a limit. The limits above change only while this is locked for
     /// writing, so that [`Account::settings`] has those of one reading of the users file.
     metrics: RwLock<Option<Arc<MetricPatterns>>>,
+    /// The view that was made last for those metrics, with the number of changes of the rules then.
+    view: Mutex<Option<(u64, Arc<View>)>>,
 }
 
 /// The limits and the metrics of a user, as one reading of the users file has them.
@@ -471,6 +497,60 @@ impl Account {
             refused: AtomicU64::new(0),
             max_waiting_bytes: AtomicUsize::new(0),
             metrics: RwLock::default(),
+            view: Mutex::default(),
+        }
+    }
+
+    /// Returns what the user may use if it may only use some metrics: its patterns, without the metrics that rules
+    /// calculate from points of others. It is made again only after the rules or the users file changed, and the log
+    /// says then what that changes for the user.
+    pub fn view(&self, engine: &Engine) -> Option<Arc<View>> {
+        // Before the rules are read, so that a change after this makes the view again.
+        let changes = engine.rules_changes();
+        let patterns = self.metrics();
+        let mut known = self.view.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(patterns) = patterns else {
+            *known = None;
+            return None;
+        };
+        let current = known
+            .as_ref()
+            .filter(|(at, view)| *at == changes && Arc::ptr_eq(view.patterns(), &patterns));
+        if let Some((_, view)) = current {
+            return Some(Arc::clone(view));
+        }
+        let derived = engine.derived_metrics();
+        let view = Arc::new(View::new(patterns, &derived));
+        let before = known.as_ref().map(|(_, view)| Arc::clone(view));
+        self.log_changes(before.as_deref(), &view, &derived);
+        *known = Some((changes, Arc::clone(&view)));
+        Some(view)
+    }
+
+    /// Says once for each metric that the user can learn that its name exists, and when values that it couldn't read
+    /// before can be read now, because the rule that calculated them is gone.
+    fn log_changes(&self, before: Option<&View>, after: &View, derived: &[(String, MetricName)]) {
+        let user = self.name.as_str();
+        for metric in after.hidden() {
+            if before.is_none_or(|before| !before.hidden().contains(metric)) {
+                warn!(
+                    user,
+                    metric,
+                    "this metric fits the metrics of the user, but has values calculated from others; they are refused \
+                     to the user, which can learn only that the name exists. A name outside its metrics avoids that"
+                );
+            }
+        }
+        for metric in before.iter().flat_map(|before| before.hidden()) {
+            let is_calculated = derived.iter().any(|(name, _)| name == metric);
+            if !is_calculated && after.allows(metric) {
+                warn!(
+                    user,
+                    metric,
+                    "the rule that calculated this metric from others is gone, and its values stay as ordinary series, \
+                     which the user can read now"
+                );
+            }
         }
     }
 
