@@ -1042,3 +1042,58 @@ fn many_short_operations_dont_add_up() {
         "short operations added up to {most:?}"
     );
 }
+
+/// The background thread also works on the disk outside the storage crate, such as when it removes a log that
+/// segments replaced. A hang there shows as well, once writes wait for room.
+#[test]
+fn a_hang_while_a_replaced_log_is_removed_shows() {
+    let directory = tempdir().unwrap();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    // 1 once the manifest no longer needs the logs that new segments replace, 2 just before the oldest of them is
+    // removed, and 3 once that hangs. 4 if it was removed without an operation that counts.
+    let state = Arc::new(AtomicUsize::new(0));
+    let staging = Arc::clone(&state);
+    let hook = Hook {
+        call: Some(Box::new(move |stage| {
+            if thread::current().name() == Some("nova-checkpoint") {
+                let from = match stage {
+                    Stage::ManifestCommitted => 0,
+                    // In `with_reserve`, after it looked at the reserve file and right before the step.
+                    Stage::SpaceNeeded => 1,
+                    Stage::LogRemoved => {
+                        let _ = staging.compare_exchange(2, 4, SeqCst, SeqCst);
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                };
+                let _ = staging.compare_exchange(from, from + 1, SeqCst, SeqCst);
+            }
+            Ok(())
+        })),
+        background_disk: Some(Box::new({
+            let state = Arc::clone(&state);
+            move |waiter| {
+                let is_due = || state.compare_exchange(2, 3, SeqCst, SeqCst).is_ok();
+                if matches!(waiter, Waiter::Checkpoint) && is_due() {
+                    let _ = held.lock().unwrap().recv();
+                }
+            }
+        })),
+        ..Hook::default()
+    };
+    let engine = Arc::new(Engine::open_with_hook(directory.path(), little_memory(), hook).unwrap());
+    let writing = Writing::start(&engine);
+    wait_until("the removal of the log", || state.load(SeqCst) >= 3);
+    assert_eq!(
+        state.load(SeqCst),
+        3,
+        "the log was removed without an operation that counts"
+    );
+    wait_until("the wait for room", || {
+        engine.disk_waited() >= Duration::from_millis(50)
+    });
+    drop(release);
+    writing.finish();
+    wait_until("the end of the wait", || engine.disk_waited().is_zero());
+}

@@ -65,4 +65,4 @@ pub use segment::{
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{SegmentStore, UnusableSegment, segment_number};
-pub use watch::{OperationWatch, watch_thread};
+pub use watch::{OperationWatch, on_disk, watch_thread};

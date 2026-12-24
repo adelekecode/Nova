@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use nova_storage::sync;
+use nova_storage::{on_disk, sync};
 use tracing::info;
 
 const FILE_NAME: &str = "RESERVE";
@@ -29,17 +29,17 @@ impl Reserve {
             unfinished: directory.join(UNFINISHED_FILE_NAME),
         };
         // From a crash. There usually is none.
-        let _ = fs::remove_file(&reserve.unfinished);
+        let _ = on_disk(|| fs::remove_file(&reserve.unfinished));
         reserve
     }
 
     pub fn exists(&self) -> bool {
-        self.path.exists()
+        on_disk(|| self.path.exists())
     }
 
     /// Deletes the file. Returns whether that made room.
     pub fn release(&self) -> bool {
-        let is_released = fs::remove_file(&self.path).is_ok();
+        let is_released = on_disk(|| fs::remove_file(&self.path)).is_ok();
         if is_released {
             info!("the disk is full, so the space that was kept for this is used now");
         }
@@ -50,13 +50,13 @@ impl Reserve {
     pub fn fill(&self, bytes: u64, go_on: impl FnMut() -> bool) -> io::Result<()> {
         let filled = self.write(bytes, go_on);
         if !matches!(filled, Ok(true)) {
-            let _ = fs::remove_file(&self.unfinished);
+            let _ = on_disk(|| fs::remove_file(&self.unfinished));
         }
         filled.map(|_| ())
     }
 
     fn write(&self, bytes: u64, mut go_on: impl FnMut() -> bool) -> io::Result<bool> {
-        let mut file = File::create(&self.unfinished)?;
+        let mut file = on_disk(|| File::create(&self.unfinished))?;
         let mut noise = Noise::new();
         let mut chunk = [0; CHUNK_BYTES];
         let mut left = bytes;
@@ -66,12 +66,12 @@ impl Reserve {
             }
             let length = CHUNK_BYTES.min(usize::try_from(left).unwrap_or(CHUNK_BYTES));
             noise.fill(&mut chunk[..length]);
-            file.write_all(&chunk[..length])?;
+            on_disk(|| file.write_all(&chunk[..length]))?;
             left -= length as u64;
         }
         // Some systems only find the space for it now.
-        sync::file(&file)?;
-        fs::rename(&self.unfinished, &self.path)?;
+        on_disk(|| sync::file(&file))?;
+        on_disk(|| fs::rename(&self.unfinished, &self.path))?;
         Ok(true)
     }
 }
