@@ -167,8 +167,9 @@ every series is read back whole each time.
 
 Every minute it notes Nova's memory, open files, the size and number of its files, its series, the merges that wait, and
 whether something fails, in `samples.csv`. Once the first expiry has settled, it fits a line through the samples of each
-stretch without a restart, and fails if the slope per hour is clearly above zero and above the limit: 1 MiB of memory,
-one open file, 8 MiB on disk, four files, and 50 series per hour, each with an option such as `--limit-resident-mib`. The
+stretch without a restart, and fails if the slope per hour is clearly above zero and above the limit: 2 MiB of memory,
+one open file, 4 MiB on disk, eight files, and 50 series per hour, each with an option such as `--limit-resident-mib`.
+They come from the first runs on GitHub. The
 table at the end gives each slope with its uncertainty and the smallest leak that the run could have seen. A run too
 short to judge exits with 2. It also fails if a write or a chore was refused, no write was confirmed for 30 seconds,
 merges waited during the whole last half, or Nova reported a fault or an unusable segment. The samples stay in the file
