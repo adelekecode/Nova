@@ -356,7 +356,7 @@
     "command": "RETENTION"
   },
   {
-    "answer": "ROLLUPS 1 power:1m power 1m MIN,MAX,SUM,COUNT forever 1798081263378 - 1",
+    "answer": "ROLLUPS 1 power:1m power 1m MIN,MAX,SUM,COUNT forever 1798088880414 - 0",
     "command": "ROLLUP"
   },
   {
