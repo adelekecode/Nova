@@ -2215,6 +2215,55 @@ mod tests {
         assert_eq!((total.bytes(), user.bytes()), (0, 0));
     }
 
+    /// A connection that logs in as another user while it waits for the turn of its user, or has it, keeps nothing of
+    /// that user: neither bytes, nor the turn, nor its place in the queue for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_logs_in_again_keeps_nothing_of_the_old_user() {
+        let total = Unsent::new(1000);
+        let user = || {
+            let user = Arc::new(Unsent::new(usize::MAX));
+            user.set_limit(100);
+            user
+        };
+        let (old, new) = (user(), user());
+        let reservation = || {
+            let mut reservation = Reservation::new(&total);
+            reservation.set_user(Some(Arc::clone(&old)));
+            reservation
+        };
+        let (mut holder, mut waiter) = (reservation(), reservation());
+        assert!(holder.resize(60) && waiter.resize(30));
+        assert!(!waiter.resize(50) && !waiter.may_go_on());
+        assert!(!holder.resize(150));
+        holder.take_turn().await.unwrap();
+        assert!(holder.may_go_on(), "the holder has the user's turn");
+        let wait = time::timeout(Duration::from_millis(1), waiter.take_turn());
+        assert!(wait.await.is_err(), "the waiter is in the queue for it");
+        assert_eq!((old.bytes(), total.bytes()), (90, 200));
+
+        waiter.set_user(Some(Arc::clone(&new)));
+        assert_eq!((old.bytes(), new.bytes()), (60, 50));
+        assert!(waiter.may_go_on() && waiter.needed_turn().is_none());
+        assert!(holder.resize(0));
+        assert_eq!(old.bytes(), 0);
+        let turn = old.turn.try_acquire();
+        assert!(turn.is_ok(), "the waiter's place in the queue is gone");
+        drop(turn);
+
+        // One that has the turn gives it back.
+        assert!(!holder.resize(150));
+        holder.take_turn().await.unwrap();
+        holder.set_user(Some(Arc::clone(&new)));
+        assert!(old.turn.try_acquire().is_ok(), "the turn is given back");
+        assert_eq!(
+            (old.bytes(), new.bytes()),
+            (0, 200),
+            "both are the new user's"
+        );
+        drop((holder, waiter));
+        assert_eq!((old.bytes(), new.bytes(), total.bytes()), (0, 0, 0));
+    }
+
     /// Many users whose answers are larger than their share, while all clients have no room: at most one answer
     /// more than all clients may have is on its way, and each connection finishes. Each goes on as a connection does
     /// that waits for room.
@@ -2267,7 +2316,9 @@ mod tests {
             .await
             .expect("all of them finish");
         let most = most.load(Ordering::SeqCst);
-        assert!((900..=1000 + ANSWER).contains(&most), "{most}");
+        // Connections that wait hold what had room for them, so fewer answers than fit can be on their way at the
+        // busiest moment. But never more than one too many, and never one user's answers after another's only.
+        assert!((3 * ANSWER..=1000 + ANSWER).contains(&most), "{most}");
         assert_eq!(total.bytes(), 0);
     }
 
