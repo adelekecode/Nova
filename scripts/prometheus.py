@@ -33,20 +33,26 @@ PASSWORD = "only-for-this-test"
 LOGIN = "Basic " + base64.b64encode(f"default:{PASSWORD}".encode()).decode()
 WRITTEN = "X-Prometheus-Remote-Write-Samples-Written"
 SERIES_ENDED = struct.pack("<Q", 0x7FF0000000000002)
-# Prometheus adds these to every series that it collects.
-ADDED_LABELS = 2
 
 
 def limit(name):
     """Returns a limit of Nova."""
     for file in (ROOT / "crates/types/src").glob("*.rs"):
-        if found := re.search(rf"pub const {name}: usize = ([\d_]+);", file.read_text()):
-            return int(found[1])
+        if found := re.search(rf"pub const {name}: usize = (\w+);", file.read_text()):
+            # It can be the same as another limit.
+            return limit(found[1]) if found[1][0].isalpha() else int(found[1])
     sys.exit(f"{name} isn't in crates/types anymore. This script needs it")
 
 
 MAX_LABELS = limit("MAX_LABELS")
-MAX_VALUE_BYTES = limit("MAX_LABEL_VALUE_BYTES")
+MAX_SERIES_BYTES = limit("MAX_WRITTEN_SERIES_BYTES")
+LABEL_BYTES = limit("STORED_LABEL_BYTES")
+
+
+def size(labels):
+    """Returns how much of its limit a series takes."""
+    others = [(name, value) for name, value in labels.items() if name != "__name__"]
+    return len(labels["__name__"]) + sum(len((name + value).encode()) + LABEL_BYTES for name, value in others)
 
 
 def can_be_stored(labels):
@@ -54,8 +60,7 @@ def can_be_stored(labels):
     return (
         re.fullmatch(r"[A-Za-z0-9_.:-]+", labels["__name__"]) is not None
         and len(labels) - 1 <= MAX_LABELS
-        and all(len(value.encode()) <= MAX_VALUE_BYTES for value in labels.values())
-        and all(unicodedata.category(letter) != "Cc" for value in labels.values() for letter in value)
+        and size(labels) <= MAX_SERIES_BYTES
     )
 
 
@@ -79,11 +84,16 @@ class Target:
     def __init__(self):
         self.has_more = True
         self.collected = 0
+        # Prometheus adds these to every series that it collects.
+        self.added = {}
 
     def metrics(self):
         number = self.collected
         self.collected += 1
         letters = [chr(code) for code in range(0x20, 0x3000) if unicodedata.category(chr(code)) not in ("Cc", "Cs", "Cn")]
+        long = {"__name__": "test_bytes", "size": "", "long": "", **self.added}
+        letters_left = MAX_SERIES_BYTES - size(long)
+        labels_left = MAX_LABELS - len(self.added)
         texts = ["".join(letters[start : start + 50]) for start in range(0, len(letters), 50)]
         lines = [
             # It starts again every seven times.
@@ -95,10 +105,13 @@ class Target:
             series("test_nan", {}, math.nan),
             series("test_infinity", {"sign": "+"}, math.inf),
             series("test_infinity", {"sign": "-"}, -math.inf),
-            series("test_bytes", {"size": "longest"}, number, b"x" * MAX_VALUE_BYTES),
-            series("test_bytes", {"size": "too long"}, number, b"x" * (MAX_VALUE_BYTES + 1)),
-            series("test_labels", labels(MAX_LABELS - ADDED_LABELS), number),
-            series("test_too_many_labels", labels(MAX_LABELS - ADDED_LABELS + 1), number),
+            *(
+                series("test_bytes", {"size": name, "long": "x" * (letters_left - len(name) + more)}, number)
+                for name, more in (("longest", 0), ("too long", 1))
+            ),
+            series("test_labels", labels(labels_left), number),
+            series("test_too_many_labels", labels(labels_left + 1), number),
+            f'test_name_of_label{{"http route"="/"}} {number}',
             f'{{"test with spaces"}} {number}',
             *(series("test_text", {"text": text}, number) for text in texts),
             *(series("test_control", {"text": text}, number) for text in ("a\nb", "a\tb", "a\x7fb")),
@@ -117,9 +130,7 @@ def labels(count):
     return {f"label_{number}": str(number) for number in range(count)}
 
 
-def series(name, labels, value, long=None):
-    if long:
-        labels = {**labels, "long": long.decode()}
+def series(name, labels, value):
     escape = {"\\": "\\\\", '"': '\\"', "\n": "\\n"}
     inside = ",".join(
         f'{name}="{"".join(escape.get(letter, letter) for letter in value)}"' for name, value in labels.items()
@@ -401,6 +412,7 @@ def check(arguments, folder):
     target = Target()
     kind = [("Content-Type", "text/plain; version=1.0.0; escaping=allow-utf-8; charset=utf-8")]
     target_port = serve(lambda body, headers: (200, kind, target.metrics().encode()))
+    target.added = {"instance": f"127.0.0.1:{target_port}", "job": "test"}
     nova = Nova(arguments.nova, folder)
     listener = Listener(nova.port)
     nova.start()
@@ -441,7 +453,7 @@ def check(arguments, folder):
             problems.append("they don't agree on how many samples were refused")
         if sum(dict(name)["__name__"] == "test_disappearing" for name, _ in listener.ended) != 20:
             problems.append("there isn't one note for each series that ended")
-        if len(expected) - len(storable) != 6:
+        if len(expected) - len(storable) != 3:
             problems.append("other series than expected can't be stored")
         if not {204, 400, 503, "none"} <= listener.statuses.keys():
             problems.append("not everything happened that should be tested")
