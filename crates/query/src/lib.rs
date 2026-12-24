@@ -23,7 +23,7 @@ pub use budget::{Cancellation, Clock, Incomplete, Limits, SystemClock};
 pub use error::{QueryError, SourceError};
 pub use execute::{Execution, QueryResult, SeriesResult, execute};
 pub use explain::Explain;
-pub use memory::MemorySource;
+pub use memory::{WithChunk, WithPoints, WithSeries};
 pub use points::SeriesPoints;
 pub use query::{Aggregation, Function, Operation, Query, Selection, TimeRange};
 pub use rollup::RollupRead;

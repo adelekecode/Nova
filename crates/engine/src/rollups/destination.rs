@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use nova_query::{
-    Aggregation, Cancellation, Execution, Function, Incomplete, Limits, MemorySource, Operation,
-    Query, QueryError, QueryResult, Selection, SystemClock, TimeRange,
+    Aggregation, Cancellation, Execution, Function, Incomplete, Limits, Operation, Query,
+    QueryError, QueryResult, Selection, SystemClock, TimeRange, WithPoints,
 };
 use nova_types::{Point, SeriesKey};
 
@@ -19,13 +19,6 @@ use crate::Engine;
 
 /// The newest value of a destination, if it has one, and what it may lack.
 pub type Newest = (Option<Point>, Vec<Incomplete>);
-
-/// What is read of a destination.
-struct Read {
-    stored: Vec<Point>,
-    calculated: Vec<Point>,
-    incomplete: Vec<Incomplete>,
-}
 
 /// The rules from one series into another that a series is part of, as `TS.INFO` shows them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -110,22 +103,18 @@ impl Engine {
         let stored =
             TimeRange::new(range.start(), range.end().min(boundary.saturating_sub(1))).ok();
         let first = rule.first_whole_period(range.start());
-        let read = self.read_destination(
-            &rule,
-            destination,
-            stored.map(|range| (range, Operation::Points)),
-            |last| TimeRange::new(first.max(boundary), range.end().min(last)).ok(),
-            latest,
-            limits,
-            cancellation,
-        )?;
-        let mut points = read.stored;
-        points.extend(read.calculated);
-        let source = MemorySource::new(vec![(destination.clone(), points)]);
         let selection = Selection::Series(vec![destination.clone()]);
         let query = Query::new(selection, range, operation.clone())?;
-        let mut result = Execution::new(limits, &SystemClock, cancellation).run(&query, &source)?;
-        result.incomplete.extend(read.incomplete);
+        let (mut result, incomplete) = self.read_destination(
+            &rule,
+            destination,
+            stored,
+            |last| TimeRange::new(first.max(boundary), range.end().min(last)).ok(),
+            latest,
+            (limits, cancellation),
+            |source| Execution::new(limits, &SystemClock, cancellation).run(&query, source),
+        )?;
+        result.incomplete.extend(incomplete);
         Ok(Some(result))
     }
 
@@ -147,35 +136,44 @@ impl Engine {
         };
         let boundary = boundary(&rule);
         let stored = TimeRange::new(i64::MIN, boundary.saturating_sub(1)).ok();
-        let read = self.read_destination(
+        let selection = Selection::Series(vec![destination.clone()]);
+        let query = Query::new(
+            selection,
+            TimeRange::new(i64::MIN, i64::MAX)?,
+            Operation::Last(1),
+        )?;
+        let (result, mut incomplete) = self.read_destination(
             &rule,
             destination,
-            stored.map(|range| (range, Operation::Last(1))),
+            stored,
             |last| TimeRange::new(boundary, last).ok(),
             latest,
-            limits,
-            cancellation,
+            (limits, cancellation),
+            |source| Execution::new(limits, &SystemClock, cancellation).run(&query, source),
         )?;
-        let newest = read.calculated.last().or(read.stored.last()).cloned();
-        Ok(Some((newest, read.incomplete)))
+        incomplete.extend(result.incomplete);
+        let found = result
+            .series
+            .into_iter()
+            .find(|series| series.key == *destination);
+        let newest = found.and_then(|series| series.points.last().cloned());
+        Ok(Some((newest, incomplete)))
     }
 
-    /// Reads stored values of a destination with an operation, and calculates those of the periods that start in the
-    /// range that `calculated` returns, given the start of the last period that has a value.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each is needed, and a struct would only move them"
-    )]
-    fn read_destination(
+    /// Calculates the values of the periods that start in the range that `calculated` returns, given the start of the
+    /// last period that has a value, and answers with a source that has them after the stored values in `stored`. Those
+    /// are read chunk by chunk, as those of any series, so a long history takes no more memory than elsewhere. Returns
+    /// the answer and the periods that couldn't be calculated.
+    fn read_destination<T>(
         &self,
         rule: &RollupRule,
         destination: &SeriesKey,
-        stored: Option<(TimeRange, Operation)>,
+        stored: Option<TimeRange>,
         calculated: impl FnOnce(i64) -> Option<TimeRange>,
         latest: bool,
-        limits: &Limits,
-        cancellation: &Cancellation,
-    ) -> Result<Read, QueryError> {
+        (limits, cancellation): (&Limits, &Cancellation),
+        answer: impl FnOnce(&WithPoints<'_, crate::view::Reader<'_>>) -> Result<T, QueryError>,
+    ) -> Result<(T, Vec<Incomplete>), QueryError> {
         let source = rule.source().expect("a rule into one series").clone();
         let width = rule.rollup.width_ms;
         let newest = self.latest(&source, limits, cancellation)?.latest;
@@ -193,8 +191,8 @@ impl Engine {
             TimeRange::new(start, range.end()).ok()
         });
         let mut wanted = Vec::new();
-        if let Some((range, _)) = &stored {
-            wanted.push((Arc::new(destination.clone()), *range));
+        if let Some(range) = stored {
+            wanted.push((Arc::new(destination.clone()), range));
         }
         if let Some(range) = calculated {
             let points = TimeRange::new(range.start(), range.end().saturating_add(width - 1))?;
@@ -203,23 +201,7 @@ impl Engine {
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let view = self.capture_for_rollup(rule, wanted, |key| *key == source, &mut execution)?;
         self.read_view(&view, |reader| {
-            let mut read = Read {
-                stored: Vec::new(),
-                calculated: Vec::new(),
-                incomplete: Vec::new(),
-            };
-            if let Some((range, operation)) = stored {
-                let selection = Selection::Series(vec![destination.clone()]);
-                let query = Query::new(selection, range, operation)?;
-                let result =
-                    Execution::new(limits, &SystemClock, cancellation).run(&query, reader)?;
-                let found = result
-                    .series
-                    .into_iter()
-                    .find(|series| series.key == *destination);
-                read.stored = found.map(|series| series.points).unwrap_or_default();
-                read.incomplete.extend(result.incomplete);
-            }
+            let (mut values, mut incomplete) = (Vec::new(), Vec::new());
             if let Some(range) = calculated {
                 let operation = Operation::Aggregate(Aggregation {
                     function: function_of(rule),
@@ -242,8 +224,9 @@ impl Engine {
                     .series
                     .into_iter()
                     .find(|series| series.key == source);
-                let values = found.map(|series| series.points).unwrap_or_default();
-                read.calculated = values
+                values = found
+                    .map(|series| series.points)
+                    .unwrap_or_default()
                     .into_iter()
                     .filter(|point| range.contains(point.timestamp))
                     .filter(|point| {
@@ -252,21 +235,24 @@ impl Engine {
                     })
                     .collect();
                 for (start, end) in gaps {
-                    read.incomplete.push(Incomplete {
+                    incomplete.push(Incomplete {
                         series: destination.clone(),
                         range: TimeRange::new(start, end)?,
                         points: None,
                     });
                 }
             }
-            Ok(read)
+            let source = WithPoints::new(reader, destination.clone(), &values);
+            Ok((answer(&source)?, incomplete))
         })
     }
 }
 
-/// Returns the first timestamp after the stored values of a rule.
+/// Returns the first timestamp after the stored values of a rule. Points of the destination from before the rule are
+/// always there, also while it catches up.
 fn boundary(rule: &RollupRule) -> i64 {
     let last_visible = rule.times.last_visible();
+    let last_visible = last_visible.max(rule.first_series_period().saturating_sub(1));
     // Nothing can be seen before a new rollup has caught up.
     if last_visible == i64::MIN {
         i64::MIN

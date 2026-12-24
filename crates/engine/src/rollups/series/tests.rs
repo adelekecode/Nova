@@ -1,3 +1,4 @@
+use nova_query::{Cancellation, Limits, Operation, TimeRange};
 use nova_types::{
     LabelSet, MAX_WRITTEN_SERIES_BYTES, Point, Retention, STORED_LABEL_BYTES, SeriesKey,
 };
@@ -459,6 +460,20 @@ fn deleting_points_of_the_source_reaches_the_destination() {
     // The point from before the rule is there at once, and the values once the rule has caught up.
     let engine = setup.open(directory.path());
     assert_eq!(values(&engine, "cpu_min").first(), Some(&(START, 9.0)));
+    // A read as clients of Redis do it has all of them at once.
+    let range = TimeRange::new(i64::MIN, i64::MAX).unwrap();
+    let read = engine.query_destination(
+        &key("cpu_min"),
+        range,
+        &Operation::Points,
+        false,
+        &Limits::default(),
+        &Cancellation::new(),
+    );
+    let read = read.unwrap().unwrap();
+    let points = read.series.iter().flat_map(|series| &series.points);
+    let points: Vec<_> = points.map(|point| (point.timestamp, point.value)).collect();
+    assert_eq!(points, expected);
     roll(&engine);
     assert_eq!(values(&engine, "cpu_min"), expected);
 }
