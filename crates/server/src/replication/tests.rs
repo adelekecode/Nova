@@ -21,7 +21,7 @@ use tokio::{
     time::sleep,
 };
 
-use super::{Hub, ReplicationSettings, fit::Fit, prepare};
+use super::{Hub, NEWEST_RECORD, ReplicationSettings, fit::Fit, prepare};
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
 struct Server {
@@ -538,6 +538,43 @@ async fn primary_and_replica(
     })
     .await;
     (primary, replica)
+}
+
+/// A primary may write kinds of records that an older replica can't read, so it refuses one that knows fewer, with a
+/// code of its own. The replica keeps its data, tries again, and follows by itself once it is upgraded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_replica_is_refused_until_it_is_upgraded() {
+    let primary_directory = data_directory();
+    let replica_directory = data_directory();
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    // The primary is upgraded to a build with a newer kind of record first, which is the wrong order.
+    replica.stop().await;
+    let newer = NEWEST_RECORD + 1;
+    let primary_hub = primary.hub.as_ref().unwrap();
+    primary_hub.newest_record.store(newer, Ordering::Relaxed);
+    write(primary.address, "cpu", 3..=3).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the primary refuses the replica", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("REPLICA_TOO_OLD"))
+    })
+    .await;
+    let failure = primary_failure(&replica).unwrap();
+    for expected in ["Upgrade the replica", "upgraded before their primary", "keeps its data"] {
+        assert!(failure.contains(expected), "{failure}");
+    }
+    assert_eq!(replica.timestamps("cpu"), [1, 2]);
+    assert!(primary_hub.replicas().is_empty());
+
+    // Upgraded, it follows without anything done by hand on the primary.
+    let replica_hub = replica.hub.as_ref().unwrap();
+    replica_hub.newest_record.store(newer, Ordering::Relaxed);
+    wait_until("the upgraded replica follows", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    replica.stop().await;
+    primary.stop().await;
 }
 
 /// Lets a replica refuse the next change of `primary`, and waits until it received a copy for that. Starts it again,

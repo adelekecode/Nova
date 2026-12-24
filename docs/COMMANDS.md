@@ -361,6 +361,15 @@ refused and why. If the same happens again after that copy, it waits before the 
 hour, and the failure says when the next copy comes. Meanwhile it keeps its data and answers reads. Nothing needs doing;
 the note goes once the replica follows past that change.
 
+### Upgrading
+
+**Upgrade the replicas first, then the primary.** A newer primary can write kinds of records that an older replica
+can't read, such as series with [long names](#formats-and-limits). So when a replica joins, it says which kinds it
+knows, and a primary refuses one that knows fewer, with `REPLICA_TOO_OLD`. The message names the primary's version, and
+says to upgrade the replica. Such a replica keeps its data, answers reads with it, and tries again as after a lost
+connection. Once it runs the primary's version or a later one, it follows by itself. Nothing has to be done on the
+primary. `REPLICA` and `/status` on the replica show the refusal as its last failure until then.
+
 ### What a client sees on a replica
 
 The primary confirms a write before any replica has it, as Redis does. So what a client reads depends on where it reads:
@@ -532,9 +541,22 @@ A client can send `AUTH` and more commands without waiting: they are carried out
 Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
 Redis](REDIS.md), in which commands are sent as lists of arguments.
 
-Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
-a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
-frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
+**The name of the metric and all labels have at most 12,288 bytes together, where each label counts two more. There are
+at most 256 labels.** A single name or value has no limit of its own. That is about the length of the series as it is
+written, without quotes, so the longest has about 12,000 letters of English, 6,000 of Cyrillic or Arabic, or 4,000 of
+Chinese. A longer one is refused with `INVALID_LABELS`, and the message says both sizes: "the series has 13,001 bytes of
+names and labels, and at most 12,288 are allowed". [Rollups](#rollups) may add up to 512 bytes to the names that they
+make, and queries take those. The labels of a description (`TS.CREATE … LABELS`) have the same limit, counted on their
+own. [RFC 0016](rfcs/0016-longer-names-and-labels.md) explains the numbers.
+
+**Values, and names of labels, can be any text** that isn't empty, also with line breaks. In quotes, `\"` and `\\` stand
+for themselves, `\n`, `\r`, and `\t` for a line break, a carriage return, and a tab, and `\u{1b}` for any character by
+its number in hexadecimal. Nova writes control characters, U+0080 to U+009F, U+2028, and U+2029 that way in answers, so
+an answer stays one line. A name of a label without quotes starts with a letter or `_`, and only letters, digits, `_`, and
+dots follow, as in `service.name`. Any other is in quotes: `requests{"http route"="/cart"}`. Two names are the same only
+if their bytes are, so `a.b` and `a_b` are two labels. Names of metrics have letters, digits, `_`, `-`, `.`, and `:`.
+
+Other limits: WAL frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
 allows up to 10,000 active TCP connections, and clients are closed if they don't accept any of a pending
 response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
 all connections are in use and another client needs one.
@@ -619,6 +641,7 @@ identifier that a client can match on without parsing the human-readable message
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
+| `REPLICA_TOO_OLD` | A replica of an older version can't read what its primary writes. [Upgrade it](#upgrading): it follows by itself then |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
 | `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to a primary, while [automatic failover](#automatic-failover) chooses the primary |
 | `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes or other changes until it can. A write or other change with this answer may have been carried out |
