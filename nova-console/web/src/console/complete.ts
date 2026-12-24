@@ -1,4 +1,5 @@
 import type { Label } from "../lib/api.ts";
+import { labelOf, labelText, quoted } from "../lib/selector.ts";
 
 /** Something that can be typed next, and what it means. */
 export type Offer = { text: string; note?: string };
@@ -237,9 +238,6 @@ function lastCondition(inside: string): string {
   return inside.slice(start);
 }
 
-const escaped = (value: string) =>
-  value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
-
 /** What was typed first, then what contains it. Nothing is offered that is there already. */
 function matching(list: Offer[], typed: string): Offer[] {
   const wanted = typed.toLowerCase();
@@ -278,7 +276,7 @@ export function complete(text: string, known: Known): Completion {
   const expected = following(words, known);
   const { hint } = expected;
   if (expected.takes === "labels") {
-    const from = start + current.lastIndexOf(",") + 1;
+    const from = text.length - lastCondition(current).length;
     const metric = metricIn(text, known.metrics);
     const labels = (metric ? [metric] : known.metrics).flatMap((metric) =>
       known.labelsOf(metric).map((label) => label.name),
@@ -286,7 +284,7 @@ export function complete(text: string, known: Known): Completion {
     return {
       start: from,
       offers: matching(
-        [...new Set(labels)].map((text) => ({ text })),
+        [...new Set(labels)].map((name) => ({ text: labelText(name) })),
         text.slice(from),
       ),
       hint,
@@ -317,14 +315,14 @@ export function complete(text: string, known: Known): Completion {
   const labels = known.labelsOf(current.slice(0, brace));
   const inside = current.slice(brace + 1);
   const last = lastCondition(inside);
-  const condition = last.match(/^\s*(\w+)(=~|!=|!~|=)(.*)$/s);
+  const condition = last.match(/^\s*("(?:[^"\\]|\\.)*"|[\w.]+)(=~|!=|!~|=)(.*)$/s);
   if (!condition) {
     const typed = last.trimStart();
     return {
       start: text.length - typed.length,
       offers: matching(
         labels.map((label) => ({
-          text: `${label.name}="`,
+          text: `${labelText(label.name)}="`,
           note: `${label.values.length} values`,
         })),
         typed,
@@ -339,12 +337,12 @@ export function complete(text: string, known: Known): Completion {
       offers: offers(["} ", "That's all"], [",", "Another condition"]),
       hint: "Close the braces, or add another condition",
     };
-  const values =
-    labels.find((label) => label.name === condition[1])?.values ?? [];
+  const name = labelOf(condition[1]!);
+  const values = labels.find((label) => label.name === name)?.values ?? [];
   return {
     start: text.length - value.length,
     offers: matching(
-      values.map((value) => ({ text: `"${escaped(value)}"` })),
+      values.map((value) => ({ text: quoted(value) })),
       value || '"',
     ),
     hint: "The value, in quotes",
