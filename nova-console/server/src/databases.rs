@@ -20,6 +20,7 @@ use crate::{
     auth::User,
     cache,
     command::{self, Access, Answer, Question},
+    damage,
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE, State as Running},
     restore, secret, time,
@@ -40,6 +41,10 @@ pub struct Database {
     /// The time of the first failure, for one that `failed`.
     failed_since: Option<i64>,
     loss: Option<Loss>,
+    /// For one that runs, although points can be missing.
+    damage: Option<Damage>,
+    /// The time of a backup from before it failed or was damaged, which is kept until it is whole again.
+    kept_backup: Option<i64>,
     has_sample: bool,
     stats: Option<Stats>,
 }
@@ -50,6 +55,12 @@ struct Loss {
     at: i64,
     /// The time of the backup that is in its place. `None` if it started empty.
     restored_from: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Damage {
+    /// When the console noticed it. It can have happened earlier.
+    since: i64,
 }
 
 #[derive(Serialize)]
@@ -64,10 +75,13 @@ struct Stats {
 const COLUMNS: &str =
     "id, name, (extract(epoch FROM created_at) * 1000)::bigint AS created_at, is_running,
      (extract(epoch FROM lost_at) * 1000)::bigint AS lost_at,
-     (extract(epoch FROM restored_from) * 1000)::bigint AS restored_from, is_loss_seen";
+     (extract(epoch FROM restored_from) * 1000)::bigint AS restored_from, is_loss_seen,
+     (extract(epoch FROM damaged_since) * 1000)::bigint AS damaged_since,
+     (extract(epoch FROM good_backup_at) * 1000)::bigint AS good_backup_at,
+     kept_problem IS NULL AS is_kept";
 
 async fn describe(app: &App, row: &Row) -> Database {
-    let id = row.get("id");
+    let id: Uuid = row.get("id");
     let state = app.instances.state(id);
     let failed_since = match state {
         Running::Failed { since, .. } => Some(since),
@@ -81,10 +95,34 @@ async fn describe(app: &App, row: &Row) -> Database {
         Running::Stopped if row.get("is_running") => ("starting", None),
         Running::Stopped => ("stopped", None),
     };
-    let stats = match app.instances.get(id) {
-        Some(instance) => stats(&instance).await,
+    let instance = app.instances.get(id);
+    let status = match &instance {
+        Some(instance) => instance.client.info().await.ok(),
         None => None,
     };
+    let stats = match (&instance, &status) {
+        (Some(instance), Some(status)) => Some(stats(instance, status).await),
+        _ => None,
+    };
+    // What it says itself is newer than what was noted.
+    let damage = if status.is_some_and(|status| damage::is_in(&status) == Some(true)) {
+        let noted = row.get::<_, Option<i64>>("damaged_since");
+        if noted.is_none()
+            && let Err(error) = damage::note(app, &[id], &[]).await
+        {
+            // It is noted again soon. Until then, it seems to have been noticed only now.
+            tracing::warn!(database = %id, error = format!("{error:#}"), "it wasn't noted since when a database is damaged");
+        }
+        Some(Damage {
+            since: noted.unwrap_or_else(time::now),
+        })
+    } else {
+        None
+    };
+    let wrong_since = damage.as_ref().map(|damage| damage.since).or(failed_since);
+    // Nobody is told that it is kept while that isn't sure.
+    let kept_backup = damage::kept_backup(row.get("good_backup_at"), wrong_since)
+        .filter(|_| app.config.backups.is_some() && row.get("is_kept"));
     Database {
         id,
         name: row.get("name"),
@@ -99,24 +137,25 @@ async fn describe(app: &App, row: &Row) -> Database {
                 at,
                 restored_from: row.get("restored_from"),
             }),
+        damage,
+        kept_backup,
         has_sample: app.samples.is_running(id),
         stats,
     }
 }
 
-async fn stats(instance: &Instance) -> Option<Stats> {
-    let info = instance.client.info().await.ok()?;
+async fn stats(instance: &Instance, status: &[(String, String)]) -> Stats {
     let number = |name: &str| {
-        let fact = info.iter().find(|(found, _)| found == name);
+        let fact = status.iter().find(|(found, _)| found == name);
         fact.and_then(|(_, value)| value.parse().ok()).unwrap_or(0)
     };
-    Some(Stats {
+    Stats {
         points: number("points"),
         series: number("series"),
         metrics: number("metrics"),
         memory_bytes: number("memory_bytes"),
         disk_bytes: instance.disk_bytes().await,
-    })
+    }
 }
 
 /// Finds a database of this person. Those of others look as if they didn't exist.

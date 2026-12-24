@@ -30,7 +30,8 @@ let github, storage, postgres, server, cookie, log = "";
 async function startConsole(settings = withBackups) {
   log = "";
   server = await startServer({
-    port: 4487, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4488, settings, log: (text) => (log += text.replace(/\x1b\[\d*m/g, "")),
+    port: 4487, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4488,
+    settings: { ADMIN_GITHUB_IDS: "1", ADMIN_URL: "http://localhost:4485", ...settings }, log: (text) => (log += text.replace(/\x1b\[\d*m/g, "")),
   }).catch((error) => assert.fail(`${error.message}\n${log}`));
 }
 async function stopConsole(signal = "SIGTERM") {
@@ -67,6 +68,13 @@ const until = async (what, isTrue) => {
   }
   assert.fail(`${what} never happened\n${log}`);
 };
+/** What the admin site shows. Its own way of signing in is tested in admin.test.mjs. */
+async function admin(path) {
+  sql("INSERT INTO admin_sessions (token_hash, github_id, login, expires_at) VALUES (sha256('look'), 1, 'ada', now() + interval '1 hour') ON CONFLICT DO NOTHING");
+  const answer = await fetch(`${origin}/api/admin/${path}`, { headers: { cookie: "nova_admin_session=look" } });
+  assert.equal(answer.status, 200);
+  return answer.json();
+}
 const about = async ({ id }) => (await ask("GET", `/databases/${id}`)).body;
 const running = (database) => until("running", async () => (await about(database)).state === "running");
 const folderOf = ({ id }) => join(folders, id);
@@ -139,7 +147,7 @@ test("a lost database comes back from its newest backup, and its owner is told",
   await running(shop);
   assert.deepEqual(await valuesIn(shop), [1, 2]);
   const { loss } = await about(shop);
-  const time = (stamp) => Date.parse(stamp.replace(/T(\d\d)-(\d\d)-/, "T$1:$2:"));
+  const time = (stamp) => Date.parse(stamp.slice(0, 20).replace(/T(\d\d)-(\d\d)-/, "T$1:$2:"));
   assert.equal(loss.restored_from, time(newest));
   assert.ok(Date.now() - loss.at < 60_000);
   assert.ok(storage.asked.every((asked) => asked.startsWith("GET ")));
@@ -253,8 +261,14 @@ test("backups that nobody can read don't start a database empty", async () => {
   await stopConsole();
   await backUp(database);
   lose(database);
-  await startConsole({ ...withBackups, BACKUP_KEY: randomBytes(32).toString("base64") });
+  const wrongKey = randomBytes(32).toString("base64");
+  await startConsole({ ...withBackups, BACKUP_KEY: wrongKey });
   assert.match((await until("a problem", async () => (await about(database)).problem)), /None of its backups/);
+  // The admin site has the reason, but not the key.
+  const { reason, state } = (await admin("databases")).databases.find(({ id }) => id === database.id);
+  assert.deepEqual([state, reason], ["restoring", "none of its 1 backups can be read: BACKUP_KEY is another one, or they are damaged"]);
+  const everything = JSON.stringify([await admin("databases"), await admin("overview?range=24h")]);
+  for (const secret of [wrongKey, SECRET, withBackups.BACKUP_KEY, withBackups.BACKUP_ACCESS_KEY_ID]) assert.ok(!everything.includes(secret));
   await stopConsole();
   await startConsole();
   await running(database);
@@ -284,6 +298,11 @@ test("without any backup it starts empty and says so, and a stopped one stays st
   assert.deepEqual(await activityOf(first), [["started_empty", false], ["created", true]]);
   assert.equal((await about(first)).loss.restored_from, null);
   assert.match(log, /the storage has no backup of it/);
+  const lost = (await admin("databases")).databases, { faults } = await admin("overview?range=24h");
+  const [emptied, restored] = [first, second].map((database) => lost.find(({ id }) => id === database.id));
+  assert.ok(Date.now() - emptied.lost_at < 60_000 && emptied.restored_from === null);
+  assert.ok(Date.now() - restored.lost_at < 60_000 && restored.restored_from !== null);
+  assert.ok(faults.emptied >= 1 && faults.restored >= 1);
   await stopConsole();
   lose(first);
   await startConsole({});

@@ -82,6 +82,33 @@ encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
 - **Locked for 7 days.** A rule of the bucket keeps anybody from deleting or replacing a backup in its first week, even
   the VPS. A server that was broken into can't take the backups with it.
 - **Deleted after 8 days.** Another rule of the bucket does that, so there are always the last 7 or 8 nights.
+- **The last good one stays.** The rules of the bucket don't know whether a backup is any good. So on each night on which
+  a database is damaged, doesn't start, is stopped, or can't be backed up, the server looks at its last backup from
+  before that. Every 3 days it stores that one again under another name, so that it doesn't get too old. This ends on the
+  night on which the database is whole again, or when it is deleted.
+- **The admin site tells you.** Its first page names damaged and lost databases, last good backups that the server
+  couldn't look after, nights with failures, and when the last night ended more than 36 hours ago.
+
+The name says what a backup is worth:
+
+| Name | What it holds |
+|---|---|
+| `2026-12-15T03-00-00Z.nbk` | A database that started and missed nothing, as far as Nova noticed |
+| `2026-12-15T03-00-00Z.again-2026-12-18T03-00-05Z.nbk` | The same backup of 15 December, stored again on 18 December |
+| `….damaged.nbk` | A database that started, but points can be missing |
+| `….broken.nbk` | A database that didn't start |
+| `….unchecked.nbk` | A database that was stopped, or a backup made by hand. Nobody opened it to see |
+
+Backups from before there were such names all count as good. Nova finds a damaged part when it opens or reads it, so
+damage that nobody has noticed yet can be in a good one too. A version of the server from before there were such names
+only sees those without a mark.
+
+The bucket needs its rules to keep backups for more than 3 days, or the last good one is gone before it is stored again.
+A copy takes as much room as the backup, and up to three of them exist at a time.
+
+A full disk ends this too early. Nova then deletes the files that it kept for damaged logs, the oldest first. Without
+them the database counts as whole again, although points are missing, and its last good backup is gone after at most 8
+days. If you want that backup, restore it before then, or download it.
 
 The bucket and both rules exist already for the hosted console. What is left:
 
@@ -103,8 +130,8 @@ docker compose run --rm server nova-console backup <database id>
 ### What comes back by itself
 
 When the server starts and the folder of a database is missing, as after a deploy without a volume, it doesn't start that
-database empty. It puts the newest backup in its place, or the one before if that is damaged, and the owner sees from
-when it is. Programs get status 503 until then.
+database empty. It puts the newest backup in its place, or the one before if that can't be read, and the owner sees from
+when it is. Those of a database that didn't start come last, after all others. Programs get status 503 until then.
 
 - If the storage can't be reached, the server keeps trying, without an end. The owner can choose **Start empty** instead.
 - If the storage refuses the server, or no backup can be read, a setting is wrong. The log says so. Correct it, and start
@@ -115,11 +142,12 @@ when it is. Programs get status 503 until then.
 
 ### Restoring a database by hand
 
-The name of each backup is in the bucket, under **R2 > nova-backups > Objects**. In `/srv/nova-console`:
+The name of each backup is in the bucket, under **R2 > nova-backups > Objects**. Use all of it but `.nbk`. In
+`/srv/nova-console`:
 
 ```bash
 docker compose stop server
-docker compose run --rm server nova-console restore <database id> <date, such as 2026-12-15T03-00-00Z>
+docker compose run --rm server nova-console restore <database id> <name, such as 2026-12-15T03-00-00Z>
 docker compose start server
 ```
 
