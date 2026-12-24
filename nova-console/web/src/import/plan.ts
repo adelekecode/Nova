@@ -181,10 +181,12 @@ export const metricName = (text: string) =>
     .replace(/[^a-z0-9_.:-]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 120);
+/** A name for a label that needs no quotes in a command. Any other can be typed instead. */
 export const labelName = (text: string) =>
   metricName(text)
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^(?=\d)/, "_")
+    .replace(/[^a-z0-9_.]+/g, "_")
+    .replace(/[_.]+$/, "")
+    .replace(/^(?=[\d.])/, "_")
     .slice(0, 60);
 
 /** The part of a file's name that says what is in it. */
@@ -297,12 +299,9 @@ export function missingIn({ columns }: Plan): string | undefined {
     return `"${wrong.name}" can't be the name of a metric. Use letters, digits, and _ - . :`;
   if (new Set(values.map(({ name }) => name)).size < values.length)
     return "Two columns have the same metric, so one would replace the other. Give them different names.";
-  const odd = labels.find(
-    ({ name }) =>
-      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name === "__name__",
-  );
-  if (odd)
-    return `"${odd.name}" can't be the name of a label. Use letters, digits, and _`;
+  if (labels.some(({ name }) => !name)) return "Give every label a name.";
+  if (labels.some(({ name }) => name === "__name__"))
+    return '"__name__" can\'t be the name of a label, because it stands for the metric.';
   if (new Set(labels.map(({ name }) => name)).size < labels.length)
     return "Two labels have the same name. Give them different names.";
   if (labels.length > 256) return "A series can have at most 256 labels.";
@@ -363,11 +362,11 @@ export function* pointsOf(
       yield { row, problem: "time", text: written };
       continue;
     }
-    const own: Record<string, string> = {};
-    for (const column of labels) {
+    const pairs = labels.flatMap((column): [string, string][] => {
       const text = cells[column];
-      if (text) own[plan.columns[column]!.name] = text;
-    }
+      return text ? [[plan.columns[column]!.name, text]] : [];
+    });
+    const own = Object.fromEntries(pairs);
     const metric = metrics.length ? (cells[metrics[0]!] ?? "") : undefined;
     const said =
       metric === undefined || /^[A-Za-z0-9_.:-]+$/.test(metric)
@@ -382,7 +381,6 @@ export function* pointsOf(
       const { name } = plan.columns[column]!;
       return name.length > most.length ? name : most;
     }, "");
-    const pairs = Object.entries(own);
     if (isTooLong(said ?? longest, pairs)) {
       const texts = pairs.map(([, text]) => text);
       const text = texts.reduce((a, b) => (b.length > a.length ? b : a), "");
