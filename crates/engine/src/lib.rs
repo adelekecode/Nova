@@ -234,6 +234,9 @@ struct PendingLog {
     salt: u32,
     /// Its length, with the mark that ends it.
     len: u64,
+    /// Whether a synchronization of it failed. A later success proves nothing, so it never gets the mark: its points
+    /// go to a segment instead, and it is let go once the manifest no longer needs it.
+    failed: bool,
 }
 
 impl PendingLog {
@@ -252,6 +255,7 @@ impl PendingLog {
             syncer: Wal::open(logs::path(directory, previous.number))?.syncer(),
             salt: previous.salt,
             len: previous.len,
+            failed: false,
         }))
     }
 }
@@ -2455,6 +2459,7 @@ impl Shared {
             syncer: log.wal.syncer(),
             salt,
             len: log.wal.bytes(),
+            failed: false,
         });
         // The new log says from its start that it takes writes before this one is durable. Only such a log can a start
         // remove after a torn one: earlier versions, and a switch that synchronized at once, confirm writes in a new

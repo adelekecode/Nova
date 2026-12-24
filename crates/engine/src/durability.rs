@@ -366,15 +366,24 @@ impl Shared {
     /// Makes the log before durable through its end, if it isn't yet, and notes that in the log that takes writes. The
     /// caller holds that one, so writes wait meanwhile.
     pub fn finish_previous(&self, log: &mut ActiveLog) -> Result<(), WalError> {
-        let Some(previous) = &log.previous else {
+        let Some(previous) = &mut log.previous else {
             return Ok(());
         };
+        previous.failed |= previous.syncer.has_failed();
+        if previous.failed {
+            return Err(previous_failed());
+        }
         let waiting = self.busy.wait(Waiter::Log);
         let result = self
             .reach(Stage::PreviousLogSync)
             .and_then(|()| previous.syncer.sync());
         drop(waiting);
-        result?;
+        // A sync at the same time, from another thread, may have failed.
+        let result = result.and_then(|()| check_previous(&previous.syncer));
+        if let Err(error) = result {
+            previous.failed = true;
+            return Err(error);
+        }
         self.note_previous(log)
     }
 
@@ -385,23 +394,61 @@ impl Shared {
         let Some(previous) = &log.previous else {
             return Ok(());
         };
+        if previous.failed || previous.syncer.has_failed() {
+            return Err(previous_failed());
+        }
         let (number, syncer) = (previous.number, previous.syncer.clone());
         drop(log);
         let waiting = waiter.map(|waiter| self.busy.wait(waiter));
         let result = self
             .reach(Stage::PreviousLogSync)
-            .and_then(|()| syncer.sync());
+            .and_then(|()| syncer.sync())
+            .and_then(|()| check_previous(&syncer));
         drop(waiting);
-        result?;
         let mut log = self.lock_log();
-        if log
+        let Some(previous) = log
+            .previous
+            .as_mut()
+            .filter(|previous| previous.number == number)
+        else {
+            return Ok(());
+        };
+        if let Err(error) = result {
+            previous.failed = true;
+            return Err(error);
+        }
+        self.note_previous(&mut log)
+    }
+
+    /// Returns whether a synchronization of the log before failed. Its points then go to a segment before anything is
+    /// confirmed again.
+    pub fn has_failed_previous(&self) -> bool {
+        self.lock_log()
             .previous
             .as_ref()
-            .is_some_and(|previous| previous.number == number)
-        {
-            self.note_previous(&mut log)?;
+            .is_some_and(|previous| previous.failed)
+    }
+
+    /// Lets go of the log before if a synchronization of it failed and the manifest no longer needs it, since its
+    /// points are in segments. It never gets the mark. A start doesn't look at it then, as it begins before
+    /// `first_log`.
+    pub fn release_failed_previous(&self, first_log: u64) {
+        let mut log = self.lock_log();
+        let is_released = log
+            .previous
+            .as_ref()
+            .is_some_and(|previous| previous.failed && previous.number < first_log);
+        if !is_released {
+            return;
         }
-        Ok(())
+        log.previous = None;
+        drop(log);
+        warn!(
+            "the points of a log whose synchronization failed are in segments now, so writes are confirmed again"
+        );
+        if let Some(replication) = self.replication.get() {
+            replication.note_previous_durable();
+        }
     }
 
     /// Adds the mark that says that the log before is durable through its end. Writes after it came later.
@@ -542,6 +589,22 @@ impl Shared {
         }
         self.lock_failures().sync = result.as_ref().err().map(ToString::to_string);
     }
+}
+
+/// Returns an error if a synchronization of the log before ever failed: a later success proves nothing.
+fn check_previous(syncer: &nova_storage::LogSync) -> Result<(), WalError> {
+    if syncer.has_failed() {
+        return Err(previous_failed());
+    }
+    Ok(())
+}
+
+/// Why nothing is confirmed while the log before is in doubt.
+fn previous_failed() -> WalError {
+    io::Error::other(
+        "a synchronization of the log before failed, so writes are confirmed again only once its points are in segments",
+    )
+    .into()
 }
 
 /// How long a sync may go without a mark when no writes follow. See [`nova_storage::Mark`].

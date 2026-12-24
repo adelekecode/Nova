@@ -117,6 +117,9 @@ pub enum Stage {
     LogCreating,
     /// A new log exists, but the old one is still in use.
     LogCreated,
+    /// The oldest sealed points are about to go to a segment. Nothing has changed yet.
+    #[cfg(test)]
+    SegmentBegins,
     /// A segment is written under its temporary name.
     SegmentWritten,
     /// A segment has its final name, and reads use it instead of memory.
@@ -1040,13 +1043,21 @@ impl Checkpointer {
     fn checkpoint(&mut self) -> Result<(), EngineError> {
         // An earlier attempt may have stopped between these steps.
         self.commit()?;
-        // Sealed points go to a segment only once their log is durable through its end, so that a start never finds
-        // them in a segment while it removes a later log after a torn one (RFC 0012).
-        self.shared.sync_previous(None)?;
         loop {
             let Some(sealed) = self.shared.read_memory().oldest_sealed() else {
                 return Ok(());
             };
+            #[cfg(test)]
+            self.shared.reach(Stage::SegmentBegins)?;
+            // Sealed points go to a segment only once their log is durable through its end, so that a start never finds
+            // them in a segment while it removes a later log after a torn one (RFC 0012). A switch during the loop
+            // leaves another log before. If a synchronization of it failed, nothing else makes its points durable, so
+            // they go to a segment at once, and no later log is confirmed until the manifest no longer needs it.
+            if let Err(error) = self.shared.sync_previous(None)
+                && !self.shared.has_failed_previous()
+            {
+                return Err(error.into());
+            }
             let Some(Written { segment, empty }) = self.write_segment(&sealed)? else {
                 return Ok(());
             };
@@ -1168,6 +1179,7 @@ impl Checkpointer {
             self.shared.rollup_signals.request();
             self.shared.reach(Stage::ManifestCommitted)?;
         }
+        self.shared.release_failed_previous(first_log);
         while self.oldest_log < first_log {
             let keep = self.shared.replication.get();
             let keep = keep.map(|replication| replication.options.keep_log_bytes);
@@ -2214,7 +2226,7 @@ pub mod tests {
                 // Nothing has happened yet that isn't in an earlier image.
                 if matches!(
                     stage,
-                    Stage::Append | Stage::SpaceNeeded | Stage::LogCreating
+                    Stage::Append | Stage::SpaceNeeded | Stage::LogCreating | Stage::SegmentBegins
                 ) {
                     return Ok(());
                 }

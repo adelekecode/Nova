@@ -1155,12 +1155,17 @@ fn a_hang_while_a_replaced_log_is_removed_shows() {
 
 /// Injects a failure at the stage in `failing`, if any. Only the thread of the test synchronizes the log, so that the
 /// log before stays as it is until the test makes it durable.
+/// Keeps the background from synchronizing the logs or moving points to segments, and fails the stage that is set on the
+/// test's own thread.
 fn failing_hook() -> (Hook, Arc<Mutex<Option<Stage>>>) {
     let failing = Arc::new(Mutex::new(None));
     let fails = Arc::clone(&failing);
     let test = thread::current().id();
     let fail = hook(move |stage| {
-        let is_sync = matches!(stage, Stage::LogSync | Stage::PreviousLogSync);
+        let is_sync = matches!(
+            stage,
+            Stage::LogSync | Stage::PreviousLogSync | Stage::SegmentBegins
+        );
         let is_other = is_sync && thread::current().id() != test;
         if is_other || *fails.lock().unwrap() == Some(stage) {
             return Err(Error::other("injected failure"));
@@ -1320,4 +1325,63 @@ fn a_start_keeps_a_newer_log_without_marks_after_a_log_without_an_end() {
     let engine = open(directory.path());
     assert!(second.exists());
     assert_eq!(timestamps(&engine), [0, 1]);
+}
+
+/// A synchronization of the log before can fail once and then report success, while the system dropped some of its
+/// pages. Nothing is confirmed on top of it then: its points go to a segment first, and only then are writes confirmed
+/// again. A loss of power afterwards keeps every confirmed write.
+#[test]
+fn a_failed_synchronization_of_the_log_before_holds_writes_until_its_points_are_in_a_segment() {
+    let directory = tempdir().unwrap();
+    let failing = Arc::new(Mutex::new(None));
+    let is_held = Arc::new(AtomicBool::new(true));
+    let (fails, held) = (Arc::clone(&failing), Arc::clone(&is_held));
+    let test = thread::current().id();
+    let fail = hook(move |stage| {
+        let is_background = matches!(
+            stage,
+            Stage::LogSync | Stage::PreviousLogSync | Stage::SegmentBegins
+        );
+        let is_held = is_background && thread::current().id() != test && held.load(SeqCst);
+        if is_held || *fails.lock().unwrap() == Some(stage) {
+            return Err(Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    let options = options(Durability::Fast, 100, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    engine.flush().unwrap();
+    let first = engine.wal_path();
+    let durable = fs::metadata(&first).unwrap().len();
+    write(&engine, 1).unwrap();
+    engine
+        .shared
+        .try_replace_log(&mut engine.shared.lock_log())
+        .unwrap();
+
+    *failing.lock().unwrap() = Some(Stage::PreviousLogSync);
+    assert!(engine.shared.sync_previous(None).is_err());
+    *failing.lock().unwrap() = None;
+    // The system dropped what it failed to write, and reports success from now on.
+    let file = OpenOptions::new().write(true).open(&first).unwrap();
+    file.set_len(durable).unwrap();
+    drop(file);
+    assert_eq!(engine.flush().unwrap_err().code(), "IO");
+    assert!(engine.shared.lock_log().previous.is_some());
+
+    is_held.store(false, SeqCst);
+    engine.shared.signals.request();
+    wait_until("the points of the log before were not stored", || {
+        engine.shared.lock_log().previous.is_none()
+    });
+    assert_eq!(engine.disk_segment_count(), 1);
+    engine.flush().unwrap();
+    write(&engine, 2).unwrap();
+    engine.flush().unwrap();
+    let copy = copy_at_one_moment(directory.path());
+    drop(engine);
+
+    let engine = Engine::open_with_limits(copy.path(), limits(100)).unwrap();
+    assert_eq!(timestamps(&engine), [0, 1, 2]);
 }
