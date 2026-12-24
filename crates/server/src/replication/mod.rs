@@ -106,6 +106,8 @@ pub struct Prepared {
     follow: Option<nova_client::Options>,
     name: String,
     copied: Option<copy::About>,
+    /// Whether this primary may have had data before its changes had positions.
+    had_data: bool,
     max_lag_ms: Option<u64>,
     failover: Option<failover::Plan>,
     connect: Connect,
@@ -194,9 +196,9 @@ pub fn prepare(
     {
         plan.add_follows(|address| client_options(address, settings))?;
     }
-    fs::create_dir_all(directory)
-        .with_context(|| format!("failed to create {}", directory.display()))?;
-    save(&path, &state)?;
+    // Also true if an earlier start ended before the first log with positions, as its files are there.
+    let had_data = state.role == Role::Primary && has_data(directory)?;
+    save_in(directory, &path, &state)?;
     if state.role == Role::Replica {
         copy::install(directory, &path, &mut state)?;
     } else if state.role != Role::Witness {
@@ -224,6 +226,7 @@ pub fn prepare(
         follow,
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
         copied,
+        had_data,
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
     }))
@@ -248,6 +251,10 @@ impl Prepared {
         // The data of a replica can begin with a copy, whose logs don't say where the stream is.
         if let Some(copied) = &self.copied {
             options.start = copied.position.get();
+        } else if self.had_data {
+            // The data from before counts as the first change, which no log has. A new replica needs that change, so it
+            // gets a copy. From position 0, it would follow at once and never learn that it lacks the data.
+            options.start = 1;
         }
         Some(options)
     }
@@ -284,6 +291,13 @@ fn warn_if_settings_differ(state: &ReplicationState, settings: &ReplicationSetti
             "the settings for replication differ from the role in REPLICATION, which counts after the first start"
         );
     }
+}
+
+/// Stores the state in a data directory, which is created if it's missing.
+fn save_in(directory: &Path, path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
+    fs::create_dir_all(directory)
+        .with_context(|| format!("failed to create {}", directory.display()))?;
+    save(path, state)
 }
 
 /// Whether a data directory has anything in it.
@@ -597,6 +611,7 @@ impl Hub {
             follow,
             name,
             copied,
+            had_data: _,
             max_lag_ms,
             failover,
             connect,
