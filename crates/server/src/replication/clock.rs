@@ -42,6 +42,7 @@ mod tests {
         let passed = since_ms(at);
         let measured = u64::try_from(started.elapsed().as_millis()).unwrap();
         assert!(passed >= 50, "{passed}");
-        assert!(passed.abs_diff(measured) <= 5, "{passed} {measured}");
+        // Both are rounded down, and `Instant` measured around it.
+        assert!(passed <= measured + 1, "{passed} {measured}");
     }
 }
