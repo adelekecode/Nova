@@ -717,11 +717,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             Some(hub) => hub.admit(lowest, highest),
         };
         match admitted {
-            Ok(place) => {
+            Ok((place, version)) => {
                 self.finish(
                     RequestKind::Connection,
                     started,
-                    Ok(Reply::Simple(replication::accepted())),
+                    Ok(Reply::Simple(replication::accepted(version))),
                 );
                 self.replicating = Some(place);
                 true

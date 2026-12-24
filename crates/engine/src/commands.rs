@@ -763,6 +763,27 @@ mod tests {
         assert_eq!(Command::decode(&quoted.encode().unwrap()).unwrap(), quoted);
     }
 
+    /// A replica of an older version stops at the first record of a kind of command that it doesn't know. A primary
+    /// refuses such replicas at once only if `NEWEST_RECORD` of the server's replication is raised with the new kind,
+    /// so this list changes only together with it.
+    #[test]
+    fn every_kind_of_command_is_known_to_replication() {
+        let known: Vec<u8> = (0..=u8::MAX)
+            .filter(|&kind| {
+                !matches!(
+                    Command::decode(&[kind]),
+                    Err(EngineError::Wal(WalError::UnsupportedRecord))
+                )
+            })
+            .collect();
+        assert_eq!(
+            known,
+            (1..=8).collect::<Vec<u8>>(),
+            "a new kind of command needs NEWEST_RECORD in crates/server/src/replication/mod.rs raised, since older \
+             replicas stop at its first record; raise it, then add the kind here"
+        );
+    }
+
     #[test]
     fn unknown_or_invalid_commands_are_refused() {
         assert!(matches!(

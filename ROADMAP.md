@@ -327,8 +327,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
   [off by default](docs/COMMANDS.md#automatic-failover)
 - [x] Split-brain prevention, with automatic failover turned on. With only two servers, a person has to make sure that
   the old primary is off
-- [ ] Cross-version replication compatibility. Servers agree on a version when they connect, and there is no second
-  version to test yet
+- [ ] Cross-version replication compatibility. Servers agree on the highest version that both speak when they connect,
+  and a primary refuses at once a replica that knows fewer kinds of records, which says to upgrade the replicas first.
+  Tests pretend to be the next version; there is no second version to test with two real builds yet
 
 **Exit criteria**
 
