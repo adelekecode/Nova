@@ -46,7 +46,7 @@ pub struct Pressure {
     /// Wakes requests that wait for memory, which can be more now.
     changed: Notify,
     /// Whether a test chose the level, so that the one of the machine doesn't replace it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "http"))]
     is_fixed: std::sync::atomic::AtomicBool,
 }
 
@@ -58,7 +58,7 @@ impl Pressure {
 
     /// Changes the level, and returns the one before.
     pub fn set_level(&self, level: u8) -> u8 {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "http"))]
         if self.is_fixed.load(Relaxed) {
             return self.level();
         }
@@ -70,7 +70,7 @@ impl Pressure {
     }
 
     /// Changes the level for good, also on a server that watches the memory of the machine.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "http"))]
     pub fn fix_level(&self, level: u8) {
         self.set_level(level);
         self.is_fixed.store(true, Relaxed);
@@ -91,7 +91,7 @@ impl Pressure {
 
     /// How much of some memory that clients share they can use now: half at level 1, and a quarter from level 2 on.
     #[cfg_attr(
-        not(feature = "http"),
+        not(any(feature = "http", test)),
         expect(dead_code, reason = "only requests over HTTP share memory")
     )]
     pub fn shared_bytes(&self, bytes: usize) -> usize {
