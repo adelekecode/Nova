@@ -11,6 +11,7 @@ every detail: [commands](../COMMANDS.md), [running a server](../OPERATIONS.md), 
 | [Delete points](deleting.md) | How to remove a wrong value, a series, or everything from a test |
 | [When the disk is full](full-disk.md) | How to notice it early, and how to make room |
 | [Plan memory, disk, and processors](capacity.md) | What a server needs for a number of series, points, and days |
+| [Upgrade, and go back](upgrades.md) | What to do before an upgrade, the order with replicas, and how to go back |
 | [Problems that `/status` shows](problems/README.md) | For each one: whether data is at risk, what to do, and when it is over |
 | [Use Nova from a Redis client](redis.md) | How to write and read points with the commands of Redis |
 
