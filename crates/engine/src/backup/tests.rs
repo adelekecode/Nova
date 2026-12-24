@@ -671,3 +671,45 @@ fn all_descriptions_are_copied() {
     let report = engine.back_up(backups.path(), None).unwrap();
     assert_eq!(check_backup(&report.path).unwrap().descriptions, count);
 }
+
+/// A backup of a database whose logs have positions notes where the logs after it begin, and one without doesn't.
+#[test]
+fn a_backup_notes_where_the_logs_after_it_begin() {
+    let replication = crate::ReplicationOptions {
+        stream: [7; 16],
+        term: (1, [8; 16]),
+        start: 0,
+        keep_log_bytes: 1 << 30,
+    };
+    for options in [Some(replication), None] {
+        let directory = tempdir().unwrap();
+        let backups = tempdir().unwrap();
+        let engine = Engine::open_with_options(
+            directory.path(),
+            EngineOptions {
+                replication: options,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        for timestamp in 1..=3 {
+            engine.write(key("cpu"), &Point::new(timestamp, 1.0)).unwrap();
+        }
+        let report = engine.back_up(backups.path(), Some("a")).unwrap();
+        engine.write(key("cpu"), &Point::new(4, 1.0)).unwrap();
+        let noted = nova_storage::position::read(&report.path).unwrap();
+        let Some(options) = options else {
+            assert_eq!(noted, nova_storage::position::Noted::Missing);
+            continue;
+        };
+        let first = logs::path(directory.path(), report.first_log);
+        let at = Wal::read_position(&first).unwrap().unwrap();
+        assert_eq!(at.position, 3);
+        let expected = nova_storage::position::LogStart {
+            stream: options.stream,
+            term: options.term,
+            position: 3,
+        };
+        assert_eq!(noted, nova_storage::position::Noted::At(expected));
+    }
+}

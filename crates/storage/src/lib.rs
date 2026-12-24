@@ -22,6 +22,7 @@ mod index_v2;
 mod manifest;
 mod merge;
 pub mod needs;
+pub mod position;
 mod repair;
 mod restore;
 mod rollups;
@@ -39,7 +40,7 @@ mod watch;
 /// `docs/COMPATIBILITY.md`. Before the first release, nothing has to rise, since that release reads its own formats.
 /// The formats of logs are in `nova_wal::WRITTEN_FORMATS`, the kinds of commands in logs in the engine, and the files of
 /// replication in its crate.
-pub const WRITTEN_FORMATS: [(&str, u32); 8] = [
+pub const WRITTEN_FORMATS: [(&str, u32); 9] = [
     ("segment", segment::NEWEST_VERSION),
     ("copy of the index of a segment", index_copy::VERSION),
     ("MANIFEST", manifest::NEWEST_VERSION),
@@ -48,6 +49,7 @@ pub const WRITTEN_FORMATS: [(&str, u32); 8] = [
     ("DESCRIPTIONS", descriptions::VERSION),
     ("GAPS", gaps::VERSION),
     ("BACKUP", backup::NEWEST_VERSION),
+    ("POSITION", position::VERSION),
 ];
 
 pub use backup::{Backup, BackupEntry, BackupFile};

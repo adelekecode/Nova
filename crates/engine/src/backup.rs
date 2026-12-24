@@ -14,7 +14,7 @@ use std::{
 
 use nova_storage::{
     Backup, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, Segment as DiskSegment,
-    SegmentFile, StorageError, StoredDeletion, StoredRules, UnusableSegment, disk_space,
+    SegmentFile, StorageError, StoredDeletion, StoredRules, UnusableSegment, Wal, disk_space,
     is_backup_name,
 };
 use tracing::{info, warn};
@@ -495,6 +495,16 @@ impl Shared {
             self.reach(Stage::BackupSegmentCopied)?;
         }
         let first_log = captured.state.first_log;
+        // Where the logs after the backup begin, if they have positions, as those of an archive have.
+        let first = logs::path(&self.directory, first_log);
+        if let Ok(Some(at)) = Wal::read_position(&first) {
+            let start = nova_storage::position::LogStart {
+                stream: at.stream,
+                term: (at.term_number, at.term_id),
+                position: at.position,
+            };
+            writer.add_position(&start).map_err(on_backup_disk)?;
+        }
         let contents = writer.finish(captured.state).map_err(on_backup_disk)?;
         Ok(Attempt::Complete(BackupReport {
             first_log,
