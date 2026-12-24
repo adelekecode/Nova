@@ -83,3 +83,80 @@ fn an_average_only_uses_periods_whose_sum_and_count_were_both_read() {
         );
     }
 }
+
+/// A rollup read adds up chunks stored as runs to the same bits as their points, in what it reads of the stored
+/// values and of the points.
+#[test]
+fn rollups_give_the_same_results_from_runs() {
+    let repeated = |value: f64, times: std::ops::Range<i64>, every: i64| -> Vec<(i64, f64)> {
+        times
+            .step_by(usize::try_from(every).unwrap())
+            .map(|time| (time, value))
+            .collect()
+    };
+    let make = |runs: bool| {
+        let mut source = TestSource::new(vec![
+            (
+                key("cpu"),
+                vec![TestChunk::new(&repeated(0.1, 180..240, 2))],
+            ),
+            (
+                key("cpu:1m:sum"),
+                vec![TestChunk::new(&repeated(0.3, 0..180, 60))],
+            ),
+            (
+                key("cpu:1m:count"),
+                vec![TestChunk::new(&repeated(3.0, 0..180, 60))],
+            ),
+            (
+                key("cpu:1m:min"),
+                vec![TestChunk::new(&repeated(0.1, 0..180, 60))],
+            ),
+            (
+                key("cpu:1m:max"),
+                vec![TestChunk::new(&repeated(0.1, 0..180, 60))],
+            ),
+        ]);
+        source.finds_all = true;
+        source.runs = runs;
+        source
+    };
+    let read = RollupRead {
+        name: metric("cpu:1m"),
+        width: 60,
+        boundary: 180,
+        points: metric("cpu"),
+        values: [Function::Sum, Function::Count, Function::Min, Function::Max]
+            .map(|function| {
+                let name = format!("cpu:1m:{}", format!("{function:?}").to_lowercase());
+                (function, metric(&name))
+            })
+            .to_vec(),
+    };
+    let (without, with) = (make(false), make(true));
+    let functions = [
+        Function::Sum,
+        Function::Avg,
+        Function::Count,
+        Function::Min,
+        Function::Max,
+    ];
+    for function in functions {
+        for every in [None, Some(60), Some(120)] {
+            let query = Query::new(
+                Selection::Matching("cpu:1m".parse().unwrap()),
+                TimeRange::new(0, 239).unwrap(),
+                aggregation(function, every),
+            )
+            .unwrap();
+            let (limits, clock, cancellation) =
+                (Limits::default(), TestClock::new(), Cancellation::new());
+            let [points, runs] = [&without, &with].map(|source| {
+                let execution = Execution::new(&limits, &clock, &cancellation);
+                let result = execution.read_rollup(&query, &read, 100, source).unwrap();
+                format!("{:?}", result.series)
+            });
+            assert_eq!(runs, points, "{function:?} every {every:?}");
+        }
+    }
+}

@@ -55,7 +55,7 @@ proptest! {
                 let unpacked: Vec<i64> = runs
                     .iter()
                     .flat_map(|&(first, step, len)| {
-                        (0..len as i64).map(move |at| first.wrapping_add(step.wrapping_mul(at)))
+                        (0..i64::try_from(len).unwrap()).map(move |at| first.wrapping_add(step.wrapping_mul(at)))
                     })
                     .collect();
                 prop_assert_eq!(&unpacked, &stamps);

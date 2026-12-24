@@ -389,8 +389,7 @@ pub fn add_series_with<S: Source>(
     rows: &mut BTreeMap<i64, Summary>,
     budget: &mut Budget,
 ) -> Result<(), QueryError> {
-    let mut merge =
-        Merge::open(query, source, series, Direction::OldestFirst, budget)?.read_runs();
+    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?.read_runs();
     let mut buckets = Buckets {
         range: query.range(),
         aggregation,
