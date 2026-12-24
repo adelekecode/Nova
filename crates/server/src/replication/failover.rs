@@ -1296,11 +1296,21 @@ async fn follow_elected(
     let address = plan.voters[voter].clone();
     let result = match hub.role() {
         Role::Primary | Role::HandingOver | Role::Replaced => {
-            let hub = Arc::clone(hub);
-            tokio::task::spawn_blocking(move || {
-                hub.become_replaced_by_voters(&address, term).map(drop)
+            let replacing = Arc::clone(hub);
+            let to = address.clone();
+            let replaced = tokio::task::spawn_blocking(move || {
+                replacing.become_replaced_by_voters(&to, term).map(drop)
             })
-            .await
+            .await;
+            // It follows the new primary by itself, also after a restart, as `REPLICA OF` would.
+            if matches!(replaced, Ok(Ok(())))
+                && hub.role() == Role::Replaced
+                && matches!(plan.follows.get(voter), Some(Some(_)))
+            {
+                *following = Some(voter);
+                hub.rejoin(&address);
+            }
+            replaced
         }
         Role::Replica if *following != Some(voter) => {
             let Some(Some(options)) = plan.follows.get(voter).cloned() else {

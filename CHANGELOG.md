@@ -210,6 +210,15 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **With `failover = "on"`, an old primary follows the new one by itself.** Once the voters name the new primary, it
+  does what `REPLICA OF` does: with nothing of its own, it goes on where it was; otherwise it writes its own changes to
+  a file in `replaced/` and gets a full copy, which is usual after a crash or a cut network, and needs room for a second
+  copy of the data. Without the room it writes nothing and says so with `DISK_FULL`. If its logs lack some of its
+  changes, it stays replaced for a person, with `rejoin_failing=CHANGES_LOST`. **A server that is replaced when you
+  upgrade does this at its first start**, so its own changes are then only in `replaced/`: `nova-server changes <file>`
+  lists them. `/status` counts the files there. A replica that waits for a copy can also be promoted with its old data,
+  with `REPLICA PROMOTE FORCE` or `ALONE`, and the answer says what it lacks.
+  [An old primary after a takeover](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
 - **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
   named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
   number rather than by their whole name. Points that come a little late, as they do when several clients write at

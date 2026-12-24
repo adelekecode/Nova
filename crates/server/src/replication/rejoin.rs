@@ -82,6 +82,21 @@ impl Hub {
                 return Err(refusal);
             }
         };
+        // Its history fits without a copy, so it goes on with its data, which has the changes that an earlier
+        // set-aside named.
+        if set_aside.is_none() && role != Role::Replica {
+            let hub = Arc::clone(self);
+            let forgotten = tokio::task::spawn_blocking(move || hub.forget_copy_now()).await;
+            if let Err(error) = forgotten
+                .map_err(|error| anyhow::anyhow!(error))
+                .and_then(|result| result)
+            {
+                warn!(
+                    error = format!("{error:#}"),
+                    "can't mark files of changes restored. The next start does"
+                );
+            }
+        }
         let hub = Arc::clone(self);
         let to = address.to_owned();
         let became = tokio::task::spawn_blocking(move || hub.become_replica(&to, options)).await;
@@ -156,6 +171,23 @@ impl Hub {
             )),
             Ok(Err(NotSetAside::Failed(error))) => {
                 warn!(error = format!("{error:#}"), "can't set changes aside");
+                let is_disk_full = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::StorageFull)
+                });
+                if is_disk_full {
+                    let free = self
+                        .free_bytes()
+                        .map_or_else(|_| "unknown".to_owned(), |free| free.to_string());
+                    return Err(Refusal::new(
+                        "DISK_FULL",
+                        format!(
+                            "this server can't set its own changes aside, since the disk is full ({free} bytes free): \
+                             {error:#}"
+                        ),
+                    ));
+                }
                 Err(Refusal::new("REPLICA_OF_FAILED", format!("{error:#}")))
             }
             Err(error) => Err(Refusal::new("REPLICA_OF_FAILED", error.to_string())),
@@ -204,13 +236,30 @@ impl Hub {
                 "the history of this server split from that of {address} after its last change, so it gets a new copy"
             )
         };
+        #[cfg(test)]
+        self.crash_rejoin(1)?;
         self.ask_for_copy(file_name.as_deref().as_slice())?;
+        #[cfg(test)]
+        self.crash_rejoin(2)?;
         *self.lock_copying_from() = Some(CopyingFrom {
             address: address.to_owned(),
             terms: terms.clone(),
             copy: None,
         });
         Ok(text)
+    }
+
+    /// Ends a set-aside at `point` while tests ask for that, as a crash would, and holds the rejoin until the test
+    /// starts the server again.
+    #[cfg(test)]
+    fn crash_rejoin(&self, point: u8) -> Result<(), NotSetAside> {
+        if self.rejoin_crashes_after.load(Ordering::Relaxed) != point {
+            return Ok(());
+        }
+        self.rejoin_held.store(true, Ordering::Relaxed);
+        Err(NotSetAside::Failed(anyhow::anyhow!(
+            "a test crashes the rejoin here"
+        )))
     }
 
     /// Stops accepting writes, as for a handover. Returns whether this server was the primary.
@@ -239,7 +288,92 @@ impl Hub {
     }
 }
 
+/// Why a server that the voters replaced can't follow the primary that they chose yet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Failing {
+    pub code: &'static str,
+    pub text: String,
+    /// When it tries again, as a Unix time in milliseconds. Never, if only a person can go on.
+    pub next_try_ms: Option<i64>,
+}
+
 impl Hub {
+    /// Has this server, which the voters replaced, follow the primary at `address` that they chose. The task that
+    /// follows the primary does, as `REPLICA OF` would.
+    pub(super) fn rejoin(&self, address: &str) {
+        self.rejoin_to.send_if_modified(|to| {
+            if to.as_deref() == Some(address) {
+                return false;
+            }
+            *to = Some(address.to_owned());
+            true
+        });
+    }
+
+    /// Notes why it can't follow that primary yet, or that it can.
+    pub(super) fn note_rejoin_failing(&self, failing: Option<Failing>) {
+        *self
+            .rejoin_failing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = failing;
+    }
+
+    /// Returns why this server, which the voters replaced, can't follow the primary that they chose yet.
+    pub(super) fn rejoin_failing(&self) -> Option<Failing> {
+        if self.role() != Role::Replaced {
+            return None;
+        }
+        self.rejoin_failing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Follows the primary that the voters chose last, if they chose another than `address` while this server began to
+    /// follow that.
+    pub(super) async fn follow_latest(
+        self: &Arc<Self>,
+        to: &mut tokio::sync::watch::Receiver<Option<String>>,
+        address: &str,
+    ) {
+        let Some(latest) = to.borrow_and_update().clone() else {
+            return;
+        };
+        if latest == address {
+            return;
+        }
+        let retargeted = match (self.connect)(&latest) {
+            Ok(options) => {
+                let hub = Arc::clone(self);
+                tokio::task::spawn_blocking(move || hub.retarget(&latest, options))
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))
+                    .and_then(|result| result)
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = retargeted {
+            warn!(
+                error = format!("{error:#}"),
+                "can't follow the primary that the voters chose"
+            );
+        }
+    }
+
+    /// Deletes what a copy left, and marks the files of changes that the file asking for a copy names restored, under
+    /// the lock for that file. Writes files, so it runs on a thread for blocking work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file can't be deleted.
+    pub(super) fn forget_copy_now(&self) -> anyhow::Result<()> {
+        let _mark = self
+            .copy_mark
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        forget_copy(self.directory(), &mut |_| Ok(()))
+    }
+
     /// Has this replica ask for a new copy at its next `JOIN`, until one is in place, and adds the names of files in
     /// `replaced` that were just written, which can be none, to those that the file asking for it names already. It
     /// never drops a name. A crash leaves the old content or the new one, since the new one is written to a file of its
@@ -266,6 +400,13 @@ impl Hub {
                 names.push(b'\n');
             }
             for name in set_aside {
+                // A file that a set-aside used again is named once.
+                if names
+                    .split(|byte| *byte == b'\n')
+                    .any(|line| line == name.as_bytes())
+                {
+                    continue;
+                }
                 names.extend_from_slice(name.as_bytes());
                 names.push(b'\n');
             }
@@ -322,18 +463,27 @@ fn restored_path(path: &Path) -> std::path::PathBuf {
 }
 
 /// Returns whether a replica asks for a new copy, since its own changes were set aside. It does until it has one, which
-/// deletes the file that says so. A server that isn't a replica, because it was promoted with its old data or didn't
-/// become one, goes on with that data: see [`forget_copy`].
+/// deletes the file that says so with the old data. The file names files of changes that are still in this server's
+/// data. While it is undecided what happens to the data, on a server that was replaced or hands over, only what a copy
+/// left is deleted, and the file stays. A server that goes on with its data, as the primary, has them in its data
+/// again: see [`forget_copy`].
 ///
 /// # Errors
 ///
-/// Returns an error if a file can't be renamed or deleted.
+/// Returns an error if a file can't be deleted.
 pub(super) fn wants_copy(directory: &Path, role: Role) -> anyhow::Result<bool> {
-    if role == Role::Replica {
-        return Ok(directory.join(COPY_WANTED_NAME).exists());
+    aside::remove_unfinished(directory)?;
+    match role {
+        Role::Replica => Ok(directory.join(COPY_WANTED_NAME).exists()),
+        Role::Replaced | Role::HandingOver => {
+            copy::remove_received(directory)?;
+            Ok(false)
+        }
+        Role::Primary | Role::Off | Role::Installing | Role::Witness => {
+            forget_copy(directory, &mut |_| Ok(()))?;
+            Ok(false)
+        }
     }
-    forget_copy(directory, &mut |_| Ok(()))?;
-    Ok(false)
 }
 
 /// Gives up a copy for a server that goes on with its old data, in an order that a crash at any step leaves a server

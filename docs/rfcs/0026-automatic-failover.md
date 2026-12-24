@@ -1,7 +1,8 @@
 # RFC 0026: Automatic failover
 
 - Status: built, and off by default, but **not ready to be relied on yet**: the weekly test that cuts the network
-  between real processes has passed once, and an old primary doesn't follow the new one by itself. It builds on
+  between real processes has passed once, and an old primary follows the new one by itself only since December 2026,
+  which that test doesn't check yet. It builds on
   [RFC 0021](0021-replication.md). The owner hasn't answered the [questions](#questions-for-the-owner) at the end yet, and
   the code follows their recommendations
 - Roadmap: Milestone 11, "Automated failover design and failure model" and "Split-brain prevention", and Milestone 12,
@@ -308,8 +309,10 @@ a crash it is far less: after `kill -9`, the server's own tests lose the last 30
 keeps those changes in its `replaced/<term>-<time>.changes` file. `nova-server changes` lists them, as in RFC 0021.
 Nothing disappears, but a client that reads from the new primary doesn't see them until a person sends them again.
 
-**Failover isn't ready to be relied on yet.** The network test has passed once, and an old primary that comes back
-doesn't follow the new one by itself: a person sends it `REPLICA OF`.
+**Failover isn't ready to be relied on yet.** The network test has passed once, and doesn't check yet that an old
+primary that comes back follows the new one by itself, as it does since December 2026: it sets these changes aside in
+`replaced/`, gets a full copy, and follows. That copy is usual after a crash or a cut network, and needs room for a
+second copy of the data beside the first.
 
 What `failover` adds is that this happens without a person. So the documentation says plainly: a primary that dies can
 lose its last second of writes, and nobody is asked first. Who can't accept that keeps `failover` off, or waits for

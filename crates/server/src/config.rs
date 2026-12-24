@@ -424,7 +424,8 @@ fn settings() -> Vec<Setting> {
         setting(
             "failover",
             "Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which \
-             promotes a replica when the primary is gone. See docs/rfcs/0026-automatic-failover.md",
+             promotes a replica when the primary is gone, and has the old primary follow the new one when it comes \
+             back. See docs/rfcs/0026-automatic-failover.md",
             |config| &mut config.replication.failover.mode,
         ),
         setting(

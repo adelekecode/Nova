@@ -349,8 +349,11 @@ its primary in the message. Over Redis, the code is `READONLY`, as Redis clients
 it is connected, how many changes and milliseconds it is behind, how many copies it got, and `clock_off_ms`: how far
 its clock is ahead of the primary's, behind if negative. `fits_primary=false` means that its clock differs from the
 primary's by more than a minute, or its default `retention` from the primary's; `/status` says which. A primary adds one
-`replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. The last failure, if any, comes at
-the end. It needs the right `admin`.
+`replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. A replica whose copy from the
+primary doesn't fit on its disk adds `copy_needs_bytes`, `copy_free_bytes` and `copy_next_try_ms`, a Unix time in
+milliseconds. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
+`rejoin_next_try_ms` unless only a person can go on. `replaced_changes` and `replaced_restored` count the files in
+`replaced/`. The last failure, if any, comes at the end. It needs the right `admin`.
 
 A replica can refuse a change of its primary that it can't store with what it has, such as a rollup whose name its own
 series use already. It then gets a new copy, which has the change, by itself, and the failure says which change it
@@ -474,8 +477,10 @@ witness, the voters take a replica for the primary when the old one is gone for 
 - The replica that wins becomes the primary in a new term, and the other replicas follow it by themselves. The settings
   `primary_user`, `primary_password_file`, and `primary_tls` count for every voter on every server with data, since any
   of them may follow another one.
-- The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. What it had confirmed
-  and the new primary lacks stays in its log.
+- The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. Then it follows the new
+  primary by itself, as `REPLICA OF` would. What it had confirmed and the new primary lacks goes to a file in
+  `replaced/`, and it gets a new copy, which needs room for a second copy of the data beside the first. If its logs lack
+  some of those changes, it stays replaced with `rejoin_failing=CHANGES_LOST`, for a person.
 - A primary whose disk has kept writes waiting for `failover_stall_ms` asks for no lease, so a replica takes over once
   the lease is over. If the disk answers again before that, the primary gets a lease again.
 - A replica doesn't stand while its clock differs from the primary's by more than a minute, or its default `retention`
