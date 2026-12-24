@@ -1,25 +1,13 @@
-# Checks whose result can change without a change to the code, or that take too long for every change.
+# Only on the branch soak-run-flat: one soak of five hours without restarts, fitted over its last three hours, to tell
+# a leak from the allocator. Started by hand with the input job=soak.
 name: Scheduled checks
 
 on:
-  schedule:
-    - cron: "17 4 * * 1"
   workflow_dispatch:
     inputs:
       job:
-        description: The one job to run, or all of them
-        type: choice
-        default: all
-        options:
-          - all
-          - fuzz
-          - miri
-          - threads
-          - long-tests
-          - prometheus
-          - partition
-          - faults
-          - advisories
+        description: The one job to run
+        default: soak
 
 permissions:
   contents: read
@@ -28,213 +16,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fuzz:
-    # A manual start may pick this job alone. The weekly schedule runs every job.
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'fuzz'
-    name: Fuzz ${{ matrix.target }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [protocol, resp, arguments, timeseries, promql, wal_replay, wal_repair, segment, manifest, rules, backup, descriptions, deletions, values, http, remote_write, remote_write_body, replication]
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      # Without +nightly, this would use the version in rust-toolchain.toml, which is too old for it.
-      - run: cargo +nightly install cargo-fuzz --locked
-      - name: Run the target, with a list of words if it has one
-        run: |
-          options=(-max_total_time=300)
-          dictionary="fuzz/dictionaries/$TARGET.dict"
-          if [ -f "$dictionary" ]; then options+=("-dict=$dictionary"); fi
-          cargo +nightly fuzz run "$TARGET" -- "${options[@]}"
-        env:
-          # Most targets write files for every input, which is much faster in memory.
-          TMPDIR: /dev/shm
-      - name: Keep the failing input
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-${{ matrix.target }}
-          path: fuzz/artifacts
-          if-no-files-found: ignore
-
-  # Runs tests in an interpreter that reports undefined behavior. Nova has no unsafe code, but relies
-  # on that of the standard library and its dependencies.
-  miri:
-    # A manual start may pick this job alone. The weekly schedule runs every job.
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'miri'
-    name: Miri on nova-${{ matrix.crate }} ${{ matrix.tests }} ${{ matrix.only }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      # Each slow crate has a job for its own tests and one for those in tests/, so that each finishes within the
-      # limit. Under Miri, tests with random cases try 4 of them, which is enough to reach the same code.
-      matrix:
-        include:
-          - crate: types
-          # The skipped tests use the most data that a column can hold.
-          - crate: compression
-            tests: --lib
-          - crate: compression
-            tests: --test codecs
-            skip: --skip the_longest --skip typical_columns
-          # By itself, because it takes half an hour.
-          - crate: compression
-            tests: --test codecs
-            only: typical_columns
-          # The skipped tests measure memory with thousands of series, and the longest pattern. Smaller ones
-          # reach the same code.
-          - crate: index
-            tests: --lib
-            skip: >-
-              --skip memory::tests::the_ --skip memory::tests::no_new --skip memory::tests::running_
-              --skip longest_list
-          # The skipped tests repeat what others check with many random series.
-          - crate: index
-            tests: --test index
-            skip: "--skip model::"
-    env:
-      CRATE: nova-${{ matrix.crate }}
-      TESTS: ${{ matrix.tests }}
-      ONLY: ${{ matrix.only }}
-      SKIP: ${{ matrix.skip }}
-      PROPTEST_CASES: 4
-      # The tests of snapshots need real files.
-      MIRIFLAGS: -Zmiri-disable-isolation
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri,rust-src
-      # Not quoted, because they hold several options or none.
-      - run: cargo +nightly miri test -p "$CRATE" $TESTS -- $ONLY $SKIP
-
-  # Reports threads that use the same memory without synchronizing, also in the servers that the tests
-  # start as separate processes.
-  threads:
-    # A manual start may pick this job alone. The weekly schedule runs every job.
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'threads'
-    name: ThreadSanitizer
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      RUSTFLAGS: -Zsanitizer=thread
-      TSAN_OPTIONS: halt_on_error=1
-      # The sanitizer makes code several times slower, and without optimization the tests that wait for the
-      # background threads run out of time. Its own documentation advises optimizing.
-      CARGO_PROFILE_DEV_OPT_LEVEL: 1
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
-      # Without this program, reports only have addresses instead of the names of functions. The suppressions
-      # match those names, and each one says which wrong report it covers.
-      - run: |
-          symbolizer=$(command -v llvm-symbolizer || ls /usr/lib/llvm-*/bin/llvm-symbolizer | sort -V | tail -n 1)
-          test -x "$symbolizer"
-          suppressions="$GITHUB_WORKSPACE/.config/tsan-suppressions.txt"
-          echo "TSAN_OPTIONS=$TSAN_OPTIONS external_symbolizer_path=$symbolizer suppressions=$suppressions" >> "$GITHUB_ENV"
-      # The standard library is built too. Otherwise, its own synchronization would look like a mistake.
-      # A failure in one crate must not keep the others from being checked. With this shell, a failed test
-      # fails the step although its output goes through tee.
-      - shell: bash
-        run: >
-          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --no-fail-fast
-          -p nova-engine -p nova-metrics -p nova-server -p nova-storage
-          --lib --test storage --test status --test tcp 2>&1 | tee threads.txt
-      # A server that the tests start as a separate process can report a race after its test has passed.
-      - if: always()
-        run: "! grep -A 40 'WARNING: ThreadSanitizer' threads.txt"
-
-  # The tests of crashes and power loss check every state here, and the random tests that take longest run all their
-  # cases. In other runs, they check one state of each kind and fewer cases.
-  long-tests:
-    # A manual start may pick this job alone. The weekly schedule runs every job.
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'long-tests'
-    name: Long tests of crashes, power loss, and random cases
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      NOVA_LONG_TESTS: 1
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.90.0
-      - run: cargo test --locked -p nova-engine -p nova-promql
-
-  # The same answers to random queries. The output has a number to repeat a run with.
-  prometheus:
-    # A manual start may pick this job alone. The weekly schedule runs every job.
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'prometheus'
-    name: Compare PromQL with Prometheus
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.90.0
-      - run: cargo build --release -p nova-server
-      - run: scripts/get_prometheus.sh "$RUNNER_TEMP/prometheus"
-      - run: >
-          python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus"
-          --nova target/release/nova-server --databases 60 --queries 2000
-
-  # Automatic failover with real processes while the network between the servers fails: links are cut, lost in one
-  # direction, lossy, or change at random, and clients write throughout. Namespaces and iptables need root, so this
-  # runs only here. The output has a number to repeat the random links with.
-  partition:
-    # A manual start may pick this job alone. The weekly schedule runs every job.
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'partition'
-    name: Failover with a failing network (${{ matrix.voters }})
+  soak:
+    name: Soak for five hours without restarts
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        voters: [witness, three-replicas]
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - run: cargo build --release --locked -p nova-server
-      - run: >
-          sudo python3 scripts/partition.py target/release/nova-server --work "$RUNNER_TEMP/partition"
-          ${{ matrix.voters == 'three-replicas' && '--no-witness' || '' }}
-      - name: Keep the logs
-        if: failure()
+      - run: |
+          python3 scripts/soak.py target/release/nova-server --hours 5 --work "$RUNNER_TEMP/soak" --restarts 0 \
+            --settle-minutes 120
+      - name: Keep the log and the samples
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: partition-${{ matrix.voters }}
-          path: ${{ runner.temp }}/partition/*/nova.log
+          name: soak
+          path: |
+            ${{ runner.temp }}/soak/nova.log
+            ${{ runner.temp }}/soak/samples.csv
           if-no-files-found: ignore
-
-  # A server whose wall clock jumps forward and back, set with libfaketime for that process alone, and links between a
-  # client and a server or between a primary and its replica that are slow, stall, or are cut in the middle of a message.
-  # A removal pass of a real server comes once a minute, so these take a few minutes.
-  faults:
-    # A manual start may pick this job alone. The weekly schedule runs every job.
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'faults'
-    name: Clock changes and network faults
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      NOVA_FAULTS: 1
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.90.0
-      - run: sudo apt-get update && sudo apt-get install -y libfaketime
-      - run: cargo test --locked -p nova-server --test clock --test network -- --test-threads 1
-
-  advisories:
-    # A manual start may pick this job alone. The weekly schedule runs every job.
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'advisories'
-    name: New dependency advisories
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check advisories
