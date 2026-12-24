@@ -134,9 +134,9 @@ impl TimeSeriesCommand {
             Self::Add { options, .. } if *options != CreateOptions::default() => Feature::Describe,
             Self::Add { .. }
             | Self::AddMany(_)
-            | Self::Get(_)
+            | Self::Get(..)
             | Self::Range(..)
-            | Self::GetMany(_)
+            | Self::GetMany(..)
             | Self::RangeMany(..) => Feature::TimeSeries,
             Self::Info(_) | Self::CreateRule(_) | Self::DeleteRule { .. } => Feature::Rules,
         }
