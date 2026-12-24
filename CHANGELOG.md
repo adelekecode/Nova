@@ -442,9 +442,6 @@ Nova has not had a release yet.
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
   is there.
-  queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). Nova only takes the query
-  apart then, since that can need many times as much memory as the text. A mistake in it is still answered at once. A
-  request without `Content-Length` now gives back what it didn't need as soon as its body is there.
 - **Queries of all other clients count as memory while they wait for others.** What the client asked for, and the text of
   it, share a third of `max_waiting_bytes`, less while memory is short. One that doesn't fit is refused at once with
   `MEMORY_LIMIT` and can come again later. One alone always fits, and one that doesn't have to wait isn't counted.
