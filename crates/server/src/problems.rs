@@ -35,6 +35,8 @@ problems! {
     ManySeries => "many-series",
     /// Writes can be missing from a log that a start found damaged or missing.
     DamagedLog => "damaged-log",
+    /// Blocks of segments in use are damaged, and `nova-server repair` hasn't taken them out yet.
+    DamagedBlocks => "damaged-blocks",
     /// Segments on disk can't be read, so answers lack their points.
     SegmentsMissing => "segments-missing",
     /// Merging segments, or removing points from them, needs more space than there is.
@@ -48,6 +50,8 @@ problems! {
     BackupDamaged => "backup-damaged",
     /// The certificate for encrypted connections has expired, will soon, or isn't valid yet.
     Certificate => "certificate",
+    /// A replica hasn't followed its primary for a while.
+    ReplicaNotFollowing => "replica-not-following",
     /// Changed passwords, users, or certificates can't be used.
     ReloadFailed => "reload-failed",
     RollupFailed => "rollup-failed",

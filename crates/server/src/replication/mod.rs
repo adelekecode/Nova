@@ -422,6 +422,18 @@ pub struct Following {
     /// When the primary said something last, by [`clock::steady_ms`], which goes on while the system is suspended. A
     /// replica tells the voters how long ago that was, as it asks for votes.
     heard_at: Option<u64>,
+    /// Since when, by [`clock::steady_ms`], the replica has had no connection, or a failure. Only following the stream
+    /// again ends it: a copy that begins and then fails for lack of room doesn't.
+    stopped_at: Option<u64>,
+}
+
+impl Following {
+    /// Notes when the replica stopped following, after a change of its state.
+    fn note_stop(&mut self) {
+        if !self.connected || self.failure.is_some() {
+            self.stopped_at.get_or_insert_with(clock::steady_ms);
+        }
+    }
 }
 
 /// A replica that is connected to this primary.
@@ -1214,7 +1226,9 @@ impl Hub {
     }
 
     fn note_following(&self, change: impl FnOnce(&mut Following)) {
-        change(&mut self.lock_following());
+        let mut following = self.lock_following();
+        change(&mut following);
+        following.note_stop();
     }
 
     /// Notes what the primary said about its stream. Points expire by the primary's clock, but only once this replica

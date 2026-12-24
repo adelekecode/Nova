@@ -106,8 +106,7 @@ fn describe_addresses(
     line("encryption", &encryption);
     let certificate = addresses.certificate.as_ref();
     if let Some(until) = certificate.and_then(Certificate::valid_until) {
-        let days = days_until(until);
-        line("certificate", &format_args!("valid for {days} more days"));
+        line("certificate", &certificate_validity(until, now_seconds()));
     }
     let http = match addresses.http {
         Some(true) => "on, encrypted",
@@ -404,6 +403,9 @@ impl Monitor {
             );
         }
         let mut problems = self.problems(status);
+        if let Some(hub) = self.replication() {
+            problems.extend(replica_problem(&hub.report()));
+        }
         if engine.backup_directory().is_some() {
             let backups = engine.backup_status();
             for (name, value) in backups::describe(&backups) {
@@ -480,6 +482,7 @@ impl Monitor {
             problems.push((Problem::ManySeries, warning.clone()));
         }
         problems.extend(missing_segments(status).map(|text| (Problem::SegmentsMissing, text)));
+        problems.extend(damaged_blocks(status).map(|text| (Problem::DamagedBlocks, text)));
         for log in &status.damaged_logs {
             // A missing log has nothing that could be kept.
             let text = if log.writes == 0 && log.kept_bytes == 0 {
@@ -596,9 +599,21 @@ impl Monitor {
 }
 
 /// Returns how many whole days are left until a time in seconds since 1970.
-fn days_until(time: u64) -> u64 {
+fn now_seconds() -> u64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    time.saturating_sub(now.unwrap_or_default().as_secs()) / (24 * 60 * 60)
+    now.unwrap_or_default().as_secs()
+}
+
+/// Says how long a certificate that is valid until a time, in seconds since 1970, is valid still.
+fn certificate_validity(until: u64, now: u64) -> String {
+    if until <= now {
+        return "expired".to_owned();
+    }
+    match (until - now) / (24 * 60 * 60) {
+        0 => "valid for less than a day".to_owned(),
+        1 => "valid for 1 more day".to_owned(),
+        days => format!("valid for {days} more days"),
+    }
 }
 
 /// Says that segments can't be read, if there are any whose points are still needed.
@@ -620,6 +635,48 @@ fn missing_segments(status: &EngineStatus) -> Option<String> {
         }
     }
     Some(text)
+}
+
+/// Says which blocks of segments in use are damaged. Once `nova-server repair` has taken them out, their notes stay,
+/// and answers still say that points are missing, but there is nothing left to do.
+fn damaged_blocks(status: &EngineStatus) -> Option<String> {
+    let (blocks, points) = status.damaged_blocks;
+    match blocks {
+        0 => None,
+        1 => Some(format!(
+            "a block of a segment is damaged, so answers lack up to {points} points"
+        )),
+        _ => Some(format!(
+            "{blocks} blocks of segments are damaged, so answers lack up to {points} points"
+        )),
+    }
+}
+
+/// How long a replica may not follow before it is a problem. A restart or an update of the primary takes less, and so
+/// does a vote for a new one with failover, so these never show a line. The metric `nova_failing` shows it at once.
+const NOT_FOLLOWING_PROBLEM: Duration = Duration::from_secs(60);
+
+/// Says why a replica hasn't followed its primary for a while.
+fn replica_problem(report: &Report) -> Option<(Problem, String)> {
+    let primary = report.primary.as_ref()?;
+    let ms = primary.not_following_ms?;
+    if u128::from(ms) < NOT_FOLLOWING_PROBLEM.as_millis() {
+        return None;
+    }
+    let why = match (&primary.failure, &primary.room) {
+        (_, Some(room)) => format!(
+            "its copy needs {} bytes on the disk, which has {} free",
+            room.needed, room.free
+        ),
+        (Some(failure), None) => failure.replace('\n', " "),
+        (None, None) => "it hears nothing from the primary".to_owned(),
+    };
+    let text = format!(
+        "this replica hasn't followed its primary {} for {} seconds: {why}. It tries again by itself",
+        primary.address,
+        ms / 1000
+    );
+    Some((Problem::ReplicaNotFollowing, text))
 }
 
 /// Says how little space the disk has, if it has too little.
@@ -1257,6 +1314,26 @@ mod tests {
         ServerLimits,
         writer::{Parts, WriteQueue},
     };
+
+    #[test]
+    fn an_expired_certificate_isnt_valid_for_0_more_days() {
+        const DAY: u64 = 24 * 60 * 60;
+        let now = 1_800_000_000;
+        assert_eq!(super::certificate_validity(now - 23 * DAY, now), "expired");
+        assert_eq!(super::certificate_validity(now, now), "expired");
+        assert_eq!(
+            super::certificate_validity(now + 60, now),
+            "valid for less than a day"
+        );
+        assert_eq!(
+            super::certificate_validity(now + DAY + 60, now),
+            "valid for 1 more day"
+        );
+        assert_eq!(
+            super::certificate_validity(now + 30 * DAY, now),
+            "valid for 30 more days"
+        );
+    }
 
     #[test]
     fn only_a_running_server_can_be_unhealthy() {

@@ -657,6 +657,7 @@ async fn follow_once(
     hub.note_following(|following| {
         following.connected = true;
         following.failure = None;
+        following.stopped_at = None;
     });
     let (changes, to_store) = mpsc::channel(WAITING_CHANGES);
     let mut storer = Stopping(tokio::spawn(store_all(
