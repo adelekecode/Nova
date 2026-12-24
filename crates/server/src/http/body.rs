@@ -13,7 +13,7 @@ use std::{
 };
 
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
-use nova_metrics::Gauge;
+use nova_metrics::{Counter, Exposition, Gauge, Labels};
 use tokio::{
     sync::{Mutex, Notify},
     time::{Instant, timeout, timeout_at},
@@ -54,6 +54,49 @@ impl RequestMemory {
             points: Pool::new((bytes - bytes / 3).saturating_sub(kept)),
         }
     }
+
+    const fn parts(&self) -> [(&'static str, &Pool); 2] {
+        [("bodies", &self.bodies), ("points", &self.points)]
+    }
+
+    /// Says how much of each part requests hold, and how often there was no room.
+    pub fn describe(&self, pressure: &Pressure) -> String {
+        let parts = self.parts().map(|(name, pool)| {
+            format!(
+                "{} bytes of {} for {name}, {} found no room, {} given up",
+                pool.used(),
+                pool.limit(pressure),
+                pool.0.without_room.get(),
+                pool.0.refused.get()
+            )
+        });
+        parts.join(", ")
+    }
+
+    pub fn write(&self, text: &mut Exposition, pressure: &Pressure) {
+        let parts = self.parts().map(|(name, pool)| ([("part", name)], pool));
+        let each = || parts.iter().map(|(labels, pool)| (labels as Labels, *pool));
+        text.gauges(
+            "nova_http_body_bytes",
+            "Memory that is reserved for the bodies of HTTP requests, and for the points in them.",
+            each().map(|(labels, pool)| (labels, pool.used())),
+        );
+        text.gauges(
+            "nova_http_body_limit_bytes",
+            "How much memory all HTTP requests may reserve together. Less while memory is short on the machine.",
+            each().map(|(labels, pool)| (labels, pool.limit(pressure))),
+        );
+        text.counters(
+            "nova_http_bodies_without_room",
+            "HTTP requests that waited because others had the memory for their body or its points.",
+            each().map(|(labels, pool)| (labels, pool.0.without_room.get())),
+        );
+        text.counters(
+            "nova_http_bodies_refused",
+            "HTTP requests that were refused because they waited too long for that memory.",
+            each().map(|(labels, pool)| (labels, pool.0.refused.get())),
+        );
+    }
 }
 
 /// Memory that several requests share. While memory is short on the machine, it is less.
@@ -69,6 +112,12 @@ struct Shared {
     freed: Notify,
     /// Held by the first request that waits. The others wait for this, in the order in which they came.
     turn: Mutex<()>,
+    /// Whether that request found no room and waits.
+    waiting: Gauge,
+    /// How many requests had to wait.
+    without_room: Counter,
+    /// How many of them waited too long.
+    refused: Counter,
 }
 
 impl Pool {
@@ -78,30 +127,36 @@ impl Pool {
             used: AtomicUsize::new(0),
             freed: Notify::new(),
             turn: Mutex::new(()),
+            waiting: Gauge::default(),
+            without_room: Counter::default(),
+            refused: Counter::default(),
         }))
+    }
+
+    /// How many bytes are reserved now.
+    pub fn used(&self) -> usize {
+        self.0.used.load(Relaxed)
+    }
+
+    /// How many bytes there are for all requests now.
+    fn limit(&self, pressure: &Pressure) -> usize {
+        pressure.shared_bytes(self.0.max_bytes)
     }
 
     /// Reserves memory, for which this waits if there isn't enough. Those who came first get it first. A request that
     /// needs more than there is has to wait until it is alone.
     ///
-    /// When memory gets short, what is reserved already stays, and only new requests have less. The gauge counts the
-    /// memory for exactly as long as it is reserved.
+    /// When memory gets short, what is reserved already stays, and only new requests have less.
     pub async fn reserve(
         &self,
         bytes: usize,
         wait: Duration,
         pressure: &Pressure,
-        reserved: &Arc<Gauge>,
     ) -> Result<Room, Failure> {
         if let Ok(shared) = timeout(wait, self.wait_for(bytes, pressure)).await {
-            reserved.raise(bytes as u64);
-            let reserved = Arc::clone(reserved);
-            return Ok(Room {
-                shared,
-                reserved,
-                bytes,
-            });
+            return Ok(Room { shared, bytes });
         }
+        self.0.refused.increment();
         let message = "there is no room for the request, because of those from other clients; try again later";
         let refusal = Refusal::new("MEMORY_LIMIT", message);
         Err(Failure::unavailable(refusal))
@@ -110,12 +165,24 @@ impl Pool {
     /// Returns once the bytes are taken.
     async fn wait_for(&self, bytes: usize, pressure: &Pressure) -> Arc<Shared> {
         let Self(shared) = self;
+        // One that comes behind a request that waits has to wait as well.
+        let is_behind = shared.waiting.get() > 0;
+        if is_behind {
+            shared.without_room.increment();
+        }
         let _turn = shared.turn.lock().await;
+        let mut waits = None;
         loop {
             // They notice everything that happens from here on.
             let (freed, changed) = (shared.freed.notified(), pressure.changed());
-            if shared.take(bytes, pressure.shared_bytes(shared.max_bytes)) {
+            if shared.take(bytes, self.limit(pressure)) {
                 return Arc::clone(shared);
+            }
+            if waits.is_none() {
+                waits = Some(shared.waiting.enter());
+                if !is_behind {
+                    shared.without_room.increment();
+                }
             }
             tokio::select! {
                 () = freed => {}
@@ -140,7 +207,6 @@ impl Shared {
 #[derive(Debug)]
 pub struct Room {
     shared: Arc<Shared>,
-    reserved: Arc<Gauge>,
     bytes: usize,
 }
 
@@ -151,7 +217,6 @@ impl Room {
         self.bytes -= rest;
         Self {
             shared: Arc::clone(&self.shared),
-            reserved: Arc::clone(&self.reserved),
             bytes: rest,
         }
     }
@@ -159,8 +224,6 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
-        // Before others can have it, so that it never counts twice.
-        self.reserved.lower(self.bytes as u64);
         self.shared.used.fetch_sub(self.bytes, Relaxed);
         self.shared.freed.notify_waiters();
     }
@@ -214,14 +277,13 @@ impl RequestBody {
         memory: &Pool,
         wait: Duration,
         pressure: &Pressure,
-        reserved: &Arc<Gauge>,
     ) -> Result<Received, Failure> {
         let announced = self.announced;
         if announced.is_some_and(|bytes| bytes > max_bytes) {
             return Err(too_large(max_bytes));
         }
         let size = announced.unwrap_or(max_bytes);
-        let mut room = memory.reserve(size, wait, pressure, reserved).await?;
+        let mut room = memory.reserve(size, wait, pressure).await?;
         let bytes = Vec::with_capacity(announced.unwrap_or(0));
         let too_large = || too_large(max_bytes);
         let bytes = self.collect(bytes, usize::MAX, max_bytes, too_large);
@@ -394,7 +456,6 @@ mod tests {
 
     struct Requests {
         pool: Pool,
-        reserved: Arc<Gauge>,
         pressure: Arc<Pressure>,
     }
 
@@ -402,9 +463,8 @@ mod tests {
         /// Starts a request, and gives it time to get what it needs.
         async fn start(&self, bytes: usize) -> task::JoinHandle<Room> {
             let (pool, pressure) = (self.pool.clone(), Arc::clone(&self.pressure));
-            let reserved = Arc::clone(&self.reserved);
             let request = task::spawn(async move {
-                let room = pool.reserve(bytes, LONG, &pressure, &reserved).await;
+                let room = pool.reserve(bytes, LONG, &pressure).await;
                 room.unwrap_or_else(|_| panic!("no room for {bytes} bytes"))
             });
             sleep(Duration::from_millis(20)).await;
@@ -412,9 +472,13 @@ mod tests {
         }
 
         fn used(&self) -> usize {
-            let used = self.pool.0.used.load(Relaxed);
-            assert_eq!(self.reserved.get(), used as u64);
-            used
+            self.pool.used()
+        }
+
+        /// How many found no room, and how many of them gave up.
+        fn counts(&self) -> (u64, u64) {
+            let Pool(shared) = &self.pool;
+            (shared.without_room.get(), shared.refused.get())
         }
     }
 
@@ -425,7 +489,6 @@ mod tests {
     fn requests(bytes: usize) -> Requests {
         Requests {
             pool: Pool::new(bytes),
-            reserved: Arc::default(),
             pressure: Arc::default(),
         }
     }
@@ -445,8 +508,17 @@ mod tests {
         drop(second);
         let third = end(third).await;
         let fourth = end(all.start(100).await).await;
+        assert_eq!(all.counts(), (1, 0));
         assert!(!all.start(1).await.is_finished());
+        // One behind it waits too, and each counts once although the level changes.
+        assert!(!all.start(1).await.is_finished());
+        all.pressure.set_level(3);
+        sleep(Duration::from_millis(20)).await;
+        assert_eq!(all.counts(), (3, 0));
         drop((third, fourth));
+        sleep(Duration::from_millis(20)).await;
+        end(all.start(1).await).await;
+        assert_eq!(all.counts(), (3, 0), "nobody waits anymore");
     }
 
     #[tokio::test]
@@ -501,10 +573,11 @@ mod tests {
         let short = Duration::from_millis(50);
         let failure = all
             .pool
-            .reserve(700, short, &all.pressure, &all.reserved)
+            .reserve(700, short, &all.pressure)
             .await
             .unwrap_err();
         assert_eq!(failure.refusal.code, "MEMORY_LIMIT");
+        assert_eq!(all.counts(), (1, 1));
         // One whose client left is dropped while it waits.
         all.start(700).await.abort();
         let last = all.start(300).await;

@@ -203,7 +203,8 @@ allowed if it says nothing, until the body is there. So clients that send many r
 place while the query waits for its turn.
 
 If there is no room, the request waits for up to `query_timeout_ms`. Then it gets the status 503 with the code
-`MEMORY_LIMIT`, and nothing of it was stored.
+`MEMORY_LIMIT`, and nothing of it was stored. [Metrics](OPERATIONS.md#clients-held-up-by-a-limit) tell how often either
+happens.
 
 While [memory is short on the machine](OPERATIONS.md#when-memory-gets-short), bodies and points have less: half at level 1,
 and a quarter from level 2 on. More requests wait then, but none is refused for its size. One that needs more than there

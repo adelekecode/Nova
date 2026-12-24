@@ -55,21 +55,34 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_connections` | gauge | Open connections |
 | `nova_connections_before_login` | gauge | Those of them that still have to log in |
 | `nova_http_connections` | gauge | Those of them that use [HTTP](../HTTP.md) |
-| `nova_http_body_bytes` | gauge | Memory that is reserved for the bodies of their requests, and for the points in them |
+| `nova_http_body_bytes{part}` | gauge | Memory that is reserved for the requests over HTTP, by `part`: `bodies` that arrive, and the `points` in them until those are stored. This and the next three are missing without `http_listen` |
+| `nova_http_body_limit_bytes{part}` | gauge | The most that all of them may reserve [together](../HTTP.md#memory-for-requests). Less while memory is short on the machine. A request that needs more goes on alone |
+| `nova_http_bodies_without_room_total{part}` | counter | Requests that waited because others had this memory |
+| `nova_http_bodies_refused_total{part}` | counter | Those of them that waited too long, and got the status 503 |
 | `nova_prometheus_samples_total` | counter | Samples that [Prometheus](../PROMETHEUS.md) sent, by `result`: `stored` or `refused` |
 | `nova_prometheus_refused_total` | counter | What Nova couldn't store of that, by `reason`. Also counts native histograms and exemplars |
 | `nova_promql_unsupported{name}` | counter | Queries in PromQL that were refused because Nova doesn't support this part of them |
 | `nova_connections_accepted_total` | counter | Accepted connections |
+| `nova_max_connections` | gauge | How many can be open at once: `max_connections`, or fewer if the system allows [fewer open files](../OPERATIONS.md#open-files) |
+| `nova_connections_refused_total` | counter | Connections that were refused because there were that many, and none was idle |
+| `nova_connections_evicted_total{limit}` | counter | Connections that were closed to make room for others, by `limit`: `max_connections` for idle ones, `before_login` for ones that hadn't logged in |
+| `nova_waiting_bytes` | gauge | Memory for answers that wait for clients, without the first 64 KiB of each connection |
+| `nova_max_waiting_bytes` | gauge | The most that they may take together. Less while memory is short on the machine |
+| `nova_answers_without_room_total` | counter | Answers that didn't fit into that, and waited for room or for their turn to go on without |
+| `nova_answers_refused_total` | counter | Those of them that found no room in time. The query was refused, or the connection closed |
 | `nova_user_connections` | gauge | Connections that are logged in as a user with [limits](../OPERATIONS.md#users), by `user` |
 | `nova_user_max_connections` | gauge | That user's `max_connections`, if it has one |
 | `nova_user_connections_refused_total` | counter | Logins of the user that `max_connections` refused |
 | `nova_user_waiting_bytes` | gauge | Memory for answers that wait for the user's clients |
 | `nova_user_max_waiting_bytes` | gauge | That user's `max_waiting_bytes`, if it has one |
+| `nova_user_answers_without_room_total`, `nova_user_answers_refused_total` | counter | The same as for all clients, for answers that didn't fit into the user's `max_waiting_bytes` |
 | `nova_writes_without_writer_total` | counter | Writes that their connection stored, because no other write was waiting. Only with `fast` |
 | `nova_command_duration_seconds` | histogram | Time from reading a command to having its response, by `command` |
 | `nova_commands_in_progress` | gauge | Commands that run or wait, by `command` |
 | `nova_errors_total` | counter | Error responses, by `command` and `code` |
 | `nova_queries_running` | gauge | Queries that don't wait for others |
+| `nova_max_concurrent_queries` | gauge | How many of them there may be. Fewer while memory is short on the machine |
+| `nova_max_query_memory_bytes` | gauge | How much memory each may use. Less while memory is short on the machine |
 | `nova_query_wait_seconds` | histogram | Time that queries waited for others |
 | `nova_waiting_query_bytes` | gauge | Memory for what clients asked for in queries that wait for others, except over HTTP |
 | `nova_waiting_query_limit_bytes` | gauge | How much that may be now |
@@ -87,6 +100,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_damaged_logs` | gauge | Logs in which writes can be missing. Nova keeps them until someone deletes them |
 | `nova_damaged_log_file_bytes` | gauge | Size of the files that are kept for them |
 | `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
+| `nova_max_unsynced_seconds` | gauge | How old it may become, from `max_unsynced_ms`. Only with the durability `fast` |
 | `nova_copies_healed_total` | counter | Copies of small files, such as the manifest, that were missing, damaged, or older at the start, and were written again from the other copy |
 | `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |
 | `nova_checkpoint_wait_seconds` | histogram | Time that a segment in memory waited until writing it to disk started |
@@ -114,6 +128,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_reads_repeated_total` | counter | Blocks that were damaged when read, and were [read again](../OPERATIONS.md#repairing-damaged-segments) |
 | `nova_incomplete_answers_total` | counter | Queries whose answers lack points that can't be read, also if they were refused because of that |
 | `nova_metric_names`, `nova_series`, `nova_points` | gauge | What is stored |
+| `nova_max_series` | gauge | How many series there may be. `max_memory_bytes` can allow fewer, so alert on `nova_series_nearly_full` |
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
 | `nova_memory_short` | gauge | Whether series and the indexes of segments leave so little memory that writes are refused, or may be soon |
 | `nova_memory_level` | gauge | How short memory is on the machine, from 0 to 3. Nova [uses less](../OPERATIONS.md#when-memory-gets-short) at each level |

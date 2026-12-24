@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::anyhow;
 use nova_engine::{EngineError, key_bytes};
-use nova_metrics::Entered;
+use nova_metrics::{Counter, Entered};
 use nova_protocol::{
     Command, Hello, Login, NEWEST_PROTOCOL, NO_PLACE, OLDEST_PROTOCOL, parse, parse_auth,
     parse_hello,
@@ -99,6 +99,10 @@ pub struct Unsent {
     freed: Notify,
     /// Lets one connection at a time go on without room.
     turn: Arc<Semaphore>,
+    /// How many answers found no room.
+    without_room: Counter,
+    /// How many of them had to be given up.
+    refused: Counter,
 }
 
 impl Default for Unsent {
@@ -115,6 +119,8 @@ impl Unsent {
             base: limit,
             freed: Notify::new(),
             turn: Arc::new(Semaphore::new(1)),
+            without_room: Counter::default(),
+            refused: Counter::default(),
         }
     }
 
@@ -137,6 +143,22 @@ impl Unsent {
     /// How many bytes are taken now.
     pub fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes can be taken now, which is less while memory is short.
+    pub fn limit(&self) -> usize {
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// How many answers found no room since the start. They waited for it, or for the turn to go on without.
+    pub fn without_room(&self) -> u64 {
+        self.without_room.get()
+    }
+
+    /// How many answers found no room in time since the start, so that their query was refused or their connection
+    /// closed.
+    pub fn refused(&self) -> u64 {
+        self.refused.get()
     }
 
     /// Takes more memory even if there isn't room for it, for an answer that exists already.
@@ -170,6 +192,7 @@ impl Unsent {
         if bytes == 0 || self.take(bytes) {
             return Some(held(bytes, None));
         }
+        self.without_room.increment();
         let turn = Arc::clone(&self.turn).acquire_owned();
         let until = time::Instant::now() + wait;
         tokio::pin!(turn);
@@ -182,7 +205,10 @@ impl Unsent {
             tokio::select! {
                 turn = &mut turn => return turn.ok().map(|turn| held(0, Some(turn))),
                 () = freed => {}
-                () = sleep_until(until) => return None,
+                () = sleep_until(until) => {
+                    self.refused.increment();
+                    return None;
+                }
             }
         }
     }
@@ -228,6 +254,10 @@ impl Share {
         if bytes <= self.bytes {
             unsent.free(self.bytes - bytes);
         } else if !unsent.take(bytes - self.bytes) {
+            // It tries again and again until there is room. An answer that brought its turn was counted before.
+            if !self.is_full && self.turn.is_none() {
+                unsent.without_room.increment();
+            }
             self.is_full = true;
             return false;
         }
@@ -318,6 +348,14 @@ impl<'a> Reservation<'a> {
             return Some((true, Arc::clone(&user.turn)));
         }
         (!self.of_total.may_go_on()).then(|| (false, Arc::clone(&self.total.turn)))
+    }
+
+    /// Counts that the connection is closed because it found no room, for the limit that it waited for.
+    fn count_refused(&self) {
+        match &self.user {
+            Some((user, share)) if !share.may_go_on() => user.refused.increment(),
+            _ => self.total.refused.increment(),
+        }
     }
 
     /// Waits for the turn that the connection needs, and keeps it. Waits forever if it needs none, and keeps its
@@ -963,7 +1001,10 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     self.note_written(written?);
                     until = time::Instant::now() + stall_timeout;
                 }
-                () = sleep_until(until) => return Err(stalled(stall_timeout)),
+                () = sleep_until(until) => {
+                    self.reservation.count_refused();
+                    return Err(stalled(stall_timeout));
+                }
             }
         }
     }
@@ -2225,6 +2266,52 @@ mod tests {
         assert!(first.resize(500));
         drop((first, second));
         assert_eq!((total.bytes(), user.bytes()), (0, 0));
+    }
+
+    /// Each answer without room counts once, however often its connection tries, and for the limit that was full.
+    #[tokio::test(start_paused = true)]
+    async fn answers_without_room_are_counted() {
+        let total = Arc::new(Unsent::new(1000));
+        let user = Arc::new(Unsent::new(usize::MAX));
+        user.set_limit(100);
+        let counts = || {
+            let count = |unsent: &Unsent| (unsent.without_room(), unsent.refused());
+            (count(&total), count(&user))
+        };
+        let mut other = Reservation::new(&total);
+        let mut mine = Reservation::new(&total);
+        mine.set_user(Some(Arc::clone(&user)));
+        assert!(other.resize(500) && mine.resize(100));
+        assert_eq!(counts(), ((0, 0), (0, 0)));
+
+        for bytes in [101, 101, 102] {
+            assert!(!mine.resize(bytes));
+        }
+        assert_eq!(counts(), ((0, 0), (1, 0)));
+        mine.count_refused();
+        assert_eq!(counts(), ((0, 0), (1, 1)));
+        // The next answer counts again.
+        assert!(mine.resize(100) && !mine.resize(101));
+        assert_eq!(counts(), ((0, 0), (2, 1)));
+        // With the turn of its user, it is one that waits for all clients.
+        mine.take_turn().await.unwrap();
+        assert!(!mine.resize(600) && !mine.may_go_on());
+        mine.count_refused();
+        assert_eq!(counts(), ((1, 1), (2, 1)));
+        drop(mine);
+
+        // An answer that was made before it is sent counts then, and not again once its connection has it.
+        assert!(other.resize(1000));
+        let wait = Duration::from_secs(1);
+        let bytes = super::MAX_OUTPUT_BYTES + 50;
+        let held = total.hold(bytes, wait).await.unwrap();
+        assert_eq!(counts(), ((2, 1), (2, 1)));
+        assert!(total.hold(bytes, wait).await.is_none());
+        assert_eq!(counts(), ((3, 2), (2, 1)));
+        let mut next = Reservation::new(&total);
+        next.adopt(held);
+        assert!(!next.resize(50) && next.may_go_on());
+        assert_eq!(counts(), ((3, 2), (2, 1)));
     }
 
     /// A connection that logs in as another user while it waits for the turn of its user, or has it, keeps nothing of
