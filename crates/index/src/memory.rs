@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use nova_types::{MetricName, SeriesId, SeriesKey};
+use nova_types::{MetricName, SeriesKey};
 
 use crate::{SeriesIndex, index::Label, postings::Postings};
 
