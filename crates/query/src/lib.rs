@@ -16,6 +16,7 @@ mod plan;
 mod points;
 mod query;
 mod rollup;
+mod runs;
 mod source;
 mod summarize;
 
@@ -27,5 +28,6 @@ pub use memory::{WithChunk, WithPoints, WithSeries};
 pub use points::SeriesPoints;
 pub use query::{Aggregation, Function, Operation, Query, Selection, TimeRange};
 pub use rollup::RollupRead;
-pub use source::{ChunkInfo, Columns, Source, Statistics};
+pub use runs::Runs;
+pub use source::{ChunkInfo, Columns, Contents, Source, Statistics};
 pub use summarize::{PeriodSummary, SeriesSummaries, Summaries};

@@ -9,9 +9,10 @@ use std::{
 use nova_types::{Point, SeriesKey, is_stale_marker};
 
 use crate::{
-    ChunkInfo, Columns, Query, QueryError, Source, Statistics, TimeRange,
+    ChunkInfo, Columns, Contents, Query, QueryError, Runs, Source, Statistics, TimeRange,
     budget::Budget,
     plan::{PlannedChunk, plan},
+    runs,
 };
 
 /// Bytes a point takes in columns and in results.
@@ -52,6 +53,9 @@ pub enum Run<'a> {
         count: u64,
         statistics: Statistics,
     },
+    /// The points of a chunk that overlaps no other, as runs, without those outside the range. Only after
+    /// [`Merge::read_runs`].
+    Runs(Runs),
 }
 
 /// The next part of a series.
@@ -95,6 +99,10 @@ pub struct Merge<'a, S: Source> {
     /// The chunk that the last run is from. It isn't active, and can be used up.
     lent: Option<Cursor<'a>>,
     list_bytes: u64,
+    /// Whether chunks that overlap no other may be read as runs.
+    runs: bool,
+    /// Memory held for the runs of the last run.
+    runs_bytes: u64,
 }
 
 /// What [`Merge::reach_chunks`] found.
@@ -103,6 +111,8 @@ enum Reached<C> {
     Points,
     /// A chunk that isn't read, because its statistics are enough.
     Statistics(ChunkInfo<C>, Statistics),
+    /// The points in range of a chunk that overlaps no other, as runs.
+    Runs(Runs),
 }
 
 impl<'a, S: Source> Merge<'a, S> {
@@ -170,7 +180,17 @@ impl<'a, S: Source> Merge<'a, S> {
             active: BinaryHeap::new(),
             lent: None,
             list_bytes,
+            runs: false,
+            runs_bytes: 0,
         })
+    }
+
+    /// Lets [`Merge::next_run`] return chunks that overlap no other and have nothing hidden as runs, if the source
+    /// reads them so. Only for visiting the oldest points first.
+    #[must_use]
+    pub const fn read_runs(mut self) -> Self {
+        self.runs = true;
+        self
     }
 
     /// Reads chunks until the next point is in one of them, or the next thing is the statistics of a chunk.
@@ -191,7 +211,18 @@ impl<'a, S: Source> Merge<'a, S> {
                 budget.explain.chunks_from_statistics += 1;
                 return Ok(Reached::Statistics(chunk.info, statistics));
             }
-            self.read(&chunk, budget)?;
+            let is_alone = self.active.is_empty()
+                && self
+                    .pending
+                    .last()
+                    .is_none_or(|next| next.info.first_timestamp > chunk.info.last_timestamp);
+            if self.runs && is_alone && self.source.hidden(&chunk.info.chunk).is_empty() {
+                if let Some(runs) = self.read_alone(&chunk, budget)? {
+                    return Ok(Reached::Runs(runs));
+                }
+            } else {
+                self.read(&chunk, budget)?;
+            }
         }
         Ok(Reached::Points)
     }
@@ -209,12 +240,17 @@ impl<'a, S: Source> Merge<'a, S> {
                 self.active.push(lent);
             }
         }
-        if let Reached::Statistics(info, statistics) = self.reach_chunks(budget)? {
-            return Ok(Some(Run::Statistics {
-                first_timestamp: info.first_timestamp,
-                count: info.count,
-                statistics,
-            }));
+        budget.release_memory(std::mem::take(&mut self.runs_bytes));
+        match self.reach_chunks(budget)? {
+            Reached::Points => {}
+            Reached::Statistics(info, statistics) => {
+                return Ok(Some(Run::Statistics {
+                    first_timestamp: info.first_timestamp,
+                    count: info.count,
+                    statistics,
+                }));
+            }
+            Reached::Runs(runs) => return Ok(Some(Run::Runs(runs))),
         }
         let Some(mut newest) = self.active.pop() else {
             return Ok(None);
@@ -244,12 +280,16 @@ impl<'a, S: Source> Merge<'a, S> {
 
     /// Returns the next point or chunk statistics, or `None` at the end of the series.
     pub fn next(&mut self, budget: &mut Budget) -> Result<Option<Piece>, QueryError> {
-        if let Reached::Statistics(info, statistics) = self.reach_chunks(budget)? {
-            return Ok(Some(Piece::Statistics {
-                last_timestamp: info.last_timestamp,
-                count: info.count,
-                statistics,
-            }));
+        debug_assert!(!self.runs, "runs are only for `next_run`");
+        match self.reach_chunks(budget)? {
+            Reached::Points | Reached::Runs(_) => {}
+            Reached::Statistics(info, statistics) => {
+                return Ok(Some(Piece::Statistics {
+                    last_timestamp: info.last_timestamp,
+                    count: info.count,
+                    statistics,
+                }));
+            }
         }
         let Some(newest) = self.active.peek() else {
             return Ok(None);
@@ -299,7 +339,7 @@ impl<'a, S: Source> Merge<'a, S> {
         for cursor in self.active.iter().chain(&self.lent) {
             budget.release_memory(cursor.bytes);
         }
-        budget.release_memory(self.list_bytes);
+        budget.release_memory(self.list_bytes + self.runs_bytes);
     }
 
     fn read(
@@ -307,13 +347,64 @@ impl<'a, S: Source> Merge<'a, S> {
         chunk: &PlannedChunk<S::Chunk>,
         budget: &mut Budget,
     ) -> Result<(), QueryError> {
+        let source = self.source;
+        let Some((columns, bytes)) = self.fetch(chunk, budget, |chunk| source.read(chunk))? else {
+            return Ok(());
+        };
+        self.add_columns(chunk, columns, bytes, budget)
+    }
+
+    /// Reads a chunk that overlaps no other and has nothing hidden, and returns its points in range if the source
+    /// reads them as runs.
+    fn read_alone(
+        &mut self,
+        chunk: &PlannedChunk<S::Chunk>,
+        budget: &mut Budget,
+    ) -> Result<Option<Runs>, QueryError> {
+        let source = self.source;
+        let Some((contents, bytes)) = self.fetch(chunk, budget, |chunk| source.read_runs(chunk))?
+        else {
+            return Ok(None);
+        };
+        let runs = match contents {
+            Contents::Columns(columns) => {
+                return self
+                    .add_columns(chunk, columns, bytes, budget)
+                    .map(|()| None);
+            }
+            Contents::Runs(runs) => runs,
+        };
+        budget.release_memory(bytes);
+        runs::verify(&chunk.info, &runs).map_err(|problem| QueryError::Corrupt {
+            series: self.series.clone(),
+            problem,
+        })?;
+        let Some(runs) = runs.within(self.range) else {
+            return Ok(None);
+        };
+        budget.work(runs.len())?;
+        let bytes = (runs.timestamps.len() * size_of::<nova_types::TimeRun>()
+            + runs.values.len() * size_of::<nova_types::ValueRun>()) as u64;
+        budget.hold_memory(bytes)?;
+        self.runs_bytes = bytes;
+        Ok(Some(runs))
+    }
+
+    /// Reads a chunk with `read`, and holds memory for its points, which it returns with the contents. Returns `None`
+    /// for a chunk that is lost.
+    fn fetch<T>(
+        &self,
+        chunk: &PlannedChunk<S::Chunk>,
+        budget: &mut Budget,
+        read: impl FnOnce(&S::Chunk) -> Result<T, crate::SourceError>,
+    ) -> Result<Option<(T, u64)>, QueryError> {
         let info = &chunk.info;
         let bytes = info.count.saturating_mul(POINT_BYTES);
         budget.check()?;
         budget.scan_chunk(info.count)?;
         budget.hold_memory(bytes)?;
-        let columns = match self.source.read(&info.chunk) {
-            Ok(columns) => columns,
+        match read(&info.chunk) {
+            Ok(contents) => Ok(Some((contents, bytes))),
             Err(error) if error.is_lost() => {
                 budget.release_memory(bytes);
                 budget.explain.chunks_lost += 1;
@@ -322,10 +413,21 @@ impl<'a, S: Source> Merge<'a, S> {
                 if let Ok(range) = TimeRange::new(start, end) {
                     budget.add_incomplete(self.series, range, Some(info.count))?;
                 }
-                return Ok(());
+                Ok(None)
             }
-            Err(error) => return Err(error.into()),
-        };
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Checks the columns of a chunk, and visits them from now on.
+    fn add_columns(
+        &mut self,
+        chunk: &PlannedChunk<S::Chunk>,
+        columns: Columns<'a>,
+        bytes: u64,
+        budget: &mut Budget,
+    ) -> Result<(), QueryError> {
+        let info = &chunk.info;
         verify(info, &columns).map_err(|problem| QueryError::Corrupt {
             series: self.series.clone(),
             problem,

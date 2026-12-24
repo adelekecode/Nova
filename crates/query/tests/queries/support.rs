@@ -6,11 +6,11 @@ use std::{
 };
 
 use nova_query::{
-    Aggregation, Cancellation, ChunkInfo, Clock, Columns, Function, Limits, Operation, Query,
-    QueryError, QueryResult, Selection, SeriesResult, Source, SourceError, Statistics, TimeRange,
-    execute,
+    Aggregation, Cancellation, ChunkInfo, Clock, Columns, Contents, Function, Limits, Operation,
+    Query, QueryError, QueryResult, Runs, Selection, SeriesResult, Source, SourceError, Statistics,
+    TimeRange, execute,
 };
-use nova_types::{LabelSet, MatchKind, MetricName, Point, Selector, SeriesKey};
+use nova_types::{LabelSet, MatchKind, MetricName, Point, Selector, SeriesKey, TimeRun, ValueRun};
 
 /// A chunk whose description can be made to disagree with its contents.
 #[derive(Clone, Debug)]
@@ -60,6 +60,8 @@ pub struct TestSource {
     pub missing: Vec<Vec<(TimeRange, Option<u64>)>>,
     /// Whether every series is found, whatever the selection, as a view of the engine does.
     pub finds_all: bool,
+    /// Whether chunks are read as runs where they can be.
+    pub runs: bool,
 }
 
 impl TestSource {
@@ -72,6 +74,7 @@ impl TestSource {
             lost: Vec::new(),
             missing: Vec::new(),
             finds_all: false,
+            runs: false,
         }
     }
 
@@ -177,6 +180,47 @@ impl Source for TestSource {
                 values: Cow::Owned(chunk.values.clone()),
             }
         })
+    }
+
+    fn read_runs(&self, chunk: &(usize, usize)) -> Result<Contents<'_>, SourceError> {
+        let columns = self.read(chunk)?;
+        if !self.runs {
+            return Ok(Contents::Columns(columns));
+        }
+        Ok(Contents::Runs(runs_of(
+            &columns.timestamps,
+            &columns.values,
+        )))
+    }
+}
+
+/// Returns points as runs of timestamps at a regular interval and of values with the same bits.
+pub fn runs_of(timestamps: &[i64], values: &[f64]) -> Runs {
+    let mut time_runs: Vec<TimeRun> = Vec::new();
+    for &timestamp in timestamps {
+        match time_runs.last_mut() {
+            Some(run) if run.len == 1 => {
+                run.step = timestamp - run.first;
+                run.len = 2;
+            }
+            Some(run) if run.last() == Some(timestamp - run.step) => run.len += 1,
+            _ => time_runs.push(TimeRun {
+                first: timestamp,
+                step: 0,
+                len: 1,
+            }),
+        }
+    }
+    let mut value_runs: Vec<ValueRun> = Vec::new();
+    for &value in values {
+        match value_runs.last_mut() {
+            Some(run) if run.value.to_bits() == value.to_bits() => run.len += 1,
+            _ => value_runs.push(ValueRun { value, len: 1 }),
+        }
+    }
+    Runs {
+        timestamps: time_runs,
+        values: value_runs,
     }
 }
 

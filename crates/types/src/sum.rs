@@ -159,7 +159,7 @@ mod tests {
         /// Returns numbers of the kinds that measurements have, and some that are hard to add.
         fn number(&mut self) -> f64 {
             let choice = self.next() % 8;
-            let whole = (self.next() % 2001) as f64 - 1000.0;
+            let whole = f64::from(u16::try_from(self.next() % 2001).unwrap()) - 1000.0;
             match choice {
                 0 => whole,
                 1 => whole / 4.0,
@@ -236,7 +236,7 @@ mod tests {
         // A run longer than one could add one after the other.
         let mut sum = Sum::of(0.5);
         sum.add_repeated(0.25, 1 << 50);
-        assert_eq!(sum.value(), 0.5 + 2f64.powi(48));
+        assert_eq!(sum.value().to_bits(), (0.5 + 2f64.powi(48)).to_bits());
     }
 
     /// These are stored in segments, so they must never change.
