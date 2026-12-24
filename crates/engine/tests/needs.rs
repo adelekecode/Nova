@@ -148,7 +148,7 @@ fn the_formats_that_this_build_writes() {
         ("marker of the newest kind of record", 0xF8),
         ("command record", 1),
         ("position record", 1),
-        ("kind of command in logs", 7),
+        ("kind of command in logs", 8),
     ];
     assert_eq!(found, expected);
     assert_eq!(needs::WRITTEN, needs::FIRST_RELEASE);
