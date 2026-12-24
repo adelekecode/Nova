@@ -22,7 +22,7 @@ use nova_query::{
     Aggregation, Cancellation, Function, Limits, Operation, Query, Statistics, TimeRange,
 };
 use nova_storage::{MAX_BLOCK_POINTS, OpenFiles, Segment, SegmentStore};
-use nova_types::{Point, Selector, SeriesKey};
+use nova_types::{Bounds, Point, Selector, SeriesKey};
 use tempfile::TempDir;
 
 /// The time between two points of a series.
@@ -148,6 +148,64 @@ fn stages(criterion: &mut Criterion) {
     }
 }
 
+/// Whether each timestamp is later than the one before, comparing `N` pairs at a time without stopping in between.
+fn ascending_by<const N: usize>(timestamps: &[i64]) -> bool {
+    let Some(pairs) = timestamps.len().checked_sub(1) else {
+        return true;
+    };
+    let (earlier, later) = (&timestamps[..pairs], &timestamps[1..]);
+    let (chunks, rest) = (earlier.chunks_exact(N), later.chunks_exact(N));
+    let (earlier_rest, later_rest) = (chunks.remainder(), rest.remainder());
+    for (earlier, later) in chunks.zip(rest) {
+        if !earlier
+            .iter()
+            .zip(later)
+            .fold(true, |all, (earlier, later)| all & (earlier < later))
+        {
+            return false;
+        }
+    }
+    earlier_rest
+        .iter()
+        .zip(later_rest)
+        .all(|(earlier, later)| earlier < later)
+}
+
+/// Loops that run over every point of a block that is read.
+fn loops(criterion: &mut Criterion) {
+    let count = i64::try_from(MAX_BLOCK_POINTS).unwrap();
+    let timestamps: Vec<i64> = (0..count).map(|index| index * STEP).collect();
+    let mut group = criterion.benchmark_group("loops/ascending");
+    group.throughput(Throughput::Elements(MAX_BLOCK_POINTS as u64));
+    group.bench_function("is_sorted_by", |bencher| {
+        bencher.iter(|| black_box(&timestamps).is_sorted_by(|earlier, later| earlier < later));
+    });
+    group.bench_function("all_pairs", |bencher| {
+        bencher.iter(|| {
+            let timestamps = black_box(&timestamps);
+            timestamps
+                .windows(2)
+                .fold(true, |all, pair| all & (pair[0] < pair[1]))
+        });
+    });
+    group.bench_function("by_8", |bencher| {
+        bencher.iter(|| ascending_by::<8>(black_box(&timestamps)))
+    });
+    group.bench_function("by_32", |bencher| {
+        bencher.iter(|| ascending_by::<32>(black_box(&timestamps)))
+    });
+    group.finish();
+    let mut group = criterion.benchmark_group("loops/bounds");
+    group.throughput(Throughput::Elements(MAX_BLOCK_POINTS as u64));
+    for (name, shape) in [Shape::ALL[2], Shape::ALL[3]] {
+        let values: Vec<f64> = shape.points(count).map(|point| point.value).collect();
+        group.bench_function(name, |bencher| {
+            bencher.iter(|| Bounds::of(black_box(&values)))
+        });
+    }
+    group.finish();
+}
+
 /// Returns a database with all of these points on disk.
 fn database(directory: &Path, series: i64, points: i64, shape: Shape) -> Engine {
     let total = usize::try_from(series * points).unwrap();
@@ -236,6 +294,6 @@ criterion_group! {
         .sample_size(50)
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2));
-    targets = stages, queries
+    targets = stages, loops, queries
 }
 criterion_main!(read_path);
