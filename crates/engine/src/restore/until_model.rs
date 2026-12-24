@@ -165,7 +165,12 @@ fn found(directory: &Path) -> Model {
             model.points.insert((series, point.timestamp), point.value);
         }
     }
+    // Outputs of rollups that were removed keep their limits as rules of their own, which aren't compared.
+    let compared: BTreeSet<_> = (0..SERIES.len()).map(limit_name).collect();
     for rule in engine.retention_rules() {
+        if !compared.contains(&rule.selector.to_string()) {
+            continue;
+        }
         model
             .limits
             .insert(rule.selector.to_string(), rule.retention);

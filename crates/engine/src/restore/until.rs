@@ -736,8 +736,8 @@ mod tests {
         }
     }
 
-    /// Marks far apart, with a deletion after the moment between them. The restore to the moment has the deletion, and
-    /// the place of the mark before, which the restore prints, leaves it out.
+    /// Marks far apart, with a write after the moment between them. The restore to the moment has that write, and the
+    /// place of the mark before, which the restore prints, leaves it out.
     #[test]
     fn the_place_of_the_mark_before_leaves_out_what_came_after_the_moment() {
         let (old, backups, places) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
@@ -746,18 +746,29 @@ mod tests {
             mark_period: Some(Duration::from_secs(3600)),
             ..crate::Hook::default()
         };
-        let engine = Engine::open_with_hook(old.path(), engine_options(7), hook).unwrap();
+        let options = EngineOptions {
+            durability: Durability::Fast,
+            max_unsynced: Duration::from_secs(3600),
+            ..engine_options(7)
+        };
+        let engine = Engine::open_with_hook(old.path(), options, hook).unwrap();
         write(&engine, 1..=3);
         let backup = engine.back_up(backups.path(), Some("a")).unwrap().path;
+        // Whatever the backup started is over before the writes that count.
+        thread::sleep(Duration::from_millis(50));
+        // A change of a limit is synchronized at once, so the write after it has a mark in front of it, the last one
+        // before the moment. Nothing synchronizes the log after that in the fast mode, as while a slow disk
+        // synchronizes, so the write after the moment has no mark in front of it. The deletion has one: the log is
+        // synchronized before it here.
+        engine
+            .set_retention("mem".parse().unwrap(), "1d".parse().unwrap())
+            .unwrap();
         write(&engine, 4..=4);
-        // The old log ends with a mark, and the first change of the new one has none in front of it.
-        engine.move_logs_to_segments().unwrap();
         thread::sleep(Duration::from_millis(20));
         let moment = system_time();
         thread::sleep(Duration::from_millis(20));
-        engine.delete_series("cpu".parse().unwrap(), 1, 5).unwrap();
-        thread::sleep(Duration::from_millis(20));
         write(&engine, 5..=5);
+        engine.delete_series("cpu".parse().unwrap(), 1, 5).unwrap();
         drop(engine);
 
         let logs = |until| RestoreLogs {
@@ -770,7 +781,8 @@ mod tests {
             .unwrap()
             .logs
             .unwrap();
-        assert!(timestamps(&restored).is_empty(), "the deletion is in it");
+        // The write from after the moment is in it.
+        assert_eq!(timestamps(&restored), [1, 2, 3, 4, 5]);
         let (before, after) = (stopped.mark_before.unwrap(), stopped.mark_after.unwrap());
         assert!(
             before <= moment && after > moment && after - before >= 40,
@@ -785,7 +797,7 @@ mod tests {
             .unwrap()
             .logs
             .unwrap();
-        assert_eq!(timestamps(&restored), [1, 2, 3, 4]);
+        assert_eq!(timestamps(&restored), [1, 2, 3]);
         assert!(
             stopped.mark_before.is_none_or(|time| time <= moment),
             "{stopped:?}"

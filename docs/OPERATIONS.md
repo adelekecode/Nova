@@ -744,7 +744,8 @@ Someone deleted `cpu.usage` on 14 December at about 14:00, and the nightly backu
 
    **Compare the second time of "Between marks" with the time of the mistake.** The restore has every write up to the
    first mark after the moment, so if that time is later than the mistake, the mistake may be in it: with marks at
-   13:59:11 and 13:59:14 on a slow disk, `--until 13:59:11` brings back the `DELETE` of 13:59:12. Then restore again into
+   13:59:11 and 13:59:14 on a slow disk that was still synchronizing other writes, `--until 13:59:11` can bring back the
+   `DELETE` of 13:59:12. Then restore again into
    an empty directory, with the `--until-position` of the line "To be sure", or with a moment at or before the first of
    the two times.
 
