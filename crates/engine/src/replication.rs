@@ -492,7 +492,7 @@ impl Engine {
                 frame,
                 hints: Vec::new(),
             };
-            let (mut results, _) = shared.store_writes(&mut log, vec![write], Origin::Replica)?;
+            let mut results = shared.store_writes(&mut log, vec![write], Origin::Replica)?;
             if let Some(Err(error)) = results.pop() {
                 return Err(error);
             }

@@ -47,6 +47,8 @@ pub struct EngineMetrics {
     pub merge_bytes: Counter,
     /// Failed attempts to merge segments, or to remove expired or deleted points from one.
     pub merge_failures: Counter,
+    /// The merges that wait, counted where segments are merged, so that reading it never waits.
+    pub(crate) waiting_merges: crate::merge_policy::WaitingMerges,
     /// Points that were removed because they had expired, counting each copy on disk.
     pub expired_points: Counter,
     /// Series that were removed because all of their points had expired.
@@ -95,6 +97,10 @@ pub struct EngineStatus {
     pub sealed_segments: usize,
     /// Segments on disk that can be read.
     pub disk_segments: usize,
+    /// Merges that the policy would run one after the other if no new segments came, and the bytes of the segments
+    /// that they would read. Numbers that keep rising mean that merging doesn't keep up with what comes in.
+    pub merges_waiting: usize,
+    pub merge_waiting_bytes: u64,
     /// Segments on disk that can't be read. They are tried again after 10 seconds, after a minute, and then every
     /// hour.
     pub unusable_segments: usize,
@@ -164,4 +170,7 @@ pub struct Failures {
     pub rollup: Option<String>,
     /// Not a failure, but also a reason why the number of segments grows.
     pub is_waiting_for_room: bool,
+    /// The damaged logs that a start kept, as their notes said when they were last read. Kept here so that the status
+    /// never reads the disk.
+    pub damaged_logs: Vec<DamagedLog>,
 }

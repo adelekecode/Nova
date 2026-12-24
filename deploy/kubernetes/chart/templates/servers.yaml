@@ -1,0 +1,20 @@
+{{- $replicas := int .Values.replicas -}}
+{{- if not .Values.existingSecret -}}
+{{- fail "set existingSecret to the name of a Secret with the password. deploy/kubernetes/README.md says how to make it" -}}
+{{- end -}}
+{{- if gt $replicas 8 -}}
+{{- fail "a primary serves at most 8 replicas" -}}
+{{- end -}}
+{{- if and (gt $replicas 0) (not .Values.tls.secretName) (not .Values.replication.allowUnencrypted) -}}
+{{- fail "replicas get their password and all data over the network. Set tls.secretName, or replication.allowUnencrypted if nobody else can read there" -}}
+{{- end -}}
+{{- range $setting := list "failover" "voters" "witness" -}}
+{{- if hasKey $.Values.settings $setting -}}
+{{- fail (printf "this chart doesn't support automatic failover, so it can't have the setting %s" $setting) -}}
+{{- end -}}
+{{- end -}}
+{{ include "nova.servers" (dict "root" . "role" "primary") }}
+{{- if gt $replicas 0 }}
+---
+{{ include "nova.servers" (dict "root" . "role" "replica") }}
+{{- end }}

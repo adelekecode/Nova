@@ -22,6 +22,7 @@ import {
 } from "../lib/api.ts";
 import { ago, plural, value as number } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
+import { joinSelector, splitSelector, type Filter } from "../lib/selector.ts";
 import { useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -673,35 +674,6 @@ function Empty({ onPick }: { onPick: (rule: Partial<AlertRule>) => void }) {
   );
 }
 
-type Filter = { name: string; value: string };
-
-/** Splits a selector into a metric and label filters, if it only has simple ones. */
-function split(selector: string): { metric: string; filters: Filter[] } {
-  const found = /^([^{]+)\{(.*)\}$/.exec(selector.trim());
-  const [, metric = "", inner = ""] = found ?? [];
-  if (!found) return { metric: selector.trim(), filters: [] };
-  const filters: Filter[] = [];
-  const pattern =
-    /\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"((?:[^"\\]|\\.)*)"\s*(,|$)/gy;
-  let match;
-  let end = 0;
-  while ((match = pattern.exec(inner)) && match[0]) {
-    filters.push({ name: match[1] ?? "", value: (match[2] ?? "").replace(/\\(.)/g, "$1") });
-    end = pattern.lastIndex;
-  }
-  if (end !== inner.length) return { metric: selector.trim(), filters: [] };
-  return { metric: metric.trim(), filters };
-}
-
-const join = (metric: string, filters: Filter[]) => {
-  const used = filters.filter((filter) => filter.name && filter.value);
-  if (!used.length) return metric.trim();
-  const written = used.map(
-    (filter) => `${filter.name}="${filter.value.replace(/["\\]/g, "\\$&")}"`,
-  );
-  return `${metric.trim()}{${written.join(",")}}`;
-};
-
 function RuleForm({
   id,
   initial,
@@ -719,14 +691,14 @@ function RuleForm({
 }) {
   const { database, metrics } = useDatabase();
   const [rule, setRule] = useState(initial);
-  const first = useMemo(() => split(initial.selector), [initial.selector]);
+  const first = useMemo(() => splitSelector(initial.selector), [initial.selector]);
   const [metric, setMetric] = useState(first.metric);
   const [filters, setFilters] = useState<Filter[]>(first.filters);
   const [error, setError] = useState<unknown>();
   const [isBusy, setBusy] = useState(false);
   const change = (part: Partial<AlertRule>) =>
     setRule((rule) => ({ ...rule, ...part }));
-  const selector = join(metric, filters);
+  const selector = joinSelector(metric, filters);
   const plain = metric.includes("{") ? "" : metric.trim();
   const labels = useResource(
     plain ? `${database.id}/${plain}` : null,

@@ -12,6 +12,7 @@ import {
 } from "../lib/api.ts";
 import { ago, bytes, count, plural } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
+import { joinSelector } from "../lib/selector.ts";
 import { newKeys, useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -232,9 +233,10 @@ function State({
               to={`explore?metric=${encodeURIComponent(first.metric)}`}
               className="font-mono text-[0.86em] text-ink underline decoration-line-strong underline-offset-4 hover:decoration-ink"
             >
-              {first.metric}
-              {first.labels.length > 0 &&
-                `{${first.labels.map(([name, value]) => `${name}="${value}"`).join(",")}}`}
+              {joinSelector(
+                first.metric,
+                first.labels.map(([name, value]) => ({ name, value })),
+              )}
             </Link>{" "}
             {ago(first.since)}.
           </>

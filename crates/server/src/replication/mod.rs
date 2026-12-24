@@ -8,6 +8,7 @@
 //! that a client writes waits for any of them.
 
 pub mod aside;
+mod clock;
 mod copy;
 mod failover;
 mod fit;
@@ -28,9 +29,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -105,6 +106,8 @@ pub struct Prepared {
     follow: Option<nova_client::Options>,
     name: String,
     copied: Option<copy::About>,
+    /// Whether this primary may have had data before its changes had positions.
+    had_data: bool,
     max_lag_ms: Option<u64>,
     failover: Option<failover::Plan>,
     connect: Connect,
@@ -193,9 +196,9 @@ pub fn prepare(
     {
         plan.add_follows(|address| client_options(address, settings))?;
     }
-    fs::create_dir_all(directory)
-        .with_context(|| format!("failed to create {}", directory.display()))?;
-    save(&path, &state)?;
+    // Also true if an earlier start ended before the first log with positions, as its files are there.
+    let had_data = state.role == Role::Primary && has_data(directory)?;
+    save_in(directory, &path, &state)?;
     if state.role == Role::Replica {
         copy::install(directory, &path, &mut state)?;
     } else if state.role != Role::Witness {
@@ -223,6 +226,7 @@ pub fn prepare(
         follow,
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
         copied,
+        had_data,
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
     }))
@@ -247,6 +251,10 @@ impl Prepared {
         // The data of a replica can begin with a copy, whose logs don't say where the stream is.
         if let Some(copied) = &self.copied {
             options.start = copied.position.get();
+        } else if self.had_data {
+            // The data from before counts as the first change, which no log has. A new replica needs that change, so it
+            // gets a copy. From position 0, it would follow at once and never learn that it lacks the data.
+            options.start = 1;
         }
         Some(options)
     }
@@ -283,6 +291,13 @@ fn warn_if_settings_differ(state: &ReplicationState, settings: &ReplicationSetti
             "the settings for replication differ from the role in REPLICATION, which counts after the first start"
         );
     }
+}
+
+/// Stores the state in a data directory, which is created if it's missing.
+fn save_in(directory: &Path, path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
+    fs::create_dir_all(directory)
+        .with_context(|| format!("failed to create {}", directory.display()))?;
+    save(path, state)
 }
 
 /// Whether a data directory has anything in it.
@@ -398,8 +413,9 @@ pub struct Following {
     pub room: Option<copy::NoRoom>,
     /// When the primary reached which position, by its clock.
     lag: lag::Lag,
-    /// When the primary said something last.
-    heard_at: Option<Instant>,
+    /// When the primary said something last, by [`clock::steady_ms`], which goes on while the system is suspended. A
+    /// replica tells the voters how long ago that was, as it asks for votes.
+    heard_at: Option<u64>,
 }
 
 /// A replica that is connected to this primary.
@@ -424,11 +440,60 @@ struct CopyingFrom {
     copy: Option<(Position, i64)>,
 }
 
+/// The replication state, and what readiness reads of it without waiting: the lock is held while the state is written
+/// to disk, which can hang.
+struct StateCell {
+    state: Mutex<ReplicationState>,
+    /// The role and whether there is a stream, as they were when the lock was last released.
+    role: AtomicU8,
+    has_stream: AtomicBool,
+}
+
+impl StateCell {
+    fn new(state: ReplicationState) -> Self {
+        Self {
+            role: AtomicU8::new(state.role.to_byte()),
+            has_stream: AtomicBool::new(!state.stream.is_none()),
+            state: Mutex::new(state),
+        }
+    }
+}
+
+/// The locked replication state. What changed shows without the lock once this is dropped.
+struct StateGuard<'a> {
+    state: MutexGuard<'a, ReplicationState>,
+    cell: &'a StateCell,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = ReplicationState;
+
+    fn deref(&self) -> &ReplicationState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ReplicationState {
+        &mut self.state
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let cell = self.cell;
+        cell.role
+            .store(self.state.role.to_byte(), Ordering::Release);
+        cell.has_stream
+            .store(!self.state.stream.is_none(), Ordering::Release);
+    }
+}
+
 /// What every connection and task of replication shares.
 pub struct Hub {
     engine: SharedEngine,
     path: PathBuf,
-    state: Mutex<ReplicationState>,
+    state: StateCell,
     keep_log_bytes: u64,
     /// Set while clients may not change anything. Checked for each request, so it isn't behind a lock.
     read_only: AtomicBool,
@@ -546,6 +611,7 @@ impl Hub {
             follow,
             name,
             copied,
+            had_data: _,
             max_lag_ms,
             failover,
             connect,
@@ -559,7 +625,7 @@ impl Hub {
             engine: Arc::clone(engine),
             path,
             read_only: AtomicBool::new(!state.role.accepts_writes()),
-            state: Mutex::new(state),
+            state: StateCell::new(state),
             keep_log_bytes,
             durable,
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
@@ -638,8 +704,15 @@ impl Hub {
         hub
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, ReplicationState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_state(&self) -> StateGuard<'_> {
+        StateGuard {
+            state: self
+                .state
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            cell: &self.state,
+        }
     }
 
     fn lock_replicas(&self) -> MutexGuard<'_, Vec<Connected>> {
@@ -707,7 +780,7 @@ impl Hub {
         let (Some(_), Some(heard_at)) = (following.primary.as_ref(), following.heard_at) else {
             return Age::Unknown;
         };
-        let since = u64::try_from(heard_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let since = clock::since_ms(heard_at);
         Age::Known(DataAge {
             lag_ms: following.lag.behind_ms(own, 0),
             since_contact_ms: since.saturating_sub(STATE_GAP_MS),
@@ -852,7 +925,7 @@ impl Hub {
     /// place, or set its own changes aside and waits for a new copy. Such a replica can't be promoted or stand.
     #[must_use]
     pub fn lacks_data(&self) -> bool {
-        self.lock_state().stream.is_none()
+        !self.state.has_stream.load(Ordering::Acquire)
             || self.has_copy()
             || self.wants_copy.load(Ordering::Relaxed)
     }
@@ -863,9 +936,10 @@ impl Hub {
         let _ = ready.wait_for(|ready| *ready).await;
     }
 
-    /// Returns the role of this server.
+    /// Returns the role of this server. This never waits, also while the state is written.
     pub fn role(&self) -> Role {
-        self.lock_state().role
+        // Only bytes of roles are stored there.
+        Role::from_byte(self.state.role.load(Ordering::Acquire)).unwrap_or(Role::Off)
     }
 
     /// Returns the replicas that are connected.
@@ -1115,7 +1189,7 @@ impl Hub {
         }
         self.note_following(|following| {
             following.lag.note(state.clock_ms, state.position);
-            following.heard_at = Some(Instant::now());
+            following.heard_at = Some(clock::steady_ms());
             following.primary = Some(state);
         });
     }

@@ -90,7 +90,7 @@ impl Hub {
         let following = self.lock_following();
         let state = following.primary.as_ref()?;
         let since = following.heard_at.map_or(0, |at| {
-            i64::try_from(at.elapsed().as_millis()).unwrap_or(i64::MAX)
+            i64::try_from(super::clock::since_ms(at)).unwrap_or(i64::MAX)
         });
         Some(Comparison {
             clock_off_ms: now_ms().saturating_sub(state.clock_ms.saturating_add(since)),

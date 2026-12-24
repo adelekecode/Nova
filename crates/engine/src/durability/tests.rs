@@ -166,7 +166,8 @@ fn a_commit_counts_the_series_that_each_write_creates() {
         let results = engine.commit(writes).unwrap();
         results.into_iter().map(Result::unwrap).collect()
     };
-    assert_eq!(count(writes()), [1, 0, 2]);
+    // A described series counts when its first point arrives.
+    assert_eq!(count(writes()), [2, 0, 2]);
     assert_eq!(count(writes()), [0, 0, 0]);
 }
 

@@ -495,6 +495,16 @@ impl Node {
         self.quiet = quiet;
     }
 
+    /// Votes for nobody for a lease and the extra wait from `now`, as after a start: its clock jumped ahead, or it didn't
+    /// run for a while, so a promise that it gave may have been measured across the gap. A lease that it holds itself
+    /// counts by the same clock, so a jump only makes it end sooner.
+    pub fn hold_votes(&mut self, now: Millis) {
+        let timing = self.setup.timing;
+        self.no_vote_until = self
+            .no_vote_until
+            .max(now + timing.lease_ms + timing.extra_ms);
+    }
+
     /// Gives up the lease, for a planned promotion: it confirms no writes from now on, and tells the voters that they
     /// needn't wait.
     pub fn release(&mut self, now: Millis) -> Vec<Output> {

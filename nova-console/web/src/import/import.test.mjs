@@ -241,3 +241,47 @@ test("requests are small enough, and leave out what can't be stored", () => {
     ],
   });
 });
+
+test("labels are only limited together", () => {
+  const read = (rows) => {
+    const table = { rows: [["time", "room", "floor", "value"], ...rows], lines: [] };
+    const column = (role, name) => ({ role, name, hasComma: false });
+    const columns = [
+      column("time", "time"),
+      column("label", "room"),
+      column("label", "floor"),
+      column("value", "cpu"),
+    ];
+    return [...pointsOf(table, { hasNames: true, columns, form: "ms", isUtc: true })];
+  };
+  const row = (room, floor) => ["1796322600000", room, floor, "1"];
+  // "cpu", "room" and "floor" have 12 bytes, and each label counts two more.
+  const most = 12_288 - 12 - 4;
+  const [fits, tooLong, wide, tooWide, odd] = read([
+    row("a".repeat(most - 1), "b"),
+    row("a".repeat(most), "b"),
+    row("\u20ac".repeat(Math.floor((most - 1) / 3)), "b"),
+    row("\u20ac".repeat(Math.floor((most + 2) / 3)), "b"),
+    row("two\nlines", ""),
+  ]);
+  assert.equal(fits.problem, undefined);
+  assert.equal(tooLong.problem, "label");
+  assert.equal(tooLong.text, "a".repeat(most));
+  assert.equal(wide.problem, undefined);
+  assert.equal(tooWide.problem, "label");
+  assert.deepEqual(odd.point.labels, { room: "two\nlines" });
+});
+
+test("a label can have any name but none", () => {
+  const text = "Time,service.name,Room No.,watts\n2026-12-01 10:00,shop,4,20\n2026-12-01 10:01,shop,4,21";
+  const table = readRows(text), plan = guess(table, "x.csv");
+  assert.equal(plan.columns[1].name, "service.name");
+  const labels = (name) => ({ ...plan, isUtc: true, columns: plan.columns.map((column, at) => at === 2 ? { ...column, role: "label", name } : { ...column, role: at === 1 ? "none" : column.role }) });
+  for (const name of ["room no.", 'a"b', "back\\slash", "9th", "Größe", "__proto__"]) {
+    assert.equal(missingIn(labels(name)), undefined, name);
+    const [{ body }] = requestsOf(table, labels(name), ALL, 0, { points: 10, bytes: 10_000 });
+    assert.deepEqual(Object.entries(JSON.parse(body).series[0].labels), [[name, "4"]]);
+  }
+  assert.match(missingIn(labels("")), /a name/);
+  assert.match(missingIn(labels("__name__")), /__name__/);
+});

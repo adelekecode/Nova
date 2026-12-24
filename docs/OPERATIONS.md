@@ -71,6 +71,11 @@ sudo rm /etc/systemd/system/nova-server.service /usr/local/bin/nova-server /usr/
 sudo systemctl daemon-reload
 ```
 
+### On Kubernetes
+
+[`deploy/kubernetes`](../deploy/kubernetes/README.md) has manifests and a small Helm chart, for one server and for a
+primary with replicas. Automatic failover is off in them, and they haven't run on a cluster yet.
+
 ## Durability
 
 `--durability` selects when the server confirms a write. Killing the server never loses a confirmed write.

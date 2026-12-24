@@ -391,10 +391,16 @@ async fn malformed_queries_are_refused() {
         ("cpu 0 1 MEDIAN", "INVALID_OPERATION"),
         ("cpu{a=~\"(\"} 0 1", "INVALID_REGEX"),
         ("cpu 0 1 LAST 0", "INVALID_LAST"),
+        // A name of a label that isn't plain is written in quotes.
+        ("cpu{!my-host} 0 1", "INVALID_MATCHER"),
     ] {
         let answer = client.post("/v1/query", "", text).await;
         assert_eq!((answer.status, &*answer.code()), (400, code), "{text}");
     }
+    let quoted = client
+        .get("/v1/query?q=cpu%7B!%22my-host%22%7D+0+1", "")
+        .await;
+    assert_eq!((quoted.status, quoted.json()), (200, json!({"series": []})));
     for path in [
         "/v1/query",
         "/v1/query?q=cpu+0+1&step=5",

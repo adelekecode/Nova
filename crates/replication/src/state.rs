@@ -37,7 +37,9 @@ pub enum Role {
 }
 
 impl Role {
-    const fn to_byte(self) -> u8 {
+    /// Returns the byte that stands for it in the file, and that [`Role::from_byte`] reads.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
         match self {
             Self::Off => 0,
             Self::Primary => 1,
@@ -49,7 +51,9 @@ impl Role {
         }
     }
 
-    const fn from_byte(byte: u8) -> Option<Self> {
+    /// Returns the role that a byte stands for, if any.
+    #[must_use]
+    pub const fn from_byte(byte: u8) -> Option<Self> {
         Some(match byte {
             0 => Self::Off,
             1 => Self::Primary,

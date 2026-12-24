@@ -196,7 +196,7 @@ async fn metrics_count_what_clients_do() {
     let mut answer = String::new();
     let mut refused = refused.0;
     refused.read_line(&mut answer).await.unwrap();
-    assert!(answer.starts_with("ERR TOO_MANY_CONNECTIONS"));
+    assert_eq!(answer, "-ERR max number of clients reached\r\n");
     let too_long = other.send(&"x".repeat(300)).await;
     assert!(too_long.starts_with("ERR REQUEST_TOO_LARGE"));
     wait_for_metric(server.status, "nova_connections", |found| found < 1.5).await;
@@ -256,6 +256,8 @@ async fn metrics_count_what_clients_do() {
         ("nova_series", 2.0),
         ("nova_points", 3.0),
         ("nova_segments", 0.0),
+        ("nova_merges_waiting", 0.0),
+        ("nova_merge_waiting_bytes", 0.0),
         (r#"nova_failing{task="log"}"#, 0.0),
     ] {
         let found = metric(server.status, name).await;

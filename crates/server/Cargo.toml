@@ -33,7 +33,7 @@ nova-protocol.workspace = true
 nova-query.workspace = true
 nova-replication.workspace = true
 nova-types.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "system"] }
+rustix = { workspace = true, features = ["fs", "process", "system", "time"] }
 rustls = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -50,6 +50,7 @@ tikv-jemalloc-ctl.workspace = true
 tikv-jemallocator.workspace = true
 
 [dev-dependencies]
+nova-engine = { workspace = true, features = ["test-hooks"] }
 nova-storage.workspace = true
 nova-wal = { workspace = true, features = ["earlier-format"] }
 rcgen.workspace = true

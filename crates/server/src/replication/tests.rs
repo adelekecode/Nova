@@ -81,6 +81,18 @@ impl Server {
         options: EngineOptions,
         monitor: Arc<Monitor>,
     ) -> Self {
+        let limits = ServerLimits::default();
+        Self::start_limited(listener, directory, settings, options, monitor, limits)
+    }
+
+    fn start_limited(
+        listener: TcpListener,
+        directory: &Path,
+        settings: &ReplicationSettings,
+        options: EngineOptions,
+        monitor: Arc<Monitor>,
+        limits: ServerLimits,
+    ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
             replication: prepared.as_ref().and_then(super::Prepared::engine_options),
@@ -100,7 +112,6 @@ impl Server {
                     let _ = stopped.await;
                     Ok(())
                 };
-                let limits = ServerLimits::default();
                 let served = serve_replicated(
                     listener.into(),
                     engine,
@@ -224,6 +235,46 @@ async fn bind_again(address: SocketAddr) -> TcpListener {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_says_that_its_primary_is_full_and_joins_once_there_is_a_place() {
+    let primary_directory = data_directory();
+    let limits = ServerLimits {
+        max_connections: 1,
+        ..ServerLimits::default()
+    };
+    let primary = Server::start_limited(
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        primary_directory.path(),
+        &primary_settings(),
+        EngineOptions::default(),
+        Arc::default(),
+        limits,
+    );
+    write(primary.address, "cpu", 1..=3).await;
+    let mut only = BufReader::new(TcpStream::connect(primary.address).await.unwrap());
+    only.write_all(b"PING\n").await.unwrap();
+    let mut answer = String::new();
+    only.read_line(&mut answer).await.unwrap();
+    assert_eq!(answer, "PONG\n");
+
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica says why it can't join", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("TOO_MANY_CONNECTIONS"))
+    })
+    .await;
+    assert!(replica.timestamps("cpu").is_empty());
+
+    drop(only);
+    wait_until("the replica has the points", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    assert_eq!(primary_failure(&replica), None);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_follows_its_primary_and_refuses_writes() {
     let primary_directory = data_directory();
     let primary = Server::start(primary_directory.path(), &primary_settings()).await;
@@ -314,6 +365,38 @@ async fn replication_is_refused_where_it_cannot_work() {
     replica.stop().await;
     primary.stop().await;
     plain.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_gets_the_data_from_before_replication_was_on() {
+    let primary_directory = data_directory();
+    let alone = Server::start(primary_directory.path(), &ReplicationSettings::default()).await;
+    write(alone.address, "cpu", 1..=2).await;
+    alone.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 3..=3).await;
+
+    // The logs that give changes positions lack the first two points, so the replica asks for a copy.
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    replica.stop().await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 4..=4).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4]
+    })
+    .await;
+    replica.stop().await;
+
+    // The primary keeps its place in the stream when it starts again.
+    let position = primary.engine.replication_position();
+    primary.stop().await;
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    assert_eq!(primary.engine.replication_position(), position);
+    primary.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1756,6 +1839,76 @@ async fn a_forced_promotion_doesnt_override_a_lease() {
     assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
     write(primary.address, "cpu", 2..=2).await;
     primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// A primary whose clock jumps ahead, as after a suspend, confirms no write from then on until it has a lease again,
+/// which a majority confirmed after the jump. Nobody else takes over meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_whose_clock_jumps_ahead_confirms_nothing_until_it_has_a_lease_again() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    let term = failover_of(&primary).term;
+    let voting = hub.voting.as_ref().unwrap();
+    // Longer than the lease and the extra second.
+    voting.clock_ahead_ms.store(10_000, Ordering::Relaxed);
+    // A write would be refused now. Its next round, within a tick, wins it a lease again.
+    assert!(hub.lease_refusal().is_some());
+    wait_for_write(primary.address, "cpu", 2).await;
+    assert_eq!(hub.role(), Role::Primary);
+    assert_eq!(failover_of(&primary).term, term);
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    drop(hub);
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// Voters whose clocks jump ahead, as if far more time had passed, keep the promise that they gave the primary: they vote
+/// for nobody for a lease and the extra second after the jump. Otherwise they would elect the replica at once, while the
+/// primary might still hold its lease by its own clock, and both would confirm writes. The primary stops here, so that
+/// its rounds don't renew the promises meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voters_whose_clocks_jump_ahead_keep_their_promise() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    wait_until("the replica has the write", || {
+        replica.timestamps("cpu") == [1]
+    })
+    .await;
+    // Its voter starts once it has a copy, and promises the primary once it hears its rounds.
+    wait_until("the replica's voter hears the primary", || {
+        failover_of(&replica).hears_primary
+    })
+    .await;
+    primary.stop().await;
+    let jumped = Instant::now();
+    for server in [&witness, &replica] {
+        let voting = server.hub.as_ref().unwrap().voting.as_ref().unwrap();
+        voting.clock_ahead_ms.store(30_000, Ordering::Relaxed);
+    }
+    // It stands at once, and votes for itself only once its promise is over, as the witness does.
+    let address = replica.address;
+    let promote = tokio::spawn(async move { ask(address, &["REPLICA PROMOTE FORCE"]).await });
+    while !failover_of(&replica).is_primary {
+        sleep(Duration::from_millis(10)).await;
+    }
+    // The lease of 1 second and the extra second, less a tick of the voters. Without waiting, they elect it within half
+    // a second.
+    let elected = jumped.elapsed();
+    assert!(elected >= Duration::from_millis(1_900), "{elected:?}");
+    let answer = promote.await.unwrap().remove(0);
+    assert_eq!(answer, "OK");
     replica.stop().await;
     witness.stop().await;
 }

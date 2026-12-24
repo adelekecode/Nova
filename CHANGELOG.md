@@ -8,10 +8,22 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`/status` and `/metrics` show how much merging waits.** `nova_merges_waiting` is the number of merges that would run
+  one after the other if no new segments came, and `nova_merge_waiting_bytes` what they would read. Numbers that keep
+  rising mean that merging doesn't keep up with the writes.
+  [Metrics](docs/rfcs/0006-health-and-metrics.md)
+- **A query can read a rollup by its name**, such as `QUERY cpu:1m{region="eu"} … AVG EVERY 3600000 BY host`, with
+  `MIN`, `MAX`, `SUM`, `COUNT` and `AVG`. The periods that the rollup doesn't have yet are calculated from the points,
+  so nothing is missing or late, and the answer is what the same query over the points returns, except that a period
+  counts as a whole if it starts in the range. Points, `FIRST`, `LAST`, `RATE` and functions that the rollup doesn't
+  keep are refused with `NOT_IN_ROLLUP`, and an `EVERY` that isn't a multiple of the width with `INVALID_BUCKET`.
+  Writes to the name of a rollup without a colon, as `AS` can give it, are refused with `ROLLUP_OUTPUT` now too.
+  [Rollups](docs/COMMANDS.md#rollups)
 - **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
   `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
   in, and catches up after it was away. When the primary no longer has the logs that a replica needs, it sends a copy of
-  the whole database, made as a backup is, and the replica puts it in place of its data and starts again by itself. A
+  the whole database, made as a backup is, and the replica puts it in place of its data and starts again by itself.
+  Replication can be turned on for a database that has data already: its replicas start with such a copy. A
   replica answers reads and refuses writes with `READ_ONLY`. It logs in as a user with the new right `replicate`.
   Deletions, retention limits, rollups and created series reach replicas too, in their place among the writes. A replica gets rollup values from its primary and removes old points by the primary's clock, so both keep the same data. Both sides show how far a replica is behind, in changes and in seconds, in `/metrics` and `/status`, and with `max_replica_lag_ms` a replica that is too far behind answers 503 on `/ready`. `REPLICA` shows the role of a server and its replicas, and `REPLICA PROMOTE` makes a replica the primary: the primary hands over its last changes first, so no write is lost, and refuses writes from then on. When the primary is gone, `REPLICA PROMOTE FORCE` promotes the replica with what it has. Replication is off by default and changes nothing for a single server. **Automatic failover:** with `failover = "on"` and the same `voters` on three servers, or two and a small witness (`witness = true`), the voters confirm the primary's lease and make a replica the primary within about 5 seconds when the old one is gone. The primary confirms writes only while a majority confirms it, so one that is cut off stops with `NO_MAJORITY`, and one whose disk has kept writes waiting for 30 seconds (`failover_stall_ms`) gives up its lease; other replicas follow the new primary by themselves, and the old one refuses writes with `REPLACED` when it comes back. `REPLICA PROMOTE` asks the voters then, after the primary hands over its last changes. If a majority of the voters is lost for good, `REPLICA PROMOTE ALONE` makes a replica the primary without them, or lets a primary write again, and keeps failover off on that server. `REPLICA OF <address>` makes a replica follow another primary, or an old primary a replica of the new one, from where it is when the other server has every change of this one. Otherwise it writes the changes that only this server has to a file of their own in `replaced/`, says how many there are and over which time, and gets a new copy; `nova-server changes <file>` prints them as commands, so that you can decide which to send again. If its logs lack some of them, it answers `CHANGES_LOST` and changes nothing. A replica whose clock differs from the primary's by more than a minute, or whose default `retention` differs, doesn't stand for an election, since it would delete points by them; `REPLICA` shows `fits_primary=false`, and `REPLICA PROMOTE` still promotes it but answers with what differs. `failover = "observe"` only logs what it would do. `REPLICA`, `/status` and the new `nova_failover_*` metrics show the term, the lease, and the voters that can be reached, and `/ready?role=primary` answers 200 only on the primary that may write.
   [RFC 0021](docs/rfcs/0021-replication.md), [RFC 0026](docs/rfcs/0026-automatic-failover.md)
@@ -29,6 +41,9 @@ Nova has not had a release yet.
   with `repeat_writes`. After `NO_MAJORITY` their errors say that the points may have been stored, and
   `is_uncertain()` is true. In Node.js, the code of `READONLY` is `READ_ONLY`, as in the rest of Nova.
   [Clients and replicas](clients/README.md#replicas)
+- **Files for Kubernetes**: plain manifests and a small Helm chart, for one server and for a primary with replicas. A
+  replica is promoted by hand, since automatic failover is off in them. They haven't run on a cluster yet.
+  [How to use them](deploy/kubernetes/README.md)
 - **The server always starts by itself after losing power, also with a damaged or missing log.** It cuts off what was
   never on the disk, reads every intact write of a damaged log, keeps that log as it is, and goes on. `/status`,
   `nova_damaged_logs`, and the log of Nova say what can be missing. Only a log of a newer version stops it.
@@ -230,6 +245,10 @@ Nova has not had a release yet.
   upgraded. Earlier builds can't read data with such names, and say that it is from a newer version.
   [Limits](docs/COMMANDS.md#formats-and-limits), [RFC 0016](docs/rfcs/0016-longer-names-and-labels.md)
 
+- **A server whose connections are all taken says so in the words of Redis**, `-ERR max number of clients reached`, in
+  place of `ERR TOO_MANY_CONNECTIONS ...`, which libraries for Redis couldn't read. nova-cli and the Rust client still
+  show the code, and the Node.js package says that all connections are taken. Update them together with the server: an
+  older nova-cli takes the new line for a normal answer. [Codes](docs/COMMANDS.md#formats-and-limits)
 - **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
   named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
   number rather than by their whole name. Points that come a little late, as they do when several clients write at

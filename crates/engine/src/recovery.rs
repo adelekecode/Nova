@@ -250,10 +250,10 @@ pub fn notes(directory: &Path) -> io::Result<Vec<(Note, u64)>> {
     Ok(notes)
 }
 
-/// Returns what the notes in a directory say, for the status. A directory that can't be read has none.
-pub fn damaged_logs(directory: &Path) -> Vec<DamagedLog> {
-    let notes = notes(directory).unwrap_or_default();
-    notes
+/// Returns what the notes in a directory say, for the status.
+pub fn damaged_logs(directory: &Path) -> io::Result<Vec<DamagedLog>> {
+    let notes = notes(directory)?;
+    let logs = notes
         .into_iter()
         .map(|(note, kept_bytes)| DamagedLog {
             log: note.log,
@@ -264,7 +264,8 @@ pub fn damaged_logs(directory: &Path) -> Vec<DamagedLog> {
             points: note.points,
             kept_bytes,
         })
-        .collect()
+        .collect();
+    Ok(logs)
 }
 
 /// Gives a kept log a name that nothing else uses, where it would have been deleted. Returns the new name.

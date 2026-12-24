@@ -1,4 +1,5 @@
 import type { Question } from "../lib/api.ts";
+import { labelText, quoted, unquoted } from "../lib/selector.ts";
 
 export type Filter = { label: string; value: string; isNot?: boolean };
 /** How the series are drawn. Lines, if nothing is said. */
@@ -84,7 +85,9 @@ export function readView(parameters: URLSearchParams, first: string): View {
     range: Object.hasOwn(RANGES, range) ? range : "1h",
     every: stepOf(every) ? every : "",
     where: parameters.getAll("where").flatMap((text) => {
-      const [, label, not, value] = text.match(/^([^=!]+)(!?)=(.*)$/s) ?? [];
+      const [, name = "", not, value] = text.match(/^("(?:[^"\\]|\\.)*"|[^=!]+)(!?)=(.*)$/s) ?? [];
+      // Addresses from before had every name without quotes.
+      const label = unquoted(name) ?? name;
       return label && value !== undefined ? [{ label, value, isNot: not === "!" }] : [];
     }),
     ...(to > from && from > 0 && to < 8e15 && { period: [from, to] as [number, number] }),
@@ -99,7 +102,7 @@ export function writeView(view: View): URLSearchParams {
   if (view.by) parameters.set("by", view.by);
   if (view.every) parameters.set("every", view.every);
   if (view.period) (parameters.set("from", String(view.period[0])), parameters.set("to", String(view.period[1])));
-  for (const { label, value, isNot } of view.where) parameters.append("where", `${label}${isNot ? "!" : ""}=${value}`);
+  for (const { label, value, isNot } of view.where) parameters.append("where", `${labelText(label)}${isNot ? "!" : ""}=${value}`);
   if (view.compare) parameters.set("compare", view.compare);
   if (view.form) parameters.set("as", view.form);
   return parameters;
@@ -116,13 +119,11 @@ export const questionOf = (view: View): Question => ({
   ...(view.by && { by: view.by === "*" ? [] : [view.by] }),
 });
 
-const quoted = (text: string) => `"${text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-
 /** The view as a command whose times move on, so that it can be asked again later. */
 export function commandOf(view: View): string {
-  const where = view.where.map(({ label, value, isNot }) => `${label}${isNot ? "!=" : "="}${quoted(value)}`).join(",");
+  const where = view.where.map(({ label, value, isNot }) => `${labelText(label)}${isNot ? "!=" : "="}${quoted(value)}`).join(",");
   const start = view.period ? `-${Math.max(Math.round(lengthOf(view) / 1000), 1)}s` : `-${view.range}`;
-  const by = view.by === "*" ? " COMBINED" : view.by && ` BY ${view.by}`;
+  const by = view.by === "*" ? " COMBINED" : view.by && ` BY ${labelText(view.by)}`;
   return `QUERY ${view.metric}${where && `{${where}}`} ${start} now ${view.show.toUpperCase()} EVERY ${everyOf(view)}${by}`;
 }
 

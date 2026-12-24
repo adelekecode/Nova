@@ -459,8 +459,7 @@ impl<'a> Round<'a> {
                     }
                     let (writes, owners) = self.prepare()?;
                     let points: Vec<_> = writes.iter().map(PreparedWrite::points).collect();
-                    let (results, _) =
-                        self.shared.store_writes(&mut log, writes, Origin::Rollup)?;
+                    let results = self.shared.store_writes(&mut log, writes, Origin::Rollup)?;
                     Some((results, owners, points))
                 }
             };

@@ -142,6 +142,21 @@ jobs:
       - run: cargo clippy --manifest-path nova-console/server/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo test --manifest-path nova-console/server/Cargo.toml --locked
 
+  pages:
+    name: Pages of the console
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: nova-console/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24.24.0
+      - run: npm ci
+      - run: npm run check
+      - run: node --test "src/**/*.test.mjs"
+
   macos:
     name: Test on macOS
     runs-on: macos-latest

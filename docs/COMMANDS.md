@@ -221,7 +221,32 @@ The values are ordinary series, which queries read like all others. Their metric
 they have the labels of the series they come from: `cpu:1m:max{host="web-01"}`. The timestamp is the start of the
 period. Only Nova writes them: `WRITE`, `DELETE`, and `RETENTION SET` for them are refused with `ROLLUP_OUTPUT`.
 
-A new rollup also covers the points that exist already. Until it has caught up, its values are hidden. Points wait
+**A query can use the name like a metric,** with any function that can be calculated from what is kept:
+
+```text
+QUERY cpu:1m{region="eu"} 1765800000000 1765886400000 AVG EVERY 3600000 BY host
+```
+
+`MIN` is the smallest minimum, `MAX` the largest maximum, `SUM` the sum of the sums, `COUNT` the sum of the counts,
+and `AVG` the sum of the sums divided by the sum of the counts. The answer is what the same query over the points would
+return, except for these:
+
+- A period counts if it starts in the range, and then as a whole. A query over the points can cut a period.
+- `EVERY` must be a multiple of the width, or the query is refused with `INVALID_BUCKET`. Without `EVERY`, all periods
+  in the range are one value.
+- Each stored sum was rounded once, so the last bits of a sum or an average can differ, by at most 3 × 2⁻⁵² times the
+  sum of the absolute values. A sum that passes about 1.8 × 10³⁰⁸ can be infinite in one answer and finite in the other.
+- The periods that the rollup doesn't have yet are calculated from the points, so nothing is missing or late. That
+  includes points that have expired, but are still kept because the rollup doesn't have them yet. A late
+  point that corrects an earlier period appears with the next round, within a period and a few minutes.
+- The values stay after their points have expired.
+- If a stored sum or count can't be read, an average leaves out the periods of both, and says what it lacks.
+
+Points, `FIRST`, `LAST`, `RATE`, and a function that the rollup doesn't keep are refused with `NOT_IN_ROLLUP`, which
+names what it keeps. The values of each function can also be read one by one, such as `cpu:1m:max`.
+
+A new rollup also covers the points that exist already. Until it has caught up, its values are hidden, and a query by
+its name calculates everything from the points. Points wait
 for every rollup that selects them before they are deleted, so a rollup that falls behind keeps them on disk for
 longer. With the same name, `ROLLUP SET` can only change the limit. `ROLLUP REMOVE` keeps the values: they become
 ordinary series, and rules of `RETENTION` with their limit are added for them.
@@ -618,6 +643,7 @@ identifier that a client can match on without parsing the human-readable message
 | `INVALID_RETENTION` | A limit isn't `forever` or a positive whole number with a unit |
 | `INVALID_RULE`, `RULE_LIMIT`, `UNKNOWN_RULE` | A retention rule uses an invalid label name, would be one too many, or doesn't exist |
 | `INVALID_ROLLUP`, `ROLLUP_NAME`, `ROLLUP_EXISTS`, `UNKNOWN_ROLLUP` | A [rollup](#rollups) can't be added or removed like this |
+| `NOT_IN_ROLLUP` | A query by the name of a [rollup](#rollups) asks for something that can't be calculated from what it keeps |
 | `ROLLUP_OUTPUT` | Only Nova writes the values of a [rollup](#rollups); nothing was changed |
 | `ROLLUP_FROZEN` | A deletion would split a period of a [rollup](#rollups) whose points are partly gone already |
 | `DELETION_LIMIT` | Too many deletions wait for their points to be removed, or points can't be moved to disk, for example because it is failing; nothing was deleted |
@@ -662,7 +688,7 @@ identifier that a client can match on without parsing the human-readable message
 | `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
-| `TOO_MANY_CONNECTIONS` | The server's active connection limit was reached |
+| `TOO_MANY_CONNECTIONS` | All [`max_connections`](OPERATIONS.md#configuration-file) are taken. nova-cli, Nova's Rust client and [HTTP](HTTP.md) show this code. The server itself sends `-ERR max number of clients reached` as the first line, whatever the protocol, and closes the connection. Nothing was carried out |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |

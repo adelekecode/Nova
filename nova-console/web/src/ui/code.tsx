@@ -2,7 +2,8 @@ import { Fragment, useId, useSyncExternalStore, type KeyboardEvent, type ReactNo
 import { requestSnippets, type Snippet } from "../lib/requests.ts";
 import { CopyButton } from "./basics.tsx";
 
-const NOVA = /("(?:[^"\\]|\\.)*")|(\b[A-Z]{2,}\b)|([A-Za-z_]\w*)(?=\s*(?:=~|!=|!~|=))|(-?\b\d[\w.]*\b|\bnow\b)/g;
+// A number inside a name isn't one: `cpu:1h` is a rollup.
+const NOVA = /("(?:[^"\\]|\\.)*")|(\b[A-Z]{2,}\b)|([A-Za-z_][\w.]*)(?=\s*(?:=~|!=|!~|=))|((?<![\w:.-])-?\d[\w.]*\b|\bnow\b)/g;
 const PROGRAM = /(#.*$|(?<!:)\/\/.*$)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`)|\b(import|from|const|await|async|for|of|in|while|print|curl|let|return|if)\b|(\b\d[\d_.]*\b)/gm;
 
 /** Colors what a pattern finds. The classes belong to its groups, in order. */

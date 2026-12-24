@@ -24,7 +24,7 @@ use anyhow::anyhow;
 use nova_engine::{EngineError, key_bytes};
 use nova_metrics::Entered;
 use nova_protocol::{
-    Command, Login, parse, parse_auth,
+    Command, Login, NO_PLACE, parse, parse_auth,
     resp::{self, MalformedRequest, Reply, Start, Version},
     timeseries::{CreateOptions, TimeSeriesCommand},
 };
@@ -221,11 +221,9 @@ impl Drop for Held {
     }
 }
 
-/// Refuses a connection because there are too many.
+/// Refuses a connection because there are too many, with the same line in every protocol.
 pub async fn reject(stream: &mut TcpStream) -> anyhow::Result<()> {
-    stream
-        .write_all(b"ERR TOO_MANY_CONNECTIONS maximum connection limit reached\n")
-        .await?;
+    stream.write_all(NO_PLACE.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
 }

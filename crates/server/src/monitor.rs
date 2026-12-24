@@ -235,7 +235,8 @@ impl Monitor {
             return Some((Problem::WriterStopped, WRITER_STOPPED));
         }
         let engine = self.engine();
-        let is_stopped = engine.is_some_and(|engine| !engine.status().is_background_running);
+        // Never the whole status, which waits for the memory: an orchestrator restarts a server whose check doesn't answer.
+        let is_stopped = engine.is_some_and(|engine| !engine.is_background_running());
         is_stopped.then_some((Problem::BackgroundStopped, BACKGROUND_STOPPED))
     }
 
@@ -363,6 +364,8 @@ impl Monitor {
         line("points", &status.points);
         line("segments_waiting", &status.sealed_segments);
         line("segments_on_disk", &status.disk_segments);
+        line("merges_waiting", &status.merges_waiting);
+        line("merge_waiting_bytes", &status.merge_waiting_bytes);
         line("segments_unusable", &status.unusable_segments);
         line("gaps", &status.gaps);
         line("points_missing", &status.missing_points);
@@ -1063,6 +1066,16 @@ fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition)
     );
     text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
     text.gauge(
+        "nova_merges_waiting",
+        "Merges of segments that would run one after the other if no new segments came.",
+        status.merges_waiting,
+    );
+    text.gauge(
+        "nova_merge_waiting_bytes",
+        "Bytes of the segments that those merges would read.",
+        status.merge_waiting_bytes,
+    );
+    text.gauge(
         "nova_unusable_segments",
         "Segments on disk that can't be read. Answers that need them say that they are incomplete.",
         status.unusable_segments,
@@ -1219,6 +1232,35 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("stopping"))
         );
+    }
+
+    /// An orchestrator restarts a server whose health check doesn't answer, so neither check waits for the memory, which
+    /// a write or a merge can hold.
+    #[test]
+    fn health_and_readiness_answer_while_the_memory_is_held() {
+        let directory = tempdir().unwrap();
+        let options = EngineOptions {
+            disk: DiskLimits::OFF,
+            ..EngineOptions::default()
+        };
+        let engine = Arc::new(Engine::open_with_options(directory.path(), options).unwrap());
+        let monitor = Monitor::default();
+        monitor.start(&engine, ServerLimits::default(), None, None);
+        let held = engine.hold_memory_for_writing();
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let answers = (
+                    monitor.health(),
+                    monitor.readiness(),
+                    monitor.primary_readiness(),
+                );
+                let _ = answer.send(answers);
+            });
+            let answers = answered.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            assert_eq!(answers, Ok((Ok(()), Ok(()), Ok(()))));
+        });
     }
 
     #[test]

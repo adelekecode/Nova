@@ -39,8 +39,8 @@ Asking again is always safe. So is writing again, if every point has a [`time`](
 | `INVALID_REQUEST` | 400 | The request isn't valid JSON, or a field is missing, unknown, or not what it should be |
 | `INVALID_REQUEST` | 413 | The request has more than {{limits.request_bytes}} of text |
 | `INVALID_REQUEST` | 415 | The header `Content-Type: application/json` is missing |
-| `INVALID_METRIC` | 400 | The name of a metric is empty, too long, or has other characters than letters, digits, and `_` `-` `.` `:` |
-| `INVALID_LABELS` | 400 | A label has a name or value that [isn't possible](write#what-a-point-has) |
+| `INVALID_METRIC` | 400 | The name of a metric is empty, or has other characters than letters, digits, and `_` `-` `.` `:` |
+| `INVALID_LABELS` | 400 | A label has a name or value that [isn't possible](write#what-a-point-has), there are too many labels, or the [names are too long](naming#how-long-names-can-be) |
 | `TIME_TOO_OLD` | 400 | The point would expire at once. Is its time in seconds? |
 | `TIME_IN_FUTURE` | 400 | The time is more than a day ahead |
 | `INVALID_RANGE` | 400 | `from` is after `to` |

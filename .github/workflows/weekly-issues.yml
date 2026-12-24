@@ -1,0 +1,76 @@
+# Opens an issue for each job of the weekly scheduled checks that fails or runs out of time, so that a failure is seen
+# without anyone looking at the runs. A job that fails again in a later week gets a comment on its open issue rather than
+# a new one. Manual starts open nothing, since whoever started them watches them.
+name: Issues for failed weekly checks
+
+on:
+  workflow_run:
+    workflows: [Scheduled checks]
+    types: [completed]
+
+# The token of the run, and nothing else: it reads the jobs of the run and their annotations, and writes issues.
+permissions:
+  actions: read
+  checks: read
+  issues: write
+
+jobs:
+  report:
+    # A run whose only problem is a job that ran out of time ends as cancelled.
+    if: >-
+      github.event.workflow_run.event == 'schedule'
+      && contains(fromJSON('["failure", "timed_out", "cancelled"]'), github.event.workflow_run.conclusion)
+    name: Open an issue for each failed job
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+    steps:
+      # A job that ran out of time ends as cancelled, like one that a person stopped. Only the annotation of its check
+      # run tells them apart, and it isn't copied, since it can name a person. Names of matrix jobs whose values are empty
+      # end in spaces, which are left out. Names only come from the workflow file, and are read from a file rather than
+      # put into the script.
+      - name: Find the jobs that failed or ran out of time
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '
+            .jobs[]
+            | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")
+            | [.id, .conclusion, (.name | gsub(" +"; " ") | sub(" $"; "")), .html_url]
+            | @tsv' > ended.tsv
+          : > failed.tsv
+          while IFS=$'\t' read -r id conclusion name url; do
+            if [ "$conclusion" = cancelled ]; then
+              # One count for each page of annotations, added up.
+              out_of_time=$(gh api --paginate "repos/$GH_REPO/check-runs/$id/annotations?per_page=100" \
+                --jq 'map(select(.message | startswith("The job has exceeded the maximum execution time"))) | length' |
+                awk '{ sum += $1 } END { print sum + 0 }')
+              [ "$out_of_time" -gt 0 ] || continue
+              how="ran out of time"
+            else
+              how="failed"
+            fi
+            printf '%s\t%s\t%s\n' "$name" "$how" "$url" >> failed.tsv
+          done < ended.tsv
+          cat failed.tsv
+      - name: Open or update an issue for each
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh issue list --state open --limit 500 --search 'in:title "Weekly check failed"' --json number,title > open.json
+          while IFS=$'\t' read -r name how url; do
+            title="Weekly check failed: $name"
+            number=$(jq -r --arg title "$title" 'map(select(.title == $title)) | first | .number // empty' open.json)
+            text="The job **$name** of the scheduled checks $how in [this run]($RUN_URL). [Its log]($url) says more."
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body "Again: $text"
+            else
+              gh issue create --title "$title" --body "$text
+
+          A later weekly run in which this job fails again adds a comment here. The issue stays open until someone closes it."
+            fi
+          done < failed.tsv

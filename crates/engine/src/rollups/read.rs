@@ -1,0 +1,178 @@
+//! Queries by the name of a rollup, such as `QUERY cpu:1m … AVG EVERY 3600000`.
+//!
+//! The periods that the rollup has are read from its values, and the later ones are calculated from the points, so
+//! that nothing is missing or late. All of it is read from one view.
+
+use std::sync::Arc;
+
+use nova_index::Patterns;
+use nova_query::{
+    Cancellation, Execution, Function, Limits, Query, QueryError, QueryResult, RollupRead,
+    SystemClock, TimeRange,
+};
+use nova_types::{Selector, SeriesKey};
+
+use super::{RollupFunctions, RollupRule, SERIES_PER_LOCK};
+use crate::{
+    Engine,
+    retention::Rules,
+    view::{Found, View, Visible, index_error},
+};
+
+/// The functions that a query can read, with those that a rollup keeps.
+const KEPT: [(Function, RollupFunctions); 4] = [
+    (Function::Min, RollupFunctions::MIN),
+    (Function::Max, RollupFunctions::MAX),
+    (Function::Sum, RollupFunctions::SUM),
+    (Function::Count, RollupFunctions::COUNT),
+];
+
+impl Engine {
+    /// Runs a query whose metric is the name of a rollup.
+    pub(crate) fn query_rollup(
+        &self,
+        rule: &RollupRule,
+        selector: &Selector,
+        query: &Query,
+        limits: &Limits,
+        cancellation: &Cancellation,
+    ) -> Result<QueryResult, QueryError> {
+        let width = rule.rollup.width_ms;
+        let kept = KEPT
+            .iter()
+            .filter(|(_, kept)| rule.rollup.functions.contains(*kept));
+        let kept: Vec<_> = kept.map(|(function, _)| *function).collect();
+        let needed = RollupRead::needs(&rule.rollup.name, width, &kept, query.operation())?;
+        let values = KEPT
+            .iter()
+            .filter(|(function, _)| needed.contains(function));
+        let values =
+            values.filter_map(|(function, kept)| Some((*function, rule.output(*kept)?.clone())));
+        let last_visible = rule.times.last_visible();
+        let read = RollupRead {
+            name: selector.metric.clone(),
+            width,
+            // Nothing can be seen before a new rollup has caught up.
+            boundary: if last_visible == i64::MIN {
+                i64::MIN
+            } else {
+                last_visible.saturating_add(1)
+            },
+            points: rule.rollup.selector.metric.clone(),
+            values: values.collect(),
+        };
+        // The values of each function are series of their own, and the points are one more.
+        let wider = Limits {
+            max_series: limits.max_series.saturating_mul(read.values.len() + 1),
+            ..*limits
+        };
+        let mut execution = Execution::new(&wider, &SystemClock, cancellation);
+        let (stored, calculated) = read.ranges(query.range());
+        let mut wanted = Vec::new();
+        if let Some(range) = stored {
+            for (_, metric) in &read.values {
+                let values = Selector {
+                    metric: metric.clone(),
+                    matchers: selector.matchers.clone(),
+                };
+                self.find_rollup_series(
+                    &values,
+                    range,
+                    limits.max_series,
+                    &mut wanted,
+                    &execution,
+                )?;
+            }
+        }
+        if let Some(range) = calculated {
+            let mut matchers = rule.rollup.selector.matchers.clone();
+            matchers.extend(selector.matchers.iter().cloned());
+            let points = Selector {
+                metric: read.points.clone(),
+                matchers,
+            };
+            self.find_rollup_series(&points, range, limits.max_series, &mut wanted, &execution)?;
+        }
+        let cutoffs = self.shared.visible();
+        let deletions = self.shared.deletions();
+        let rules = self.shared.rules.get();
+        let visible = wanted.iter().map(|(key, _)| {
+            let mut visible = Visible::new(key, &cutoffs, &deletions);
+            if key.metric == read.points {
+                visible.start = visible.start.min(kept_for(rule, &rules, key));
+            }
+            visible
+        });
+        let visible: Vec<_> = visible.collect();
+        let memory = self.shared.read_memory();
+        let found = wanted
+            .into_iter()
+            .zip(visible)
+            .filter_map(|((key, range), visible)| {
+                let id = memory.index.id(&key)?;
+                Some(Found {
+                    id,
+                    key: memory.index.shared_key(id)?,
+                    visible,
+                    range,
+                })
+            });
+        let found: Vec<_> = found.collect();
+        let view = View::capture(
+            &memory,
+            found.into_iter(),
+            usize::MAX,
+            &deletions,
+            &mut execution,
+        );
+        drop(memory);
+        let view = view?;
+        self.read_view(&view, |reader| {
+            execution.read_rollup(query, &read, limits.max_series, reader)
+        })
+    }
+
+    /// Adds the series that a selector selects, each with the timestamps to read.
+    fn find_rollup_series(
+        &self,
+        selector: &Selector,
+        range: TimeRange,
+        max_series: usize,
+        found: &mut Vec<(Arc<SeriesKey>, TimeRange)>,
+        execution: &Execution,
+    ) -> Result<(), QueryError> {
+        let patterns = Patterns::compile(selector).map_err(index_error)?;
+        let ids = self
+            .shared
+            .read_memory()
+            .index
+            .select_without_patterns(selector);
+        let mut count = 0;
+        for ids in ids.chunks(SERIES_PER_LOCK) {
+            execution.check()?;
+            let memory = self.shared.read_memory();
+            let keys = ids.iter().filter_map(|&id| memory.index.shared_key(id));
+            let keys: Vec<_> = keys.collect();
+            // Regular expressions can be slow, so they are compared without the lock.
+            drop(memory);
+            for key in keys.into_iter().filter(|key| patterns.matches(key)) {
+                count += 1;
+                if count > max_series {
+                    return Err(QueryError::SeriesLimit(max_series));
+                }
+                found.push((key, range));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns the first timestamp of the points that a rollup calculates values from, also if they have expired since:
+/// they are kept on disk until it has stored those values. So a period after the stored ones has all its points,
+/// as when the rollup calculates it.
+fn kept_for(rule: &RollupRule, rules: &Rules, key: &SeriesKey) -> i64 {
+    rule.first_whole_period(rules.of(key).cutoff(rule.created))
+}
+
+#[cfg(test)]
+mod tests;

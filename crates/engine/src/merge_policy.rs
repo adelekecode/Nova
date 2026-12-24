@@ -1,6 +1,10 @@
 //! Chooses which segments on disk to merge.
 
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+};
 
 /// How many segments are merged into one. More would mean that points are rewritten less often, but
 /// also that reads have more segments to look at.
@@ -38,6 +42,42 @@ pub fn next_merge(sizes: &[u64]) -> Option<Range<usize>> {
         start += last + 1;
     }
     next
+}
+
+/// Returns how many merges [`next_merge`] chooses one after the other if no new segments come, and how many bytes of
+/// segments they read. This is the work that waits: a number that keeps rising means that merges don't keep up.
+pub fn waiting(sizes: &[u64]) -> (usize, u64) {
+    let mut sizes = sizes.to_vec();
+    let (mut merges, mut bytes) = (0, 0);
+    // Every merge leaves fewer segments, so this ends.
+    while let Some(range) = next_merge(&sizes) {
+        let output: u64 = sizes[range.clone()].iter().sum();
+        merges += 1;
+        bytes += output;
+        sizes.splice(range, [output]);
+    }
+    (merges, bytes)
+}
+
+/// The merges that wait, as the thread that merges last counted them, for anyone to read without a lock.
+#[derive(Debug, Default)]
+pub struct WaitingMerges {
+    merges: AtomicUsize,
+    bytes: AtomicU64,
+}
+
+impl WaitingMerges {
+    /// Counts what waits among segments of these sizes, with [`FINISHED_BYTES`] for those that can't be merged now.
+    pub fn count(&self, sizes: &[u64]) {
+        let (merges, bytes) = waiting(sizes);
+        self.merges.store(merges, Relaxed);
+        self.bytes.store(bytes, Relaxed);
+    }
+
+    /// Returns how many merges wait, and the bytes they would read. The two can be from counts just after each other.
+    pub fn get(&self) -> (usize, u64) {
+        (self.merges.load(Relaxed), self.bytes.load(Relaxed))
+    }
 }
 
 /// Returns the positions of the segments to merge next when memory is short, or `None` if no merge would free
@@ -117,9 +157,21 @@ mod tests {
 
     use std::collections::BTreeSet;
 
-    use super::{Divided, FAN_OUT, FINISHED_BYTES, next_merge, next_relief};
+    use super::{Divided, FAN_OUT, FINISHED_BYTES, next_merge, next_relief, waiting};
 
     const MIB: u64 = 1024 * 1024;
+
+    /// Every merge that would run is counted with what it reads, also those that only become possible after others.
+    #[test]
+    fn waiting_merges_are_all_that_would_run() {
+        assert_eq!(waiting(&[]), (0, 0));
+        assert_eq!(waiting(&[MIB; FAN_OUT - 1]), (0, 0));
+        assert_eq!(waiting(&[MIB; FAN_OUT]), (1, 3 * MIB));
+        // Three merges into segments of 3 MiB, then one of those.
+        assert_eq!(waiting(&[MIB; 3 * FAN_OUT]), (4, 18 * MIB));
+        // Finished segments aren't merged again, and keep those on either side apart.
+        assert_eq!(waiting(&[MIB, MIB, FINISHED_BYTES, MIB, MIB]), (0, 0));
+    }
 
     #[test]
     fn no_merge_crosses_a_division() {

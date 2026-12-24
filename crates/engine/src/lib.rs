@@ -4,7 +4,6 @@ mod backup;
 mod checkpoint;
 mod commands;
 mod copies;
-mod counting;
 mod deletions;
 mod descriptions;
 #[cfg(test)]
@@ -75,7 +74,9 @@ use metrics::Failures;
 pub use metrics::{DamagedLog, EngineMetrics, EngineStatus};
 use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
-use nova_query::{Cancellation, Execution, Limits, Query, QueryError, QueryResult, SystemClock};
+use nova_query::{
+    Cancellation, Execution, Limits, Query, QueryError, QueryResult, Selection, SystemClock,
+};
 pub use nova_storage::{
     Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment,
     LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment,
@@ -1075,11 +1076,9 @@ impl Engine {
     /// Stores several independent writes, and makes them durable as [`Durability`] says. Only
     /// [`Durability::Always`] synchronizes each on its own.
     ///
-    /// Returns one result for each write, in order, with the number of series that it created. Large ones count
-    /// several times, see [`counted`](Self::counted), and those that
-    /// [`create_series`](Self::create_series) had created before don't count. A write that would exceed a limit on series or
-    /// memory is refused on its own, and the others go ahead. The accepted writes become visible in
-    /// order, and only after all of them are stored.
+    /// Returns one result for each write, in order, with the number of series that it created. A write that would
+    /// exceed a limit on series or memory is refused on its own, and the others go ahead. The accepted writes
+    /// become visible in order, and only after all of them are stored.
     ///
     /// A crash during the call can leave some of the writes stored, but each one is stored
     /// completely or not at all.
@@ -1219,7 +1218,7 @@ impl Engine {
         let writes = writes.filter_map(|(write, refused)| refused.is_none().then_some(write));
         let writes: Vec<_> = writes.collect();
         let mut log = shared.lock_log();
-        let (stored, new_keys) = shared.store_writes(&mut log, writes, Origin::Client)?;
+        let stored = shared.store_writes(&mut log, writes, Origin::Client)?;
         drop(log);
         let mut stored = stored.into_iter();
         let results = refused.into_iter().map(|refused| match refused {
@@ -1228,22 +1227,12 @@ impl Engine {
                 .next()
                 .expect("one result for each write that was stored"),
         });
-        let mut results: Vec<_> = results.collect();
-        // Those that were described have been counted already.
-        let mut new_keys = new_keys.into_iter();
-        for created in results.iter_mut().flatten() {
-            let keys = new_keys.by_ref().take(*created).flatten();
-            *created = keys
-                .filter(|key| shared.descriptions.get(key).is_none())
-                .map(|key| self.counted(&key))
-                .sum();
-        }
-        Ok(results)
+        Ok(results.collect())
     }
 }
 
-/// How many series each write created, or why it was refused, and which they are.
-type Stored = (Vec<Result<usize, EngineError>>, Vec<Option<Arc<SeriesKey>>>);
+/// How many series each write created, or why it was refused.
+type Stored = Vec<Result<usize, EngineError>>;
 
 /// Who writes points.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1329,21 +1318,18 @@ impl Shared {
         let frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
             .collect();
-        let mut new_keys = Vec::new();
         if let Some(mut memory) = memory {
             if let Some(full) = refused {
                 memory.warn_of_refusal(full);
             }
             memory.start_storing(accepted.iter().flatten().map(|(id, _)| *id));
-            let keys = created.iter().map(|id| memory.index.shared_key(*id));
-            new_keys.extend(keys);
         }
 
         let is_full = shared.store(log, &frames, accepted, created)?;
         if is_full {
             shared.replace_log(log);
         }
-        Ok((results, new_keys))
+        Ok(results)
     }
 }
 
@@ -1493,6 +1479,12 @@ impl Engine {
         limits: &Limits,
         cancellation: &Cancellation,
     ) -> Result<QueryResult, QueryError> {
+        if let Selection::Matching(selector) = query.selection() {
+            let rules = self.shared.rules.get();
+            if let Some(rule) = rules.rollups().named(&selector.metric) {
+                return self.query_rollup(rule, selector, query, limits, cancellation);
+            }
+        }
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let cutoffs = self.shared.visible();
         let deletions = self.shared.deletions();
@@ -1509,6 +1501,15 @@ impl Engine {
         query: &Query,
         execution: Execution,
     ) -> Result<QueryResult, QueryError> {
+        self.read_view(view, |reader| execution.run(query, reader))
+    }
+
+    /// Reads a view. Blocks that can't be read are left out and noted.
+    fn read_view<T>(
+        &self,
+        view: &View,
+        read: impl FnOnce(&view::Reader) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
         let metrics = &self.shared.metrics;
         let reader = view.reader(&metrics.blocks_read);
         let reader = reader.with_gaps(
@@ -1516,7 +1517,7 @@ impl Engine {
             &metrics.reads_repeated,
             self.shared.now().wall,
         );
-        let result = execution.run(query, &reader);
+        let result = read(&reader);
         self.shared.report_new_gaps();
         result
     }
@@ -1844,11 +1845,29 @@ impl Engine {
         self.shared.busy.waited()
     }
 
+    /// Returns whether all background threads run. This takes no lock, so it never waits for a write, a merge or the
+    /// disk.
+    #[must_use]
+    pub fn is_background_running(&self) -> bool {
+        let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
+        self.checkpointer.as_ref().is_some_and(is_running)
+            && self.syncer.as_ref().is_none_or(is_running)
+            && self.roller.as_ref().is_none_or(is_running)
+            && self.shared.disk.as_ref().is_none_or(DiskWatch::is_running)
+    }
+
+    /// Holds the memory for writing until the result is dropped, as a write or a merge can.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_memory_for_writing(&self) -> impl Drop + '_ {
+        self.shared.write_memory()
+    }
+
     /// Describes the engine's current state. This never waits for the disk.
     #[must_use]
     pub fn status(&self) -> EngineStatus {
         let failures = self.shared.lock_failures().clone();
-        let is_running = |thread: &JoinHandle<()>| !thread.is_finished();
         let (disk_status, disk_failure) = match &self.shared.disk {
             Some(disk) => disk.status(),
             None => (None, None),
@@ -1858,6 +1877,7 @@ impl Engine {
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         let deletions = memory.deletions();
+        let waiting_merges = self.shared.metrics.waiting_merges.get();
         EngineStatus {
             metrics: memory.index.metric_count(),
             series: memory.index.len(),
@@ -1867,6 +1887,8 @@ impl Engine {
             series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
+            merges_waiting: waiting_merges.0,
+            merge_waiting_bytes: waiting_merges.1,
             unusable_segments: memory.unusable_count(),
             gaps: gap_totals.0,
             missing_points: gap_totals.1,
@@ -1874,10 +1896,7 @@ impl Engine {
             waiting_deletions: deletions.len(),
             oldest_deletion: deletions.oldest_time(),
             unsynced_for: self.shared.unsynced_for(),
-            is_background_running: self.checkpointer.as_ref().is_some_and(is_running)
-                && self.syncer.as_ref().is_none_or(is_running)
-                && self.roller.as_ref().is_none_or(is_running)
-                && self.shared.disk.as_ref().is_none_or(DiskWatch::is_running),
+            is_background_running: self.is_background_running(),
             log_failure: failures.log,
             sync_failure: failures.sync,
             checkpoint_failure: failures.checkpoint,
@@ -1886,7 +1905,7 @@ impl Engine {
             disk: disk_status,
             disk_failure,
             is_waiting_for_room: failures.is_waiting_for_room,
-            damaged_logs: recovery::damaged_logs(&self.shared.directory),
+            damaged_logs: failures.damaged_logs,
         }
     }
 
@@ -2044,7 +2063,33 @@ impl Shared {
                 self.replace_log(&mut active);
             }
         }
+        // Also the notes about missing logs, which were written before. Notes are only ever written at the start.
+        if self.read_damaged_logs() {
+            // So that the background thread reads them again when someone deletes them.
+            self.signals.request();
+        }
         Ok(())
+    }
+
+    /// Reads the notes about damaged logs again, for the status, and returns whether there are any. If the directory
+    /// can't be read, the status keeps what it had.
+    fn read_damaged_logs(&self) -> bool {
+        match recovery::damaged_logs(&self.directory) {
+            Ok(logs) => {
+                let is_any = !logs.is_empty();
+                self.lock_failures().damaged_logs = logs;
+                is_any
+            }
+            Err(error) => {
+                warn!(%error, "failed to read the notes about damaged logs");
+                self.has_damaged_logs()
+            }
+        }
+    }
+
+    /// Returns whether the status shows notes about damaged logs.
+    fn has_damaged_logs(&self) -> bool {
+        !self.lock_failures().damaged_logs.is_empty()
     }
 
     /// Notes the logs that are missing, although later ones are there. Writes in them are lost.
