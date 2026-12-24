@@ -125,7 +125,7 @@ impl Server {
         let hub = prepared.map(|prepared| Hub::start(prepared, &engine));
         // Before the replica joins, which the task below begins.
         if let (Some(hub), Some(speaks)) = (&hub, speaks) {
-            *hub.versions.speaks.lock().unwrap() = Some(speaks);
+            *hub.test.speaks.lock().unwrap() = Some(speaks);
             hub.newest_record
                 .store(speaks.newest_record, Ordering::Relaxed);
         }
@@ -307,7 +307,7 @@ async fn a_newer_replica_follows_an_older_primary() {
     .await;
     assert_eq!(replica.points("cpu"), primary.points("cpu"));
     let hub = replica.hub.as_ref().unwrap();
-    assert_eq!(hub.versions.joined.load(Ordering::Relaxed), 1);
+    assert_eq!(hub.test.joined.load(Ordering::Relaxed), 1);
     assert_eq!(primary_failure(&replica), None);
     replica.stop().await;
     primary.stop().await;
@@ -333,7 +333,7 @@ async fn an_older_replica_follows_a_newer_primary_with_the_same_records() {
     .await;
     assert_eq!(replica.points("cpu"), primary.points("cpu"));
     let hub = replica.hub.as_ref().unwrap();
-    assert_eq!(hub.versions.joined.load(Ordering::Relaxed), 1);
+    assert_eq!(hub.test.joined.load(Ordering::Relaxed), 1);
     replica.stop().await;
     primary.stop().await;
 }
@@ -2672,12 +2672,17 @@ async fn replica_promote_goes_through_the_voters() {
     drop(hub);
     let asked = Instant::now();
     let answers = ask(replica.address, &["REPLICA PROMOTE"]).await;
-    assert_eq!(answers, ["OK"], "{:?} {answers:?}", asked.elapsed());
-    assert!(
-        asked.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        asked.elapsed()
-    );
+    let took = asked.elapsed();
+    let steps = handover_steps(&[&primary, &replica, &witness]);
+    let shown = show_steps(&steps, asked);
+    assert_eq!(answers, ["OK"], "{took:?} {answers:?}\n{shown}");
+    // A slow disk can make each step take long, so the steps say whether it waited for the lease, not the seconds.
+    if let Err(why) = stood_before_the_lease_ended(&steps, 0, 1, Duration::from_secs(4)) {
+        panic!("{why}, after {took:?}:\n{shown}");
+    }
+    if took > Duration::from_secs(2) {
+        eprintln!("the promotion took {took:?}:\n{shown}");
+    }
     assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
     assert_eq!(replica.timestamps("cpu"), [1, 2, 3]);
     wait_for_write(replica.address, "cpu", 4).await;
@@ -2706,6 +2711,126 @@ async fn replica_promote_goes_through_the_voters() {
     .await;
     let refused = ask(replica.address, &[&format!("REPLICA OF {}", addresses[0])]).await;
     assert!(refused[0].starts_with("ERR FAILOVER_ON "), "{refused:?}");
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// The steps of a handover that the servers noted, in the order of their times.
+fn handover_steps(servers: &[&Server]) -> Vec<(Instant, String)> {
+    let mut steps: Vec<(Instant, String)> = servers
+        .iter()
+        .flat_map(|server| {
+            let hub = server.hub.as_ref().unwrap();
+            hub.test.steps.lock().unwrap().clone()
+        })
+        .collect();
+    steps.sort_by_key(|(at, _)| *at);
+    steps
+}
+
+/// The steps, one to a line, with their times counted from `since`.
+fn show_steps(steps: &[(Instant, String)], since: Instant) -> String {
+    let mut text = String::new();
+    for (at, step) in steps {
+        let after = at.saturating_duration_since(since).as_secs_f64() * 1000.0;
+        let before = since.saturating_duration_since(*at).as_secs_f64() * 1000.0;
+        let _ = writeln!(text, "{:>9.1} ms  {step}", after - before);
+    }
+    text
+}
+
+/// Says whether the voter `new` asked for votes before the lease of the voter `old` could have ended: its first `ASK`
+/// after `old` gave up its lease, less than `lease` after the last round that `old` sent. Voters wait for a lease and
+/// an extra second after the last round that they heard, so a replica that waited for the lease asks later than that.
+fn stood_before_the_lease_ended(
+    steps: &[(Instant, String)],
+    old: usize,
+    new: usize,
+    lease: Duration,
+) -> Result<(), String> {
+    let first = |prefix: &str, from: Instant| {
+        steps
+            .iter()
+            .find(|(at, step)| *at >= from && step.starts_with(prefix))
+            .map(|(at, _)| *at)
+    };
+    let start = steps.first().map(|(at, _)| *at).ok_or("no steps")?;
+    let released = first(&format!("voter {old}: releases"), start)
+        .ok_or_else(|| format!("voter {old} never gave up its lease"))?;
+    let round = format!("voter {old}: sends round ");
+    let last_round = steps
+        .iter()
+        .filter(|(at, step)| *at <= released && step.starts_with(&round))
+        .map(|(at, _)| *at)
+        .next_back()
+        .ok_or_else(|| format!("voter {old} sent no round"))?;
+    let asked = first(&format!("voter {new}: sends Ask"), released)
+        .ok_or_else(|| format!("voter {new} never asked for votes"))?;
+    if asked >= last_round + lease {
+        return Err(format!(
+            "voter {new} asked for votes {:?} after the last round of voter {old}, when its lease could have ended",
+            asked - last_round
+        ));
+    }
+    Ok(())
+}
+
+/// A primary whose disk is slow takes long to note that it hands over. Its voter goes on meanwhile: it never waits for
+/// the state that is being written, so it doesn't stop sending rounds, and doesn't take the pause for a clock that
+/// jumped, after which it would vote for nobody for a lease. The replica stands as soon as the primary gives up its
+/// lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_disk_at_a_handover_doesnt_stop_the_old_primarys_voter() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_with_lease(super::FailoverMode::On, true, 4_000).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica hears from its primary", || {
+        hub.fit() == Fit::Fits
+    })
+    .await;
+    drop(hub);
+    // Longer than a voter may pause before it takes the pause for a clock that jumped.
+    let hub = primary.hub.as_ref().unwrap();
+    hub.test.save_delay_ms.store(2_500, Ordering::Relaxed);
+    let asked = Instant::now();
+    let answers = ask(replica.address, &["REPLICA PROMOTE"]).await;
+    let steps = handover_steps(&[&primary, &replica, &witness]);
+    let shown = show_steps(&steps, asked);
+    assert_eq!(answers, ["OK"], "{shown}");
+    if let Err(why) = stood_before_the_lease_ended(&steps, 0, 1, Duration::from_secs(4)) {
+        panic!("{why}:\n{shown}");
+    }
+    // The old primary's voter sent rounds every half second while its server noted the handover.
+    let begun = steps
+        .iter()
+        .find(|(_, step)| step.starts_with("primary: TAKEOVER"))
+        .map(|(at, _)| *at)
+        .unwrap();
+    let mut times: Vec<Instant> = steps
+        .iter()
+        .filter(|(at, step)| {
+            *at >= begun
+                && (step.starts_with("voter 0: sends round ")
+                    || step.starts_with("voter 0: releases"))
+        })
+        .map(|(at, _)| *at)
+        .collect();
+    times.insert(0, begun);
+    let longest = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap();
+    assert!(
+        longest < Duration::from_millis(1_500),
+        "the old primary's voter stopped for {longest:?}:\n{shown}"
+    );
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Primary);
     primary.stop().await;
     replica.stop().await;
     witness.stop().await;
