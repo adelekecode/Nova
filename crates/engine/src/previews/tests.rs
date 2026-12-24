@@ -199,8 +199,13 @@ fn files_count_with_the_blocks_that_have_nothing_else() {
     write(&engine, "cpu", [START + 11]);
     assert_eq!(preview(START + 11, START + 11).segments, 0);
     engine.delete_series(key("cpu"), START, START + 9).unwrap();
-    let rest = preview(i64::MIN, i64::MAX);
-    assert_eq!((rest.points, rest.bytes), (1, 0));
+    // A deletion begins a new log, so the background thread moves what is in memory to a file of its own.
+    wait_until("the last point on disk", || {
+        preview(START + 11, START + 11).segments == 1
+    });
+    let last = preview(START + 11, START + 11);
+    assert!(last.points == 1 && last.bytes > 0);
+    assert_eq!(preview(i64::MIN, i64::MAX), last);
 }
 
 #[test]

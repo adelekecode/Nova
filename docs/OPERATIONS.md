@@ -299,9 +299,10 @@ max_waiting_bytes = "16 MiB"
 - A refused login is counted in `/metrics`, and is in the [record](#who-did-what) with `LOGIN`. A
   lower limit, after the file was read again, closes no connection, and the counts go on.
 - `/status` has a line for each user with a limit, such as `user_dashboards: 12 connections of 50, 0 refused, 2048
-  bytes waiting of 16777216`, and `/metrics` has the same by `user`: `nova_user_connections`,
-  `nova_user_max_connections`, `nova_user_connections_refused_total`, `nova_user_waiting_bytes`, and
-  `nova_user_max_waiting_bytes`. Users without limits are left out, so that many users don't make them long.
+  bytes waiting of 16777216, 3 answers found no room, 0 given up`, and `/metrics` has the same by `user`:
+  `nova_user_connections`, `nova_user_max_connections`, `nova_user_connections_refused_total`,
+  `nova_user_waiting_bytes`, `nova_user_max_waiting_bytes`, `nova_user_answers_without_room_total`, and
+  `nova_user_answers_refused_total`. Users without limits are left out, so that many users don't make them long.
 - With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
 
 **Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
@@ -445,6 +446,25 @@ A full disk doesn't change the first two, because reads still work. To find out 
 or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
 machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric, and
 [deploy/grafana](../deploy/grafana/README.md#alerts) has these alerts as rules for Prometheus.
+
+### Clients held up by a limit
+
+All clients share two limits: how many connections can be open, and how much memory answers may take that clients
+haven't read. If a client can't connect or waits for its answers, these metrics tell whether one of the limits is the
+reason. Those that count only grow, so look at how fast they do:
+
+| Metric | What it tells if it is high or grows |
+| --- | --- |
+| `nova_connections` of `nova_max_connections` | How close clients are to the limit. It is lower than `max_connections` if the system allows [fewer open files](#open-files) |
+| `nova_connections_refused_total` | Clients can't connect, because every connection is in use. Raise `max_connections`, or let programs share connections |
+| `nova_connections_evicted_total` with `limit="max_connections"` | There are as many connections as there may be, and new ones only fit because others were idle for `client_idle_timeout_ms` |
+| `nova_connections_evicted_total` with `limit="before_login"` | Many connections don't log in: a program without a password, or somebody who tries to take all places |
+| `nova_waiting_bytes` of `nova_max_waiting_bytes` | How much clients still have to read. The limit is [a sixteenth of the memory](#queries-at-once), at most 128 MiB, and less while memory is short |
+| `nova_answers_without_room_total` | Answers wait for other clients, so queries take longer. Clients read too slowly, or ask for too much at once |
+| `nova_answers_refused_total` | Answers waited for as long as `client_idle_timeout_ms`, or less while memory is short, and were given up: the query got `MEMORY_LIMIT`, or the connection was closed |
+
+`/status` has the same in the lines `connections`, `connections_over_limit`, and `answers_waiting`. For
+[users](#users) with limits of their own, there is the same by `user`.
 
 ### Replicas and load balancers
 
