@@ -46,3 +46,38 @@ pub fn left_of(note: &Gap, cutoffs: Option<&Cutoffs>, deletions: &Deletions) -> 
         _ => Left::Deleted,
     }
 }
+
+impl crate::Shared {
+    /// Stores what is left of the notes about segments that this database never got, and returns those that ended, with
+    /// why. Nothing changes if none did.
+    pub(crate) fn end_notes(
+        &self,
+        cutoffs: Option<&Cutoffs>,
+        deletions: &Deletions,
+    ) -> Result<Vec<(Gap, &'static str)>, crate::EngineError> {
+        let notes = self.gaps.wide();
+        let (mut left, mut ended) = (Vec::with_capacity(notes.len()), Vec::new());
+        for note in &notes {
+            match left_of(note, cutoffs, deletions) {
+                Left::Some(note) => left.push(note),
+                Left::Expired => ended.push((note.clone(), "expired")),
+                Left::Deleted => ended.push((note.clone(), "deleted")),
+            }
+        }
+        if left == notes {
+            return Ok(ended);
+        }
+        let generation = self.gaps.next_generation();
+        let stored = self.gaps.notes_with(&left);
+        self.with_reserve(|| {
+            Ok(nova_storage::store_gaps(
+                &self.directory,
+                generation,
+                &stored,
+            )?)
+        })?;
+        self.gaps.set_wide(left.clone());
+        self.write_memory().set_left_out(left);
+        Ok(ended)
+    }
+}

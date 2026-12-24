@@ -115,6 +115,8 @@ pub(super) fn plan(
             }
             break;
         };
+        // A log that doesn't fit adds nothing to the moment that a refusal names.
+        let before = stopped.clone();
         let (mut read, end) =
             read_log(&path, number, options.until, &mut stopped, &mut is_stopped)?;
         // The first frame says where the log begins, and it must be where the logs before it end.
@@ -123,14 +125,14 @@ pub(super) fn plan(
             return refuse(format!(
                 "{} belongs to another history than the backup. {}",
                 path.display(),
-                last_moment(&stopped, backup_ms)
+                last_moment(&before, backup_ms)
             ));
         };
         if at.position != expected {
             return refuse(format!(
                 "{} doesn't begin where the logs before it end: changes are missing. {}",
                 path.display(),
-                last_moment(&stopped, backup_ms)
+                last_moment(&before, backup_ms)
             ));
         }
         expected = start.position + stopped.changes;
@@ -305,13 +307,19 @@ fn refuse<T>(text: String) -> Result<T, EngineError> {
     Err(refusal(text))
 }
 
-/// How many bytes of changes are carried out at a time.
-const BATCH_BYTES: usize = 4 << 20;
+/// How many bytes of changes are carried out at a time. Tests carry out one at a time.
+const BATCH_BYTES: usize = if cfg!(test) { 1 } else { 4 << 20 };
 
 /// Carries out the changes of the logs in the database that a restore has written, in order, as a replica carries out
 /// those of its primary. So deletions and other commands take effect as they did, which a start, that only replays
 /// writes, wouldn't do.
-pub(super) fn apply(directory: &Path, parts: &[Part], disk: DiskLimits) -> Result<(), EngineError> {
+/// `applied` runs after each batch, and stops the rest if it fails.
+pub(super) fn apply(
+    directory: &Path,
+    parts: &[Part],
+    disk: DiskLimits,
+    applied: impl Fn() -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
     let options = EngineOptions {
         disk,
         ..EngineOptions::default()
@@ -331,9 +339,9 @@ pub(super) fn apply(directory: &Path, parts: &[Part], disk: DiskLimits) -> Resul
                 return true;
             }
             bytes = 0;
-            let applied = engine.apply_changes(&payloads);
+            let result = engine.apply_changes(&payloads).and_then(|_| applied());
             payloads.clear();
-            failed = applied.err();
+            failed = result.err();
             failed.is_none()
         })
         .map_err(|error| refusal(format!("{} can't be read: {error}", part.path.display())))?;
@@ -342,6 +350,14 @@ pub(super) fn apply(directory: &Path, parts: &[Part], disk: DiskLimits) -> Resul
         }
     }
     engine.apply_changes(&payloads)?;
+    applied()?;
+    // A deletion in the logs can end a note about points that the backup lacked, as it would have in the old
+    // database. The new one starts without that note, and no query in between mentions points that were deleted.
+    let deletions = engine.shared.deletions();
+    if engine.shared.gaps.has_wide() && !deletions.is_empty() {
+        let _unchanged = engine.shared.rules.hold();
+        engine.shared.end_notes(None, &deletions)?;
+    }
     Ok(())
 }
 
@@ -429,6 +445,21 @@ mod tests {
             // A history of its own: the server starts a new stream for it.
             for file in ["POSITION", "REPLICATION"] {
                 assert!(!restored.join(file).exists(), "{name}: {file}");
+            }
+            // TIMES knows every live segment. At the end, the deletion left none.
+            let segments = crate::list_segments(&restored).unwrap();
+            assert_eq!(segments.is_empty(), until == Until::End, "{name}");
+            for segment in segments {
+                let number = segment
+                    .segment
+                    .as_ref()
+                    .ok()
+                    .and_then(|segment| nova_storage::segment_number(segment));
+                let number = number.unwrap();
+                assert!(
+                    nova_storage::backup_times(&restored, number).is_some(),
+                    "{name}: {number}"
+                );
             }
         }
         // The backup alone.
@@ -537,5 +568,118 @@ mod tests {
 
     fn options_of_other() -> EngineOptions {
         engine_options(9)
+    }
+
+    /// A restore with logs that stops at any step, also between batches of changes, leaves a directory that nothing
+    /// opens, and neither a second restore into it. Once it is deleted, the restore can start again and is complete.
+    #[test]
+    fn a_restore_with_logs_that_stops_at_any_step_is_never_opened() {
+        let (old, backups, places) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        old_database(old.path(), backups.path());
+        let backup = backups.path().join("a");
+        let logs = RestoreLogs {
+            directory: old.path().to_owned(),
+            until: Until::End,
+        };
+        let restored = places.path().join("restored");
+        let (steps, changes) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let attempt = |last: usize| {
+            steps.set(0);
+            let now = system_time();
+            super::super::restore_at(
+                now,
+                &backup,
+                &restored,
+                RestoreOptions::default(),
+                Some(&logs),
+                |step| {
+                    steps.set(steps.get() + 1);
+                    if step == super::super::Step::Changes {
+                        changes.set(changes.get() + 1);
+                    }
+                    if steps.get() > last {
+                        return Err(std::io::Error::other("planned"));
+                    }
+                    Ok(())
+                },
+            )
+        };
+        attempt(usize::MAX).unwrap();
+        let (all, expected) = (steps.get(), timestamps(&restored));
+        assert!(changes.get() > 2, "the changes come in several batches");
+        std::fs::remove_dir_all(&restored).unwrap();
+        for last in 0..all {
+            assert_eq!(attempt(last).unwrap_err().code(), "IO", "{last}");
+            assert!(restored.join("RESTORING").exists(), "{last}");
+            let error = Engine::open(&restored).err().unwrap();
+            assert_eq!(error.code(), "UNFINISHED_RESTORE", "{last}");
+            assert_eq!(
+                attempt(usize::MAX).unwrap_err().code(),
+                "UNFINISHED_RESTORE"
+            );
+            std::fs::remove_dir_all(&restored).unwrap();
+        }
+        attempt(usize::MAX).unwrap();
+        assert_eq!(timestamps(&restored), expected);
+    }
+
+    /// A deletion in the logs ends a note about points that the backup lacked, as it did in the old database, and one
+    /// that a restore stops before doesn't.
+    #[test]
+    fn a_deletion_in_the_logs_ends_a_note_as_it_did_before() {
+        let (old, backups, places) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        let series = r#"mem{host="a"}"#;
+        let note = |series: Option<&str>| nova_storage::Gap {
+            segment: 1_000_000,
+            block: None,
+            fault: nova_storage::GapFault::Unusable,
+            series: series.map(|series| series.parse().unwrap()),
+            start: 100,
+            end: 200,
+            points: 7,
+            noticed_ms: 0,
+            summary: None,
+        };
+        drop(Engine::open_with_options(old.path(), engine_options(7)).unwrap());
+        nova_storage::store_gaps(old.path(), 1, &[note(Some(series)), note(None)]).unwrap();
+        let engine = Engine::open_with_options(old.path(), engine_options(7)).unwrap();
+        write(&engine, 1..=3);
+        let backup = engine.back_up(backups.path(), Some("a")).unwrap().path;
+        thread::sleep(Duration::from_millis(20));
+        let moment = system_time();
+        thread::sleep(Duration::from_millis(20));
+        engine
+            .delete_series(series.parse().unwrap(), 0, 500)
+            .unwrap();
+        write(&engine, 4..=4);
+        drop(engine);
+
+        let stored = |directory: &Path| {
+            let (_, notes) = nova_storage::load_gaps(directory).unwrap();
+            let series = notes
+                .into_iter()
+                .map(|note| note.series.map(|series| series.to_string()));
+            series.collect::<Vec<_>>()
+        };
+        assert_eq!(stored(&backup), [Some(series.to_owned()), None]);
+        for (name, until, expected) in [
+            (
+                "moment",
+                Until::Time(moment),
+                &[Some(series.to_owned()), None][..],
+            ),
+            ("end", Until::End, &[None]),
+        ] {
+            let restored = places.path().join(name);
+            let logs = RestoreLogs {
+                directory: old.path().to_owned(),
+                until,
+            };
+            restore_with_logs(&backup, &restored, RestoreOptions::default(), &logs).unwrap();
+            assert_eq!(stored(&restored), expected, "{name}");
+            // And it stays so.
+            drop(Engine::open(&restored).unwrap());
+            assert_eq!(stored(&restored), expected, "{name}");
+        }
     }
 }

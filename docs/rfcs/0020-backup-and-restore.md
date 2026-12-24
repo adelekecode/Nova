@@ -564,6 +564,14 @@ primary. Deletions, limits, rollups and created series are commands in the logs,
 with the limits of that moment. Copying the logs for the first start to replay wouldn't do: a start only replays
 writes, since the commands before the last one are in the files already.
 
+Notes about points that the backup lacked end as they would have in the old database: a deletion in the logs that
+covers all the time of a note's series ends it, before the restore finishes, so no query of the new database mentions
+points that were deleted. A note that doesn't name its series stays, as everywhere. `TIMES` is written by the new
+database for its own segments, also those that the changes made.
+
+A restore with logs that stops at any step, also in the middle of the changes, leaves the marker `RESTORING`, and nothing
+opens the directory. Deleting it and starting again gives the complete restore.
+
 - **Without `--until`, it goes to the end:** the backup and every log there is, to the last intact write. This is the
   most common need after an accident, and the last second before it has no later mark.
 - **With `--until`, it stops in front of the first mark that is later than the moment.** It never cuts a write or a

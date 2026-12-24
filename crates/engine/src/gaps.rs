@@ -6,7 +6,7 @@
 //! are checked again after each start and once a day, and a block that can be read again is back.
 //!
 //! Other notes are about whole segments that this database never got, because the backup or copy that it came from
-//! lacked them. They end once nobody could see the points anymore if they were there: see [`left_of`].
+//! lacked them. They end once nobody could see the points anymore if they were there.
 
 use std::{
     path::Path,
@@ -30,7 +30,6 @@ use crate::EngineError;
 mod end;
 mod fit;
 
-pub use end::{Left, left_of};
 pub use fit::{MAX_WIDE, fit};
 
 /// When the background thread reads a block that may be lost again, after it was found and after the last attempt.

@@ -156,6 +156,8 @@ enum Step {
     Segment,
     /// Everything but the manifest is there.
     Files,
+    /// Some changes from the logs after the backup were carried out, or all. The manifest is there.
+    Changes,
     /// Only the marker has to go.
     Manifest,
 }
@@ -286,7 +288,7 @@ fn restore_at(
     if let Some((stopped, parts)) = planned {
         // The marker stays until every change is there.
         drop(lock);
-        until::apply(directory, &parts, options.disk)?;
+        until::apply(directory, &parts, options.disk, || reach(Step::Changes))?;
         report.logs = Some(stopped);
     }
     reach(Step::Manifest)?;
@@ -764,5 +766,7 @@ impl<'a> Restore<'a> {
 #[cfg(test)]
 mod tests;
 mod until;
+#[cfg(test)]
+mod until_model;
 
 pub use until::{RestoreLogs, Stopped, Until};
