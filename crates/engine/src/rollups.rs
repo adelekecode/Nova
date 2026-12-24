@@ -471,6 +471,21 @@ impl Rollups {
         named.or_else(|| self.by_destination.get(key))
     }
 
+    /// Returns the metrics of the points that the values in a metric are calculated from: those of the rollup that it
+    /// names or whose values it has, and those of the sources of rollups into its series.
+    pub fn sources_of<'a>(
+        &'a self,
+        metric: &'a MetricName,
+    ) -> impl Iterator<Item = &'a MetricName> {
+        let named = self.with_output(metric);
+        let named = named.map(|rule| &rule.matcher.selector().metric);
+        let into_series = self.by_destination.iter();
+        let into_series = into_series.filter(move |(destination, _)| destination.metric == *metric);
+        let into_series =
+            into_series.filter_map(|(_, rule)| rule.source().map(|source| &source.metric));
+        named.into_iter().chain(into_series)
+    }
+
     /// Returns a rollup with values in a series that a selector can select.
     pub fn output_selected(&self, selector: &Selector) -> Option<&Arc<RollupRule>> {
         if let Some(rule) = self.with_output(&selector.metric) {

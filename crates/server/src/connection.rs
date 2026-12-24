@@ -48,7 +48,10 @@ use crate::{
     replication, rollups,
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    users::{Right, Rights, changes_data, right_for, right_needed},
+    users::{
+        Right, Rights, changes_data, check_metrics, metric_not_allowed, metrics_read, right_for,
+        right_needed,
+    },
     writer::{Collected, Collector, CommitError, Parts},
 };
 
@@ -778,8 +781,10 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         };
         // Nobody has looked at the data yet, so the answer says nothing about what there is.
         let right = right_for(&request);
-        if let Some(right) = right.filter(|right| !self.rights.has(*right)) {
-            let refusal = right_needed(right);
+        let refusal = right
+            .filter(|right| !self.rights.has(*right))
+            .map(right_needed);
+        if let Some(refusal) = refusal.or_else(|| self.refuse_metrics(&request)) {
             // Somebody who hasn't logged in gets this for everything.
             if self.known.is_some() {
                 let audit = &self.services.monitor.audit;
@@ -824,6 +829,23 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             redis::Request::TimeSeries(command) => self.execute_redis(command, changes).await,
         }
         Ok(false)
+    }
+
+    /// Refuses a request of a user that may only use some metrics, if it names others or is about all of them. The
+    /// limit is the one that the users file has now.
+    fn refuse_metrics(&self, request: &redis::Request) -> Option<Refusal> {
+        let view = self.seat.as_ref()?.account().metrics()?;
+        if let Err(refusal) = check_metrics(request, &view) {
+            return Some(refusal);
+        }
+        // Values that are calculated from others' points are none of the user's, as if they weren't there.
+        let engine = &self.services.engine;
+        let mut read = metrics_read(request).into_iter();
+        let hidden = read.find(|metric| {
+            let sources = engine.sources_of(metric);
+            sources.iter().any(|source| !view.allows(source.as_str()))
+        });
+        hidden.map(|metric| metric_not_allowed(metric.as_str()))
     }
 
     /// Refuses a request that would change data on a server that may not change it, such as a replica.

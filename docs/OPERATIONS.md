@@ -303,6 +303,34 @@ max_waiting_bytes = "16 MiB"
   `nova_user_max_waiting_bytes`. Users without limits are left out, so that many users don't make them long.
 - With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
 
+**Users for some metrics only.** A user with `metrics` may only use the metrics whose names are in it, where `*`
+stands for any text, also none. Several teams or customers can then share one server:
+
+```toml
+[users.team_a]
+rights = ["read", "write"]
+password_sha256 = ["9d2e..."]
+metrics = ["team_a_*", "shared_uptime"]
+```
+
+- A command that names another metric is refused with `NOPERM`, which names only the metric that was sent: `your user
+  may not use the metric cpu`. The answer is the same whether that metric exists, so it tells nothing about it. This
+  holds for every protocol: `WRITE`, `BATCH`, `RANGE`, `QUERY`, `MEMORY <selector>`, `TS.ADD`, `TS.MADD`, `TS.CREATE`,
+  `TS.GET`, `TS.RANGE`, `/v1/write`, and `/v1/query`. A batch with one such metric is refused whole.
+- The values of a rollup are made of the points of the metric that it selects. If that is a metric that the user may
+  not use, its name and its values are refused in the same way, also if the name of the rollup is one that it may use.
+- Commands about all series, which can't yet leave out the others, are refused with `NOPERM`: `INFO`, `LIST`, `TOP`,
+  `MEMORY` without a selector, `EXPLAIN QUERY`, `RETENTION`, `ROLLUP`, `TS.INFO`, `TS.MGET`, `TS.MRANGE`, PromQL,
+  Prometheus remote write, `/metrics`, and `/status`.
+- Such a user can't have the right `admin` or `replicate`, which are about every series. A users file in which one has
+  is refused, with the line.
+- A refusal is in the [record](#who-did-what), with the user and the command. The limit is the one that the file has
+  at the time of each request: after the file was read again, the next request of a connection that is there already
+  has the new one.
+- Redis limits keys in the same way, with patterns such as `~team_a:*` in its users' rules, but finds series by labels
+  across all keys, so that `TS.MGET` and `TS.MRANGE` show others' series there. Nova refuses those until they can show
+  only the user's own.
+
 **Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
 trust, or [encrypt the connections](#encryption).
 

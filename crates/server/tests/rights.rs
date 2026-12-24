@@ -462,3 +462,103 @@ async fn a_user_with_as_many_connections_as_it_may_cant_log_in_more() {
     );
     assert_eq!(third.ask(&login).await, "OK");
 }
+
+/// Gives each metric of a command a name that begins with a text.
+fn with_prefix(command: &str, prefix: &str) -> String {
+    let words = command.split(' ').map(|word| match word {
+        "cpu" | "mem" | "disk" | "cpu:1h" => format!("{prefix}{word}"),
+        _ => word.to_owned(),
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// A user with `metrics` sends every command with a metric of its own and with one of somebody else. What names another
+/// metric is refused with a text that names only what was sent, and what is about all series is refused until it can
+/// leave out the others. Nothing else changes.
+#[tokio::test]
+async fn a_user_with_metrics_only_reaches_those() {
+    // What such a user may send now. Everything else is refused.
+    const ALLOWED: [&str; 17] = [
+        "PING",
+        "RANGE",
+        "QUERY",
+        "MEMORY cpu",
+        "WRITE",
+        "BATCH",
+        "ECHO",
+        "SELECT",
+        "CLIENT",
+        "COMMAND",
+        "TS.GET",
+        "TS.RANGE",
+        "TS.ADD",
+        "TS.MADD",
+        "TS.CREATE",
+        "AUTH",
+        "HELLO",
+    ];
+    let team: &[(&str, &[Right])] = &[("team", &[Right::Read, Right::Write])];
+    let known = with_limited_users(Users::new(None), team, "metrics = [\"team_*\"]\n");
+    let known = with_users(known, &[("admin", &ALL)]);
+    let server = Server::start_with(&known).await;
+    let mut admin = server.log_in("admin").await;
+    for command in ["WRITE other_cpu 1 2", "WRITE team_cpu 1 2"] {
+        assert!(admin.ask(command).await.starts_with("OK"), "{command}");
+    }
+    let is_allowed = |command: &str| {
+        let fits =
+            |allowed: &&str| command == *allowed || command.starts_with(&format!("{allowed} "));
+        ALLOWED.iter().any(fits)
+    };
+    let commands = COMMANDS.iter().map(|(command, _)| (*command, false));
+    let commands = commands.chain(REDIS_COMMANDS.iter().map(|(command, _)| (*command, true)));
+    for (command, is_redis) in commands {
+        for prefix in ["team_", "other_"] {
+            let sent = with_prefix(command, prefix);
+            let answer = if is_redis {
+                let mut client = server.connect().await;
+                let login = resp(&format!("AUTH team {}", password_of("team")));
+                client.send(&(login + &resp(&sent))).await;
+                assert_eq!(client.line().await, "+OK");
+                client.line().await
+            } else {
+                server.log_in("team").await.ask(&sent).await
+            };
+            let names_metric = sent != command;
+            let expected_allowed = is_allowed(command) && (prefix == "team_" || !names_metric);
+            if expected_allowed {
+                assert!(!answer.contains("NOPERM"), "{sent}: {answer}");
+            } else {
+                assert!(answer.contains("NOPERM"), "{sent}: {answer}");
+            }
+            if prefix == "other_" && names_metric && is_allowed(command) {
+                let metric = sent
+                    .split(' ')
+                    .find(|word| word.starts_with("other_"))
+                    .unwrap();
+                let expected = format!("NOPERM your user may not use the metric {metric}");
+                assert!(answer.ends_with(&expected), "{sent}: {answer}");
+            }
+            assert!(
+                prefix == "other_" || !answer.contains("other_"),
+                "{sent}: {answer}"
+            );
+        }
+    }
+
+    // A rollup with a name that the user may use, whose values are made of another's points, is refused as that
+    // metric would be.
+    let rollup = "ROLLUP SET other_cpu EVERY 1h AS team_sneaky";
+    let answer = admin.ask(rollup).await;
+    assert!(!answer.starts_with("ERR"), "{answer}");
+    let mut client = server.log_in("team").await;
+    assert_eq!(
+        client.ask("QUERY team_sneaky 0 9").await,
+        "ERR NOPERM your user may not use the metric team_sneaky"
+    );
+    let answer = client.ask("QUERY team_cpu 0 9").await;
+    assert!(answer.starts_with("SERIES"), "{answer}");
+    // The refusals are on record.
+    let audit = admin.ask("AUDIT").await;
+    assert!(audit.contains("NOPERM"), "{audit}");
+}

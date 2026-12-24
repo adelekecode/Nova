@@ -1103,3 +1103,71 @@ async fn errors_below_prometheus_look_like_its_own() {
     let answer = client.get(&format!("{query}?query=1"), &headers).await;
     assert_eq!(prometheus_error(&answer).0, 403);
 }
+
+/// A user with `metrics` writes and reads only those, and is refused what is about all series.
+#[tokio::test]
+async fn a_user_with_metrics_only_reaches_those() {
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    let entry = |name: &str, rights: &[Right]| {
+        let password = Password::new(format!("the-password-of-{name}")).unwrap();
+        describe_user(name, rights, &password).unwrap()
+    };
+    let text = entry("team", &[Right::Read, Right::Write])
+        + "metrics = [\"team_*\"]\n"
+        + &entry("admin", &[Right::Read, Right::Write, Right::Admin]);
+    std::fs::write(&file, text).unwrap();
+    let settings = Settings {
+        users: Some(Users::default().with_file(&file).unwrap()),
+        ..Settings::default()
+    };
+    let server = Server::start_with(settings).await;
+    let login = |name: &str| {
+        let pair = format!("{name}:the-password-of-{name}");
+        format!("Authorization: Basic {}\r\n", base64(&pair))
+    };
+    let (team, admin) = (login("team"), login("admin"));
+    let mut client = server.connect().await;
+    let written = client
+        .post("/v1/write", &admin, "other_cpu 1 2\nteam_cpu 1 2\n")
+        .await;
+    assert_eq!(written.status, 200, "{written:?}");
+
+    // A batch with another's metric is refused whole, with only the name that was sent.
+    let answer = client
+        .post("/v1/write", &team, "team_cpu 3 4\nother_cpu 3 4\n")
+        .await;
+    assert_eq!(answer.code(), "NOPERM", "{answer:?}");
+    assert!(
+        answer
+            .body
+            .contains("your user may not use the metric other_cpu"),
+        "{answer:?}"
+    );
+    let answer = client.post("/v1/write", &team, "team_cpu 5 6\n").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let answer = client.post("/v1/query", &team, "team_cpu 0 9").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert!(
+        answer.body.contains("team_cpu") && !answer.body.contains('3'),
+        "{answer:?}"
+    );
+    for query in ["other_cpu 0 9", "missing 0 9"] {
+        let answer = client.post("/v1/query", &team, query).await;
+        assert_eq!(answer.code(), "NOPERM", "{answer:?}");
+    }
+
+    // What is about all series is refused, until it can leave out the others.
+    let answer = client
+        .get("/prometheus/api/v1/query?query=team_cpu", &team)
+        .await;
+    assert!(answer.status >= 400, "{answer:?}");
+    assert!(
+        answer.body.contains("your user may only use some metrics"),
+        "{answer:?}"
+    );
+    let answer = client
+        .get("/prometheus/api/v1/query?query=team_cpu", &admin)
+        .await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+}
