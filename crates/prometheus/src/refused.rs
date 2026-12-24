@@ -2,9 +2,7 @@
 
 use std::fmt::{self, Write as _};
 
-use nova_types::{
-    MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_METRIC_NAME_BYTES, MetricName,
-};
+use nova_types::{MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, MetricName};
 
 /// How many characters of a name an error shows.
 const SHOWN_CHARACTERS: usize = 100;
@@ -79,14 +77,12 @@ impl fmt::Display for Reason {
             Self::TooLong => {
                 return write!(
                     formatter,
-                    "a name of a metric with more than {MAX_METRIC_NAME_BYTES} bytes, a name of a label with more than \
-                     {MAX_LABEL_NAME_BYTES}, or a value of one with more than {MAX_LABEL_VALUE_BYTES}"
+                    "more than {MAX_WRITTEN_SERIES_BYTES} bytes of names and labels together, where each label counts \
+                     two more"
                 );
             }
-            Self::LabelName => {
-                "a name of a label with other characters than letters, digits, and underscores"
-            }
-            Self::LabelValue => "a value of a label with control characters, such as a line break",
+            Self::LabelName => "a label with an empty name",
+            Self::LabelValue => "a label with an empty value",
             Self::MetricName => {
                 "a metric without a name, or with one that has other characters than letters, digits, and _ . - :"
             }

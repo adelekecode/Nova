@@ -618,11 +618,13 @@ impl PackedWrite {
     }
 }
 
-/// Replaying a log doesn't check this, since a database can have such series already.
+/// Replaying a log doesn't check this, since a database can have such series already, and rollups write longer names
+/// than clients may.
 fn check_writable(series: &SeriesKey) -> Result<(), EngineError> {
     series
         .labels
         .check_writable()
+        .and_then(|()| series.check_written())
         .map_err(EngineError::InvalidLabels)
 }
 

@@ -19,7 +19,7 @@ use std::{
 
 use nova_storage::{DescriptionFile, StorageError, StoredDescription, read_descriptions};
 use nova_types::{
-    Counted, InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
+    Counted, InvalidLabels, LabelFilter, MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, STORED_LABEL_BYTES,
     MatchKind, MetricName, NameKind, RESERVED_LABEL, Retention, Selector, SeriesKey,
 };
 use tracing::warn;
@@ -36,28 +36,36 @@ pub struct Description {
 }
 
 impl Description {
+    /// Its labels have the same limit as those of a series that a client writes, counted on their own. Counting them
+    /// with the series would refuse descriptions that were possible before that limit.
     fn validate(&self, series: &SeriesKey) -> Result<(), InvalidLabels> {
-        let is_text = |text: &str, max_bytes| {
-            !text.is_empty() && text.len() <= max_bytes && !text.chars().any(char::is_control)
-        };
         if self.labels.len() > MAX_LABELS {
             return Err(InvalidLabels::TooMany);
         }
         series.labels.check_writable()?;
+        series.check_written()?;
         let mut names = HashSet::new();
+        let mut bytes = 0;
         for (name, value) in &self.labels {
-            if !is_text(name, MAX_LABEL_NAME_BYTES) {
+            if name.is_empty() {
                 return Err(InvalidLabels::Name);
             }
             if name == RESERVED_LABEL {
                 return Err(InvalidLabels::Reserved);
             }
-            if !is_text(value, MAX_LABEL_VALUE_BYTES) {
+            if value.is_empty() {
                 return Err(InvalidLabels::Value);
             }
             if !names.insert(name) || series.labels.get(name).is_some() {
                 return Err(InvalidLabels::Duplicate);
             }
+            bytes += name.len() + value.len() + STORED_LABEL_BYTES;
+        }
+        if bytes > MAX_WRITTEN_SERIES_BYTES {
+            return Err(InvalidLabels::TooLong {
+                bytes,
+                limit: MAX_WRITTEN_SERIES_BYTES,
+            });
         }
         Ok(())
     }

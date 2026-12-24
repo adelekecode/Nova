@@ -4,7 +4,7 @@ mod properties;
 mod write;
 
 use nova_prometheus::{Reason, Refused, Totals, WriteRequest, expand};
-use nova_types::{MAX_LABEL_VALUE_BYTES, MAX_LABELS, STALE_MARKER};
+use nova_types::{MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, STALE_MARKER};
 use write::{Message, field, number, series};
 
 /// Returns the series with their samples, as Nova would write them, or why not.
@@ -95,8 +95,10 @@ fn every_bit_of_a_value_is_kept() {
 
 #[test]
 fn series_that_nova_cannot_store_have_a_reason() {
-    let long = "x".repeat(MAX_LABEL_VALUE_BYTES + 1);
-    let longest = "x".repeat(MAX_LABEL_VALUE_BYTES);
+    // "cpu", "a", and two bytes for the label: the rest is the value.
+    let longest = "x".repeat(MAX_WRITTEN_SERIES_BYTES - 3 - 1 - 2);
+    let long = "x".repeat(MAX_WRITTEN_SERIES_BYTES - 3 - 1 - 2 + 1);
+    let metric = "x".repeat(MAX_WRITTEN_SERIES_BYTES + 1);
     let names: Vec<_> = (0..=MAX_LABELS)
         .map(|number| format!("label_{number}"))
         .collect();
@@ -107,13 +109,14 @@ fn series_that_nova_cannot_store_have_a_reason() {
         ("cpu", &[("a", longest.as_str())], None),
         ("cpu", &[("a", &long)], Some(Reason::TooLong)),
         ("cpu", &[(&long, "a")], Some(Reason::TooLong)),
-        (&long, &[], Some(Reason::TooLong)),
+        (&metric, &[], Some(Reason::TooLong)),
         ("http.requests:rate-5m", &[], None),
         ("http requests", &[], Some(Reason::MetricName)),
         ("", &[("a", "b")], Some(Reason::MetricName)),
-        ("cpu", &[("http.method", "b")], Some(Reason::LabelName)),
+        // Any text is a name or a value.
+        ("cpu", &[("http.method", "b"), ("1 x", "y")], None),
         ("cpu", &[("", "b")], Some(Reason::LabelName)),
-        ("cpu", &[("a", "b\nc")], Some(Reason::LabelValue)),
+        ("cpu", &[("a", "b\nc\0")], None),
         ("cpu", &[("a", "é \"\\ 漢")], None),
         ("cpu", &[("a", "b"), ("a", "b")], Some(Reason::Malformed)),
         ("cpu", &[("__name__", "memory")], Some(Reason::Malformed)),
