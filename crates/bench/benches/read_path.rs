@@ -72,12 +72,87 @@ fn scratch_directory() -> TempDir {
 
 /// Writes a segment with one full block.
 fn one_block(directory: &Path, shape: Shape) -> Segment {
+    one_series(directory, shape, i64::try_from(MAX_BLOCK_POINTS).unwrap())
+}
+
+/// Writes a segment with one series of this many points.
+fn one_series(directory: &Path, shape: Shape, count: i64) -> Segment {
     let mut store = SegmentStore::open(directory).unwrap();
     let mut writer = store.create_segment().unwrap();
     let key: Arc<SeriesKey> = Arc::new("cpu".parse().unwrap());
-    let count = i64::try_from(MAX_BLOCK_POINTS).unwrap();
     writer.add_series(&key, shape.points(count)).unwrap();
     writer.finish().unwrap()
+}
+
+/// Ways to read the blocks of a long series from its file, which is in the cache of the operating system.
+///
+/// Mapping the file into memory would need `unsafe` code, which Nova forbids, so it isn't measured here. It would save
+/// at most what `read_each_block` takes, the copy from the cache, and add a fault for each page instead.
+fn files(criterion: &mut Criterion) {
+    for (name, shape) in [Shape::ALL[2], Shape::ALL[3]] {
+        let directory = scratch_directory();
+        let segment = one_series(directory.path(), shape, 1_000_000);
+        let series = segment.series().next().unwrap();
+        let blocks: Vec<_> = series.blocks(i64::MIN, i64::MAX).collect();
+        let ranges: Vec<_> = blocks
+            .iter()
+            .map(nova_storage::SegmentBlock::file_range)
+            .collect();
+        let (start, end) = (ranges[0].start, ranges[ranges.len() - 1].end);
+        let mut group = criterion.benchmark_group(format!("files/{name}"));
+        group.throughput(Throughput::Elements(1_000_000));
+        // What a query does: read each block's bytes, check them and decode them into the memory of the last block.
+        group.bench_function("read_and_decode_each_block", |bencher| {
+            let mut files = OpenFiles::default();
+            let mut columns = (Vec::new(), Vec::new());
+            bencher.iter(|| {
+                for block in &blocks {
+                    columns = block
+                        .read_columns_into(&mut files, std::mem::take(&mut columns))
+                        .unwrap();
+                }
+            });
+        });
+        let file = File::open(segment.path()).unwrap();
+        let mut buffer = vec![0; usize::try_from(end - start).unwrap()];
+        // Only the copies from the cache, one system call for each block, as queries make them.
+        group.bench_function("read_each_block", |bencher| {
+            bencher.iter(|| {
+                for range in &ranges {
+                    let len = usize::try_from(range.end - range.start).unwrap();
+                    read_exact_at(&file, &mut buffer[..len], range.start);
+                }
+            });
+        });
+        // The same bytes with one system call.
+        group.bench_function("read_all_at_once", |bencher| {
+            bencher.iter(|| read_exact_at(&file, &mut buffer, start));
+        });
+        // Through a buffer of the standard library, which copies the bytes once more.
+        group.bench_function("buffered_reader", |bencher| {
+            bencher.iter(|| {
+                let mut reader = std::io::BufReader::with_capacity(64 * 1024, &file);
+                reader.seek(SeekFrom::Start(start)).unwrap();
+                for range in &ranges {
+                    let len = usize::try_from(range.end - range.start).unwrap();
+                    reader.read_exact(&mut buffer[..len]).unwrap();
+                }
+            });
+        });
+        group.finish();
+    }
+}
+
+/// Fills a buffer from a position in a file, with one system call where the system has one for that, as Nova reads.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) {
+    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset).unwrap();
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(mut file: &File, buffer: &mut [u8], offset: u64) {
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.read_exact(buffer).unwrap();
 }
 
 /// What happens to one block, in the order in which it happens.
@@ -297,6 +372,6 @@ criterion_group! {
         .sample_size(50)
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2));
-    targets = stages, loops, queries
+    targets = stages, loops, files, queries
 }
 criterion_main!(read_path);
