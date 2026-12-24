@@ -837,6 +837,51 @@ fn a_release_late_at_the_witness_doesnt_hold_up_the_replica() {
     }
 }
 
+/// A planned promotion in which the replica's own voter never gets the `RELEASE`: the primary says again with every
+/// beat that it gave up its lease, so the replica doesn't wait for the lease that it confirmed to end.
+#[test]
+fn a_release_lost_on_the_way_to_the_replica_doesnt_hold_it_up() {
+    for seed in 0..20 {
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        assert_eq!(sim.holder(), Some(0), "seed {seed}");
+        sim.slots[0].handing_over = true;
+        let last = sim.slots[0].history.position;
+        while sim.slots[1].history.position < last {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        let out = sim.release(0, false);
+        sim.carry_out(0, out).unwrap();
+        let lost: Vec<_> = sim
+            .queue
+            .iter()
+            .filter(|(_, delivery)| {
+                delivery.to == 1 && matches!(delivery.message, VoterMessage::Release { .. })
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(lost.len(), 1, "seed {seed}");
+        sim.queue.remove(&lost[0]);
+        let clock = sim.slots[1].clock(sim.now);
+        let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
+        sim.carry_out(1, out).unwrap();
+        sim.slots[1].handing_over = true;
+        let asked = sim.now;
+        while sim.holder() != Some(1) {
+            sim.step().unwrap();
+            sim.now += STEP;
+            assert!(
+                sim.now - asked < 1_000,
+                "seed {seed}: the replica waited for the lease that it confirmed"
+            );
+        }
+    }
+}
+
 /// `REPLICA PROMOTE FORCE` on a replica that the primary's lease rests on, while the witness no longer hears from the
 /// primary. Returns what the checker found, and whether the replica won.
 fn forced_promotion(seed: u64, mistake: Option<Mistake>) -> Result<bool, String> {
