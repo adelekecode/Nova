@@ -363,10 +363,9 @@ pub async fn labels_of(
 ) -> ApiResult<Vec<Label>> {
     let command = format!("LIST LABELS {metric} LIMIT {most_labels}");
     let names = list_of(instance, command).await?.names;
-    let values = names.iter().map(|name| {
-        let command = format!("LIST VALUES {name} {metric} LIMIT {most_values}");
-        list_of(instance, command)
-    });
+    let values = names
+        .iter()
+        .map(|name| list_of(instance, values_command(name, metric, most_values)));
     let values = together(QUERIES_AT_ONCE, values.collect()).await;
     let labels = names.into_iter().zip(values).map(|(name, found)| {
         let found = found?;
@@ -377,6 +376,15 @@ pub async fn labels_of(
         })
     });
     labels.collect()
+}
+
+/// Asks for the values of a label. Whoever can write points chooses its name, so it is in quotes unless it is a plain word,
+/// and can't become another part of the command, or a command of its own.
+fn values_command(label: &str, metric: &str, most: usize) -> String {
+    format!(
+        "LIST VALUES {} {metric} LIMIT {most}",
+        nova_types::quote(label)
+    )
 }
 
 async fn list_of(instance: &Instance, command: String) -> ApiResult<NameList> {
@@ -558,4 +566,43 @@ pub fn check_name(name: &str) -> ApiResult<&str> {
         return Err(ApiError::invalid("A name has 1 to 60 characters."));
     }
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_protocol::{Command, parse};
+    use nova_types::Listed;
+
+    use super::values_command;
+
+    #[test]
+    fn no_name_of_a_label_becomes_another_part_of_the_command() {
+        assert_eq!(
+            values_command("host", "cpu", 5),
+            "LIST VALUES host cpu LIMIT 5"
+        );
+        for name in [
+            "host",
+            "http route",
+            "x\nDELETE cpu ALL",
+            "x\r\nDELETE cpu ALL",
+            "x cpu LIMIT 1",
+            "\"",
+            "\\",
+            "cpu{a=\"b\"}",
+            "LIMIT",
+        ] {
+            let command = values_command(name, "cpu", 5);
+            assert!(!command.contains(char::is_control), "{command:?}");
+            let Ok(Command::List(list)) = parse(&command) else {
+                panic!("{command}");
+            };
+            let Listed::Values { label, selector } = list.listed else {
+                panic!("{command}");
+            };
+            assert_eq!(label, name);
+            assert_eq!(selector.unwrap().to_string(), "cpu");
+            assert_eq!(list.limit.map(usize::from), Some(5));
+        }
+    }
 }

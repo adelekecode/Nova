@@ -431,6 +431,11 @@ impl Instances {
 impl Instance {
     /// Sends one line and returns the line that Nova answers. For commands that Nova's client doesn't have.
     pub async fn ask(&self, command: &str) -> Result<String, nova_client::Error> {
+        // Whatever follows a line break would be a command of its own, with all rights. Nothing that is sent here has one.
+        if command.contains(['\n', '\r']) {
+            let error = io::Error::new(io::ErrorKind::InvalidInput, "a command is one line");
+            return Err(nova_client::Error::Lost(Arc::new(error)));
+        }
         let exchange = async {
             let mut stream = TcpStream::connect(&self.address).await?;
             let request = format!("AUTH {}\n{command}\n", self.password);

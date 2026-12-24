@@ -140,6 +140,7 @@ jobs:
           workspaces: nova-console/server
       - run: cargo fmt --manifest-path nova-console/server/Cargo.toml -- --check
       - run: cargo clippy --manifest-path nova-console/server/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path nova-console/server/Cargo.toml --locked
 
   macos:
     name: Test on macOS
