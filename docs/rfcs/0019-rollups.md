@@ -2,8 +2,8 @@
 
 - Status: accepted on 14 December 2026. [Part 1](#rollout-of-part-1), [part 2](#part-2-reading-by-name), and the
   commands of [part 3](#part-3-tscreaterule) are implemented, and [COMMANDS.md](../COMMANDS.md#rollups) describes
-  them. Reading the newest values of a destination with Redis commands, and the comparison with a real Redis, are
-  not done yet. The [decisions](#decisions) were made by the owner
+  them. Part 3 was compared with Redis 7.4.7 and RedisTimeSeries 1.12.6 on 24 December 2026, see
+  [below](#compared-with-redis). The [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 8 (issue N-22)
 
 ## Problem
@@ -429,7 +429,8 @@ series to exactly one other, with one function. The `1` in the field for the out
 | --- | --- | --- |
 | Names | Both keys have to exist | The same. The name of the destination is used as it is, without a function |
 | How long values are kept | `RETENTION` of the destination | The same. It becomes the limit of the rule |
-| Points from before the rule | Not included | The same for this command, so that nothing surprising appears |
+| Points from before the rule | Not included | The same for this command: it starts with the first period after the newest point of the source, [decision 7](#decisions) |
+| A destination with points | Allowed, with a warning that the data can disagree | Allowed if all of them are older than the first period of the rule, [decision 8](#decisions) |
 | Late points, all points still there | Calculated again | The same |
 | Late points, some already expired | Calculated from what is left | The value stays as it is |
 | A rule on a destination | Refused | The same |
@@ -438,6 +439,22 @@ series to exactly one other, with one function. The `1` in the field for the out
 | Aggregators | 15 | `avg`, `sum`, `min`, `max`, and `count` at first. Others get a clear error |
 | `align` | Any | Only 0 at first |
 | NaN | Left out, also by `count` | As in RFC 0002. Documented as a difference |
+
+### Compared with Redis
+
+On 24 December 2026, the same commands went to Redis 7.4.7 with RedisTimeSeries 1.12.6 and to Nova. They agree on
+what `TS.RANGE`, `TS.GET`, and `TS.MGET` show of a destination, with and without `LATEST` and with `AGGREGATION`, on
+points with old timestamps that are written after a rule on an empty source, and on the words of each refusal of
+`TS.CREATERULE` and `TS.DELETERULE`. They differ in these, as decided:
+
+- A point that is written after the rule into a period from before it gives that period a value in Redis, from all its
+  points, also those from before the rule. In Nova, that period has no value.
+- Redis accepts a destination with any points, and mixes them with the values. Nova refuses a point that isn't older
+  than the first value.
+- Redis deletes the rule when the destination is deleted. Nova refuses to delete it.
+- Redis accepts any `alignTimestamp`, and more aggregators. Nova refuses them as not supported.
+- `TS.INFO` of Redis also has `memoryUsage`, `chunkCount`, `chunkSize`, `chunkType`, `ignoreMaxTimeDiff`, and
+  `ignoreMaxValDiff`, and `duplicatePolicy` is nil unless it was set. Nova leaves those out, and its policy is `last`.
 
 The rows about Redis come from its documentation for `TS.CREATERULE`, `TS.ADD`, and `TS.DEL`. Nova's behavior has
 to be compared with a real Redis before this part is accepted. Each such rule is one of at most 100 rollups, which
@@ -562,6 +579,23 @@ The owner decided these on 14 December 2026:
 5. **In part 1, values may appear up to 15 minutes after their period.** Part 2 shows them at once, but part 1 already
    solves the problem of keeping history.
 6. **`TS.CREATERULE` is part 3,** after part 2.
+
+These were decided on 24 December 2026, for part 3:
+
+7. **A rule starts with the first period after the newest point of its source** when it is made, and with every
+   period if the source has no points. Points from before the rule stay out, and points that are written after it
+   count whatever their timestamps, as in Redis, whose documentation says that only samples added after the rule are
+   aggregated, by their timestamps. An import or an example that creates both series and the rule before it writes
+   points with older timestamps then works. The start is stored with the rule, so a restart or a replica doesn't move
+   it. The server's clock isn't used, since then such points would never count.
+8. **A destination may have points if all of them are older than the first period of the rule,** since none of them
+   can be replaced. Otherwise the rule is refused, with the first timestamp in the way. So a rule can be deleted and
+   made again on the same destination, which keeps its values, as rules are changed in Redis.
+9. **Every period that has ended has its value at once,** calculated from the source until the rollup has stored it.
+   A period has ended once the source has a point after it, as in Redis. With `LATEST`, the period of the newest point
+   has a value too, from the points so far.
+10. **Deleting the destination is refused while the rule is there,** where Redis deletes the rule. `TS.DELETERULE`
+    keeps the values.
 
 ## Open questions
 

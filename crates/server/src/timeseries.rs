@@ -43,12 +43,17 @@ pub enum Prepared {
 pub enum Read {
     One(SeriesKey, Wanted),
     Many(Search, Wanted),
+    /// `TS.INFO`.
+    Info(SeriesKey),
 }
 
 /// Which points to read.
 #[derive(Clone, Debug)]
 pub enum Wanted {
-    Newest,
+    /// With `latest`, the value of the period of a rule that hasn't ended counts.
+    Newest {
+        latest: bool,
+    },
     Range(RangeOptions),
 }
 
@@ -92,8 +97,10 @@ impl Prepared {
             TimeSeriesCommand::Create { .. } => RequestKind::Create,
             TimeSeriesCommand::Add { .. } => RequestKind::Write,
             TimeSeriesCommand::AddMany(_) => RequestKind::Batch,
-            TimeSeriesCommand::Get(_) | TimeSeriesCommand::Range(..) => RequestKind::Range,
-            TimeSeriesCommand::GetMany(_) | TimeSeriesCommand::RangeMany(..) => RequestKind::Query,
+            TimeSeriesCommand::Get(..)
+            | TimeSeriesCommand::Range(..)
+            | TimeSeriesCommand::Info(_) => RequestKind::Range,
+            TimeSeriesCommand::GetMany(..) | TimeSeriesCommand::RangeMany(..) => RequestKind::Query,
             TimeSeriesCommand::CreateRule(_) | TimeSeriesCommand::DeleteRule { .. } => {
                 RequestKind::Rollup
             }
@@ -125,14 +132,19 @@ impl Prepared {
                 create: None,
                 writes: write_many(points),
             },
-            TimeSeriesCommand::Get(series) => Self::Read(Read::One(series, Wanted::Newest)),
+            TimeSeriesCommand::Get(series, latest) => {
+                Self::Read(Read::One(series, Wanted::Newest { latest }))
+            }
             TimeSeriesCommand::Range(series, options) => {
                 Self::Read(Read::One(series, Wanted::Range(options)))
             }
-            TimeSeriesCommand::GetMany(search) => Self::Read(Read::Many(search, Wanted::Newest)),
+            TimeSeriesCommand::GetMany(search, latest) => {
+                Self::Read(Read::Many(search, Wanted::Newest { latest }))
+            }
             TimeSeriesCommand::RangeMany(search, options) => {
                 Self::Read(Read::Many(search, Wanted::Range(options)))
             }
+            TimeSeriesCommand::Info(series) => Self::Read(Read::Info(series)),
             TimeSeriesCommand::CreateRule(rule) => Self::Rule(RuleCommand::Create(rule)),
             TimeSeriesCommand::DeleteRule {
                 source,
@@ -266,7 +278,7 @@ pub async fn read(
     version: Version,
 ) -> Result<Answered<Reply>, Refusal> {
     // A read of one series is short, so it is done here, without the cost of handing it to another thread.
-    if matches!(command, Read::One(..)) {
+    if matches!(command, Read::One(..) | Read::Info(_)) {
         return queries
             .run_here(move |runner| answer(runner, &command, version))
             .await;
@@ -283,25 +295,42 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
     let refuse = |error: QueryError| Refusal::new(error.code(), error);
     // The newest point of each series is usually known without a query.
     match command {
-        Read::One(series, Wanted::Newest) => {
+        Read::One(series, wanted @ Wanted::Newest { latest }) => {
             if !engine.has_series(series) {
                 return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
+            }
+            let destination = engine.latest_of_destination(series, *latest, limits, cancellation);
+            if let Some((point, incomplete)) = destination.map_err(refuse)? {
+                runner.check_incomplete(&incomplete)?;
+                let mut writer = Writer::new(version, 64);
+                wanted.write_points(&mut writer, point.as_slice());
+                return Ok(writer.finish());
             }
             let read = engine.latest(series, limits, cancellation);
             let read = read.map_err(refuse)?;
             runner.count_scanned(read.points_scanned);
             runner.check_incomplete(&read.incomplete)?;
             let mut writer = Writer::new(version, 64);
-            Wanted::Newest.write_points(&mut writer, read.latest.as_slice());
+            wanted.write_points(&mut writer, read.latest.as_slice());
             return Ok(writer.finish());
         }
-        Read::Many(search, Wanted::Newest) => {
+        Read::Many(search, Wanted::Newest { latest }) => {
             let read = engine.latest_matching(&search.filters, limits, cancellation);
-            let read = read.map_err(refuse)?;
+            let mut read = read.map_err(refuse)?;
             runner.count_scanned(read.points_scanned);
+            // The destinations of rules also have the values of the periods that have ended since the last round.
+            for found in &mut read.latest {
+                let destination =
+                    engine.latest_of_destination(&found.series, *latest, limits, cancellation);
+                if let Some((point, incomplete)) = destination.map_err(refuse)? {
+                    found.point = point;
+                    read.incomplete.extend(incomplete);
+                }
+            }
             runner.check_incomplete(&read.incomplete)?;
             return Ok(newest_table(engine, &read.latest, &search.labels, version));
         }
+        Read::Info(series) => return info(runner, series, version),
         Read::One(..) | Read::Many(..) => {}
     }
     let (series, wanted, labels) = match command {
@@ -311,6 +340,7 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
             }
             (vec![series.clone()], wanted, None)
         }
+        Read::Info(_) => unreachable!("answered above"),
         Read::Many(search, wanted) => (
             // One more than allowed, to notice that there are too many.
             engine.find_series(&search.filters, runner.limits.max_series.saturating_add(1)),
@@ -323,19 +353,7 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
         let error = QueryError::SeriesLimit(max_series);
         return Err(Refusal::new(error.code(), error));
     }
-    let mut found = HashMap::new();
-    let mut missing: HashMap<SeriesKey, Vec<TimeRange>> = HashMap::new();
-    if !wanted.is_empty() {
-        let query = wanted.query(series.clone());
-        let query = query.map_err(|error| Refusal::new(error.code(), error))?;
-        let result = runner.query(&query)?;
-        runner.check_answer(&result, REPLY_POINT_BYTES)?;
-        for gap in result.incomplete {
-            missing.entry(gap.series).or_default().push(gap.range);
-        }
-        let series = result.series.into_iter();
-        found.extend(series.map(|found| (found.key, found.points)));
-    }
+    let (mut found, mut missing) = read_ranges(runner, &series, wanted)?;
     // Also series without any points.
     let mut points = |series: &SeriesKey| {
         let points = found.remove(series).unwrap_or_default();
@@ -355,6 +373,174 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
     Ok(table.finish())
 }
 
+/// The points of each series that was read, and the times in which some of them may be missing.
+type Ranges = (
+    HashMap<SeriesKey, Vec<Point>>,
+    HashMap<SeriesKey, Vec<TimeRange>>,
+);
+
+/// Reads the points of series, also of the destinations of rules.
+fn read_ranges(
+    runner: &QueryRunner,
+    series: &[SeriesKey],
+    wanted: &Wanted,
+) -> Result<Ranges, Refusal> {
+    let engine = &runner.engine;
+    let (limits, cancellation) = (&runner.limits, &runner.cancellation);
+    let refuse = |error: QueryError| Refusal::new(error.code(), error);
+    let mut found = HashMap::new();
+    let mut missing: HashMap<SeriesKey, Vec<TimeRange>> = HashMap::new();
+    if !wanted.is_empty() {
+        // The destinations of rules also have the values of the periods that have ended since the last round.
+        let (destinations, others): (Vec<_>, Vec<_>) = series
+            .iter()
+            .cloned()
+            .partition(|series| engine.is_rule_destination(series));
+        let mut results = Vec::new();
+        if !others.is_empty() || destinations.is_empty() {
+            let query = wanted.query(others);
+            let query = query.map_err(|error| Refusal::new(error.code(), error))?;
+            results.push(runner.query(&query)?);
+        }
+        for destination in destinations {
+            let query = wanted.query(vec![destination.clone()]);
+            let query = query.map_err(|error| Refusal::new(error.code(), error))?;
+            let (range, operation) = (query.range(), query.operation());
+            let latest = wanted.latest();
+            let result = engine.query_destination(
+                &destination,
+                range,
+                operation,
+                latest,
+                limits,
+                cancellation,
+            );
+            if let Some(result) = result.map_err(refuse)? {
+                runner.count_scanned(result.explain.points_scanned);
+                runner.check_incomplete(&result.incomplete)?;
+                results.push(result);
+            }
+        }
+        for result in results {
+            runner.check_answer(&result, REPLY_POINT_BYTES)?;
+            for gap in result.incomplete {
+                missing.entry(gap.series).or_default().push(gap.range);
+            }
+            let series = result.series.into_iter();
+            found.extend(series.map(|found| (found.key, found.points)));
+        }
+    }
+    Ok((found, missing))
+}
+
+/// Answers `TS.INFO` with what Nova knows of the fields of Redis. Those about chunks and memory are left out, since
+/// Nova stores points in other ways.
+fn info(runner: &QueryRunner, series: &SeriesKey, version: Version) -> Result<Reply, Refusal> {
+    let engine = &runner.engine;
+    if !engine.has_series(series) {
+        return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
+    }
+    let count = Operation::Aggregate(Aggregation {
+        function: Function::Count,
+        bucket_width: None,
+        group_by: None,
+    });
+    let counted = first_of(runner, series, count)?;
+    let first = first_of(runner, series, Operation::First(1))?;
+    let (limits, cancellation) = (&runner.limits, &runner.cancellation);
+    let refuse = |error: QueryError| Refusal::new(error.code(), error);
+    let destination = engine.latest_of_destination(series, false, limits, cancellation);
+    let last = if let Some((point, incomplete)) = destination.map_err(refuse)? {
+        runner.check_incomplete(&incomplete)?;
+        point
+    } else {
+        let read = engine
+            .latest(series, limits, cancellation)
+            .map_err(refuse)?;
+        runner.count_scanned(read.points_scanned);
+        runner.check_incomplete(&read.incomplete)?;
+        read.latest
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a count is a whole number below 2^63"
+    )]
+    let total = counted.map_or(0, |point| point.value as i64);
+    let rules = engine.rules_of_series(series);
+    let text = |text: &str| Reply::Bulk(text.to_owned());
+    // Redis names the fields with short texts.
+    let field = |name: &str| Reply::Simple(name.to_owned());
+    let integer = |name: &str, value: i64| (field(name), Reply::Integer(value));
+    let retention = engine.retention_of(series).millis();
+    let retention = retention.map_or(0, |millis| i64::try_from(millis.get()).unwrap_or(i64::MAX));
+    // Version 3 has a map from each destination to the rest, as in Redis.
+    let listed = rules.destinations.iter().map(|rule| {
+        let destination = text(&rule.destination.to_string());
+        let rest = vec![
+            Reply::Integer(rule.width_ms),
+            Reply::Simple(name(rule.function).to_uppercase()),
+            Reply::Integer(0),
+        ];
+        (destination, rest)
+    });
+    let listed = match version {
+        Version::Two => {
+            let rules = listed.map(|(destination, mut rest)| {
+                rest.insert(0, destination);
+                Reply::Array(rest)
+            });
+            Reply::Array(rules.collect())
+        }
+        Version::Three => {
+            let rules = listed.map(|(destination, rest)| (destination, Reply::Array(rest)));
+            Reply::Map(rules.collect())
+        }
+    };
+    let source = rules
+        .source
+        .map_or(Reply::Null, |source| text(&source.to_string()));
+    let fields = vec![
+        integer("totalSamples", total),
+        integer("firstTimestamp", first.map_or(0, |point| point.timestamp)),
+        integer("lastTimestamp", last.map_or(0, |point| point.timestamp)),
+        integer("retentionTime", retention),
+        (field("duplicatePolicy"), text("last")),
+        (
+            field("labels"),
+            show_labels(engine, series, &ShownLabels::All, version),
+        ),
+        (field("sourceKey"), source),
+        (field("rules"), listed),
+    ];
+    Ok(Reply::Map(fields))
+}
+
+/// Returns the first point that a query of all points of a series answers, as `TS.RANGE` would read it.
+fn first_of(
+    runner: &QueryRunner,
+    series: &SeriesKey,
+    operation: Operation,
+) -> Result<Option<Point>, Refusal> {
+    let range =
+        TimeRange::new(i64::MIN, i64::MAX).map_err(|error| Refusal::new(error.code(), error))?;
+    let refuse = |error: QueryError| Refusal::new(error.code(), error);
+    let (limits, cancellation) = (&runner.limits, &runner.cancellation);
+    let destination =
+        runner
+            .engine
+            .query_destination(series, range, &operation, false, limits, cancellation);
+    let result = if let Some(result) = destination.map_err(refuse)? {
+        runner.count_scanned(result.explain.points_scanned);
+        runner.check_incomplete(&result.incomplete)?;
+        result
+    } else {
+        let query = Query::new(Selection::Series(vec![series.clone()]), range, operation);
+        runner.query(&query.map_err(refuse)?)?
+    };
+    let found = result.series.into_iter().find(|found| found.key == *series);
+    Ok(found.and_then(|found| found.points.first().cloned()))
+}
+
 /// Writes the answer to `TS.MGET`.
 fn newest_table(
     engine: &Engine,
@@ -362,7 +548,7 @@ fn newest_table(
     shown: &ShownLabels,
     version: Version,
 ) -> Reply {
-    let wanted = Wanted::Newest;
+    let wanted = Wanted::Newest { latest: false };
     let mut table = Table::new(&wanted, shown, latest.len(), version);
     for Latest { series, point } in latest {
         table.row(engine, series, point.as_slice());
@@ -371,6 +557,14 @@ fn newest_table(
 }
 
 impl Wanted {
+    /// Whether the value of the period of a rule that hasn't ended counts.
+    const fn latest(&self) -> bool {
+        match self {
+            Self::Newest { latest } => *latest,
+            Self::Range(options) => options.latest,
+        }
+    }
+
     /// Whether no point can be in the range. Redis doesn't see a mistake in that.
     const fn is_empty(&self) -> bool {
         matches!(self, Self::Range(options) if options.start > options.end)
@@ -378,7 +572,7 @@ impl Wanted {
 
     fn query(&self, series: Vec<SeriesKey>) -> Result<Query, QueryError> {
         let (range, operation) = match self {
-            Self::Newest => (TimeRange::new(i64::MIN, i64::MAX)?, Operation::Last(1)),
+            Self::Newest { .. } => (TimeRange::new(i64::MIN, i64::MAX)?, Operation::Last(1)),
             Self::Range(options) => {
                 let operation = match (options.aggregation, options.count, options.values) {
                     (Some(buckets), ..) => Operation::Aggregate(Aggregation {
@@ -399,7 +593,7 @@ impl Wanted {
     /// are left out: what they would say, such as a sum or a maximum, could be wrong.
     fn answered(&self, mut points: Vec<Point>, missing: &[TimeRange]) -> Vec<Point> {
         let options = match self {
-            Self::Newest => {
+            Self::Newest { .. } => {
                 points.truncate(1);
                 return points;
             }
@@ -431,7 +625,7 @@ impl Wanted {
 
     /// Writes the answered points of one series. The newest point is written on its own, or as nothing.
     fn write_points(&self, writer: &mut Writer, points: &[Point]) {
-        if let Self::Newest = self {
+        if let Self::Newest { .. } = self {
             match points.first() {
                 Some(point) => {
                     writer.array(2);
@@ -656,7 +850,9 @@ mod tests {
             ])
         };
         let options = match wanted {
-            Wanted::Newest => return points.first().map_or(Reply::Array(Vec::new()), sample),
+            Wanted::Newest { .. } => {
+                return points.first().map_or(Reply::Array(Vec::new()), sample);
+            }
             Wanted::Range(options) => options,
         };
         let is_wanted = |point: &Point| {
@@ -695,7 +891,7 @@ mod tests {
             return Reply::Array(rows.collect());
         }
         let aggregators = match wanted {
-            Wanted::Newest => None,
+            Wanted::Newest { .. } => None,
             Wanted::Range(options) => {
                 let names = options.aggregation.map(|buckets| name(buckets.function));
                 let names = names.map(|name| Reply::Bulk(name.to_owned()));
@@ -724,6 +920,7 @@ mod tests {
     fn made_before(engine: &Engine, command: &Read, version: Version) -> Reply {
         let (series, wanted, labels) = match command {
             Read::One(series, wanted) => (vec![series.clone()], wanted, None),
+            Read::Info(_) => unreachable!("answered above"),
             Read::Many(search, wanted) => (
                 engine.find_series(&search.filters, usize::MAX),
                 wanted,

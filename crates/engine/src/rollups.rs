@@ -3,7 +3,9 @@
 //! `docs/rfcs/0019-rollups.md` describes what they mean. Their values are ordinary series, whose metric is the name of the
 //! rollup and a function, such as `cpu:1m:max`.
 
+mod destination;
 mod needs;
+pub use destination::{SeriesRule, SeriesRules};
 mod read;
 mod roller;
 mod round;
@@ -23,9 +25,8 @@ use nova_index::{IndexError, IndexLimits, Matcher, Patterns};
 use nova_storage::{DeletedValues, RollupProgress, SegmentStore, StoredRollup, rules_path};
 pub use nova_storage::{RollupFunctions, RollupOutput};
 use nova_types::{
-    ADDED_SERIES_BYTES, LabelMatcher, LabelSet, MatchKind, MetricName, Retention, Selector, SeriesId,
-    SeriesKey,
-    is_valid_label_name,
+    ADDED_SERIES_BYTES, LabelMatcher, LabelSet, MatchKind, MetricName, Retention, Selector,
+    SeriesId, SeriesKey, is_valid_label_name,
 };
 pub use roller::{Roller, RollupSignals};
 use tracing::info;
@@ -188,7 +189,10 @@ impl RollupRule {
                 // damage. The destination of a rule into one series exists already, so its own length is checked
                 // when it is written.
                 let most = rollup.selector.metric.as_str().len() + ADDED_SERIES_BYTES;
-                if outputs.iter().any(|(_, metric)| metric.as_str().len() > most) {
+                if outputs
+                    .iter()
+                    .any(|(_, metric)| metric.as_str().len() > most)
+                {
                     return Err(invalid_name(&rollup.name));
                 }
                 (outputs, None)
@@ -606,14 +610,30 @@ impl Engine {
     /// limit, [`EngineError::RollupName`] if series have such a name already or the name is not valid,
     /// [`EngineError::InvalidRollup`] if the rest of it makes no sense, or the error of the limit that its values would
     /// exceed. Nothing changes then, and neither if the rollup can't be stored.
-    pub fn set_rollup(&self, mut rollup: Rollup) -> Result<(), EngineError> {
+    pub fn set_rollup(&self, rollup: Rollup) -> Result<(), EngineError> {
+        let created = |shared: &Shared| {
+            let newest = shared.newest();
+            newest.map_or(i64::MIN, |newest| newest.min(shared.now().wall))
+        };
+        self.set_rollup_with(rollup, created)
+    }
+
+    /// Adds a rollup that was made at a time that is given.
+    fn set_rollup_created(&self, rollup: Rollup, created: i64) -> Result<(), EngineError> {
+        self.set_rollup_with(rollup, |_| created)
+    }
+
+    fn set_rollup_with(
+        &self,
+        mut rollup: Rollup,
+        created: impl FnOnce(&Shared) -> i64,
+    ) -> Result<(), EngineError> {
         rollup.selector = rollup.selector.normalized();
         let shared = &self.shared;
         // No write can create a series with one of its names in the meantime, and no other rollup can be added.
         let mut log = shared.lock_log();
         shared.finish_command(&mut log)?;
-        let newest = shared.newest();
-        let created = newest.map_or(i64::MIN, |newest| newest.min(shared.now().wall));
+        let created = created(shared);
         let command = Command::SetRollup { rollup, created };
         shared.carry_out(&mut log, &command, Record::New)?;
         Ok(())

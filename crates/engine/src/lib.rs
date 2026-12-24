@@ -102,7 +102,9 @@ pub use restore::{
 };
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
-pub use rollups::{MAX_ROLLUPS, Rollup, RollupFunctions, RollupOutput, RollupStatus};
+pub use rollups::{
+    MAX_ROLLUPS, Rollup, RollupFunctions, RollupOutput, RollupStatus, SeriesRule, SeriesRules,
+};
 use rollups::{Roller, RollupSignals, Rollups};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};

@@ -116,8 +116,9 @@ pub const fn right_for(request: &Request) -> Option<Right> {
             }
         },
         Request::TimeSeries(command) => match command {
-            TimeSeriesCommand::Get(_)
-            | TimeSeriesCommand::GetMany(_)
+            TimeSeriesCommand::Get(..)
+            | TimeSeriesCommand::GetMany(..)
+            | TimeSeriesCommand::Info(_)
             | TimeSeriesCommand::Range(..)
             | TimeSeriesCommand::RangeMany(..) => Some(Right::Read),
             // They can say how long a new series is kept, but change nothing about one that exists.

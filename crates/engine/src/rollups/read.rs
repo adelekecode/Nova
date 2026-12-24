@@ -93,12 +93,28 @@ impl Engine {
             };
             self.find_rollup_series(&points, range, limits.max_series, &mut wanted, &execution)?;
         }
+        let is_points = |key: &SeriesKey| key.metric == read.points;
+        let view = self.capture_for_rollup(rule, wanted, is_points, &mut execution)?;
+        self.read_view(&view, |reader| {
+            execution.read_rollup(query, &read, limits.max_series, reader)
+        })
+    }
+
+    /// Captures a view of series, each with the timestamps to read. Those of points also have the points that have
+    /// expired but are kept for the rollup.
+    pub(super) fn capture_for_rollup(
+        &self,
+        rule: &RollupRule,
+        wanted: Vec<(Arc<SeriesKey>, TimeRange)>,
+        is_points: impl Fn(&SeriesKey) -> bool,
+        execution: &mut Execution,
+    ) -> Result<View, QueryError> {
         let cutoffs = self.shared.visible();
         let deletions = self.shared.deletions();
         let rules = self.shared.rules.get();
         let visible = wanted.iter().map(|(key, _)| {
             let mut visible = Visible::new(key, &cutoffs, &deletions);
-            if key.metric == read.points {
+            if is_points(key) {
                 visible.start = visible.start.min(kept_for(rule, &rules, key));
             }
             visible
@@ -123,13 +139,10 @@ impl Engine {
             found.into_iter(),
             usize::MAX,
             &deletions,
-            &mut execution,
+            execution,
         );
         drop(memory);
-        let view = view?;
-        self.read_view(&view, |reader| {
-            execution.read_rollup(query, &read, limits.max_series, reader)
-        })
+        view
     }
 
     /// Adds the series that a selector selects, each with the timestamps to read.

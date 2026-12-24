@@ -203,13 +203,13 @@ async fn a_rule_keeps_values_of_a_series_in_another() {
         ("TS.CREATE a", "+OK\r\n"),
         (
             "TS.CREATERULE a b AGGREGATION avg 1000",
-            "-ERR TSDB: the destination doesn't exist\r\n",
+            "-ERR TSDB: the key does not exist\r\n",
         ),
         ("TS.CREATE b", "+OK\r\n"),
         ("TS.CREATERULE a b AGGREGATION avg 1000", "+OK\r\n"),
         (
             "TS.CREATERULE a b AGGREGATION avg 1000",
-            "-ERR TSDB: the destination is already the source or the destination of a rule\r\n",
+            "-ERR TSDB: the destination key already has a src rule\r\n",
         ),
         (
             "TS.CREATERULE a b AGGREGATION twa 1000",
@@ -243,6 +243,55 @@ async fn a_rule_keeps_values_of_a_series_in_another() {
                 "{answer}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn the_destination_of_a_rule_has_each_period_once_it_has_ended() {
+    let server = Server::start(ServerLimits::default()).await;
+    let mut stream = server.connect().await;
+    let info_of_b = concat!(
+        "*16\r\n+totalSamples\r\n:1\r\n+firstTimestamp\r\n:1000\r\n",
+        "+lastTimestamp\r\n:1000\r\n+retentionTime\r\n:0\r\n",
+        "+duplicatePolicy\r\n$4\r\nlast\r\n+labels\r\n*1\r\n*2\r\n$4\r\nkind\r\n$4\r\nrule\r\n",
+        "+sourceKey\r\n$1\r\na\r\n+rules\r\n*0\r\n",
+    );
+    let info_of_a = concat!(
+        "*16\r\n+totalSamples\r\n:3\r\n+firstTimestamp\r\n:1000\r\n",
+        "+lastTimestamp\r\n:2000\r\n+retentionTime\r\n:0\r\n",
+        "+duplicatePolicy\r\n$4\r\nlast\r\n+labels\r\n*0\r\n",
+        "+sourceKey\r\n$-1\r\n+rules\r\n*1\r\n*4\r\n$1\r\nb\r\n:1000\r\n+SUM\r\n:0\r\n",
+    );
+    for (words, expected) in [
+        ("TS.CREATE a RETENTION 0", "+OK\r\n"),
+        ("TS.CREATE b RETENTION 0 LABELS kind rule", "+OK\r\n"),
+        ("TS.CREATERULE a b AGGREGATION sum 1000", "+OK\r\n"),
+        ("TS.MADD a 1000 1 a 1500 2", "*2\r\n:1000\r\n:1500\r\n"),
+        // The period hasn't ended, since the source has no later point.
+        ("TS.RANGE b - +", "*0\r\n"),
+        ("TS.GET b", "*0\r\n"),
+        ("TS.ADD a 2000 4", ":2000\r\n"),
+        ("TS.RANGE b - +", "*1\r\n*2\r\n:1000\r\n+3\r\n"),
+        (
+            "TS.RANGE b - + LATEST",
+            "*2\r\n*2\r\n:1000\r\n+3\r\n*2\r\n:2000\r\n+4\r\n",
+        ),
+        (
+            "TS.RANGE b - + LATEST AGGREGATION max 2000",
+            "*2\r\n*2\r\n:0\r\n+3\r\n*2\r\n:2000\r\n+4\r\n",
+        ),
+        ("TS.GET b", "*2\r\n:1000\r\n+3\r\n"),
+        ("TS.GET b LATEST", "*2\r\n:2000\r\n+4\r\n"),
+        (
+            "TS.MGET LATEST FILTER kind=rule",
+            "*1\r\n*3\r\n$1\r\nb\r\n*0\r\n*2\r\n:2000\r\n+4\r\n",
+        ),
+        ("TS.INFO b", info_of_b),
+        ("TS.INFO a", info_of_a),
+        ("TS.INFO c", "-ERR TSDB: the key does not exist\r\n"),
+    ] {
+        let words: Vec<_> = words.split(' ').collect();
+        expect(&mut stream, &command(&words), expected).await;
     }
 }
 

@@ -33,14 +33,16 @@ pub enum TimeSeriesCommand {
     },
     /// Writes several points. Each can be invalid on its own.
     AddMany(Vec<Result<NewPoint, TimeSeriesError>>),
-    /// Reads the newest point of a series.
-    Get(SeriesKey),
+    /// Reads the newest point of a series. With `LATEST`, the value of the period of a rule that hasn't ended counts.
+    Get(SeriesKey, bool),
     /// Reads the points of a series.
     Range(SeriesKey, RangeOptions),
-    /// Reads the newest point of every series that is found.
-    GetMany(Search),
+    /// Reads the newest point of every series that is found, with `LATEST` as for [`TimeSeriesCommand::Get`].
+    GetMany(Search, bool),
     /// Reads the points of every series that is found.
     RangeMany(Search, RangeOptions),
+    /// Describes a series.
+    Info(SeriesKey),
     /// Keeps one value per period of a series in another one.
     CreateRule(Rule),
     /// Stops keeping the values of a series in another one. Those that are there stay.
@@ -131,6 +133,8 @@ pub struct RangeOptions {
     pub values: Option<(f64, f64)>,
     /// What to compute, instead of returning the points.
     pub aggregation: Option<Buckets>,
+    /// Whether the value of the period of a rule that hasn't ended is shown, for the destination of a rule.
+    pub latest: bool,
 }
 
 /// A function that is computed for each bucket of time.
@@ -237,9 +241,9 @@ pub fn parse(name: &str, arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
             Ok(TimeSeriesCommand::AddMany(points.collect()))
         }
         "TS.GET" => match arguments {
-            [series] => Ok(TimeSeriesCommand::Get(key(series)?)),
+            [series] => Ok(TimeSeriesCommand::Get(key(series)?, false)),
             [series, latest] if latest.eq_ignore_ascii_case("LATEST") => {
-                Ok(TimeSeriesCommand::Get(key(series)?))
+                Ok(TimeSeriesCommand::Get(key(series)?, true))
             }
             _ => Err(TimeSeriesError::WrongArity("ts.get")),
         },
@@ -262,6 +266,11 @@ pub fn parse(name: &str, arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
             }
             _ => Err(TimeSeriesError::WrongArity("ts.mrange")),
         },
+        "TS.INFO" => match arguments {
+            [series] => Ok(TimeSeriesCommand::Info(key(series)?)),
+            [_, debug] if debug.eq_ignore_ascii_case("DEBUG") => unsupported("DEBUG"),
+            _ => Err(TimeSeriesError::WrongArity("ts.info")),
+        },
         "TS.CREATERULE" => create_rule(arguments),
         "TS.DELETERULE" => match arguments {
             [source, destination] => Ok(TimeSeriesCommand::DeleteRule {
@@ -273,12 +282,15 @@ pub fn parse(name: &str, arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
         "TS.MGET" => {
             let mut search = PartialSearch::default();
             let mut options = Options(arguments);
+            let mut latest = false;
             while let Some(option) = options.next() {
-                if option != "LATEST" && !search.accept(&option, &mut options)? {
+                if option == "LATEST" {
+                    latest = true;
+                } else if !search.accept(&option, &mut options)? {
                     return unsupported(shown(&option));
                 }
             }
-            Ok(TimeSeriesCommand::GetMany(search.finish()?))
+            Ok(TimeSeriesCommand::GetMany(search.finish()?, latest))
         }
         _ => Err(TimeSeriesError::UnknownCommand(shown(
             name.split_ascii_whitespace().next().unwrap_or_default(),
@@ -303,7 +315,8 @@ fn create_rule(arguments: &[&str]) -> Parsed<TimeSeriesCommand> {
         return Err(TimeSeriesError::WrongArity("ts.createrule"));
     }
     if !aggregation.eq_ignore_ascii_case("AGGREGATION") {
-        return wrong("AGGREGATION is required");
+        // As in Redis.
+        return Err(TimeSeriesError::WrongArity("ts.createrule"));
     }
     let function = self::function(function)?;
     let width_ms = width.parse().ok().filter(|width: &i64| *width > 0);
@@ -435,14 +448,14 @@ fn range_options(
         count: None,
         values: None,
         aggregation: None,
+        latest: false,
     };
     let mut search = None;
     let mut bucket_timestamp = None;
     let mut options = Options(words);
     while let Some(option) = options.next() {
         match &*option {
-            // This only concerns rollups.
-            "LATEST" => {}
+            "LATEST" => range.latest = true,
             "COUNT" => {
                 let count = options.number("Couldn't parse COUNT")?;
                 if count == 0 {
@@ -673,6 +686,7 @@ mod tests {
             count: None,
             values: None,
             aggregation: None,
+            latest: false,
         }
     }
 
@@ -748,17 +762,21 @@ mod tests {
             }),
             ..range(i64::MIN, 9)
         };
-        for options in [
-            "COUNT 3 AGGREGATION avg 10 BUCKETTIMESTAMP mid",
-            "BUCKETTIMESTAMP ~ latest ALIGN 0 aggregation AVG 10 COUNT 3",
+        for (options, latest) in [
+            ("COUNT 3 AGGREGATION avg 10 BUCKETTIMESTAMP mid", false),
+            (
+                "BUCKETTIMESTAMP ~ latest ALIGN 0 aggregation AVG 10 COUNT 3",
+                true,
+            ),
         ] {
             let found = run(&format!("TS.RANGE a - 9 {options}"));
+            let expected = RangeOptions {
+                latest,
+                ..expected.clone()
+            };
             assert_eq!(
                 found,
-                Ok(TimeSeriesCommand::Range(
-                    Clone::clone(&series),
-                    expected.clone()
-                ))
+                Ok(TimeSeriesCommand::Range(Clone::clone(&series), expected))
             );
         }
         let Ok(TimeSeriesCommand::Range(_, found)) = run("TS.RANGE a 1 + FILTER_BY_VALUE -1 inf")
@@ -795,7 +813,15 @@ mod tests {
         };
         // `filter` ends the list of names, whatever its case.
         let line = line.replace("filter FILTER", "filter");
-        assert_eq!(run(&line), Ok(TimeSeriesCommand::GetMany(expected)));
+        assert_eq!(
+            run(&line),
+            Ok(TimeSeriesCommand::GetMany(expected.clone(), false))
+        );
+        // As in Redis, it comes before the filters.
+        assert_eq!(
+            run(&line.replace("TS.MGET", "TS.MGET LATEST")),
+            Ok(TimeSeriesCommand::GetMany(expected, true))
+        );
         let Ok(TimeSeriesCommand::RangeMany(search, options)) =
             run("TS.MRANGE 1 2 WITHLABELS COUNT 5 FILTER a=1")
         else {
@@ -840,9 +866,10 @@ mod tests {
                 "wrong number of arguments for 'ts.create' command",
             ),
             (
-                "TS.INFO a",
-                "unknown command 'TS.INFO'. docs/REDIS.md lists those that Nova has",
+                "TS.ALTER a",
+                "unknown command 'TS.ALTER'. docs/REDIS.md lists those that Nova has",
             ),
+            ("TS.INFO a DEBUG", "TSDB: DEBUG is not supported"),
             ("TS.CREATE a RETENTION x", "TSDB: Couldn't parse RETENTION"),
             ("TS.CREATE a LABELS x", "TSDB: Couldn't parse LABELS"),
             (
@@ -908,7 +935,7 @@ mod tests {
             ),
             (
                 "TS.CREATERULE a b COUNT avg 60000",
-                "TSDB: AGGREGATION is required",
+                "wrong number of arguments for 'ts.createrule' command",
             ),
             (
                 "TS.CREATERULE a b AGGREGATION std.p 60000",

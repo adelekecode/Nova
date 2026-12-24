@@ -43,7 +43,7 @@ const COMMANDS: [(&str, Option<Right>); 23] = [
 ];
 
 /// Those that only clients of Redis have.
-const REDIS_COMMANDS: [(&str, Option<Right>); 17] = [
+const REDIS_COMMANDS: [(&str, Option<Right>); 18] = [
     ("ECHO x", None),
     ("SELECT 0", None),
     ("CLIENT ID", None),
@@ -53,6 +53,7 @@ const REDIS_COMMANDS: [(&str, Option<Right>); 17] = [
     ("TS.MGET FILTER a=b", Some(Right::Read)),
     ("TS.RANGE mem - +", Some(Right::Read)),
     ("TS.MRANGE - + FILTER a=b", Some(Right::Read)),
+    ("TS.INFO mem", Some(Right::Read)),
     ("INFO server", Some(Right::Read)),
     ("TS.ADD mem 1 2", Some(Right::Write)),
     ("TS.MADD mem 1 2", Some(Right::Write)),

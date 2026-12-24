@@ -280,11 +280,17 @@ still have points that may not be in it. A time that isn't set is `-`, and a lim
 ROLLUPS 1 cpu:1m cpu 1m MIN,MAX,SUM,COUNT 365d 1765800000000 - 0
 ```
 
-**`TS.CREATERULE`** of [Redis](REDIS.md#what-is-different) makes a rollup from one series into another that exists
-and has no points, with one function, which can also be `AVG`. Its values are the points of the destination, and its
-first value is that of the first period that starts after the rule was made. `ROLLUP` lists it under the name of the
-destination, with the source as its selector, and `ROLLUP REMOVE` of that name works like `TS.DELETERULE`: the
-destination keeps its values, and can be written again. Its limit is that of the destination when the rule was made.
+**`TS.CREATERULE`** of [Redis](REDIS.md#what-is-different) makes a rollup from one series into another that exists,
+with one function, which can also be `AVG`. Its values are the points of the destination. Its first value is that of
+the first period after the newest point that the source has when the rule is made, or of any period if the source is
+empty, so points that are written later count whatever their timestamps. The destination may already have points
+that are older than that first value, and the rule is refused if one of them isn't, with its timestamp. `ROLLUP`
+lists it under the name of the destination, with the source as its selector, and `ROLLUP REMOVE` of that name works
+like `TS.DELETERULE`: the destination keeps its values, and can be written again. Its limit is that of the
+destination when the rule was made. `TS.RANGE`, `TS.GET`, and `TS.MGET` show the value of each period as soon as the
+source has a later point, and with `LATEST` also that of the period so far. `QUERY` and `RANGE` show the values that
+the rollup has stored. Redis deletes the rule when the destination is deleted, and Nova refuses `DELETE` of the
+destination with `ROLLUP_OUTPUT` until `TS.DELETERULE`.
 
 ## Deleting points
 
