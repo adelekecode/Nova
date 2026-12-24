@@ -110,6 +110,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_series_nearly_full` | gauge | Whether 80% of the series exist that `max_series` or `max_memory_bytes` allow |
 | `nova_segments_waiting` | gauge | Segments in memory that wait for the disk |
 | `nova_segments`, `nova_segment_file_bytes` | gauge | Segments on disk |
+| `nova_merges_waiting`, `nova_merge_waiting_bytes` | gauge | Merges that would run if no new segments came, and the bytes they would read |
 | `nova_log_file_bytes` | gauge | Size of all logs |
 | `nova_disk_free_bytes`, `nova_disk_size_bytes` | gauge | The disk with the database. Missing on systems that don't tell |
 | `nova_disk_limit_bytes`, `nova_disk_low` | gauge | [Limits on free space](0012-full-and-slow-disks.md#two-limits), and whether less is left, by `limit`: `warning` or `minimum` |

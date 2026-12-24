@@ -665,6 +665,33 @@ fn a_damaged_segment_stays_where_it_is() {
     assert_eq!(found.len(), 60 * ROUNDS);
 }
 
+/// A damaged segment can't be merged, so neither it nor a merge that would need it is work that waits.
+#[test]
+fn a_damaged_segment_is_not_work_that_waits() {
+    let directory = tempdir().unwrap();
+    let mut limits = tight();
+    limits.memory.total_bytes += limits.memory.total_bytes / 2;
+    let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+    let mut round = 0;
+    let mut write_until = |segments: usize| {
+        while engine.disk_segment_count() < segments {
+            write_round(&engine, SERIES, round).unwrap();
+            wait_until_idle(&engine);
+            round += 1;
+        }
+    };
+    write_until(1);
+    let first = engine.shared.read_memory().disk()[0].path().to_owned();
+    damage_block(&first, 0);
+    // Three of the same size would be merged, if the first could be read.
+    write_until(crate::merge_policy::FAN_OUT);
+    wait_until_idle(&engine);
+    let status = engine.status();
+    assert_eq!(status.disk_segments, crate::merge_policy::FAN_OUT);
+    assert!(status.merge_failure.is_some());
+    assert_eq!((status.merges_waiting, status.merge_waiting_bytes), (0, 0));
+}
+
 /// While points can't move to disk, nothing is merged. That has to be made up for as soon as they can again.
 #[test]
 fn merging_goes_on_once_a_deletion_has_made_room_on_the_disk() {

@@ -1858,6 +1858,7 @@ impl Engine {
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         let deletions = memory.deletions();
+        let waiting_merges = self.shared.metrics.waiting_merges.get();
         EngineStatus {
             metrics: memory.index.metric_count(),
             series: memory.index.len(),
@@ -1867,6 +1868,8 @@ impl Engine {
             series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
+            merges_waiting: waiting_merges.0,
+            merge_waiting_bytes: waiting_merges.1,
             unusable_segments: memory.unusable_count(),
             gaps: gap_totals.0,
             missing_points: gap_totals.1,

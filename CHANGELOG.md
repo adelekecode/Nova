@@ -8,6 +8,10 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`/status` and `/metrics` show how much merging waits.** `nova_merges_waiting` is the number of merges that would run
+  one after the other if no new segments came, and `nova_merge_waiting_bytes` what they would read. Numbers that keep
+  rising mean that merging doesn't keep up with the writes.
+  [Metrics](docs/rfcs/0006-health-and-metrics.md)
 - **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
   `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
   in, and catches up after it was away. When the primary no longer has the logs that a replica needs, it sends a copy of

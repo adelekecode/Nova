@@ -597,6 +597,13 @@ impl Checkpointer {
             removal_at: None,
             refusals_seen: 0,
         };
+        // So that the status is right before the first round. Damage that no one has read yet isn't known.
+        let (_, divided) = checkpointer.sizes_to_merge();
+        checkpointer
+            .shared
+            .metrics
+            .waiting_merges
+            .count(&divided.sizes);
         thread::Builder::new()
             .name("nova-checkpoint".into())
             .spawn(move || checkpointer.run())
@@ -1474,28 +1481,9 @@ impl Checkpointer {
                 removed = Err(error);
             }
             self.keep_reserve();
-            let (segments, places, in_round, older) = {
-                let files = self.shared.lock_files();
-                let in_round = files.notes.in_round().clone();
-                (
-                    files.store.segments().to_vec(),
-                    divisions(&files.store),
-                    in_round,
-                    // These stay as they are while one before them can't be read, so that the order of segments is
-                    // kept.
-                    files.store.older_than_unusable(),
-                )
-            };
-            let sizes = segments.iter().enumerate().map(|(position, segment)| {
-                let path = segment.path();
-                // This keeps it and the segments on either side of it apart.
-                if self.damaged.contains(path) || in_round.contains(path) || position < older {
-                    FINISHED_BYTES
-                } else {
-                    segment.file_bytes()
-                }
-            });
-            let divided = Divided::new(&sizes.collect::<Vec<_>>(), &places);
+            let (segments, divided) = self.sizes_to_merge();
+            // Also when this merge fails or has no room: then it still waits.
+            self.shared.metrics.waiting_merges.count(&divided.sizes);
             let next = self
                 .next_relief(&segments, &divided)
                 .or_else(|| next_merge(&divided.sizes));
@@ -1523,6 +1511,33 @@ impl Checkpointer {
                 return Ok(());
             }
         }
+    }
+
+    /// Returns the segments on disk, and their sizes as the merge policy sees them: with [`FINISHED_BYTES`] for those
+    /// that can't be merged now, and between those that no merge may join.
+    fn sizes_to_merge(&self) -> (Vec<Arc<DiskSegment>>, Divided) {
+        let (segments, places, in_round, older) = {
+            let files = self.shared.lock_files();
+            let in_round = files.notes.in_round().clone();
+            (
+                files.store.segments().to_vec(),
+                divisions(&files.store),
+                in_round,
+                // These stay as they are while one before them can't be read, so that the order of segments is kept.
+                files.store.older_than_unusable(),
+            )
+        };
+        let sizes = segments.iter().enumerate().map(|(position, segment)| {
+            let path = segment.path();
+            // This keeps it and the segments on either side of it apart.
+            if self.damaged.contains(path) || in_round.contains(path) || position < older {
+                FINISHED_BYTES
+            } else {
+                segment.file_bytes()
+            }
+        });
+        let divided = Divided::new(&sizes.collect::<Vec<_>>(), &places);
+        (segments, divided)
     }
 
     /// Returns the positions of sizes whose segments have indexes that take up memory that writes may need soon.
