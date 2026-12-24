@@ -51,6 +51,8 @@ To keep a query, choose **Save**: under a name, or as a chart on a [dashboard](d
 | Markdown | A table in a document |
 | Nova commands | Storing the same points in another database. It's only there if the rows are points as they are stored |
 
+CSV has every name exactly as it is stored, and a spreadsheet can take one that starts with `=` for a formula. If other people choose your names, use the Excel format for spreadsheets.
+
 Times in files are in UTC. On the page, they are in your own time zone.
 
 ## See what is stored

@@ -1,4 +1,5 @@
 import { Fragment, useId, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
+import { requestSnippets, type Snippet } from "../lib/requests.ts";
 import { CopyButton } from "./basics.tsx";
 
 const NOVA = /("(?:[^"\\]|\\.)*")|(\b[A-Z]{2,}\b)|([A-Za-z_]\w*)(?=\s*(?:=~|!=|!~|=))|(-?\b\d[\w.]*\b|\bnow\b)/g;
@@ -28,7 +29,7 @@ export const Program = ({ children }: { children: string }) => (
   <>{colored(children, PROGRAM, ["text-faint", text, `font-semibold ${label}`, number])}</>
 );
 
-export type Snippet = { name: string; code: string };
+export { requestSnippets };
 
 // One choice for all code on every page, kept for the next visit.
 const languageListeners = new Set<() => void>();
@@ -72,16 +73,6 @@ export function Snippets({ snippets, className = "" }: { snippets: Snippet[]; cl
     </div>
   );
 }
-
-/** A request with this body, in each language. */
-export const requestSnippets = (path: string, body: string, url: string, key: string): Snippet[] => {
-  const indented = (spaces: number) => body.replaceAll("\n", `\n${" ".repeat(spaces)}`);
-  return [
-    { name: "curl", code: `curl ${url}/v1/${path} \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '${indented(2)}'` },
-    { name: "Python", code: `import requests\n\nanswer = requests.post(\n    "${url}/v1/${path}",\n    headers={"Authorization": "Bearer ${key}"},\n    json=${indented(4)},\n)\nprint(answer.json())` },
-    { name: "JavaScript", code: `const answer = await fetch("${url}/v1/${path}", {\n  method: "POST",\n  headers: {\n    Authorization: "Bearer ${key}",\n    "Content-Type": "application/json",\n  },\n  body: JSON.stringify(${indented(2)}),\n});\nconsole.log(await answer.json());` },
-  ];
-};
 
 export const writeSnippets = (url: string, key: string) =>
   requestSnippets("write", `{\n  "metric": "temperature",\n  "labels": {"room": "kitchen"},\n  "value": 21.5\n}`, url, key);

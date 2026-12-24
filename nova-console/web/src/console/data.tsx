@@ -415,19 +415,19 @@ function Points({
   const { points } = stored;
   const found = useMemo(() => labelsOf(points), [points]);
   const names = isEverything
-    ? ""
-    : [
-        ...new Set([
-          ...(labels.data ?? []).map((label) => label.name),
-          ...found,
-        ]),
-      ]
-        .sort()
-        .join("\n");
+    ? "[]"
+    : JSON.stringify(
+        [
+          ...new Set([
+            ...(labels.data ?? []).map((label) => label.name),
+            ...found,
+          ]),
+        ].sort(),
+      );
   // A row stays the same object while its point does, so that the chosen one stays chosen.
   const rowOf = useMemo(() => {
     const made = new WeakMap<StoredPoint, Row>(),
-      list = names ? names.split("\n") : [];
+      list = JSON.parse(names) as string[];
     return (point: StoredPoint) => {
       let row = made.get(point);
       if (!row)
@@ -459,7 +459,7 @@ function Points({
             { name: "labels", kind: "text" as const },
             { name: "value", kind: "number" as const },
           ]
-        : pointColumns(names ? names.split("\n") : [], false),
+        : pointColumns(JSON.parse(names) as string[], false),
       rows: points.map(rowOf),
       isStored: true,
     }),

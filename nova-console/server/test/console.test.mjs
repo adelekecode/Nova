@@ -5,6 +5,7 @@
 // local.mjs says which programs it uses.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
@@ -828,6 +829,43 @@ test("requests that come too fast are slowed down", async () => {
   );
   assert.ok(answers.some((answer) => answer.status === 429));
   assert.ok(answers.every((answer) => [200, 429].includes(answer.status)));
+});
+
+test("an alert fires for each series, however long its name is", async () => {
+  // Random, because Postgres would make anything else short enough for its indexes.
+  const long = randomBytes(5000).toString("hex"),
+    path = `/databases/${shop.id}/alerts`;
+  const points = [long, "short", "line\nbreak"].map((name) => ({
+    metric: "waiting",
+    labels: { name },
+    value: 5,
+  }));
+  assert.deepEqual((await api("write", key, { points })).body, { written: 3 });
+  const made = await ada("POST", path, {
+    name: "Too many",
+    selector: "waiting",
+    function: "last",
+    window_ms: 3_600_000,
+    condition: "above",
+    threshold: 1,
+    for_ms: 0,
+    channel_ids: [],
+    is_enabled: true,
+  });
+  assert.equal(made.status, 201, JSON.stringify(made));
+  // Every rule is checked once a minute.
+  let states = [];
+  for (let tries = 0; tries < 140 && !states.length; tries++) {
+    await sleep(500);
+    ({ states } = (await ada("GET", path)).body.alerts[0]);
+  }
+  assert.deepEqual(
+    states.map(({ series, is_firing }) => [series, is_firing]).sort(),
+    [long, "short", "line\\nbreak"]
+      .map((name) => [`waiting{name="${name}"}`, true])
+      .sort(),
+    log,
+  );
 });
 
 test("a deleted database is gone with its files and keys", async () => {

@@ -18,9 +18,17 @@ const headings = (columns: Column[]) =>
     (column) => (column.kind === "number" && column.title) || column.name,
   );
 
-function delimited(columns: Column[], rows: Row[], mark: string): string {
+function delimited(
+  columns: Column[],
+  rows: Row[],
+  mark: string,
+  isPasted = false,
+): string {
   const quoted = (cell: Cell) => {
-    const text = cell === null ? "" : String(cell);
+    // Spreadsheets run a pasted text that starts like a formula, unless a ' comes first, which they don't show.
+    const start =
+      isPasted && typeof cell === "string" && /^[=+\-@]/.test(cell) ? "'" : "";
+    const text = cell === null ? "" : start + String(cell);
     return text.includes(mark) || /["\r\n]/.test(text)
       ? `"${text.replaceAll('"', '""')}"`
       : text;
@@ -54,8 +62,8 @@ const markdown = (columns: Column[], rows: Row[]) => {
         cell === null
           ? ""
           : String(cell)
-              .replaceAll("|", "\\|")
-              .replace(/\s*\n\s*/g, " "),
+              .replace(/[\\|<[`]/g, "\\$&")
+              .replace(/\s*[\r\n]\s*/g, " "),
       )
       .join(" | ")} |`;
   return [
@@ -186,7 +194,7 @@ export function ExportMenu({
     }
   };
   const copy = () =>
-    navigator.clipboard.writeText(delimited(sheet.columns, rows, "\t")).then(
+    navigator.clipboard.writeText(delimited(sheet.columns, rows, "\t", true)).then(
       () => say("Copied"),
       () => say("The browser refused"),
     );
