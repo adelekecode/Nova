@@ -73,7 +73,8 @@ const folderOf = ({ id }) => join(folders, id);
 const lose = (...databases) => databases.forEach((database) => rmSync(folderOf(database), { recursive: true }));
 const write = (database, value) => viaKey("write", database.key, { metric: "kept", value });
 const valuesIn = async (database) => {
-  const { body } = await viaKey("query", database.key, { metric: "kept", from: "-1h" });
+  const { status, body } = await viaKey("query", database.key, { metric: "kept", from: "-1h" });
+  assert.equal(status, 200, JSON.stringify(body));
   return body.series.flatMap(({ points }) => points.map(([, value]) => value));
 };
 /** The names of backups only differ by the second. */
@@ -145,6 +146,10 @@ test("a lost database comes back from its newest backup, and its owner is told",
   assert.ok(storage.asked.every((asked) => asked.startsWith("GET ")));
   assert.ok(!storage.asked.some((asked) => asked.includes(older + ".nbk") && !asked.includes("start-after")));
   assert.deepEqual(readdirSync(join(folders, ".backups")), []);
+  // Each database starts by itself, so this one may still be at it.
+  cookie = other.cookie;
+  await running(other);
+  cookie = shop.cookie;
   assert.deepEqual(await valuesIn(other), [5]);
   assert.equal((await write(shop, 4)).status, 200);
   assert.equal((await ask("POST", `/databases/${shop.id}/loss-seen`)).status, 204);
