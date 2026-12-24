@@ -10,8 +10,8 @@ use std::{
 use nova_compression::CodecError;
 use nova_storage::{
     BlockFault, CheckedSegment, DeletedPoints, GapFault, LossNotes, OpenFiles, RepairedSegment,
-    Segment, SegmentStore, StorageError, check_segments, live_segments, load_gaps, migrate_segment,
-    repair_segments, segment_number,
+    Segment, SegmentStore, StorageError, backup_times, check_segments, live_segments, load_gaps,
+    migrate_segment, repair_segments, segment_number,
 };
 use nova_types::{Point, SeriesKey};
 use proptest::{prelude::*, sample::Index};
@@ -32,13 +32,17 @@ fn path(directory: &Path, number: usize) -> PathBuf {
 /// Creates a store whose live segments have these contents, numbered from 1 on.
 fn store(segments: &[Vec<u8>]) -> TempDir {
     let directory = tempdir().unwrap();
+    store_in(directory.path(), segments);
+    directory
+}
+
+fn store_in(directory: &Path, segments: &[Vec<u8>]) {
     for (number, contents) in (1..).zip(segments) {
-        fs::write(path(directory.path(), number), contents).unwrap();
+        fs::write(path(directory, number), contents).unwrap();
     }
     let numbers: Vec<_> = (1..).take(segments.len()).collect();
     let manifest = layout::manifest(5, 3, &numbers);
-    fs::write(directory.path().join("MANIFEST"), manifest).unwrap();
-    directory
+    fs::write(directory.join("MANIFEST"), manifest).unwrap();
 }
 
 /// Changes the first byte of the first block.
@@ -408,6 +412,50 @@ fn what_was_repaired_before_an_error_is_reported() {
     assert_eq!(noted(), [1, 2]);
     assert!(repair(directory, check(directory)).unwrap().is_empty());
     assert_eq!(noted(), [1, 2]);
+}
+
+/// `TIMES` has the times of a repaired segment under its new number, and not under the old one, also if the repair
+/// stopped before the manifest changed, or after that but before `TIMES` did.
+#[test]
+fn the_times_of_a_repaired_segment_go_with_its_new_number() {
+    let mut contents = layout::segment(NEWEST, &sample(), &SMALLEST);
+    damage_first_block(&mut contents);
+    let root = tempdir().unwrap();
+    let directory = root.path().join("segments");
+    fs::create_dir(&directory).unwrap();
+    store_in(&directory, &[contents]);
+    drop(SegmentStore::open(&directory).unwrap());
+    // Which numbers `TIMES` knows of, besides the live one, and whether it knows that one.
+    let known = || {
+        let live = SegmentStore::open(&directory)
+            .unwrap()
+            .live_numbers()
+            .to_vec();
+        assert_eq!(live.len(), 1);
+        let others: Vec<_> = (1..10)
+            .filter(|&number| number != live[0] && backup_times(root.path(), number).is_some())
+            .collect();
+        (
+            live[0],
+            others,
+            backup_times(root.path(), live[0]).is_some(),
+        )
+    };
+    assert_eq!(known(), (1, vec![], true));
+    let before = fs::read(directory.join("TIMES")).unwrap();
+
+    // Stopped before the manifest changed.
+    fs::create_dir(directory.join("MANIFEST.tmp")).unwrap();
+    assert!(repair(&directory, check(&directory)).is_err());
+    fs::remove_dir(directory.join("MANIFEST.tmp")).unwrap();
+    assert_eq!(known(), (1, vec![], true));
+
+    assert_eq!(repair(&directory, check(&directory)).unwrap().len(), 1);
+    let (number, others, has_times) = known();
+    assert!(number > 1 && others.is_empty() && has_times);
+    // Stopped after the manifest changed, but before `TIMES` did.
+    fs::write(directory.join("TIMES"), &before).unwrap();
+    assert_eq!(known(), (number, vec![], true));
 }
 
 /// A migration only writes intact, live segments again. Damaged ones are for a repair, which says what is lost.

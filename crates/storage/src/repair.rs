@@ -440,9 +440,9 @@ pub fn repair_segments(
         // The original has to have its second name before it stops being live, or the next start would
         // delete it.
         let backup = files::keep_original(&path)?;
-        // The notes of what is left out go before the manifest. Until it no longer has the segment, the engine counts
-        // the notes of its blocks and puts these aside, so that a stop in between neither loses the loss nor counts it
-        // twice.
+        // The notes of what is left out go before the manifest. While it still has the segment, the engine counts the
+        // notes of its blocks and forgets these at its start, since this writes them again. So a stop in between
+        // neither loses the loss nor counts it twice.
         let carried = carry_notes(number, &lost, &stored, notes.noticed_ms);
         let earlier = stored.len();
         stored.retain(|note| note.block.is_some() || note.segment != number);

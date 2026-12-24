@@ -9,7 +9,6 @@
 //! lacked them. They end once nobody could see the points anymore if they were there: see [`left_of`].
 
 use std::{
-    mem,
     path::Path,
     sync::{
         Mutex, MutexGuard, PoisonError,
@@ -64,9 +63,6 @@ struct State {
     /// What `GAPS` has about segments that this database never got or that a repair replaced, which reads look up in
     /// [`crate::memory::LeftOut`] instead.
     wide: Vec<Gap>,
-    /// Notes without a block of segments that are still in use, which a repair wrote before it was cut short. The
-    /// notes of the segment's blocks say the same until a repair replaces it, so these count only after that.
-    waiting: Vec<Gap>,
     /// Blocks that were found damaged, but have no note yet.
     suspects: Vec<Suspect>,
 }
@@ -100,30 +96,28 @@ impl GapBook {
         *book.lock() = State {
             notes,
             wide,
-            waiting: Vec::new(),
             suspects: Vec::new(),
         };
         Ok(book)
     }
 
     /// Settles the notes with the live segments, also those that can't be read, and those that can, each in ascending
-    /// order. Notes of blocks of other segments are gone, since a repair or a merge replaced them. Notes without a block
-    /// of segments that can be read wait until a repair replaces the segment, so that nothing counts twice. Returns all
-    /// notes if some went.
+    /// order. Returns all notes if some went.
+    ///
+    /// Notes of blocks of other segments go, since a repair or a merge replaced them. So do notes without a block of
+    /// segments that can be read: a repair wrote them before it was cut short, before the manifest no longer had the
+    /// segment. The notes of its blocks still say what they would, and the next repair notes it again. Kept, they would
+    /// count twice once the segment is gone for another reason, such as a merge or expiry.
     pub fn settle(&self, live: &[u64], readable: &[u64]) -> Option<Vec<Gap>> {
         let is_live = |note: &Gap| live.binary_search(&note.segment).is_ok();
-        let is_readable = |note: &Gap| readable.binary_search(&note.segment).is_ok();
+        let is_unread = |note: &Gap| readable.binary_search(&note.segment).is_err();
         let mut state = self.lock();
-        let before = state.notes.len();
+        let before = state.notes.len() + state.wide.len();
         state.notes.retain(is_live);
-        let (waiting, wide) = mem::take(&mut state.wide)
-            .into_iter()
-            .partition(is_readable);
-        state.wide = wide;
-        state.waiting = waiting;
+        state.wide.retain(is_unread);
         self.count
             .store(state.notes.len() + state.suspects.len(), Ordering::Relaxed);
-        (state.notes.len() < before).then(|| state.all())
+        (state.notes.len() + state.wide.len() < before).then(|| state.all())
     }
 
     /// Does what [`GapBook::settle`] does with the segments of a store, and stores the notes in a directory if some
@@ -136,7 +130,7 @@ impl GapBook {
         if let Some(notes) = self.settle(&live, &readable)
             && let Err(error) = store_gaps(directory, self.next_generation(), &notes)
         {
-            warn!(%error, "failed to forget notes of blocks of segments that are gone");
+            warn!(%error, "failed to forget notes that a repair or a merge made out of date");
         }
     }
 
@@ -227,7 +221,7 @@ impl GapBook {
             suspect.due = Instant::now() + *pause;
             return None;
         }
-        if state.notes.len() + state.wide.len() + state.waiting.len() >= MAX_GAPS {
+        if state.notes.len() + state.wide.len() >= MAX_GAPS {
             // It isn't read again before the next start.
             state.suspects[position].due =
                 Instant::now() + Duration::from_secs(u64::from(u32::MAX));
@@ -253,12 +247,9 @@ impl GapBook {
         !self.lock().wide.is_empty()
     }
 
-    /// Returns every note as it would be with others of segments that this database never got. Notes that wait for a
-    /// repair to replace their segment stay as they are.
+    /// Returns every note as it would be with others of segments that this database never got.
     pub fn notes_with(&self, wide: &[Gap]) -> Vec<Gap> {
-        let state = self.lock();
-        let all = state.notes.iter().chain(wide).chain(&state.waiting);
-        all.cloned().collect()
+        self.lock().notes.iter().chain(wide).cloned().collect()
     }
 
     /// Replaces the notes of segments that this database never got.
@@ -303,8 +294,7 @@ impl GapBook {
 impl State {
     /// Returns every note, as `GAPS` has them.
     fn all(&self) -> Vec<Gap> {
-        let all = self.notes.iter().chain(&self.wide).chain(&self.waiting);
-        all.cloned().collect()
+        self.notes.iter().chain(&self.wide).cloned().collect()
     }
 }
 
@@ -479,8 +469,8 @@ mod tests {
         }
     }
 
-    /// Notes of blocks of segments that are gone go, and notes without a block of segments still in use count only once
-    /// they are gone. Until then they are stored with the others, also when those change.
+    /// Notes of blocks of segments that are gone go, and so do notes without a block of segments that can be read, which
+    /// a repair that was cut short left. Those of segments that are gone or can't be read stay.
     #[test]
     fn notes_settle_with_the_segments() {
         let directory = tempdir().unwrap();
@@ -502,14 +492,10 @@ mod tests {
         let all = book.settle(&[2, 7], &[2]).unwrap();
         assert_eq!(
             segments(all),
-            [(2, Some(8)), (1, None), (3, None), (7, None), (2, None)]
+            [(2, Some(8)), (1, None), (3, None), (7, None)]
         );
         assert_eq!(segments(book.wide()), [(1, None), (3, None), (7, None)]);
         assert_eq!(book.totals(), (4, 20));
         assert!(book.settle(&[2, 7], &[2]).is_none());
-
-        let left = [note(3, None, "disk", 300)];
-        let all = book.notes_with(&left);
-        assert_eq!(segments(all), [(2, Some(8)), (3, None), (2, None)]);
     }
 }

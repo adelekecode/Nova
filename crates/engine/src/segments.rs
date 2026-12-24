@@ -149,7 +149,7 @@ mod tests {
     use crate::{
         Description, DiskLimits, Engine, EngineError, RestoreOptions, SEGMENTS_DIRECTORY_NAME,
         checkpoint::tests::{damage_block, limits, remove_both, write_both},
-        restore,
+        find_losses, restore,
         retention::tests::wait_until,
         system_time,
     };
@@ -287,8 +287,9 @@ mod tests {
     }
 
     /// A repair notes what it leaves out before the manifest no longer has the segment. If it stops in between, the
-    /// notes of the segment's blocks still count, and the new ones don't, so nothing counts twice. A second repair then
-    /// notes the same once.
+    /// notes of the segment's blocks still count, and the new ones don't, so nothing counts twice, and the loss can't be
+    /// accepted yet. A start forgets the new ones, so that they don't count either when a merge or expiry takes the
+    /// segment away later. A second repair then notes the same once.
     #[test]
     fn a_repair_cut_short_counts_nothing_twice() {
         let directory = tempdir().unwrap();
@@ -311,6 +312,10 @@ mod tests {
         (carried.block, carried.summary) = (None, None);
         notes.push(carried);
         nova_storage::store_gaps(directory.path(), generation + 1, &notes).unwrap();
+        let losses = find_losses(directory.path()).unwrap();
+        assert!(losses.all().is_empty());
+        assert!(losses.accept(&[1]).is_err());
+        drop(losses);
         let counted = |engine: &Engine| {
             wait_until("the notes to be checked", || {
                 engine.shared.signals.is_waiting()
@@ -326,7 +331,9 @@ mod tests {
         let engine = Engine::open(directory.path()).unwrap();
         assert_eq!(counted(&engine), (lost.clone(), 1, block, 1));
         drop(engine);
-        assert_eq!(stored().1.len(), 2);
+        let notes = stored().1;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].block.is_some());
 
         let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
         assert_eq!(repair(inspection).len(), 1);
@@ -336,6 +343,44 @@ mod tests {
         let notes = stored().1;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].block, None);
+    }
+
+    /// What a repair left out can be accepted as lost under the number of the damaged segment, once: not before the
+    /// repair, since the segment can be read, and not a second time. A second repair doesn't bring it back.
+    #[test]
+    fn a_loss_that_a_repair_left_can_be_accepted_once() {
+        let directory = tempdir().unwrap();
+        let points: Vec<_> = (0..10_000).map(|time| (time, 1.0)).collect();
+        add_segment(directory.path(), &points);
+        let path = list_segments(directory.path()).unwrap()[0].path.clone();
+        damage_block(&path, 1);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(lacked(&engine).len(), 1);
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap().1;
+        wait_until("a note about the block", || stored().len() == 1);
+        drop(engine);
+        let accept = || {
+            let losses = find_losses(directory.path()).unwrap();
+            let numbers: Vec<_> = losses.all().keys().copied().collect();
+            (numbers, losses.accept(&[1]).is_ok())
+        };
+        assert_eq!(accept(), (vec![], false));
+
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert_eq!(repair(inspection).len(), 1);
+        assert_eq!(accept(), (vec![1], true));
+        assert!(stored().is_empty());
+        assert_eq!(accept(), (vec![], false));
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert!(repair(inspection).is_empty());
+        assert!(stored().is_empty());
+        let engine = Engine::open(directory.path()).unwrap();
+        wait_until("the notes to be checked", || {
+            engine.shared.signals.is_waiting()
+        });
+        assert!(lacked(&engine).is_empty());
+        let status = engine.status();
+        assert_eq!((status.gaps, status.missing_points), (0, 0));
     }
 
     /// What a query of all points of `cpu` lacks: the times, and at most how many points.

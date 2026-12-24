@@ -243,7 +243,7 @@ fn only_segments_that_are_lost_can_be_given_up() {
 }
 
 /// A repair that stopped after it noted what it leaves out of a segment, but before the manifest no longer had the
-/// segment, leaves notes that don't count yet, since the notes of its blocks still do. They aren't offered either.
+/// segment, leaves notes that don't count, since the notes of its blocks still do. They aren't offered either.
 #[test]
 fn notes_of_a_segment_that_a_repair_has_yet_to_replace_are_no_loss() {
     let setup = setup();
@@ -258,4 +258,6 @@ fn notes_of_a_segment_that_a_repair_has_yet_to_replace_are_no_loss() {
     let engine = setup.open(directory.path());
     assert!(!lacks(&engine, "cpu") && lacks(&engine, "other"));
     assert_eq!(engine.status().gaps, 1);
+    // The start forgot them, since the next repair notes them again.
+    assert_eq!(load_gaps(directory.path()).unwrap().1, notes[1..]);
 }
