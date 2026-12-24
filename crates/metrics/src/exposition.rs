@@ -32,6 +32,7 @@ impl Exposition {
         help: &str,
         values: impl IntoIterator<Item = (Labels<'a>, impl Display)>,
     ) {
+        debug_assert!(!name.ends_with("_total"), "{name} would end with it twice");
         self.describe(name, "counter", help);
         for (labels, value) in values {
             self.sample(name, "_total", labels, None, value);

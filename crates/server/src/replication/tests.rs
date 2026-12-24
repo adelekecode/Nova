@@ -1691,6 +1691,13 @@ async fn check_witness(witness: &Server) {
     assert!(info.starts_with('-'), "{info}");
     // scripts/install.sh relies on this text to restart a witness.
     assert_eq!(witness.monitor.primary_readiness(), Err("not the primary"));
+    // An alert for a primary without replicas must not fire for a witness.
+    let metrics = witness.monitor.exposition();
+    assert!(!metrics.contains("\nnova_replicas "), "{metrics}");
+    assert!(
+        metrics.contains("\nnova_failover_voters_reachable "),
+        "{metrics}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3533,6 +3540,14 @@ async fn an_up_to_date_replica_takes_over_once_the_witness_is_back() {
         back.elapsed()
     );
     assert_eq!(replica.timestamps("cpu"), [1]);
+    let metrics = replica.monitor.exposition();
+    for line in [
+        "\nnova_failovers_total 1\n",
+        "\nnova_failover_messages_dropped_total ",
+        "\nnova_replicas 0\n",
+    ] {
+        assert!(metrics.contains(line), "{line} in:\n{metrics}");
+    }
     replica.stop().await;
     witness.stop().await;
 }
