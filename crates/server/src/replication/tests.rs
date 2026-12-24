@@ -382,11 +382,17 @@ async fn a_replica_says_that_its_primary_is_full_and_joins_once_there_is_a_place
         None,
     );
     write(primary.address, "cpu", 1..=3).await;
-    let mut only = BufReader::new(TcpStream::connect(primary.address).await.unwrap());
-    only.write_all(b"PING\n").await.unwrap();
-    let mut answer = String::new();
-    only.read_line(&mut answer).await.unwrap();
-    assert_eq!(answer, "PONG\n");
+    // The place of the connection that wrote is free a moment after it was closed.
+    let only = loop {
+        let mut only = BufReader::new(TcpStream::connect(primary.address).await.unwrap());
+        let mut answer = String::new();
+        // A connection that is refused can be closed before the command is sent, or while its answer is read.
+        let is_sent = only.write_all(b"PING\n").await.is_ok();
+        if is_sent && only.read_line(&mut answer).await.is_ok() && answer == "PONG\n" {
+            break only;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
 
     let replica_directory = data_directory();
     let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;

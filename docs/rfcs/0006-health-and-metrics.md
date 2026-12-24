@@ -109,6 +109,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_memory_bytes`, `nova_memory_limit_bytes` | gauge | Estimated memory, and when writes have to wait |
 | `nova_memory_short` | gauge | Whether series and the indexes of segments leave so little memory that writes are refused, or may be soon |
 | `nova_memory_level` | gauge | How short memory is on the machine, from 0 to 3. Nova [uses less](../OPERATIONS.md#when-memory-gets-short) at each level |
+| `nova_allocator_allocated_bytes`, `nova_allocator_active_bytes`, `nova_allocator_resident_bytes`, `nova_allocator_retained_bytes` | gauge | Memory as jemalloc counts it, which Nova uses on Linux: in blocks in use, in the pages with such blocks, in all pages from the system, and given back to it. [How to read them](../OPERATIONS.md) |
 | `nova_series_nearly_full` | gauge | Whether 80% of the series exist that `max_series` or `max_memory_bytes` allow |
 | `nova_segments_waiting` | gauge | Segments in memory that wait for the disk |
 | `nova_segments`, `nova_segment_file_bytes` | gauge | Segments on disk |

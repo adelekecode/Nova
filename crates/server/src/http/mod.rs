@@ -1194,7 +1194,7 @@ mod tests {
     async fn full_requests_wait_while_memory_is_short() {
         const SENDERS: usize = 8;
         let server = Server::start().await;
-        server.monitor.pressure.set_level(2);
+        server.monitor.pressure.fix_level(2);
         let started = Instant::now();
         let mut streams = Vec::new();
         for sender in 0..SENDERS {
@@ -1226,7 +1226,7 @@ mod tests {
         let mut limits = ServerLimits::default();
         limits.query.timeout = Duration::from_millis(300);
         let server = Server::start_with(limits).await;
-        server.monitor.pressure.set_level(2);
+        server.monitor.pressure.fix_level(2);
         // More than there is now, so nothing else has room until this is too slow.
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
         let mut slow = TcpStream::connect(server.address).await.unwrap();
