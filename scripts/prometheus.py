@@ -4,11 +4,14 @@
     python3 scripts/prometheus.py path/to/prometheus
 
 Nova is stopped, killed, and runs out of disk space meanwhile. In the end, both must have the same samples, except for
-the series that Nova can't store.
+the series that Nova can't store. Then Prometheus sends as a user that may only use some metrics: Nova must have the
+samples of those, and refuse the others.
 """
 
 import argparse
 import base64
+import hashlib
+import os
 import http.client
 import http.server
 import json
@@ -141,8 +144,10 @@ def series(name, labels, value):
 class Listener:
     """Reads every request on its way from Prometheus to Nova, since neither shows the notes that a series ended."""
 
-    def __init__(self, nova_port):
+    def __init__(self, nova_port, fits=can_be_stored):
+        """`fits` says whether Nova stores a series, from its labels."""
         self.nova_port = nova_port
+        self.fits = fits
         self.lock = threading.Lock()
         self.ended = set()
         self.statuses = {}
@@ -176,7 +181,7 @@ class Listener:
         message = read_message(expand(body))
         samples = sum(len(samples) for _, samples in message)
         stored = answer.getheader(WRITTEN)
-        fitting = sum(len(samples) for labels, samples in message if can_be_stored(labels))
+        fitting = sum(len(samples) for labels, samples in message if self.fits(labels))
         if stored is None or int(stored) != fitting:
             self.problems.append(f"{stored} of {samples} samples were stored instead of {fitting}: {text}")
             return
@@ -302,7 +307,8 @@ def free_port():
 
 
 class Nova:
-    def __init__(self, program, folder):
+    def __init__(self, program, folder, users=""):
+        """`users` is what the users file has, besides `default` of the password file."""
         self.program = program
         self.folder = folder
         self.port = free_port()
@@ -310,11 +316,13 @@ class Nova:
         self.process = None
         (folder / "password").write_text(PASSWORD)
         (folder / "password").chmod(0o600)
+        (folder / "users.toml").write_text(users)
 
     def start(self, *options):
         command = [self.program, "--listen", "127.0.0.1:0", "--http-listen", f"127.0.0.1:{self.port}", "--no-banner"]
         command += ["--data-dir", self.folder / "nova", "--password-file", self.folder / "password", *options]
-        self.process = subprocess.Popen(command, stdout=self.log, stderr=self.log)
+        environment = {**os.environ, "NOVA_USERS_FILE": str(self.folder / "users.toml")}
+        self.process = subprocess.Popen(command, stdout=self.log, stderr=self.log, env=environment)
         wait_for(f"http://127.0.0.1:{self.port}/ready", self.process)
 
     def stop(self, how=signal.SIGTERM):
@@ -346,7 +354,9 @@ def wait_for(address, process):
 
 
 class Prometheus:
-    def __init__(self, program, folder, target_port, nova_port):
+    def __init__(self, program, folder, target_port, nova_port, user="default"):
+        """Sends as `user`, whose password is in the file of that name in `folder`, or in `password`."""
+        password = folder / (user if user != "default" else "password")
         (folder / "prometheus.yml").write_text(f"""
 global:
   scrape_interval: 1s
@@ -358,8 +368,8 @@ scrape_configs:
 remote_write:
   - url: http://127.0.0.1:{nova_port}{PATH}
     basic_auth:
-      username: default
-      password_file: {folder / "password"}
+      username: {user}
+      password_file: {password}
     queue_config:
       batch_send_deadline: 1s
     metadata_config:
@@ -464,6 +474,74 @@ def check(arguments, folder):
         nova.stop(signal.SIGKILL)
 
 
+# What the user `team` may use, of what the target has.
+ALLOWED = ("test_wave", "test_seconds_bucket", "test_seconds_sum", "test_seconds_count")
+
+
+def check_limited(arguments, folder):
+    """Prometheus sends as a user that may only use some metrics."""
+    target = Target()
+    kind = [("Content-Type", "text/plain; version=1.0.0; escaping=allow-utf-8; charset=utf-8")]
+    target_port = serve(lambda body, headers: (200, kind, target.metrics().encode()))
+    target.added = {"instance": f"127.0.0.1:{target_port}", "job": "test"}
+    team_password = "only-for-the-team"
+    (folder / "team").write_text(team_password)
+    users = (
+        '[users.team]\nrights = ["read", "write"]\n'
+        f'password_sha256 = ["{hashlib.sha256(team_password.encode()).hexdigest()}"]\n'
+        'metrics = ["test_wave", "test_seconds_*"]\n'
+    )
+    nova = Nova(arguments.nova, folder, users)
+    listener = Listener(nova.port, lambda labels: can_be_stored(labels) and labels.get("__name__") in ALLOWED)
+    nova.start()
+    prometheus = Prometheus(arguments.prometheus, folder, target_port, serve(listener.forward), "team")
+    try:
+        step("Prometheus sends as a user that may only use some metrics", 10)
+        until = int(time.time() * 1000)
+        problems = []
+        for _ in range(30):
+            time.sleep(2)
+            expected = {
+                name: {at: bits(value) for at, value in samples.items() if at <= until}
+                for name, samples in prometheus.samples().items()
+                if dict(name)["__name__"] in ALLOWED
+            }
+            found = {}
+            for metric in ALLOWED:
+                found.update(nova.samples(metric))
+            found = {name: {at: bits(value) for at, value in samples.items() if at <= until} for name, samples in found.items()}
+            problems = [
+                f"{dict(name)}: missing {sorted(expected[name].items() - found.get(name, {}).items())[:3]}"
+                for name in expected
+                if not expected[name].items() <= found.get(name, {}).items()
+            ]
+            failed = prometheus.counter("prometheus_remote_storage_samples_failed_total")
+            if not problems and expected and failed == listener.refused > 0:
+                break
+        print(f"{sum(map(len, expected.values()))} samples of {len(expected)} series of the user's metrics")
+        print(f"{listener.refused} samples of other metrics were refused, and {failed:.0f} for Prometheus")
+        problems += listener.problems[:5]
+        if not expected:
+            problems.append("Prometheus has none of the user's metrics")
+        if failed != listener.refused or failed == 0:
+            problems.append("the samples of other metrics weren't refused as Prometheus counts them")
+        for other in ("test_many", "test_wave_other", "up", "scrape_duration_seconds"):
+            if nova.samples(other):
+                problems.append(f"{other} was stored, though the user may not use it")
+        team = "Basic " + base64.b64encode(f"team:{team_password}".encode()).decode()
+        address = f"http://127.0.0.1:{nova.port}/prometheus/api/v1/label/__name__/values"
+        request = urllib.request.Request(address, headers={"Authorization": team})
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            names = json.load(answer)["data"]
+        if not names or not set(names) <= set(ALLOWED):
+            problems.append(f"PromQL shows the user other metrics: {names[:5]}")
+        return problems
+    finally:
+        prometheus.process.kill()
+        prometheus.process.wait()
+        nova.stop(signal.SIGKILL)
+
+
 def step(what, seconds):
     print(f"{what}, for {seconds} seconds", flush=True)
     time.sleep(seconds)
@@ -474,12 +552,15 @@ def main():
     parser.add_argument("prometheus", type=pathlib.Path, help="the program")
     parser.add_argument("--nova", type=pathlib.Path, default=ROOT / "target/debug/nova-server", help="Nova's server")
     arguments = parser.parse_args()
-    with tempfile.TemporaryDirectory() as folder:
-        folder = pathlib.Path(folder)
-        problems = check(arguments, folder)
-        if problems:
-            for log in ("prometheus.log", "nova.log"):
-                print(f"--- the end of {log}", *(folder / log).read_text().splitlines()[-40:], sep="\n")
+    problems = []
+    for run in (check, check_limited):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = pathlib.Path(folder)
+            found = run(arguments, folder)
+            if found:
+                for log in ("prometheus.log", "nova.log"):
+                    print(f"--- the end of {log}", *(folder / log).read_text().splitlines()[-40:], sep="\n")
+            problems += found
     if problems:
         sys.exit("\n".join(["--- problems", *problems]))
     print("everything arrived")

@@ -681,7 +681,7 @@ fn wait_for_rollup(nova: &mut Client) {
         let rollups = parse_rollup_list(&nova.send("ROLLUP")).expect("a list of rollups");
         let is_done = rollups
             .iter()
-            .all(|rollup| rollup.complete.is_some() && rollup.waiting_segments == 0);
+            .all(|rollup| rollup.complete.is_some() && rollup.waiting_segments == Some(0));
         is_done && nova.send(&values).starts_with("POINTS 30 ")
     });
 }

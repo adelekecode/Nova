@@ -333,13 +333,20 @@ metrics = ["team_a_*", "shared_uptime"]
 - An error names only what the user sent. A write into the values of a rollup is refused with `ROLLUP_OUTPUT`
   without the name of the rollup, which can be outside the user's metrics.
 - The values of a rollup are made of the points of the metric that it selects. If that is a metric that the user may
-  not use, the name and the values of the rollup are as if they weren't there, also if the user may use that name.
+  not use, the name and the values of the rollup are refused with `NOPERM` as another metric is, also if the user's
+  patterns fit that name, and lists leave them out. An empty answer would say that there are no points. So the user
+  can learn this one thing: that a name that fits its patterns is used for values made of another metric.
+- Numbers about the whole server are left out: `INFO` has none, and `ROLLUP` writes `-` for the segments that a
+  rollup waits for. What such a user still learns of the server as a whole is what every client has to know: that it
+  is full, when `SERIES_LIMIT`, `MEMORY_LIMIT`, or `DISK_FULL` refuses a write, with the limit that the settings name,
+  and how fast it answers.
 - `MEMORY` without a selector, `/metrics`, and `/status` are about all series, and are refused with `NOPERM`.
 - Such a user can't have the right `admin` or `replicate`, which are about every series. A users file in which one has
   is refused, with the line.
 - A refusal is in the [record](#who-did-what), with the user and the command. The limit is the one that the file has
   at the time of each request: after the file was read again, the next request of a connection that is there already
-  has the new one.
+  has the new one, with the limits of the same reading. A request that runs keeps the metrics with which it started.
+  A user that is removed is told so, and its connections end.
 - Redis limits keys in the same way, with patterns such as `~team_a:*` in its users' rules, but finds series by labels
   across all keys, so that `TS.MGET` and `TS.MRANGE` show others' series there. In Nova, they show only the user's
   own.

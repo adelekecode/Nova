@@ -612,7 +612,13 @@ async fn a_user_with_metrics_sees_only_those() {
         "{retention}"
     );
     let rollups = client.ask("ROLLUP").await;
-    assert!(rollups.starts_with("ROLLUPS 1 "), "{rollups}");
+    // Without the files that wait, which have the points of all series.
+    assert!(
+        rollups.starts_with("ROLLUPS 1 team_cpu:1h ") && rollups.ends_with(" -"),
+        "{rollups}"
+    );
+    let rollups = admin.ask("ROLLUP").await;
+    assert!(!rollups.ends_with(" -"), "{rollups}");
     let mut redis = server.connect().await;
     let login = resp(&format!("AUTH team {}", password_of("team")));
     redis
@@ -690,4 +696,71 @@ async fn a_refused_write_into_a_rollup_names_no_other_metric() {
         answer.starts_with("-ROLLUP_OUTPUT ") && !answer.contains("zq_secret"),
         "{answer}"
     );
+}
+
+/// When the users file is read again, the next command of a connection that is open uses the metrics that it names
+/// then. A command that runs keeps the view with which it started. A user that is removed is told so, and the
+/// connection ends.
+#[tokio::test]
+async fn the_next_command_uses_the_metrics_of_the_users_file_then() {
+    let (server, mut admin) = start_with_team().await;
+    let team: &[(&str, &[Right])] = &[("team", &[Right::Read, Right::Write])];
+    let users = |settings: &str| {
+        let known = with_limited_users(Users::new(None), team, settings);
+        with_users(known, &[("admin", &ALL)])
+    };
+    let mut client = server.log_in("team").await;
+    let mut quiet = server.log_in("team").await;
+    assert_eq!(
+        client.ask("LIST METRICS").await,
+        "LIST 2 END team_cpu team_mem"
+    );
+    assert!(
+        client
+            .ask("RANGE other_cpu 0 9")
+            .await
+            .starts_with("ERR NOPERM ")
+    );
+
+    server
+        .access
+        .replace(&users("metrics = [\"other_*\"]\n"))
+        .unwrap();
+    assert_eq!(client.ask("LIST METRICS").await, "LIST 1 END other_cpu");
+    assert!(
+        client
+            .ask("RANGE team_cpu 0 9")
+            .await
+            .starts_with("ERR NOPERM ")
+    );
+    // The points are as old as the retention there, so only the right is checked.
+    let answer = client
+        .ask("RANGE other_cpu{a=\"b\",secret=\"s\"} 0 9")
+        .await;
+    assert!(answer.starts_with("POINTS "), "{answer}");
+    // Also on a connection that sent nothing in between.
+    assert_eq!(quiet.ask("LIST METRICS").await, "LIST 1 END other_cpu");
+
+    // Without patterns, all metrics.
+    server.access.replace(&users("")).unwrap();
+    let all = client.ask("LIST METRICS").await;
+    assert!(
+        all.starts_with("LIST ") && all.contains("other_cpu") && all.contains("team_cpu"),
+        "{all}"
+    );
+
+    // Gone: told so, and disconnected.
+    server.access.replace(&users_without_team()).unwrap();
+    let answer = client.line().await;
+    assert!(
+        answer.starts_with("ERR NOAUTH your user or its password was removed"),
+        "{answer}"
+    );
+    assert_eq!(client.line().await, "");
+    assert!(admin.ask("PING").await.starts_with("PONG"));
+}
+
+/// Only `admin`, as in [`start_with_team`].
+fn users_without_team() -> Users {
+    with_users(Users::new(None), &[("admin", &ALL)])
 }

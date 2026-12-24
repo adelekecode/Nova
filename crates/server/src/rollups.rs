@@ -40,7 +40,14 @@ pub async fn execute(
                 view.allows(&rollup.name) && view.allows(rollup.selector.metric.as_str())
             })
         });
-        let listed: Vec<_> = rollups.map(listed).collect();
+        let listed = rollups.map(listed).map(|mut listed| {
+            // The files have the points of all series.
+            if view.is_some() {
+                listed.waiting_segments = None;
+            }
+            listed
+        });
+        let listed: Vec<_> = listed.collect();
         return Ok(Reply::Bulk(write_rollup_list(&listed)));
     }
     let engine = Arc::clone(engine);
@@ -220,7 +227,7 @@ fn listed(status: RollupStatus) -> ListedRollup {
         },
         complete,
         frozen,
-        waiting_segments: waiting_segments as u64,
+        waiting_segments: Some(waiting_segments as u64),
     }
 }
 
