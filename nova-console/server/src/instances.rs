@@ -31,6 +31,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
+    error::is_not_let_in,
     limits::{Limits, Plan, RateLimit},
     live::Live,
     reports::Reports,
@@ -236,7 +237,7 @@ pub struct Instances {
     slots: Mutex<HashMap<Uuid, Slot>>,
     /// Databases without their files, and what is in the way of a backup. None of them starts, because what is written
     /// into an empty one would be in the way of its backup.
-    lost: Mutex<HashMap<Uuid, Option<String>>>,
+    lost: Mutex<HashMap<Uuid, Option<Obstacle>>>,
     /// Held while a database starts or stops, so that only one thing happens to it at a time.
     changes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     ended: mpsc::UnboundedSender<Ended>,
@@ -245,6 +246,14 @@ pub struct Instances {
     pub reports: Arc<Reports>,
     /// Which plan the owner of a database has. Set once, when everything else is ready.
     plans: std::sync::OnceLock<Box<dyn Fn(Uuid) -> Plan + Send + Sync>>,
+}
+
+/// What is in the way of a backup that a lost database waits for.
+pub struct Obstacle {
+    /// For the owner of the database.
+    pub for_people: &'static str,
+    /// For those who run the console. It names settings, but never their values.
+    pub reason: String,
 }
 
 impl Instances {
@@ -302,8 +311,9 @@ impl Instances {
     }
 
     pub fn state(&self, id: Uuid) -> State {
-        if let Some(problem) = lock(&self.lost).get(&id) {
-            return State::Restoring(problem.clone());
+        if let Some(obstacle) = lock(&self.lost).get(&id) {
+            let problem = obstacle.as_ref().map(|obstacle| obstacle.for_people);
+            return State::Restoring(problem.map(str::to_owned));
         }
         self.slots()
             .get(&id)
@@ -312,6 +322,9 @@ impl Instances {
 
     /// Why a database doesn't run, with paths and everything else that only helps those who run the console.
     pub fn reason(&self, id: Uuid) -> Option<String> {
+        if let Some(obstacle) = lock(&self.lost).get(&id) {
+            return Some(obstacle.as_ref()?.reason.clone());
+        }
         let slots = self.slots();
         Some(slots.get(&id)?.trouble.as_ref()?.reason.clone())
     }
@@ -354,14 +367,14 @@ impl Instances {
     }
 
     /// Keeps a database from starting until it is settled where its data comes from.
-    pub fn set_lost(&self, id: Uuid, problem: Option<String>) {
-        lock(&self.lost).insert(id, problem);
+    pub fn set_lost(&self, id: Uuid) {
+        lock(&self.lost).insert(id, None);
     }
 
     /// Says what is in the way of a backup, unless the wait is over.
-    pub fn set_problem(&self, id: Uuid, problem: &str) {
+    pub fn set_obstacle(&self, id: Uuid, obstacle: Obstacle) {
         if let Some(found) = lock(&self.lost).get_mut(&id) {
-            *found = Some(problem.to_owned());
+            *found = Some(obstacle);
         }
     }
 
@@ -733,10 +746,17 @@ impl Instance {
         bytes
     }
 
-    pub async fn memory_bytes(&self) -> Option<u64> {
-        let info = self.client.info().await.ok()?;
-        let fact = info.iter().find(|(name, _)| name == "memory_bytes");
-        fact?.1.parse().ok()
+    /// What Nova says about itself. Asked every minute, so this is also how a database is found that doesn't let the
+    /// console in any more.
+    pub async fn status(&self, id: Uuid) -> Option<Vec<(String, String)>> {
+        match self.client.info().await {
+            Ok(status) => Some(status),
+            Err(nova_client::Error::Refused { code, message }) if is_not_let_in(&code) => {
+                error!(database = %id, code, message, "a database doesn't let the console in, so nobody reaches it");
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     pub fn count_query(&self, took_us: u64) {
@@ -748,6 +768,13 @@ impl Instance {
 
 fn lost(error: io::Error) -> nova_client::Error {
     nova_client::Error::Lost(Arc::new(error))
+}
+
+fn refused(code: &str, message: &str) -> nova_client::Error {
+    nova_client::Error::Refused {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    }
 }
 
 /// Logs in, sends one line, and returns the answer to it.
@@ -766,6 +793,12 @@ async fn exchange(
         (Err(error), Ok(())) => return Err(error),
     };
     nova_protocol::read_first_line(&mut login);
+    if let Some(error) = login.strip_prefix("ERR ") {
+        let (code, message) = error.split_once(' ').unwrap_or((error, ""));
+        if is_not_let_in(code) {
+            return Err(refused(code, message));
+        }
+    }
     if login != "OK" {
         // Nothing is wrong with the command, so whoever sent it isn't told this as the answer to it.
         warn!(answer = login, "a database refused the console");
@@ -778,10 +811,7 @@ async fn exchange(
     match answer.strip_prefix("ERR ") {
         Some(error) => {
             let (code, message) = error.split_once(' ').unwrap_or((error, ""));
-            Err(nova_client::Error::Refused {
-                code: code.to_owned(),
-                message: message.to_owned(),
-            })
+            Err(refused(code, message))
         }
         None => Ok(answer),
     }
@@ -795,10 +825,8 @@ async fn next_answer<R: AsyncRead + Unpin>(
     answers.read_until(b'\n', &mut line).await.map_err(lost)?;
     if line.pop_if(|last| *last == b'\n').is_none() {
         if answers.get_ref().limit() == 0 {
-            return Err(nova_client::Error::Refused {
-                code: "RESULT_LIMIT".to_owned(),
-                message: "the answer is too long. Ask for less, for example with LIMIT".to_owned(),
-            });
+            let message = "the answer is too long. Ask for less, for example with LIMIT";
+            return Err(refused("RESULT_LIMIT", message));
         }
         return Err(lost(io::ErrorKind::UnexpectedEof.into()));
     }
@@ -1005,6 +1033,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use uuid::Uuid;
 
+    use crate::error::ApiError;
+
     use super::{
         Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, SAID_AGAIN, State, Trouble, Why, error_in,
         exchange, is_logged, pause,
@@ -1130,19 +1160,24 @@ mod tests {
         assert_eq!((&*code, &*message), ("SCAN_LIMIT", "too much"));
     }
 
-    /// Otherwise a full server looks like one that is gone, and a wrong password like a mistake in the command.
+    /// Otherwise what is wrong with the console looks like a mistake in the command.
     #[tokio::test]
     async fn a_refused_login_is_no_answer_to_the_command() {
         for (answers, reason) in [
             (nova_protocol::NO_PLACE, "TOO_MANY_CONNECTIONS"),
-            ("ERR WRONGPASS no\nERR NOAUTH log in\n", "WRONGPASS"),
-            ("ERR WRONGPASS no\n", "WRONGPASS"),
             // Something else than Nova.
             ("HTTP/1.1 400 Bad Request\nOK\n", "HTTP/1.1"),
         ] {
             let error = ask(answers).await.unwrap_err();
             assert!(matches!(error, Error::Lost(_)), "{error:?}");
             assert!(format!("{error:?}").contains(reason), "{error:?}");
+        }
+        for answers in [
+            "ERR WRONGPASS no\nERR NOAUTH log in\n",
+            "ERR WRONGPASS no\n",
+        ] {
+            let error = ApiError::from(ask(answers).await.unwrap_err());
+            assert_eq!((error.status.as_u16(), &*error.code), (500, "INTERNAL"));
         }
     }
 

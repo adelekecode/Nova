@@ -10,7 +10,8 @@ disk isn't there, or it is damaged. Nova works without it and tries again after 
 every hour.
 
 The second sentence is only there if the copy of the index can't be read either. Then Nova doesn't know which series the
-segment had, and a series that only it has isn't found anywhere, such as in `LIST`.
+segment had, and a series that only it has isn't found anywhere, such as in `LIST`. It usually still
+knows when the points were, and only answers about that time lack something then.
 
 ## Is data at risk?
 
@@ -28,14 +29,19 @@ answers, set [`incomplete_answers = "refuse"`](../../OPERATIONS.md#configuration
    after a restart.
 3. If the file is damaged or gone, look for a file with the same name in the directory `segments` of your backups, the
    newest one first. Check that backup with `nova-server check-backup`, as [restoring a
-   backup](../../OPERATIONS.md#restoring-a-backup) shows. Then stop the server, move the damaged file elsewhere, copy
-   the one of the backup to its place, and start the server. Nothing else changes, so later writes stay.
+   backup](../../OPERATIONS.md#restoring-a-backup) shows. Then stop the server, move the damaged file elsewhere, and
+   also the file with the same number that ends in `.index`. Copy the segment of the backup to its place, and start the
+   server. It writes the `.index` file again if there is none, but wouldn't notice that an old one is damaged. Nothing
+   else changes, so later writes stay.
 4. If no backup has a file with this name, an older backup may still have the points in other files. Restore it to a new
    data directory, and get from there what is missing. Without any backup, the points are lost.
+5. If nothing has the points anymore, [accept the loss](../../OPERATIONS.md#accepting-a-loss). Answers then no longer
+   say that they lack something.
 
 If the disk was full before a restart, Nova may have deleted the file itself, because all of its points had expired.
 Then nothing is missing, and the line goes once there is [space](disk-full.md) again.
 
 ## When it is over
 
-The line goes as soon as Nova can read the segment. The points are in answers again from then on.
+The line goes as soon as Nova can read the segment. The points are in answers again from then on. It also goes once all
+points of the segment would have expired, since nobody misses them then.

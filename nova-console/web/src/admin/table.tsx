@@ -1,5 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
+import { count } from "../lib/format.ts";
 import { Icon } from "../ui/icons.tsx";
+import { Empty } from "./parts.tsx";
 
 export type Column<T> = {
   name: string;
@@ -9,8 +11,8 @@ export type Column<T> = {
   cell: (row: T) => ReactNode;
 };
 
-/** Rows that can be sorted by every column. The first click on a number shows the largest first. */
-export function Table<T extends { id: string }>({ label, columns, rows, empty }: { label: string; columns: Column<T>[]; rows: T[]; empty: string }) {
+/** Rows that can be sorted by every column. The first click on a number shows the largest first. A `note` is below its row. */
+export function Table<T extends { id: string }>({ label, columns, rows, note, empty }: { label: string; columns: Column<T>[]; rows: T[]; note?: (row: T) => ReactNode; empty: string }) {
   const [sorting, setSorting] = useState<{ name: string; isDown: boolean }>();
   const sorted = useMemo(() => {
     const by = columns.find(({ name }) => name === sorting?.name)?.by;
@@ -21,16 +23,16 @@ export function Table<T extends { id: string }>({ label, columns, rows, empty }:
       return sign * (typeof one === "string" ? one.localeCompare(String(other)) : one - Number(other));
     });
   }, [columns, rows, sorting]);
-  if (!rows.length) return <p className="rounded-xl border border-line bg-surface px-5 py-8 text-center text-sm text-muted">{empty}</p>;
+  if (!rows.length) return <Empty icon="search">{empty}</Empty>;
   return (
-    <div className="scroll-x rounded-xl border border-line bg-surface" tabIndex={0} role="region" aria-label={label}>
+    <div className="scroll-x outline-offset-[-3px]" tabIndex={0} role="region" aria-label={label}>
       <table className="w-full text-left text-sm">
         <thead>
-          <tr className="border-b border-line text-[13px] text-muted">
+          <tr className="text-xs text-faint">
             {columns.map(({ name, by, isNumber }) => {
               const isSorted = sorting?.name === name;
               return (
-                <th key={name} scope="col" aria-sort={isSorted ? (sorting.isDown ? "descending" : "ascending") : undefined} className={`px-4 py-2.5 font-semibold whitespace-nowrap ${isNumber ? "text-right" : ""}`}>
+                <th key={name} scope="col" aria-sort={isSorted ? (sorting.isDown ? "descending" : "ascending") : undefined} className={`px-5 py-3 font-bold whitespace-nowrap ${isNumber ? "text-right" : ""}`}>
                   {by ? (
                     <button type="button" className={`inline-flex items-center gap-1 hover:text-ink ${isSorted ? "text-ink" : ""}`} onClick={() => setSorting({ name, isDown: isSorted ? !sorting.isDown : Boolean(isNumber) })}>
                       {name}
@@ -42,27 +44,25 @@ export function Table<T extends { id: string }>({ label, columns, rows, empty }:
             })}
           </tr>
         </thead>
-        <tbody className="divide-y divide-line">
-          {sorted.map((row) => (
-            <tr key={row.id} className="hover:bg-ground/60">
-              {columns.map(({ name, isNumber, cell }) => <td key={name} className={`px-4 py-2.5 align-top ${isNumber ? "figures text-right whitespace-nowrap" : ""}`}>{cell(row)}</td>)}
-            </tr>
-          ))}
-        </tbody>
+        {sorted.map((row) => {
+          const text = note?.(row);
+          return (
+            <tbody key={row.id} className="border-t border-line transition-colors hover:bg-ground/60">
+              <tr>{columns.map(({ name, isNumber, cell }) => <td key={name} className={`px-5 py-4 align-middle ${isNumber ? "figures text-right whitespace-nowrap" : ""}`}>{cell(row)}</td>)}</tr>
+              {/* It stays where it is while the row is moved to the side. */}
+              {text && <tr><td colSpan={columns.length} className="px-5 pb-4"><div className="sticky left-5 w-fit max-w-[min(64rem,calc(100vw-5.5rem))] space-y-1.5 rounded-xl bg-sunken/60 px-4 py-3 text-[13px]">{text}</div></td></tr>}
+            </tbody>
+          );
+        })}
       </table>
     </div>
   );
 }
 
-export function Search({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
-  return (
-    <label className="relative block w-full sm:w-72">
-      <span className="sr-only">{label}</span>
-      <Icon name="search" size={16} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-faint" />
-      <input type="search" value={value} onChange={(event) => onChange(event.target.value)} placeholder={label} className="h-9 w-full rounded-md border border-line-strong bg-surface pr-3 pl-9 text-sm placeholder:text-faint" />
-    </label>
-  );
-}
+/** How many of all the rows a table shows. */
+export const Shown = ({ shown, loaded, total }: { shown: number; loaded: number; total: number }) => (
+  <span role="status">{shown === total ? `${count(total)} in all` : `Showing ${count(shown)} of ${count(total)}`}{loaded < total && `. Only the newest ${count(loaded)} are here`}</span>
+);
 
 export const PlanLabel = ({ plan }: { plan: "free" | "pro" }) => (
   <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold tracking-wide uppercase ${plan === "pro" ? "bg-accent text-ground" : "bg-sunken text-muted"}`}>{plan}</span>

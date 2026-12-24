@@ -89,6 +89,17 @@ enum Command {
             conflicts_with_all = ["drop_unknown_records", "assume_log_format"]
         )]
         without: Option<LostFile>,
+        /// Only give up the points of a segment that can't be read, for good. Can be given several times.
+        ///
+        /// `repair` without options lists the numbers. Without --apply, this only says what would be lost. With it,
+        /// answers no longer say that these points may be missing. Restore a backup instead if one has them. A segment
+        /// is refused while its points may still be intact, such as without the rights to read it.
+        #[arg(
+            long,
+            value_name = "SEGMENT",
+            conflicts_with_all = ["drop_unknown_records", "assume_log_format", "without"]
+        )]
+        accept_loss: Vec<u64>,
     },
     /// Bring every file of a stopped server to the newest formats at once.
     ///
@@ -264,6 +275,27 @@ fn restore(
     result
 }
 
+/// Gives up segments that can't be read, and records which.
+fn give_up_segments(
+    config: &ServerConfig,
+    mut segments: Vec<u64>,
+    apply: bool,
+) -> anyhow::Result<ExitCode> {
+    segments.sort_unstable();
+    segments.dedup();
+    let result = repair_command::accept_loss(&config.data_dir, &segments, apply);
+    if apply {
+        let segments = segments.iter();
+        let options: Vec<_> = segments
+            .map(|segment| format!("--accept-loss {segment}"))
+            .collect();
+        let options = options.join(" ");
+        let command = format_args!("repair --apply {options}");
+        record_offline(&config.audit, command, result.is_ok());
+    }
+    result
+}
+
 async fn execute(
     command: Option<Command>,
     config: ServerConfig,
@@ -275,8 +307,12 @@ async fn execute(
             drop_unknown_records,
             assume_log_format,
             without,
+            accept_loss,
         }) => {
             check_audit_file(&config.audit, &config.data_dir)?;
+            if !accept_loss.is_empty() {
+                return give_up_segments(&config, accept_loss, apply);
+            }
             let (directory, retention) = (&config.data_dir, config.engine.retention);
             if let Some(file) = without {
                 let file = file.into();

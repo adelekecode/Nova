@@ -16,7 +16,7 @@ The answer has the status 200 and the number of points:
 {"written":1}
 ```
 
-**When this answer arrives, the point is on disk.** A crash right after it loses nothing.
+**When this answer arrives, the point is stored.** A crash of Nova right after it loses nothing. Only if the whole machine fails, such as when its power goes, the points of about the last second can be lost. A [Nova of your own](run#durability) can wait for the disk before it answers.
 
 ## Many points at once
 

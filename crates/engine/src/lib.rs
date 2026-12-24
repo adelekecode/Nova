@@ -15,6 +15,7 @@ mod files;
 mod gaps;
 mod latest;
 mod logs;
+mod losses;
 #[cfg(test)]
 mod lost_tests;
 mod memory;
@@ -74,6 +75,7 @@ pub use durability::{Durability, UnknownDurability};
 pub use files::Bytes;
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
+pub use losses::{Loss, Losses, WaitingSegment, find_losses};
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
 pub use merge_policy::MergePreview;
@@ -88,9 +90,9 @@ use nova_query::{
 };
 pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
-    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment,
-    LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment,
-    SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup, needs,
+    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, Gap,
+    LiveSegment, LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions,
+    RepairedSegment, SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup, needs,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
@@ -222,6 +224,9 @@ struct ActiveLog {
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
+    /// The number of the log that replaced the last one that a failure may have cost something. Its changes count as
+    /// durable for replication only once every log before this one is in segments. See [`Shared::trusted_position`].
+    doubted_before: u64,
 }
 
 impl ActiveLog {
@@ -247,6 +252,7 @@ impl ActiveLog {
                 is_new_log_due: false,
             },
             is_closed: false,
+            doubted_before: 0,
         }
     }
 }
@@ -802,7 +808,8 @@ pub enum EngineError {
     InvalidRange,
     /// Memory is short on the machine, so no series are created for now. Writes to existing series still work.
     #[error(
-        "memory is short on this machine, so no series are created for now; writes to existing series still work"
+        "memory is short on this machine, so no series are created for now; writes to existing series still work. Try \
+         again later"
     )]
     MemoryShort,
     /// Another engine already has the data directory open.
@@ -829,7 +836,8 @@ impl EngineError {
             Self::Storage(error) => error.code(),
             Self::DiskFull(_) => "DISK_FULL",
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
-            Self::SeriesMemoryLimit { .. } | Self::MemoryShort => "SERIES_MEMORY_LIMIT",
+            Self::SeriesMemoryLimit { .. } => "SERIES_MEMORY_LIMIT",
+            Self::MemoryShort => "MEMORY_SHORT",
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
             Self::InvalidRollup(_) => "INVALID_ROLLUP",
@@ -2411,8 +2419,15 @@ impl Shared {
         let position = position.map(|position| position.position);
         let (unfinished, after, is_closed) =
             (log.unfinished.take(), log.after_unfinished, log.is_closed);
+        // Some systems drop what they failed to write, and then report success. Only the segment stores it again.
+        let doubted_before = if log.is_suspect {
+            number
+        } else {
+            log.doubted_before
+        };
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
         (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
+        log.doubted_before = doubted_before;
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }
@@ -3152,7 +3167,7 @@ mod tests {
 
         // Writes to existing series go on, but none create a series.
         engine.refuse_new_series(true);
-        assert_eq!(write("mem", 500).unwrap_err().code(), "SERIES_MEMORY_LIMIT");
+        assert_eq!(write("mem", 500).unwrap_err().code(), "MEMORY_SHORT");
         write("cpu", 500).unwrap();
         engine.refuse_new_series(false);
         write("mem", 500).unwrap();
