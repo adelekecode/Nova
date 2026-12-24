@@ -17,6 +17,9 @@ production or sensitive data.
 set up the rest. These are known and planned. Everything else is worth a report, for example a request or a damaged file that
 crashes the server, uses memory without a limit, or returns wrong data.
 
+[Where a security review can start](docs/policies/security-review.md) lists what was looked at already, and what is meant to
+be as it is.
+
 ## Reporting a vulnerability
 
 Do not open public issues for suspected vulnerabilities. Use GitHub's **Report a vulnerability**
