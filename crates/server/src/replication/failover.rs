@@ -1239,8 +1239,6 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
     (History { term, position }, may_stand)
 }
 
-/// Does what the voter returned, in order. Stops at the first `VOTES` that can't be stored, so that nothing after it
-/// leaves.
 /// Takes what only the voter task uses, once.
 fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
@@ -1254,6 +1252,8 @@ struct Voter<'a> {
     standing: &'a mut Option<Stand>,
 }
 
+/// Does what the voter returned, in order. Stops at the first `VOTES` that can't be stored, so that nothing after it
+/// leaves.
 async fn carry_out(
     hub: &Arc<Hub>,
     task: &mut Voter<'_>,
