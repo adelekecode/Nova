@@ -696,6 +696,19 @@ async fn a_refused_write_into_a_rollup_names_no_other_metric() {
         answer.starts_with("-ROLLUP_OUTPUT ") && !answer.contains("zq_secret"),
         "{answer}"
     );
+    // Also where each point has an answer of its own.
+    redis
+        .send(&resp("TS.MADD zq_secret:max 1 2 team_cpu 5 6"))
+        .await;
+    assert_eq!(redis.line().await, "*2");
+    // The points of one request are stored together, so the other one is refused as well.
+    for _ in 0..2 {
+        let answer = redis.line().await;
+        assert!(
+            answer.starts_with("-ROLLUP_OUTPUT ") && !answer.contains("zq_secret"),
+            "{answer}"
+        );
+    }
 }
 
 /// When the users file is read again, the next command of a connection that is open uses the metrics that it names

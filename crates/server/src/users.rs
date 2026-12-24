@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, anyhow, bail, ensure};
 use nova_protocol::{
     Command, DEFAULT_USER, ListCommand, Login, QueryCommand, RetentionCommand, RollupCommand,
-    timeseries::TimeSeriesCommand,
+    resp::Reply, timeseries::TimeSeriesCommand,
 };
 use nova_types::{Listed, MetricName, SeriesKey};
 use sha2::{Digest as _, Sha256};
@@ -247,11 +247,38 @@ impl View {
 #[must_use]
 pub fn as_seen_with(refusal: Refusal, view: Option<&View>) -> Refusal {
     match (refusal.code, view) {
-        ("ROLLUP_OUTPUT", Some(_)) => Refusal::new(
-            refusal.code,
-            "the series has values of a rollup, which only Nova itself can change",
-        ),
+        (ROLLUP_OUTPUT, Some(_)) => Refusal::new(ROLLUP_OUTPUT, ROLLUP_OUTPUT_SEEN),
         _ => refusal,
+    }
+}
+
+const ROLLUP_OUTPUT: &str = "ROLLUP_OUTPUT";
+/// What a user with a view is told about a write into the values of a rollup.
+const ROLLUP_OUTPUT_SEEN: &str =
+    "the series has values of a rollup, which only Nova itself can change";
+
+/// Does the same as [`as_seen_with`] for each refusal inside an answer, such as the one for each point of `TS.MADD`.
+/// An answer that is written already has none: those are of reads.
+pub fn hide_in(reply: &mut Reply, view: Option<&View>) {
+    if view.is_none() {
+        return;
+    }
+    match reply {
+        Reply::Error(text) if text.split(' ').next() == Some(ROLLUP_OUTPUT) => {
+            *text = Refusal::new(ROLLUP_OUTPUT, ROLLUP_OUTPUT_SEEN).to_resp();
+        }
+        Reply::Array(replies) => {
+            for reply in replies {
+                hide_in(reply, view);
+            }
+        }
+        Reply::Map(pairs) => {
+            for (name, value) in pairs {
+                hide_in(name, view);
+                hide_in(value, view);
+            }
+        }
+        _ => {}
     }
 }
 

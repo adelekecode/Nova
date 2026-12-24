@@ -1367,7 +1367,13 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     /// Answers a request, and counts it.
     fn finish(&mut self, kind: RequestKind, started: Instant, result: Result<Reply, Refusal>) {
         let view = self.view.as_deref();
-        let result = result.map_err(|refusal| users::as_seen_with(refusal, view));
+        // Also the refusals inside an answer, so that no kind of answer can name a rollup to such a user.
+        let result = result
+            .map(|mut reply| {
+                users::hide_in(&mut reply, view);
+                reply
+            })
+            .map_err(|refusal| users::as_seen_with(refusal, view));
         let metrics = self.services.monitor.metrics.request(kind);
         metrics.duration.record(started.elapsed());
         if let Err(refusal) = &result {

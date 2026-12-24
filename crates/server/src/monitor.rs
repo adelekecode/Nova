@@ -115,7 +115,6 @@ struct Serving {
     replication: Option<Weak<Hub>>,
 }
 
-/// Describes for people how clients reach the server.
 /// Writes how many users there are, what those with limits hold, and which names each one can learn exist, although
 /// it may not read them.
 fn describe_users(
@@ -142,6 +141,7 @@ fn describe_users(
     }
 }
 
+/// Describes for people how clients reach the server.
 fn describe_addresses(
     addresses: &ShownAddresses,
     line: &mut impl FnMut(&str, &dyn std::fmt::Display),
