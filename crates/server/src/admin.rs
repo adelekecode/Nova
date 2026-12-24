@@ -441,6 +441,7 @@ pub fn describe(request: &Request) -> Description {
         Request::Connection(_) => Other("CONNECTION"),
         Request::Replicate(..) => Other("REPLICATE"),
         Request::Vote(..) => Other("VOTE"),
+        Request::Hello => Other("HELLO"),
         Request::Info | Request::Nova(Command::Info) => Other("INFO"),
         Request::Replica(command) => match command {
             ReplicaCommand::Show => Other("REPLICA"),
