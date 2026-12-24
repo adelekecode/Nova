@@ -21,7 +21,10 @@ pub enum IndexError {
         limit: usize,
     },
     /// A label name has as many distinct values as it may.
-    #[error("label {} has reached the limit of {limit} distinct values per label", nova_types::shortened(label))]
+    #[error(
+        "label {} has reached the limit of {limit} distinct values per label",
+        nova_types::shortened(label)
+    )]
     LabelValuesLimit {
         /// The label name.
         label: String,
@@ -29,7 +32,10 @@ pub enum IndexError {
         limit: usize,
     },
     /// A matcher's regular expression is malformed or too large.
-    #[error("invalid regular expression for label \"{}\": {reason}", nova_types::shortened(label))]
+    #[error(
+        "invalid regular expression for label \"{}\": {reason}",
+        nova_types::shortened(label)
+    )]
     InvalidRegex {
         /// The label name in the matcher.
         label: String,

@@ -560,7 +560,11 @@ async fn an_older_replica_is_refused_until_it_is_upgraded() {
     })
     .await;
     let failure = primary_failure(&replica).unwrap();
-    for expected in ["Upgrade the replica", "upgraded before their primary", "keeps its data"] {
+    for expected in [
+        "Upgrade the replica",
+        "upgraded before their primary",
+        "keeps its data",
+    ] {
         assert!(failure.contains(expected), "{failure}");
     }
     assert_eq!(replica.timestamps("cpu"), [1, 2]);

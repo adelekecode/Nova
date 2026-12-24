@@ -4,8 +4,8 @@ use std::num::NonZeroUsize;
 
 use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
 use nova_types::{
-    LabelMatcher, LabelSet, Listed, MatchKind, MetricName, NameKind, Point,
-    Retention, Selector, SeriesKey, quote,
+    LabelMatcher, LabelSet, Listed, MatchKind, MetricName, NameKind, Point, Retention, Selector,
+    SeriesKey, quote,
 };
 use proptest::{
     collection::{btree_map, vec},

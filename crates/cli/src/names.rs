@@ -7,7 +7,9 @@ use std::{
 };
 
 use nova_protocol::{NameList, parse_list};
-use nova_types::{Selector, escape, is_plain_label_name, is_valid_label_name, label_name, quote, unquote};
+use nova_types::{
+    Selector, escape, is_plain_label_name, is_valid_label_name, label_name, quote, unquote,
+};
 use rustyline::completion::Pair;
 use tokio::{runtime::Handle, time::timeout};
 
@@ -268,7 +270,8 @@ impl Wanted {
             let label = label.strip_suffix('!').unwrap_or(label).trim();
             let typed = &inside[value..];
             // A name in quotes goes to LIST as it is.
-            let is_quoted = label.starts_with('"') && unquote(label).is_some_and(|name| !name.is_empty());
+            let is_quoted =
+                label.starts_with('"') && unquote(label).is_some_and(|name| !name.is_empty());
             return (is_plain_label_name(label) || is_quoted).then_some(Self {
                 kind: Kind::Value,
                 list: format!("LIST VALUES {label} {scope}"),
@@ -464,7 +467,10 @@ mod tests {
             (
                 r#"QUERY cpu{az="b",|"#,
                 &["az", "sensor id", "host"],
-                &[r#"QUERY cpu{az="b","sensor id"="|"#, r#"QUERY cpu{az="b",host="|"#],
+                &[
+                    r#"QUERY cpu{az="b","sensor id"="|"#,
+                    r#"QUERY cpu{az="b",host="|"#,
+                ],
             ),
             (
                 r#"QUERY cpu{host="|"#,

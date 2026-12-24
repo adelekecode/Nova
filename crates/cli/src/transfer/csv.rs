@@ -254,7 +254,11 @@ mod tests {
             (header, "cpu,1,two", "\"two\" is not a number"),
             (header, "c/u,1,2", "c/u"),
             ("metric,timestamp,value", "c/u,1,2", "c/u"),
-            ("metric,host,timestamp,value", &too_long, "at most 12,288 are allowed"),
+            (
+                "metric,host,timestamp,value",
+                &too_long,
+                "at most 12,288 are allowed",
+            ),
             (header, "\"cpu,1,2", "not closed"),
         ] {
             let error = read(header, line).unwrap_err();
