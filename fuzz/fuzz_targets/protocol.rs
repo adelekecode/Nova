@@ -5,8 +5,9 @@
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::check_message;
 use nova_protocol::{
-    Command, DeleteTarget, RetentionCommand, parse, parse_auth, parse_list, parse_result,
-    parse_retention_list, parse_top_answer, write_list, write_result, write_retention_list,
+    Command, DeleteTarget, Hello, RetentionCommand, parse, parse_auth, parse_hello, parse_list,
+    parse_result, parse_retention_list, parse_top_answer, write_list, write_result,
+    write_retention_list,
 };
 
 /// What to put before the input. Random text almost never spells a command, so without these, nearly
@@ -73,6 +74,14 @@ fuzz_target!(|line: &str| {
     match parse_auth(&format!("AUTH {line}")).expect("this is a login") {
         Ok(login) => assert_eq!(format!("{login:?}"), "Login([hidden])"),
         error => assert_eq!(Some(error), parse_auth("AUTH")),
+    }
+
+    let asked = parse_hello(&format!("HELLO {line}")).expect("this is a HELLO");
+    assert_eq!(asked.is_ok(), line.split_ascii_whitespace().count() <= 1);
+    for start in ["", "HELLO server=nova version=1 protocol=1 protocols=1-1 "] {
+        if let Some(hello) = Hello::parse(&format!("{start}{line}")) {
+            assert_eq!(Hello::parse(&hello.to_string()), Some(hello));
+        }
     }
 
     for start in ["", "SERIES 1 "] {

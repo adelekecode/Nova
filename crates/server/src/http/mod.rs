@@ -385,6 +385,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "INVALID_RETENTION",
             "INVALID_RULE",
             "INVALID_TEXT",
+            "PROTOCOL_VERSION",
             "NO_PASSWORD_SET",
             "REPLICATION_OFF",
             "REPLICATION_VERSION",

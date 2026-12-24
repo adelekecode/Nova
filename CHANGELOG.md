@@ -44,6 +44,11 @@ Nova has not had a release yet.
   where and with which result, and which logins and commands were refused, without passwords or values. Each is a line in
   the log too, and in a file of its own with `audit_file`. [How to use it](docs/OPERATIONS.md#who-did-what),
   [RFC 0027](docs/rfcs/0027-previews-and-record.md)
+- **`HELLO` says what a server can do.** It answers with the version of Nova, the versions of Nova's protocol that the
+  server speaks, and the names of its features, such as `backup` and `rollups`, so that a client can ask before it uses
+  something. `HELLO 1` also chooses the version, and one that the server doesn't speak is refused with
+  `PROTOCOL_VERSION`. For Redis clients, the answer to `HELLO` has two new entries, `nova_protocol` and `nova_features`.
+  [What a server can do](docs/COMMANDS.md#asking-what-a-server-can-do), [RFC 0022](docs/rfcs/0022-protocol-versions.md)
 - **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
   `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
   in, and catches up after it was away. When the primary no longer has the logs that a replica needs, it sends a copy of

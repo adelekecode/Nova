@@ -7,6 +7,7 @@ mod commands;
 mod concurrency;
 mod config;
 mod connection;
+mod features;
 pub mod heaps;
 mod hosts;
 #[cfg(feature = "http")]

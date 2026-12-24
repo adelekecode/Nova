@@ -1,6 +1,8 @@
 # Words of requests and answers, for the option `-dict` of libFuzzer. It puts them into the input, since random
 # text almost never spells one.
 "PING"
+"HELLO "
+"features="
 "INFO"
 "WRITE "
 "BATCH "

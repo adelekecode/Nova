@@ -24,7 +24,7 @@ use anyhow::anyhow;
 use nova_engine::{EngineError, key_bytes};
 use nova_metrics::Entered;
 use nova_protocol::{
-    Command, Login, NO_PLACE, parse, parse_auth,
+    Command, Hello, Login, NEWEST_PROTOCOL, NO_PLACE, OLDEST_PROTOCOL, parse, parse_auth, parse_hello,
     resp::{self, MalformedRequest, Reply, Start, Version},
     timeseries::{CreateOptions, TimeSeriesCommand},
 };
@@ -37,9 +37,10 @@ use tokio::{
 };
 
 use crate::{
-    LOGIN_TIMEOUT, ServerLimits, Services, TLS_FIRST_BYTE,
+    LOGIN_TIMEOUT, ServerLimits, Services, TLS_FIRST_BYTE, VERSION,
     admin::{self, Client, Description, Running, Written},
     commands::{self, Prepared, Refusal},
+    features::features,
     logins::{Fingerprint, LoginError},
     monitor::RequestKind,
     redis::{self, Connection},
@@ -626,6 +627,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 return Ok(self.start_voting(lowest, highest, place).await);
             }
             redis::Request::Connection(command) => return self.manage(command).await,
+            redis::Request::Hello => self.say_hello().await,
             redis::Request::Login(login) => return self.authenticate(&login).await,
             redis::Request::Nova(command) => self.execute(command, changes).await,
             redis::Request::Info => self.show_info().await,
@@ -666,6 +668,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         let allowed = matches!(
             request,
             redis::Request::Login(_)
+                | redis::Request::Hello
                 | redis::Request::Connection(_)
                 | redis::Request::Vote(..)
                 | redis::Request::Replica(_)
@@ -1052,6 +1055,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         });
     }
 
+    /// Answers `HELLO` in Nova's own protocol. All versions that it can ask for are the same so far.
+    async fn say_hello(&mut self) {
+        let started = Instant::now();
+        self.finish_writes().await;
+        let reply = Reply::Bulk(hello(self.services).to_string());
+        self.finish(RequestKind::Connection, started, Ok(reply));
+    }
+
     /// Answers `INFO` in the form that clients of Redis can read.
     async fn show_info(&mut self) {
         let started = Instant::now();
@@ -1142,7 +1153,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         } else {
             None
         };
-        let reply = command.answer(version, self.id, role);
+        let reply = command.answer(version, self.id, role, || hello(self.services));
         self.finish(RequestKind::Connection, started, Ok(reply));
         Ok(is_end)
     }
@@ -1593,7 +1604,23 @@ fn replication_off() -> Refusal {
 }
 
 /// Parses a line of text that isn't a login.
+/// What the server speaks and can do.
+fn hello(services: &Services) -> Hello {
+    let hub = services.replication.as_ref();
+    Hello::new(VERSION, &features(hub.is_some_and(|hub| hub.is_witness())))
+}
+
 fn parse_line(line: &str) -> Result<redis::Request, Refusal> {
+    if let Some(version) = parse_hello(line) {
+        return match version?.map(str::parse) {
+            None | Some(Ok(OLDEST_PROTOCOL..=NEWEST_PROTOCOL)) => Ok(redis::Request::Hello),
+            // The connection stays open, and keeps the version that it had.
+            Some(_) => Err(Refusal::new(
+                "PROTOCOL_VERSION",
+                format_args!("this server speaks versions {OLDEST_PROTOCOL} to {NEWEST_PROTOCOL}"),
+            )),
+        };
+    }
     if let Some(vote) = replication::parse_vote(line) {
         return vote.map(|(lowest, highest, place)| redis::Request::Vote(lowest, highest, place));
     }

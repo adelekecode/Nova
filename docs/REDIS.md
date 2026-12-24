@@ -101,6 +101,13 @@ Nova refuses what it doesn't support with an error. **It never ignores an option
 | **When a write is confirmed** | Before it is on the disk, with the usual settings | The same by default. When it is on the disk with `durability = "group"` |
 | **Size of a request** | 512 MB for each argument | 256 KiB for all arguments, set with [`max_request_bytes`](OPERATIONS.md#configuration-file). A pipeline can be larger, because this counts for each command |
 
+### What Nova can do
+
+The answer to `HELLO` has two entries more than that of Redis. `nova_protocol` is the version of Nova's own commands,
+which is 1, and `nova_features` is a [list of what the server can do](COMMANDS.md#asking-what-a-server-can-do), such as
+`backup,batch,delete`. Clients that don't know them ignore them. The number after `HELLO` is the version of Redis's
+protocol, 2 or 3, as always.
+
 ### Pipelines and transactions
 
 A pipeline sends many commands without waiting for each answer, and is **the fastest way to write**. Nova carries out

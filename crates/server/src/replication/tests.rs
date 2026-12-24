@@ -1524,13 +1524,20 @@ async fn start_voters_with_lease(
 async fn check_witness(witness: &Server) {
     let answers = ask(
         witness.address,
-        &["WRITE cpu 4 1", "RANGE cpu 0 10", "PING", "REPLICA"],
+        &[
+            "WRITE cpu 4 1",
+            "RANGE cpu 0 10",
+            "PING",
+            "REPLICA",
+            "HELLO",
+        ],
     )
     .await;
     assert!(answers[0].starts_with("ERR WITNESS "), "{answers:?}");
     assert!(answers[1].starts_with("ERR WITNESS "), "{answers:?}");
     assert_eq!(answers[2], "PONG");
     assert!(answers[3].contains("role=witness"), "{answers:?}");
+    assert!(answers[4].ends_with(" features=replication"), "{answers:?}");
     // Clients of Redis must not take a witness for the primary.
     let hello = redis_lines(witness.address, &["HELLO", "2"], "modules").await;
     assert!(!hello.iter().any(|line| line == "role"), "{hello:?}");

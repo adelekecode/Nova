@@ -13,6 +13,7 @@ pub(crate) mod forms {
     pub const PING: &str = "PING";
     pub const INFO: &str = "INFO";
     pub const AUTH: &str = "AUTH [<user>] <password>";
+    pub const HELLO: &str = "HELLO [<version>]";
     pub const WRITE: &str = "WRITE <series> <timestamp-ms> <value>";
     pub const BATCH: &str =
         "BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]";

@@ -5,6 +5,7 @@ mod audit;
 mod backup;
 mod delete;
 mod full;
+mod hello;
 mod list;
 mod login;
 mod mistakes;
@@ -29,6 +30,7 @@ pub use backup::{
 };
 pub use delete::{DeleteCommand, DeleteTarget};
 pub use full::{NO_PLACE, read_first_line};
+pub use hello::{Feature, Hello, NEWEST_PROTOCOL, OLDEST_PROTOCOL, parse_hello};
 pub use list::{ListCommand, MalformedList, NameList, parse_list, write_list, write_name};
 pub use login::{DEFAULT_USER, Login, parse_auth};
 pub use mistakes::{InvalidNumber, shown};

@@ -274,7 +274,7 @@ async fn rights_belong_to_the_last_login() {
     let mut redis = server.connect().await;
     let hello = format!("HELLO 2 AUTH reader {}", password_of("reader"));
     redis.send(&resp(&hello)).await;
-    assert_eq!(redis.line().await, "*14");
+    assert_eq!(redis.line().await, "*18");
     let mut redis = server.connect().await;
     let login = resp(&format!("AUTH reader {}", password_of("reader")));
     let requests = login + &resp("RESET") + &resp("TS.GET cpu");

@@ -664,6 +664,41 @@ async fn rejects_oversized_requests() {
 }
 
 #[tokio::test]
+async fn hello_says_what_the_server_speaks_and_changes_nothing() {
+    let (address, shutdown, server) = start_server().await;
+    let mut client = BufReader::new(TcpStream::connect(address).await.unwrap());
+    // All at once, between other requests, as clients send it that don't wait.
+    let requests = "WRITE cpu 1 1\nHELLO\nhello 1\r\nHELLO 2\nHELLO 0\nHELLO x\nHELLO 3 AUTH a b\nRANGE cpu 0 9\n";
+    client.write_all(requests.as_bytes()).await.unwrap();
+    let mut answers = Vec::new();
+    for _ in 0..8 {
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        answers.push(line);
+    }
+    let http = if cfg!(feature = "http") { "http," } else { "" };
+    let hello = format!(
+        "HELLO server=nova version={} protocol=1 protocols=1-1 features=backup,batch,delete,describe,{http}lists,query,\
+         replication,retention,rollups,timeseries\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    let wrong = "ERR PROTOCOL_VERSION this server speaks versions 1 to 1\n";
+    let expected = [
+        "OK\n",
+        &hello,
+        &hello,
+        wrong,
+        wrong,
+        wrong,
+        "ERR WRONG_ARITY wrong number of arguments, expected HELLO [<version>]\n",
+        "POINTS 1 1 1\n",
+    ];
+    assert_eq!(answers, expected);
+    shutdown.send(()).expect("send shutdown");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
 async fn rejects_connections_over_the_limit() {
     let limits = ServerLimits {
         max_connections: 1,

@@ -68,6 +68,10 @@ async fn a_client_connects_and_uses_nova_commands() {
     let server = Server::start(ServerLimits::default()).await;
     let mut stream = server.connect().await;
     let version = env!("CARGO_PKG_VERSION");
+    let http = if cfg!(feature = "http") { "http," } else { "" };
+    let features = format!(
+        "backup,batch,delete,describe,{http}lists,query,replication,retention,rollups,timeseries"
+    );
     let id = command(&["CLIENT", "ID"]);
     stream.write_all(id.as_bytes()).await.unwrap();
     let mut id = String::new();
@@ -75,9 +79,11 @@ async fn a_client_connects_and_uses_nova_commands() {
         id.push(char::from(stream.read_u8().await.unwrap()));
     }
     let hello = format!(
-        "%7\r\n$6\r\nserver\r\n$4\r\nnova\r\n$7\r\nversion\r\n${}\r\n{version}\r\n$5\r\nproto\r\n:3\r\n\
-         $2\r\nid\r\n{id}$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n",
-        version.len()
+        "%9\r\n$6\r\nserver\r\n$4\r\nnova\r\n$7\r\nversion\r\n${}\r\n{version}\r\n$5\r\nproto\r\n:3\r\n\
+         $2\r\nid\r\n{id}$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n$7\r\nmodules\r\n*0\r\n\
+         $13\r\nnova_protocol\r\n:1\r\n$13\r\nnova_features\r\n${}\r\n{features}\r\n",
+        version.len(),
+        features.len()
     );
     expect(&mut stream, &command(&["HELLO", "3"]), &hello).await;
     for (words, expected) in [
@@ -509,7 +515,8 @@ async fn series_are_found_by_their_labels() {
             .await
             .unwrap();
         let mut answer = Vec::new();
-        while !answer.ends_with(b"modules\r\n*0\r\n") {
+        // The features come last.
+        while !answer.ends_with(b"timeseries\r\n") {
             answer.push(stream.read_u8().await.unwrap());
         }
         let words: Vec<_> = words.split(' ').collect();

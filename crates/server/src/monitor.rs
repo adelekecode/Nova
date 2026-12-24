@@ -651,7 +651,7 @@ pub enum RequestKind {
     Replica,
     /// A series was created without points.
     Create,
-    /// What clients of Redis ask about the connection itself.
+    /// `HELLO`, and what clients of Redis ask about the connection itself.
     Connection,
     /// A login, also as a part of `HELLO`.
     Auth,

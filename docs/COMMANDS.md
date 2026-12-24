@@ -658,6 +658,46 @@ Until then, every other command is refused with `NOAUTH` and not carried out, an
 only some commands. The rest is refused with `NOPERM`. The answer to a wrong password takes a second, and the third ends the connection.
 A client can send `AUTH` and more commands without waiting: they are carried out if the password was right.
 
+## Asking what a server can do
+
+`HELLO` says which versions of Nova's protocol a server speaks, and what it can do:
+
+```text
+HELLO
+HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=backup,batch,delete,describe,http,lists,query,replication,retention,rollups,timeseries
+```
+
+- **`protocol`** is the version that this connection speaks, and **`protocols`** are the oldest and the newest that the
+  server speaks. There is only version 1 so far.
+- **`HELLO <version>`** chooses the version for this connection. One that the server doesn't speak is refused with
+  `PROTOCOL_VERSION`, and nothing changes. A connection that never asks speaks version 1.
+- **`features`** are names for what the server can do. More can follow, and more names after `features`, so ignore what
+  you don't know.
+- With a [password](#logging-in), `HELLO` needs a login first. Send `AUTH`, and `HELLO` right after it.
+- Every connection can reach another server, for example through a proxy, so ask again after connecting again.
+
+**Ask for a feature before you use it, instead of comparing versions of Nova.** Every server has `PING`, `WRITE`,
+`RANGE`, `INFO`, `AUTH`, and `HELLO`. Everything else belongs to a feature:
+
+| Feature | What it stands for |
+| --- | --- |
+| `backup` | [`BACKUP`](#backups) |
+| `batch` | `BATCH` |
+| `delete` | [`DELETE`](#deleting-points) |
+| `describe` | Labels that aren't part of the name of a series: `TS.CREATE`, and the options of `TS.ADD`, for [Redis clients](REDIS.md) |
+| `http` | [HTTP](HTTP.md), [data from Prometheus](PROMETHEUS.md), and [PromQL](PROMQL.md). They need the setting `http_listen` |
+| `lists` | [`LIST`, `TOP`](#lists), and [`MEMORY`](#what-uses-memory) |
+| `query` | [`QUERY` and `EXPLAIN QUERY`](#queries) |
+| `replication` | [`REPLICA`](#replication), and servers that follow a primary. It has to be turned on in the settings |
+| `retention` | [`RETENTION`](#retention) |
+| `rollups` | [`ROLLUP`](#rollups) |
+| `timeseries` | The other commands of Redis for time series, such as `TS.ADD` and `TS.RANGE`, for [Redis clients](REDIS.md) |
+
+A feature that was left out when the server was built is missing. The list says what the server can do, not what your
+user may do: without the [right](OPERATIONS.md#users), a command still gets `NOPERM`. A witness only has `replication`.
+
+[What stays the same](COMPATIBILITY.md) says what you can rely on when Nova is updated.
+
 ## Formats and limits
 
 Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
@@ -789,6 +829,7 @@ identifier that a client can match on without parsing the human-readable message
 | `NO_PASSWORD_SET` | `AUTH` was sent to a server without a password |
 | `TOO_MANY_ATTEMPTS` | Too many passwords from the same address wait to be checked. The connection is closed |
 | `TOO_MANY_CONNECTIONS` | All [`max_connections`](OPERATIONS.md#configuration-file) are taken. nova-cli, Nova's Rust client and [HTTP](HTTP.md) show this code. The server itself sends `-ERR max number of clients reached` as the first line, whatever the protocol, and closes the connection. Nothing was carried out |
+| `PROTOCOL_VERSION` | `HELLO` asked for a version of the protocol that the server doesn't speak. The connection keeps the one that it had |
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |

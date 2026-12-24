@@ -165,6 +165,8 @@ async fn nothing_works_without_a_login() {
         for command in COMMANDS {
             text.ask_line(command, &format!("ERR {NOAUTH}")).await;
         }
+        // It would say which version of Nova this is.
+        text.ask_line("HELLO 1", &format!("ERR {NOAUTH}")).await;
         for command in COMMANDS.iter().chain(&REDIS_COMMANDS) {
             redis.ask(&resp(command), &refused).await;
         }
@@ -224,7 +226,7 @@ async fn hello_logs_in_and_changes_the_version_together() {
     redis.ask(&resp("PING"), &format!("-{NOAUTH}\r\n")).await;
     let hello = resp(&format!("HELLO 3 AUTH default {PASSWORD} SETNAME me"));
     redis
-        .ask(&hello, "%7\r\n$6\r\nserver\r\n$4\r\nnova\r\n")
+        .ask(&hello, "%9\r\n$6\r\nserver\r\n$4\r\nnova\r\n")
         .await;
     let mut second = server.connect().await;
     second
@@ -237,7 +239,7 @@ async fn hello_logs_in_and_changes_the_version_together() {
         )
         .await;
     // Still version 2, in which a map is an array.
-    second.ask(&resp("HELLO"), "*14\r\n").await;
+    second.ask(&resp("HELLO"), "*18\r\n").await;
 }
 
 #[tokio::test]

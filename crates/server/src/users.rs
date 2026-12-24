@@ -84,7 +84,7 @@ impl FromIterator<Right> for Rights {
 /// Every command is named here, so that nobody can add one without deciding this.
 pub const fn right_for(request: &Request) -> Option<Right> {
     match request {
-        Request::Login(_) | Request::Connection(_) => None,
+        Request::Login(_) | Request::Connection(_) | Request::Hello => None,
         Request::Replicate(..) | Request::Vote(..) => Some(Right::Replicate),
         // It shows the ID of the stream, and a promotion changes which server takes writes.
         Request::Replica(_) => Some(Right::Admin),
@@ -138,6 +138,7 @@ pub const fn changes_data(request: &Request) -> bool {
     match request {
         Request::Nova(Command::Backup(_) | Command::Preview(_) | Command::Audit(_))
         | Request::Login(_)
+        | Request::Hello
         | Request::Connection(_)
         | Request::Info
         | Request::Replicate(..)
