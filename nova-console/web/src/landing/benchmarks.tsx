@@ -59,7 +59,7 @@ export function Benchmarks() {
             </p>
             <p className="mt-12 lg:mt-16">
               <span className="display figures block text-[clamp(3.3rem,7vw,5.8rem)] text-accent">3.3 million</span>
-              <span className="mt-4 block max-w-[38ch] text-[17px]">readings stored per second, when 64 programs send 37 at a time.</span>
+              <span className="mt-4 block max-w-[38ch] text-[17px]">readings stored per second on a laptop, when 64 programs there send 37 at a time.</span>
             </p>
           </div>
           <div className="self-end">
