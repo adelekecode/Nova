@@ -61,8 +61,10 @@ const VERSION: u32 = 1;
 const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
 const DEFAULT_LOG_BYTES: u64 = 4 << 30;
-/// The newest kind of record in a log that this version can store.
-const NEWEST_RECORD: u8 = 1;
+/// The newest kind of record in a log that this version can store. 2 has batches with long names and labels
+/// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)). A primary refuses a replica that knows fewer,
+/// since it may send such records at any time.
+const NEWEST_RECORD: u8 = 2;
 /// A connection ends if the primary sends nothing for this long.
 const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 /// A connection ends if a replica confirms nothing for this long.
@@ -488,6 +490,9 @@ pub struct Hub {
     /// How tests make this replica fail to store what its primary sends: 1 refuses it, 2 fails to store it.
     #[cfg(test)]
     pub(super) store_fails: std::sync::atomic::AtomicU8,
+    /// The newest kind of record that this server says it can store, which tests lower to be an older build.
+    #[cfg(test)]
+    pub(super) newest_record: std::sync::atomic::AtomicU8,
     /// Whether tests keep this replica from storing what its primary sends, as a disk that is slow.
     #[cfg(test)]
     pub(super) store_paused: AtomicBool,
@@ -590,6 +595,8 @@ impl Hub {
             store_paused: AtomicBool::new(false),
             #[cfg(test)]
             store_fails: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            newest_record: std::sync::atomic::AtomicU8::new(NEWEST_RECORD),
             #[cfg(test)]
             store_delay_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -950,6 +957,10 @@ impl Hub {
     }
 
     fn decide_now(&self, join: &JoinRequest) -> anyhow::Result<Answer> {
+        // Before anything else, also before a copy: it couldn't read the logs or segments that it would get.
+        if join.newest_record < self.newest_record() {
+            return Ok(Answer::Refuse(nova_replication::Refusal::TooOld));
+        }
         let (stream, terms) = {
             let state = self.lock_state();
             (state.stream, state.terms.clone())
@@ -1006,6 +1017,13 @@ impl Hub {
         }
     }
 
+    fn newest_record(&self) -> u8 {
+        #[cfg(test)]
+        return self.newest_record.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        NEWEST_RECORD
+    }
+
     /// Returns what a replica sends when it joins. Reads its logs.
     fn join_request(&self) -> anyhow::Result<JoinRequest> {
         let (server, stream, terms) = {
@@ -1047,7 +1065,7 @@ impl Hub {
             name: self.name.clone(),
             stream,
             last,
-            newest_record: NEWEST_RECORD,
+            newest_record: self.newest_record(),
             wants_copy: self.wants_copy.load(Ordering::Relaxed),
         })
     }

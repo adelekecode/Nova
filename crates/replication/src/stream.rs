@@ -76,7 +76,7 @@ pub enum Refusal {
     OtherStream,
     /// This server isn't the primary of the stream.
     NotPrimary,
-    /// The replica understands too few kinds of records.
+    /// The replica understands too few kinds of records: it has to be upgraded before it can follow.
     TooOld,
     /// The primary can't go on, for example because a disk failed.
     Failed,
@@ -114,7 +114,7 @@ impl Refusal {
             Self::Diverged => "DIVERGED",
             Self::OtherStream => "OTHER_STREAM",
             Self::NotPrimary => "NOT_PRIMARY",
-            Self::TooOld => "REPLICATION_VERSION",
+            Self::TooOld => "REPLICA_TOO_OLD",
             Self::Failed => "FAILED",
             Self::Other(_) => "REFUSED",
         }

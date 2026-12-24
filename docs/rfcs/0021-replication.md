@@ -282,6 +282,14 @@ tries again after one second, and after at most 10.
 around, the primary could send a kind of record that the replica doesn't know. So the replica says which ones it knows,
 and the primary refuses it at once if it may use others, and not days later when the first one comes.
 
+**Built:** the `JOIN` of a replica carries the newest kind of record that it can store. 1 is the batches that every
+build knows, and 2 adds those with [long names](0016-longer-names-and-labels.md#log). A primary refuses a replica that
+knows fewer kinds than it may write, before it decides anything else, also before a copy, with `REFUSED` and the code
+`REPLICA_TOO_OLD` (byte 4). The text names the primary's version, and says that replicas are upgraded before their
+primary. The replica keeps its data, answers reads, and tries again after a second and after at most 10, as after a
+lost connection, so it follows by itself once it is upgraded. An older build reads the code as its own
+`REPLICATION_VERSION`, with the same text.
+
 The promise, from the first release with replication on: a replica can follow a primary of the same or the previous
 minor version. With that, an upgrade needs no more than the seconds of a [planned
 promotion](#planned-the-primary-is-reachable).

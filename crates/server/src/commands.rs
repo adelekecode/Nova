@@ -33,10 +33,12 @@ pub struct Refusal {
 }
 
 impl Refusal {
+    /// Names in a message can have any text, and an answer has to stay one line, so control characters and the line
+    /// separators are written as escapes, as in names.
     pub fn new(code: &'static str, message: impl Display) -> Self {
         Self {
             code,
-            message: message.to_string(),
+            message: one_line(message.to_string()),
         }
     }
 
@@ -50,6 +52,29 @@ impl Refusal {
         };
         format!("{code} {}", self.message)
     }
+}
+
+/// Writes control characters, U+2028, and U+2029 as `\n`, `\r`, `\t`, or `\u{1b}`, and leaves the rest as it is.
+fn one_line(text: String) -> String {
+    let is_break = |character: char| {
+        character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+    };
+    if !text.contains(is_break) {
+        return text;
+    }
+    let mut written = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        match character {
+            '\n' => written.push_str("\\n"),
+            '\r' => written.push_str("\\r"),
+            '\t' => written.push_str("\\t"),
+            character if is_break(character) => {
+                written.push_str(&format!("\\u{{{:x}}}", u32::from(character)));
+            }
+            character => written.push(character),
+        }
+    }
+    written
 }
 
 impl Display for Refusal {
