@@ -107,6 +107,14 @@ def write(pod: str, number: int, *options: str, **how) -> str:
     return nova(pod, *options, "WRITE", SERIES, str(START + number), str(number), **how)
 
 
+def write_through_service(pod: str, number: int, *options: str) -> None:
+    """Writes until it works: a node needs a moment after a pod is ready until its address leads there."""
+    wait_until(
+        f"a write through the Service, {options[0]}",
+        lambda: write(pod, number, "--address", *options, may_fail=True) == "OK",
+    )
+
+
 def points(pod: str, *options: str, **how) -> str:
     return nova(pod, *options, "RANGE", SERIES, str(START), str(START + 1000), **how)
 
@@ -136,7 +144,7 @@ def one_server(files: Path) -> None:
     kubectl("apply", "-f", str(FILES / "single.yaml"))
     roll_out("nova")
     expect("write", write("nova-0", 0), "OK")
-    expect("write through the Service", write("nova-0", 1, "--address", "nova:7422"), "OK")
+    write_through_service("nova-0", 1, "nova:7422")
 
 
 def add_replicas(files: Path) -> None:
@@ -159,7 +167,7 @@ def add_replicas(files: Path) -> None:
     roles = set()
 
     def all_answered() -> bool:
-        roles.add(role("nova-0", "--address", "nova-read:7422")["role"])
+        roles.add(role("nova-0", "--address", "nova-read:7422", may_fail=True).get("role"))
         return roles >= {"primary", "replica"}
 
     wait_until("nova-read leads to the primary and to replicas", all_answered)
@@ -215,11 +223,7 @@ def promote(files: Path) -> None:
     selector = {"spec": {"selector": {"statefulset.kubernetes.io/pod-name": "nova-replica-0"}}}
     kubectl("patch", "service", "nova", "--patch", json.dumps(selector))
     nova("nova-replica-1", "REPLICA", "OF", "nova-replica-0.nova-pods:7422")
-    through = ("--address", "nova:7422")
-    wait_until(
-        "the Service leads to the new primary",
-        lambda: write("nova-replica-1", 5, *through, may_fail=True) == "OK",
-    )
+    write_through_service("nova-replica-1", 5, "nova:7422")
     wait_for_points(["nova-replica-0", "nova-replica-1"], 6)
 
     chapter("The old primary comes back as a replica")
@@ -231,7 +235,7 @@ def promote(files: Path) -> None:
     wait_until(
         "nova-0 is a replica", lambda: role("nova-0", may_fail=True).get("role") == "replica"
     )
-    expect("write", write("nova-0", 6, *through), "OK")
+    write_through_service("nova-0", 6, "nova:7422")
     wait_for_points(["nova-0", "nova-replica-0", "nova-replica-1"], 7)
     expect("the new primary keeps its role", role("nova-replica-0")["role"], "primary")
 
@@ -279,11 +283,12 @@ def encrypted(files: Path) -> None:
     run("helm", "install", "nova", CHART, *settings)
     roll_out("nova", "nova-replica")
     trusting = ("--tls-ca", "/etc/nova-tls/ca.crt")
-    through = ("--address", "nova:7425", *trusting)
-    expect("write through the Service", write("nova-replica-0", 0, *through), "OK")
+    write_through_service("nova-replica-0", 0, "nova:7425", *trusting)
     wait_for_points(["nova-0", "nova-replica-0", "nova-replica-1"], 1)
     reading = ("--address", "nova-read:7425", *trusting)
-    expect("read through nova-read", points("nova-replica-0", *reading), expected(1))
+    wait_until(
+        "a read through nova-read", lambda: points("nova-replica-0", *reading, may_fail=True) == expected(1)
+    )
     # Neither without encryption, nor from somebody who doesn't trust this issuer.
     for address in (("--address", "nova-0.nova-pods:7422"), ("--address", "nova:7425", "--tls")):
         refused = run(
