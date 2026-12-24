@@ -8,6 +8,12 @@ Nova keeps the names of all series in memory, and for each file where the points
 so little that new points don't have enough room. Merging files didn't help. Writes get `MEMORY_LIMIT` when nothing is
 left.
 
+The line comes once the series and the indexes of the files together take three quarters of `max_memory_bytes`, and
+merging files can't make that less. Series alone never get that far: before, new ones are refused with
+`SERIES_MEMORY_LIMIT`, and [there are nearly too many series](many-series.md) shows instead. So this line usually
+means many series with points over a long time, where each file lists most of them. The metric `nova_memory_short` is
+1 as long as the line is there.
+
 ## Is data at risk?
 
 No. Refused writes are missing until they are sent again, and everything else is there.
@@ -15,7 +21,7 @@ No. Refused writes are missing until they are sent again, and everything else is
 ## What to do
 
 1. If the machine has memory to spare, set a higher `max_memory_bytes` in the [settings](../settings.md), and restart.
-   The process can take about 20% more than that.
+   The process can take [twice as much](../capacity.md#memory).
 2. Find out where the series come from:
 
    ```bash

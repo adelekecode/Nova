@@ -32,13 +32,15 @@ smaller machine, see [running a server](../OPERATIONS.md#when-memory-gets-short)
 The bytes for each series come from the index's own estimate, which counts every name once, however many series share
 it. Longer labels take more. `/status` shows what Nova counts as `memory_bytes`.
 
-**Set `max_memory_bytes` to at least 2.7 times what the series take.** Series can use three quarters of it, and each counts
-twice there, because files need an index of them too. Beyond that, a write that would create a series is refused with
-`SERIES_MEMORY_LIMIT`. With 64 MiB, that was after 42,000 series with 3 labels, or 19,000 with 8.
+**Set `max_memory_bytes` to at least 2.7 times what the series take.** Series can use three quarters of it, and each
+counts twice there, because files need an index of them too. Beyond that, a write that would create a series is refused
+with `SERIES_MEMORY_LIMIT`. With 64 MiB, that was after 42,000 series with 3 labels, or 19,000 with 8.
 
-**The process takes more than it counts:** the program, its threads, and memory that was freed but not yet given
-back. In a container with 1 GiB, Nova took about twice what `memory_bytes` said. So plan for twice `memory_bytes`. With
-a million series the part that is the same for every size is smaller, so the factor may be lower **(to be measured)**.
+**Plan for twice `max_memory_bytes`.** The process takes more than the points and series that this limits: the program,
+its threads, queries and answers, and memory that was freed but not yet given back. In eight tests on Linux, each of
+five minutes with 1 GiB, 250,000 new series, writes and queries, the limit was 256 MiB. Nova mostly took about 230 MiB,
+no more than 304 MiB in 95 of 100 samples, and 390 MiB at most, one and a half times the limit. How much it takes with
+larger limits is still **to be measured**.
 
 A start rebuilds the index from the segments. On a busy machine this took about 0.35 seconds for 100,000 series and 3.6
 seconds for 500,000, see [RFC 0025](../rfcs/0025-store-the-index.md).
@@ -108,15 +110,27 @@ times per second:
 | 20 MB/s, 200 operations per second | 0.8 and 54 ms | 16 and 264 ms |
 | 125 MB/s, 3,000 operations per second | 1.4 and 1.4 ms | 19 and 18 ms |
 
-So on a disk as slow as the first, merges make `always` much slower, and `fast` is the better choice. `group` is
-**(to be measured)**.
+So on a disk as slow as the first, merges make `always` much slower, and `fast` is the better choice.
+
+With `group` and 64 clients writing 500 times per second, each write waits for a synchronization that several share:
+
+| Disk | Slowest of 100 writes, without and with merges | Slowest write, without and with merges |
+| --- | --- | --- |
+| 20 MB/s, 200 operations per second | 253 and 288 ms | 459 and 751 ms |
+| 125 MB/s, 3,000 operations per second | 3.9 and 3.8 ms | 23 and 22 ms |
+
+Reads of older points from the disk share its operations with the synchronizations. In the same runs, one client read
+about 100 older points at a time, one request after another. On the slow disk, `always` then fell behind: the slowest
+of 100 writes waited 1.3 to 1.5 seconds. The reads themselves stayed fast, 0.35 ms for 99 of 100, and up to 194 ms
+while a merge wrote. On a disk as slow as the first, use `fast`, and leave room for what reads from it.
 
 ## Two examples
 
 **100,000 series with 3 labels, every 10 seconds, kept for 30 days:**
 
 - Memory: 100,000 × 600 bytes for the series, 32 MiB for points, and 40 MB while a merge runs, so about 130 MB that Nova
-  counts. Twice that is 260 MB, and the default limits fit: 2.7 times the 60 MB of the series is 162 MB. 1 GiB is enough, with room for queries.
+  counts. 2.7 times the 60 MB of the series is 162 MB, and on Linux with 1 GiB, Nova sets `max_memory_bytes` to 256 MiB
+  by itself. Twice that is 512 MiB, so 1 GiB is enough.
 - Disk: 10,000 points per second × 31 days × 2 to 4 bytes is 54 to 107 GB. With the room to work, at least 120 GB.
 - Processors: 10,000 points per second take a few percent of one core. Two cores leave the rest to queries.
 
@@ -126,7 +140,7 @@ So on a disk as slow as the first, merges make `always` much slower, and `fast` 
   100,000, if one metric or one label has more.
 - Memory: 1,000,000 × 1,350 bytes is 1.35 GB for the series, and a merge of all of them takes 400 MB more. 2.7 times the
   series is 3.6 GB, so set `max_memory_bytes` to 4 GiB. With the default of 2 GiB, Nova would refuse new series after
-  about 600,000. Twice what Nova counts is 3.6 GB, and with queries and room to spare, 8 GiB **(to be measured)**.
+  about 600,000. Twice 4 GiB is 8 GiB of memory **(to be measured)**.
 - Disk: 66,667 points per second × 16 days × 2 to 4 bytes is 184 to 369 GB, so a disk of at least 400 GB.
 - Processors: about a quarter of one core for writing. Four cores or more, for queries.
 

@@ -175,7 +175,7 @@ backup.
 | The index or the length of a segment | An intact one, written from memory. If the [copy of the index](../OPERATIONS.md#repairing-damaged-segments) next to the segment is damaged too, the points can't be read anymore **after a restart, and `repair` can't help.** The warning says so then, and that the server must not be stopped before this backup is complete |
 | The same, but the segment was replaced meanwhile | Its index isn't in memory anymore. The backup starts again, once. The segment isn't needed then |
 | `RULES`, `DELETIONS`, or `DESCRIPTIONS` | An intact one from memory |
-| A segment that the server couldn't open at its start, or since | Not the segment, which can't be read. **`GAPS` says what it had**: one note for each of its series, with their times and how many points, if the copy of its index can still be read, or else one note for the whole segment, for all time, since nothing else that can be read says when its points were. The backup also has the notes that the database has already, about blocks that can't be read. If they don't fit into `GAPS`, the notes of the segments with the most are joined into one for each segment, and then notes of neighboring segments into one, until notes without a block take at most half of the 10,000 notes and half of the 64 MiB that `GAPS` may have. A note of a block that doesn't fit into the other half loses its block and is joined in the same way. Joined notes say that more points may be missing than were, never fewer, and the restored database keeps half of the room for damage that it finds itself |
+| A segment that the server couldn't open at its start, or since | Not the segment, which can't be read. **`GAPS` says what it had**: one note for each of its series, with their times and how many points, if the copy of its index can still be read, or else one note for the whole segment, with [its times](#the-times-of-each-segment). If those aren't known either, the note is for all time. The backup also has the notes that the database has already, about blocks that can't be read. If they don't fit into `GAPS`, the notes of the segments with the most are joined into one for each segment, and then notes of neighboring segments into one, until notes without a block take at most half of the 10,000 notes and half of the 64 MiB that `GAPS` may have. A note of a block that doesn't fit into the other half loses its block and is joined in the same way. Joined notes say that more points may be missing than were, never fewer, and the restored database keeps half of the room for damage that it finds itself |
 
 As for `nova-server repair`, blocks in which everything has expired don't count. Otherwise, there would be a
 warning every night for something that nobody misses. The same goes for notes in `GAPS`: one whose points have all
@@ -188,8 +188,8 @@ The answer, the log, `/status`, and `BACKUP` say how many blocks are damaged. `n
 
 **A backup that lacks segments says so in the same places.** The answer, `/status`, and `BACKUP` say how many
 segments of the database this backup left out, because the server couldn't read them. Notes that the database only
-brought along from an earlier restore aren't counted there: nothing can remove them, so every backup would count them,
-and a script would never delete a backup again. `nova-cli` warns and exits with 3:
+brought along from an earlier restore aren't counted there: they can last [for years](#when-notes-end), so every backup
+would count them, and a script would never delete a backup again. `nova-cli` warns and exits with 3:
 
 > WARNING: this backup lacks the points of 2 segments of the database, which the server couldn't read. **Keep your
 > older backups:** they may have them. Don't let a script delete them before you have checked.
@@ -207,16 +207,134 @@ and a script would never delete a backup again. `nova-cli` warns and exits with 
   aren't known. The missing file has to be named on purpose,
 - still refuses if `DELETIONS` is missing or damaged, because deleted points would be visible again.
 
-**Built:** `nova-server restore --allow-damage [--without RULES,DESCRIPTIONS]`. A segment that opens is copied byte
-for byte, and the output names it and says to run `repair` before the server starts. A segment that doesn't open is
-left out with a note in `GAPS` for every series and all time, since a backup has no copy of its index, so queries of
-any series say that they may lack points. A named file that is missing or damaged becomes an empty one: without
-`RULES`, its rollups are forgotten too, and their values stay as series. Then no point is left out because it has
-expired. `GAPS` and the manifest are refused like `DELETIONS`, since without them missing points would go unnoticed,
-or nothing could be read. A file that a newer version wrote is refused too, since it isn't damaged. The exit code is
-3, as for any restore with damage.
+**Built:** `nova-server restore --allow-damage [--without RULES,DESCRIPTIONS]`. A segment that opens is copied byte for
+byte, and the output names it and says to run `repair` before the server starts. A segment that doesn't open is left
+out with a note in `GAPS` for every series, since a backup has no copy of its index. The note has the segment's times
+if the backup has [the file with them](#the-times-of-each-segment), so queries of any series say that they may lack
+points then, and otherwise that they may at any time. A named file that is missing or damaged becomes an empty one:
+without `RULES`, its rollups are forgotten too, and their values stay as series. Then no point is left out because it
+has expired. `GAPS` and the manifest are refused like `DELETIONS`, since without them missing points would go
+unnoticed, or nothing could be read. A file that a newer version wrote is refused too, since it isn't damaged. The exit
+code is 3, as for any restore with damage.
 
 Checksums find accidents. They don't protect from someone who changes a backup on purpose.
+
+### When notes end
+
+A note without a block is about a segment that this database never got, so nothing can bring its points back. Until the
+note ends, answers say [`INCOMPLETE`](../COMMANDS.md#queries), and with `incomplete_answers = "refuse"` they are
+errors. If it says neither which series nor when, that is every answer about points.
+
+**By itself: built.** A note ends once no read could see its points even if they were there:
+
+| What the note says | It ends once |
+| --- | --- |
+| Series and time | The last of its points would have expired, or clients have deleted all of its time. `DELETE` is so a way to say that nobody misses them |
+| Time, but not the series | They would have expired under the longest limit that any series can have. A deletion doesn't end it, since each is only for some series |
+| Neither | Never. Nothing says when its points were, and a point can have any time, also one in the future |
+
+- **The rules are those for removing points from disk:** the limits and the clock must have been the same for ten
+  minutes, and a clock that is ahead doesn't count beyond the newest point. A replica goes by the clock of its primary.
+  So a mistake with the clock or a limit doesn't end a note that is still needed.
+- **A deletion is forgotten once its points are gone from every file,** and no file has those of a note. So notes learn
+  of each deletion first. What it leaves at the beginning and the end is stored. A part in the middle stays in the
+  note, which then says that more may be missing than is.
+- **The log names each note that ended,** with its series, times, segment and the reason.
+- A backup doesn't copy notes that have ended by these rules, and a replica ends its own.
+
+**By a person.** With `forever` as a limit, or without a time, only a person can say that the
+points are gone. Others do this in two ways. Redis doesn't start with a file that is damaged in the middle.
+`redis-check-aof --fix` cuts it off there while the server is stopped, and its documentation doesn't mention any record
+of what was lost. Ceph and Elasticsearch have a command for it that names what is lost and says so in its words:
+`mark_unfound_lost`, and `allocate_empty_primary` with `accept_data_loss`.
+
+`nova-server repair` already gives up a lost file on purpose, with `--without RULES`. `--accept-loss` is one more
+option of that kind:
+
+```bash
+nova-server repair --data-dir ./nova-data --accept-loss 17
+```
+
+- **The number is that of the segment,** and the option can be repeated. `repair` without it lists what can be
+  accepted: the number, the reason, the series and times if they are known, and when a note was made. There is no word
+  for all of them, so that everyone looks at the list first.
+- **It ends the notes of that segment.** If the segment is still in the manifest but can't be opened, it also takes it
+  out, and keeps its file and the copy of its index with `.lost-1` added to their names. Nothing ever deletes these.
+  That matters too: while such a segment is waited for, [some things stay](#while-a-segment-is-waited-for).
+- **Only a segment that is lost can be given up.** Its file is missing, or both the file and the copy of its index are
+  damaged. An error of the disk, missing rights, or a format of a newer version may pass, and are refused. That is
+  stricter than the test for starting without a segment, which also counts an error of the disk.
+- **Without `--apply`, it only says what would change:** also that earlier values can become visible again, where the
+  lost points had replaced them, and that backups may still have them. On a replica, it first says that a new copy from
+  the primary brings the points back.
+- **There is always a record.** The output names each series with its times, and the [record of administrative
+  commands](../OPERATIONS.md#who-did-what) gets an entry if it is kept in a file, as for every `repair --apply`.
+- **It can be interrupted at any step.** First, the files durably get their second names. Then one change of the
+  manifest takes out all named segments, and only after that, their usual files are deleted. The notes in `GAPS` end
+  last. A segment that is still in the manifest is waited for, and a note that hasn't ended is still in answers. So
+  whatever isn't done yet is still said to be missing, and the same command does the rest. The other order would also
+  be safe, but would end notes for a loss that the manifest may still have.
+- **On a replica, the same step is needed** for notes, since it brought them along with its copy. Copies and backups
+  that are made after it don't have them. An earlier backup still does, and so does what is restored from it.
+- **Many notes are joined into fewer.** Such a note has the highest number of the segments that it is about, and
+  accepting that one accepts all of them. The list shows the time that it covers.
+- **Why not a command for clients?** It would need a record in the log, which older replicas can't read, for something
+  that happens once in years. A server whose answers are all refused loses nothing by a stop, and one that only marks
+  them can wait for a quiet hour.
+
+### While a segment is waited for
+
+A segment that can't be read may come back, such as from a disk that wasn't there, so it keeps its place in the
+manifest. The order of segments says which value of a point is the newest. Everything that keeps this order goes on:
+
+| | While a segment can't be read |
+| --- | --- |
+| Merging | Segments from before it are merged with each other, and so are those from after it, but never across it |
+| Expired points | They go, except from later segments where the lost one may have an earlier value for the same time of the same series. That value would otherwise be back with a longer limit |
+| Deleted points | They go. A deletion is kept as long as the lost segment may have points that it hides |
+| The segment itself | It goes once everything in it has expired or was deleted, as every other |
+| Rollups | They calculate all values, but the manifest can only say that they are done with all segments up to one. So the points of their sources in later segments don't expire until the segment is back or gone |
+
+What the segment may have is in the copy of its index. Without that, it may have any series [in its
+time](#the-times-of-each-segment), and it isn't given up while there are rollups, since one of them could need it.
+Without either, it may have anything: all later segments keep what expired, and all deletions stay.
+
+### The times of each segment
+
+A note that doesn't say when its points were is the worst one: every answer may lack something, and the note never ends.
+So Nova keeps the first and the last timestamp of each segment, and how many points it has, in a file of its own,
+[`TIMES`](0001-segment-storage.md#times-of-the-segments). If a segment and the copy of its index are both lost, only
+reads of that time say that they may lack something, and the note in a backup has the time, so it ends by itself.
+
+**Redis** has something similar, for another purpose. The manifest of its append-only files can have the positions in
+the replication stream at which a file starts and ends. No file of Redis says what time its data is from, since that
+means nothing for keys without time.
+
+**Why not in the manifest and in `BACKUP`?** Both would need a new version, and an earlier build would then refuse the
+database or the backup, for something that nothing needs. A file that nobody has to know costs less.
+
+**When it is written:** after each change of the manifest, and at a start if it isn't as it should be. It isn't
+synchronized, so it adds no wait for the disk. After a loss of power, it can be missing, damaged, or from before the
+last changes. The next start then writes it again from all segments that can be read. A failure to write it changes
+nothing else. That is the same for `repair` and `migrate`, which write segments under new numbers and change the
+manifest in the same way.
+
+**Which segment an entry is about.** A segment never changes, so an entry can't be out of date. But a number could be
+used twice: a start took the highest number of all files and went on from there, and if the newest segments had expired
+by then, that was a number from before. So the file also has the next number, and no number is used again. An earlier
+build doesn't know that, and doesn't change the file either. For that, the file has the generation of the manifest,
+which each change increases. An entry only counts for a segment that can't be read if the generation is that of the
+manifest.
+
+**What remains:** the times of a segment aren't known, as before this file, if
+
+- an earlier build changed the database after the segment was lost, or lost it itself,
+- the power went away and took the last change of the file with it, and the segment can't be read at the next start,
+- the file is lost together with the segment.
+
+**In a backup,** the same file is next to its segments, synchronized like all others. `BACKUP` doesn't list it, so
+earlier builds restore the backup, and one without the file is intact. `restore --allow-damage` takes the times of a
+segment that it has to leave out from it.
 
 ### Files that are missing
 
@@ -661,7 +779,5 @@ The owner decided these on 14 December 2026:
 
 ## Open questions
 
-- When notes of segments that a restored database never got should leave `GAPS`. Queries stop reporting them once
-  their points would have expired, but the notes stay, and take room, until something removes them.
 - Whether `nova-server repair` should take damaged blocks from a backup, if it has the same segment.
 - Whether `nova-server` should also make a backup of a stopped database. Copying the directory does the same.

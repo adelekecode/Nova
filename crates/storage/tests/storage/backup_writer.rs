@@ -399,6 +399,10 @@ fn what_interrupted_backups_left_is_removed_if_nova_wrote_all_of_it() {
         "a.partial",
         &["BACKUP.tmp", "NEEDS", "POSITION.new", "segments/MANIFEST"],
     );
+    create(
+        "c.partial",
+        &["GAPS", "GAPS.2", "NEEDS", "segments/TIMES", segment],
+    );
     create("mine.partial", &["RULES", "notes.txt", segment]);
     create("also-mine.partial", &["RULES", "segments/notes.txt"]);
     create("complete", &["BACKUP"]);

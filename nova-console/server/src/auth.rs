@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    App, account,
+    App, account, admin,
     config::{Config, GithubKeys},
     error::{ApiError, ApiResult},
     limits::Plan,
@@ -27,6 +27,8 @@ const SESSION_DAYS: i32 = 30;
 const SESSION: &str = "nova_session";
 /// Holds what has to come back from GitHub unchanged, while somebody is there.
 const SIGNING_IN: &str = "nova_signing_in";
+/// Before what the admin site remembers. No other secret in that cookie has a colon.
+const FOR_ADMIN: &str = "admin:";
 
 #[derive(Clone, Serialize)]
 pub struct User {
@@ -89,6 +91,8 @@ pub async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiRes
 pub struct Starting {
     /// The secret of a deletion of the account, which GitHub has to confirm.
     deletion: Option<String>,
+    /// What the admin site remembers of a sign-in that began there.
+    admin: Option<String>,
 }
 
 /// Sends somebody to GitHub, to sign in, or to confirm that their account is deleted.
@@ -107,6 +111,11 @@ pub async fn start(
             return Ok(back_to_account(&app, "expired"));
         }
     }
+    if let Some(admin) = &starting.admin
+        && (app.config.admins.is_none() || !admin::is_challenge(admin))
+    {
+        return Err(ApiError::not_found());
+    }
     let (state, verifier) = (secret::random()?, secret::random()?);
     let mut url = app.config.github_url.clone();
     url.set_path("/login/oauth/authorize");
@@ -118,9 +127,10 @@ pub async fn start(
         .append_pair("code_challenge", &secret::challenge(&verifier))
         .append_pair("code_challenge_method", "S256");
     let mut response = Redirect::to(url.as_str()).into_response();
-    let value = match &starting.deletion {
-        Some(deletion) => format!("{state}.{verifier}.{deletion}"),
-        None => format!("{state}.{verifier}"),
+    let value = match (&starting.deletion, &starting.admin) {
+        (Some(deletion), _) => format!("{state}.{verifier}.{deletion}"),
+        (None, Some(admin)) => format!("{state}.{verifier}.{FOR_ADMIN}{admin}"),
+        (None, None) => format!("{state}.{verifier}"),
     };
     set_cookie(&mut response, &app.config, SIGNING_IN, &value, "/auth", 600);
     Ok(response)
@@ -138,10 +148,19 @@ pub async fn callback(
     headers: HeaderMap,
     Query(returned): Query<Returned>,
 ) -> Response {
-    let deletion = cookie(&headers, SIGNING_IN)
+    let purpose = cookie(&headers, SIGNING_IN)
         .and_then(|value| value.splitn(3, '.').nth(2))
         .map(str::to_owned);
-    if let Some(deletion) = deletion {
+    if let Some(challenge) = purpose
+        .as_deref()
+        .and_then(|purpose| purpose.strip_prefix(FOR_ADMIN))
+    {
+        // This leaves the session of the console as it is.
+        let mut response = admin::arrive(&app, &headers, returned, challenge).await;
+        set_cookie(&mut response, &app.config, SIGNING_IN, "", "/auth", 0);
+        return response;
+    }
+    if let Some(deletion) = purpose {
         let mut response = delete_account(&app, &headers, returned, &deletion).await;
         set_cookie(&mut response, &app.config, SIGNING_IN, "", "/auth", 0);
         return response;
@@ -202,7 +221,7 @@ async fn finish(
 }
 
 /// Who GitHub says somebody is, and GitHub's token.
-async fn confirm(
+pub async fn confirm(
     app: &App,
     headers: &HeaderMap,
     returned: Returned,
@@ -230,12 +249,12 @@ async fn confirm(
     ask_github(app, keys, &code, verifier).await.map_err(failed)
 }
 
-struct Account {
-    id: i64,
-    login: String,
+pub struct Account {
+    pub id: i64,
+    pub login: String,
     name: Option<String>,
     email: Option<String>,
-    avatar_url: Option<String>,
+    pub avatar_url: Option<String>,
 }
 
 async fn ask_github(
@@ -368,7 +387,7 @@ fn back_with(app: &App, reason: &str) -> Response {
     .into_response()
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let cookies = headers
         .get_all(header::COOKIE)
         .iter()
@@ -381,7 +400,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.trim())
 }
 
-fn set_cookie(
+pub fn set_cookie(
     response: &mut Response,
     config: &Config,
     name: &str,

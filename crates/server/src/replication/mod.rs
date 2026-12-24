@@ -311,10 +311,9 @@ pub fn archive_options(
     // Data from before counts as the first change, which no log has, as for a primary. A restore can then tell that
     // only a backup made from now on fits the archive, and a new replica gets a copy.
     let had_data = has_data(directory)?;
-    let state = match fs::read(&path) {
-        Ok(bytes) => ReplicationState::decode(&bytes)
-            .with_context(|| format!("{} is damaged", path.display()))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let state = match read_state(&path)? {
+        Some(state) => state,
+        None => {
             let mut state = ReplicationState::new_primary()?;
             state.role = Role::Off;
             fs::create_dir_all(directory)
@@ -322,7 +321,6 @@ pub fn archive_options(
             save(&path, &state)?;
             state
         }
-        Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
     };
     if state.stream.is_none() {
         return Ok(None);
@@ -330,6 +328,18 @@ pub fn archive_options(
     let mut options = options_for(state.stream, &state.terms, settings.archive_bytes);
     options.start = u64::from(had_data);
     Ok(Some(options))
+}
+
+/// Returns the address of the primary that a data directory follows, or `None` if it isn't one of a replica. Nothing is
+/// changed.
+///
+/// # Errors
+///
+/// Returns an error if the file `REPLICATION` is damaged or can't be read.
+pub fn primary_of(directory: &Path) -> anyhow::Result<Option<String>> {
+    let state = read_state(&directory.join(STATE_FILE_NAME))?;
+    let replica = state.filter(|state| state.role == Role::Replica);
+    Ok(replica.map(|state| state.address))
 }
 
 /// Replication is off, which failover needs.
@@ -516,6 +526,18 @@ pub struct Following {
     /// When the primary said something last, by [`clock::steady_ms`], which goes on while the system is suspended. A
     /// replica tells the voters how long ago that was, as it asks for votes.
     heard_at: Option<u64>,
+    /// Since when, by [`clock::steady_ms`], the replica has had no connection, or a failure. Only following the stream
+    /// again ends it: a copy that begins and then fails for lack of room doesn't.
+    stopped_at: Option<u64>,
+}
+
+impl Following {
+    /// Notes when the replica stopped following, after a change of its state.
+    fn note_stop(&mut self) {
+        if !self.connected || self.failure.is_some() {
+            self.stopped_at.get_or_insert_with(clock::steady_ms);
+        }
+    }
 }
 
 /// A replica that is connected to this primary.
@@ -544,9 +566,12 @@ struct CopyingFrom {
 /// to disk, which can hang.
 struct StateCell {
     state: Mutex<ReplicationState>,
-    /// The role and whether there is a stream, as they were when the lock was last released.
+    /// The role, whether there is a stream, and the number of the last term, as they were when the lock was last
+    /// released. Changes are stored while the lock is held, so these say what is stored, and the voter reads them
+    /// without waiting for the disk.
     role: AtomicU8,
     has_stream: AtomicBool,
+    term: AtomicU64,
 }
 
 impl StateCell {
@@ -554,6 +579,7 @@ impl StateCell {
         Self {
             role: AtomicU8::new(state.role.to_byte()),
             has_stream: AtomicBool::new(!state.stream.is_none()),
+            term: AtomicU64::new(state.terms.last().number),
             state: Mutex::new(state),
         }
     }
@@ -582,6 +608,9 @@ impl std::ops::DerefMut for StateGuard<'_> {
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
         let cell = self.cell;
+        // The term first: whoever reads the new role reads its term too.
+        cell.term
+            .store(self.state.terms.last().number, Ordering::Release);
         cell.role
             .store(self.state.role.to_byte(), Ordering::Release);
         cell.has_stream
@@ -669,9 +698,9 @@ pub struct Hub {
     /// Whether tests keep this replica from reaching its primary, as a broken link.
     #[cfg(test)]
     pub(super) cut_from_primary: AtomicBool,
-    /// The versions of the protocol that tests make this server speak, and the one it joined in.
+    /// What tests change on this server, or read from it: the versions that it speaks, and the steps of a handover.
     #[cfg(test)]
-    pub(super) versions: TestVersions,
+    pub(super) test: TestHooks,
     /// Whether tests make promotions fail.
     #[cfg(test)]
     pub(super) promotion_fails: AtomicBool,
@@ -774,7 +803,7 @@ impl Hub {
             #[cfg(test)]
             cut_from_primary: AtomicBool::new(false),
             #[cfg(test)]
-            versions: TestVersions::default(),
+            test: TestHooks::default(),
             #[cfg(test)]
             promotion_fails: AtomicBool::new(false),
             #[cfg(test)]
@@ -969,6 +998,24 @@ impl Hub {
         })
     }
 
+    /// Notes a step of a handover with the time, for tests.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unused_variables,
+            clippy::unused_self,
+            reason = "only tests note steps"
+        )
+    )]
+    pub(super) fn note_step(&self, step: impl FnOnce() -> String) {
+        #[cfg(test)]
+        self.test
+            .steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((std::time::Instant::now(), step()));
+    }
+
     /// Gives up the lease of this primary, if it holds one, so that the voters needn't wait for it.
     pub(super) fn release_lease(&self) {
         if let Some(voting) = &self.voting {
@@ -1048,6 +1095,12 @@ impl Hub {
     pub fn role(&self) -> Role {
         // Only bytes of roles are stored there.
         Role::from_byte(self.state.role.load(Ordering::Acquire)).unwrap_or(Role::Off)
+    }
+
+    /// Returns the number of the last term, as stored, without waiting for the lock, which is held while the state is
+    /// written to the disk.
+    fn last_term(&self) -> u64 {
+        self.state.term.load(Ordering::Acquire)
     }
 
     /// Returns the replicas that are connected.
@@ -1145,7 +1198,7 @@ impl Hub {
     fn versions(&self) -> (u32, u32) {
         #[cfg(test)]
         if let Some(speaks) = *self
-            .versions
+            .test
             .speaks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1308,7 +1361,9 @@ impl Hub {
     }
 
     fn note_following(&self, change: impl FnOnce(&mut Following)) {
-        change(&mut self.lock_following());
+        let mut following = self.lock_following();
+        change(&mut following);
+        following.note_stop();
     }
 
     /// Notes what the primary said about its stream. Points expire by the primary's clock, but only once this replica
@@ -1386,13 +1441,18 @@ fn versions_text(lowest: u32, highest: u32) -> String {
     }
 }
 
-/// The versions of the protocol that tests make a server speak, as another build, whose newest kind of record is set in
-/// `newest_record` with them, and the version in which it last joined its primary.
+/// What tests change on a server, or read from it: the versions of the protocol that it speaks, as another build, whose
+/// newest kind of record is set in `newest_record` with them, the version in which it last joined its primary, and the
+/// steps of a handover.
 #[cfg(test)]
 #[derive(Debug, Default)]
-pub(super) struct TestVersions {
+pub(super) struct TestHooks {
     pub speaks: Mutex<Option<Speaks>>,
     pub joined: std::sync::atomic::AtomicU32,
+    /// When the steps of a handover happened on this server, which tests show if it took too long.
+    pub steps: Mutex<Vec<(std::time::Instant, String)>>,
+    /// For how many milliseconds the primary holds the state while it notes that it hands over, as a slow disk would.
+    pub save_delay_ms: AtomicU64,
 }
 
 /// What tests make a server speak, as a build of another version.

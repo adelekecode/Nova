@@ -6,6 +6,13 @@ on:
   schedule:
     - cron: "13 7 * * 6"
   workflow_dispatch:
+    inputs:
+      restarts:
+        description: Restarts of the server during the run of five hours
+        default: "1"
+      settle_minutes:
+        description: Minutes before the growth is fitted, or empty for the script's default
+        default: ""
 
 permissions:
   contents: read
@@ -23,7 +30,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - run: cargo build --release --locked -p nova-server
-      - run: python3 scripts/soak.py target/release/nova-server --hours 5 --work "$RUNNER_TEMP/soak"
+      - name: Soak
+        env:
+          RESTARTS: ${{ inputs.restarts || '1' }}
+          SETTLE_MINUTES: ${{ inputs.settle_minutes }}
+        run: |
+          python3 scripts/soak.py target/release/nova-server --hours 5 --work "$RUNNER_TEMP/soak" \
+            --restarts "$RESTARTS" ${SETTLE_MINUTES:+--settle-minutes "$SETTLE_MINUTES"}
       - name: Keep the log and the samples
         if: always()
         uses: actions/upload-artifact@v4

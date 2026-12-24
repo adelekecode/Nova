@@ -159,7 +159,10 @@ jobs:
         with:
           node-version: 24.24.0
       - run: npm ci
-      - run: npm run check
+      # The website and the admin site. Each build checks the types as well.
+      - run: npm run build && npm run build:admin
+        env:
+          SERVER_URL: https://server.example
       - run: node --test "src/**/*.test.mjs"
 
   macos:
@@ -200,7 +203,7 @@ jobs:
       - run: cargo build --locked -p nova-server
       - run: cargo build --locked --manifest-path nova-console/server/Cargo.toml
       # It starts a Postgres of its own, from the programs that this image has.
-      - run: node --test --test-concurrency=1 nova-console/server/test/console.test.mjs nova-console/server/test/ending.test.mjs
+      - run: node --test --test-concurrency=1 nova-console/server/test/console.test.mjs nova-console/server/test/admin.test.mjs nova-console/server/test/ending.test.mjs nova-console/server/test/restore.test.mjs nova-console/server/test/failing.test.mjs nova-console/server/test/activity.test.mjs
         env:
           NOVA_SERVER: ${{ github.workspace }}/target/debug/nova-server
 

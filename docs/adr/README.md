@@ -15,3 +15,4 @@ changes. Add a new one, and mark the old one as superseded.
 | --- | --- |
 | [0001: Share each log sync between concurrent writes](0001-group-commit.md) | Accepted |
 | [0002: Keep one writer instead of shards](0002-single-writer.md) | Accepted |
+| [0003: Read blocks with positioned reads into reused memory, and check them with wide loops](0003-reading-blocks.md) | Accepted |

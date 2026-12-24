@@ -570,7 +570,7 @@ pub fn names(directory: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(directory)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name != "MANIFEST.2")
+        .filter(|name| name != "MANIFEST.2" && name != "TIMES")
         .collect();
     names.sort();
     names

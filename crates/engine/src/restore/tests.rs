@@ -200,15 +200,20 @@ fn a_backup_with_more_notes_than_fit_joins_them() {
     assert_eq!(read(&restored, "cpu"), [10, 11, 12, 13, 40, 41, 42, 43]);
     let wide = restored.shared.gaps.wide();
     assert_eq!(wide.len(), checked.gaps);
-    // The segment without a copy of its index may have had points at any time.
-    assert_eq!(lacked(&restored), [(i64::MIN, i64::MAX)]);
+    // Also when the segment without a copy of its index had points, which only the file with the times says.
+    let lacks = lacked(&restored);
+    for (first, last) in [(20, 23), (30, 33)] {
+        let is_noted = |&(start, end): &(i64, i64)| start <= first && last <= end;
+        assert!(lacks.iter().any(is_noted), "{lacks:?}");
+    }
+    assert!(!lacks.contains(&(i64::MIN, i64::MAX)));
     for note in [&earlier[0], &earlier[MAX_GAPS - 1]] {
         let series = note.series.as_ref().unwrap();
         let lacks = restored
             .shared
             .read_memory()
-            .left_out()
-            .missing(series, note.start, note.end)
+            .lost()
+            .of(series, note.start, note.end)
             .count();
         assert!(lacks > 0, "{series}");
     }
@@ -728,8 +733,13 @@ fn with_damage_allowed_what_is_left_is_restored() {
     // Queries say what they miss, and repair finds the damaged block.
     let engine = setup.open(&places.restored());
     assert_eq!(read(&engine, "cpu"), [0, 1, 2, 3]);
-    assert_eq!(lacked(&engine), [(i64::MIN, i64::MAX)]);
+    assert_eq!(lacked(&engine), [(8, 11)]);
     drop(engine);
+    // Backups that earlier builds wrote don't say when the points of a segment were.
+    fs::remove_file(backup.join("segments/TIMES")).unwrap();
+    let elsewhere = places.restored().with_extension("again");
+    restore_at(now, &backup, &elsewhere, ALLOW_DAMAGE, |_| Ok(())).unwrap();
+    assert_eq!(lacked(&setup.open(&elsewhere)), [(i64::MIN, i64::MAX)]);
     let inspection = inspect_segments(places.restored(), None).unwrap();
     assert!(inspection.segments().iter().any(|checked| {
         checked

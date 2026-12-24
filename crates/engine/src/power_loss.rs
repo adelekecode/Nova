@@ -105,6 +105,13 @@ impl Unsynced {
     const ALL: [Self; 4] = [Self::Lost, Self::Kept, Self::Half, Self::Zeros];
 }
 
+/// Returns whether a file is only a help that nothing depends on: `TIMES`, which is never synchronized. Any of its contents
+/// must be harmless, but not in every combination with those of all other files.
+fn is_unimportant(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| name.starts_with("TIMES"))
+}
+
 impl State {
     /// A state that losing power doesn't change.
     fn of(tree: &Tree) -> Self {
@@ -127,10 +134,10 @@ impl State {
     /// Returns what losing power can leave.
     fn after_losing_power(&self) -> HashSet<Tree> {
         let paths: BTreeSet<_> = self.now.keys().chain(self.durable.keys()).collect();
-        let changed: Vec<_> = paths
+        let (unimportant, changed): (Vec<_>, Vec<_>) = paths
             .into_iter()
             .filter(|path| self.now.get(*path) != self.durable.get(*path))
-            .collect();
+            .partition(|path| is_unimportant(path));
         let mut kept: Vec<HashSet<&PathBuf>> = Vec::new();
         if changed.len() <= 4 {
             for combination in 0_u32..1 << changed.len() {
@@ -151,18 +158,34 @@ impl State {
         } else {
             self.fates()
         };
-        kept.iter()
-            .flat_map(|kept| fates.iter().map(|fates| self.tree(kept, fates)))
+        let combinations = kept
+            .iter()
+            .flat_map(|kept| fates.iter().map(move |fates| (kept, fates)));
+        // The files that don't matter take turns, so that they don't multiply the combinations of the others.
+        let turns = combinations.zip(self.files.len()..);
+        turns
+            .map(|((kept, fates), turn)| {
+                let (mut kept, mut fates) = (kept.clone(), fates.clone());
+                if (turn / Unsynced::ALL.len()).is_multiple_of(2) {
+                    kept.extend(&unimportant);
+                }
+                for file in self.unsynced(true) {
+                    let fate = Unsynced::ALL[turn % Unsynced::ALL.len()];
+                    fates.entry(file).or_insert(fate);
+                }
+                self.tree(&kept, &fates)
+            })
             .collect()
     }
 
-    /// Returns the files whose contents aren't all durable.
-    fn unsynced(&self) -> BTreeSet<usize> {
-        let nodes = self.now.values().chain(self.durable.values());
+    /// Returns the files whose contents aren't all durable: either those that matter or those that don't, see
+    /// [`is_unimportant`].
+    fn unsynced(&self, unimportant: bool) -> BTreeSet<usize> {
+        let nodes = self.now.iter().chain(&self.durable);
         nodes
-            .filter_map(|node| match node {
-                Node::File(file) => Some(*file),
-                Node::Directory => None,
+            .filter_map(|(path, node)| match node {
+                Node::File(file) if is_unimportant(path) == unimportant => Some(*file),
+                Node::File(_) | Node::Directory => None,
             })
             .filter(|&file| self.files[file].now != self.files[file].durable)
             .collect()
@@ -171,7 +194,7 @@ impl State {
     /// Returns what can become of the files that are not synchronized, as pages. All are lost or kept, or each has a
     /// mix of its own.
     fn page_fates(&self) -> Vec<Fates> {
-        let files = self.unsynced();
+        let files = self.unsynced(false);
         let all = |fate| files.iter().map(|&file| (file, fate)).collect();
         let mut fates: Vec<Fates> = vec![all(Unsynced::Lost), all(Unsynced::Kept)];
         for mix in 0..self.mixes {
@@ -185,14 +208,7 @@ impl State {
 
     /// Returns what can become of the files that are not synchronized. Each one has its own fate.
     fn fates(&self) -> Vec<Fates> {
-        let nodes = self.now.values().chain(self.durable.values());
-        let files: BTreeSet<_> = nodes
-            .filter_map(|node| match node {
-                Node::File(file) => Some(*file),
-                Node::Directory => None,
-            })
-            .filter(|&file| self.files[file].now != self.files[file].durable)
-            .collect();
+        let files = self.unsynced(false);
         if files.len() <= 3 {
             return files.iter().fold(vec![Fates::new()], |all, &file| {
                 let with = |fates: &Fates| {
@@ -927,6 +943,8 @@ struct Test {
     leaves_all_readable: bool,
     /// How often a merged segment was given up for room.
     given_up: Arc<AtomicUsize>,
+    /// How often the log gets a mark while no writes follow, if it isn't the usual period.
+    mark_period: Option<Duration>,
 }
 
 impl Test {
@@ -948,6 +966,7 @@ impl Test {
             expected,
             leaves_all_readable: false,
             given_up: Arc::default(),
+            mark_period: None,
         }
     }
 
@@ -966,6 +985,7 @@ impl Test {
                 Ok(())
             })),
             clock: Some(Box::new(move || now)),
+            mark_period: self.mark_period,
             ..Hook::default()
         };
         let opened = Engine::open_with_hook(&disk.database(), self.options, hook);
@@ -1346,20 +1366,24 @@ fn merged_expiry_steps() -> Vec<Step> {
 /// by itself, and keeps everything else.
 #[test]
 fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room() {
-    room_is_made_with_the_power(expiry_steps());
+    // The log gets its marks at once, and not only if the test happens to be slow. A mark isn't synchronized by itself. If
+    // the disk is full for the write after it, the system can drop the mark too, and what is confirmed later must not
+    // end up behind the hole.
+    room_is_made_with_the_power(expiry_steps(), Some(Duration::from_millis(1)));
 }
 
 /// A merged segment that the manifest can't list takes the room that it needs. Giving it up makes room again, also when
 /// power is lost before, after, or between the two copies of the manifest.
 #[test]
 fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up() {
-    let given_up = room_is_made_with_the_power(merged_expiry_steps());
+    let given_up = room_is_made_with_the_power(merged_expiry_steps(), None);
     assert!(given_up > 0);
 }
 
 /// Returns how often a merged segment was given up.
-fn room_is_made_with_the_power(steps: Vec<Step>) -> usize {
+fn room_is_made_with_the_power(steps: Vec<Step>, mark_period: Option<Duration>) -> usize {
     let mut test = Test::new(steps);
+    test.mark_period = mark_period;
     test.options.expiry_delay = Duration::ZERO;
     test.leaves_all_readable = true;
     let (mut images, mut seen) = (Vec::new(), HashSet::new());

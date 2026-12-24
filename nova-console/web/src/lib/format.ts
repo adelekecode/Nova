@@ -35,6 +35,7 @@ const full = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short"
 /** A time on an axis, with what matters for its length. */
 export const tick = (time: number, length: number) =>
   (length <= 10 * 60_000 ? seconds : length <= 36 * 3_600_000 ? clock : day).format(time);
+export const clockTime = (time: number) => clock.format(time);
 export const moment = (time: number) => full.format(time);
 export const date = (time: number) => day.format(time);
 

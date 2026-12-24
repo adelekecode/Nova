@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -18,7 +19,7 @@ use crate::{
     admin::{Audit, AuditSettings},
     backups,
     commands::one_line,
-    logins::Logins,
+    logins::{Account, Logins},
     pressure::Pressure,
     problems::Problem,
     replication::{Hub, Report},
@@ -105,8 +106,7 @@ fn describe_addresses(
     line("encryption", &encryption);
     let certificate = addresses.certificate.as_ref();
     if let Some(until) = certificate.and_then(Certificate::valid_until) {
-        let days = days_until(until);
-        line("certificate", &format_args!("valid for {days} more days"));
+        line("certificate", &certificate_validity(until, now_seconds()));
     }
     let http = match addresses.http {
         Some(true) => "on, encrypted",
@@ -310,6 +310,17 @@ impl Monitor {
             line("password", &password);
             if let Some(logins) = &serving.logins {
                 line("users", &logins.users());
+                // Only those with a limit, so that a file with many users doesn't make this long.
+                for account in logins
+                    .accounts()
+                    .iter()
+                    .filter(|account| account.is_limited())
+                {
+                    line(
+                        &format!("user_{}", account.name()),
+                        &describe_account(account),
+                    );
+                }
             }
             if let Some(addresses) = self.addresses.get() {
                 describe_addresses(addresses, &mut line);
@@ -406,6 +417,9 @@ impl Monitor {
             );
         }
         let mut problems = self.problems(status);
+        if let Some(hub) = self.replication() {
+            problems.extend(replica_problem(&hub.report()));
+        }
         if engine.backup_directory().is_some() {
             let backups = engine.backup_status();
             for (name, value) in backups::describe(&backups) {
@@ -481,6 +495,8 @@ impl Monitor {
         if let Some(warning) = &status.series_warning {
             problems.push((Problem::ManySeries, warning.clone()));
         }
+        problems.extend(missing_segments(status).map(|text| (Problem::SegmentsMissing, text)));
+        problems.extend(damaged_blocks(status).map(|text| (Problem::DamagedBlocks, text)));
         for log in &status.damaged_logs {
             // A missing log has nothing that could be kept.
             let text = if log.writes == 0 && log.kept_bytes == 0 {
@@ -574,6 +590,9 @@ impl Monitor {
             );
         }
         self.metrics.write(&mut text);
+        if let Some(logins) = self.serving().and_then(|serving| serving.logins.clone()) {
+            write_user_metrics(&logins.accounts(), &mut text);
+        }
         if let Some(engine) = self.engine() {
             let report = self.replication().map(|hub| hub.report());
             write_engine_metrics(engine.metrics(), &mut text);
@@ -596,10 +615,85 @@ impl Monitor {
     }
 }
 
-/// Returns how many whole days are left until a time in seconds since 1970.
-fn days_until(time: u64) -> u64 {
+/// Returns the time now, in seconds since 1970.
+fn now_seconds() -> u64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    time.saturating_sub(now.unwrap_or_default().as_secs()) / (24 * 60 * 60)
+    now.unwrap_or_default().as_secs()
+}
+
+/// Says how long a certificate that is valid until a time, in seconds since 1970, is valid still.
+fn certificate_validity(until: u64, now: u64) -> String {
+    if until <= now {
+        return "expired".to_owned();
+    }
+    match (until - now) / (24 * 60 * 60) {
+        0 => "valid for less than a day".to_owned(),
+        1 => "valid for 1 more day".to_owned(),
+        days => format!("valid for {days} more days"),
+    }
+}
+
+/// Says that segments can't be read, if there are any whose points are still needed.
+fn missing_segments(status: &EngineStatus) -> Option<String> {
+    let missing = status.missing_segments;
+    if missing == 0 {
+        return None;
+    }
+    let mut text = format!(
+        "{} can't be read, so answers lack {} points",
+        backups::segments(missing as u64),
+        if missing == 1 { "its" } else { "their" }
+    );
+    match status.unlisted_segments {
+        0 => {}
+        1 if missing == 1 => text.push_str(". Nothing says which series it had"),
+        unlisted => {
+            let _ = write!(text, ". Nothing says which series {unlisted} of them had");
+        }
+    }
+    Some(text)
+}
+
+/// Says which blocks of segments in use are damaged. Once `nova-server repair` has taken them out, their notes stay,
+/// and answers still say that points are missing, but there is nothing left to do.
+fn damaged_blocks(status: &EngineStatus) -> Option<String> {
+    let (blocks, points) = status.damaged_blocks;
+    match blocks {
+        0 => None,
+        1 => Some(format!(
+            "a block of a segment is damaged, so answers lack up to {points} points"
+        )),
+        _ => Some(format!(
+            "{blocks} blocks of segments are damaged, so answers lack up to {points} points"
+        )),
+    }
+}
+
+/// How long a replica may not follow before it is a problem. A restart or an update of the primary takes less, and so
+/// does a vote for a new one with failover, so these never show a line. The metric `nova_failing` shows it at once.
+const NOT_FOLLOWING_PROBLEM: Duration = Duration::from_secs(60);
+
+/// Says why a replica hasn't followed its primary for a while.
+fn replica_problem(report: &Report) -> Option<(Problem, String)> {
+    let primary = report.primary.as_ref()?;
+    let ms = primary.not_following_ms?;
+    if u128::from(ms) < NOT_FOLLOWING_PROBLEM.as_millis() {
+        return None;
+    }
+    let why = match (&primary.failure, &primary.room) {
+        (_, Some(room)) => format!(
+            "its copy needs {} bytes on the disk, which has {} free",
+            room.needed, room.free
+        ),
+        (Some(failure), None) => failure.replace('\n', " "),
+        (None, None) => "it hears nothing from the primary".to_owned(),
+    };
+    let text = format!(
+        "this replica hasn't followed its primary {} for {} seconds: {why}. It tries again by itself",
+        primary.address,
+        ms / 1000
+    );
+    Some((Problem::ReplicaNotFollowing, text))
 }
 
 /// Says how little space the disk has, if it has too little.
@@ -898,6 +992,61 @@ impl ServerMetrics {
             self.incomplete_answers.get(),
         );
     }
+}
+
+/// Says what the connections of a user hold, and what it may.
+fn describe_account(account: &Account) -> String {
+    let limit =
+        |max: Option<usize>| max.map_or_else(|| "no limit".to_owned(), |max| format!("of {max}"));
+    let (connections, waiting) = (account.connections(), account.waiting().bytes());
+    format!(
+        "{connections} connections {}, {} refused, {waiting} bytes waiting {}",
+        limit(account.max_connections()),
+        account.refused(),
+        limit(account.max_waiting_bytes()),
+    )
+}
+
+/// Writes what the users with limits hold. Users without any are left out, so that many of them don't make it long.
+fn write_user_metrics(accounts: &[Arc<Account>], text: &mut Exposition) {
+    let limited: Vec<_> = accounts
+        .iter()
+        .filter(|account| account.is_limited())
+        .collect();
+    if limited.is_empty() {
+        return;
+    }
+    let names: Vec<_> = limited
+        .iter()
+        .map(|account| [("user", account.name())])
+        .collect();
+    let each = || names.iter().map(|labels| &labels[..]).zip(&limited);
+    text.gauges(
+        "nova_user_connections",
+        "Connections that are logged in as a user with a limit.",
+        each().map(|(labels, account)| (labels, account.connections())),
+    );
+    text.gauges(
+        "nova_user_max_connections",
+        "How many connections a user may have at once, its max_connections. Users without it are left out.",
+        each().filter_map(|(labels, account)| Some((labels, account.max_connections()?))),
+    );
+    text.counters(
+        "nova_user_connections_refused",
+        "Logins that were refused because their user had as many connections as its max_connections allows.",
+        each().map(|(labels, account)| (labels, account.refused())),
+    );
+    text.gauges(
+        "nova_user_waiting_bytes",
+        "Memory for answers that wait for the clients of a user with a limit, counted as for max_waiting_bytes.",
+        each().map(|(labels, account)| (labels, account.waiting().bytes())),
+    );
+    text.gauges(
+        "nova_user_max_waiting_bytes",
+        "How much memory answers may take that wait for the clients of a user, its max_waiting_bytes. Users without it \
+         are left out.",
+        each().filter_map(|(labels, account)| Some((labels, account.max_waiting_bytes()?))),
+    );
 }
 
 fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
@@ -1239,6 +1388,26 @@ mod tests {
     };
 
     #[test]
+    fn an_expired_certificate_isnt_valid_for_0_more_days() {
+        const DAY: u64 = 24 * 60 * 60;
+        let now = 1_800_000_000;
+        assert_eq!(super::certificate_validity(now - 23 * DAY, now), "expired");
+        assert_eq!(super::certificate_validity(now, now), "expired");
+        assert_eq!(
+            super::certificate_validity(now + 60, now),
+            "valid for less than a day"
+        );
+        assert_eq!(
+            super::certificate_validity(now + DAY + 60, now),
+            "valid for 1 more day"
+        );
+        assert_eq!(
+            super::certificate_validity(now + 30 * DAY, now),
+            "valid for 30 more days"
+        );
+    }
+
+    #[test]
     fn only_a_running_server_can_be_unhealthy() {
         let directory = tempdir().unwrap();
         // The disk that runs this test may be almost full.
@@ -1326,6 +1495,7 @@ mod tests {
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
+            assert!(!metrics.contains("_total_total"), "{metrics}");
             metrics.contains(&format!("\nnova_series_nearly_full {is_full}\n"))
         };
         assert!(is_shown(0) && !monitor.describe().contains("problem"));
@@ -1416,5 +1586,58 @@ mod tests {
         }
         assert_eq!(RequestKind::Connection.name(), "connection");
         assert_eq!(RequestKind::Invalid.name(), "invalid");
+    }
+
+    #[test]
+    fn users_with_limits_are_shown() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("users.toml");
+        let password = crate::Password::generate().unwrap();
+        let rights = [crate::users::Right::Read];
+        let user = |name| crate::users::describe_user(name, &rights, &password).unwrap();
+        let text = format!(
+            "{}max_connections = 3\n{}max_waiting_bytes = 1000\n{}",
+            user("a"),
+            user("b"),
+            user("c")
+        );
+        std::fs::write(&file, text).unwrap();
+        let users = crate::users::Users::new(None).with_file(&file).unwrap();
+        let accounts = crate::logins::Logins::new(&users).unwrap().accounts();
+        let _seat = accounts[0].take_seat().unwrap();
+        let shown: Vec<_> = accounts
+            .iter()
+            .map(|account| super::describe_account(account))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "1 connections of 3, 0 refused, 0 bytes waiting no limit",
+                "0 connections no limit, 0 refused, 0 bytes waiting of 1000",
+                "0 connections no limit, 0 refused, 0 bytes waiting no limit",
+            ]
+        );
+        let mut text = nova_metrics::Exposition::default();
+        super::write_user_metrics(&accounts, &mut text);
+        let text = text.finish();
+        for line in [
+            "nova_user_connections{user=\"a\"} 1",
+            "nova_user_connections{user=\"b\"} 0",
+            "nova_user_max_connections{user=\"a\"} 3",
+            "nova_user_connections_refused_total{user=\"a\"} 0",
+            "nova_user_max_waiting_bytes{user=\"b\"} 1000",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "{line}: {text}");
+        }
+        for missing in [
+            "user=\"c\"",
+            "nova_user_max_connections{user=\"b\"}",
+            "nova_user_max_waiting_bytes{user=\"a\"}",
+        ] {
+            assert!(!text.contains(missing), "{missing}: {text}");
+        }
+        let mut text = nova_metrics::Exposition::default();
+        super::write_user_metrics(&accounts[2..], &mut text);
+        assert!(!text.finish().contains("nova_user"));
     }
 }

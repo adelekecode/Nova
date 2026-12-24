@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { API_URL, call, messageOf, type Point, type Series } from "../lib/api.ts";
+import { say } from "../lib/say.ts";
 import { newKeys } from "../lib/session.tsx";
 import { Button, Problem } from "../ui/basics.tsx";
 import { Snippets, writeSnippets } from "../ui/code.tsx";
@@ -48,6 +49,7 @@ export function Example({ database, onFilled }: Props) {
     setError(undefined);
     try {
       await call("POST", `/databases/${database}/sample`);
+      say("It is being filled. The page changes by itself.");
       // It takes a moment until the first points are there. The page then changes by itself.
       onFilled();
     } catch (error) {

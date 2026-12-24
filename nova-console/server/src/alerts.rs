@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     App,
+    activity::Event,
     auth::User,
     channels::{self, Change, Notice},
     databases::{check_name, check_owner, find_running},
@@ -630,6 +631,8 @@ pub async fn create(
         .await?
         .get(0);
     transaction.commit().await?;
+    let event = Event::AlertCreated(rule.name.trim().to_owned());
+    app.activity.tell(id, Some(&user), event);
     Ok((StatusCode::CREATED, Json(json!({ "id": alert }))))
 }
 
@@ -672,6 +675,8 @@ pub async fn change(
         .execute("DELETE FROM alert_states WHERE alert_id = $1", &[&alert])
         .await?;
     transaction.commit().await?;
+    let event = Event::AlertChanged(rule.name.trim().to_owned());
+    app.activity.tell(id, Some(&user), event);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -683,14 +688,18 @@ pub async fn delete(
     check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
     let deleted = client
-        .execute(
-            "DELETE FROM alerts WHERE id = $2 AND database_id = $1",
+        .query_opt(
+            "DELETE FROM alerts WHERE id = $2 AND database_id = $1 RETURNING name",
             &[&id, &alert],
         )
         .await?;
     match deleted {
-        0 => Err(ApiError::not_found()),
-        _ => Ok(StatusCode::NO_CONTENT),
+        None => Err(ApiError::not_found()),
+        Some(row) => {
+            let event = Event::AlertDeleted(row.get(0));
+            app.activity.tell(id, Some(&user), event);
+            Ok(StatusCode::NO_CONTENT)
+        }
     }
 }
 

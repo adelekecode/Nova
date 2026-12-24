@@ -50,7 +50,7 @@ Asking again is always safe. So is writing again, if every point has a [`time`](
 | `SCAN_LIMIT`, `RESULT_LIMIT` | 422 | A question needs to read too many points, or its answer would have too many |
 | `DEADLINE_EXCEEDED` | 422 | A question took too long |
 | `TOO_MANY_REQUESTS` | 429 | More [requests per second](limits#requests) than allowed |
-| `DATABASE_UNAVAILABLE` | 503 | The database isn't running or didn't answer |
+| `DATABASE_UNAVAILABLE` | 503 | The database isn't running or didn't answer. The text says which. If it isn't running, the request did nothing: send it again later |
 | `MEMORY_LIMIT` | 503 | The memory is full, or a question needs too much of it |
 | `DISK_FULL` | 503 | The disk of our server is almost full. This goes away without you |
 | `DATABASE_FULL` | 507 | All [disk space](limits#space) is used |

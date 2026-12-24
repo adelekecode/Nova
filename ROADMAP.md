@@ -111,9 +111,8 @@ Build the measurement system before optimizing the engine.
 - [x] Dataset fixtures representing infrastructure metrics, IoT sensors, financial ticks, and
   high-cardinality labels
 - [x] End-to-end throughput, p50/p95/p99/p999 latency, memory, CPU, disk, and recovery benchmarks
-- [ ] Soak tests lasting hours and days. The program is written ([soak.py](scripts/README.md#hours-and-days)) and runs
-  for five hours every Saturday, judging growth by its slope between restarts, but hasn't run yet; no run of days has
-  been made
+- [ ] Soak tests lasting hours and days. [`soak.py`](scripts/README.md#hours-and-days) judges growth by its slope
+  between restarts. A run of five hours passed on 2026-12-24. No run of days has been made
 - [x] Flamegraph and allocation profiling scripts ([how to use them](scripts/README.md)). A flame graph hasn't been
   recorded yet
 - [x] Machine-readable benchmark results and regression thresholds
@@ -157,7 +156,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Start/end time, point count, min/max, checksum, and codec metadata
 - [x] Atomic segment publication using temporary files and rename
 - [x] Manifest or catalog describing live segments
-- [ ] Memory-mapped or buffered historical reads selected through benchmarks
+- [x] Memory-mapped or buffered historical reads selected through benchmarks. Blocks are read with one positioned
+  read each: mapping files would save at most the copy from the cache, about 1% of a query
+  ([ADR 0003](docs/adr/0003-reading-blocks.md))
 - [x] Segment-level and block-level integrity validation
 - [x] Startup recovery without replaying the entire lifetime WAL
 - [x] Snapshot/checkpoint format
@@ -182,7 +183,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Optional LZ4/Zstandard compression for appropriate blocks. Names, labels, and the index of a segment are
   compressed with LZ4. Zstandard would save too little ([RFC 0014](docs/rfcs/0014-segment-format-2.md))
 - [x] Codec selection by measured data characteristics
-- [~] Zero-copy or low-copy decoding interfaces
+- [x] Zero-copy or low-copy decoding interfaces. Queries read a block's bytes and decode its columns into the memory
+  of the blocks read before ([ADR 0003](docs/adr/0003-reading-blocks.md))
 - [x] Corruption, truncation, and decompression-bomb protections
 - [x] Compression ratio and decode-throughput benchmark suite
 
@@ -206,8 +208,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] APIs for cardinality discovery and top label values
 - [x] Long names and labels: 12,288 bytes and 256 labels for a series, with any text in names and values
   ([RFC 0016](docs/rfcs/0016-longer-names-and-labels.md))
-- [ ] Protections against adversarial label explosions. Limits on series, labels, and memory exist, and a benchmark of
-  their effect doesn't
+- [ ] Protections against adversarial label explosions. Limits on series, labels, and memory exist, and [a
+  benchmark](benchmarks/README.md) shows their effect. Its results aren't published yet
 
 **Exit criteria**
 
@@ -230,7 +232,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Grouping by labels
 - [x] Aggregate pushdown into segment scans. `MIN`, `MAX`, `COUNT`, `SUM`, `AVG`, and `LAST 1` use what each block
   stores, without reading its points
-- [ ] Vectorized/SIMD execution where benchmarks justify it
+- [x] Vectorized/SIMD execution where benchmarks justify it. The check that a block's timestamps ascend compares
+  eight pairs at a time, and bounds are found without branches. Sums stay one value after the other, in the order
+  that RFC 0002 sets ([ADR 0003](docs/adr/0003-reading-blocks.md))
 - [x] Query memory budgets, deadlines, cancellation, and result limits
 - [x] Consistent-read semantics during concurrent ingestion and compaction
 
@@ -253,7 +257,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] User-defined rollup functions and retention windows. Each rollup keeps any of `MIN`, `MAX`, `SUM`, and `COUNT`,
   for as long as its own limit says
 - [x] Disk-space watermarks and emergency backpressure
-- [ ] Compaction throttling and observable debt
+- [ ] Compaction throttling and observable debt. Metrics and `EXPLAIN MERGE` show which merges wait. A limit on merging
+  isn't built: with the default durability, measurements show no need for one. With `always` on a slow disk, merges
+  still make writes wait ([RFC 0012](docs/rfcs/0012-full-and-slow-disks.md))
 - [x] Administrative dry-run and explain commands: [seeing what a command would remove](docs/COMMANDS.md#seeing-what-a-command-would-remove)
 
 **Exit criteria**
@@ -265,7 +271,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 9 — stable protocols and ecosystem integrations
 
-- [ ] Versioned native protocol with capability negotiation
+- [x] Versioned native protocol with capability negotiation: [`HELLO`](docs/COMMANDS.md#asking-what-a-server-can-do)
+  names the versions and features of a server
 - [x] RESP3 compatibility where semantics fit Nova cleanly
 - [x] HTTP ingestion and query API
 - [x] Prometheus remote write ingestion
@@ -297,8 +304,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Storage migration tooling ([`nova-server migrate`](docs/guides/upgrades.md#bring-all-files-to-the-newest-format-optional))
 - [ ] Kubernetes manifests, Helm chart, and operator. There are [manifests and a small Helm
   chart](deploy/kubernetes/README.md) that a test follows on a small cluster, and no operator
-- [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has
-  [a page](docs/guides/problems/README.md) that says what to do, and the guide to capacity is missing
+- [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has [a
+  page](docs/guides/problems/README.md) that says what to do. [The guide to capacity](docs/guides/capacity.md) marks
+  the numbers that still have to be measured
 - [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
   power, full and slow disks, and memory pressure are tested. Tests of
   [clocks that jump forward and back](crates/server/tests/clock.rs) and

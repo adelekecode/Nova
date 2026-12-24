@@ -5,7 +5,7 @@ use nova_client::{Point, SeriesKey};
 use serde::{Deserialize, Serialize};
 
 /// First timestamp of the realistic datasets.
-const START: i64 = 1_700_000_000_000;
+pub const START: i64 = 1_700_000_000_000;
 /// Roughly how many points a read covers.
 const POINTS_PER_READ: i64 = 100;
 const HOST_METRICS: [&str; 4] = ["cpu.usage", "mem.used", "net.rx_bytes", "http.errors"];
@@ -32,7 +32,8 @@ pub enum Dataset {
 }
 
 impl Dataset {
-    const fn series_count(self) -> usize {
+    /// How many series each client writes.
+    pub const fn series_count(self) -> usize {
         match self {
             Self::Constant => 1,
             Self::Infrastructure => 20 * HOST_METRICS.len(),
@@ -230,10 +231,10 @@ impl Generator {
 }
 
 /// The `SplitMix64` generator: small, fast, and the same on every platform.
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
