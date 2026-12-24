@@ -1,4 +1,5 @@
 mod backup_commands;
+mod migrate_command;
 mod repair_command;
 mod segments_command;
 
@@ -87,6 +88,17 @@ enum Command {
             conflicts_with_all = ["drop_unknown_records", "assume_log_format"]
         )]
         without: Option<LostFile>,
+    },
+    /// Bring every file of a stopped server to the newest formats at once.
+    ///
+    /// Nobody has to: a new version reads the files of earlier ones, and writes its own formats as it goes. Without
+    /// --apply, this only shows what it would do. It stops below min_free_disk_bytes, can be interrupted at any step and
+    /// run again, and changes nothing if a file is damaged: run `repair` first then. Exits with 0 when everything has the
+    /// newest format, or nothing was asked to change, and with 1 on errors.
+    Migrate {
+        /// Change the files.
+        #[arg(long)]
+        apply: bool,
     },
     /// List a stopped server's segments, the files that points move to from memory, oldest first.
     ///
@@ -250,6 +262,9 @@ async fn execute(
                 record_offline(&config.audit, command, result.is_ok());
             }
             return result;
+        }
+        Some(Command::Migrate { apply }) => {
+            return migrate_command::run(&config, apply);
         }
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);

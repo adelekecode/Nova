@@ -21,6 +21,8 @@ const DAMAGED: u8 = 3;
 /// Reads a whole backup, and says whether it can be restored.
 pub fn check(path: &Path) -> anyhow::Result<ExitCode> {
     println!("Checking {}. This reads every byte of it.", path.display());
+    let this = nova_engine::needs::Version::this();
+    nova_engine::needs::check_backup(path, this)?;
     let checked = check_backup(path)?;
     println!();
     print_backup(&checked.backup);

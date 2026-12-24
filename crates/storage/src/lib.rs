@@ -21,6 +21,7 @@ mod index_copy;
 mod index_v2;
 mod manifest;
 mod merge;
+pub mod needs;
 mod repair;
 mod restore;
 mod rollups;
@@ -56,15 +57,16 @@ pub use nova_wal::{
     WalError, WalFrame, WalRecord, cut, inspect, read_changes, read_for_start, repair, sync,
 };
 pub use repair::{
-    CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MisdescribedBlock,
-    RepairedSegment, SegmentCheck, check_segments, live_segments, repair_segments,
+    CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LostBlock, MigratedSegment,
+    MisdescribedBlock, RepairedSegment, SegmentCheck, check_segments, live_segments,
+    migrate_segment, repair_segments,
 };
 pub use restore::RestoreWriter;
 pub use rollups::{DeletedValues, RollupFunctions, RollupOutput, RollupProgress, StoredRollup};
 pub use rules::{StoredRule, StoredRules, load_rules, rules_path, store_rules};
 pub use segment::{
-    BlockPoints, OpenFiles, Segment, SegmentBlock, SegmentFile, SegmentReport, SegmentSeries,
-    verify_segment,
+    BlockPoints, NEWEST_VERSION as NEWEST_SEGMENT_VERSION, OpenFiles, Segment, SegmentBlock,
+    SegmentFile, SegmentReport, SegmentSeries, segment_version, verify_segment,
 };
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;

@@ -158,6 +158,8 @@ fn restore_at(
     reach: impl Fn(Step) -> io::Result<()>,
 ) -> Result<RestoreReport, EngineError> {
     let reach = |step| reach(step).map_err(|error| at(directory, error));
+    let this = nova_storage::needs::Version::this();
+    nova_storage::needs::check_backup(backup, this).map_err(EngineError::NeedsNewerVersion)?;
     let checked = check_backup(backup)?;
     if !checked.is_intact() {
         return Err(EngineError::DamagedBackup(Box::new(DamagedBackup {
@@ -180,6 +182,9 @@ fn restore_at(
         .and_then(|_| sync::parent(&marker))
         .map_err(|error| at(&marker, error))?;
     let _lock = lock_directory(directory)?;
+    // Before the files that need it.
+    nova_storage::needs::note(directory, nova_storage::needs::needed(backup))
+        .map_err(|error| at(directory, error))?;
     reach(Step::Marked)?;
 
     let mut restore = Restore::start(now, backup, directory, &checked, options.keep_expired)?;

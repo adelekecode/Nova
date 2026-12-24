@@ -18,6 +18,7 @@ mod logs;
 mod memory;
 mod merge_policy;
 mod metrics;
+mod migrate;
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod power_loss;
 mod previews;
@@ -67,6 +68,7 @@ pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
 use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
+pub use files::Bytes;
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
 use memory::{Memory, Segment};
@@ -74,15 +76,17 @@ pub use memory::{MemoryFull, MemoryLimits};
 pub use merge_policy::MergePreview;
 use metrics::Failures;
 pub use metrics::{DamagedLog, EngineMetrics, EngineStatus};
+pub use migrate::{MigrationPlan, MigrationStep, SegmentFormat, migrate, plan_migration};
 use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{
     Cancellation, Execution, Limits, Query, QueryError, QueryResult, Selection, SystemClock,
 };
+pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
     Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment,
     LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment,
-    SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup,
+    SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup, needs,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
@@ -797,6 +801,13 @@ pub enum EngineError {
     /// Another engine already has the data directory open.
     #[error("data directory {} is already in use by another Nova instance", .0.display())]
     DataDirectoryLocked(PathBuf),
+    /// The note `NEEDS` says that a later version of Nova wrote files that this one can't read. Nothing was changed.
+    #[error("{0}")]
+    NeedsNewerVersion(nova_storage::needs::NeedsNewer),
+    /// `migrate` stopped before a step, because a file is damaged or there isn't enough space. The message says what to
+    /// do.
+    #[error("{0}")]
+    NotMigrated(String),
 }
 
 impl EngineError {
@@ -829,6 +840,8 @@ impl EngineError {
             Self::DeletionLimit => "DELETION_LIMIT",
             Self::InvalidDeletion => "INVALID_DELETION",
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
+            Self::NeedsNewerVersion(_) => "NEEDS_NEWER_VERSION",
+            Self::NotMigrated(_) => "NOT_MIGRATED",
             Self::MissingGaps(_) => "MISSING_GAPS",
             Self::MissingRules(_) => "MISSING_RULES",
             Self::MissingDescriptions(_) => "MISSING_DESCRIPTIONS",
@@ -947,6 +960,8 @@ impl Engine {
         let keep_logs = replication.map(|replication| replication.keep_log_bytes);
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_data_directory(directory)?;
+        // Before the first file that this build writes.
+        needs::note(directory, needs::needed(directory)).map_err(WalError::from)?;
         let healed = heal_small_files(directory)?;
         let existing = required::check(directory)?;
         let gaps = GapBook::load(directory)?;
@@ -2868,7 +2883,12 @@ fn open_active_log(
 /// so a leftover lock file never blocks a restart. Fails if the directory can't be a database.
 fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
     restore::refuse_unusable(directory)?;
-    lock_directory(directory)
+    // Before anything can be changed, and again with the lock, which a later version can have held until now.
+    let this = needs::Version::this();
+    needs::check(directory, this).map_err(EngineError::NeedsNewerVersion)?;
+    let lock = lock_directory(directory)?;
+    needs::check(directory, this).map_err(EngineError::NeedsNewerVersion)?;
+    Ok(lock)
 }
 
 /// Does the same for a directory that a backup is being restored to.

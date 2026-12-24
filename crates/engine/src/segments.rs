@@ -98,7 +98,10 @@ impl SegmentInspection {
 }
 
 /// Calls something with the points that deletions hide.
-fn with_deleted_points<T>(deletions: &Deletions, call: impl FnOnce(DeletedPoints) -> T) -> T {
+pub(crate) fn with_deleted_points<T>(
+    deletions: &Deletions,
+    call: impl FnOnce(DeletedPoints) -> T,
+) -> T {
     let ranges = |segment: &Segment, key: &SeriesKey| {
         Hidden::on_disk(&deletions.of(key), segment).into_ranges()
     };

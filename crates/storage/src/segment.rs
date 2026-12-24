@@ -31,6 +31,25 @@ use crate::{
 pub const MAGIC: [u8; 4] = *b"NVSG";
 /// The first version, which this can only read.
 pub const VERSION_1: u32 = 1;
+/// The version that this build writes.
+pub const NEWEST_VERSION: u32 = index_v2::VERSION;
+
+/// Returns the version of the format of a segment, from its header.
+///
+/// # Errors
+///
+/// Returns an error if the file can't be read, isn't a segment, or has a version that this build doesn't know.
+pub fn segment_version(path: &Path) -> Result<u32, StorageError> {
+    let mut start = [0; HEADER_BYTES];
+    let mut file = File::open(path).map_err(|error| StorageError::io(path, error))?;
+    io::Read::read_exact(&mut file, &mut start).map_err(|error| match error.kind() {
+        ErrorKind::UnexpectedEof => {
+            StorageError::damaged(path, "file is too short to be a segment")
+        }
+        _ => StorageError::io(path, error),
+    })?;
+    format::check_header(path, start, MAGIC, &[VERSION_1, NEWEST_VERSION])
+}
 const END_MAGIC: [u8; 4] = *b"NVSF";
 const FOOTER_BYTES: usize = 16;
 /// The timestamps and the values of a block.

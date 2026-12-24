@@ -419,7 +419,7 @@ pub fn repair_segments(
         let mut live = store.segments().iter();
         let segment = live.find(|segment| segment.path() == path).cloned();
         let segment = segment.ok_or(StorageError::InvalidInput("the segment is not live"))?;
-        let replacement = write_without(&mut store, &segment, &lost, deleted)?;
+        let (replacement, _) = write_without(&mut store, &segment, &lost, deleted)?;
         // The original has to have its second name before it stops being live, or the next start would
         // delete it.
         let backup = files::keep_original(&path)?;
@@ -436,18 +436,82 @@ pub fn repair_segments(
     Ok(())
 }
 
+/// What [`migrate_segment`] did with one segment.
+#[derive(Debug)]
+pub struct MigratedSegment {
+    /// The segment that was written again. It is gone once nothing reads it anymore.
+    pub path: PathBuf,
+    /// The new segment, or `None` if every point of the old one was deleted.
+    pub replacement: Option<PathBuf>,
+    /// The points in the new segment.
+    pub points: u64,
+    /// The points that were left out, because they were deleted.
+    pub deleted: u64,
+}
+
+/// Writes a live segment again, in the format that this build writes, and puts the new one in its place in one step,
+/// as a repair does. Deleted points are left out, as always when a segment is written again, and all others stay:
+/// the new segment has to have as many points as the old one, less those left out, or nothing is changed. If this is
+/// interrupted, the segment is either the old one or the new one.
+///
+/// # Errors
+///
+/// Returns an error without changing anything if the segment isn't live or is damaged, or if the points don't add
+/// up, or another error if a file can't be read or written.
+pub fn migrate_segment(
+    directory: &Path,
+    path: &Path,
+    deleted: DeletedPoints,
+) -> Result<MigratedSegment, StorageError> {
+    let before = verify_segment(path)?;
+    if !before.damage.is_empty() {
+        return Err(StorageError::damaged(
+            path,
+            "the segment has damaged blocks",
+        ));
+    }
+    let mut store = SegmentStore::open(directory)?;
+    store.skip_segments_before(deleted.next_segment);
+    let mut live = store.segments().iter();
+    let segment = live.find(|segment| segment.path() == path).cloned();
+    let segment = segment.ok_or(StorageError::InvalidInput("the segment is not live"))?;
+    let (replacement, left_out) = write_without(&mut store, &segment, &[], deleted)?;
+    let points = replacement.as_ref().map_or(Ok(0), |new| {
+        verify_segment(new.path()).map(|report| report.points)
+    })?;
+    if points + left_out != before.points {
+        if let Some(new) = &replacement {
+            new.remove_when_unused();
+        }
+        return Err(StorageError::damaged(
+            path,
+            "written again, it would have other points than before, so it was left as it was",
+        ));
+    }
+    match &replacement {
+        Some(replacement) => store.replace(&[segment], replacement)?,
+        None => store.remove(&[segment])?,
+    }
+    Ok(MigratedSegment {
+        path: path.to_owned(),
+        replacement: replacement.map(|segment| segment.path().to_owned()),
+        points,
+        deleted: left_out,
+    })
+}
+
 /// Writes every block of a segment except the lost ones, which are in file order, to a new one. Deleted points are
-/// left out as well. Returns `None` if there are no others.
+/// left out as well. Returns `None` if there are no others, and how many points of intact blocks were deleted.
 fn write_without(
     store: &mut SegmentStore,
     segment: &Segment,
     lost: &[LostBlock],
     deleted: DeletedPoints,
-) -> Result<Option<Arc<Segment>>, StorageError> {
+) -> Result<(Option<Arc<Segment>>, u64), StorageError> {
     let mut writer = store.create_segment()?;
     let mut files = OpenFiles::default();
     let mut lost = lost.iter().map(|lost| &lost.damage).peekable();
-    let mut points = 0;
+    let (mut points, mut left_out) = (0, 0);
     for series in segment.series() {
         let mut blocks: Vec<_> = series.blocks(i64::MIN, i64::MAX).enumerate().collect();
         let deleted = (deleted.ranges)(segment, series.key());
@@ -455,7 +519,14 @@ fn write_without(
             let is_lost = |damage: &&DamagedBlock| {
                 damage.block == *position && damage.series == *series.key()
             };
-            lost.next_if(is_lost).is_none() && !covers(&deleted, &block.stats())
+            if lost.next_if(is_lost).is_some() {
+                return false;
+            }
+            let is_deleted = covers(&deleted, &block.stats());
+            if is_deleted {
+                left_out += u64::from(block.stats().count);
+            }
+            !is_deleted
         });
         let mut has_points = false;
         for (_, block) in blocks {
@@ -464,7 +535,9 @@ fn write_without(
             let mut kept: Vec<_> = columns
                 .map(|(timestamp, value)| Point::new(timestamp, value))
                 .collect();
+            let read = kept.len();
             kept.retain(|point| !is_in(&deleted, point.timestamp));
+            left_out += (read - kept.len()) as u64;
             if kept.is_empty() {
                 continue;
             }
@@ -480,11 +553,11 @@ fn write_without(
         }
     }
     if points == 0 {
-        return Ok(None);
+        return Ok((None, left_out));
     }
     let written = writer.finish()?;
     expect_intact(written.path(), points)?;
-    Ok(Some(Arc::new(written)))
+    Ok((Some(Arc::new(written)), left_out))
 }
 
 /// Reads a new segment back, before anything relies on it.
