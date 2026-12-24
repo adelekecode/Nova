@@ -36,6 +36,16 @@ QUERY cpu.usage{host,!region} -1h now LAST 1
 
 The last one finds series that have a `host` and no `region`.
 
+## Names with other characters
+
+The name of a label can be any text. In a command, put it in quotes if it has more than letters, digits, `_`, and dots, or begins with a digit:
+
+```nova
+QUERY requests{"http route"="/cart"} -1h now
+```
+
+A question in JSON needs nothing special: `{"label": "http route", "value": "/cart"}`.
+
 ## Patterns
 
 A pattern is a regular expression, and has to fit the **whole** value: `web` finds only `web`, and `web.*` also finds `web-01`.
