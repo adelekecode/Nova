@@ -570,6 +570,11 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
     wait_until("the replica received a copy", || hub.has_copy()).await;
     drop(hub);
     let monitor = Arc::clone(&replica.monitor);
+    // By itself: a server that is asked to stop meanwhile doesn't start again.
+    wait_until("the replica stopped to start again", || {
+        replica.task.is_finished()
+    })
+    .await;
     replica.stop().await;
     assert!(
         replica_directory
