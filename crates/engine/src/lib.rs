@@ -222,6 +222,9 @@ struct ActiveLog {
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
+    /// The number of the log that replaced the last one that a failure may have cost something. Its changes count as
+    /// durable for replication only once every log before this one is in segments. See [`Shared::trusted_position`].
+    doubted_before: u64,
 }
 
 impl ActiveLog {
@@ -247,6 +250,7 @@ impl ActiveLog {
                 is_new_log_due: false,
             },
             is_closed: false,
+            doubted_before: 0,
         }
     }
 }
@@ -2411,8 +2415,15 @@ impl Shared {
         let position = position.map(|position| position.position);
         let (unfinished, after, is_closed) =
             (log.unfinished.take(), log.after_unfinished, log.is_closed);
+        // Some systems drop what they failed to write, and then report success. Only the segment stores it again.
+        let doubted_before = if log.is_suspect {
+            number
+        } else {
+            log.doubted_before
+        };
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
         (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
+        log.doubted_before = doubted_before;
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }

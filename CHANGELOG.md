@@ -405,6 +405,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A replica no longer confirms changes that a failed synchronization can have cost it.** Some systems drop what they
+  failed to write to disk, and report success the next time. A replica confirmed such changes all the same, so a
+  primary could hand over to it, and a loss of power before their points were in a segment took them from the new
+  primary. A replica now starts a new log after such a failure, and confirms the changes only once their points are in
+  a segment.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
