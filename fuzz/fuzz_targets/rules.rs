@@ -7,7 +7,7 @@ use std::str;
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{Input, contents, layout, write_file};
 use nova_storage::{
-    RollupFunctions, StoredRollup, StoredRule, StoredRules, load_rules, store_rules,
+    RollupFunctions, RollupOutput, StoredRollup, StoredRule, StoredRules, load_rules, store_rules,
 };
 
 fuzz_target!(|input: &[u8]| {
@@ -110,7 +110,7 @@ fn read_rollup(entry: &[u8]) -> Option<(StoredRollup, &[u8])> {
     let (retention, entry) = entry.split_first_chunk()?;
     let (created, entry) = entry.split_first_chunk()?;
     let (bits, entry) = entry.split_first_chunk()?;
-    let entry = entry.strip_prefix(&[0])?;
+    let (&output, entry) = entry.split_first()?;
     let (selector, entry) = read_text(entry)?;
     let (name, entry) = read_text(entry)?;
     let bits = u32::from_le_bytes(*bits);
@@ -119,7 +119,14 @@ fn read_rollup(entry: &[u8]) -> Option<(StoredRollup, &[u8])> {
         (2, RollupFunctions::MAX),
         (4, RollupFunctions::SUM),
         (8, RollupFunctions::COUNT),
+        (16, RollupFunctions::AVG),
     ];
+    // Named series have any functions except the average, and a single series has exactly one.
+    let (output, fits) = match output {
+        0 => (RollupOutput::Named, (1..16).contains(&bits)),
+        1 => (RollupOutput::Series, bits < 32 && bits.count_ones() == 1),
+        _ => return None,
+    };
     let functions = known.into_iter().filter(|(bit, _)| bits & bit != 0);
     let rollup = StoredRollup {
         number: u64::from_le_bytes(*number),
@@ -128,10 +135,11 @@ fn read_rollup(entry: &[u8]) -> Option<(StoredRollup, &[u8])> {
         retention_ms: u64::from_le_bytes(*retention),
         created: i64::from_le_bytes(*created),
         functions: functions.fold(RollupFunctions::default(), |all, (_, one)| all.with(one)),
+        output,
         selector,
         name,
     };
-    let is_right = removed <= 1 && rollup.width_ms > 0 && (1..16).contains(&bits);
+    let is_right = removed <= 1 && rollup.width_ms > 0 && fits;
     is_right.then_some((rollup, entry))
 }
 
