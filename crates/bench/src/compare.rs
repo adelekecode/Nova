@@ -91,10 +91,15 @@ fn changes(baseline: &Report, candidate: &Report, threshold: f64) -> anyhow::Res
 
     let mut changes = Vec::new();
     for before in &baseline.results {
-        let mut name = format!("{} clients, batch {}", before.clients, before.batch_size);
-        if before.flooders > 0 {
-            name += &format!(", {} flooding", before.flooders);
-        }
+        let flooding = if before.flooders > 0 {
+            format!(", {} flooding", before.flooders)
+        } else {
+            String::new()
+        };
+        let name = format!(
+            "{} clients, batch {}{flooding}",
+            before.clients, before.batch_size
+        );
         let after = candidate
             .results
             .iter()
