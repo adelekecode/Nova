@@ -202,7 +202,7 @@ fn notes_of_gaps_are_listed_only_if_there_are_any() {
     let (_source, store) = store();
     let directory = tempdir().unwrap();
     let mut writer = BackupWriter::start(directory.path(), "gaps").unwrap();
-    let error = writer.add_gaps(1, &[]).unwrap_err();
+    let error = writer.add_gaps(1, &[], 0).unwrap_err();
     assert_eq!(error.code(), "INVALID_INPUT");
     let note = Gap {
         segment: 99,
@@ -215,7 +215,7 @@ fn notes_of_gaps_are_listed_only_if_there_are_any() {
         noticed_ms: 1_765_678_500_000,
         summary: None,
     };
-    writer.add_gaps(1, &[note]).unwrap();
+    writer.add_gaps(1, &[note], 1).unwrap();
     add_segments(&mut writer, &store);
     let state = BackupState {
         required: store.required_files().with(RequiredFiles::GAPS),
@@ -226,6 +226,7 @@ fn notes_of_gaps_are_listed_only_if_there_are_any() {
     assert!(checked.is_intact(), "{:?}", checked.faults);
     assert!(checked.backup.has_gaps());
     assert_eq!(checked.gaps, 1);
+    assert_eq!(checked.backup.left_out_segments, 1);
 }
 
 #[cfg(unix)]

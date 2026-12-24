@@ -34,6 +34,9 @@ pub struct CheckedBackup {
     pub descriptions: usize,
     /// How many notes it has about points that can't be read, also of segments that it lacks for that reason.
     pub gaps: usize,
+    /// How many of those are without a block: they say that the backup lacks a whole segment, or all points of a series
+    /// in one, wherever the note is from. Notes of blocks are counted in [`Backup::damaged_blocks`] instead.
+    pub segment_gaps: usize,
     /// The files that are not as they were when the backup was made, or that this build can't use. With any of
     /// them, a restore is refused.
     ///
@@ -120,6 +123,7 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
         deletions: 0,
         descriptions: 0,
         gaps: 0,
+        segment_gaps: 0,
         faults: Vec::new(),
     };
     let mut buffer = vec![0; PART_BYTES];
@@ -140,7 +144,11 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
                 BackupFile::Descriptions => {
                     checked.descriptions = read_descriptions(directory)?.len();
                 }
-                BackupFile::Gaps => checked.gaps = load_gaps(directory)?.1.len(),
+                BackupFile::Gaps => {
+                    let notes = load_gaps(directory)?.1;
+                    checked.gaps = notes.len();
+                    checked.segment_gaps = notes.iter().filter(|note| note.block.is_none()).count();
+                }
                 BackupFile::Manifest => {
                     manifest = Manifest::load(&directory.join(SEGMENTS_DIRECTORY))?;
                 }

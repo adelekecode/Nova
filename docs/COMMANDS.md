@@ -299,8 +299,9 @@ BACKUP 2026-12-14T021500Z 86400000 135266304 0 0
 
 The answer comes **once the backup is complete, which can take hours**. It has everything that was confirmed before the
 command. The words are its name, the number of points, its size in bytes, how many blocks in it are
-[damaged](OPERATIONS.md#damage-in-a-backup), and how many files of the database are damaged so that it can't be opened
-again. Programs should accept more words after these.
+[damaged](OPERATIONS.md#damage-in-a-backup), how many files of the database are damaged so that it can't be opened
+again, and how many segments the backup lacks because the server couldn't read them. Servers before the last word
+leave it out. Programs should accept more words after these.
 
 - **The name** is the time in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`, but can't start
   with a dot or end with `.partial`. A client can't choose another directory.
@@ -328,6 +329,7 @@ BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_
 | `newest` | The name of the newest complete backup, also from before the server started, or `none` |
 | `newest_time` | It has everything that was confirmed before this time |
 | `newest_points`, `newest_bytes`, `newest_damaged_blocks` | What is in it |
+| `newest_left_out_segments` | How many segments of the database it lacks, because they couldn't be read |
 | `message` | Why the last one failed. It is at the end, and can have spaces |
 
 Times are in milliseconds since 1970. `nova-cli` shows them as dates.

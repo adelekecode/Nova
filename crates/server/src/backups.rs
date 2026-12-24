@@ -42,6 +42,7 @@ pub async fn execute(command: BackupCommand, engine: &SharedEngine) -> Result<Re
         bytes: report.contents.bytes(),
         damaged_blocks: report.contents.damaged_blocks(),
         unusable_segments: report.unusable.len() as u64,
+        left_out_segments: report.contents.left_out_segments,
     })))
 }
 
@@ -77,6 +78,7 @@ fn show(status: &BackupStatus) -> String {
         add("newest_points", &newest.points);
         add("newest_bytes", &newest.bytes);
         add("newest_damaged_blocks", &newest.damaged_blocks);
+        add("newest_left_out_segments", &newest.left_out_segments);
     } else {
         add("newest", &none);
     }
@@ -141,6 +143,19 @@ pub fn problems(status: &BackupStatus) -> Vec<(Problem, String)> {
         );
         problems.push((Problem::BackupDamaged, text));
     }
+    if let Some(newest) = &status.newest
+        && newest.left_out_segments > 0
+    {
+        let segments = match newest.left_out_segments {
+            1 => "1 segment".to_owned(),
+            segments => format!("{segments} segments"),
+        };
+        let text = format!(
+            "the newest backup lacks the points of {segments} of the database, which couldn't be read. Keep older \
+             backups, which may have them"
+        );
+        problems.push((Problem::BackupDamaged, text));
+    }
     problems
 }
 
@@ -161,6 +176,11 @@ pub fn write_metrics(status: &BackupStatus, text: &mut Exposition) {
         "nova_backup_damaged_blocks",
         "Blocks in the newest backup that were damaged in the database.",
         newest.map_or(0, |newest| newest.damaged_blocks),
+    );
+    text.gauge(
+        "nova_backup_left_out_segments",
+        "Segments that the newest backup lacks, because they couldn't be read.",
+        newest.map_or(0, |newest| newest.left_out_segments),
     );
     if let Some(last) = &status.last
         && last.failure.is_none()
@@ -224,6 +244,7 @@ mod tests {
             points: 3,
             bytes: 4,
             damaged_blocks,
+            left_out_segments: 0,
         }
     }
 
@@ -262,9 +283,9 @@ mod tests {
             text,
             "BACKUPS running=c running_since=5 copied_bytes=1 total_bytes=2 last=b last_ended=6 last_took_ms=7 \
              last_result=IO newest=a newest_time=1765678500000 newest_points=3 newest_bytes=4 \
-             newest_damaged_blocks=0 message=no disk  at /b"
+             newest_damaged_blocks=0 newest_left_out_segments=0 message=no disk  at /b"
         );
-        assert_eq!(parse_backup_status(&text).unwrap().len(), 14);
+        assert_eq!(parse_backup_status(&text).unwrap().len(), 15);
         assert_eq!(
             describe(&status)[1].1,
             "a from 2025-12-14 02:15:00 UTC, 3 points, 4 bytes"
@@ -292,6 +313,22 @@ mod tests {
         };
         assert!(unusable.contains("restore it"), "{unusable}");
         assert!(damaged.contains("Keep older backups"), "{damaged}");
+
+        // A backup that lacks segments says so, as one with damaged blocks does.
+        let status = BackupStatus {
+            running: None,
+            last: None,
+            newest: Some(BackupSummary {
+                left_out_segments: 2,
+                ..newest(0)
+            }),
+        };
+        assert!(show(&status).contains("newest_left_out_segments=2"));
+        let [(Problem::BackupDamaged, lacks)] = &problems(&status)[..] else {
+            panic!("{:?}", problems(&status));
+        };
+        assert!(lacks.contains("lacks the points of 2 segments"), "{lacks}");
+        assert!(lacks.contains("Keep older backups"), "{lacks}");
     }
 
     #[test]

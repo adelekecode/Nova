@@ -12,10 +12,11 @@ use nova_types::Retention;
 
 use crate::repair_command::counted;
 
-/// Returned for a backup that can be restored and has damaged blocks. `nova-cli` does the same after it made one.
+/// Returned for a backup that can be restored and has damaged blocks, or lacks points that couldn't be read when it
+/// was made. `nova-cli` does the same after it made one.
 ///
 /// It isn't 2, which also stands for a mistake in the command line.
-const DAMAGED_BLOCKS: u8 = 3;
+const DAMAGED: u8 = 3;
 
 /// Reads a whole backup, and says whether it can be restored.
 pub fn check(path: &Path) -> anyhow::Result<ExitCode> {
@@ -38,7 +39,7 @@ pub fn check(path: &Path) -> anyhow::Result<ExitCode> {
     print_gaps(checked.gaps);
     println!();
     println!("Every file is as it was when the backup was made, so it can be restored.");
-    Ok(warn_of_damage(&checked.backup))
+    Ok(warn_of_damage(&checked.backup, checked.segment_gaps))
 }
 
 /// Creates a database from a backup in the data directory of the settings.
@@ -76,7 +77,7 @@ pub fn restore(path: &Path, config: &ServerConfig, keep_expired: bool) -> anyhow
          that a law demands, before clients can connect."
     );
     print_expired(&report, keep_expired, config.engine.expiry_delay);
-    Ok(warn_of_damage(&report.backup))
+    Ok(warn_of_damage(&report.backup, report.segment_gaps))
 }
 
 fn print_backup(backup: &Backup) {
@@ -198,11 +199,23 @@ fn seconds(delay: Duration) -> String {
     }
 }
 
-/// Warns if blocks were already damaged in the database, and returns how the program ends.
-fn warn_of_damage(backup: &Backup) -> ExitCode {
+/// Warns if blocks were already damaged in the database, or if notes say that the backup lacks whole segments or
+/// series in them, and returns how the program ends.
+fn warn_of_damage(backup: &Backup, segment_gaps: usize) -> ExitCode {
     let blocks = backup.damaged_blocks();
-    if blocks == 0 {
+    if blocks == 0 && segment_gaps == 0 {
         return ExitCode::SUCCESS;
+    }
+    if segment_gaps > 0 {
+        println!();
+        println!(
+            "WARNING: this backup lacks points that the server couldn't read when it was made, of whole\nsegments \
+             or series in them ({}). An older backup may have them, so keep those that you have.",
+            counted(segment_gaps as u64, "note")
+        );
+    }
+    if blocks == 0 {
+        return ExitCode::from(DAMAGED);
     }
     println!();
     println!(
@@ -215,5 +228,5 @@ fn warn_of_damage(backup: &Backup) -> ExitCode {
             format!("{blocks} blocks are damaged")
         }
     );
-    ExitCode::from(DAMAGED_BLOCKS)
+    ExitCode::from(DAMAGED)
 }

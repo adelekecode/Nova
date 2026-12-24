@@ -113,6 +113,9 @@ pub struct Backup {
     pub points: u64,
     /// All files except `BACKUP` itself.
     pub files: Vec<BackupEntry>,
+    /// How many segments of the database it lacks, because they couldn't be read when it was made, without those of
+    /// which every point had expired. Notes in `GAPS` say what they had. Only a backup of version 2 has any.
+    pub left_out_segments: u64,
 }
 
 impl Backup {
@@ -198,6 +201,9 @@ impl Backup {
                 return Some("a file without blocks has damaged ones");
             }
         }
+        if self.left_out_segments > 0 && !self.has_gaps() {
+            return Some("segments are left out without notes about them");
+        }
         (!seen.contains(&BackupFile::Manifest)).then_some("the manifest isn't listed")
     }
 
@@ -218,6 +224,9 @@ impl Backup {
             bytes.extend_from_slice(&entry.bytes.to_le_bytes());
             bytes.extend_from_slice(&entry.checksum.to_le_bytes());
             bytes.extend_from_slice(&entry.damaged_blocks.to_le_bytes());
+        }
+        if version == VERSION_WITH_GAPS {
+            bytes.extend_from_slice(&self.left_out_segments.to_le_bytes());
         }
         let checksum = crc32fast::hash(&bytes[HEADER_BYTES..]);
         bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -245,7 +254,7 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Backup, StorageError> {
     if crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err(damaged("checksum mismatch"));
     }
-    let backup = decode_body(body).map_err(damaged)?;
+    let backup = decode_body(body, version).map_err(damaged)?;
     // Each version is written for one case only, so the other is damage.
     if backup.has_gaps() != (version == VERSION_WITH_GAPS) {
         return Err(damaged(
@@ -258,7 +267,7 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<Backup, StorageError> {
     }
 }
 
-fn decode_body(body: &[u8]) -> Result<Backup, &'static str> {
+fn decode_body(body: &[u8], version: u32) -> Result<Backup, &'static str> {
     let mut reader = ByteReader::new(body);
     let mut backup = Backup {
         timestamp: reader.i64()?,
@@ -266,6 +275,7 @@ fn decode_body(body: &[u8]) -> Result<Backup, &'static str> {
         version: decode_text(&mut reader)?.to_owned(),
         points: reader.u64()?,
         files: Vec::new(),
+        left_out_segments: 0,
     };
     // The count alone must not decide how much memory is taken.
     for _ in 0..reader.u32()? {
@@ -276,6 +286,9 @@ fn decode_body(body: &[u8]) -> Result<Backup, &'static str> {
             checksum: reader.u32()?,
             damaged_blocks: reader.u32()?,
         });
+    }
+    if version == VERSION_WITH_GAPS {
+        backup.left_out_segments = reader.u64()?;
     }
     if !reader.is_empty() {
         return Err("there is more after the last file");
@@ -311,6 +324,7 @@ mod tests {
             version: "0.1".to_owned(),
             points: 3,
             files: files.iter().copied().map(entry).collect(),
+            left_out_segments: 0,
         }
     }
 
@@ -343,11 +357,15 @@ mod tests {
         assert_eq!(&bytes_without[..8], b"NVBK\x01\0\0\0");
         assert!(!Backup::load(directory.path()).unwrap().has_gaps());
 
-        let with = backup(&[
-            BackupFile::Manifest,
-            BackupFile::Gaps,
-            BackupFile::Segment(42),
-        ]);
+        // Only version 2 says how many segments the backup lacks.
+        let with = Backup {
+            left_out_segments: 3,
+            ..backup(&[
+                BackupFile::Manifest,
+                BackupFile::Gaps,
+                BackupFile::Segment(42),
+            ])
+        };
         with.store(directory.path()).unwrap();
         let bytes = fs::read(&path).unwrap();
         assert_eq!(&bytes[..8], b"NVBK\x02\0\0\0");
@@ -419,10 +437,15 @@ mod tests {
         };
         let mut with_damage = good.clone();
         with_damage.files[0].damaged_blocks = 1;
+        let left_out_without_notes = Backup {
+            left_out_segments: 1,
+            ..good.clone()
+        };
         for bad in [
             backup(&[]),
             backup(&[BackupFile::Manifest, BackupFile::Manifest]),
             with_damage,
+            left_out_without_notes,
             with_version("0.1\x1b[2J".to_owned()),
             with_version("x".repeat(70_000)),
         ] {
