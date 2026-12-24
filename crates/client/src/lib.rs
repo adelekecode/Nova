@@ -596,7 +596,10 @@ fn words_of(operation: &Operation) -> String {
     let groups = match aggregation.group_by.as_deref() {
         None => String::new(),
         Some([]) => " COMBINED".to_owned(),
-        Some(labels) => format!(" BY {}", labels.join(",")),
+        Some(labels) => format!(
+            " BY {}",
+            nova_types::write_label_names(labels.iter().map(|label| label.as_ref()))
+        ),
     };
     format!(" {function}{period}{groups}")
 }

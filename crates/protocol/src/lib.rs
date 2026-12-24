@@ -299,8 +299,8 @@ fn split_words(mut input: &str) -> Result<Vec<&str>, ParseError> {
 }
 
 /// Splits off the first word. Words are separated by ASCII whitespace, but whitespace between
-/// braces belongs to the word, since label values can contain it. So does whitespace between quotes if
-/// the word starts with one.
+/// braces belongs to the word, since label values can contain it. So does whitespace between quotes, as in
+/// `host,"http route"`.
 fn next_word(input: &str) -> Result<Option<(&str, &str)>, ParseError> {
     let input = input.trim_ascii_start();
     let (mut in_labels, mut in_value, mut escaped) = (false, false, false);
@@ -313,7 +313,7 @@ fn next_word(input: &str) -> Result<Option<(&str, &str)>, ParseError> {
         } else if in_labels {
             in_value = byte == b'"';
             in_labels = byte != b'}';
-        } else if position == 0 && byte == b'"' {
+        } else if byte == b'"' {
             in_value = true;
         } else if byte == b'{' {
             in_labels = true;
