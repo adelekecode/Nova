@@ -953,7 +953,8 @@ impl Checkpointer {
         if self.kept_due().is_some_and(|due| due > Instant::now()) {
             return;
         }
-        match recovery::remove_oldest_kept(&self.shared.directory) {
+        // A few deletions and a synchronization of the directory, as one.
+        match nova_storage::on_disk(|| recovery::remove_oldest_kept(&self.shared.directory)) {
             Ok(Some(note)) => {
                 self.kept_removed_at = Some(Instant::now());
                 self.shared.metrics.damaged_logs_removed.increment();
