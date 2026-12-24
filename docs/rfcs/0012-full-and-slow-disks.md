@@ -406,6 +406,23 @@ whole is among its states. It also loses power again during a start that removes
 measured, it has to find three mistakes made on purpose: a switch without the mark, writes confirmed before the mark is
 synced, and log N cut before log N+1 is removed.
 
+What the tests found, on branch `log-switch`:
+
+- `power_loss.rs` waited for the background after every step, so the background always made log N durable before the
+  next write. In about 8,700 states after a loss of power, no start removed log N+1. A step now starts a new log and
+  writes at once, and the test checks that a start did remove log N+1.
+- The runs with a full disk have to reach a switch that makes log N durable at once, after a failed write, and fail if
+  none does, so that this case can't drop out unseen.
+- **A switch without the mark** fails the test of lost pages: steps that were synchronized are gone.
+- **Writes confirmed before the mark is synced** passed `power_loss.rs`, for the same reason. A unit test now blocks the
+  background and checks that a write with `group` comes after the mark, and fails with this mistake.
+- **Log N cut before log N+1 is removed** loses nothing, and no test can find it. A cut log has no mark at its end, so a
+  start trusts it only as far as its last whole write, and removes a log N+1 that a second loss of power brought back.
+  The order of case 2 is kept anyway, since it costs nothing.
+- **A mark that isn't synced, a failed write, and confirmed writes after it**: a switch that has to synchronize log N at
+  once, after a failure, used to leave log N+1 without a mark, and a start would have removed it with its confirmed
+  writes. Such a switch now writes the mark at once, and a unit test covers it, with the mark kept and with it lost.
+
 Then it is measured as above: the longest wait at 20 MB/s has to get clearly shorter, and fast disks must not get
 slower. It is built on its own branch, and nothing of it is used until both hold.
 
@@ -458,10 +475,10 @@ for the others:
 | | `always`, with merges | 2.8, 16 | 0.32, 15 | 0.41, 15 |
 
 **At 20 MB/s, `always` no longer kept up.** 99% of its syncs took less than 100 ms, but at 100 requests per second
-they queued, and 99% of writes waited 1.3 to 1.5 seconds, against 0.81 and 54 ms in the runs above. The load differs
-only by the client that reads older points, which competes for the disk's 200 operations per second. The same client
-made `fast` with merges wait 36 ms for 99% of writes, against 0.38. On such a disk, one client that reads from it is
-enough to take the room that syncs need.
+they queued, and 99% of writes waited 1.3 to 1.5 seconds, against 0.81 and 54 ms in the runs above. In the same way,
+`fast` with merges waited 36 ms for 99% of writes, against 0.38. The only change in the load is the client that reads
+older points from the disk, which competes for the disk's 200 operations per second. That is the likely cause, but it
+is **not proven**: the next slow-disk run adds a round of `always` without that client.
 
 **`group` waits for a sync of its own**, so at 20 MB/s 99% of writes waited about 250 to 290 ms. At 125 MB/s it was
 4 ms, close to `always`.

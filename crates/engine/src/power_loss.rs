@@ -935,6 +935,8 @@ struct Test {
     leaves_all_readable: bool,
     /// How often a merged segment was given up for room.
     given_up: Arc<AtomicUsize>,
+    /// How often a switch to a new log had to make the old one durable at once, after a failure.
+    synced_switches: Arc<AtomicUsize>,
     /// How often the log gets a mark while no writes follow, if it isn't the usual period.
     mark_period: Option<Duration>,
 }
@@ -958,6 +960,7 @@ impl Test {
             expected,
             leaves_all_readable: false,
             given_up: Arc::default(),
+            synced_switches: Arc::default(),
             mark_period: None,
         }
     }
@@ -1221,7 +1224,7 @@ fn fill_up(
     test: &Test,
     synced: usize,
     has_reserve: bool,
-    counts: &mut [u64; 2],
+    counts: &mut [u64; 3],
 ) -> Option<Vec<Image>> {
     let space = Space::UntilSynced(synced);
     let (disk, watch) = Disk::new(State::default(), Progress::default(), true, space);
@@ -1249,6 +1252,7 @@ fn fill_up(
     assert_eq!(look(&engine), test.expected[test.steps.len()]);
     counts[0] += engine.metrics().checkpoint_failures.get();
     counts[1] += u64::from(has_reserve && !reserve.exists());
+    counts[2] += engine.shared.hook.synced_switches.load(SeqCst) as u64;
     drop(engine);
     drop(watch);
     let images = disk.lock().images.take().unwrap();
@@ -1260,7 +1264,7 @@ fn fill_up(
 fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
     let test = Test::new(few_steps());
     let (mut images, mut seen) = (Vec::new(), HashSet::new());
-    let mut counts = [0; 2];
+    let mut counts = [0; 3];
     // A disk that is full after any number of synchronizations, or after every fifth.
     let every = if is_long() { 1 } else { 5 };
     for has_reserve in [false, true] {
@@ -1277,7 +1281,9 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
         }
     }
     let least = if is_long() { 10 } else { 2 };
-    assert!(counts.iter().all(|&count| count > least), "{counts:?}");
+    assert!(counts[..2].iter().all(|&count| count > least), "{counts:?}");
+    // A switch after a failed write has to make the old log durable at once, and mark the new one at once.
+    assert!(counts[2] > 0, "no switch synchronized the old log at once: {counts:?}");
     println!("{} images, {counts:?}", images.len());
     assert!(
         images.len() > if is_long() { 500 } else { 100 },
@@ -1337,6 +1343,8 @@ fn fill_up_until_freed(test: &Test, synced: usize, freed: &mut usize) -> Option<
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(look(&engine), test.expected[test.steps.len()]);
+    let switches = engine.shared.hook.synced_switches.load(SeqCst);
+    test.synced_switches.fetch_add(switches, SeqCst);
     drop(engine);
     drop(watch);
     let images = disk.lock().images.take().unwrap();
@@ -1392,8 +1400,10 @@ fn room_is_made_with_the_power(steps: Vec<Step>, mark_period: Option<Duration>) 
         }));
     }
     let given_up = test.given_up.load(SeqCst);
+    let switches = test.synced_switches.load(SeqCst);
     println!(
-        "{} images, made room {freed} times, gave up {given_up} merged segments",
+        "{} images, made room {freed} times, gave up {given_up} merged segments, {switches} switches synchronized the \
+         old log at once",
         images.len()
     );
     assert!(freed > 0);

@@ -285,6 +285,9 @@ struct AfterUnfinished {
 /// Lets tests observe or fail the steps of a checkpoint.
 #[derive(Default)]
 struct Hook {
+    /// Counts the switches to a new log that had to make the old one durable at once, after a failure.
+    #[cfg(test)]
+    synced_switches: std::sync::atomic::AtomicUsize,
     /// Replaces the time until a log gets a mark while no writes follow.
     #[cfg(test)]
     mark_period: Option<Duration>,
@@ -2430,6 +2433,10 @@ impl Shared {
         let is_synced = log.is_suspect || log.wal.salt().is_none();
         if is_synced {
             self.sync_contents(log)?;
+            #[cfg(test)]
+            self.hook
+                .synced_switches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let previous = log.wal.salt().map(|salt| PendingLog {
             number: log.number,

@@ -244,7 +244,7 @@ import json, pathlib, re, statistics, sys
 
 output = pathlib.Path(sys.argv[1])
 print(f"{'middle of all runs':20} {'p50 ms':>9} {'p99 ms':>9} {'p99.9 ms':>9} {'longest ms':>11} {'reads p99 ms':>13} {'longest read ms':>16} {'disk p99 ms':>12} {'longest disk ms':>16} {'memory wait s':>14} {'checkpoint wait s':>18}")
-for server in ["b-checkpoints", "c-merges", "b-always", "c-always", "b-group", "c-group"]:
+for server in ["b-checkpoints", "c-merges", "b-always", "b-alone-always", "c-always", "b-group", "c-group"]:
     rows = []
     for path in sorted(output.glob(f"{server}-*.json")):
         result = json.loads(path.read_text())["results"][0]
@@ -287,6 +287,9 @@ done
 # Once each, with every write synchronized before it is confirmed.
 rate=$always_requests measure b-always-1 "$without_merges" --max-segment-points "$segment_points" --durability always
 [[ $(count b-always-1 merge) == 0 ]] || fail "run B merged segments"
+# The same without the client that reads from the disk, to tell how much of the wait for syncs comes from it.
+disk_readers=0 rate=$always_requests measure b-alone-always-1 "$without_merges" --max-segment-points \
+    "$segment_points" --durability always
 rate=$always_requests measure c-always-1 target/release/nova-server --max-segment-points "$segment_points" \
     --durability always
 echo "largest merged file: $(largest_merge c-always-1) MiB" | tee -a "$output/results.txt"
