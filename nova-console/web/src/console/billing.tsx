@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { useSearchParams } from "react-router";
-import { ApiError, call, get, messageOf, type Billing, type Limits } from "../lib/api.ts";
+import { Link, useSearchParams } from "react-router";
+import { ApiError, call, get, messageOf, type Billing, type Ending, type Limits } from "../lib/api.ts";
 import { bytes, count, date } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
@@ -68,7 +68,7 @@ export function BillingPage() {
           Thank you. Your payment is being confirmed, and Pro starts in a moment.
         </div>
       )}
-      {data.subscription && <Current billing={data} />}
+      {data.subscription && <Current billing={data} keptDays={Math.round(limits.free.retention_ms / 86_400_000)} />}
       <Plans billing={data} limits={limits} />
       <p className="mt-8 text-center text-[13px] text-muted">
         Payments are handled by Bachs. Nova Console never sees your card. You can cancel at any time, and keep Pro until the end of the period you paid for.
@@ -77,7 +77,7 @@ export function BillingPage() {
   );
 }
 
-function Current({ billing }: { billing: Billing }) {
+function Current({ billing, keptDays }: { billing: Billing; keptDays: number }) {
   const subscription = billing.subscription!;
   const [label, tone] = STATUS[subscription.status] ?? [subscription.status, "warning"];
   const end = subscription.current_period_end;
@@ -98,7 +98,44 @@ function Current({ billing }: { billing: Billing }) {
         </p>
       </div>
       <PortalButton look={subscription.status === "past_due" ? "main" : "quiet"} text={subscription.status === "past_due" ? "Update my card" : "Manage billing"} />
+      {billing.plan === "pro" && <WhatGoes keptDays={keptDays} isEnding={subscription.cancel_at_period_end || subscription.status === "past_due"} />}
     </section>
+  );
+}
+
+/** Which points are removed when Pro ends. People end it at Bachs, where nobody tells them, so it stands here before. */
+function WhatGoes({ keptDays, isEnding }: { keptDays: number; isEnding: boolean }) {
+  const ending = useResource("ending", (signal) => get<Ending>("/billing/ending", signal));
+  const data = ending.data?.ending;
+  const counted = (data?.databases ?? []).flatMap(({ id, name, lost }) => (lost.state === "counted" ? [{ id, name, lost }] : []));
+  const losing = counted.filter(({ lost }) => lost.points > 0);
+  const missing = (data?.databases ?? []).filter(({ lost }) => lost.state !== "counted");
+  const isComplete = !missing.length && counted.every(({ lost }) => lost.is_complete);
+  const total = losing.reduce((sum, { lost }) => sum + lost.points, 0);
+  return (
+    <div className={`w-full rounded-lg px-4 py-3 text-sm ${isEnding ? "border border-warning/40 bg-warning/10" : "bg-sunken text-muted"}`}>
+      <p>
+        {isEnding ? "When" : "If"} Pro ends{data?.at ? ` on ${date(data.at)}` : ""}, points older than {keptDays} days are removed from all your databases, and can't be brought back.{" "}
+        {ending.error ? "How many that would be couldn't be counted now, so expect that there are some."
+          : !data ? "Counting how many that would be…"
+          : total ? <>Of what is stored now, that is <b className="font-semibold text-ink">{isComplete ? "" : "at least "}{count(total)} {total === 1 ? "point" : "points"}</b>:</>
+          : isComplete ? "Nothing that is stored now is that old."
+          : "Not everything could be counted, so expect that there are some."}
+        {Boolean(ending.error) && <> <button type="button" onClick={ending.reload} className="font-semibold underline underline-offset-2">Count again</button></>}
+      </p>
+      {losing.length > 0 && (
+        <ul className="mt-2 space-y-1">
+          {losing.map(({ id, name, lost }) => (
+            <li key={id} className="flex flex-wrap justify-between gap-x-4">
+              <Link to={`/app/${id}/data`} className="min-w-0 truncate font-semibold text-ink underline-offset-2 hover:underline">{name}</Link>
+              <span className="figures">{lost.is_complete ? "" : "at least "}{count(lost.points)} in {count(lost.series)} series</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {missing.length > 0 && <p className="mt-2">Not counted: {missing.map(({ name, lost }) => `${name} (${lost.state === "stopped" ? "it isn't running" : "it didn't answer"})`).join(", ")}.</p>}
+      {total > 0 && <p className="mt-2">To keep some of them, open the Data page of the database. It exports the rows that are loaded there.</p>}
+    </div>
   );
 }
 

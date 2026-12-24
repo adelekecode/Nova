@@ -16,6 +16,7 @@ mod databases;
 mod db;
 mod demo;
 mod design;
+mod ending;
 mod error;
 mod gateway;
 mod instances;
@@ -252,6 +253,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/billing", get(billing::show))
         .route("/billing/checkout", post(billing::checkout))
         .route("/billing/portal", post(billing::portal))
+        .route("/billing/ending", get(ending::show))
         .route(
             "/databases/{id}/keys",
             get(databases::keys).post(databases::create_key),

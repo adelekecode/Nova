@@ -1,7 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { call, messageOf } from "../lib/api.ts";
-import { date } from "../lib/format.ts";
+import { count, date } from "../lib/format.ts";
 import { useTitle } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
 import {
@@ -170,7 +170,10 @@ function DeleteForm({ onCancel }: { onCancel: () => void }) {
       <p className="mb-5 text-muted">
         All points and keys of{" "}
         <b className="font-semibold text-ink">{database.name}</b> are removed
-        for good. This can't be undone.
+        for good
+        {database.stats &&
+          `: ${count(database.stats.points)} points in ${count(database.stats.series)} series at this moment`}
+        . This can't be undone.
       </p>
       <Field
         label={`Type "${database.name}" to confirm`}
