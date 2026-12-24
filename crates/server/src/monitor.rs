@@ -363,6 +363,8 @@ impl Monitor {
         line("points", &status.points);
         line("segments_waiting", &status.sealed_segments);
         line("segments_on_disk", &status.disk_segments);
+        line("merges_waiting", &status.merges_waiting);
+        line("merge_waiting_bytes", &status.merge_waiting_bytes);
         line("segments_unusable", &status.unusable_segments);
         line("gaps", &status.gaps);
         line("points_missing", &status.missing_points);
@@ -1062,6 +1064,16 @@ fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition)
         status.sealed_segments,
     );
     text.gauge("nova_segments", "Segments on disk.", status.disk_segments);
+    text.gauge(
+        "nova_merges_waiting",
+        "Merges of segments that would run one after the other if no new segments came.",
+        status.merges_waiting,
+    );
+    text.gauge(
+        "nova_merge_waiting_bytes",
+        "Bytes of the segments that those merges would read.",
+        status.merge_waiting_bytes,
+    );
     text.gauge(
         "nova_unusable_segments",
         "Segments on disk that can't be read. Answers that need them say that they are incomplete.",
