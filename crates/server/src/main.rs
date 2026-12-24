@@ -234,6 +234,36 @@ fn main() -> anyhow::Result<ExitCode> {
     runtime.block_on(execute(arguments.command, config, warnings))
 }
 
+/// Creates a database from a backup, and records who allowed what to be lost.
+fn restore(
+    config: &ServerConfig,
+    path: &Path,
+    keep_expired: bool,
+    allow_damage: bool,
+    without: &[LostFile],
+) -> anyhow::Result<ExitCode> {
+    check_audit_file(&config.audit, &config.data_dir)?;
+    let mut command = format!("restore {}", path.display());
+    if allow_damage {
+        command.push_str(" --allow-damage");
+    }
+    for file in without {
+        command.push_str(match file {
+            LostFile::Rules => " --without RULES",
+            LostFile::Descriptions => " --without DESCRIPTIONS",
+        });
+    }
+    let allow_damage = allow_damage.then(|| AllowDamage {
+        without_rules: without.iter().any(|file| matches!(file, LostFile::Rules)),
+        without_descriptions: without
+            .iter()
+            .any(|file| matches!(file, LostFile::Descriptions)),
+    });
+    let result = backup_commands::restore(path, config, keep_expired, allow_damage);
+    record_offline(&config.audit, command, result.is_ok());
+    result
+}
+
 async fn execute(
     command: Option<Command>,
     config: ServerConfig,
@@ -292,26 +322,7 @@ async fn execute(
             allow_damage,
             without,
         }) => {
-            check_audit_file(&config.audit, &config.data_dir)?;
-            let mut command = format!("restore {}", path.display());
-            if allow_damage {
-                command.push_str(" --allow-damage");
-            }
-            for file in &without {
-                command.push_str(match file {
-                    LostFile::Rules => " --without RULES",
-                    LostFile::Descriptions => " --without DESCRIPTIONS",
-                });
-            }
-            let allow_damage = allow_damage.then(|| AllowDamage {
-                without_rules: without.iter().any(|file| matches!(file, LostFile::Rules)),
-                without_descriptions: without
-                    .iter()
-                    .any(|file| matches!(file, LostFile::Descriptions)),
-            });
-            let result = backup_commands::restore(&path, &config, keep_expired, allow_damage);
-            record_offline(&config.audit, command, result.is_ok());
-            return result;
+            return restore(&config, &path, keep_expired, allow_damage, &without);
         }
         Some(Command::CheckConfig) => {
             for warning in warnings {
