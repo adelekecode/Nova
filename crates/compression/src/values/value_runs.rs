@@ -40,3 +40,24 @@ pub fn decode(mut body: &[u8], values: &mut [f64]) -> Result<(), CodecError> {
         Err(CodecError::Corrupt)
     }
 }
+
+/// Reads the runs themselves, each value with how many times it repeats, without filling a column.
+pub fn decode_runs(
+    mut body: &[u8],
+    count: usize,
+    runs: &mut Vec<(f64, usize)>,
+) -> Result<(), CodecError> {
+    let mut filled = 0;
+    while filled < count {
+        let (bits, rest) = body.split_first_chunk().ok_or(CodecError::Corrupt)?;
+        body = rest;
+        let len = read_run_len(&mut body, count - filled)?;
+        runs.push((f64::from_bits(u64::from_le_bytes(*bits)), len));
+        filled += len;
+    }
+    if body.is_empty() {
+        Ok(())
+    } else {
+        Err(CodecError::Corrupt)
+    }
+}
