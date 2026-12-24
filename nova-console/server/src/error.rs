@@ -170,7 +170,10 @@ const STATUSES: [(StatusCode, &[&str]); 3] = [
             "DEADLINE_EXCEEDED",
         ],
     ),
-    (StatusCode::SERVICE_UNAVAILABLE, &["DISK_FULL", "IO"]),
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        &["MEMORY_SHORT", "DISK_FULL", "IO"],
+    ),
 ];
 /// Nova refuses the console itself with these, whose password or rights are wrong.
 const NOT_LET_IN: [&str; 4] = ["NOAUTH", "WRONGPASS", "NOPERM", "TOO_MANY_ATTEMPTS"];
@@ -199,6 +202,10 @@ impl ApiError {
             "SERIES_MEMORY_LIMIT" => {
                 "The series of this database and their names fill its memory, so no new series can begin. Points for \
                  those that exist are still stored. Use fewer series, or shorter names."
+            }
+            "MEMORY_SHORT" => {
+                "Our server has little memory left at the moment, so no new series can begin. Points for those that \
+                 exist are still stored. Please try again later."
             }
             "UNKNOWN_COMMAND" if message.contains("docs/") => {
                 "Nova doesn't have this command. The page \"All commands\" of the documentation lists those that it has."
@@ -405,6 +412,7 @@ mod tests {
                 "SERIES_MEMORY_LIMIT",
                 "Raise max_memory_bytes, or use fewer or shorter labels",
             ),
+            (503, "MEMORY_SHORT", "memory is short on this machine/box"),
             (503, "IO", "I/O error on /data/7/nova.wal: denied"),
             (
                 503,
