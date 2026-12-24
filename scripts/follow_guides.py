@@ -12,7 +12,8 @@ Each guide gets an empty directory. In order, this
 Blocks of `sh` are shown, not run, such as those that need root or several machines. Paths such as /var/lib/nova and
 /backups/nova are in the guide's directory instead, also in settings and in answers. Some guides start from a server
 that already has data, and some claims are checked after a guide, where one version of Nova can't show them in its
-blocks, such as that a database which needs a later version is refused.
+blocks, such as that a database which needs a later version is refused. Some pages about problems in docs/guides/problems
+are followed too: the problem is made for real, such as a damaged log, and the line on /status has to come and go.
 
 Times and other long numbers can differ. A line `...` stands for any lines. It stops if something else uses a port of the guides,
 such as 7422 or 7423, because the commands would change the data of that server. redis-cli is needed for the guide about Redis.
@@ -31,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 GUIDES = Path(__file__).resolve().parent.parent / "docs" / "guides"
@@ -190,7 +192,9 @@ class Guide:
         for line in SETUPS.get(self.path.name, []):
             failed = self.bash(line)
             assert failed is None, f"{self.path.name}: {line}\nfailed: {failed}"
-        for kind, lines in blocks(self.path.read_text()):
+        # The blocks of a page about a problem need that problem, which its check makes instead.
+        is_problem = self.path.parent.name == "problems"
+        for kind, lines in [] if is_problem else blocks(self.path.read_text()):
             if kind == "toml":
                 named = re.fullmatch(r"# (\S+\.toml)", lines[0]) if lines else None
                 (self.directory / (named[1] if named else "nova.toml")).write_text(self.local("\n".join(lines) + "\n"))
@@ -209,7 +213,10 @@ class Guide:
                     output = re.sub(r"\n+$", "\n", output)
                     if not pattern(expected).fullmatch(output):
                         yield f"{self.path.name}: {command}\n--- the guide\n" + "\n".join(expected) + f"\n--- Nova\n{output}"
-        if self.path.name in CHECKS:
+        if is_problem:
+            yield from PROBLEMS[self.path.name](self)
+            count += 1
+        elif self.path.name in CHECKS:
             yield from CHECKS[self.path.name](self)
             count += 1
         self.stop()
@@ -283,6 +290,166 @@ def upgrades(guide):
 CHECKS = {"upgrades.md": upgrades}
 
 
+# The pages about problems: each check makes the problem for real, does what the page says, and expects the line that
+# names the page on /status, and that it is gone afterwards.
+STATUS = "http://127.0.0.1:7423"
+SERVER = "nova-server --data-dir data --status-listen 127.0.0.1:7423"
+
+
+def fetch(path):
+    with urllib.request.urlopen(STATUS + path, timeout=5) as answer:
+        return answer.read().decode()
+
+
+def lines_about(page):
+    """The problem lines of /status that name a page."""
+    return [line for line in fetch("/status").splitlines() if line.startswith("problem:") and f"/{page} " in line + " "]
+
+
+def metric(name):
+    found = re.search(rf"^{name} (\S+)$", fetch("/metrics"), re.M)
+    return float(found[1]) if found else None
+
+
+def eventually(condition, seconds=TIMEOUT):
+    for _ in range(seconds * 10):
+        if condition():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def send(commands):
+    """Sends commands over one connection, and returns the answers."""
+    with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as connection:
+        stream, answers = connection.makefile("rwb"), []
+        for start in range(0, len(commands), 1000):
+            part = commands[start : start + 1000]
+            stream.write("".join(f"{command}\n" for command in part).encode())
+            stream.flush()
+            answers += [stream.readline().decode().strip() for _ in part]
+        return answers
+
+
+def flip(path, start, count):
+    """Damages bytes of a file, as a failing disk would."""
+    data = bytearray(path.read_bytes())
+    for at in range(start, min(start + count, len(data))):
+        data[at] ^= 0xFF
+    path.write_bytes(data)
+
+
+def kill_server(guide):
+    """Ends the server as a loss of power would end it, for what is already on the disk."""
+    for server in guide.servers.values():
+        server.kill()
+        server.wait()
+    guide.servers.clear()
+
+
+def damaged_log(guide):
+    page = "damaged-log.md"
+    guide.start(f"{SERVER} --durability always")
+    send([f"WRITE cpu {second}000 {second}" for second in range(1, 201)])
+    kill_server(guide)
+    log = guide.directory / "data" / "nova.wal"
+    flip(log, log.stat().st_size // 2, 40)
+    guide.start(f"{SERVER} --durability always")
+    if not [line for line in lines_about(page) if "a part that was synchronized is damaged" in line]:
+        yield f"{page}: no line after a damaged log\n{fetch('/status')}"
+        return
+    guide.stop()
+    output, status = guide.run("nova-server repair --data-dir data")
+    if status != 0:
+        yield f"{page}: nova-server repair failed\n{output}"
+    guide.start(SERVER)
+    kept = lambda: [*guide.directory.glob("data/*.damage"), *guide.directory.glob("data/*.damaged-*")]  # noqa: E731
+    if not eventually(lambda: len(kept()) >= 2):
+        yield f"{page}: no note and kept file after the start: {sorted(path.name for path in (guide.directory / 'data').iterdir())}"
+    for path in kept():
+        path.unlink()
+    if not eventually(lambda: not lines_about(page)) or metric("nova_damaged_logs") != 0:
+        yield f"{page}: the line stays after the kept files were deleted\n{fetch('/status')}"
+
+
+def certificate(guide):
+    """Only with a certificate that expires soon, since older versions of openssl can't make one that has expired."""
+    page = "certificate.md"
+
+    def make(days):
+        output, status = guide.run(
+            "openssl req -x509 -newkey rsa:2048 -nodes -keyout key.new -out cert.new -subj /CN=nova "
+            f"-addext subjectAltName=DNS:localhost -days {days} && mv key.new key.pem && mv cert.new cert.pem"
+        )
+        assert status == 0, output
+
+    make(5)
+    guide.start(f"{SERVER} --tls-listen 127.0.0.1:7425 --tls-cert-file cert.pem --tls-key-file key.pem")
+    if not [line for line in lines_about(page) if re.search(r"the certificate expires in \d+ days", line)]:
+        yield f"{page}: no line for a certificate that expires soon\n{fetch('/status')}"
+    make(365)
+    # The page promises 20 seconds.
+    if not eventually(lambda: not lines_about(page), 25):
+        yield f"{page}: the line stays after the certificate was replaced\n{fetch('/status')}"
+
+
+def many_series(guide):
+    page = "many-series.md"
+    guide.start(f"{SERVER} --max-memory-bytes 64MiB")
+    answers = send([f'WRITE flood{{id="{number}",kind="{number % 7}"}} 1000 1' for number in range(60_000)])
+    if not any(answer.startswith("ERR SERIES_MEMORY_LIMIT") for answer in answers):
+        yield f"{page}: no new series was refused"
+    if not lines_about(page) or metric("nova_series_nearly_full") != 1:
+        yield f"{page}: no line with too many series\n{fetch('/status')}"
+    output, _ = guide.run("nova-cli TOP LABELS")
+    if not re.search(r"^id +(\d+) +\1$", output, re.M):
+        yield f"{page}: TOP LABELS doesn't show a label with as many values as series\n{output}"
+    output, _ = guide.run("nova-cli DELETE MATCHING flood ALL")
+    if not eventually(lambda: not lines_about(page)) or metric("nova_series_nearly_full") != 0:
+        yield f"{page}: the line stays after the series were deleted\n{output}\n{fetch('/status')}"
+
+
+def segments_unusable(guide):
+    page = "segments-unusable.md"
+    (guide.directory / "backups").mkdir()
+    guide.start(f"{SERVER} --backup-dir backups")
+    send([f"WRITE cpu {second}000 {second}" for second in range(1, 301)])
+    # A backup moves the points to a segment first.
+    guide.run("nova-cli BACKUP START first")
+    segments = guide.directory / "data" / "segments"
+    with_copy = lambda: [path for path in segments.glob("*.seg") if path.with_suffix(".index").exists()]  # noqa: E731
+    if not eventually(with_copy):
+        yield f"{page}: no segment with a copy of its index: {sorted(path.name for path in segments.iterdir())}"
+        return
+    segment = sorted(with_copy())[0]
+    # Its index is at the end of the segment, and the copy is the whole file next to it.
+    flip(segment, segment.stat().st_size * 85 // 100, 24)
+    flip(segment.with_suffix(".index"), segment.with_suffix(".index").stat().st_size // 2, 24)
+    output, _ = guide.run("nova-cli BACKUP START night")
+    if "unusable_segments  1" not in output or not lines_about(page):
+        yield f"{page}: no line after a backup found a damaged index\n{output}\n{fetch('/status')}"
+    output, status = guide.run("nova-server check-backup backups/night")
+    if status != 0:
+        yield f"{page}: check-backup failed\n{output}"
+    guide.stop()
+    output, status = guide.run("nova-server restore backups/night --data-dir restored")
+    if status != 0:
+        yield f"{page}: restore failed\n{output}"
+    guide.start("nova-server --data-dir restored --status-listen 127.0.0.1:7423")
+    output, _ = guide.run("nova-cli RANGE cpu 0 1000000")
+    if "(300 points)" not in output or lines_about(page):
+        yield f"{page}: the restored database lacks points or has the line\n{output}\n{fetch('/status')}"
+
+
+# The pages about problems that can be followed on any machine, without root.
+PROBLEMS = {
+    "damaged-log.md": damaged_log,
+    "certificate.md": certificate,
+    "many-series.md": many_series,
+    "segments-unusable.md": segments_unusable,
+}
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -292,7 +459,8 @@ def main():
     programs, names = Path(sys.argv[1]).resolve(), sys.argv[2:]
     failures = []
     refuse_other_servers()
-    for path in sorted(GUIDES.glob("*.md")):
+    pages = [GUIDES / "problems" / name for name in PROBLEMS]
+    for path in sorted(GUIDES.glob("*.md")) + pages:
         if path.name in LEFT_OUT or (names and path.stem not in names):
             continue
         with tempfile.TemporaryDirectory() as directory:

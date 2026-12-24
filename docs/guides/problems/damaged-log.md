@@ -34,7 +34,8 @@ now on.
 ## When it is over
 
 Once nobody needs the damaged log anymore, delete the note next to it, whose name ends in `.damage`, and the kept files
-whose names have `.damaged-` in them. The line is gone then, and `nova_damaged_logs` is 0 again.
+whose names have `.damaged-` in them. The server can keep running: the line is gone within a second, and
+`nova_damaged_logs` is 0 again.
 
 If the disk gets so full that writes are refused, Nova deletes the kept files that it found first, and their note, by
 itself. It warns about each one in its log. Files whose points aren't in segments yet are never deleted.
