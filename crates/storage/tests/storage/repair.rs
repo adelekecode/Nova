@@ -9,8 +9,9 @@ use std::{
 
 use nova_compression::CodecError;
 use nova_storage::{
-    BlockFault, CheckedSegment, DeletedPoints, OpenFiles, RepairedSegment, Segment, SegmentStore,
-    StorageError, check_segments, live_segments, migrate_segment, repair_segments, segment_number,
+    BlockFault, CheckedSegment, DeletedPoints, GapFault, LossNotes, OpenFiles, RepairedSegment,
+    Segment, SegmentStore, StorageError, check_segments, live_segments, load_gaps, migrate_segment,
+    repair_segments, segment_number,
 };
 use nova_types::{Point, SeriesKey};
 use proptest::{prelude::*, sample::Index};
@@ -71,10 +72,24 @@ fn repair(
     checked: Vec<CheckedSegment>,
 ) -> Result<Vec<RepairedSegment>, StorageError> {
     let mut repaired = Vec::new();
-    repair_segments(directory, checked, DeletedPoints::NONE, |segment| {
-        repaired.push(segment);
-    })?;
+    repair_segments(
+        directory,
+        checked,
+        DeletedPoints::NONE,
+        notes(directory),
+        |segment| {
+            repaired.push(segment);
+        },
+    )?;
     Ok(repaired)
+}
+
+/// Notes of lost points in the directory of the segments, as if it were that of the database.
+const fn notes(directory: &Path) -> LossNotes<'_> {
+    LossNotes {
+        directory,
+        noticed_ms: 7,
+    }
 }
 
 /// What these segments hold together, where later ones win.
@@ -358,6 +373,7 @@ fn what_was_repaired_before_an_error_is_reported() {
         directory,
         check(directory),
         DeletedPoints::NONE,
+        notes(directory),
         |segment| {
             fs::create_dir(directory.join("MANIFEST.tmp")).unwrap();
             repaired.push(segment.path);
@@ -370,6 +386,27 @@ fn what_was_repaired_before_an_error_is_reported() {
         .map(|checked| checked.result.unwrap().lost.len())
         .collect();
     assert_eq!(lost, [0, 1]);
+
+    // What both left out is noted, the second before its manifest, which failed. A second repair notes it again in
+    // place of the first note, and not twice.
+    let noted = || {
+        let (_, notes) = load_gaps(directory).unwrap();
+        let notes = notes.into_iter().map(|note| {
+            assert_eq!(
+                (note.block, note.fault, note.noticed_ms),
+                (None, GapFault::Damaged, 7)
+            );
+            assert!(note.series.is_some() && note.points > 0 && note.start <= note.end);
+            note.segment
+        });
+        notes.collect::<Vec<_>>()
+    };
+    assert_eq!(noted(), [1, 2]);
+    fs::remove_dir(directory.join("MANIFEST.tmp")).unwrap();
+    assert_eq!(repair(directory, check(directory)).unwrap().len(), 1);
+    assert_eq!(noted(), [1, 2]);
+    assert!(repair(directory, check(directory)).unwrap().is_empty());
+    assert_eq!(noted(), [1, 2]);
 }
 
 /// A migration only writes intact, live segments again. Damaged ones are for a repair, which says what is lost.
@@ -737,7 +774,7 @@ proptest! {
             }
         }
 
-        repair_segments(directory.path(), checked, deleted_points, |_| {}).unwrap();
+        repair_segments(directory.path(), checked, deleted_points, notes(directory.path()), |_| {}).unwrap();
         let store = SegmentStore::open(directory.path()).unwrap();
         prop_assert_eq!(visible(&store), merged(&left));
         for segment in store.segments() {

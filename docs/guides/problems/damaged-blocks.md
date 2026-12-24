@@ -25,8 +25,7 @@ block often comes from a disk that is failing, so other files can follow.
    nova-server repair --data-dir /var/lib/nova
    ```
 
-   It names each damaged block, with its series, its first and last time, and how many points it had. Keep this
-   answer: after the repair, nothing else says which points are missing.
+   It names each damaged block, with its series, its first and last time, and how many points it had.
    [Repairing damaged segments](../../OPERATIONS.md#repairing-damaged-segments) explains the answer.
 4. Take the damaged blocks out:
 
@@ -34,12 +33,15 @@ block often comes from a disk that is failing, so other files can follow.
    nova-server repair --data-dir /var/lib/nova --apply
    ```
 
-   The intact points go into a new segment. The damaged one is kept with `.damaged-` in its name.
+   The intact points go into a new segment. The damaged one is kept with `.damaged-` in its name. Before the new
+   segment takes its place, the repair writes into `GAPS` which series lack points, from when to when, and how many
+   at most.
 5. Start Nova again.
 6. Check the disk. If you have the lost points elsewhere, for example at their source, write them again.
 
 ## When it is over
 
-The line is gone once Nova runs again after the repair. The note in `GAPS` goes with the damaged segment, so answers no
-longer say that its points are missing. Once you no longer need the kept file with `.damaged-` in its name, you can
-delete it.
+The line is gone once Nova runs again after the repair, since there is nothing left to repair. The points are still
+missing, though, so answers go on saying so, and `/status` goes on counting them in `gaps` and `points_missing`, also
+after a restart, a merge, or a backup and its restore. The note goes once all of its points would have expired. Once you
+no longer need the kept file with `.damaged-` in its name, you can delete it.

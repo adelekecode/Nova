@@ -209,6 +209,14 @@ impl SegmentStore {
         &self.segments
     }
 
+    /// Returns the numbers of all live segments, also of those that can't be read, in ascending order.
+    #[must_use]
+    pub fn live_numbers(&self) -> Vec<u64> {
+        let mut numbers = self.manifest.segments.clone();
+        numbers.sort_unstable();
+        numbers
+    }
+
     /// Returns the numbers of the live segments that can be read, in the same order. The names of their files have
     /// them.
     #[must_use]

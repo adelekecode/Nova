@@ -7,7 +7,7 @@ use std::{
 };
 
 use nova_storage::{
-    CheckedSegment, DeletedPoints, LiveSegment, RepairedSegment, Segment, WalError,
+    CheckedSegment, DeletedPoints, LiveSegment, LossNotes, RepairedSegment, Segment, WalError,
 };
 use nova_types::{Retention, SeriesKey};
 
@@ -37,6 +37,8 @@ pub fn list_segments(data_directory: impl AsRef<Path>) -> Result<Vec<LiveSegment
 #[derive(Debug)]
 pub struct SegmentInspection {
     directory: PathBuf,
+    /// The directory of the database, where a repair notes what it leaves out.
+    data_directory: PathBuf,
     segments: Vec<CheckedSegment>,
     deletions: Deletions,
     _lock: File,
@@ -68,6 +70,7 @@ pub fn inspect_segments(
     })?;
     Ok(SegmentInspection {
         directory,
+        data_directory: data_directory.to_owned(),
         segments,
         deletions,
         _lock: lock,
@@ -90,8 +93,18 @@ impl SegmentInspection {
     /// Returns an error without changing anything if a segment cannot be repaired, or another error if a
     /// file cannot be read or written. Every segment is then either as it was or repaired.
     pub fn repair(self, on_repaired: impl FnMut(RepairedSegment)) -> Result<(), EngineError> {
+        let notes = LossNotes {
+            directory: &self.data_directory,
+            noticed_ms: system_time(),
+        };
         with_deleted_points(&self.deletions, |deleted| {
-            nova_storage::repair_segments(&self.directory, self.segments, deleted, on_repaired)
+            nova_storage::repair_segments(
+                &self.directory,
+                self.segments,
+                deleted,
+                notes,
+                on_repaired,
+            )
         })?;
         Ok(())
     }
@@ -133,8 +146,9 @@ mod tests {
 
     use super::{SegmentInspection, inspect_segments, list_segments};
     use crate::{
-        Description, Engine, EngineError, SEGMENTS_DIRECTORY_NAME,
+        Description, DiskLimits, Engine, EngineError, RestoreOptions, SEGMENTS_DIRECTORY_NAME,
         checkpoint::tests::{damage_block, remove_both, write_both},
+        restore,
         retention::tests::wait_until,
         system_time,
     };
@@ -222,6 +236,77 @@ mod tests {
                 10_000 - 4096 + 1
             );
         }
+
+        // A backup has the note, and so does the database restored from it.
+        let engine = Engine::open(directory.path()).unwrap();
+        let places = tempdir().unwrap();
+        let backup = engine.back_up(places.path(), None).unwrap();
+        drop(engine);
+        let restored = places.path().join("restored");
+        let options = RestoreOptions {
+            keep_expired: true,
+            disk: DiskLimits {
+                warn_free_bytes: Some(0),
+                min_free_bytes: Some(0),
+            },
+            allow_damage: None,
+        };
+        restore(&backup.path, &restored, options).unwrap();
+        let engine = Engine::open(&restored).unwrap();
+        assert_eq!(lacked(&engine), [(lost, Some(points))]);
+        assert_eq!(engine.status().missing_points, points);
+    }
+
+    /// A repair notes what it leaves out before the manifest no longer has the segment. If it stops in between, the
+    /// notes of the segment's blocks still count, and the new ones don't, so nothing counts twice. A second repair then
+    /// notes the same once.
+    #[test]
+    fn a_repair_cut_short_counts_nothing_twice() {
+        let directory = tempdir().unwrap();
+        let points: Vec<_> = (0..10_000).map(|time| (time, 1.0)).collect();
+        add_segment(directory.path(), &points);
+        let path = list_segments(directory.path()).unwrap()[0].path.clone();
+        damage_block(&path, 1);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(lacked(&engine).len(), 1);
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap();
+        wait_until("a note about the block", || stored().1.len() == 1);
+        drop(engine);
+        let block = nova_storage::MAX_BLOCK_POINTS as u64;
+        let first = i64::try_from(block).unwrap();
+        let lost = vec![((first, 2 * first - 1), Some(block))];
+
+        // What the repair writes first.
+        let (generation, mut notes) = stored();
+        let mut carried = notes[0].clone();
+        (carried.block, carried.summary) = (None, None);
+        notes.push(carried);
+        nova_storage::store_gaps(directory.path(), generation + 1, &notes).unwrap();
+        let counted = |engine: &Engine| {
+            wait_until("the notes to be checked", || {
+                engine.shared.signals.is_waiting()
+            });
+            let status = engine.status();
+            (
+                lacked(engine),
+                status.gaps,
+                status.missing_points,
+                status.damaged_blocks.0,
+            )
+        };
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(counted(&engine), (lost.clone(), 1, block, 1));
+        drop(engine);
+        assert_eq!(stored().1.len(), 2);
+
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert_eq!(repair(inspection).len(), 1);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(counted(&engine), (lost, 1, block, 0));
+        drop(engine);
+        let notes = stored().1;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].block, None);
     }
 
     /// What a query of all points of `cpu` lacks: the times, and at most how many points.

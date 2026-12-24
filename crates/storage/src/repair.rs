@@ -16,8 +16,9 @@ use std::{
 use nova_types::{Point, SeriesKey};
 
 use crate::{
-    BlockFault, BlockStats, DamagedBlock, OpenFiles, Segment, SegmentBlock, SegmentStore,
-    StorageError, files, segment::Columns, store, verify_segment,
+    BlockFault, BlockStats, DamagedBlock, Gap, GapFault, OpenFiles, RequiredFiles, Segment,
+    SegmentBlock, SegmentStore, StorageError, files, load_gaps, segment::Columns, store,
+    store_gaps, verify_segment,
 };
 
 /// Most points in [`EarlierValues::first`].
@@ -149,6 +150,15 @@ pub struct EarlierValues {
     pub first: Vec<Point>,
     /// The timestamp of the last one.
     pub last: Option<i64>,
+}
+
+/// Where a repair notes the points that it leaves out, so that answers go on saying that they are missing.
+#[derive(Clone, Copy, Debug)]
+pub struct LossNotes<'a> {
+    /// The directory of the database, which has `GAPS`.
+    pub directory: &'a Path,
+    /// When a block without a note was found lost, in Unix milliseconds.
+    pub noticed_ms: i64,
 }
 
 /// A segment that another one has replaced.
@@ -399,6 +409,7 @@ pub fn repair_segments(
     directory: &Path,
     checked: Vec<CheckedSegment>,
     deleted: DeletedPoints,
+    notes: LossNotes,
     mut on_repaired: impl FnMut(RepairedSegment),
 ) -> Result<(), StorageError> {
     let mut damaged = Vec::new();
@@ -415,14 +426,31 @@ pub fn repair_segments(
 
     let mut store = SegmentStore::open(directory)?;
     store.skip_segments_before(deleted.next_segment);
+    let (mut generation, mut stored) = load_gaps(notes.directory)?;
     for (path, lost) in damaged {
         let mut live = store.segments().iter();
         let segment = live.find(|segment| segment.path() == path).cloned();
         let segment = segment.ok_or(StorageError::InvalidInput("the segment is not live"))?;
+        let number = store::segment_number(&segment)
+            .ok_or(StorageError::InvalidInput("a live segment has no number"))?;
         let (replacement, _) = write_without(&mut store, &segment, &lost, deleted)?;
         // The original has to have its second name before it stops being live, or the next start would
         // delete it.
         let backup = files::keep_original(&path)?;
+        // The notes of what is left out go before the manifest. Until it no longer has the segment, the engine counts
+        // the notes of its blocks and puts these aside, so that a stop in between neither loses the loss nor counts it
+        // twice.
+        let carried = carry_notes(number, &lost, &stored, notes.noticed_ms);
+        let earlier = stored.len();
+        stored.retain(|note| note.block.is_some() || note.segment != number);
+        if !carried.is_empty() || stored.len() < earlier {
+            stored.extend(carried);
+            generation += 1;
+            store_gaps(notes.directory, generation, &stored)?;
+        }
+        if !stored.is_empty() {
+            store.require_next(RequiredFiles::GAPS);
+        }
         match &replacement {
             Some(replacement) => store.replace(&[segment], replacement)?,
             None => store.remove(&[segment])?,
@@ -434,6 +462,36 @@ pub fn repair_segments(
         });
     }
     Ok(())
+}
+
+/// Returns notes of what a repair of a segment leaves out, with no block, since the segment that takes its place has
+/// none of them. A block whose points had all expired or were deleted needs none. One that had a note keeps its fault and
+/// the time it was noticed.
+fn carry_notes(number: u64, lost: &[LostBlock], stored: &[Gap], noticed_ms: i64) -> Vec<Gap> {
+    let carry = |lost: &LostBlock| {
+        let (start, end) = lost.span()?;
+        let damage = &lost.damage;
+        let noted = stored
+            .iter()
+            .find(|note| note.segment == number && note.block == Some(damage.bytes.start));
+        let fault = match damage.fault {
+            BlockFault::Missing => GapFault::Missing,
+            BlockFault::Unreadable => GapFault::Unreadable,
+            BlockFault::Checksum | BlockFault::Column(_) | BlockFault::Points => GapFault::Damaged,
+        };
+        Some(Gap {
+            segment: number,
+            block: None,
+            fault: noted.map_or(fault, |note| note.fault),
+            series: Some(damage.series.clone()),
+            start,
+            end,
+            points: u64::from(lost.stats.count),
+            noticed_ms: noted.map_or(noticed_ms, |note| note.noticed_ms),
+            summary: None,
+        })
+    };
+    lost.iter().filter_map(carry).collect()
 }
 
 /// What [`migrate_segment`] did with one segment.

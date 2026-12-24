@@ -719,9 +719,16 @@ impl Checkpointer {
     /// day, and after the start, notes are checked as well, and those of blocks that can be read again are removed.
     fn check_gaps(&mut self) {
         let now = Instant::now();
+        let is_notes_due = self.notes_at <= now;
+        // Notes of points that have all expired aren't needed anymore.
+        if is_notes_due
+            && let Some(cutoffs) = self.removable()
+            && let Some(notes) = self.shared.gaps.expire(|key| cutoffs.of(key))
+        {
+            self.store_gaps(&notes);
+        }
         let gaps = &self.shared.gaps;
         let mut due = gaps.due(now);
-        let is_notes_due = self.notes_at <= now;
         if is_notes_due {
             self.notes_at = now + NOTES_PERIOD;
             let noted = gaps.notes().into_iter().filter(|gap| gap.block.is_some());
