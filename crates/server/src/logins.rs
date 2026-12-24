@@ -82,12 +82,11 @@ pub struct Logins {
     /// Nobody else knows this. So the time that it takes to look for a digest tells nothing about the passwords, or
     /// about which users there are.
     key: [u8; 32],
-    /// What each user and password may do.
-    rights: RwLock<HashMap<Digest, Rights>>,
+    /// What each user and password may do, and its account. Both are in one map, so that nobody has one without
+    /// the other, or the two of different readings of the users file.
+    entries: RwLock<HashMap<Digest, Entry>>,
     /// The same users, to tell what a change of them changes.
     current: Mutex<Current>,
-    /// The user of each password.
-    accounts: RwLock<HashMap<Digest, Arc<Account>>>,
     /// Each user, also after the file was read again, so that what its connections hold stays counted.
     by_name: Mutex<HashMap<String, Arc<Account>>>,
     /// How many there are. Some have two passwords.
@@ -151,6 +150,13 @@ struct Current {
     users: Users,
     /// Digests of the names, so that the time it takes to look for one tells nothing about them.
     names: HashSet<Digest>,
+}
+
+/// What a user and a password may do, and the account of that user.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub rights: Rights,
+    pub account: Arc<Account>,
 }
 
 /// Stands for a user and a password, and says nothing about them.
@@ -234,7 +240,7 @@ impl Attempts {
 
 /// What to do about an attempt.
 enum Decision {
-    Accept(Rights),
+    Accept(Entry),
     /// It is wrong, and the answer takes as long as always.
     Refuse,
     /// Check it after this time.
@@ -246,9 +252,8 @@ impl Logins {
     pub fn new(users: &Users) -> anyhow::Result<Self> {
         let logins = Self {
             key: random_bytes()?,
-            rights: RwLock::default(),
+            entries: RwLock::default(),
             current: Mutex::default(),
-            accounts: RwLock::default(),
             by_name: Mutex::default(),
             users: AtomicUsize::new(0),
             changes: watch::Sender::default(),
@@ -267,11 +272,6 @@ impl Logins {
             names: users.names().map(|name| self.name(name)).collect(),
         };
         drop(current);
-        let rights = users
-            .passwords()
-            .map(|(user, hash, rights)| (digest(&self.key, user, hash), rights))
-            .collect();
-        *self.rights.write().unwrap_or_else(PoisonError::into_inner) = rights;
         let mut by_name = self.by_name.lock().unwrap_or_else(PoisonError::into_inner);
         let old = std::mem::take(&mut *by_name);
         for ((name, limits), (_, metrics)) in users.limits().zip(users.metrics()) {
@@ -282,14 +282,11 @@ impl Logins {
             account.set(limits, metrics);
             by_name.insert(name.to_owned(), account);
         }
-        let accounts = users.passwords().filter_map(|(user, hash, _)| {
-            let account = by_name.get(user)?;
-            Some((digest(&self.key, user, hash), Arc::clone(account)))
+        let entries = users.passwords().map(|(user, hash, rights)| {
+            let account = Arc::clone(&by_name[user]);
+            (digest(&self.key, user, hash), Entry { rights, account })
         });
-        *self
-            .accounts
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = accounts.collect();
+        *self.entries.write().unwrap_or_else(PoisonError::into_inner) = entries.collect();
         drop(by_name);
         self.users.store(users.len(), Ordering::Relaxed);
         // A password that was wrong can be right now.
@@ -320,20 +317,15 @@ impl Logins {
             .then(|| login.user.as_str().into())
     }
 
-    /// Returns what a user may do who has logged in before, or nothing if that isn't possible anymore.
-    pub fn rights(&self, Fingerprint(digest): Fingerprint) -> Option<Rights> {
-        let rights = self.rights.read().unwrap_or_else(PoisonError::into_inner);
-        rights.get(&digest).copied()
+    /// Returns what a user may do who has logged in before, and its account, or nothing if that isn't possible
+    /// anymore.
+    pub fn entry(&self, Fingerprint(digest): Fingerprint) -> Option<Entry> {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        entries.get(&digest).cloned()
     }
 
     pub fn users(&self) -> usize {
         self.users.load(Ordering::Relaxed)
-    }
-
-    /// Returns the user who logged in with a password, unless that isn't possible anymore.
-    pub fn account(&self, Fingerprint(digest): Fingerprint) -> Option<Arc<Account>> {
-        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
-        accounts.get(&digest).cloned()
     }
 
     /// Returns every user, in the order of their names.
@@ -344,7 +336,7 @@ impl Logins {
         accounts
     }
 
-    /// Tells when [`Self::rights`] could have another answer.
+    /// Tells when [`Self::entry`] could have another answer.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
     }
@@ -354,20 +346,21 @@ impl Logins {
         Fingerprint(digest(&self.key, &login.user, &hash(&login.password)))
     }
 
-    /// Checks a user and a password, and returns what the user may do. Wrong ones take a while, and also others if there were too many before.
+    /// Checks a user and a password, and returns what the user may do, with its account. Wrong ones take a while, and
+    /// also others if there were too many before.
     ///
     /// An attempt counts in the same way if this is cancelled.
-    pub async fn check(&self, origin: Origin, login: &Login) -> Result<Rights, LoginError> {
+    pub async fn check(&self, origin: Origin, login: &Login) -> Result<Entry, LoginError> {
         let digest = digest(&self.key, &login.user, &hash(&login.password));
         let decision = self.decide(origin, digest, Instant::now());
         match decision {
-            Decision::Accept(rights) => return Ok(rights),
+            Decision::Accept(entry) => return Ok(entry),
             Decision::TooMany => return Err(LoginError::TooMany),
             Decision::Refuse => {}
             Decision::Wait(wait) => {
                 sleep_until(Instant::now() + wait).await;
-                if let Some(rights) = self.rights(Fingerprint(digest)) {
-                    return Ok(rights);
+                if let Some(entry) = self.entry(Fingerprint(digest)) {
+                    return Ok(entry);
                 }
                 let now = Instant::now();
                 self.with_attempts(origin, now, |attempts| attempts.remember(digest));
@@ -379,14 +372,14 @@ impl Logins {
     }
 
     fn decide(&self, origin: Origin, digest: Digest, now: Instant) -> Decision {
-        let rights = self.rights(Fingerprint(digest));
+        let entry = self.entry(Fingerprint(digest));
         let decision = self.with_attempts(origin, now, |attempts| {
             if attempts.remembered.contains(&digest) {
                 return Decision::Refuse;
             }
             if attempts.has_budget(now) {
-                if let Some(rights) = rights {
-                    return Decision::Accept(rights);
+                if let Some(entry) = entry {
+                    return Decision::Accept(entry);
                 }
                 attempts.remember(digest);
                 attempts.spend(now);
@@ -618,7 +611,10 @@ mod tests {
         let started = Instant::now();
         let login = Login::parse([password]).unwrap();
         let result = logins.check(origin(from), &login).await;
-        (result, started.elapsed().as_millis())
+        (
+            result.map(|entry| entry.rights),
+            started.elapsed().as_millis(),
+        )
     }
 
     /// Uses up the whole budget of an address without waiting for the answers.
@@ -651,13 +647,11 @@ mod tests {
                 password: password.to_owned(),
             };
             let result = logins.check(origin("1.1.1.1"), &login).await;
-            assert_eq!(result, Err(LoginError::Wrong), "{user} {password}");
+            assert_eq!(result.err(), Some(LoginError::Wrong), "{user} {password}");
         }
         let login = Login::parse(["default", RIGHT]).unwrap();
-        assert_eq!(
-            logins.check(origin("1.1.1.1"), &login).await,
-            Ok(Rights::ALL)
-        );
+        let found = logins.check(origin("1.1.1.1"), &login).await;
+        assert_eq!(found.map(|entry| entry.rights), Ok(Rights::ALL));
     }
 
     /// Each has rights of its own, and a wrong user takes the same way as a wrong password.
@@ -684,7 +678,10 @@ mod tests {
         ] {
             let login = Login::parse([user, password]).unwrap();
             let started = Instant::now();
-            let found = logins.check(from, &login).await;
+            let found = logins.check(from, &login).await.map(|entry| {
+                assert_eq!(entry.account.name(), user);
+                entry.rights
+            });
             let expected = expected.map(|right| Rights::from_iter([right]));
             assert_eq!(found, expected.ok_or(LoginError::Wrong), "{user}");
             assert_eq!(started.elapsed().is_zero(), expected.is_some());
@@ -834,7 +831,7 @@ mod tests {
         };
         let logins = Logins::new(&read("max_connections = 1\n")).unwrap();
         let login = Login::parse(["team", RIGHT]).unwrap();
-        let account = logins.account(logins.fingerprint(&login)).unwrap();
+        let account = logins.entry(logins.fingerprint(&login)).unwrap().account;
         assert_eq!(account.max_connections(), Some(1));
         let seat = account.take_seat().unwrap();
         assert_eq!(account.take_seat().unwrap_err(), 1);
@@ -842,7 +839,7 @@ mod tests {
 
         // A higher limit lets one more in, and the seat there stays counted.
         logins.replace(&read("max_connections = 2\n"));
-        let again = logins.account(logins.fingerprint(&login)).unwrap();
+        let again = logins.entry(logins.fingerprint(&login)).unwrap().account;
         assert!(Arc::ptr_eq(&account, &again));
         let other = again.take_seat().unwrap();
         assert!(again.take_seat().is_err());
@@ -869,6 +866,46 @@ mod tests {
         assert_eq!(names, ["team"]);
     }
 
+    /// A user that a new reading of the users file adds has its account from the start, so that nobody can log in as
+    /// it without the metrics and limits that the file gives it.
+    #[test]
+    fn rights_come_with_the_account_of_the_same_reading() {
+        let password = Password::new(RIGHT.to_owned()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let read = |users: &[&str]| {
+            let file = directory.path().join("users.toml");
+            let mut text = String::new();
+            for name in users {
+                text += &crate::users::describe_user(name, &[Right::Read], &password).unwrap();
+                text += &format!("metrics = [\"{name}_*\"]\n");
+            }
+            std::fs::write(&file, text).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let (without, with) = (read(&["admin"]), read(&["admin", "team"]));
+        let logins = Logins::new(&without).unwrap();
+        let fingerprint = logins.fingerprint(&Login::parse(["team", RIGHT]).unwrap());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut found = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2_000 {
+                    logins.replace(&with);
+                    logins.replace(&without);
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(entry) = logins.entry(fingerprint) {
+                    let metrics = entry.account.settings().metrics.expect("team has patterns");
+                    assert!(metrics.allows("team_cpu") && !metrics.allows("admin_cpu"));
+                    found += 1;
+                }
+            }
+        });
+        assert!(found > 0);
+    }
+
     /// Whoever reads the settings of a user while the users file is read again gets those of one reading, never the
     /// limits of one and the metrics of the other.
     #[test]
@@ -885,7 +922,7 @@ mod tests {
         let other = read("max_waiting_bytes = 200\nmax_connections = 2\nmetrics = [\"b_*\"]\n");
         let logins = Logins::new(&one).unwrap();
         let login = Login::parse(["team", RIGHT]).unwrap();
-        let account = logins.account(logins.fingerprint(&login)).unwrap();
+        let account = logins.entry(logins.fingerprint(&login)).unwrap().account;
         let first = account.settings();
         logins.replace(&other);
         let second = account.settings();

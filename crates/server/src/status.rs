@@ -235,20 +235,16 @@ async fn log_in(
         };
         monitor.audit.refuse(client, command, code);
     };
-    let view = || {
-        let account = logins.account(logins.fingerprint(&login));
-        account.and_then(|account| account.metrics())
-    };
     match logins.check(Origin::new(peer.ip()), &login).await {
         // They are about all series.
-        Ok(rights) if rights.has(Right::Read) && view().is_some() => {
+        Ok(entry) if entry.rights.has(Right::Read) && entry.account.metrics().is_some() => {
             refused("STATUS", "NOPERM");
             refusal(
                 "403 Forbidden",
                 "this is about all series, and your user may only use some metrics\n",
             )
         }
-        Ok(rights) if rights.has(Right::Read) => Ok(()),
+        Ok(entry) if entry.rights.has(Right::Read) => Ok(()),
         Ok(_) => {
             refused("STATUS", "NOPERM");
             refusal(

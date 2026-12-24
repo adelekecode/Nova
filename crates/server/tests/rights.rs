@@ -760,6 +760,72 @@ async fn the_next_command_uses_the_metrics_of_the_users_file_then() {
     assert!(admin.ask("PING").await.starts_with("PONG"));
 }
 
+/// A user that a reload adds may only use its metrics from its first login on, also while many connections log in as
+/// it during the reload. Each reading of the users file gives a login its rights and its metrics together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_that_a_reload_adds_has_its_metrics_from_the_first_login() {
+    let (server, _admin) = start_with_team().await;
+    let team: &[(&str, &[Right])] = &[("team", &[Right::Read, Right::Write])];
+    let with = with_users(
+        with_limited_users(Users::new(None), team, "metrics = [\"team_*\"]\n"),
+        &[("admin", &ALL)],
+    );
+    let without = users_without_team();
+    server.access.replace(&without).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reloads = {
+        let (access, stop) = (server.access.clone(), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < until {
+                access.replace(&without).unwrap();
+                access.replace(&with).unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+    };
+    let logins = (0..8).map(|_| {
+        let (address, stop) = (server.address, Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut seen = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(stream) = TcpStream::connect(address).await else {
+                    continue;
+                };
+                let mut client = Client(BufReader::new(stream));
+                let login = format!("AUTH team {}\nLIST METRICS\n", password_of("team"));
+                if client
+                    .0
+                    .get_mut()
+                    .write_all(login.as_bytes())
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                if client.line().await != "OK" {
+                    continue;
+                }
+                // The user can be removed again since then, which ends the connection.
+                let answer = client.line().await;
+                if answer.starts_with("ERR NOAUTH ") || answer.is_empty() {
+                    continue;
+                }
+                assert_eq!(answer, "LIST 2 END team_cpu team_mem");
+                seen += 1;
+            }
+            seen
+        })
+    });
+    let mut seen = 0;
+    for task in logins.collect::<Vec<_>>() {
+        seen += task.await.unwrap();
+    }
+    reloads.await.unwrap();
+    assert!(seen > 0);
+}
+
 /// Only `admin`, as in [`start_with_team`].
 fn users_without_team() -> Users {
     with_users(Users::new(None), &[("admin", &ALL)])

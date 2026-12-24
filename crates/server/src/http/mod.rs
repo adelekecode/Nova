@@ -54,7 +54,7 @@ use crate::{
     commands::Refusal,
     connection::{Held, Unsent, user_connection_limit},
     hosts::is_fixed_host,
-    logins::{Account, Fingerprint, LoginError, Logins, Seat},
+    logins::{Account, Entry, Fingerprint, LoginError, Logins, Seat},
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
     slots::Slot,
@@ -758,20 +758,20 @@ impl<'a> Session<'a> {
         let is_known = known == Some(fingerprint);
         // The view is the one that the users file has now, for the account that the connection is counted for, so that
         // its limits and its metrics are of the same reading of that file.
-        let view = |account: Option<Arc<Account>>| {
-            let patterns = account?.settings().metrics?;
+        let view = |account: &Account| {
+            let patterns = account.settings().metrics?;
             let derived = self.services.engine.derived_metrics();
             Some(Arc::new(View::new(patterns, &derived)))
         };
-        // The user can be gone since then.
-        if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
-            let account = self.take_seat(logins, fingerprint)?;
-            return Ok((rights, view(account)));
+        // The user can be gone since then. Rights and account are of one reading of the users file.
+        if let Some(entry) = logins.entry(fingerprint).filter(|_| is_known) {
+            self.take_seat(&entry.account)?;
+            return Ok((entry.rights, view(&entry.account)));
         }
-        let rights = self.check_login(logins, &login).await?;
-        let account = self.take_seat(logins, fingerprint)?;
+        let entry = self.check_login(logins, &login).await?;
+        self.take_seat(&entry.account)?;
         *self.known() = Some((fingerprint, login.user.as_str().into()));
-        Ok((rights, view(account)))
+        Ok((entry.rights, view(&entry.account)))
     }
 
     /// Says for the record who this is.
@@ -789,30 +789,23 @@ impl<'a> Session<'a> {
             .map(|seat| Arc::clone(seat.account().waiting()))
     }
 
-    /// Counts the connection for the user of a login, unless it is counted for that one already, and returns its
-    /// account. Fails if the user has as many connections as it may.
-    fn take_seat(
-        &self,
-        logins: &Logins,
-        fingerprint: Fingerprint,
-    ) -> Result<Option<Arc<Account>>, Refusal> {
-        let Some(account) = logins.account(fingerprint) else {
-            return Ok(None);
-        };
+    /// Counts the connection for this account, unless it is counted for that one already. Fails if the user has as
+    /// many connections as it may.
+    fn take_seat(&self, account: &Arc<Account>) -> Result<(), Refusal> {
         let mut seat = self.seat.lock().unwrap_or_else(PoisonError::into_inner);
         if seat
             .as_ref()
-            .is_some_and(|seat| Arc::ptr_eq(seat.account(), &account))
+            .is_some_and(|seat| Arc::ptr_eq(seat.account(), account))
         {
-            return Ok(Some(account));
+            return Ok(());
         }
         match account.take_seat() {
             Ok(taken) => {
                 *seat = Some(taken);
-                Ok(Some(account))
+                Ok(())
             }
             Err(max) => {
-                let refusal = user_connection_limit(&account, max);
+                let refusal = user_connection_limit(account, max);
                 let client = self.client(Some(account.name().into()));
                 self.services
                     .monitor
@@ -831,16 +824,16 @@ impl<'a> Session<'a> {
         &self,
         logins: &Logins,
         login: &nova_protocol::Login,
-    ) -> Result<Rights, Failure> {
+    ) -> Result<Entry, Failure> {
         let started = Instant::now();
         let result = logins.check(self.slot.origin(), login).await;
         let mut guest = self.guest();
         match result {
-            Ok(rights) => {
+            Ok(entry) => {
                 if guest.take().is_some() && !self.slot.leave_guests() {
                     self.is_evicted.store(true, Ordering::Relaxed);
                 }
-                Ok(rights)
+                Ok(entry)
             }
             Err(error) => {
                 if let Some(guest) = &mut *guest {

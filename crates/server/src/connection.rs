@@ -42,7 +42,7 @@ use crate::{
     admin::{self, Client, Description, Running, Written},
     commands::{self, Prepared, Refusal},
     features::features,
-    logins::{Account, Fingerprint, LoginError, Seat},
+    logins::{Account, Entry, Fingerprint, LoginError, Seat},
     monitor::RequestKind,
     redis::{self, Connection},
     replication, rollups,
@@ -1430,12 +1430,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             _ = self.shutdown.changed() => return Ok(LoginResult::Gone),
         };
         match result {
-            Ok(rights) => {
+            Ok(Entry { rights, account }) => {
                 // Logging in again as the same user keeps the place.
-                let account = logins.account(known.0);
-                let seat = match (account, &self.seat) {
-                    (Some(account), Some(seat)) if Arc::ptr_eq(seat.account(), &account) => None,
-                    (Some(account), _) => match account.take_seat() {
+                let seat = match &self.seat {
+                    Some(seat) if Arc::ptr_eq(seat.account(), &account) => None,
+                    _ => match account.take_seat() {
                         Ok(seat) => Some(seat),
                         Err(max) => {
                             let refusal = user_connection_limit(&account, max);
@@ -1448,7 +1447,6 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                             return Ok(LoginResult::Refused(refusal));
                         }
                     },
-                    (None, _) => None,
                 };
                 if self.guest.is_some() && !self.slot.leave_guests() {
                     self.say_goodbye();
@@ -1522,8 +1520,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             return true;
         };
         changes.mark_unchanged();
-        if let Some(rights) = logins.rights(*fingerprint) {
-            self.rights = rights;
+        if let Some(entry) = logins.entry(*fingerprint) {
+            self.rights = entry.rights;
             return true;
         }
         let refusal = Refusal::new(
