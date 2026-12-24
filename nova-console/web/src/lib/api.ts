@@ -162,8 +162,10 @@ export type Database = {
   name: string;
   created_at: number;
   state: "running" | "starting" | "stopped" | "failed" | "restoring";
-  /** While it is restored: what is in the way of its backup. */
+  /** While it is restored: what is in the way of its backup. If it failed: what its owner should know. */
   problem: string | null;
+  /** Since when it hasn't worked, if it failed. */
+  failed_since: number | null;
   /** Its data was lost. `restored_from` is the time of the backup in its place, or null if it started empty. */
   loss: { at: number; restored_from: number | null } | null;
   has_sample: boolean;

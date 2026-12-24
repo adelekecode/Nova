@@ -4,7 +4,7 @@
 //! requests of users go through the console, which checks whose they are.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::TcpListener,
     path::{Path, PathBuf},
@@ -23,17 +23,18 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take},
     net::TcpStream,
     process::{Child, Command},
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
     limits::{Limits, Plan, RateLimit},
     live::Live,
     secret,
-    time::DAY,
+    time::{self, DAY},
 };
 
 /// The database in which the console stores its own numbers.
@@ -44,7 +45,20 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const QUERIES_AT_ONCE: usize = 4;
 /// Nova gives clients five seconds to finish, and then writes everything to disk.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// A database that ends more often than this in a short time counts as failed. It is still started again.
 const MAX_RESTARTS: u32 = 5;
+/// One that ran this long before it ended has nothing to do with earlier failures.
+const RAN_WELL: Duration = Duration::from_secs(600);
+const FIRST_PAUSE: Duration = Duration::from_millis(250);
+/// Of one that didn't even start. What is in the way rarely goes within a second.
+const FIRST_PAUSE_WITHOUT_START: Duration = Duration::from_secs(5);
+const LONGEST_PAUSE: Duration = Duration::from_secs(900);
+/// Whatever stops many databases at once must not make all of them read their files at the same time, again and again.
+const RETRIES_AT_ONCE: usize = 4;
+/// Of each run of a database, so that one can't fill the log.
+const MAX_ERRORS_TOLD: usize = 20;
+/// The same failure is in the log once in this time.
+const SAID_AGAIN: Duration = Duration::from_secs(86_400);
 const MAX_ANSWER_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct Instance {
@@ -71,17 +85,138 @@ pub enum State {
     Stopped,
     Starting,
     Running,
-    Failed(String),
+    /// It doesn't run, and is started again and again. `since` is in milliseconds since 1970.
+    Failed {
+        since: i64,
+        why: Why,
+    },
     /// Its files are missing, and a backup is on its way. The text says why that takes longer.
     Restoring(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Why {
+    DoesNotStart,
+    KeepsEnding,
+    /// Its folder isn't there. Starting it would make a new and empty one.
+    FilesAreMissing,
+}
+
+impl Why {
+    /// For the owner of the database. The reason itself has paths and can only help the people who run the console.
+    pub fn for_people(self) -> &'static str {
+        match self {
+            Self::DoesNotStart => {
+                "The database doesn't start. Nothing of it was deleted. The server keeps trying by itself, so you \
+                 don't have to do anything."
+            }
+            Self::KeepsEnding => {
+                "The database keeps stopping by itself. Nothing of it was deleted. The server keeps starting it \
+                 again, so you don't have to do anything."
+            }
+            Self::FilesAreMissing => {
+                "The server can't find the data of this database at the moment. The console didn't delete it, and \
+                 keeps looking for it."
+            }
+        }
+    }
+}
+
+/// What went wrong with a database since it last ran well.
+struct Trouble {
+    since: i64,
+    said: String,
+    said_at: Instant,
+    /// How often it was the same since then.
+    repeated: u32,
+}
+
+impl Trouble {
+    /// Remembers a failure in `trouble`, and returns whether the log needs it, with how many were left out before it.
+    fn remember(trouble: &mut Option<Self>, reason: &str, now: Instant) -> Option<u32> {
+        // Times, ports, and numbers of processes are others each time.
+        let said: String = reason.chars().filter(|c| !c.is_ascii_digit()).collect();
+        if let Some(before) = trouble
+            && before.said == said
+            && now.duration_since(before.said_at) < SAID_AGAIN
+        {
+            before.repeated += 1;
+            return None;
+        }
+        let (since, left_out) = trouble
+            .as_ref()
+            .map_or((time::now(), 0), |before| (before.since, before.repeated));
+        *trouble = Some(Self {
+            since,
+            said,
+            said_at: now,
+            repeated: 0,
+        });
+        Some(left_out)
+    }
 }
 
 struct Slot {
     state: State,
     instance: Option<Arc<Instance>>,
     stop: Option<oneshot::Sender<oneshot::Sender<()>>>,
+    /// Which start this is, of all starts of all databases.
+    attempt: u64,
+    /// Failures in a row.
     restarts: u32,
     started: Instant,
+    trouble: Option<Trouble>,
+}
+
+impl Slot {
+    fn starting(attempt: u64) -> Self {
+        Self {
+            state: State::Starting,
+            instance: None,
+            stop: None,
+            attempt,
+            restarts: 0,
+            started: Instant::now(),
+            trouble: None,
+        }
+    }
+
+    /// Remembers a failure, puts it in the log unless it is there already, and returns since when there are any.
+    fn fail(&mut self, id: Uuid, what: &str, reason: &str, log: &str) -> i64 {
+        self.instance = None;
+        self.stop = None;
+        self.restarts += 1;
+        if let Some(left_out) = Trouble::remember(&mut self.trouble, reason, Instant::now()) {
+            warn!(
+                database = %id,
+                reason,
+                log,
+                not_logged = left_out,
+                "{what}. It is tried again and again, and logged again after a day, or when the reason changes"
+            );
+        }
+        self.trouble
+            .as_ref()
+            .map_or_else(time::now, |trouble| trouble.since)
+    }
+}
+
+/// How long to wait after so many failures in a row.
+fn pause(failures: u32, did_start: bool) -> Duration {
+    let pause = FIRST_PAUSE * 2_u32.pow(failures.saturating_sub(1).min(12));
+    let shortest = match did_start {
+        true => FIRST_PAUSE,
+        false => FIRST_PAUSE_WITHOUT_START,
+    };
+    pause.clamp(shortest, LONGEST_PAUSE)
+}
+
+/// A server that doesn't run anymore, or didn't start.
+struct Ended {
+    id: Uuid,
+    attempt: u64,
+    /// How it ended and what it said, if it had started.
+    crash: Option<(String, String)>,
 }
 
 pub struct Instances {
@@ -93,7 +228,9 @@ pub struct Instances {
     lost: Mutex<HashMap<Uuid, Option<String>>>,
     /// Held while a database starts or stops, so that only one thing happens to it at a time.
     changes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
-    crashed: mpsc::UnboundedSender<Uuid>,
+    ended: mpsc::UnboundedSender<Ended>,
+    attempts: AtomicU64,
+    retries: Semaphore,
     /// Which plan the owner of a database has. Set once, when everything else is ready.
     plans: std::sync::OnceLock<Box<dyn Fn(Uuid) -> Plan + Send + Sync>>,
 }
@@ -117,23 +254,25 @@ impl Instances {
             );
         }
         tokio::fs::create_dir_all(root).await?;
-        let (crashed, mut crashes) = mpsc::unbounded_channel();
+        let (ended, mut ends) = mpsc::unbounded_channel();
         let instances = Arc::new(Self {
             nova_server: nova_server.canonicalize()?,
             root: root.canonicalize()?,
             slots: Mutex::default(),
             lost: Mutex::default(),
             changes: Mutex::default(),
-            crashed,
+            ended,
+            attempts: AtomicU64::new(1),
+            retries: Semaphore::new(RETRIES_AT_ONCE),
             plans: std::sync::OnceLock::new(),
         });
         let supervisor = Arc::downgrade(&instances);
         tokio::spawn(async move {
-            while let Some(id) = crashes.recv().await {
+            while let Some(ended) = ends.recv().await {
                 let Some(instances) = supervisor.upgrade() else {
                     return;
                 };
-                tokio::spawn(async move { instances.restart(id).await });
+                tokio::spawn(async move { instances.restart(ended).await });
             }
         });
         Ok(instances)
@@ -170,12 +309,29 @@ impl Instances {
         running.collect()
     }
 
-    /// Starts a database, or does nothing if it is running.
+    /// Starts a database, or does nothing if it is running. If its folder is missing, it doesn't start.
     pub async fn start(&self, id: Uuid) -> anyhow::Result<Arc<Instance>> {
+        self.start_with(id, false).await
+    }
+
+    /// The same for one that can be new, so its folder is made if there is none.
+    pub async fn start_new(&self, id: Uuid) -> anyhow::Result<Arc<Instance>> {
+        self.start_with(id, true).await
+    }
+
+    async fn start_with(&self, id: Uuid, can_be_new: bool) -> anyhow::Result<Arc<Instance>> {
         let change = self.change(id);
         let _change = change.lock().await;
         self.slots().entry(id).and_modify(|slot| slot.restarts = 0);
-        self.start_locked(id).await
+        self.start_locked(id, can_be_new).await
+    }
+
+    /// Says that databases are about to start, so that nobody is told meanwhile to start them.
+    pub fn announce(&self, ids: &[Uuid]) {
+        let mut slots = self.slots();
+        for id in ids {
+            slots.entry(*id).or_insert_with(|| Slot::starting(0));
+        }
     }
 
     /// Keeps a database from starting until it is settled where its data comes from.
@@ -213,36 +369,56 @@ impl Instances {
 
     /// Why nobody can use a database at the moment, for the programs that try.
     pub fn absence(&self, id: Uuid) -> &'static str {
-        if self.is_lost(id) {
-            "The database is being restored from its backup. Try again in a minute."
-        } else {
-            "The database isn't running. Start it in the console."
+        match self.state(id) {
+            State::Restoring(_) => {
+                "The database is being restored from its backup. Try again in a minute."
+            }
+            State::Failed { .. } => {
+                "The database isn't running at the moment. Nothing of it was deleted, and the server keeps trying to \
+                 start it. This request did nothing, so send it again later."
+            }
+            State::Starting | State::Running => "The database is starting. Try again in a moment.",
+            State::Stopped => "The database isn't running. Start it in the console.",
         }
     }
 
-    async fn start_locked(&self, id: Uuid) -> anyhow::Result<Arc<Instance>> {
+    async fn start_locked(&self, id: Uuid, can_be_new: bool) -> anyhow::Result<Arc<Instance>> {
         if self.is_lost(id) {
             bail!("{id} is being restored");
         }
         if let Some(instance) = self.get(id) {
             return Ok(instance);
         }
+        let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         {
             let mut slots = self.slots();
-            let slot = slots.entry(id).or_insert_with(|| Slot {
-                state: State::Starting,
-                instance: None,
-                stop: None,
-                restarts: 0,
-                started: Instant::now(),
-            });
-            slot.state = State::Starting;
+            let slot = slots.entry(id).or_insert_with(|| Slot::starting(attempt));
+            slot.attempt = attempt;
             slot.started = Instant::now();
+            // One that failed goes on to say so until it runs.
+            if !matches!(slot.state, State::Failed { .. }) {
+                slot.state = State::Starting;
+            }
         }
-        match self.launch(id).await {
+        let is_missing = !can_be_new
+            && !tokio::fs::try_exists(self.directory(id))
+                .await
+                .unwrap_or(true);
+        let launched = match is_missing {
+            true => Err(NoStart {
+                reason: "its folder is missing".to_owned(),
+                log: String::new(),
+            }),
+            false => self.launch(id, attempt).await,
+        };
+        match launched {
             Ok((instance, stop)) => {
                 let mut slots = self.slots();
                 if let Some(slot) = slots.get_mut(&id) {
+                    if let State::Failed { since, .. } = slot.state {
+                        let minutes = (time::now() - since) / time::MINUTE;
+                        info!(database = %id, minutes, "a database that had failed runs again");
+                    }
                     slot.state = State::Running;
                     slot.instance = Some(Arc::clone(&instance));
                     slot.stop = Some(stop);
@@ -250,11 +426,18 @@ impl Instances {
                 Ok(instance)
             }
             Err(error) => {
-                warn!(database = %id, error = format!("{error:#}"), "a database didn't start");
                 if let Some(slot) = self.slots().get_mut(&id) {
-                    slot.state = State::Failed("The database didn't start.".to_owned());
+                    let what = "a database didn't start";
+                    let since = slot.fail(id, what, &error.reason, &error.log);
+                    let why = match is_missing {
+                        true => Why::FilesAreMissing,
+                        false => Why::DoesNotStart,
+                    };
+                    slot.state = State::Failed { since, why };
                 }
-                Err(error)
+                let crash = None;
+                let _ = self.ended.send(Ended { id, attempt, crash });
+                bail!(error.reason)
             }
         }
     }
@@ -284,10 +467,11 @@ impl Instances {
     pub async fn while_still<T>(&self, id: Uuid, work: impl AsyncFnOnce(&Path) -> T) -> T {
         let change = self.change(id);
         let _change = change.lock().await;
-        let was_running = self.stop_locked(id).await;
+        // One that failed stays as it is, so that its next start still comes.
+        let was_running = self.get(id).is_some() && self.stop_locked(id).await;
         let result = work(&self.directory(id)).await;
         if was_running {
-            let _ = self.start_locked(id).await;
+            let _ = self.start_locked(id, false).await;
         }
         result
     }
@@ -314,42 +498,49 @@ impl Instances {
         }
     }
 
-    /// Starts a server that ended by itself, a little later each time.
-    async fn restart(&self, id: Uuid) {
-        let restarts = {
+    /// Starts a server again that ended by itself or didn't start, a little later each time.
+    async fn restart(&self, Ended { id, attempt, crash }: Ended) {
+        let pause = {
             let mut slots = self.slots();
-            let Some(slot) = slots.get_mut(&id) else {
+            // It may have been stopped, deleted, or started again in the meantime.
+            let Some(slot) = slots.get_mut(&id).filter(|slot| slot.attempt == attempt) else {
                 return;
             };
-            slot.instance = None;
-            slot.stop = None;
-            slot.state = State::Starting;
-            if slot.started.elapsed() > Duration::from_secs(600) {
-                slot.restarts = 0;
+            if let Some((reason, log)) = &crash {
+                if slot.started.elapsed() > RAN_WELL {
+                    slot.restarts = 0;
+                    slot.trouble = None;
+                }
+                let since = slot.fail(id, "a database ended by itself", reason, log);
+                slot.state = match slot.restarts > MAX_RESTARTS {
+                    true => State::Failed {
+                        since,
+                        why: Why::KeepsEnding,
+                    },
+                    false => State::Starting,
+                };
             }
-            slot.restarts += 1;
-            slot.restarts
+            pause(slot.restarts, crash.is_some())
         };
-        if restarts > MAX_RESTARTS {
-            if let Some(slot) = self.slots().get_mut(&id) {
-                slot.state =
-                    State::Failed("The database stopped several times by itself.".to_owned());
-            }
-            return;
-        }
-        sleep(Duration::from_millis(250) * 2_u32.pow(restarts - 1)).await;
+        sleep(pause).await;
+        // Before its turn to change, so that nobody who wants to stop it waits for those of others.
+        let _retry = self.retries.acquire().await;
         let change = self.change(id);
         let _change = change.lock().await;
-        // It may have been stopped or deleted in the meantime.
-        if self.slots().contains_key(&id) {
-            let _ = self.start_locked(id).await;
+        let is_wanted = self
+            .slots()
+            .get(&id)
+            .is_some_and(|slot| slot.attempt == attempt);
+        if is_wanted {
+            let _ = self.start_locked(id, false).await;
         }
     }
 
     async fn launch(
         &self,
         id: Uuid,
-    ) -> anyhow::Result<(Arc<Instance>, oneshot::Sender<oneshot::Sender<()>>)> {
+        attempt: u64,
+    ) -> Result<(Arc<Instance>, oneshot::Sender<oneshot::Sender<()>>), NoStart> {
         let plan = self.plans.get().map_or(Plan::Free, |plan_of| plan_of(id));
         let limits = plan.limits();
         let directory = self.directory(id);
@@ -407,19 +598,21 @@ impl Instances {
             tokio::fs::write(directory.join("pid"), process.to_string()).await?;
         }
         let log = Arc::new(Mutex::new(VecDeque::new()));
-        collect_log(child.stdout.take(), &log);
-        collect_log(child.stderr.take(), &log);
+        let readers = [
+            collect_log(id, child.stdout.take(), &log),
+            collect_log(id, child.stderr.take(), &log),
+        ];
 
         let client = match timeout(START_TIMEOUT, connect(&mut child, &address, &password)).await {
             Ok(Ok(client)) => client,
             failure => {
                 let _ = child.kill().await;
-                let log: Vec<String> = lock(&log).iter().cloned().collect();
-                let reason = match failure {
+                let end = match failure {
                     Ok(Err(error)) => error.to_string(),
                     _ => "it took too long".to_owned(),
                 };
-                bail!("{reason}: {}", log.join(" | "));
+                let (reason, log) = last_words(&end, readers, &log).await;
+                return Err(NoStart { reason, log });
             }
         };
         info!(database = %id, %address, "a database is running");
@@ -439,7 +632,7 @@ impl Instances {
             slowest_us: AtomicU64::new(0),
         });
         let (stop, stopped) = oneshot::channel();
-        tokio::spawn(self.watch(id, child, stopped, log));
+        tokio::spawn(self.watch(id, attempt, child, stopped, readers, log));
         Ok((instance, stop))
     }
 
@@ -447,17 +640,22 @@ impl Instances {
     fn watch(
         &self,
         id: Uuid,
+        attempt: u64,
         mut child: Child,
         stopped: oneshot::Receiver<oneshot::Sender<()>>,
+        readers: [Option<JoinHandle<()>>; 2],
         log: Arc<Mutex<VecDeque<String>>>,
     ) -> impl Future<Output = ()> + use<> {
-        let crashed = self.crashed.clone();
+        let ended = self.ended.clone();
         async move {
             tokio::select! {
                 status = child.wait() => {
-                    let log: Vec<String> = lock(&log).iter().cloned().collect();
-                    warn!(database = %id, ?status, log = log.join(" | "), "a database ended by itself");
-                    let _ = crashed.send(id);
+                    let end = match status {
+                        Ok(status) => format!("it ended with {status}"),
+                        Err(error) => error.to_string(),
+                    };
+                    let crash = Some(last_words(&end, readers, &log).await);
+                    let _ = ended.send(Ended { id, attempt, crash });
                 }
                 Ok(done) = stopped => {
                     terminate(&child);
@@ -665,23 +863,86 @@ fn terminate(child: &Child) {
     }
 }
 
-/// Reads what a server says, so that it never waits for a reader, and keeps the last lines.
+/// Reads what a server says, so that it never waits for a reader, and keeps the last lines. Errors go on to the
+/// console's own log, as nobody else would hear of them: a database with a damaged file mostly runs, without the
+/// points in the damaged part.
 fn collect_log(
+    id: Uuid,
     output: Option<impl AsyncRead + Unpin + Send + 'static>,
     log: &Arc<Mutex<VecDeque<String>>>,
-) {
-    let Some(output) = output else { return };
+) -> Option<JoinHandle<()>> {
+    let output = output?;
     let log = Arc::clone(log);
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut lines = BufReader::new(output).lines();
+        let mut told = HashSet::new();
         while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(problem) = error_in(&line) {
+                // The same one again would only differ in its numbers.
+                let kind: String = problem.chars().filter(|c| !c.is_ascii_digit()).collect();
+                if told.len() < MAX_ERRORS_TOLD && told.insert(kind) {
+                    error!(database = %id, problem, "a database reports an error");
+                }
+            }
             let mut log = lock(&log);
             if log.len() == 10 {
                 log.pop_front();
             }
             log.push_back(line);
         }
+    }))
+}
+
+/// What an error in Nova's log says, without its time. Other lines have none.
+fn error_in(line: &str) -> Option<&str> {
+    let (_time, rest) = line.split_once(' ')?;
+    rest.trim_start().strip_prefix("ERROR ")
+}
+
+/// Why a server didn't start. The log is what it said before.
+struct NoStart {
+    reason: String,
+    log: String,
+}
+
+impl From<anyhow::Error> for NoStart {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            reason: format!("{error:#}"),
+            log: String::new(),
+        }
+    }
+}
+
+impl From<io::Error> for NoStart {
+    fn from(error: io::Error) -> Self {
+        anyhow::Error::from(error).into()
+    }
+}
+
+/// How a server ended, with the error it named, and all of its last lines.
+async fn last_words(
+    end: &str,
+    readers: [Option<JoinHandle<()>>; 2],
+    log: &Mutex<VecDeque<String>>,
+) -> (String, String) {
+    // What it said last can still be on the way.
+    for reader in readers.into_iter().flatten() {
+        let _ = timeout(Duration::from_secs(1), reader).await;
+    }
+    let lines = lock(log);
+    // Nova names the error in the end, and what caused it in the lines after that.
+    let error = lines.iter().rposition(|line| line.starts_with("Error: "));
+    let error = error.map(|at| {
+        let error = lines.iter().skip(at).map(|line| line.trim());
+        error.filter(|line| !line.is_empty()).collect::<Vec<_>>()
     });
+    let reason = match error {
+        Some(error) => format!("{end}: {}", error.join(" ")),
+        None => end.to_owned(),
+    };
+    let all: Vec<&str> = lines.iter().map(String::as_str).collect();
+    (reason, all.join(" | "))
 }
 
 async fn write_private(path: &Path, text: &str) -> io::Result<()> {
@@ -702,10 +963,108 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
     use nova_client::Error;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use uuid::Uuid;
 
-    use super::{MAX_ANSWER_BYTES, exchange};
+    use super::{
+        Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, SAID_AGAIN, State, Trouble, Why, error_in,
+        exchange, pause,
+    };
+
+    #[test]
+    fn only_errors_go_on_to_the_log() {
+        let line = "2026-12-24T13:09:55.837060Z ERROR nova_engine: a log is damaged";
+        assert_eq!(error_in(line), Some("nova_engine: a log is damaged"));
+        for line in [
+            "",
+            "2026-12-24T13:09:55.837060Z  INFO nova_server: no ERROR here",
+            "2026-12-24T13:09:55.837060Z  WARN nova_engine: slow",
+            "Error: failed to open the database",
+            "ERROR",
+        ] {
+            assert_eq!(error_in(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn pauses_grow_and_have_an_end() {
+        assert_eq!(pause(1, true), Duration::from_millis(250));
+        assert_eq!(pause(5, true), Duration::from_secs(4));
+        assert_eq!(pause(1, false), Duration::from_secs(5));
+        assert_eq!(pause(8, false), Duration::from_secs(32));
+        for failures in [13, 100, u32::MAX] {
+            assert_eq!(pause(failures, true), LONGEST_PAUSE);
+            assert_eq!(pause(failures, false), LONGEST_PAUSE);
+        }
+    }
+
+    #[test]
+    fn the_same_failure_is_logged_once_a_day() {
+        let (mut trouble, start) = (None, Instant::now());
+        let refused = |port: u32| format!("it ended with 1: Error: no space at 127.0.0.1:{port}");
+        assert_eq!(
+            Trouble::remember(&mut trouble, &refused(50_001), start),
+            Some(0)
+        );
+        let since = trouble.as_ref().unwrap().since;
+        for port in 0..95 {
+            let now = start + Duration::from_secs(900) * port;
+            assert_eq!(Trouble::remember(&mut trouble, &refused(port), now), None);
+        }
+        // Another reason is news, and the failure goes on since the first one.
+        let other = Trouble::remember(&mut trouble, "its folder is missing", start);
+        assert_eq!(other, Some(95));
+        let tomorrow = start + SAID_AGAIN;
+        let again = Trouble::remember(&mut trouble, "its folder is missing", tomorrow);
+        assert_eq!(again, Some(0));
+        assert_eq!(trouble.unwrap().since, since);
+    }
+
+    /// The nightly backup copies the files of one that failed too, and must not make it look stopped.
+    #[tokio::test]
+    async fn one_that_failed_is_still_that_after_its_files_were_copied() {
+        let folder = std::env::temp_dir().join(format!("nova-console-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("nova-server");
+        let script = "#!/bin/sh\n[ \"$1\" = --help ] && echo --password-file && exit 0\n\
+                      echo 'Error: it is broken' >&2\necho >&2\necho 'Caused by:' >&2\necho '    a test' >&2\nexit 1\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let instances = Instances::new(&program, &folder.join("databases"))
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let error = instances.start_new(id).await.err().unwrap().to_string();
+        assert!(
+            error.ends_with("Error: it is broken Caused by: a test"),
+            "{error}"
+        );
+        let failed = instances.state(id);
+        assert!(
+            matches!(failed, State::Failed { why, .. } if why == Why::DoesNotStart),
+            "{failed:?}"
+        );
+        assert!(instances.absence(id).contains("send it again later"));
+        let copied = instances
+            .while_still(id, async |folder| folder.is_dir())
+            .await;
+        assert!(copied);
+        assert_eq!(instances.state(id), failed);
+        instances.stop(id).await;
+        assert_eq!(instances.state(id), State::Stopped);
+        std::fs::remove_dir_all(&folder).unwrap();
+        let error = instances.start(id).await.err().unwrap().to_string();
+        assert_eq!(error, "its folder is missing");
+        let failed = instances.state(id);
+        assert!(matches!(failed, State::Failed { why, .. } if why == Why::FilesAreMissing));
+        assert!(!folder.exists());
+    }
 
     /// Asks a server that sends this and then closes the connection.
     async fn ask(answers: &str) -> Result<String, Error> {

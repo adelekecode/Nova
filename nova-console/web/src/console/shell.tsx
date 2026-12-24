@@ -631,7 +631,7 @@ export function NotRunning({
         {database.state === "starting"
           ? "The database is starting"
           : database.state === "failed"
-            ? "The database has stopped working"
+            ? "The database isn't running"
             : "The database is stopped"}
       </h2>
       <p className="mt-2 text-muted">
@@ -640,6 +640,14 @@ export function NotRunning({
           : (database.problem ??
             "Its data is kept. Programs can't write or ask until it is started again.")}
       </p>
+      {database.state === "failed" && (
+        <p className="mt-2 text-muted">
+          {database.failed_since !== null &&
+            `It hasn't worked since ${moment(database.failed_since)}. `}
+          Programs get an error until it runs again. What they send meanwhile
+          isn't kept, so they have to send it again.
+        </p>
+      )}
       {Boolean(error) && (
         <div className="mt-4">
           <Problem>{messageOf(error)}</Problem>
@@ -648,7 +656,11 @@ export function NotRunning({
       {database.state !== "starting" && (
         <div className="mt-6 flex gap-2">
           <Button icon="play" isBusy={isBusy} onClick={start}>
-            {isBusy ? "Starting…" : "Start it"}
+            {isBusy
+              ? "Starting…"
+              : database.state === "failed"
+                ? "Try now"
+                : "Start it"}
           </Button>
           <Button
             look="quiet"

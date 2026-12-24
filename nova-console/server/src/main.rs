@@ -97,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
         .context("can't read the keys and sign-ins")?;
     let instances = Instances::new(&config.nova_server, &config.data_dir).await?;
     instances
-        .start(SYSTEM)
+        .start_new(SYSTEM)
         .await
         .context("the console's own database didn't start")?;
     let http = reqwest::Client::builder()
@@ -191,8 +191,13 @@ async fn start_databases(app: Arc<App>) {
         Ok(ids) => {
             // One after the other, the last ones would be away for long after every new version of the console.
             // Those that wait for a backup start once it is there.
-            let ids = ids.into_iter().filter(|id| !app.instances.is_lost(*id));
-            let starts = ids.map(|id| app.instances.start(id));
+            let ids: Vec<Uuid> = ids
+                .into_iter()
+                .filter(|id| !app.instances.is_lost(*id))
+                .collect();
+            app.instances.announce(&ids);
+            // Whichever has no folder now was only just created.
+            let starts = ids.into_iter().map(|id| app.instances.start_new(id));
             together(STARTS_AT_ONCE, starts.collect()).await;
         }
         Err(error) => warn!(

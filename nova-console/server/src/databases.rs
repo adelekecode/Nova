@@ -26,6 +26,9 @@ use crate::{
     together::together,
 };
 
+const DID_NOT_START: &str =
+    "The database didn't start. Nothing of it was deleted, and the server keeps trying by itself.";
+
 #[derive(Serialize)]
 pub struct Database {
     id: Uuid,
@@ -34,6 +37,8 @@ pub struct Database {
     /// `running`, `starting`, `stopped`, `failed`, or `restoring`.
     state: &'static str,
     problem: Option<String>,
+    /// The time of the first failure, for one that `failed`.
+    failed_since: Option<i64>,
     loss: Option<Loss>,
     has_sample: bool,
     stats: Option<Stats>,
@@ -63,10 +68,15 @@ const COLUMNS: &str =
 
 async fn describe(app: &App, row: &Row) -> Database {
     let id = row.get("id");
-    let (state, problem) = match app.instances.state(id) {
+    let state = app.instances.state(id);
+    let failed_since = match state {
+        Running::Failed { since, .. } => Some(since),
+        _ => None,
+    };
+    let (state, problem) = match state {
         Running::Running => ("running", None),
         Running::Starting => ("starting", None),
-        Running::Failed(problem) => ("failed", Some(problem)),
+        Running::Failed { why, .. } => ("failed", Some(why.for_people().to_owned())),
         Running::Restoring(problem) => ("restoring", problem),
         Running::Stopped if row.get("is_running") => ("starting", None),
         Running::Stopped => ("stopped", None),
@@ -81,6 +91,7 @@ async fn describe(app: &App, row: &Row) -> Database {
         created_at: row.get("created_at"),
         state,
         problem,
+        failed_since,
         loss: row
             .get::<_, Option<i64>>("lost_at")
             .filter(|_| !row.get::<_, bool>("is_loss_seen"))
@@ -198,7 +209,7 @@ pub async fn create(
     };
     app.cache.add_key(secret::hash(&key), first);
     app.activity.tell(id, Some(&user), Event::Created);
-    let instance = app.instances.start(id).await?;
+    let instance = app.instances.start_new(id).await?;
     if new.with_sample {
         app.samples.start(id, instance);
     }
@@ -260,7 +271,7 @@ pub async fn start(
     app.instances
         .start(id)
         .await
-        .map_err(|_| ApiError::unavailable("The database didn't start."))?;
+        .map_err(|_| ApiError::unavailable(DID_NOT_START))?;
     if !was_running {
         app.activity.tell(id, Some(&user), Event::Started);
     }
@@ -285,7 +296,7 @@ pub async fn start_empty(
     app.instances
         .start(id)
         .await
-        .map_err(|_| ApiError::unavailable("The database didn't start."))?;
+        .map_err(|_| ApiError::unavailable(DID_NOT_START))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

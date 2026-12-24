@@ -140,6 +140,7 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 node --test nova-console/server/test/console.test.mjs
 node --test nova-console/server/test/ending.test.mjs
 node --test nova-console/server/test/restore.test.mjs
+node --test nova-console/server/test/failing.test.mjs
 node --test nova-console/server/test/activity.test.mjs
 ```
 

@@ -76,12 +76,19 @@ Then look at the log, from its start:
 | --- | --- |
 | `the databases are backed up every night` with `place=Volume` | The volume is there, and so are the `BACKUP_` settings |
 | `a database is running`, once for each | That one runs |
-| `a database didn't start` | That one doesn't. The reason is in the same line |
+| `a database didn't start` | That one doesn't. The `reason` is in the same line |
+| `a database that had failed runs again` | It started later by itself |
+| `a database reports an error` | It runs, but something is wrong, such as a damaged log whose points are partly lost. `problem` says what |
 | `a database was lost` | Its files were missing. It came back from its last backup, or started empty |
 | `THE DATABASES ARE LIKELY TO BE LOST` | There is no volume. The databases are from last night's backup or empty |
 
-`/health` answers `ok` as soon as the server itself runs, also if a database refused to start. So compare the numbers
-from step 5 as well, and write a point to a database of your own and read it again.
+`/health` answers `ok` as soon as the server itself runs, also if a database refused to start. Otherwise one broken
+database would keep a deployment from everybody. So look for `a database didn't start` instead. The server tries again by
+itself, after a few seconds at first and then every 15 minutes, and logs the same failure only once a day. The owner of
+the database sees on its page since when it hasn't worked, and programs get status 503 and can send their request again
+later. Neither of them sees the reason.
+
+Compare the numbers from step 5 as well, and write a point to a database of your own and read it again.
 
 ## Going back
 

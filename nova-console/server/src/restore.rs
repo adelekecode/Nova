@@ -26,6 +26,7 @@ use crate::{
     activity::Event,
     backup::{self, Backups, Stored, Trouble, blocking, read_stamp, remove, stamp},
     db,
+    instances::State,
     time::{self, MINUTE},
 };
 
@@ -198,8 +199,11 @@ async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore) 
         tokio::time::sleep(pause).await;
         usual = (usual * 2).min(LONGEST_PAUSE);
     }
-    if let Err(error) = start_if_wanted(app, id).await {
-        warn!(database = %id, error = format!("{error:#}"), "a restored database didn't start");
+    // If it doesn't start, that is in the log already, and it is tried again.
+    if let Err(error) = start_if_wanted(app, id).await
+        && !matches!(app.instances.state(id), State::Failed { .. })
+    {
+        warn!(database = %id, error = format!("{error:#}"), "a restored database can't be started");
     }
 }
 

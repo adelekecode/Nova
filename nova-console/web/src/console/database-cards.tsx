@@ -213,7 +213,7 @@ function Card({
                       ? "It waits for its backup. Open it to see why."
                       : "Its backup is on the way."
                     : database.state === "failed"
-                    ? "It stopped working. Open it to see why."
+                    ? "It isn't running. The server keeps trying to start it."
                     : !isRunning
                       ? "Stopped. Open it to start it."
                       : "Reading its metrics…"}
