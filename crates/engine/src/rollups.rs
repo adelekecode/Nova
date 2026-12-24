@@ -295,7 +295,7 @@ impl RollupRule {
 }
 
 /// Returns the series that a rollup into one series selects, and the one with its values.
-fn series_of(rollup: &Rollup) -> Result<(SeriesKey, SeriesKey), EngineError> {
+pub(crate) fn series_of(rollup: &Rollup) -> Result<(SeriesKey, SeriesKey), EngineError> {
     let invalid = |reason: &str| EngineError::InvalidRollup(reason.to_owned());
     let matchers = rollup.selector.matchers.iter();
     let labels = matchers.map(|matcher| match matcher.kind {

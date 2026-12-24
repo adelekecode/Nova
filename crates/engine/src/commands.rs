@@ -14,7 +14,11 @@ use tracing::{info, warn};
 
 use crate::{
     ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, RollupOutput,
-    Shared, WalError, deletions::deletion_of, logs, replication::command_text, rollups::Rollups,
+    Shared, WalError,
+    deletions::deletion_of,
+    logs,
+    replication::command_text,
+    rollups::{Rollups, series_of},
 };
 
 const DELETE_SERIES: u8 = 1;
@@ -24,7 +28,9 @@ const REMOVE_RETENTION: u8 = 4;
 const SET_ROLLUP: u8 = 5;
 const REMOVE_ROLLUP: u8 = 6;
 const CREATE_SERIES: u8 = 7;
-/// A rollup from one series into another, as `TS.CREATERULE` makes it. Its record is that of [`SET_ROLLUP`].
+/// A rollup from one series into another, as `TS.CREATERULE` makes it. Its record has the keys of the source and the
+/// destination, each as its metric, the number of labels, and the name and value of each, and then the rest of that of
+/// [`SET_ROLLUP`] after the selector. As text, two of the longest keys could take more than a record can hold.
 const SET_SERIES_ROLLUP: u8 = 8;
 /// The functions of a rollup, by the bit that stands for each in a record. Only a rollup into one series has the
 /// last.
@@ -72,7 +78,12 @@ pub enum Command {
 
 impl Command {
     /// Returns the bytes of the record: what kind of command it is, then its parts. Text comes with its length.
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidRollup`] for a rollup into one series whose selector or name isn't the key of a
+    /// series.
+    pub fn encode(&self) -> Result<Vec<u8>, EngineError> {
         let mut writer = Writer(Vec::new());
         match self {
             Self::DeleteSeries { series, start, end } => {
@@ -104,12 +115,19 @@ impl Command {
                 writer.text(&selector.to_string());
             }
             Self::SetRollup { rollup, created } => {
-                writer.byte(match rollup.output {
-                    RollupOutput::Named => SET_ROLLUP,
-                    RollupOutput::Series => SET_SERIES_ROLLUP,
-                });
-                writer.text(&rollup.name);
-                writer.text(&rollup.selector.to_string());
+                match rollup.output {
+                    RollupOutput::Named => {
+                        writer.byte(SET_ROLLUP);
+                        writer.text(&rollup.name);
+                        writer.text(&rollup.selector.to_string());
+                    }
+                    RollupOutput::Series => {
+                        let (source, destination) = series_of(rollup)?;
+                        writer.byte(SET_SERIES_ROLLUP);
+                        writer.key(&source);
+                        writer.key(&destination);
+                    }
+                }
                 writer.number(rollup.width_ms);
                 let functions = FUNCTIONS.iter().enumerate();
                 let bits = functions.fold(0_u8, |bits, (bit, function)| {
@@ -143,7 +161,7 @@ impl Command {
                 }
             }
         }
-        writer.0
+        Ok(writer.0)
     }
 
     /// Reads a record that [`Command::encode`] wrote.
@@ -172,13 +190,14 @@ impl Command {
                 selector: reader.parsed()?,
             },
             code @ (SET_ROLLUP | SET_SERIES_ROLLUP) => {
-                let (output, known) = if code == SET_ROLLUP {
-                    (RollupOutput::Named, FUNCTIONS.len() - 1)
+                let (named, series, known) = if code == SET_ROLLUP {
+                    let named = (reader.text()?, reader.parsed()?);
+                    (Some(named), None, FUNCTIONS.len() - 1)
                 } else {
-                    (RollupOutput::Series, FUNCTIONS.len())
+                    let series = (reader.key()?, reader.key()?);
+                    (None, Some(series), FUNCTIONS.len())
                 };
-                let (name, selector, width_ms) =
-                    (reader.text()?, reader.parsed()?, reader.number()?);
+                let width_ms = reader.number()?;
                 let bits = reader.byte()?;
                 let functions = FUNCTIONS.iter().enumerate();
                 let functions = functions
@@ -189,13 +208,20 @@ impl Command {
                 if bits >> known != 0 {
                     return Err(damaged());
                 }
-                let rollup = Rollup {
-                    name,
-                    selector,
-                    width_ms,
-                    functions,
-                    retention: reader.retention()?,
-                    output,
+                let retention = reader.retention()?;
+                let rollup = match (named, series) {
+                    (Some((name, selector)), _) => Rollup {
+                        name,
+                        selector,
+                        width_ms,
+                        functions,
+                        retention,
+                        output: RollupOutput::Named,
+                    },
+                    (None, Some((source, destination))) => {
+                        Rollup::into_series(&source, &destination, functions, width_ms, retention)
+                    }
+                    (None, None) => return Err(damaged()),
                 };
                 Self::SetRollup {
                     rollup,
@@ -373,7 +399,7 @@ impl Shared {
         let frame = match record {
             Record::Logged => return Ok(true),
             Record::New if self.replication.get().is_none() => return Ok(false),
-            Record::New => WalFrame::with_command(&command.encode())?,
+            Record::New => WalFrame::with_command(&command.encode()?)?,
             Record::Given(payload) => WalFrame::from_payload(payload)?,
         };
         self.append(log, std::slice::from_ref(&frame))?;
@@ -537,6 +563,20 @@ impl Reader<'_> {
         self.text()?.parse().map_err(|_| damaged())
     }
 
+    fn key(&mut self) -> Result<SeriesKey, EngineError> {
+        let metric = self.text()?;
+        let count = self.count()?;
+        let mut labels = Vec::with_capacity(count);
+        for _ in 0..count {
+            labels.push((self.text()?, self.text()?));
+        }
+        let labels: Vec<_> = labels
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        SeriesKey::from_stored(&metric, &labels).map_err(|_| damaged())
+    }
+
     fn retention(&mut self) -> Result<Retention, EngineError> {
         Ok(Retention::from_millis(self.number()?.cast_unsigned()))
     }
@@ -561,6 +601,15 @@ impl Writer {
     fn text(&mut self, text: &str) {
         self.count(text.len());
         self.0.extend_from_slice(text.as_bytes());
+    }
+
+    fn key(&mut self, key: &SeriesKey) {
+        self.text(key.metric.as_str());
+        self.count(key.labels.len());
+        for (name, value) in key.labels.iter() {
+            self.text(name);
+            self.text(value);
+        }
     }
 
     fn retention(&mut self, retention: Retention) {
@@ -635,7 +684,7 @@ mod tests {
             },
         ];
         for command in commands {
-            let bytes = command.encode();
+            let bytes = command.encode().unwrap();
             assert_eq!(Command::decode(&bytes).unwrap(), command);
             assert_eq!(command.deletes(), bytes[0] <= DELETE_MATCHING);
             // Every part counts: nothing may be missing, and nothing may follow.
@@ -649,6 +698,49 @@ mod tests {
             longer.push(0);
             assert_eq!(Command::decode(&longer).unwrap_err().code(), "CORRUPT");
         }
+    }
+
+    /// A rule between two of the longest keys that can be stored, with the most labels, fits into one record.
+    #[test]
+    fn a_rule_between_the_longest_keys_fits_into_a_record() {
+        use nova_types::{MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, STORED_LABEL_BYTES};
+
+        let longest = |metric: &str| {
+            let names: Vec<_> = (0..MAX_STORED_LABELS)
+                .map(|at| format!("n\"{at:03}"))
+                .collect();
+            let name_bytes: usize = names
+                .iter()
+                .map(|name| name.len() + STORED_LABEL_BYTES)
+                .sum();
+            let room = MAX_STORED_SERIES_BYTES - metric.len() - name_bytes;
+            let each = room / names.len();
+            let values = names.iter().enumerate().map(|(at, name)| {
+                let extra = if at == 0 { room % names.len() } else { 0 };
+                (name.as_str(), "\"".repeat(each + extra))
+            });
+            let values: Vec<_> = values.collect();
+            let labels: Vec<_> = values
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            SeriesKey::from_stored(metric, &labels).unwrap()
+        };
+        let (source, destination) = (longest("cpu"), longest("cpu_min"));
+        let command = Command::SetRollup {
+            rollup: Rollup::into_series(
+                &source,
+                &destination,
+                RollupFunctions::AVG,
+                60_000,
+                Retention::FOREVER,
+            ),
+            created: i64::MIN,
+        };
+        assert!(destination.to_string().len() > 2 * 12_000);
+        let bytes = command.encode().unwrap();
+        WalFrame::with_command(&bytes).unwrap();
+        assert_eq!(Command::decode(&bytes).unwrap(), command);
     }
 
     /// `DELETE MATCHING` of earlier builds took names of labels that aren't plain without quotes, and logged them so.
@@ -666,7 +758,7 @@ mod tests {
             end: 2,
         };
         assert_eq!(command, quoted);
-        assert_eq!(Command::decode(&quoted.encode()).unwrap(), quoted);
+        assert_eq!(Command::decode(&quoted.encode().unwrap()).unwrap(), quoted);
     }
 
     #[test]

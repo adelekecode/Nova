@@ -1,4 +1,6 @@
-use nova_types::{Point, Retention, SeriesKey};
+use nova_types::{
+    LabelSet, MAX_WRITTEN_SERIES_BYTES, Point, Retention, STORED_LABEL_BYTES, SeriesKey,
+};
 use tempfile::tempdir;
 
 use crate::{
@@ -298,4 +300,89 @@ fn the_start_of_a_rule_stays_after_a_restart() {
         values(&engine, "cpu_min"),
         [(START + MINUTE, 4.0), (START + 2 * MINUTE, 6.0)]
     );
+}
+
+/// The longest key that a client may write, with names of labels that only mean themselves in quotes, and values
+/// that are quotes, so that its text is twice as long.
+fn longest(metric: &str) -> SeriesKey {
+    let names = ["a=\"b\",c", "two\nlines", "x}", "plain"];
+    let short = (names.len() - 1) * (1 + STORED_LABEL_BYTES);
+    let name_bytes: usize = names.iter().map(|name| name.len()).sum();
+    let rest = MAX_WRITTEN_SERIES_BYTES - metric.len() - name_bytes - short - STORED_LABEL_BYTES;
+    let values = names.iter().enumerate().map(|(at, name)| {
+        let length = if at == names.len() - 1 { rest } else { 1 };
+        (*name, "\"".repeat(length))
+    });
+    let key = SeriesKey::new(key(metric).metric, LabelSet::new(values).unwrap());
+    assert!(
+        key.to_string().len() > 2 * 12_000,
+        "{}",
+        key.to_string().len()
+    );
+    key
+}
+
+/// A rule between two of the longest keys is kept in the file of rules, the log, and a replica, and listed after a
+/// restart.
+#[test]
+fn a_rule_between_the_longest_keys_stays_after_a_restart_and_on_a_replica() {
+    use crate::replication::tests::changes_after;
+
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let (on_primary, on_replica) = (forever(), forever());
+    let primary = on_primary.open_replicated(primary_directory.path());
+    let replica = on_replica.open_replicated(replica_directory.path());
+    let (source, destination) = (longest("cpu"), longest("cpu_min"));
+    primary
+        .write(source.clone(), &Point::new(START + 5, 2.0))
+        .unwrap();
+    let description = Description {
+        retention: None,
+        labels: Vec::new(),
+    };
+    primary
+        .create_series(destination.clone(), description)
+        .unwrap();
+    primary
+        .create_rule(&source, &destination, RollupFunctions::MIN, MINUTE)
+        .unwrap();
+    replica.apply_changes(&changes_after(&primary, 0)).unwrap();
+    let check = |engine: &Engine| {
+        let rules = engine.rules_of_series(&source);
+        let destinations: Vec<_> = rules
+            .destinations
+            .iter()
+            .map(|rule| &rule.destination)
+            .collect();
+        assert_eq!(destinations, [&destination]);
+        assert_eq!(
+            engine.rules_of_series(&destination).source,
+            Some(source.clone())
+        );
+        let names: Vec<_> = engine
+            .rollups()
+            .into_iter()
+            .map(|status| status.rollup.name)
+            .collect();
+        assert_eq!(names, [destination.to_string()]);
+    };
+    check(&primary);
+    check(&replica);
+    drop(primary);
+    let primary = on_primary.open_replicated(primary_directory.path());
+    check(&primary);
+    primary
+        .write(source.clone(), &Point::new(START + MINUTE + 1, 3.0))
+        .unwrap();
+    primary
+        .write(source.clone(), &Point::new(START + 2 * MINUTE, 1.0))
+        .unwrap();
+    write(&primary, "other", [START + HOUR]);
+    settle(&on_primary, &primary);
+    let points = primary.range(&destination, i64::MIN, i64::MAX).unwrap();
+    let values: Vec<_> = points
+        .iter()
+        .map(|point| (point.timestamp, point.value))
+        .collect();
+    assert_eq!(values, [(START + MINUTE, 3.0), (START + 2 * MINUTE, 1.0)]);
 }
