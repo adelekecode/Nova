@@ -1,18 +1,19 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
 import { get } from "../lib/api.ts";
 import { ago, bytes, count, moment } from "../lib/format.ts";
 import { useResource } from "../lib/hooks.ts";
 import { Segments, StateLabel, states } from "../ui/basics.tsx";
-import type { AdminDatabase, State } from "./data.ts";
+import { Icon } from "../ui/icons.tsx";
+import { isFaulty, type AdminDatabase, type State } from "./data.ts";
 import { Loaded, Page } from "./shell.tsx";
 import { has, PlanLabel, Search, Table, type Column } from "./table.tsx";
 
 const columns: Column<AdminDatabase>[] = [
   {
     name: "Database", by: ({ name }) => name,
-    cell: ({ name, id, reason, failed_since }) => (
-      <div className="max-w-[34rem] min-w-48">
+    cell: ({ name, id, reason, failed_since, ...faults }) => (
+      <div className="max-w-[34rem] min-w-48 sm:min-w-80">
         <span className="font-semibold wrap-anywhere" title={id}>{name}</span>
         {(failed_since || reason) && (
           <span className="mt-1 block text-[13px] text-danger">
@@ -20,6 +21,7 @@ const columns: Column<AdminDatabase>[] = [
             {reason && <span className="font-mono text-[12px] wrap-anywhere">{reason}</span>}
           </span>
         )}
+        <Faults {...faults} />
       </div>
     ),
   },
@@ -32,6 +34,31 @@ const columns: Column<AdminDatabase>[] = [
   { name: "Created", isNumber: true, by: ({ created_at }) => created_at, cell: ({ created_at }) => <time title={moment(created_at)}>{ago(created_at)}</time> },
 ];
 
+type FaultsProps = Pick<AdminDatabase, "damaged_since" | "kept_backup" | "kept_problem" | "kept_problem_since" | "lost_at" | "restored_from">;
+
+/** What is wrong with a database although it may run, and which backup can be restored. */
+function Faults({ damaged_since, kept_backup, kept_problem, kept_problem_since, lost_at, restored_from }: FaultsProps) {
+  return (
+    <>
+      {damaged_since !== null && <Fault>Damaged, noticed on {moment(damaged_since)}. {kept_backup === null && "There is no good backup of it."}</Fault>}
+      {kept_backup !== null && <span className="mt-1 block text-[13px] text-muted">The last good backup is of {moment(kept_backup)}.</span>}
+      {kept_problem !== null && (
+        <Fault>
+          Since {moment(kept_problem_since!)}, its last good backup can't be looked after: <span className="font-mono text-[12px]">{kept_problem}</span>
+        </Fault>
+      )}
+      {lost_at !== null && <Fault>Lost its files on {moment(lost_at)}. {restored_from === null ? "It started empty." : `Restored from the backup of ${moment(restored_from)}.`}</Fault>}
+    </>
+  );
+}
+
+const Fault = ({ children }: { children: ReactNode }) => (
+  <span className="mt-1 flex items-baseline gap-1.5 text-[13px]">
+    <Icon name="warning" size={13} className="shrink-0 translate-y-0.5 text-warning" />
+    <span className="wrap-anywhere">{children}</span>
+  </span>
+);
+
 /** Every database: whose it is, whether it runs, and how much it is used. Nobody's points are here. */
 export function DatabasesPage() {
   const databases = useResource("databases", (signal) => get<{ total: number; databases: AdminDatabase[] }>("/admin/databases", signal), 10_000);
@@ -39,8 +66,8 @@ export function DatabasesPage() {
   const [wanted, setWanted] = useState("");
   const state = parameters.get("state") ?? "all";
   const all = databases.data?.databases;
-  const shown = useMemo(() => all?.filter((database) => (state === "all" || database.state === state) && has(wanted, database.name, database.owner, database.id)) ?? [], [all, state, wanted]);
-  const options = [["all", "All"], ...(Object.keys(states) as State[]).filter((name) => name === state || all?.some((database) => database.state === name)).map((name) => [name, states[name][0]] as const)] as const;
+  const shown = useMemo(() => all?.filter((database) => (state === "all" || (state === "faulty" ? isFaulty(database) : database.state === state)) && has(wanted, database.name, database.owner, database.id)) ?? [], [all, state, wanted]);
+  const options = [["all", "All"], ...(state === "faulty" || all?.some((database) => isFaulty(database)) ? [["faulty", "With a fault"] as const] : []), ...(Object.keys(states) as State[]).filter((name) => name === state || all?.some((database) => database.state === name)).map((name) => [name, states[name][0]] as const)] as const;
   return (
     <Page title="Databases" aside={<Search label="Name, owner or id" value={wanted} onChange={setWanted} />}>
       <Loaded resource={databases}>

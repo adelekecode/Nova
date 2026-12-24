@@ -86,6 +86,8 @@ encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
   a database is damaged, doesn't start, is stopped, or can't be backed up, the server looks at its last backup from
   before that. Every 3 days it stores that one again under another name, so that it doesn't get too old. This ends on the
   night on which the database is whole again, or when it is deleted.
+- **The admin site tells you.** Its first page names damaged and lost databases, last good backups that the server
+  couldn't look after, nights with failures, and when the last night ended more than 36 hours ago.
 
 The name says what a backup is worth:
 

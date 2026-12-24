@@ -1,5 +1,6 @@
 /** What the server tells the admin site. It has no points of anybody, and no names of metrics. */
 import type { Plan } from "../lib/api.ts";
+import { moment } from "../lib/format.ts";
 
 export type AdminSession = { admin: { login: string; avatar_url: string | null } | null; can_sign_in: boolean; website: string | null };
 export type State = "running" | "starting" | "stopped" | "restoring" | "failed";
@@ -12,10 +13,15 @@ export type Server = {
   place: "volume" | "machine" | "container" | "memory" | "unknown";
   disk: { total: number; free: number } | null;
   postgres_bytes: number;
-  backups: { hour: number; last: { at: number; done: number; failed: number } | null } | null;
+  backups: { hour: number; since: number | null; last: { at: number; done: number; failed: number } | null } | null;
   has_github: boolean;
   assistant: { asked: number; limit: number } | null;
   billing: { is_sandbox: boolean; has_discord: boolean } | null;
+};
+/** How many databases somebody has to look at, although they may run. Losses are those of the last week. */
+export type Faults = {
+  damaged: number; damaged_since: number | null; damaged_without_backup: number;
+  unkept: number; unkept_since: number | null; restored: number; emptied: number;
 };
 export type Overview = {
   now: number; from: number; to: number; width: number;
@@ -27,11 +33,14 @@ export type Overview = {
   disk_bytes: number;
   memory_bytes: number;
   server: Server;
+  faults: Faults;
   reports: Report[];
 };
 export type AdminDatabase = {
   id: string; name: string; owner: string; plan: Plan; created_at: number; state: State;
-  failed_since: number | null; reason: string | null; points: number; queries: number;
+  failed_since: number | null; reason: string | null;
+  damaged_since: number | null; kept_backup: number | null; kept_problem: string | null; kept_problem_since: number | null;
+  lost_at: number | null; restored_from: number | null; points: number; queries: number;
   disk_bytes: number | null; memory_bytes: number | null;
 };
 export type Person = {
@@ -45,10 +54,21 @@ export const RANGES = [["24h", "Day"], ["7d", "Week"], ["30d", "Month"]] as cons
 export type Range = (typeof RANGES)[number][0];
 export const DURING: Record<Range, string> = { "24h": "in the last day", "7d": "in the last week", "30d": "in the last month" };
 
+const FAULTY = "/databases?state=faulty";
 export type Concern = { level: "danger" | "warning"; title: string; text: string; to?: string };
 
+/** Longer than from one night to the next, also if one of them takes long. */
+const NIGHTS_STOPPED = 36 * 3_600_000;
+
+/** The server's first page counts losses for as long. */
+const LOSS_IS_NEWS = 7 * 24 * 3_600_000;
+
+/** Whether somebody has to look at a database, whatever state it is in. */
+export const isFaulty = ({ state, damaged_since, kept_problem, lost_at }: Pick<AdminDatabase, "state" | "damaged_since" | "kept_problem" | "lost_at">, now = Date.now()) =>
+  state === "failed" || damaged_since !== null || kept_problem !== null || (lost_at !== null && now - lost_at < LOSS_IS_NEWS);
+
 /** What somebody has to do something about, the worst first. */
-export function concernsOf({ databases, server, plans, now }: Pick<Overview, "databases" | "server" | "plans" | "now">): Concern[] {
+export function concernsOf({ databases, server, plans, faults, now }: Pick<Overview, "databases" | "server" | "plans" | "faults" | "now">): Concern[] {
   const concerns: Concern[] = [];
   const { place, backups, disk } = server, failed = databases.states.failed ?? 0, restoring = databases.states.restoring ?? 0;
   if (place === "container" || place === "memory")
@@ -58,6 +78,23 @@ export function concernsOf({ databases, server, plans, now }: Pick<Overview, "da
     });
   if (failed)
     concerns.push({ level: "danger", title: failed === 1 ? "A database isn't running" : `${failed} databases aren't running`, text: failed === 1 ? "The server keeps trying to start it. The reason is beside its name." : "The server keeps trying to start them. The reasons are beside their names.", to: "/databases?state=failed" });
+  if (faults.damaged)
+    concerns.push({
+      level: "danger", title: faults.damaged === 1 ? "A database is damaged" : `${faults.damaged} databases are damaged`, to: FAULTY,
+      text: `${faults.damaged === 1 ? "It runs, but points may be missing. That was" : "They run, but points may be missing. The first was"} noticed on ${moment(faults.damaged_since!)}. ${
+        !faults.damaged_without_backup ? "The last good backup is kept until it is whole again, so it can be restored." : faults.damaged === 1 ? "There is no good backup of it." : `There is no good backup of ${faults.damaged_without_backup} of them.`}`,
+    });
+  if (faults.unkept)
+    concerns.push({
+      level: "danger", title: faults.unkept === 1 ? "The last good backup of a database can get lost" : `The last good backups of ${faults.unkept} databases can get lost`, to: FAULTY,
+      text: `${faults.unkept === 1 ? "It couldn't be looked after since" : "They couldn't be looked after, the first since"} ${moment(faults.unkept_since!)}, and the storage deletes backups after 8 days. The reason is in the list of databases.`,
+    });
+  const lost = faults.restored + faults.emptied;
+  if (lost)
+    concerns.push({
+      level: "danger", title: lost === 1 ? "A database lost its files" : `${lost} databases lost their files`, to: FAULTY,
+      text: `In the last week. ${[faults.restored && `${faults.restored} restored from a backup`, faults.emptied && `${faults.emptied} started empty`].filter(Boolean).join(", ")}.`,
+    });
   if (backups?.last?.failed)
     concerns.push({ level: "danger", title: `${backups.last.failed === 1 ? "A database wasn't" : `${backups.last.failed} databases weren't`} backed up last night`, text: "The reports below say why.", to: "/server" });
   if (disk && disk.free / disk.total < 0.15)
@@ -68,8 +105,11 @@ export function concernsOf({ databases, server, plans, now }: Pick<Overview, "da
     concerns.push({ level: "warning", title: "Nothing is backed up", text: "This server holds the only copy of every database. The BACKUP_ settings turn on nightly backups.", to: "/server" });
   if (plans.past_due)
     concerns.push({ level: "warning", title: plans.past_due === 1 ? "A payment is late" : `${plans.past_due} payments are late`, text: "Pro goes on while Bachs tries again.", to: "/people?plan=pro" });
-  // With a night in between, none of them ran, although the server did.
-  if (backups && !backups.last && now - server.started_at > 26 * 3_600_000)
-    concerns.push({ level: "warning", title: "There was no backup last night", text: "The server has run for more than a day without finishing one.", to: "/server" });
+  const waitingSince = backups && (backups.last?.at ?? backups.since);
+  if (waitingSince && now - waitingSince > NIGHTS_STOPPED)
+    concerns.push({
+      level: "danger", title: backups.last ? "The nightly backups have stopped" : "There was no backup yet", to: "/server",
+      text: backups.last ? `The last night with backups ended on ${moment(waitingSince)}.` : `The server has the settings for them since ${moment(waitingSince)}.`,
+    });
   return concerns.sort((a, b) => Number(b.level === "danger") - Number(a.level === "danger"));
 }

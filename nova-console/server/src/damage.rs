@@ -40,6 +40,11 @@ pub async fn note(app: &App, damaged: &[Uuid], whole: &[Uuid]) -> anyhow::Result
     Ok(())
 }
 
+/// The backup that is kept for a database that is damaged or doesn't start, if there is one from before that.
+pub fn kept_backup(good_backup_at: Option<i64>, wrong_since: Option<i64>) -> Option<i64> {
+    good_backup_at.filter(|at| wrong_since.is_some_and(|since| *at < since))
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_in;

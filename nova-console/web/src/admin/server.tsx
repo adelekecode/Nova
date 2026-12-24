@@ -37,7 +37,7 @@ export function ServerPage() {
               </Card>
               <Card title="Backups" rows={backups ? [
                 ["Every night", `At ${String(backups.hour).padStart(2, "0")}:00 UTC, encrypted`, "good"],
-                ["The last ones", last ? `${ago(last.at)}: ${plural(last.done, "database")}${last.failed ? `, ${last.failed} failed` : ", none failed"}` : "None since the server started", last?.failed ? "danger" : undefined],
+                ["The last ones", last ? `${ago(last.at)}: ${plural(last.done, "database")}${last.failed ? `, ${last.failed} failed` : ", none failed"}` : "None yet", last?.failed ? "danger" : undefined],
               ] : [["Every night", "Off. This server has the only copy. Set BACKUP_URL and the other BACKUP_ settings", "warning"]]} />
               <Card title="This server" rows={[
                 ["Running since", <time title={ago(server.started_at)}>{moment(server.started_at)}</time>],

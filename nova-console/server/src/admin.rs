@@ -32,6 +32,7 @@ use crate::{
     auth::{self, Account, Returned},
     cache::PAYING,
     config::Admins,
+    damage,
     error::{ApiError, ApiResult},
     instances::{SYSTEM, State as Running},
     time::{self, DAY, HOUR, MINUTE},
@@ -46,6 +47,8 @@ const CODE_LASTS: Duration = Duration::from_secs(60);
 /// More rows than this are more than anybody reads. The answer says how many there are.
 const ROWS: i64 = 1000;
 const PAGE: usize = 50;
+/// For how many days the first page tells that a database lost its files. The list of databases goes on telling it.
+const LOSS_IS_NEWS: i32 = 7;
 
 #[derive(Serialize)]
 pub struct Admin {
@@ -318,6 +321,7 @@ pub async fn overview(
     let used = used.await.map_err(|error| error.message);
     let sizes = sizes(&app).await.unwrap_or_default();
     let sum = |sizes: &HashMap<Uuid, f64>| add_up(sizes.values());
+    let nights = nights(&client).await?;
     let config = &app.config;
     Ok(Json(json!({
         "now": to, "from": from, "to": to, "width": width,
@@ -337,8 +341,7 @@ pub async fn overview(
             "disk": disk(&app).await,
             "postgres_bytes": postgres_bytes,
             "backups": config.backups.as_ref().map(|backups| json!({
-                "hour": backups.hour,
-                "last": app.instances.reports.night(),
+                "hour": backups.hour, "since": nights.since, "last": nights.last,
             })),
             "has_github": config.github.is_some(),
             "assistant": config.claude.as_ref().map(|claude| json!({
@@ -348,8 +351,60 @@ pub async fn overview(
                 "is_sandbox": billing.is_sandbox, "has_discord": billing.discord.is_some(),
             })),
         },
+        "faults": faults(&client).await?,
         "reports": reports(&app).await?,
     })))
+}
+
+/// How many databases somebody has to look at although they may run. The list of databases says more about each.
+async fn faults(client: &tokio_postgres::Client) -> ApiResult<Value> {
+    let row = client
+        .query_one(
+            "SELECT count(damaged_since),
+                    (extract(epoch FROM min(damaged_since)) * 1000)::bigint,
+                    count(damaged_since) FILTER (WHERE good_backup_at IS NULL OR good_backup_at >= damaged_since),
+                    count(kept_problem),
+                    (extract(epoch FROM min(kept_problem_since)) * 1000)::bigint,
+                    count(lost_at) FILTER (WHERE lost_at > now() - $1::integer * interval '1 day' AND restored_from IS NOT NULL),
+                    count(lost_at) FILTER (WHERE lost_at > now() - $1::integer * interval '1 day' AND restored_from IS NULL)
+             FROM databases",
+            &[&LOSS_IS_NEWS],
+        )
+        .await?;
+    let (damaged, damaged_without_backup, unkept): (i64, i64, i64) =
+        (row.get(0), row.get(2), row.get(3));
+    let (damaged_since, unkept_since): (Option<i64>, Option<i64>) = (row.get(1), row.get(4));
+    let (restored, emptied): (i64, i64) = (row.get(5), row.get(6));
+    Ok(json!({
+        "damaged": damaged, "damaged_since": damaged_since, "damaged_without_backup": damaged_without_backup,
+        "unkept": unkept, "unkept_since": unkept_since,
+        "restored": restored, "emptied": emptied,
+    }))
+}
+
+struct Nights {
+    since: Option<i64>,
+    last: Option<Value>,
+}
+
+/// How the last night with backups ended, and since when there should be some.
+async fn nights(client: &tokio_postgres::Client) -> ApiResult<Nights> {
+    let row = client
+        .query_opt(
+            "SELECT (extract(epoch FROM waiting_since) * 1000)::bigint,
+                    (extract(epoch FROM ended_at) * 1000)::bigint, done, failed
+             FROM backup_night",
+            &[],
+        )
+        .await?;
+    Ok(Nights {
+        since: row.as_ref().map(|row| row.get(0)),
+        last: row.and_then(|row| {
+            let at: i64 = row.get::<_, Option<i64>>(1)?;
+            let (done, failed): (i32, i32) = (row.get(2), row.get(3));
+            Some(json!({ "at": at, "done": done, "failed": failed }))
+        }),
+    })
 }
 
 /// Rust's own sum of no numbers at all is -0, which people would see.
@@ -454,7 +509,12 @@ pub async fn databases(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<
     let rows = client
         .query(
             "SELECT databases.id, databases.name, login, user_id,
-                    (extract(epoch FROM databases.created_at) * 1000)::bigint
+                    (extract(epoch FROM databases.created_at) * 1000)::bigint,
+                    (extract(epoch FROM damaged_since) * 1000)::bigint,
+                    (extract(epoch FROM good_backup_at) * 1000)::bigint, kept_problem,
+                    (extract(epoch FROM kept_problem_since) * 1000)::bigint,
+                    (extract(epoch FROM lost_at) * 1000)::bigint,
+                    (extract(epoch FROM restored_from) * 1000)::bigint
              FROM databases JOIN users ON users.id = user_id ORDER BY databases.created_at DESC LIMIT $1",
             &[&ROWS],
         )
@@ -469,10 +529,13 @@ pub async fn databases(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<
             _ => None,
         };
         let reason = match &state {
-            Running::Failed { .. } | Running::Starting => app.instances.reason(id),
-            Running::Restoring(problem) => problem.clone(),
+            Running::Failed { .. } | Running::Starting | Running::Restoring(_) => {
+                app.instances.reason(id)
+            }
             Running::Running | Running::Stopped => None,
         };
+        let at = |column: usize| row.get::<_, Option<i64>>(column);
+        let damaged_since = at(5);
         json!({
             "id": id,
             "name": row.get::<_, String>(1),
@@ -482,6 +545,13 @@ pub async fn databases(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<
             "state": name_of(&app, id),
             "failed_since": failed_since,
             "reason": reason,
+            "damaged_since": damaged_since,
+            "kept_backup": damage::kept_backup(at(6), damaged_since.or(failed_since)),
+            "kept_problem": row.get::<_, Option<String>>(7),
+            "kept_problem_since": at(8),
+            "lost_at": at(9),
+            // Somebody can have put a backup there by hand, without any loss.
+            "restored_from": at(9).and_then(|_| at(10)),
             "points": points.get(&id).copied().unwrap_or(0.0),
             "queries": queries.get(&id).copied().unwrap_or(0.0),
             "disk_bytes": sizes.disk.get(&id),

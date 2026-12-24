@@ -26,7 +26,7 @@ use crate::{
     activity::Event,
     backup::{self, Backups, Stored, Trouble, blocking, remove, stamp},
     db,
-    instances::State,
+    instances::{Obstacle, State},
     time::{self, MINUTE},
 };
 
@@ -138,7 +138,7 @@ pub async fn find_lost(app: &App) -> anyhow::Result<Vec<Uuid>> {
         let folder = root.join(id.to_string());
         match fs::metadata(&folder) {
             Err(error) if error.kind() == io::ErrorKind::NotFound && age > YOUNG => {
-                app.instances.set_lost(id, None);
+                app.instances.set_lost(id);
                 lost.push(id);
             }
             Ok(_) if !is_known => {
@@ -193,7 +193,11 @@ async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore) 
             restore_or_empty(app, id, is_kept).await
         };
         let Err(problem) = result else { break };
-        app.instances.set_problem(id, problem.for_people());
+        let obstacle = Obstacle {
+            for_people: problem.for_people(),
+            reason: problem.to_string(),
+        };
+        app.instances.set_obstacle(id, obstacle);
         let pause = problem.pause(usual);
         warn!(database = %id, %problem, next_attempt_in = ?pause, "a database wasn't restored");
         tokio::time::sleep(pause).await;

@@ -77,7 +77,8 @@ const COLUMNS: &str =
      (extract(epoch FROM lost_at) * 1000)::bigint AS lost_at,
      (extract(epoch FROM restored_from) * 1000)::bigint AS restored_from, is_loss_seen,
      (extract(epoch FROM damaged_since) * 1000)::bigint AS damaged_since,
-     (extract(epoch FROM good_backup_at) * 1000)::bigint AS good_backup_at";
+     (extract(epoch FROM good_backup_at) * 1000)::bigint AS good_backup_at,
+     kept_problem IS NULL AS is_kept";
 
 async fn describe(app: &App, row: &Row) -> Database {
     let id: Uuid = row.get("id");
@@ -119,8 +120,9 @@ async fn describe(app: &App, row: &Row) -> Database {
         None
     };
     let wrong_since = damage.as_ref().map(|damage| damage.since).or(failed_since);
-    let good = row.get::<_, Option<i64>>("good_backup_at");
-    let kept_backup = good.filter(|at| wrong_since.is_some_and(|since| *at < since));
+    // Nobody is told that it is kept while that isn't sure.
+    let kept_backup =
+        damage::kept_backup(row.get("good_backup_at"), wrong_since).filter(|_| row.get("is_kept"));
     Database {
         id,
         name: row.get("name"),

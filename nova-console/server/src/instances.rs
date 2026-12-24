@@ -236,7 +236,7 @@ pub struct Instances {
     slots: Mutex<HashMap<Uuid, Slot>>,
     /// Databases without their files, and what is in the way of a backup. None of them starts, because what is written
     /// into an empty one would be in the way of its backup.
-    lost: Mutex<HashMap<Uuid, Option<String>>>,
+    lost: Mutex<HashMap<Uuid, Option<Obstacle>>>,
     /// Held while a database starts or stops, so that only one thing happens to it at a time.
     changes: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     ended: mpsc::UnboundedSender<Ended>,
@@ -245,6 +245,14 @@ pub struct Instances {
     pub reports: Arc<Reports>,
     /// Which plan the owner of a database has. Set once, when everything else is ready.
     plans: std::sync::OnceLock<Box<dyn Fn(Uuid) -> Plan + Send + Sync>>,
+}
+
+/// What is in the way of a backup that a lost database waits for.
+pub struct Obstacle {
+    /// For the owner of the database.
+    pub for_people: &'static str,
+    /// For those who run the console. It names settings, but never their values.
+    pub reason: String,
 }
 
 impl Instances {
@@ -302,8 +310,9 @@ impl Instances {
     }
 
     pub fn state(&self, id: Uuid) -> State {
-        if let Some(problem) = lock(&self.lost).get(&id) {
-            return State::Restoring(problem.clone());
+        if let Some(obstacle) = lock(&self.lost).get(&id) {
+            let problem = obstacle.as_ref().map(|obstacle| obstacle.for_people);
+            return State::Restoring(problem.map(str::to_owned));
         }
         self.slots()
             .get(&id)
@@ -312,6 +321,9 @@ impl Instances {
 
     /// Why a database doesn't run, with paths and everything else that only helps those who run the console.
     pub fn reason(&self, id: Uuid) -> Option<String> {
+        if let Some(obstacle) = lock(&self.lost).get(&id) {
+            return Some(obstacle.as_ref()?.reason.clone());
+        }
         let slots = self.slots();
         Some(slots.get(&id)?.trouble.as_ref()?.reason.clone())
     }
@@ -354,14 +366,14 @@ impl Instances {
     }
 
     /// Keeps a database from starting until it is settled where its data comes from.
-    pub fn set_lost(&self, id: Uuid, problem: Option<String>) {
-        lock(&self.lost).insert(id, problem);
+    pub fn set_lost(&self, id: Uuid) {
+        lock(&self.lost).insert(id, None);
     }
 
     /// Says what is in the way of a backup, unless the wait is over.
-    pub fn set_problem(&self, id: Uuid, problem: &str) {
+    pub fn set_obstacle(&self, id: Uuid, obstacle: Obstacle) {
         if let Some(found) = lock(&self.lost).get_mut(&id) {
-            *found = Some(problem.to_owned());
+            *found = Some(obstacle);
         }
     }
 

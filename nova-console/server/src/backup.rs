@@ -119,11 +119,17 @@ pub async fn keep(app: Arc<App>) {
     let Some(backups) = &app.config.backups else {
         return;
     };
+    if let Err(error) = expect_nights(&app).await {
+        warn!(
+            error = format!("{error:#}"),
+            "it wasn't noted since when there should be backups"
+        );
+    }
     loop {
         let wait = until(backups.hour, time::now(), day());
         tokio::time::sleep(Duration::from_millis(wait.unsigned_abs())).await;
         let databases = app.cache.databases();
-        let (mut done, mut failed) = (0, 0);
+        let (mut done, mut failed) = (0_i32, 0_i32);
         for database in databases.into_iter().filter(|id| *id != SYSTEM) {
             let mut made = None;
             match back_up(&app, backups, database).await {
@@ -154,20 +160,24 @@ pub async fn keep(app: Arc<App>) {
                 // Also if there is none from tonight at all: the older ones get older all the same.
                 _ => keep_last_good(&app.http, backups, database).await,
             };
-            let good = good.unwrap_or_else(|error| {
+            let good = good.map_err(|error| {
                 let error = format!("{error:#}");
                 warn!(%database, error, "the last good backup can't be looked after, and is tried again next night");
                 let what = "Its last good backup couldn't be looked after";
                 app.instances.reports.add(database, what, &error);
-                // Nobody is told that it is kept while that isn't sure.
-                None
+                error
             });
             if let Err(error) = note_good(&app, database, good).await {
                 warn!(%database, error = format!("{error:#}"), "the time of the last good backup wasn't noted");
             }
         }
         info!(done, failed, "the backups of tonight are finished");
-        app.instances.reports.finish_night(done, failed);
+        if let Err(error) = note_night(&app, done, failed).await {
+            warn!(
+                error = format!("{error:#}"),
+                "the end of the night wasn't noted"
+            );
+        }
     }
 }
 
@@ -222,11 +232,43 @@ fn last_good(all: &[Stored]) -> Option<&Stored> {
         .max_by_key(|stored| (stored.at, stored.stored_at))
 }
 
-async fn note_good(app: &App, database: Uuid, good: Option<i64>) -> anyhow::Result<()> {
+/// Remembers when the last good backup was made, or why nobody knows whether it is still there.
+async fn note_good(
+    app: &App,
+    database: Uuid,
+    good: Result<Option<i64>, String>,
+) -> anyhow::Result<()> {
     let client = app.postgres.get().await?;
-    let query =
-        "UPDATE databases SET good_backup_at = to_timestamp($2::bigint / 1000.0) WHERE id = $1";
-    client.execute(query, &[&database, &good]).await?;
+    match good {
+        Ok(good) => {
+            let query = "UPDATE databases SET good_backup_at = to_timestamp($2::bigint / 1000.0),
+                                kept_problem = NULL, kept_problem_since = NULL
+                         WHERE id = $1";
+            client.execute(query, &[&database, &good]).await?;
+        }
+        Err(problem) => {
+            let query = "UPDATE databases SET kept_problem = $2,
+                                kept_problem_since = coalesce(kept_problem_since, now())
+                         WHERE id = $1";
+            client.execute(query, &[&database, &problem]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Remembers from when on there should be backups, unless that is known already.
+async fn expect_nights(app: &App) -> anyhow::Result<()> {
+    let client = app.postgres.get().await?;
+    let query = "INSERT INTO backup_night DEFAULT VALUES ON CONFLICT DO NOTHING";
+    client.execute(query, &[]).await?;
+    Ok(())
+}
+
+async fn note_night(app: &App, done: i32, failed: i32) -> anyhow::Result<()> {
+    let client = app.postgres.get().await?;
+    let query = "INSERT INTO backup_night (ended_at, done, failed) VALUES (now(), $1, $2)
+                 ON CONFLICT (is_only) DO UPDATE SET ended_at = now(), done = $1, failed = $2";
+    client.execute(query, &[&done, &failed]).await?;
     Ok(())
 }
 

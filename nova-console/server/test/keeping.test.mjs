@@ -32,7 +32,7 @@ let github, storage, postgres, server, log = "";
 async function startConsole(hasNights) {
   log = "";
   const far = (new Date().getUTCHours() + 12) % 24;
-  const settings = { ...withBackups, ...(hasNights ? { TEST_DAY_MS: `${DAY}` } : { BACKUP_HOUR: `${far}` }) };
+  const settings = { ...withBackups, ADMIN_GITHUB_IDS: "1", ADMIN_URL: "http://localhost:4445", ...(hasNights ? { TEST_DAY_MS: `${DAY}` } : { BACKUP_HOUR: `${far}` }) };
   server = await startServer({
     port: 4447, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4448, settings, log: (text) => (log += text.replace(/\x1b\[\d*m/g, "")),
   }).catch((error) => assert.fail(`${error.message}\n${log}`));
@@ -69,6 +69,14 @@ async function viaKey(path, { key }, body) {
   });
   return { status: answer.status, body: await answer.json() };
 }
+/** What the admin site shows. Its own way of signing in is tested in admin.test.mjs. */
+async function admin(path) {
+  sql("INSERT INTO admin_sessions (token_hash, github_id, login, expires_at) VALUES (sha256('look'), 1, 'ada', now() + interval '1 hour') ON CONFLICT DO NOTHING");
+  const answer = await fetch(`${origin}/api/admin/${path}`, { headers: { cookie: "nova_admin_session=look" } });
+  assert.equal(answer.status, 200);
+  return answer.json();
+}
+const inAdmin = async ({ id }) => (await admin("databases")).databases.find((database) => database.id === id);
 const about = async (database) => (await ask("GET", `/databases/${database.id}`, database)).body;
 const inState = (database, state) => until(`${database.name} ${state}`, async () => {
   const found = await about(database);
@@ -181,6 +189,42 @@ test("their owners are told since when, and which backup is kept", async () => {
   assert.equal(failed.damage, null);
   assert.equal(failed.kept_backup, timeOf(lastGood.get(broken)));
   assert.deepEqual([(await about(healthy)).damage, (await about(healthy)).kept_backup], [null, null]);
+});
+
+test("the admin site tells of the same databases, and of backups that can't be looked after, also after a restart", async () => {
+  const { faults, server: { backups } } = await admin("overview?range=24h");
+  assert.deepEqual([faults.damaged, faults.damaged_without_backup, faults.unkept], [1, 0, 0]);
+  assert.equal(faults.damaged_since, (await about(damaged)).damage.since);
+  assert.ok(Date.now() - backups.last.at < 60_000);
+  const good = timeOf(lastGood.get(damaged));
+  const { damaged_since, kept_backup, kept_problem } = await inAdmin(damaged);
+  assert.deepEqual([damaged_since, kept_backup, kept_problem], [faults.damaged_since, good, null]);
+  assert.equal((await inAdmin(broken)).kept_backup, timeOf(lastGood.get(broken)));
+  const { damaged_since: none, kept_backup: neither } = await inAdmin(healthy);
+  assert.deepEqual([none, neither], [null, null]);
+
+  storage.mode = "refusing";
+  await until("a night without the storage", async () => (await inAdmin(damaged)).kept_problem);
+  await until("the end of that night", async () => (await admin("overview?range=24h")).server.backups.last.failed > 0);
+  await stopConsole();
+  storage.mode = "normal";
+  await startConsole(false);
+  await inState(damaged, "running");
+  const later = await admin("overview?range=24h");
+  assert.ok(later.faults.unkept > 0 && later.faults.unkept_since > damagedAt);
+  assert.ok(later.server.backups.last.failed > 0);
+  const found = await inAdmin(damaged);
+  assert.match(found.kept_problem, /403 Forbidden SignatureDoesNotMatch/);
+  // The admin learns which one it was. Its owner isn't told that it is there while that isn't sure.
+  assert.equal(found.kept_backup, good);
+  assert.equal((await about(damaged)).kept_backup, null);
+  const everything = JSON.stringify([later, await admin("databases")]);
+  for (const secret of [SECRET, withBackups.BACKUP_KEY, withBackups.BACKUP_ACCESS_KEY_ID]) assert.ok(!everything.includes(secret));
+
+  await stopConsole();
+  await startConsole(true);
+  await until("a night with the storage", async () => (await inAdmin(damaged)).kept_problem === null);
+  assert.equal((await about(damaged)).kept_backup, good);
 });
 
 test("restoring the last good backup brings everything back", async () => {
