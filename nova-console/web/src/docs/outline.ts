@@ -39,7 +39,7 @@ export const OUTLINE = [
     ["passwords", "Passwords", "Let other machines connect"],
     ["retention", "How long points are kept", "Limits for everything, or for some series"],
     ["rollups", "Rollups", "Keep a value per hour when the points are gone"],
-    ["operate", "Watch and repair", "Health, metrics, a full disk, and damaged files"],
+    ["operate", "Watch and repair", "Health, upgrades, a full disk, damaged files, and who did what"],
     ["commands", "All commands", "The complete language, and nova-cli"],
     ["redis", "Redis clients", "Use Nova with a client that you know already"],
     ["python", "Python package", "Batches, retries, and queries"],

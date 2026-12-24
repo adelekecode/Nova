@@ -62,13 +62,15 @@ EXPIRY_MARGIN_MS = 60_000
 # Points this much older than the limit must be gone.
 EXPIRED_MARGIN_MS = 5_000
 # What may grow, and by how much per hour by default, before the growth counts as a leak. Each can be set with an option.
-# They are small on purpose: a leak of 1 MiB per hour must not hide in a run of 5 hours. They are first guesses, until a
-# full run shows how much the measures vary.
+# They come from the first run of 5 hours on a GitHub runner, with restarts every hour: memory varied between 23 and
+# 29 MiB at +1.4 ± 0.8 MiB per hour, open files by one, the disk between 15 and 19 MiB at +0.2 ± 0.3 MiB per hour, and
+# the files by ±2.5 per hour. Twice that leaves room for a busy runner, and a leak of 2 MiB per hour, 10 MiB in 5 hours,
+# still fails.
 LIMITS = {
-    "resident_mib": 1.0,
+    "resident_mib": 2.0,
     "open_files": 1.0,
-    "disk_mib": 8.0,
-    "file_count": 4.0,
+    "disk_mib": 4.0,
+    "file_count": 8.0,
     "series": 50.0,
 }
 COLUMNS = [
@@ -664,11 +666,11 @@ def self_check():
     settle, restart_settle = 4200, 1200
     cases = [
         ("flat with noise", made_up(5, 200, restart_at=2.5), "pass"),
-        ("a leak of 3 MiB per hour with the same noise", made_up(5, 200, 3, restart_at=2.5), "fail"),
+        ("a leak of 4 MiB per hour with the same noise", made_up(5, 200, 4, restart_at=2.5), "fail"),
         ("a rise until the first expiry, then flat", made_up(5, 200, rise_until=1.1, restart_at=2.5), "pass"),
         ("too few samples", made_up(0.1, 200), "not judged"),
         ("flat with noise, no restart", made_up(5, 200, seed=2), "pass"),
-        ("a leak of 2 MiB per hour, no restart", made_up(5, 200, 2, seed=3), "fail"),
+        ("a leak of 3 MiB per hour, no restart", made_up(5, 200, 3, seed=3), "fail"),
     ]
     right = True
     for name, samples, expected in cases:

@@ -16,6 +16,7 @@ mod databases;
 mod db;
 mod demo;
 mod design;
+mod ending;
 mod error;
 mod gateway;
 mod instances;
@@ -26,6 +27,7 @@ mod news;
 mod overview;
 mod sample;
 mod secret;
+mod storage;
 mod time;
 mod together;
 mod usage;
@@ -132,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
     if app.config.claude.is_none() {
         info!("there is no assistant: ANTHROPIC_API_KEY is not set");
     }
+    storage::tell(app.instances.root(), app.config.backups.is_some());
     tokio::spawn(start_databases(Arc::clone(&app)));
     tokio::spawn(cache::keep(Arc::clone(&app)));
     tokio::spawn(backup::keep(Arc::clone(&app)));
@@ -250,6 +253,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/billing", get(billing::show))
         .route("/billing/checkout", post(billing::checkout))
         .route("/billing/portal", post(billing::portal))
+        .route("/billing/ending", get(ending::show))
         .route(
             "/databases/{id}/keys",
             get(databases::keys).post(databases::create_key),

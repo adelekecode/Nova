@@ -809,7 +809,7 @@ impl<'a> Session<'a> {
         head: &Parts,
         body: &mut RequestBody,
         max_bytes: usize,
-    ) -> Result<(String, Received<'a>), Failure> {
+    ) -> Result<(String, Received), Failure> {
         let encoding = head.headers.get(header::CONTENT_ENCODING);
         if encoding.is_some_and(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
             let message = "compressed requests are not supported";
@@ -847,10 +847,9 @@ impl<'a> Session<'a> {
         let bytes = memory_for(&text, is_json);
         let memory = &self.http.memory.points;
         let pressure = &self.services.monitor.pressure;
-        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure);
+        let reserved = &self.services.monitor.metrics.http_body_bytes;
+        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure, reserved);
         let memory = memory.await?;
-        let metrics = &self.services.monitor.metrics;
-        let _counted = metrics.http_body_bytes.enter_many(bytes as u64);
         // This goes on if the client leaves, and then still needs the memory.
         let parse = move || (parse(&text), memory);
         let (points, _memory) = if bytes <= MAX_BYTES_AT_ONCE {
@@ -1194,7 +1193,7 @@ mod tests {
     async fn full_requests_wait_while_memory_is_short() {
         const SENDERS: usize = 8;
         let server = Server::start().await;
-        server.monitor.pressure.set_level(2);
+        server.monitor.pressure.fix_level(2);
         let started = Instant::now();
         let mut streams = Vec::new();
         for sender in 0..SENDERS {
@@ -1226,7 +1225,7 @@ mod tests {
         let mut limits = ServerLimits::default();
         limits.query.timeout = Duration::from_millis(300);
         let server = Server::start_with(limits).await;
-        server.monitor.pressure.set_level(2);
+        server.monitor.pressure.fix_level(2);
         // More than there is now, so nothing else has room until this is too slow.
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
         let mut slow = TcpStream::connect(server.address).await.unwrap();

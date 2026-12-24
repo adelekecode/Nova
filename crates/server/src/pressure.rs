@@ -45,6 +45,9 @@ pub struct Pressure {
     level: AtomicU8,
     /// Wakes requests that wait for memory, which can be more now.
     changed: Notify,
+    /// Whether a test chose the level, so that the one of the machine doesn't replace it.
+    #[cfg(test)]
+    is_fixed: std::sync::atomic::AtomicBool,
 }
 
 impl Pressure {
@@ -55,6 +58,10 @@ impl Pressure {
 
     /// Changes the level, and returns the one before.
     pub fn set_level(&self, level: u8) -> u8 {
+        #[cfg(test)]
+        if self.is_fixed.load(Relaxed) {
+            return self.level();
+        }
         let before = self.level.swap(level, Relaxed);
         if level != before {
             self.changed.notify_waiters();
@@ -62,12 +69,31 @@ impl Pressure {
         before
     }
 
+    /// Changes the level for good, also on a server that watches the memory of the machine.
+    #[cfg(test)]
+    pub fn fix_level(&self, level: u8) {
+        self.set_level(level);
+        self.is_fixed.store(true, Relaxed);
+        // The watcher could have read its own in between.
+        if self.level.swap(level, Relaxed) != level {
+            self.changed.notify_waiters();
+        }
+    }
+
     /// Waits until the level changes, also if that happens before somebody waits for what this returns.
+    #[cfg_attr(
+        not(feature = "http"),
+        expect(dead_code, reason = "only requests over HTTP share memory")
+    )]
     pub fn changed(&self) -> Notified<'_> {
         self.changed.notified()
     }
 
     /// How much of some memory that clients share they can use now: half at level 1, and a quarter from level 2 on.
+    #[cfg_attr(
+        not(feature = "http"),
+        expect(dead_code, reason = "only requests over HTTP share memory")
+    )]
     pub fn shared_bytes(&self, bytes: usize) -> usize {
         bytes >> shared_steps(self.level())
     }

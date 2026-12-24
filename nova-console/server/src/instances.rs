@@ -20,7 +20,7 @@ use anyhow::{Context, bail};
 use futures_util::future::join_all;
 use nova_client::{Client, Options};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take},
     net::TcpStream,
     process::{Child, Command},
     sync::{mpsc, oneshot},
@@ -437,35 +437,12 @@ impl Instance {
             return Err(nova_client::Error::Lost(Arc::new(error)));
         }
         let exchange = async {
-            let mut stream = TcpStream::connect(&self.address).await?;
-            let request = format!("AUTH {}\n{command}\n", self.password);
-            stream.write_all(request.as_bytes()).await?;
-            let mut answers = BufReader::new(stream.take(MAX_ANSWER_BYTES)).lines();
-            answers.next_line().await?;
-            answers
-                .next_line()
-                .await?
-                .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+            let stream = TcpStream::connect(&self.address).await.map_err(lost)?;
+            exchange(stream, &self.password, command).await
         };
-        let answer = timeout(Duration::from_secs(15), exchange).await;
-        let answer: String = match answer {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(error)) => {
-                let error: io::Error = error;
-                return Err(nova_client::Error::Lost(Arc::new(error)));
-            }
-            Err(_) => return Err(nova_client::Error::Timeout),
-        };
-        match answer.strip_prefix("ERR ") {
-            Some(error) => {
-                let (code, message) = error.split_once(' ').unwrap_or((error, ""));
-                Err(nova_client::Error::Refused {
-                    code: code.to_owned(),
-                    message: message.to_owned(),
-                })
-            }
-            None => Ok(answer),
-        }
+        timeout(Duration::from_secs(15), exchange)
+            .await
+            .unwrap_or(Err(nova_client::Error::Timeout))
     }
 
     /// The size of all files, measured at most every two seconds.
@@ -494,6 +471,66 @@ impl Instance {
         self.answer_us.fetch_add(took_us, Ordering::Relaxed);
         self.slowest_us.fetch_max(took_us, Ordering::Relaxed);
     }
+}
+
+fn lost(error: io::Error) -> nova_client::Error {
+    nova_client::Error::Lost(Arc::new(error))
+}
+
+/// Logs in, sends one line, and returns the answer to it.
+async fn exchange(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    password: &str,
+    command: &str,
+) -> Result<String, nova_client::Error> {
+    let request = format!("AUTH {password}\n{command}\n");
+    // A server without a place for this connection closes it at once, so sending can fail. What it said is still there.
+    let sent = stream.write_all(request.as_bytes()).await;
+    let mut answers = BufReader::new(stream.take(MAX_ANSWER_BYTES));
+    let mut login = match (next_answer(&mut answers).await, sent) {
+        (Ok(login), _) => login,
+        (Err(_), Err(error)) => return Err(lost(error)),
+        (Err(error), Ok(())) => return Err(error),
+    };
+    nova_protocol::read_first_line(&mut login);
+    if login != "OK" {
+        // Nothing is wrong with the command, so whoever sent it isn't told this as the answer to it.
+        warn!(answer = login, "a database refused the console");
+        return Err(lost(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            login,
+        )));
+    }
+    let answer = next_answer(&mut answers).await?;
+    match answer.strip_prefix("ERR ") {
+        Some(error) => {
+            let (code, message) = error.split_once(' ').unwrap_or((error, ""));
+            Err(nova_client::Error::Refused {
+                code: code.to_owned(),
+                message: message.to_owned(),
+            })
+        }
+        None => Ok(answer),
+    }
+}
+
+/// Reads one line. One without its end isn't an answer: the rest of it could change what it says.
+async fn next_answer<R: AsyncRead + Unpin>(
+    answers: &mut BufReader<Take<R>>,
+) -> Result<String, nova_client::Error> {
+    let mut line = Vec::new();
+    answers.read_until(b'\n', &mut line).await.map_err(lost)?;
+    if line.pop_if(|last| *last == b'\n').is_none() {
+        if answers.get_ref().limit() == 0 {
+            return Err(nova_client::Error::Refused {
+                code: "RESULT_LIMIT".to_owned(),
+                message: "the answer is too long. Ask for less, for example with LIMIT".to_owned(),
+            });
+        }
+        return Err(lost(io::ErrorKind::UnexpectedEof.into()));
+    }
+    line.pop_if(|last| *last == b'\r');
+    String::from_utf8(line).map_err(|error| lost(io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 
 /// Files can disappear while they are counted, because Nova merges them. Those count as nothing.
@@ -605,4 +642,69 @@ async fn write_private(path: &Path, text: &str) -> io::Result<()> {
 /// A panic elsewhere can't leave these values half changed.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_client::Error;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{MAX_ANSWER_BYTES, exchange};
+
+    /// Asks a server that sends this and then closes the connection.
+    async fn ask(answers: &str) -> Result<String, Error> {
+        let (console, mut server) = tokio::io::duplex(1024);
+        let answers = answers.to_owned();
+        let served = tokio::spawn(async move {
+            server.write_all(answers.as_bytes()).await.ok();
+            let mut asked = String::new();
+            server.shutdown().await.ok();
+            server.read_to_string(&mut asked).await.ok();
+            asked
+        });
+        let answer = exchange(console, "secret", "LIST METRICS").await;
+        assert_eq!(served.await.unwrap(), "AUTH secret\nLIST METRICS\n");
+        answer
+    }
+
+    #[tokio::test]
+    async fn the_answer_is_that_of_the_command() {
+        assert_eq!(ask("OK\nNAMES 1 cpu\n").await.unwrap(), "NAMES 1 cpu");
+        assert_eq!(ask("OK\r\nPONG\r\n").await.unwrap(), "PONG");
+        let refused = ask("OK\nERR SCAN_LIMIT too much\n").await.unwrap_err();
+        let Error::Refused { code, message } = refused else {
+            panic!("{refused}");
+        };
+        assert_eq!((&*code, &*message), ("SCAN_LIMIT", "too much"));
+    }
+
+    /// Otherwise a full server looks like one that is gone, and a wrong password like a mistake in the command.
+    #[tokio::test]
+    async fn a_refused_login_is_no_answer_to_the_command() {
+        for (answers, reason) in [
+            (nova_protocol::NO_PLACE, "TOO_MANY_CONNECTIONS"),
+            ("ERR WRONGPASS no\nERR NOAUTH log in\n", "WRONGPASS"),
+            ("ERR WRONGPASS no\n", "WRONGPASS"),
+            // Something else than Nova.
+            ("HTTP/1.1 400 Bad Request\nOK\n", "HTTP/1.1"),
+        ] {
+            let error = ask(answers).await.unwrap_err();
+            assert!(matches!(error, Error::Lost(_)), "{error:?}");
+            assert!(format!("{error:?}").contains(reason), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_part_of_an_answer_is_none() {
+        for answers in ["", "OK", "OK\n", "OK\nNAMES 2 cpu"] {
+            let error = ask(answers).await.unwrap_err();
+            assert!(matches!(error, Error::Lost(_)), "{answers}: {error:?}");
+        }
+        let long = format!("OK\n{}\n", "x".repeat(MAX_ANSWER_BYTES as usize));
+        let error = ask(&long).await.unwrap_err();
+        let Error::Refused { code, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(code, "RESULT_LIMIT");
+    }
 }

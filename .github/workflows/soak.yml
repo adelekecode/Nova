@@ -36,7 +36,8 @@ jobs:
 
   # The same checks for half an hour on a disk that takes 20 MB and 200 writes per second, as a cheap disk in the cloud:
   # merges and expiry compete with writes for it, and restarts read back every series. The limit applies to the
-  # program and Nova, through a control group.
+  # program and Nova, through a control group. Half an hour is too short to tell a slow leak from warming up, so its
+  # limits of growth only catch a fast one; the run of five hours judges the slow ones.
   slow-soak:
     name: Soak for half an hour on a slow disk
     runs-on: ubuntu-24.04
@@ -51,7 +52,8 @@ jobs:
           sudo systemd-run --quiet --scope "--uid=$(id -u)" \
             -p "IOWriteBandwidthMax=$disk 20M" -p "IOWriteIOPSMax=$disk 200" \
             python3 scripts/soak.py target/release/nova-server --minutes 30 --retention 5m --expiry-delay-ms 5000 \
-            --settle-minutes 8 --restart-settle-minutes 3 --sample-seconds 20 --work "$disk/work"
+            --settle-minutes 8 --restart-settle-minutes 3 --sample-seconds 20 --work "$disk/work" \
+            --limit-resident-mib 60 --limit-open-files 20 --limit-disk-mib 40 --limit-file-count 200 --limit-series 2000
       - name: Keep the log and the samples
         if: always()
         uses: actions/upload-artifact@v4

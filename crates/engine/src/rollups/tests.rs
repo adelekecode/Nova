@@ -950,6 +950,33 @@ fn a_restart_goes_on_where_the_rollup_was() {
     assert_eq!(engine.metrics().rollup_points.get(), 0);
 }
 
+/// The newest points of a database in use are in memory again after a restart, and nothing says yet when the segments
+/// were closed. The values that were stored before are there all the same, from the first read on.
+#[test]
+fn a_restart_hides_no_stored_values_while_new_points_are_in_memory() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write(&engine, "cpu", (0..8).map(|point| START + point * MINUTE));
+    settle(&setup, &engine);
+    let before = minutes(&engine, "");
+    assert_eq!(before.len(), 7);
+    // Another round, so that the manifest knows how far the rollup is.
+    write(&engine, "cpu", [START + 20 * MINUTE]);
+    settle(&setup, &engine);
+    assert_eq!(minutes(&engine, "")[..7], before);
+    write(&engine, "cpu", [START + 30 * MINUTE]);
+    drop(engine);
+
+    let engine = setup.open(directory.path());
+    assert_eq!(minutes(&engine, "")[..7], before);
+    let signals = &engine.shared.rollup_signals;
+    signals.request();
+    wait_until("the rollups", || signals.is_idle());
+    assert_eq!(minutes(&engine, "")[..7], before);
+}
+
 #[test]
 fn a_restored_backup_goes_on_with_its_rollups() {
     let (directory, backups, restored) =

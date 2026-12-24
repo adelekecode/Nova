@@ -607,6 +607,18 @@ they lack, as those of the server did. A replica that gets its copy from such a 
 of Nova refuse such a backup as one of a newer version.
 
 If a backup was damaged later, it isn't restored, and nothing is written. The message names the files. Try another one.
+If it is the only one, `nova-server restore --allow-damage` restores what is left:
+
+- A segment with damaged blocks is copied as it is. Run `nova-server repair` before you start the server: it says
+  which series and times are affected, and leaves them out.
+- A segment that can't be opened is left out. Nothing says which series it had, so queries of every series say that
+  they may lack points.
+- If `RULES` or `DESCRIPTIONS` is damaged, add `--without RULES` or `--without DESCRIPTIONS` to restore without the
+  limits in it, and without the rollups if it is `RULES`. No point is left out then because it has expired. Set the
+  limits again before the server deletes points by the default limit.
+- If `DELETIONS` is damaged, the backup is still refused, since deleted points would be visible again.
+
+It exits with 3.
 
 ### Other ways to copy a database
 

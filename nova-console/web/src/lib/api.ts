@@ -145,6 +145,11 @@ export type Billing = {
   limits?: { free: Limits; pro: Limits };
 };
 
+/** What a database would lose when Pro ends, as far as it could be counted. */
+export type Lost = { state: "counted"; series: number; points: number; is_complete: boolean } | { state: "stopped" | "failed" };
+/** `at` is the end of what was paid for, and points from before `before` are removed then. */
+export type Ending = { ending: { at: number | null; before: number; databases: { id: string; name: string; lost: Lost }[] } | null };
+
 export type Stats = {
   points: number;
   series: number;

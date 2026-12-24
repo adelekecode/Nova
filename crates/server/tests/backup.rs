@@ -256,6 +256,53 @@ fn damage_in_the_database_is_told_apart_from_a_broken_backup() {
     assert_eq!(code, Some(2), "{output}");
 }
 
+/// The rest of a backup that was damaged later, on purpose: a damaged file with limits has to be named, and the command
+/// says what it did and exits with 3.
+#[test]
+fn allow_damage_restores_what_is_left() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    client.send("WRITE cpu 1 2");
+    assert_eq!(client.send("RETENTION SET cpu 9000d"), "OK");
+    assert!(client.send("BACKUP START a").starts_with("BACKUP a 1 "));
+    server.kill();
+    let backup = places.backups().join("a");
+    let segment = damage_first_block(&backup.join("segments"));
+    let rules = backup.join("RULES");
+    let mut bytes = fs::read(&rules).unwrap();
+    bytes[20] ^= 1;
+    fs::write(&rules, bytes).unwrap();
+    let restored = places.0.path().join("new");
+
+    let (code, output) = restore(&backup, &restored, &["--without", "RULES"]);
+    assert_eq!(code, Some(2), "{output}");
+    let (code, output) = restore(&backup, &restored, &[]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("--allow-damage"), "{output}");
+    let (code, output) = restore(&backup, &restored, &["--allow-damage"]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("--without RULES"), "{output}");
+    assert!(!restored.exists());
+
+    let (code, output) = restore(
+        &backup,
+        &restored,
+        &["--allow-damage", "--without", "RULES"],
+    );
+    assert_eq!(code, Some(3), "{output}");
+    let name = segment.file_name().unwrap().to_str().unwrap();
+    assert!(
+        output.contains("were damaged since the backup was made"),
+        "{output}"
+    );
+    assert!(output.contains(name), "{output}");
+    assert!(output.contains("RULES was missing or damaged"), "{output}");
+    let (code, output) = run(&["repair", "--data-dir", restored.to_str().unwrap()]);
+    assert_eq!(code, Some(2), "{output}");
+    let (_server, mut client) = places.serve(&restored);
+    assert_eq!(client.send("RETENTION"), "RETENTION forever 0");
+}
+
 /// A segment that can't be read isn't in a backup, and the script that deletes old ones must stop at it. So the backup
 /// says how many it lacks, also once the server has restarted.
 #[test]

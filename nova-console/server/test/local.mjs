@@ -15,7 +15,7 @@ import { fakeGithub } from "./fake-github.mjs";
 
 const server = fileURLToPath(new URL("..", import.meta.url));
 
-function postgresPrograms() {
+export function postgresPrograms() {
   // Debian doesn't put them where shells look.
   const places = [...process.env.PATH.split(":"), ...globSync("/usr/lib/postgresql/*/bin").sort().reverse()];
   const found = places.find((place) => existsSync(join(place, "initdb")));

@@ -17,7 +17,8 @@ use std::{
 use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use nova_engine::{
-    Durability, Engine, EngineOptions, LimitFile, RepairOptions, UnclearStart, UnknownRecords,
+    AllowDamage, Durability, Engine, EngineOptions, LimitFile, RepairOptions, UnclearStart,
+    UnknownRecords,
 };
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Hub, Monitor, OFF, PASSWORD_VARIABLE,
@@ -139,6 +140,22 @@ enum Command {
         /// unless their limits are changed before.
         #[arg(long)]
         keep_expired: bool,
+        /// Restore what is left of a backup that was damaged since it was made, which is otherwise refused.
+        ///
+        /// Damaged segments are copied as they are for `repair`, and those that can't be opened are left out. A backup
+        /// whose DELETIONS is damaged is still refused, since deleted points would be visible again.
+        #[arg(long)]
+        allow_damage: bool,
+        /// Also restore without these files if they are missing or damaged. The limits in them are lost, and no
+        /// point is left out because it has expired.
+        #[arg(
+            long,
+            value_name = "FILE",
+            value_enum,
+            value_delimiter = ',',
+            requires = "allow_damage"
+        )]
+        without: Vec<LostFile>,
     },
 }
 
@@ -146,7 +163,7 @@ enum Command {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "UPPER")]
 enum LostFile {
-    /// Limits set with RETENTION SET.
+    /// Limits set with RETENTION SET, and rollups.
     Rules,
     /// Limits and labels of series created by Redis clients.
     Descriptions,
@@ -217,6 +234,36 @@ fn main() -> anyhow::Result<ExitCode> {
     runtime.block_on(execute(arguments.command, config, warnings))
 }
 
+/// Creates a database from a backup, and records who allowed what to be lost.
+fn restore(
+    config: &ServerConfig,
+    path: &Path,
+    keep_expired: bool,
+    allow_damage: bool,
+    without: &[LostFile],
+) -> anyhow::Result<ExitCode> {
+    check_audit_file(&config.audit, &config.data_dir)?;
+    let mut command = format!("restore {}", path.display());
+    if allow_damage {
+        command.push_str(" --allow-damage");
+    }
+    for file in without {
+        command.push_str(match file {
+            LostFile::Rules => " --without RULES",
+            LostFile::Descriptions => " --without DESCRIPTIONS",
+        });
+    }
+    let allow_damage = allow_damage.then(|| AllowDamage {
+        without_rules: without.iter().any(|file| matches!(file, LostFile::Rules)),
+        without_descriptions: without
+            .iter()
+            .any(|file| matches!(file, LostFile::Descriptions)),
+    });
+    let result = backup_commands::restore(path, config, keep_expired, allow_damage);
+    record_offline(&config.audit, command, result.is_ok());
+    result
+}
+
 async fn execute(
     command: Option<Command>,
     config: ServerConfig,
@@ -269,12 +316,13 @@ async fn execute(
         Some(Command::Segments { series }) => {
             return segments_command::run(&config.data_dir, series);
         }
-        Some(Command::Restore { path, keep_expired }) => {
-            check_audit_file(&config.audit, &config.data_dir)?;
-            let result = backup_commands::restore(&path, &config, keep_expired);
-            let command = format!("restore {}", path.display());
-            record_offline(&config.audit, command, result.is_ok());
-            return result;
+        Some(Command::Restore {
+            path,
+            keep_expired,
+            allow_damage,
+            without,
+        }) => {
+            return restore(&config, &path, keep_expired, allow_damage, &without);
         }
         Some(Command::CheckConfig) => {
             for warning in warnings {

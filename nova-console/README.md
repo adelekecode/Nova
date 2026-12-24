@@ -135,6 +135,7 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 
 ```bash
 node --test nova-console/server/test/console.test.mjs
+node --test nova-console/server/test/ending.test.mjs
 ```
 
 This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`.

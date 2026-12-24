@@ -1,7 +1,7 @@
 If your team has Grafana, it can show the points of Nova beside everything else. Grafana asks Nova over HTTPS, like any other program.
 
 > [!NOTE]
-> This uses the questions of [Nova's own API](ask). Dashboards that are written in PromQL, the language of Prometheus, don't work with Nova yet. That is planned.
+> This uses the questions of [Nova's own API](ask). Dashboards that are written in PromQL, the language of Prometheus, don't work with the console. They do with [a Nova of your own](https://github.com/adelekecode/Nova/blob/main/docs/PROMQL.md), and two of them [are ready to use](https://github.com/adelekecode/Nova/blob/main/deploy/grafana/README.md).
 
 ## Add Nova to Grafana
 
