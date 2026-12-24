@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -426,11 +426,60 @@ struct CopyingFrom {
     copy: Option<(Position, i64)>,
 }
 
+/// The replication state, and what readiness reads of it without waiting: the lock is held while the state is written
+/// to disk, which can hang.
+struct StateCell {
+    state: Mutex<ReplicationState>,
+    /// The role and whether there is a stream, as they were when the lock was last released.
+    role: AtomicU8,
+    has_stream: AtomicBool,
+}
+
+impl StateCell {
+    fn new(state: ReplicationState) -> Self {
+        Self {
+            role: AtomicU8::new(state.role.to_byte()),
+            has_stream: AtomicBool::new(!state.stream.is_none()),
+            state: Mutex::new(state),
+        }
+    }
+}
+
+/// The locked replication state. What changed shows without the lock once this is dropped.
+struct StateGuard<'a> {
+    state: MutexGuard<'a, ReplicationState>,
+    cell: &'a StateCell,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = ReplicationState;
+
+    fn deref(&self) -> &ReplicationState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ReplicationState {
+        &mut self.state
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let cell = self.cell;
+        cell.role
+            .store(self.state.role.to_byte(), Ordering::Release);
+        cell.has_stream
+            .store(!self.state.stream.is_none(), Ordering::Release);
+    }
+}
+
 /// What every connection and task of replication shares.
 pub struct Hub {
     engine: SharedEngine,
     path: PathBuf,
-    state: Mutex<ReplicationState>,
+    state: StateCell,
     keep_log_bytes: u64,
     /// Set while clients may not change anything. Checked for each request, so it isn't behind a lock.
     read_only: AtomicBool,
@@ -561,7 +610,7 @@ impl Hub {
             engine: Arc::clone(engine),
             path,
             read_only: AtomicBool::new(!state.role.accepts_writes()),
-            state: Mutex::new(state),
+            state: StateCell::new(state),
             keep_log_bytes,
             durable,
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
@@ -640,8 +689,15 @@ impl Hub {
         hub
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, ReplicationState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_state(&self) -> StateGuard<'_> {
+        StateGuard {
+            state: self
+                .state
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            cell: &self.state,
+        }
     }
 
     fn lock_replicas(&self) -> MutexGuard<'_, Vec<Connected>> {
@@ -854,7 +910,7 @@ impl Hub {
     /// place, or set its own changes aside and waits for a new copy. Such a replica can't be promoted or stand.
     #[must_use]
     pub fn lacks_data(&self) -> bool {
-        self.lock_state().stream.is_none()
+        !self.state.has_stream.load(Ordering::Acquire)
             || self.has_copy()
             || self.wants_copy.load(Ordering::Relaxed)
     }
@@ -865,9 +921,10 @@ impl Hub {
         let _ = ready.wait_for(|ready| *ready).await;
     }
 
-    /// Returns the role of this server.
+    /// Returns the role of this server. This never waits, also while the state is written.
     pub fn role(&self) -> Role {
-        self.lock_state().role
+        // Only bytes of roles are stored there.
+        Role::from_byte(self.state.role.load(Ordering::Acquire)).unwrap_or(Role::Off)
     }
 
     /// Returns the replicas that are connected.

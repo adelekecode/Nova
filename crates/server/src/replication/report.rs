@@ -245,6 +245,15 @@ impl Hub {
 
     /// Counts the files in `replaced`, and their bytes: those with changes that only this server had, and those whose
     /// changes are part of its data again.
+    /// Returns how many milliseconds this replica is behind its primary, if it heard from one, as the report says.
+    fn behind_ms(&self) -> Option<u64> {
+        let own = Position::new(self.engine.replication_position().unwrap_or(0));
+        let mut following = self.lock_following();
+        following.primary.as_ref()?;
+        let since = following.heard_at.map_or(0, super::clock::since_ms);
+        Some(following.lag.behind_ms(own, since))
+    }
+
     fn replaced_files(&self) -> ((u64, u64), (u64, u64)) {
         let mut set_aside = (0, 0);
         let mut restored = (0, 0);
@@ -282,7 +291,8 @@ impl Hub {
         let Some(max) = self.max_lag_ms else {
             return Ok(());
         };
-        match self.report().primary.and_then(|primary| primary.behind_ms) {
+        // Not from the whole report, which reads a directory.
+        match self.behind_ms() {
             Some(behind) if behind <= max => Ok(()),
             Some(_) => Err("further behind the primary than max_replica_lag_ms"),
             None => Err("waiting to hear from the primary"),

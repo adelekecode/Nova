@@ -235,7 +235,8 @@ impl Monitor {
             return Some((Problem::WriterStopped, WRITER_STOPPED));
         }
         let engine = self.engine();
-        let is_stopped = engine.is_some_and(|engine| !engine.status().is_background_running);
+        // Never the whole status, which waits for the memory: an orchestrator restarts a server whose check doesn't answer.
+        let is_stopped = engine.is_some_and(|engine| !engine.is_background_running());
         is_stopped.then_some((Problem::BackgroundStopped, BACKGROUND_STOPPED))
     }
 
@@ -1231,6 +1232,35 @@ mod tests {
             (monitor.health(), monitor.readiness()),
             (Ok(()), Err("stopping"))
         );
+    }
+
+    /// An orchestrator restarts a server whose health check doesn't answer, so neither check waits for the memory, which
+    /// a write or a merge can hold.
+    #[test]
+    fn health_and_readiness_answer_while_the_memory_is_held() {
+        let directory = tempdir().unwrap();
+        let options = EngineOptions {
+            disk: DiskLimits::OFF,
+            ..EngineOptions::default()
+        };
+        let engine = Arc::new(Engine::open_with_options(directory.path(), options).unwrap());
+        let monitor = Monitor::default();
+        monitor.start(&engine, ServerLimits::default(), None, None);
+        let held = engine.hold_memory_for_writing();
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let answers = (
+                    monitor.health(),
+                    monitor.readiness(),
+                    monitor.primary_readiness(),
+                );
+                let _ = answer.send(answers);
+            });
+            let answers = answered.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            assert_eq!(answers, Ok((Ok(()), Ok(()), Ok(()))));
+        });
     }
 
     #[test]
