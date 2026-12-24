@@ -15,8 +15,9 @@ use std::{
 
 use nova_metrics::Counter;
 use nova_query::{
-    Aggregation, Cancellation, ChunkInfo, Columns, Execution, Function, Limits, Operation, Query,
-    QueryError, Selection, SeriesResult, Source, SourceError, SystemClock, TimeRange, execute,
+    Aggregation, Cancellation, ChunkInfo, Columns, Contents, Execution, Function, Limits,
+    Operation, Query, QueryError, Selection, SeriesResult, Source, SourceError, SystemClock,
+    TimeRange, execute,
 };
 use nova_storage::Segment;
 use nova_types::{LabelMatcher, MatchKind, Point, Selector, SeriesKey, is_stale_marker};
@@ -207,6 +208,14 @@ impl Source for Reference<'_> {
             timestamps: Cow::Owned(timestamps),
             values: Cow::Owned(values),
         })
+    }
+
+    fn read_runs(&self, series: &SeriesKey) -> Result<Contents<'_>, SourceError> {
+        self.read(series).map(Contents::Columns)
+    }
+
+    fn recycle(&self, columns: Columns<'_>) {
+        drop(columns);
     }
 }
 
