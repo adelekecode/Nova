@@ -736,21 +736,27 @@ the start.
 
 **A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
 place, and the log names it. Reads that may need its points go on without them: if the copy of its index can still be
-read, only those of the series and times it holds lack something. Otherwise nothing says which series the segment had, so
-every answer may lack something, also of series that Nova doesn't know anymore. Answers [say so](COMMANDS.md#queries).
-Writes go on. Nova tries the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late
-after a restart costs nothing. Until then, older segments aren't merged and no points are removed from disk. `/status`
-shows `segments_unusable` and a [problem](guides/problems/segments-missing.md), and `/metrics` has
-`nova_unusable_segments`. If the file is gone for good, restore it from a backup.
+read, only those of the series and times it holds lack something. Otherwise nothing says which series the segment had,
+so every answer about its time may lack something, also of series that Nova doesn't know anymore. Nova knows that time
+from the small file `TIMES`. If that is lost too, it is every answer. Answers [say so](COMMANDS.md#queries). Writes go
+on. Nova tries the file again after 10 seconds, after a minute, and then every hour, so a disk that comes late after a
+restart costs nothing. Until then, everything goes on around it: only expired points that may be newer values of points
+in the segment stay on disk, and so do the points of rollups' sources in later segments. Once all points of the segment
+would have expired, Nova stops looking for it. `/status` shows `segments_unusable` and a
+[problem](guides/problems/segments-missing.md), and `/metrics` has `nova_unusable_segments`. If the file is gone for
+good, restore it from a backup.
 
 **A damaged block of points doesn't stop reads either.** A read that finds one reads it again at once, after asking the
 system to forget its cached copy, because the damage may have been in memory or in the cache. If it is still damaged,
 the read goes on without its points, and the log names the series, the times and the file. Nova reads the block again
 after a second and after ten more. If it is still damaged then, Nova writes a note about it to the file `GAPS` in the
 data directory, and from then on the database needs that file to open. Notes are checked again at each start and once a
-day, and the note of a block that can be read again goes. `/status` shows `gaps` and `points_missing`, and `/metrics` has
-`nova_gaps`, `nova_points_missing`, and `nova_reads_repeated_total`, which counts blocks that were read again. A block that
-reads well the second time points to memory or a disk that isn't reliable.
+day, and the note of a block that can be read again goes. A restored database can also have notes about segments that
+its backup lacked. Such a note ends once its points would have expired, or `DELETE` covers all of its time, and the log
+says so. One that doesn't say when its points were [never ends by
+itself](rfcs/0020-backup-and-restore.md#when-notes-end). `/status` shows `gaps` and `points_missing`, and `/metrics`
+has `nova_gaps`, `nova_points_missing`, and `nova_reads_repeated_total`, which counts blocks that were read again. A
+block that reads well the second time points to memory or a disk that isn't reliable.
 
 The same command finds and repairs damaged blocks for good. Stop the server first:
 
@@ -803,7 +809,8 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   file was cut short, the report says that the copy of the index was read. `--apply` writes the segment again, so that
   it has an intact index of its own.
 - **Some damage can't be repaired.** If the copy of the index can't be read either, or the file is missing, nothing
-  shows reliably what the segment held. `repair` names the file and changes no segment. Restore it from a backup.
+  shows reliably what the segment held. `repair` names the file and changes no segment. Restore it from a backup, or
+  [accept the loss](#accepting-a-loss).
 - **Not every segment that can't be used is damaged.** `Unreadable` means that the system refused to read the file,
   for example because of missing permissions, and `Newer version` that this version of Nova doesn't know the format.
   In both cases the file may be intact, so **don't replace it with an older backup** before you know the reason.
@@ -818,6 +825,44 @@ directory, so it needs permission to write there, and creates the file `nova.loc
 `DESCRIPTIONS`, and `DELETIONS` are never changed. If one of them is damaged or missing, the command names it and checks
 only the logs, see
 [Data expiry](#data-expiry) and [Deleted points](#deleted-points).
+
+### Accepting a loss
+
+Nova waits for a segment that can't be read, and answers say that they may lack its points. A database that was
+restored with `--allow-damage` says the same about the segments that the backup lacked. Both end by themselves once the
+points would have expired, but with the limit `forever` that is never. If no backup has the points, you can give them
+up. Stop the server, and let `repair` list what is lost:
+
+```text
+Lost segment    17
+Reason          segment ./nova-data/segments/00000000000000000017.seg is listed in the manifest but missing
+Points          At most:
+  cpu{host="web-01"}
+    3000 points from 1700000000000 to 1700030000000
+```
+
+Then name the segment:
+
+```bash
+cargo run --release -p nova-server -- repair --data-dir ./nova-data --accept-loss 17
+```
+
+This only says what would be given up. With `--apply`, answers no longer say that these points may be missing. What to
+know before:
+
+- **Look for the points first.** A backup may have them, and so may the primary, if this server is a replica: a new
+  copy from there brings them back. `repair` says so and names the primary.
+- **It is for one segment at a time.** The option can be repeated, but there is no word for all of them.
+- **Only what is lost can be given up:** the file is missing, or it and the copy of its index are damaged. If the
+  system doesn't let Nova read a file, if the disk reports an error, or if a newer version wrote it, the points may be
+  intact, and the command refuses.
+- **Earlier values can come back,** where the lost points had replaced them, as they already do while Nova waits.
+- **What is left of the files is kept,** with `.lost-1` added to their names. Nova never reads or deletes them. If the
+  file of the segment turns up later, don't put it back into the directory `segments`, since Nova deletes files there
+  that it doesn't use. Keep it elsewhere.
+- **There is a record** in the output, and in [`audit_file`](#who-did-what) if it is set.
+- An interrupted command can be repeated. Until then, answers go on to say what they may lack.
+- Each replica that got the same notes with its copy needs the same step.
 
 ## Listing segments
 

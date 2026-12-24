@@ -560,3 +560,67 @@ fn a_lost_file_of_limits_can_be_given_up() {
     assert_eq!(status, Some(2), "{output}");
     assert!(output.contains("invalid value"), "{output}");
 }
+
+/// Without a backup, somebody can decide that nobody waits for a lost segment anymore.
+#[test]
+fn a_lost_segment_can_be_given_up() {
+    let _alone = run_alone();
+    let (directory, path) = database_with_damaged_segment();
+    let records = tempdir().unwrap();
+    let audit = records.path().join("audit.jsonl");
+    let accept = |arguments: &[&str]| {
+        let mut all = vec!["--audit-file", audit.to_str().unwrap(), "repair"];
+        all.extend(arguments);
+        let output = run(directory.path(), &all);
+        (output.status.code(), text(&output))
+    };
+    // Only one of its blocks is damaged, which is no reason to give up the rest.
+    let (code, output) = accept(&["--accept-loss", "2", "--apply"]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(
+        output.contains("nothing is lost with segment 2 as a whole"),
+        "{output}"
+    );
+
+    fs::remove_file(&path).unwrap();
+    let (code, output) = accept(&[]);
+    assert_eq!(code, Some(2), "{output}");
+    let lost = [
+        "Lost segment    2",
+        "is listed in the manifest but missing",
+        "  cpu\n    1 point from 100 to 100",
+        "  mem\n    1 point from 200 to 200",
+        "--accept-loss",
+    ];
+    for expected in lost {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    let (code, output) = accept(&["--accept-loss", "2"]);
+    assert_eq!(code, Some(2), "{output}");
+    for expected in [&lost[..4], &["Nothing was changed"]].concat() {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert!(!output.contains("replica"), "{output}");
+    let (code, output) = accept(&["--accept-loss", "2", "--without", "RULES", "--apply"]);
+    assert_eq!(code, Some(2), "{output}");
+    assert!(output.contains("cannot be used with"), "{output}");
+
+    let (code, output) = accept(&["--accept-loss", "2", "--apply"]);
+    assert_eq!(code, Some(0), "{output}");
+    for expected in [&lost[..4], &["These points were given up", ".index.lost-1"]].concat() {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    let recorded = fs::read_to_string(&audit).unwrap();
+    let lines: Vec<_> = recorded.lines().collect();
+    assert_eq!(lines.len(), 2, "{recorded}");
+    for (line, result) in lines.iter().zip(["FAILED", "OK"]) {
+        assert!(line.contains("repair --apply --accept-loss 2"), "{line}");
+        assert!(line.contains(result), "{line}");
+    }
+    let (code, output) = accept(&[]);
+    assert_eq!(code, Some(0), "{output}");
+    let engine = Engine::open(directory.path()).unwrap();
+    assert_eq!(engine.status().unusable_segments, 0);
+    let cpu = "cpu".parse::<SeriesKey>().unwrap();
+    assert_eq!(engine.range(&cpu, 0, 400).unwrap(), [Point::new(100, 1.5)]);
+}

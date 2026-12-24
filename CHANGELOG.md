@@ -107,6 +107,18 @@ Nova has not had a release yet.
 - **The server starts even if a segment is missing or can't be read.** Reads that may need its points go on without
   them, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
   `/metrics` has `nova_unusable_segments`.
+- **If a segment and the copy of its index are both lost, only answers about its time say that they lack points,** and
+  no longer all answers. Nova keeps the first and last timestamp of each segment in a small new file, `TIMES`. Notes in
+  backups have these times too, so they end once the points would have expired.
+- **What an interrupted backup left is removed again** if it already had notes about missing points or a note of the
+  version that it needs. Such a directory stayed until someone removed it.
+- **`nova-server repair --accept-loss <segment>` gives up points that are lost for good,** so that answers no longer
+  say that they may be missing. `repair` lists what is lost, with the numbers. It refuses a segment whose points may be
+  intact, says first if a new copy from the primary has them, and keeps what is left of the files.
+- **Merging, expiry, and deletions go on while a segment can't be read.** Until now, older segments weren't merged, no
+  points left the disk, and deletions waited, so the disk could fill up. Only expired points that may be newer values of
+  points in the lost segment stay, and the deletions that concern it. Once all of its points would have expired, Nova
+  stops looking for it, also if only their times are known.
 - **A damaged block no longer fails reads.** Nova reads it again at once, without the system's cached copy, and if it
   is still damaged, reads go on without its points. A block that stays damaged gets a note in the new file `GAPS`,
   which is checked again at each start and once a day. `/metrics` has `nova_gaps`, `nova_points_missing`, and
@@ -405,6 +417,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Notes about lost points end.** A database that was restored from a backup without some segments kept its notes about
+  them for good, even after their points would have expired. Now a note ends then, or once `DELETE` covers all of its
+  time, and the log says so. [When notes end](docs/rfcs/0020-backup-and-restore.md#when-notes-end)
+- **A series stays known while a note says that it lacks points.** If its other points expired, Nova forgot it, and
+  queries by metric or label no longer said that anything was missing.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also

@@ -168,6 +168,22 @@ file is required, version 1 is written, and version 2 without any bit is damage.
 **Version 3** also has the state of each rollup. [RFC 0019](0019-rollups.md#manifest-next-version) describes it. It is only
 written if there are any.
 
+### Times of the segments
+
+The file `TIMES`, next to the segments, says when the points of each live segment are and how many it has. That is for a
+segment that can't be read when the copy of its index can't be read either: Nova then knows at least which answers can
+lack something. [RFC 0020](0020-backup-and-restore.md#the-times-of-each-segment) says why it is a file of its own.
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 12 | Header, with the magic `NVTM` and version 1 |
+| 12 | 8 | Generation of the manifest that it was written after, `u64` |
+| 20 | 8 | Next number: no segment has had it or a higher one yet, `u64` |
+| 28 | 32 per segment | Number `u64`, first and last timestamp `i64`, points `u64` |
+| end − 4 | 4 | Checksum of everything after the header |
+
+Nothing needs it. A file that is missing, damaged or of a newer version counts as missing.
+
 ## Reading
 
 Opening a segment reads its header, footer, and index. The index stays in memory, and the file is opened

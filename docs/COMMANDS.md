@@ -93,8 +93,8 @@ SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 
 **A metric without labels there can stand for series that Nova doesn't know.** If a segment is damaged so badly that
 nothing says which series it had, any answer about a metric may lack some of them. Usually nothing says when its points
 were either, so every query of points says so, whatever its range, until the segment can be read again. After a backup
-that lacks such a segment was restored, the notes in it can name the time. Then only queries of that time say so. For a
-query of `cpu.usage{region="oslo"}`:
+that lacks such a segment was restored, the notes in it can name the time. Then only queries of that time say so, until
+the points would have expired. For a query of `cpu.usage{region="oslo"}`:
 
 ```text
 SERIES 0 INCOMPLETE 1 cpu.usage -9223372036854775808 9223372036854775807 -

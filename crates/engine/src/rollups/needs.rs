@@ -250,12 +250,14 @@ fn paths(segments: &[Arc<Segment>]) -> HashSet<PathBuf> {
     paths.collect()
 }
 
-/// Returns the positions of segments that can't be merged with the one before, because a rollup is done only with that.
-/// They are positions among [`SegmentStore::segments`], which only has those that can be read.
+/// Returns the positions of segments that can't be merged with the one before, because a rollup is done only with that,
+/// or because one that can't be read belongs between them. They are positions among [`SegmentStore::segments`], which
+/// only has those that can be read.
 pub fn divisions(store: &SegmentStore) -> BTreeSet<usize> {
     let rollups = store.readable_rollups();
     let done = rollups.iter().map(|rollup| rollup.done_segments);
     done.filter_map(|done| usize::try_from(done).ok())
-        .filter(|&done| 0 < done && done < store.segments().len())
+        .chain(store.unusable_places())
+        .filter(|&place| 0 < place && place < store.segments().len())
         .collect()
 }

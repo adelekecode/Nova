@@ -4,10 +4,12 @@ use std::{path::Path, process::ExitCode};
 
 use anyhow::{Context, bail};
 use nova_engine::{
-    CheckedSegment, LimitFile, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions,
-    RepairedSegment, StorageError, UnclearStart, UnknownRecords, find_missing, inspect_logs,
-    inspect_segments, repair_logs,
+    CheckedSegment, Gap, LimitFile, LogReport, LogStart, Loss, Losses, LostBlock,
+    MisdescribedBlock, RepairOptions, RepairedSegment, StorageError, UnclearStart, UnknownRecords,
+    UtcTime, WaitingSegment, find_losses, find_missing, inspect_logs, inspect_segments,
+    repair_logs,
 };
+use nova_server::primary_of;
 use nova_types::Retention;
 
 /// Returned when a check finds damage and leaves it in place, so scripts can tell it from success
@@ -41,6 +43,16 @@ impl Problem {
             Self::Damaged => "Damaged",
             Self::Unreadable => "Unreadable",
             Self::NewerVersion => "Newer version",
+        }
+    }
+
+    /// Why a segment with this problem isn't given up.
+    const fn reason_to_wait(self) -> &'static str {
+        match self {
+            // Only the copy of its index is out of reach.
+            Self::Damaged => "The copy of its index can't be read now, and may help to read it",
+            Self::Unreadable => "Find out why the system can't read it first",
+            Self::NewerVersion => "Use the version of Nova that wrote it",
         }
     }
 
@@ -92,6 +104,7 @@ pub fn run(
         }
         (Err(error), _) | (_, Err(error)) => return Err(error),
     };
+    list_losses(&losses_of(data_directory)?);
     if apply || !(logs.damage || segments.damage) {
         return Ok(ExitCode::SUCCESS);
     }
@@ -152,6 +165,137 @@ pub fn run_without(
         "before you start the server, since it deletes older points, and then set the limits again."
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// Says what is lost with segments that can't be read and, with `apply`, gives it up for good.
+pub fn accept_loss(
+    data_directory: &Path,
+    segments: &[u64],
+    apply: bool,
+) -> anyhow::Result<ExitCode> {
+    let losses = losses_of(data_directory)?;
+    for number in segments {
+        let Some(loss) = losses.all().get(number) else {
+            bail!(
+                "nothing is lost with segment {number} as a whole, so nothing was changed. nova-server repair lists the \
+                 segments whose loss can be accepted, and with --apply, it repairs damaged blocks"
+            );
+        };
+        if let Some(waiting) = loss.waiting.as_ref().filter(|waiting| !waiting.is_lost) {
+            bail!(
+                "segment {number} can't be opened, but its points may be intact, so nothing was changed: {}. {}",
+                waiting.segment.error,
+                Problem::of(&waiting.segment.error).reason_to_wait()
+            );
+        }
+        print_loss(*number, loss, usize::MAX);
+    }
+    println!();
+    // Before anything about giving up, since this loses nothing.
+    if let Some(primary) = primary_of(data_directory)? {
+        println!(
+            "This server is a replica of {primary}. A new copy from there has these points if the"
+        );
+        println!(
+            "primary does: set replica_of, and start this server with an empty data directory."
+        );
+        println!();
+    }
+    if !apply {
+        println!("If a backup has these points, restore them from there instead.");
+        println!(
+            "Otherwise, run the same command with --apply. It gives them up for good: answers no"
+        );
+        println!(
+            "longer say that they may be missing. Where they had replaced earlier values, answers"
+        );
+        println!("have the earlier ones. What is left of the files is kept under other names.");
+        println!("Nothing was changed.");
+        return Ok(ExitCode::from(DAMAGE_FOUND));
+    }
+    let kept = losses.accept(segments).with_context(|| {
+        format!(
+            "failed to give up all of these points in {}. Those that weren't are still said to be missing, and the \
+             same command can be repeated",
+            data_directory.display()
+        )
+    })?;
+    println!("These points were given up. Answers no longer say that they may be missing.");
+    for path in kept {
+        println!("Kept            {}", path.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn losses_of(data_directory: &Path) -> anyhow::Result<Losses> {
+    find_losses(data_directory).with_context(|| {
+        format!(
+            "failed to look for lost segments in {}",
+            data_directory.display()
+        )
+    })
+}
+
+/// Lists what can be given up with `--accept-loss`.
+fn list_losses(losses: &Losses) {
+    let mut lost = losses
+        .all()
+        .iter()
+        .filter(|(_, loss)| loss.can_be_accepted());
+    let Some(first) = lost.next() else {
+        return;
+    };
+    println!();
+    println!("Answers say that they may lack the points of these segments:");
+    for (number, loss) in std::iter::once(first).chain(lost) {
+        print_loss(*number, loss, MAX_LISTED_RANGES);
+    }
+    println!();
+    println!(
+        "Restore a backup if one has them. If not, --accept-loss with the number of a segment gives"
+    );
+    println!("up its points for good.");
+}
+
+/// Prints what is lost with a segment, with at most so many series.
+fn print_loss(number: u64, loss: &Loss, most: usize) {
+    println!();
+    println!("Lost segment    {number}");
+    match &loss.waiting {
+        Some(WaitingSegment { segment, .. }) => println!("Reason          {}", segment.error),
+        None => {
+            println!(
+                "Reason          They were lost before, here or where this database was copied from"
+            );
+        }
+    }
+    let noticed = loss.notes.iter().map(|note| note.noticed_ms).min();
+    if let Some(noticed) = noticed {
+        println!("Noticed         {}", UtcTime::from_millis(noticed));
+    }
+    println!("Points          At most:");
+    for gap in loss.points().take(most) {
+        print_gap(gap);
+    }
+    if let Some(more) = loss.points().count().checked_sub(most.saturating_add(1)) {
+        println!("  and {} more", more + 1);
+    }
+}
+
+fn print_gap(gap: &Gap) {
+    match &gap.series {
+        Some(series) => println!("  {series}"),
+        None => println!("  any series"),
+    }
+    let points = match gap.points {
+        u64::MAX => String::from("any number of points"),
+        points => counted(points, "point"),
+    };
+    if (gap.start, gap.end) == (i64::MIN, i64::MAX) {
+        println!("    {points} at any time");
+    } else {
+        println!("    {points} from {} to {}", gap.start, gap.end);
+    }
 }
 
 fn run_logs(data_directory: &Path, apply: bool, options: RepairOptions) -> anyhow::Result<Found> {
