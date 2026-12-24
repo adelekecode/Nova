@@ -11,8 +11,8 @@ Browser ──► Cloudflare (HTTPS) ──► Caddy ──► server ──► 
 
 - **Cloudflare** gives visitors HTTPS and hides the VPS. Caddy turns away everybody else, so nobody can go around it.
 - **Caddy** passes requests to the server. Its certificate comes from Cloudflare, so nothing asks Let's Encrypt.
-- **GitHub** builds the server for every change on `dev`, signs in to the VPS with its password, sends the server
-  there, and starts it.
+- **GitHub** builds the server for every change of it on `dev`, signs in to the VPS with its password, sends the server
+  there, and starts it. The workflow is switched off until step 3.
 
 ## Setting it up
 
@@ -54,7 +54,7 @@ In the repository: **Settings > Secrets and variables > Actions > New repository
 | `VPS_PORT` | Only if SSH doesn't use port 22 |
 | `VPS_FOLDER` | Only if it isn't `/srv/nova-console` |
 
-Then **Actions > Console > Run workflow** on `dev`. The first build takes about 15 minutes, later ones a few. Once
+Then **Actions > Console > Enable workflow**, and **Run workflow** on `dev`. The first build takes about 15 minutes, later ones a few. Once
 it's done, `https://api.<your domain>/health` answers `ok`.
 
 ### 4. Moving over
@@ -65,14 +65,16 @@ it's done, `https://api.<your domain>/health` answers `ok`.
 3. At Railway, delete the server's service, and keep Postgres. Otherwise both servers would run the same databases.
 4. Set up the backups, below.
 
-The databases on Railway lost their points with each deploy, as Railway kept no volume. Their names, keys, and
-dashboards are in Postgres, so they are all there on the VPS, empty, and imports go to the VPS from then on.
+The names, keys, dashboards, and alerts of the databases are in Postgres, so they are all there on the VPS, but the points
+aren't. If the server at Railway made backups, restore each database from its last one, as below. Points that were written
+after that backup are missing.
 
 ## Backups
 
-Every night at `BACKUP_HOUR` (UTC), the server backs up each database to the R2 bucket `nova-backups`, one after the
-other. A database stops for the seconds it takes to copy its folder, so that the copy is whole, and starts again. The
-copy is then compressed and encrypted on the VPS, and sent as `backups/<database id>/<date>.nbk`.
+Every night at `BACKUP_HOUR` (UTC), the server backs up each database to the bucket in `BACKUP_BUCKET`, here the R2 bucket
+`nova-backups`, one after the other. It does so wherever it runs, once the `BACKUP_` settings are there. A database stops
+for the seconds it takes to copy its folder, so that the copy is whole, and starts again. The copy is then compressed and
+encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
 
 - **Encrypted with `BACKUP_KEY`.** Cloudflare, or anybody with the R2 token, only sees unreadable files. Without the
   key, no backup can be read, so keep it in your password manager too.
@@ -80,7 +82,7 @@ copy is then compressed and encrypted on the VPS, and sent as `backups/<database
   the VPS. A server that was broken into can't take the backups with it.
 - **Deleted after 8 days.** Another rule of the bucket does that, so there are always the last 7 or 8 nights.
 
-The bucket and both rules exist already. What is left:
+The bucket and both rules exist already for the hosted console. What is left:
 
 1. In Cloudflare: **R2 > Manage API tokens > Create Account API token**. Permission **Object Read & Write**, for the
    bucket `nova-backups` only. Put its **Access Key ID** and **Secret Access Key** into `BACKUP_ACCESS_KEY_ID` and
