@@ -605,3 +605,39 @@ fn answers_say_which_points_they_lack() {
         json!([{"metric": {"__name__": "mem"}, "value": [1_700_000_100, "2"]}])
     );
 }
+
+/// A segment is gone with the copy of its index, so nobody knows which series it had.
+#[test]
+fn answers_say_that_series_may_be_missing() {
+    let nova = Nova::with_segments(4);
+    nova.write("mem", &[(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)]);
+    while nova.engine.disk_segment_count() == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    nova.write("cpu", &[(1, 1.0)]);
+    let Nova {
+        engine, directory, ..
+    } = nova;
+    drop(engine);
+    for file in std::fs::read_dir(directory.path().join("segments")).unwrap() {
+        let path = file.unwrap().path();
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        if matches!(extension, Some("seg" | "index")) {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let nova = Nova::open(directory, 4);
+
+    let ask = |query: &str| nova.ask("/api/v1/query", &[("query", query)]).unwrap();
+    // The same series twice is one warning.
+    let answer = ask("count_over_time(mem[10s]) / count_over_time(mem[10s])");
+    assert_eq!(answer["data"]["result"], json!([]), "{answer}");
+    let warnings = answer["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{answer}");
+    let named = warnings[0].as_str().unwrap();
+    assert!(named.starts_with("points of mem from "), "{named}");
+    let unnamed = "a segment can't be read, so series that only it has are missing, and nothing says which ones they are";
+    let answer = ask(r#"{__name__=~"m.*"}"#);
+    assert_eq!(answer["data"]["result"], json!([]), "{answer}");
+    assert_eq!(answer["warnings"], json!([unnamed]));
+}

@@ -166,7 +166,7 @@ impl Engine {
         &self,
         rule: &RollupRule,
         stored: Option<TimeRange>,
-        calculated: impl FnOnce(i64) -> Option<TimeRange>,
+        calculated: impl Fn(i64) -> Option<TimeRange>,
         latest: bool,
         (limits, cancellation): (&Limits, &Cancellation),
         answer: impl FnOnce(&WithPoints<'_, crate::view::Reader<'_>>) -> Result<T, QueryError>,
@@ -174,7 +174,8 @@ impl Engine {
         let source = rule.source().expect("a rule into one series").clone();
         let destination = rule.destination().expect("a rule into one series");
         let width = rule.rollup.width_ms;
-        let newest = self.latest(&source, limits, cancellation)?.latest;
+        let read = self.latest(&source, limits, cancellation)?;
+        let newest = read.latest;
         // As in Redis, a period has ended once the source has a point after it.
         let last = newest.and_then(|point| {
             let period = rule.period(point.timestamp);
@@ -184,10 +185,26 @@ impl Engine {
                 period.checked_sub(width)
             }
         });
-        let calculated = last.and_then(calculated).and_then(|range| {
+        let calculated = |last| {
+            let range = calculated(last)?;
             let start = range.start().max(rule.first_series_period());
             TimeRange::new(start, range.end()).ok()
+        };
+        // If points of the source can't be read, later ones than the newest may be among them. So the periods after the
+        // last one here may have values that nobody can calculate.
+        let after = last.map_or(i64::MIN, |last| last.saturating_add(width));
+        let unknown = read.incomplete.iter().filter_map(|gap| {
+            let wanted = calculated(i64::MAX)?;
+            let start = rule.period(gap.range.start()).max(after);
+            let end = rule.period(gap.range.end());
+            Some(Incomplete {
+                series: destination.clone(),
+                range: TimeRange::new(start.max(wanted.start()), end.min(wanted.end())).ok()?,
+                points: None,
+            })
         });
+        let unknown: Vec<_> = unknown.collect();
+        let calculated = last.and_then(calculated);
         let mut wanted = Vec::new();
         if let Some(range) = stored {
             wanted.push((Arc::new(destination.clone()), range));
@@ -199,7 +216,7 @@ impl Engine {
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let view = self.capture_for_rollup(rule, wanted, |key| *key == source, &mut execution)?;
         self.read_view(&view, |reader| {
-            let (mut values, mut incomplete) = (Vec::new(), Vec::new());
+            let (mut values, mut incomplete) = (Vec::new(), unknown);
             if let Some(range) = calculated {
                 let operation = Operation::Aggregate(Aggregation {
                     function: function_of(rule),

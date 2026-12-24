@@ -116,7 +116,8 @@ So on a disk as slow as the first, merges make `always` much slower, and `fast` 
 **100,000 series with 3 labels, every 10 seconds, kept for 30 days:**
 
 - Memory: 100,000 × 600 bytes for the series, 32 MiB for points, and 40 MB while a merge runs, so about 130 MB that Nova
-  counts. Twice that is 260 MB, and the default limits fit: 2.7 times the 60 MB of the series is 162 MB. 1 GiB is enough, with room for queries.
+  counts. Twice that is 260 MB, and the default limits fit: 2.7 times the 60 MB of the series is 162 MB. 1 GiB is
+  enough, with room for queries.
 - Disk: 10,000 points per second × 31 days × 2 to 4 bytes is 54 to 107 GB. With the room to work, at least 120 GB.
 - Processors: 10,000 points per second take a few percent of one core. Two cores leave the rest to queries.
 

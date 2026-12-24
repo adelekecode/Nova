@@ -9,6 +9,7 @@ use std::{
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
+use nova_query::{Incomplete, TimeRange};
 use nova_storage::{Gap, Segment as DiskSegment, SegmentStore, WalRecord};
 use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
@@ -94,10 +95,8 @@ pub struct Memory {
     /// What was deleted, but may still be in some of the segments. Kept here so that whoever locks the memory sees
     /// segments and deletions that belong together.
     deletions: Arc<Deletions>,
-    /// Live segments that can't be read, oldest first.
-    unusable: Arc<Vec<Unusable>>,
-    /// What segments had that this database never got.
-    left_out: Arc<LeftOut>,
+    /// Points of whole segments that can't be read, or that this database never got.
+    lost: Lost,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
     /// add theirs while others read, which is why this has a lock of its own.
     storing: Mutex<Vec<SeriesId>>,
@@ -179,6 +178,8 @@ pub struct Unusable {
     number: u64,
     /// The copy of its index, if that can be read.
     index: Option<Arc<DiskSegment>>,
+    /// Whether its file was deleted on purpose, since all of its points have expired.
+    is_released: bool,
 }
 
 impl Unusable {
@@ -209,9 +210,70 @@ impl Unusable {
 /// Only notes in `GAPS` say what they were. Reads look them up by series, and in a short list for notes of every
 /// series, since a query reads many series.
 #[derive(Default)]
-pub struct LeftOut {
-    series: HashMap<SeriesKey, TimeRanges>,
+struct LeftOut {
+    series: HashMap<Arc<SeriesKey>, TimeRanges>,
     every: TimeRanges,
+}
+
+/// All that is known about points that can't be read because their whole segment can't, or isn't there.
+#[derive(Clone, Default)]
+pub struct Lost {
+    unusable: Arc<Vec<Unusable>>,
+    left_out: Arc<LeftOut>,
+}
+
+impl Lost {
+    /// Returns the times within a range in which a series may lack points, and how many at most, if that is known. The
+    /// series doesn't have to be in the index.
+    pub fn of(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> impl Iterator<Item = ((i64, i64), Option<u64>)> + '_ {
+        let unusable: Vec<_> = self
+            .unusable
+            .iter()
+            .filter_map(|segment| segment.missing(key, start, end))
+            .collect();
+        unusable
+            .into_iter()
+            .chain(self.left_out.missing(key, start, end))
+    }
+
+    /// Returns what [`Lost::of`] does, in the form in which answers have it.
+    pub fn of_series(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> impl Iterator<Item = Incomplete> + '_ {
+        let series = key.clone();
+        self.of(key, start, end)
+            .filter_map(move |((start, end), points)| {
+                Some(Incomplete {
+                    series: series.clone(),
+                    range: TimeRange::new(start, end).ok()?,
+                    points,
+                })
+            })
+    }
+
+    /// Returns whether nothing is lost.
+    pub fn is_empty(&self) -> bool {
+        self.unusable.is_empty()
+            && self.left_out.series.is_empty()
+            && self.left_out.every.0.is_empty()
+    }
+
+    /// Returns the times within a range in which there may be points of series that aren't in the index, because
+    /// nothing says which ones they are, and how many at most, if that is known.
+    pub fn of_unknown_series(&self, start: i64, end: i64) -> Vec<((i64, i64), Option<u64>)> {
+        if self.unusable.iter().any(|segment| segment.index.is_none()) {
+            return vec![((start, end), None)];
+        }
+        self.left_out.every.within(start, end).collect()
+    }
 }
 
 /// Times in which points may be missing, sorted, without overlaps, and with how many at most, if that is known.
@@ -247,7 +309,11 @@ impl TimeRanges {
 impl LeftOut {
     /// Learns the notes of whole segments, or of all points of a series in a segment. Their numbers stay unused, so
     /// that the notes never apply to a segment of this database.
-    pub fn new(notes: Vec<Gap>, store: &mut SegmentStore) -> Self {
+    fn new(
+        notes: Vec<Gap>,
+        store: &mut SegmentStore,
+        mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Self {
         if let Some(highest) = notes.iter().map(|note| note.segment).max() {
             store.skip_segments_before(highest.saturating_add(1));
         }
@@ -264,14 +330,14 @@ impl LeftOut {
         Self {
             series: series
                 .into_iter()
-                .map(|(key, ranges)| (key, TimeRanges::new(ranges)))
+                .map(|(key, ranges)| (share(key), TimeRanges::new(ranges)))
                 .collect(),
             every: TimeRanges::new(every),
         }
     }
 
     /// Returns the times in which a series may lack points within a range, and how many at most, if that is known.
-    pub fn missing(
+    fn missing(
         &self,
         key: &SeriesKey,
         start: i64,
@@ -299,8 +365,7 @@ impl Memory {
             refuses_series: false,
             description_bytes: 0,
             deletions: Arc::default(),
-            unusable: Arc::default(),
-            left_out: Arc::default(),
+            lost: Lost::default(),
             storing: Mutex::default(),
             warned: None,
             limits_series: false,
@@ -315,38 +380,46 @@ impl Memory {
         let unusable = store.unusable().iter().map(|segment| Unusable {
             number: segment.number,
             index: segment.index.clone(),
+            is_released: segment.is_released,
         });
-        self.unusable = Arc::new(unusable.collect());
-    }
-
-    /// Returns the live segments that can't be read.
-    pub fn unusable(&self) -> Arc<Vec<Unusable>> {
-        Arc::clone(&self.unusable)
+        self.lost.unusable = Arc::new(unusable.collect());
     }
 
     /// Learns what the store has at a start: the segments on disk, those that can't be read, and what notes say that
-    /// segments had which this database never got.
+    /// segments had which this database never got. The index gets the series in those notes too, as it does those of
+    /// segments that can't be read, so that reads find them and say what they lack.
     pub fn learn_store(&mut self, store: &mut SegmentStore, left_out: Vec<Gap>) {
         for segment in store.segments() {
             self.add_disk_segment(Arc::clone(segment));
         }
         self.set_unusable(store);
-        self.left_out = Arc::new(LeftOut::new(left_out, store));
+        let left_out = LeftOut::new(left_out, store, |key| self.index.share(key));
+        self.lost.left_out = Arc::new(left_out);
     }
 
-    /// Returns what segments had that this database never got.
-    pub fn left_out(&self) -> Arc<LeftOut> {
-        Arc::clone(&self.left_out)
+    /// Returns what is known about points of whole segments that can't be read, or that this database never got.
+    pub const fn lost(&self) -> &Lost {
+        &self.lost
     }
 
     /// Returns whether a live segment can't be read.
     pub fn is_unusable(&self, number: u64) -> bool {
-        self.unusable.iter().any(|segment| segment.number == number)
+        let mut unusable = self.lost.unusable.iter();
+        unusable.any(|segment| segment.number == number)
     }
 
     /// Returns how many live segments can't be read.
     pub fn unusable_count(&self) -> usize {
-        self.unusable.len()
+        self.lost.unusable.len()
+    }
+
+    /// Returns how many live segments can't be read although their points are still needed, and of how many of them
+    /// the series aren't known either.
+    pub fn missing_segments(&self) -> (usize, usize) {
+        let missing = self.lost.unusable.iter();
+        let missing = missing.filter(|segment| !segment.is_released);
+        let unlisted = missing.clone().filter(|segment| segment.index.is_none());
+        (missing.count(), unlisted.count())
     }
 
     /// Adds a segment on disk that could be read again, in the same place as in the store.

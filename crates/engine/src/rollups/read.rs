@@ -94,7 +94,9 @@ impl Engine {
             self.find_rollup_series(&points, range, limits.max_series, &mut wanted, &execution)?;
         }
         let is_points = |key: &SeriesKey| key.metric == read.points;
-        let view = self.capture_for_rollup(rule, wanted, is_points, &mut execution)?;
+        let mut view = self.capture_for_rollup(rule, wanted, is_points, &mut execution)?;
+        // The rollup keeps its values for another time than the points, so this doesn't look at what has expired.
+        view.note_unknown_series(&read.name, query.range(), None);
         self.read_view(&view, |reader| {
             execution.read_rollup(query, &read, limits.max_series, reader)
         })
@@ -121,11 +123,15 @@ impl Engine {
         });
         let visible: Vec<_> = visible.collect();
         let memory = self.shared.read_memory();
+        let mut absent = Vec::new();
         let found = wanted
             .into_iter()
             .zip(visible)
             .filter_map(|((key, range), visible)| {
-                let id = memory.index.id(&key)?;
+                let Some(id) = memory.index.id(&key) else {
+                    absent.push((key, range, (visible.start, visible.end)));
+                    return None;
+                };
                 Some(Found {
                     id,
                     key: memory.index.shared_key(id)?,
@@ -142,7 +148,10 @@ impl Engine {
             execution,
         );
         drop(memory);
-        view
+        let mut view = view?;
+        let absent = absent.iter();
+        view.note_lost_series(absent.map(|(key, range, visible)| (&**key, *range, *visible)));
+        Ok(view)
     }
 
     /// Adds the series that a selector selects, each with the timestamps to read.

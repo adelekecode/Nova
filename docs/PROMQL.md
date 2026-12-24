@@ -59,7 +59,8 @@ curl --get http://127.0.0.1:7424/prometheus/api/v1/query --data-urlencode 'query
 - An [error](#errors) never comes with a part of the result.
 - **Points that can't be read are left out, and `warnings` names them**, as Grafana shows: the series, and the time in
   seconds from the first to the last of them. Values that need them, such as a sum, are then missing or wrong. The first
-  ten times are named, and a count stands for the others. The setting `incomplete_answers = "refuse"` turns such an
+  ten times are named, and a count stands for the others. A metric without labels can stand for series that Nova doesn't
+  know, because it can't read the segment that had them. The setting `incomplete_answers = "refuse"` turns such an
   answer into an error with the code `INCOMPLETE`. [Why points can't be read](OPERATIONS.md#repairing-damaged-segments)
 
 ### Errors

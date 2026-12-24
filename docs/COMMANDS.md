@@ -90,11 +90,21 @@ how many at most, or `-` if that isn't known. It lists at most 100 of them:
 SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 60000 120000 -
 ```
 
+**A metric without labels there can stand for series that Nova doesn't know.** If a segment is damaged so badly that
+nothing says which series it had, any answer about a metric may lack some of them. Usually nothing says when its points
+were either, so every query of points says so, whatever its range, until the segment can be read again. After a backup
+that lacks such a segment was restored, the notes in it can name the time. Then only queries of that time say so. For a
+query of `cpu.usage{region="oslo"}`:
+
+```text
+SERIES 0 INCOMPLETE 1 cpu.usage -9223372036854775808 9223372036854775807 -
+```
+
 A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
-`nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into the
-error `INCOMPLETE`. `RANGE`, and commands of Redis such as `TS.RANGE`, have no place to say this, and come without the
-points that can't be read. With `AGGREGATION`, `TS.RANGE` and `TS.MRANGE` also leave out each bucket that lacks some of
-them, rather than answer a sum that is too small.
+`nova-cli` shows a line about it below the answer. The setting `incomplete_answers = "refuse"` turns such answers into
+the error `INCOMPLETE`, also those of the following commands. `RANGE`, and commands of Redis such as `TS.RANGE`, have
+no other way to say this, and come without the points that can't be read. With `AGGREGATION`, `TS.RANGE` and
+`TS.MRANGE` also leave out each bucket that lacks some of them, rather than answer a sum that is too small.
 
 A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
 than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
