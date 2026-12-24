@@ -487,8 +487,11 @@ Positions of replication fit this: every archived log begins with the ID of its 
   position of its first log, and a checksum of its own. Earlier builds ignore it. A damaged one counts as missing: the
   backup alone can still be restored, and with `--logs` it is refused. A restore with `--logs` also refuses logs of
   another stream, and a gap in the positions.
-- **A restored database gets a new stream ID.** Its own logs have the changes that the restore carried out, without
-  positions of the old stream. Its replicas need a copy, as after any restore.
+- **A restored database gets a new stream ID.** The restore copies neither `REPLICATION` nor `POSITION`, and its own logs
+  have the changes that it carried out, without positions of the old stream. With the archive on, its first start makes
+  a new stream, and counts the data from before as change 1, as for any database with data. So only backups made after
+  the restore fit its archive. The old data directory and its archive stay as they are. Its replicas need a copy, as
+  after any restore.
 - **A replica can keep an archive of its own.** Its logs have the positions of its primary's stream, so its archive
   fits the primary's backups, and serves when the primary's disk is gone.
 

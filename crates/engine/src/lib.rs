@@ -293,6 +293,12 @@ struct Hook {
     /// Runs when an operation of a background thread on the disk begins, and counts already.
     #[cfg(test)]
     background_disk: Option<Box<dyn Fn(Waiter) + Send + Sync>>,
+    /// Replaces how the thread that looks at the disk makes room.
+    #[cfg(test)]
+    room_from_thread: Option<Box<dyn Fn(u64) -> u64 + Send>>,
+    /// Runs when a write tries to make room.
+    #[cfg(test)]
+    room_from_write: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// What an engine accepts before it refuses writes.
@@ -964,7 +970,7 @@ impl Engine {
     fn open_with_hook(
         directory: &Path,
         options: impl Into<EngineOptions>,
-        #[cfg_attr(not(test), expect(unused_mut, reason = "only tests replace the disk"))] mut hook: Hook,
+        mut hook: Hook,
     ) -> Result<Self, EngineError> {
         let EngineOptions {
             limits,
@@ -1012,16 +1018,7 @@ impl Engine {
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
-        let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
-            let directory = directory.to_owned();
-            Box::new(move || DiskUse::of(&directory))
-        };
-        #[cfg(test)]
-        let look = hook.disk.take().unwrap_or(look);
-        let (woken, kept) = (Arc::clone(&signals), directory.to_owned());
-        let room = move |needed| make_room(&kept, needed);
-        let disk = DiskWatch::start(disk_limits, look, move || woken.request(), room)
-            .map_err(WalError::from)?;
+        let disk = watch_disk(directory, disk_limits, &signals, &mut hook)?;
 
         let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
         let replicating = Replication::lock_for(replication, &active);
@@ -2475,6 +2472,10 @@ impl Shared {
         let disk = self.disk.as_ref()?;
         let free = disk.shortage()?;
         if disk.take_room_attempt() {
+            #[cfg(test)]
+            if let Some(call) = &self.hook.room_from_write {
+                call();
+            }
             let freed = make_room(&self.directory, disk.room_needed().unwrap_or(1));
             disk.add_freed(freed);
             return disk.shortage();
@@ -2954,6 +2955,30 @@ fn lock_directory(directory: &Path) -> Result<File, EngineError> {
         }
         Err(TryLockError::Error(error)) => Err(WalError::from(error).into()),
     }
+}
+
+/// Starts the thread that looks at the disk, and makes room on it.
+fn watch_disk(
+    directory: &Path,
+    limits: DiskLimits,
+    signals: &Arc<Signals>,
+    hook: &mut Hook,
+) -> Result<Option<DiskWatch>, EngineError> {
+    let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
+        let directory = directory.to_owned();
+        Box::new(move || DiskUse::of(&directory))
+    };
+    // Only tests replace the disk.
+    #[cfg(not(test))]
+    let _ = hook;
+    #[cfg(test)]
+    let look = hook.disk.take().unwrap_or(look);
+    let kept = directory.to_owned();
+    let room: Box<dyn Fn(u64) -> u64 + Send> = Box::new(move |needed| make_room(&kept, needed));
+    #[cfg(test)]
+    let room = hook.room_from_thread.take().unwrap_or(room);
+    let woken = Arc::clone(signals);
+    Ok(DiskWatch::start(limits, look, move || woken.request(), room).map_err(WalError::from)?)
 }
 
 /// Deletes the oldest kept logs, for restores to a moment and for replicas, until `needed` bytes are free. The oldest

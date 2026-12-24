@@ -80,7 +80,7 @@ pub(super) fn plan(
     now_ms: i64,
     options: &RestoreLogs,
 ) -> Result<(Stopped, Vec<Part>), EngineError> {
-    let start = noted_start(backup)?;
+    let start = noted_start(backup, backup_ms)?;
     if let Until::Time(time) = options.until {
         check_time(time, backup_ms, now_ms)?;
     }
@@ -100,8 +100,17 @@ pub(super) fn plan(
             if number == first_log {
                 return refuse(format!(
                     "{} has no log {number}, where the logs after the backup begin. It may have gone to make room on \
-                     the disk. Choose a later backup",
-                    old.display()
+                     the disk. {}. Choose a later backup",
+                    old.display(),
+                    only_the_backup(backup_ms)
+                ));
+            }
+            let numbers = logs::all_numbers(old).map_err(WalError::from)?;
+            if numbers.iter().any(|later| *later > number) {
+                return refuse(format!(
+                    "{} has no log {number}, but later ones: changes are missing. {}",
+                    old.display(),
+                    last_moment(&stopped, backup_ms)
                 ));
             }
             break;
@@ -114,14 +123,14 @@ pub(super) fn plan(
             return refuse(format!(
                 "{} belongs to another history than the backup. {}",
                 path.display(),
-                last_moment(&stopped)
+                last_moment(&stopped, backup_ms)
             ));
         };
         if at.position != expected {
             return refuse(format!(
                 "{} doesn't begin where the logs before it end: changes are missing. {}",
                 path.display(),
-                last_moment(&stopped)
+                last_moment(&stopped, backup_ms)
             ));
         }
         expected = start.position + stopped.changes;
@@ -143,7 +152,7 @@ pub(super) fn plan(
             return refuse(format!(
                 "{} is damaged at byte {end_byte}. {}",
                 path.display(),
-                last_moment(&stopped)
+                last_moment(&stopped, backup_ms)
             ));
         }
         stopped.log = number;
@@ -252,27 +261,40 @@ fn check_end(stopped: &Stopped, options: &RestoreLogs) -> Result<(), EngineError
 }
 
 /// Returns where the logs after a backup begin, or refuses.
-fn noted_start(backup: &Path) -> Result<LogStart, EngineError> {
+fn noted_start(backup: &Path, backup_ms: i64) -> Result<LogStart, EngineError> {
     match nova_storage::position::read(backup).map_err(WalError::from)? {
         Noted::At(start) => Ok(start),
         Noted::Missing => refuse(format!(
             "{} doesn't say where the logs after it begin: the database didn't archive logs when it was made. Choose a \
-             backup made after log_archive_max_bytes was set, or restore it without --logs",
-            backup.display()
+             backup made after log_archive_max_bytes was set. {}, without --logs",
+            backup.display(),
+            only_the_backup(backup_ms)
         )),
         Noted::Damaged(reason) => refuse(format!(
-            "{} is damaged ({reason}), so the logs after the backup can't be found. Restore it without --logs, or \
-             choose another backup",
-            backup.join(nova_storage::position::FILE_NAME).display()
+            "{} is damaged ({reason}), so the logs after the backup can't be found. {}, without --logs, or choose \
+             another backup",
+            backup.join(nova_storage::position::FILE_NAME).display(),
+            only_the_backup(backup_ms)
         )),
     }
 }
 
-fn last_moment(stopped: &Stopped) -> String {
+/// Says up to which moment a restore is possible, at a refusal.
+fn last_moment(stopped: &Stopped, backup_ms: i64) -> String {
     match stopped.mark_before {
-        Some(ms) => format!("The last moment before it is {}", UtcTime::from_millis(ms)),
-        None => "No moment after the backup can be reached".to_owned(),
+        Some(ms) => format!(
+            "A restore is possible up to {}, the last moment before it",
+            UtcTime::from_millis(ms)
+        ),
+        None => only_the_backup(backup_ms),
     }
+}
+
+fn only_the_backup(backup_ms: i64) -> String {
+    format!(
+        "Only the backup itself can be restored, which reaches {}",
+        UtcTime::from_millis(backup_ms)
+    )
 }
 
 const fn refusal(text: String) -> EngineError {
@@ -374,6 +396,7 @@ mod tests {
         write(&engine, 4..=4);
         engine.move_logs_to_segments().unwrap();
         write(&engine, 5..=5);
+        engine.move_logs_to_segments().unwrap();
         thread::sleep(Duration::from_millis(20));
         let moment = system_time();
         thread::sleep(Duration::from_millis(20));
@@ -403,6 +426,10 @@ mod tests {
             assert_eq!(stopped.is_end, until == Until::End, "{name}");
             assert_eq!(stopped.is_moment, until != Until::End, "{name}");
             assert_eq!(timestamps(&restored), expected, "{name}");
+            // A history of its own: the server starts a new stream for it.
+            for file in ["POSITION", "REPLICATION"] {
+                assert!(!restored.join(file).exists(), "{name}: {file}");
+            }
         }
         // The backup alone.
         let restored = places.path().join("alone");
@@ -456,7 +483,9 @@ mod tests {
         engine.back_up(places.path(), Some("other")).unwrap();
         write(&engine, 4..=7);
         drop(engine);
-        assert!(refused(other.path(), Until::End).contains("another history"));
+        let refusal = refused(other.path(), Until::End);
+        assert!(refusal.contains("another history"), "{refusal}");
+        assert!(refusal.contains("Only the backup itself"), "{refusal}");
 
         // A server that runs there.
         let engine = Engine::open_with_options(old.path(), engine_options(7)).unwrap();
@@ -469,6 +498,41 @@ mod tests {
         assert_eq!(error.code(), "DATA_DIRECTORY_LOCKED", "{error}");
         assert!(!restored.exists());
         drop(engine);
+
+        // A gap.
+        let kept = old.path().join(crate::logs::KEPT_DIRECTORY_NAME);
+        let list = || {
+            let mut names: Vec<_> = std::fs::read_dir(&kept)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            names.sort();
+            names
+        };
+        // The background thread may still be moving the last one.
+        let started = std::time::Instant::now();
+        while list().len() < 3 {
+            assert!(started.elapsed() < Duration::from_secs(10), "{:?}", list());
+            thread::sleep(Duration::from_millis(1));
+        }
+        let names = list();
+        // The last one is the second after the backup, and the live log follows.
+        let last = names.last().unwrap().clone();
+        let gap = places.path().join("gap");
+        std::fs::rename(&last, &gap).unwrap();
+        let refusal = refused(old.path(), Until::End);
+        assert!(refusal.contains("changes are missing"), "{refusal}");
+        assert!(refusal.contains("A restore is possible up to"), "{refusal}");
+        std::fs::rename(&gap, &last).unwrap();
+
+        // A damaged POSITION counts as missing.
+        let position = backup.join("POSITION");
+        let mut bytes = std::fs::read(&position).unwrap();
+        bytes[5] ^= 1;
+        std::fs::write(&position, bytes).unwrap();
+        let refusal = refused(old.path(), Until::End);
+        assert!(refusal.contains("is damaged"), "{refusal}");
+        assert!(refusal.contains("Only the backup itself"), "{refusal}");
     }
 
     fn options_of_other() -> EngineOptions {

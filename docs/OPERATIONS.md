@@ -642,8 +642,11 @@ writes 1 GiB of logs a day needs 2 GiB for backups every night. `/status` shows 
 backups made after the archive was turned on can be restored with it.
 
 **Archived logs never change** once they are there, so any tool, such as `rsync`, can copy them elsewhere while the
-server runs. **An archive on the same disk doesn't help when the disk dies.** Copy it away as you copy backups. Turning
-the archive off (`0`) keeps the logs that are there, until space runs short.
+server runs. **An archive on the same disk doesn't help when the disk dies.** Copy it away as you copy backups.
+
+**Turning the archive off** (`0`) keeps the logs that are there, since a setting can be lost by accident, and backups of
+their time can still be restored with them. The server says at its start how much they take, and `/status` shows it as
+`kept_log_file_bytes`. They go when space runs short, the oldest first, or once a new archive reaches its limit.
 
 #### A DELETE by mistake
 
