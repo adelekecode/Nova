@@ -1219,7 +1219,9 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
     }
     // The voter never waits for the lock of the state, which is held while it is written to the disk: a slow disk would
     // stop its beats and answers, and hold up a handover.
-    // The role first, since the term is stored before it.
+    // The role first, since the term is stored before it. A term older than the one being stored is still true of the
+    // data: a replica stores a new term before it takes changes of that term, and a new primary confirms nothing before
+    // its term is stored, so the older term hides no confirmed change from the voters.
     let role = hub.role();
     let term = hub.last_term();
     let position = Position::new(hub.engine.replication_position().unwrap_or(0));
