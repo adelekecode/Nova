@@ -590,13 +590,7 @@ impl Shared {
                 .map_or(timestamp, |newest| newest.min(timestamp)),
         );
         // As for damaged blocks, a note of points that have all expired doesn't count, and isn't needed anymore.
-        let lasts = |note: &Gap| {
-            note.block.is_some()
-                || note
-                    .series
-                    .as_ref()
-                    .is_none_or(|key| note.end >= cutoffs.of(key))
-        };
+        let lasts = |note: &Gap| note.block.is_some() || !cutoffs.include(note);
         let mut gaps: Vec<_> = self.gaps.notes().into_iter().filter(lasts).collect();
         // They keep their place in the database, but the backup can only have what can be read, and notes say what it
         // lacks. One whose file was deleted to make room has only points that expired.

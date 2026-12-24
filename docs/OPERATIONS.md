@@ -716,9 +716,12 @@ system to forget its cached copy, because the damage may have been in memory or 
 the read goes on without its points, and the log names the series, the times and the file. Nova reads the block again
 after a second and after ten more. If it is still damaged then, Nova writes a note about it to the file `GAPS` in the
 data directory, and from then on the database needs that file to open. Notes are checked again at each start and once a
-day, and the note of a block that can be read again goes. `/status` shows `gaps` and `points_missing`, and `/metrics` has
-`nova_gaps`, `nova_points_missing`, and `nova_reads_repeated_total`, which counts blocks that were read again. A block that
-reads well the second time points to memory or a disk that isn't reliable.
+day, and the note of a block that can be read again goes. A restored database can also have notes about segments that
+its backup lacked. Such a note ends once its points would have expired, or `DELETE` covers all of its time, and the log
+says so. One that doesn't say when its points were [never ends by
+itself](rfcs/0020-backup-and-restore.md#when-notes-end). `/status` shows `gaps` and `points_missing`, and `/metrics`
+has `nova_gaps`, `nova_points_missing`, and `nova_reads_repeated_total`, which counts blocks that were read again. A
+block that reads well the second time points to memory or a disk that isn't reliable.
 
 The same command finds and repairs damaged blocks for good. Stop the server first:
 

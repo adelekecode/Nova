@@ -503,6 +503,11 @@ impl Rollups {
         limits.min().unwrap_or(Retention::FOREVER)
     }
 
+    /// Returns the longest limit for values, if there are any rollups.
+    pub fn longest(&self) -> Option<Retention> {
+        self.active().map(|rule| rule.rollup.retention).max()
+    }
+
     /// Counts the regular expressions in all of them.
     pub fn patterns(&self) -> usize {
         self.list.iter().map(|rule| rule.patterns()).sum()

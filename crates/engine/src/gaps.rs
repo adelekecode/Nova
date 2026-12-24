@@ -4,6 +4,9 @@
 //! too, the block counts as lost, but only in memory, and reads go on without it. The background thread reads it again
 //! after one and after ten seconds, and only then writes a note into `GAPS`, which the manifest then requires. Notes
 //! are checked again after each start and once a day, and a block that can be read again is back.
+//!
+//! Other notes are about whole segments that this database never got, because the backup or copy that it came from
+//! lacked them. They end once nobody could see the points anymore if they were there: see [`left_of`].
 
 use std::{
     path::Path,
@@ -24,8 +27,10 @@ use tracing::warn;
 
 use crate::EngineError;
 
+mod end;
 mod fit;
 
+pub use end::{Left, left_of};
 pub use fit::{MAX_WIDE, fit};
 
 /// When the background thread reads a block that may be lost again, after it was found and after the last attempt.
@@ -201,6 +206,21 @@ impl GapBook {
     /// Returns the notes of segments that this database never got.
     pub fn wide(&self) -> Vec<Gap> {
         self.lock().wide.clone()
+    }
+
+    /// Returns whether there are notes of segments that this database never got.
+    pub fn has_wide(&self) -> bool {
+        !self.lock().wide.is_empty()
+    }
+
+    /// Returns every note as it would be with others of segments that this database never got.
+    pub fn notes_with(&self, wide: &[Gap]) -> Vec<Gap> {
+        self.lock().notes.iter().chain(wide).cloned().collect()
+    }
+
+    /// Replaces the notes of segments that this database never got.
+    pub fn set_wide(&self, wide: Vec<Gap>) {
+        self.lock().wide = wide;
     }
 
     /// Returns how many notes and blocks that may be lost there are, and how many points they can have at most.

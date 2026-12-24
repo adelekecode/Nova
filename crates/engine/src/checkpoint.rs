@@ -27,7 +27,7 @@ use crate::{
     deletions::{Deletions, Hidden},
     disk::DiskWatch,
     durability::{BackgroundWatch, Waiter},
-    gaps::{self, Suspect},
+    gaps::{self, Left, Suspect},
     logs,
     memory::{self, Sealed},
     merge_policy::{Divided, FINISHED_BYTES, next_merge, next_relief},
@@ -750,6 +750,61 @@ impl Checkpointer {
         }
     }
 
+    /// Ends notes about segments that this database never got once nobody could see their points anymore, because they
+    /// would have expired or were deleted. Returns false if that couldn't be stored, and is tried again then. Deletions
+    /// must not be forgotten before it was.
+    fn end_notes(&mut self, cutoffs: Option<&Cutoffs>, deletions: &Deletions) -> bool {
+        let shared = Arc::clone(&self.shared);
+        if !shared.gaps.has_wide() || (cutoffs.is_none() && deletions.is_empty()) {
+            return true;
+        }
+        // Whoever makes a limit longer now waits for this, and no note ends after that whose points it keeps.
+        let _unchanged = shared.rules.hold();
+        let cutoffs = cutoffs.filter(|cutoffs| self.is_current(Some(cutoffs)));
+        let notes = shared.gaps.wide();
+        let (mut left, mut ended) = (Vec::with_capacity(notes.len()), Vec::new());
+        for note in &notes {
+            match gaps::left_of(note, cutoffs, deletions) {
+                Left::Some(note) => left.push(note),
+                Left::Expired => ended.push((note, "expired")),
+                Left::Deleted => ended.push((note, "deleted")),
+            }
+        }
+        if left == notes {
+            return true;
+        }
+        let generation = shared.gaps.next_generation();
+        let stored = shared.gaps.notes_with(&left);
+        let stored =
+            shared.with_reserve(|| Ok(store_gaps(&shared.directory, generation, &stored)?));
+        if let Err(error) = stored {
+            warn!(%error, "failed to store that points which couldn't be read aren't missed anymore");
+            return false;
+        }
+        for (note, reason) in &ended {
+            info!(
+                series = note.series.as_ref().map(ToString::to_string),
+                start = note.start,
+                end = note.end,
+                segment = note.segment,
+                reason,
+                "points that couldn't be read aren't missed anymore, so answers no longer mention them"
+            );
+        }
+        shared.gaps.set_wide(left.clone());
+        shared.write_memory().set_left_out(left);
+        let mut series: Vec<_> = ended
+            .iter()
+            .filter_map(|(note, _)| note.series.as_ref())
+            .collect();
+        series.sort_unstable();
+        series.dedup();
+        for series in series.chunks(KEYS_PER_LOCK) {
+            self.remove_series_without_points(series);
+        }
+        true
+    }
+
     /// Writes the notes about lost points, and makes the manifest require them.
     fn store_gaps(&self, notes: &[Gap]) {
         let shared = &self.shared;
@@ -1251,13 +1306,17 @@ impl Checkpointer {
             }
             self.shared.signals.report(|state| state.sweeps += 1);
         }
+        let deletions = self.shared.deletions();
+        let expired = self.removable();
+        // Notes have to know of deletions before those are forgotten.
+        let is_noted = self.end_notes(expired.as_ref(), &deletions);
         // A segment that can't be read may hold earlier values of expired points, or deleted points. Without a copy of
         // its index, nobody knows which.
         if self.unusable_at.is_some() && self.shared.lock_files().store.listed().is_none() {
             return Ok(());
         }
         self.seal_old_points();
-        let (cutoffs, deletions) = (self.removable_with_needs(), self.shared.deletions());
+        let cutoffs = self.removable_with_needs();
         if cutoffs.is_none() && deletions.is_empty() {
             return Ok(());
         }
@@ -1306,7 +1365,7 @@ impl Checkpointer {
                 // as it is now, and a deletion that applies to one of them isn't finished.
                 let segments = files.store.segments().to_vec();
                 let finished = plan.finished_deletions(&segments, files.store.first_log());
-                if !finished.is_empty() {
+                if is_noted && !finished.is_empty() {
                     self.shared.retire_deletions(&mut files, &finished)?;
                 }
                 break;

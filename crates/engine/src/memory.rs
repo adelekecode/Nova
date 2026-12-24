@@ -259,6 +259,17 @@ impl Lost {
             })
     }
 
+    /// Returns whether a series is known to lack points, so that the index needs it even if it has no others. A segment
+    /// that was deleted on purpose has only points that expired.
+    fn names(&self, key: &SeriesKey) -> bool {
+        let mut needed = self.unusable.iter().filter(|segment| !segment.is_released);
+        self.left_out.series.contains_key(key)
+            || needed.any(|segment| {
+                let index = segment.index.as_ref();
+                index.is_some_and(|index| index.get(key).is_some())
+            })
+    }
+
     /// Returns whether nothing is lost.
     pub fn is_empty(&self) -> bool {
         self.unusable.is_empty()
@@ -307,16 +318,8 @@ impl TimeRanges {
 }
 
 impl LeftOut {
-    /// Learns the notes of whole segments, or of all points of a series in a segment. Their numbers stay unused, so
-    /// that the notes never apply to a segment of this database.
-    fn new(
-        notes: Vec<Gap>,
-        store: &mut SegmentStore,
-        mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
-    ) -> Self {
-        if let Some(highest) = notes.iter().map(|note| note.segment).max() {
-            store.skip_segments_before(highest.saturating_add(1));
-        }
+    /// Learns the notes of whole segments, or of all points of a series in a segment.
+    fn new(notes: Vec<Gap>, mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>) -> Self {
         let mut series: HashMap<SeriesKey, Vec<_>> = HashMap::new();
         let mut every = Vec::new();
         for note in notes {
@@ -387,13 +390,22 @@ impl Memory {
 
     /// Learns what the store has at a start: the segments on disk, those that can't be read, and what notes say that
     /// segments had which this database never got. The index gets the series in those notes too, as it does those of
-    /// segments that can't be read, so that reads find them and say what they lack.
+    /// segments that can't be read, so that reads find them and say what they lack. The numbers of those segments stay
+    /// unused, so that the notes never apply to a segment of this database.
     pub fn learn_store(&mut self, store: &mut SegmentStore, left_out: Vec<Gap>) {
+        if let Some(highest) = left_out.iter().map(|note| note.segment).max() {
+            store.skip_segments_before(highest.saturating_add(1));
+        }
         for segment in store.segments() {
             self.add_disk_segment(Arc::clone(segment));
         }
         self.set_unusable(store);
-        let left_out = LeftOut::new(left_out, store, |key| self.index.share(key));
+        self.set_left_out(left_out);
+    }
+
+    /// Learns the notes about segments that this database never got, in place of those before.
+    pub fn set_left_out(&mut self, notes: Vec<Gap>) {
+        let left_out = LeftOut::new(notes, |key| self.index.share(key));
         self.lost.left_out = Arc::new(left_out);
     }
 
@@ -654,7 +666,8 @@ impl Memory {
     }
 
     /// Removes those of some series from the index that have no points in memory. The caller has made
-    /// sure that they have none on disk. Returns how many were removed.
+    /// sure that they have none on disk. Series that are known to lack points stay, since reads wouldn't say so without
+    /// them. Returns how many were removed.
     pub fn remove_unused(&mut self, series: &[&SeriesKey]) -> u64 {
         let storing: HashSet<_> = self.storing_mut().iter().copied().collect();
         let mut removed = 0;
@@ -665,7 +678,7 @@ impl Memory {
             let has_points = self
                 .segments()
                 .any(|segment| segment.series.contains_key(&id));
-            if !has_points && !storing.contains(&id) {
+            if !has_points && !storing.contains(&id) && !self.lost.names(key) {
                 self.index.remove(id);
                 removed += 1;
             }

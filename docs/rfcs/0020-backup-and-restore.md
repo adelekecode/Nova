@@ -188,8 +188,8 @@ The answer, the log, `/status`, and `BACKUP` say how many blocks are damaged. `n
 
 **A backup that lacks segments says so in the same places.** The answer, `/status`, and `BACKUP` say how many
 segments of the database this backup left out, because the server couldn't read them. Notes that the database only
-brought along from an earlier restore aren't counted there: nothing can remove them, so every backup would count them,
-and a script would never delete a backup again. `nova-cli` warns and exits with 3:
+brought along from an earlier restore aren't counted there: they can last [for years](#when-notes-end), so every backup
+would count them, and a script would never delete a backup again. `nova-cli` warns and exits with 3:
 
 > WARNING: this backup lacks the points of 2 segments of the database, which the server couldn't read. **Keep your
 > older backups:** they may have them. Don't let a script delete them before you have checked.
@@ -217,6 +217,62 @@ or nothing could be read. A file that a newer version wrote is refused too, sinc
 3, as for any restore with damage.
 
 Checksums find accidents. They don't protect from someone who changes a backup on purpose.
+
+### When notes end
+
+A note without a block is about a segment that this database never got, so nothing can bring its points back. Until the
+note ends, answers say [`INCOMPLETE`](../COMMANDS.md#queries), and with `incomplete_answers = "refuse"` they are
+errors. If it says neither which series nor when, that is every answer about points.
+
+**By itself: built.** A note ends once no read could see its points even if they were there:
+
+| What the note says | It ends once |
+| --- | --- |
+| Series and time | The last of its points would have expired, or clients have deleted all of its time. `DELETE` is so a way to say that nobody misses them |
+| Time, but not the series | They would have expired under the longest limit that any series can have. A deletion doesn't end it, since each is only for some series |
+| Neither | Never. Nothing says when its points were, and a point can have any time, also one in the future |
+
+- **The rules are those for removing points from disk:** the limits and the clock must have been the same for ten
+  minutes, and a clock that is ahead doesn't count beyond the newest point. A replica goes by the clock of its primary.
+  So a mistake with the clock or a limit doesn't end a note that is still needed.
+- **A deletion is forgotten once its points are gone from every file,** and no file has those of a note. So notes learn
+  of each deletion first. What it leaves at the beginning and the end is stored. A part in the middle stays in the
+  note, which then says that more may be missing than is.
+- **The log names each note that ended,** with its series, times, segment and the reason.
+- A backup doesn't copy notes that have ended by these rules, and a replica ends its own.
+
+**By a person: proposed, not built.** With `forever` as a limit, or without a time, only a person can say that the
+points are gone. Others do this in two ways. Redis doesn't start with a damaged file. `redis-check-aof --fix` cuts it
+while the server is stopped, and its documentation doesn't mention any record of what was lost. Ceph and Elasticsearch
+have a command for it that names what is lost and says so in its words: `mark_unfound_lost`, and
+`allocate_empty_primary` with `accept_data_loss`.
+
+`nova-server repair` already gives up a lost file on purpose, with `--without RULES`. It gets one more option of that
+kind:
+
+```bash
+nova-server repair --data-dir ./nova-data --accept-loss 17
+```
+
+- **The number is that of the segment,** and the option can be repeated. `repair` without it lists what can be
+  accepted: the number, the series and times if they are known, when Nova noticed, and whether the file is there. There
+  is no word for all of them, so that everyone looks at the list first.
+- **It ends the notes of that segment** that have no block. For a segment that is still in the manifest but can't be
+  opened, it also takes it out, and keeps the file with `.lost-1` added to its name. That matters as much: while such a
+  segment is waited for, nothing older is merged and no points are removed from disk.
+- **Without `--apply`, it only says what would change:** also that earlier values can become visible again, where the
+  lost points had replaced them, and that older backups may still have them.
+- **There is always a record.** The output names each note, and the [record of administrative
+  commands](../OPERATIONS.md#who-did-what) gets an entry if it is kept in a file, as for every `repair --apply`.
+- **On a replica, the same step is needed,** since it brought the notes along with its copy. Copies and backups that
+  are made after it don't have them. An earlier backup still does, and so does what is restored from it.
+- **Why not a command for clients?** It would need a record in the log, which older replicas can't read, for something
+  that happens once in years. A server whose answers are all refused loses nothing by a stop, and one that only marks
+  them can wait for a quiet hour.
+
+**Better than either is to know the times.** If the manifest and `BACKUP` had the first and last timestamp of each
+segment, every new note would have a time, only reads of that time would be marked, and the note would end by itself.
+That needs new versions of both files, so it belongs to their next change.
 
 ### Files that are missing
 
@@ -566,7 +622,7 @@ The owner decided these on 14 December 2026:
 
 ## Open questions
 
-- When notes of segments that a restored database never got should leave `GAPS`. Queries stop reporting them once
-  their points would have expired, but the notes stay, and take room, until something removes them.
+- Whether a person can end a note with `repair --accept-loss`, and whether the manifest and `BACKUP` should have the
+  times of each segment, see [When notes end](#when-notes-end).
 - Whether `nova-server repair` should take damaged blocks from a backup, if it has the same segment.
 - Whether `nova-server` should also make a backup of a stopped database. Copying the directory does the same.
