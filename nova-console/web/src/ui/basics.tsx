@@ -106,7 +106,7 @@ export function Segments<T extends string>({ label, options, value, onChange }: 
   return (
     <div role="group" aria-label={label} className="inline-flex rounded-md bg-sunken p-0.5">
       {options.map(([option, name]) => (
-        <button key={option} type="button" aria-pressed={option === value} onClick={() => onChange(option)} className={`h-7 rounded-[5px] px-2.5 text-[13px] font-semibold transition-colors ${option === value ? "bg-surface text-ink shadow-[0_0_0_1px_var(--line)]" : "text-muted hover:text-ink"}`}>
+        <button key={option} type="button" aria-pressed={option === value} onClick={() => onChange(option)} className={`min-h-7 rounded-[5px] px-2.5 py-1 text-[13px] leading-tight font-semibold transition-colors ${option === value ? "bg-surface text-ink shadow-[0_0_0_1px_var(--line)]" : "text-muted hover:text-ink"}`}>
           {name}
         </button>
       ))}
@@ -175,6 +175,17 @@ export function Select({ label, hint, className = "", children, ...rest }: { lab
 /** A button with a list below it. Escape, a click elsewhere, and a choice close it. */
 export function Menu({ label, button, children, align = "left", side = "below" }: { label: string; button: ReactNode; children: ReactNode; align?: "left" | "right"; side?: "below" | "above" }) {
   const ref = useRef<HTMLDetailsElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  // On a phone, a button can stand so that its list would begin or end beside the page.
+  const keepOnPage = () => {
+    const element = list.current;
+    if (!element || !ref.current?.open) return;
+    element.style.translate = "";
+    const { left, right } = element.getBoundingClientRect();
+    const most = document.documentElement.clientWidth - 8;
+    const by = left < 8 ? 8 - left : right > most ? Math.max(most - right, 8 - left) : 0;
+    if (by) element.style.translate = `${by}px`;
+  };
   useEffect(() => {
     const close = (event: Event) => {
       if (event instanceof KeyboardEvent ? event.key === "Escape" : !ref.current?.contains(event.target as Node)) ref.current?.removeAttribute("open");
@@ -184,9 +195,9 @@ export function Menu({ label, button, children, align = "left", side = "below" }
     return () => (document.removeEventListener("pointerdown", close), document.removeEventListener("keydown", close));
   }, []);
   return (
-    <details ref={ref} className="relative">
+    <details ref={ref} className="relative" onToggle={keepOnPage}>
       <summary aria-label={label} className="list-none rounded-md [&::-webkit-details-marker]:hidden">{button}</summary>
-      <div className={`arrive absolute z-30 min-w-56 rounded-lg border border-line bg-surface p-1 shadow-float ${align === "left" ? "left-0" : "right-0"} ${side === "below" ? "top-full mt-1.5" : "bottom-full mb-1.5"}`} onClick={() => ref.current?.removeAttribute("open")}>
+      <div ref={list} className={`arrive absolute z-30 max-w-[calc(100vw-16px)] min-w-56 rounded-lg border border-line bg-surface p-1 shadow-float ${align === "left" ? "left-0" : "right-0"} ${side === "below" ? "top-full mt-1.5" : "bottom-full mb-1.5"}`} onClick={() => ref.current?.removeAttribute("open")}>
         {children}
       </div>
     </details>

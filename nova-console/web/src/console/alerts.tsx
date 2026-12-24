@@ -838,7 +838,7 @@ function RuleForm({
                 {filters.length ? "Add another" : "Add a filter"}
               </Button>
               {!filters.length && (
-                <span className="ml-2 text-[13px] text-faint">
+                <span className="text-[13px] text-faint max-sm:block sm:ml-2">
                   Without one, every series of the metric is watched on its own.
                 </span>
               )}

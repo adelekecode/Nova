@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Link,
   NavLink,
   Outlet,
+  useLocation,
   useNavigate,
   useOutletContext,
   useParams,
@@ -71,6 +72,15 @@ export function Shell({ user }: { user: User }) {
     addEventListener("keydown", press);
     return () => removeEventListener("keydown", press);
   }, []);
+
+  // On a phone, the pages are a row that is wider than the screen. The one that is open should be in it.
+  const pages = useRef<HTMLElement>(null);
+  const { pathname } = useLocation();
+  const isLoaded = Boolean(current);
+  useEffect(() => {
+    const row = pages.current, open = row?.querySelector<HTMLElement>("[aria-current=page]");
+    if (row && open) row.scrollLeft = open.offsetLeft - row.offsetLeft - (row.clientWidth - open.offsetWidth) / 2;
+  }, [pathname, isLoaded]);
 
   const openNew = () => setNewOpen(true);
   const signOut = async () => {
@@ -166,6 +176,7 @@ export function Shell({ user }: { user: User }) {
           </div>
 
           <nav
+            ref={pages}
             aria-label="Database"
             className="scroll-x col-span-full flex min-h-2.5 gap-0.5 py-2 lg:row-start-3 lg:flex-col lg:self-start lg:py-0"
           >
