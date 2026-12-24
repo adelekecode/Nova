@@ -21,8 +21,8 @@ use std::{
 use nova_metrics::Counter;
 use nova_storage::{
     BlockFault, BlockPoints, Gap, GapFault, GapSummary, MAX_GAPS, OpenFiles,
-    Segment as DiskSegment, SegmentBlock, StorageError, damaged, load_gaps, segment_number,
-    store_gaps,
+    Segment as DiskSegment, SegmentBlock, SegmentStore, StorageError, damaged, load_gaps,
+    segment_number, store_gaps,
 };
 use nova_types::SeriesKey;
 use tracing::warn;
@@ -33,7 +33,7 @@ mod end;
 mod fit;
 
 pub use end::{Left, left_of};
-pub use fit::{MAX_WIDE, fit};
+pub use fit::{MAX_WIDE, fit, fit_apart};
 
 /// When the background thread reads a block that may be lost again, after it was found and after the last attempt.
 pub const CHECKS: [Duration; 2] = if cfg!(test) {
@@ -106,15 +106,19 @@ impl GapBook {
         Ok(book)
     }
 
-    /// Settles the notes with the live segments, also those that can't be read, in ascending order. Notes of blocks of
-    /// other segments are gone, since a repair or a merge replaced them. Notes without a block of live segments wait
-    /// until a repair replaces the segment, so that nothing counts twice. Returns all notes if some went.
-    pub fn settle(&self, live: &[u64]) -> Option<Vec<Gap>> {
+    /// Settles the notes with the live segments, also those that can't be read, and those that can, each in ascending
+    /// order. Notes of blocks of other segments are gone, since a repair or a merge replaced them. Notes without a block
+    /// of segments that can be read wait until a repair replaces the segment, so that nothing counts twice. Returns all
+    /// notes if some went.
+    pub fn settle(&self, live: &[u64], readable: &[u64]) -> Option<Vec<Gap>> {
         let is_live = |note: &Gap| live.binary_search(&note.segment).is_ok();
+        let is_readable = |note: &Gap| readable.binary_search(&note.segment).is_ok();
         let mut state = self.lock();
         let before = state.notes.len();
         state.notes.retain(is_live);
-        let (waiting, wide) = mem::take(&mut state.wide).into_iter().partition(is_live);
+        let (waiting, wide) = mem::take(&mut state.wide)
+            .into_iter()
+            .partition(is_readable);
         state.wide = wide;
         state.waiting = waiting;
         self.count
@@ -122,29 +126,18 @@ impl GapBook {
         (state.notes.len() < before).then(|| state.all())
     }
 
-    /// Does what [`GapBook::settle`] does, and stores the notes in a directory if some went, since the next start would
-    /// otherwise forget them again. A failure to store them only goes to the log.
-    pub fn settle_stored(&self, directory: &Path, live: &[u64]) {
-        if let Some(notes) = self.settle(live)
+    /// Does what [`GapBook::settle`] does with the segments of a store, and stores the notes in a directory if some
+    /// went, since the next start would otherwise forget them again. A failure to store them only goes to the log.
+    pub fn settle_stored(&self, directory: &Path, store: &SegmentStore) {
+        let mut readable = store.numbers();
+        readable.sort_unstable();
+        let mut live = store.live_numbers().to_vec();
+        live.sort_unstable();
+        if let Some(notes) = self.settle(&live, &readable)
             && let Err(error) = store_gaps(directory, self.next_generation(), &notes)
         {
             warn!(%error, "failed to forget notes of blocks of segments that are gone");
         }
-    }
-
-    /// Forgets notes without a block whose points have all expired, given the first time of each series that has not.
-    /// Returns all notes if any went.
-    pub fn expire(&self, cutoff: impl Fn(&SeriesKey) -> i64) -> Option<Vec<Gap>> {
-        let lasts = |note: &Gap| {
-            note.series
-                .as_ref()
-                .is_none_or(|key| note.end >= cutoff(key))
-        };
-        let mut state = self.lock();
-        let before = state.wide.len() + state.waiting.len();
-        state.wide.retain(lasts);
-        state.waiting.retain(lasts);
-        (state.wide.len() + state.waiting.len() < before).then(|| state.all())
     }
 
     /// Returns whether a block may be lost that the background thread hasn't been told about, and forgets that.
@@ -260,9 +253,12 @@ impl GapBook {
         !self.lock().wide.is_empty()
     }
 
-    /// Returns every note as it would be with others of segments that this database never got.
+    /// Returns every note as it would be with others of segments that this database never got. Notes that wait for a
+    /// repair to replace their segment stay as they are.
     pub fn notes_with(&self, wide: &[Gap]) -> Vec<Gap> {
-        self.lock().notes.iter().chain(wide).cloned().collect()
+        let state = self.lock();
+        let all = state.notes.iter().chain(wide).chain(&state.waiting);
+        all.cloned().collect()
     }
 
     /// Replaces the notes of segments that this database never got.
@@ -465,7 +461,6 @@ fn fault_of(error: &StorageError) -> GapFault {
 #[cfg(test)]
 mod tests {
     use nova_storage::{Gap, GapFault, store_gaps};
-    use nova_types::SeriesKey;
     use tempfile::tempdir;
 
     use super::GapBook;
@@ -485,9 +480,9 @@ mod tests {
     }
 
     /// Notes of blocks of segments that are gone go, and notes without a block of segments still in use count only once
-    /// they are gone. Notes without a block go once all their points expired, also those that wait.
+    /// they are gone. Until then they are stored with the others, also when those change.
     #[test]
-    fn notes_settle_with_the_segments_and_expire() {
+    fn notes_settle_with_the_segments() {
         let directory = tempdir().unwrap();
         let notes = [
             note(1, Some(8), "cpu", 100),
@@ -495,6 +490,7 @@ mod tests {
             note(2, Some(8), "mem", 200),
             note(2, None, "mem", 200),
             note(3, None, "disk", 300),
+            note(7, None, "net", 400),
         ];
         store_gaps(directory.path(), 1, &notes).unwrap();
         let book = GapBook::load(directory.path()).unwrap();
@@ -502,25 +498,18 @@ mod tests {
             let places = notes.into_iter().map(|note| (note.segment, note.block));
             places.collect::<Vec<_>>()
         };
-        let all = book.settle(&[2, 7]).unwrap();
+        // Segment 7 is in use, but can't be read, so a repair can't be replacing it.
+        let all = book.settle(&[2, 7], &[2]).unwrap();
         assert_eq!(
             segments(all),
-            [(2, Some(8)), (1, None), (3, None), (2, None)]
+            [(2, Some(8)), (1, None), (3, None), (7, None), (2, None)]
         );
-        assert_eq!(segments(book.wide()), [(1, None), (3, None)]);
-        assert_eq!(book.totals(), (3, 15));
-        assert!(book.settle(&[2, 7]).is_none());
+        assert_eq!(segments(book.wide()), [(1, None), (3, None), (7, None)]);
+        assert_eq!(book.totals(), (4, 20));
+        assert!(book.settle(&[2, 7], &[2]).is_none());
 
-        let cutoff = |key: &SeriesKey| {
-            if key.metric.as_str() == "cpu" {
-                101
-            } else {
-                250
-            }
-        };
-        let all = book.expire(cutoff).unwrap();
-        assert_eq!(segments(all), [(2, Some(8)), (3, None)]);
-        assert_eq!(segments(book.wide()), [(3, None)]);
-        assert!(book.expire(cutoff).is_none());
+        let left = [note(3, None, "disk", 300)];
+        let all = book.notes_with(&left);
+        assert_eq!(segments(all), [(2, Some(8)), (3, None), (2, None)]);
     }
 }

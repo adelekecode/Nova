@@ -96,6 +96,7 @@ impl SegmentInspection {
         let notes = LossNotes {
             directory: &self.data_directory,
             noticed_ms: system_time(),
+            fit: |notes, number| crate::gaps::fit_apart(notes, Some(number)),
         };
         with_deleted_points(&self.deletions, |deleted| {
             nova_storage::repair_segments(

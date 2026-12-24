@@ -209,14 +209,6 @@ impl SegmentStore {
         &self.segments
     }
 
-    /// Returns the numbers of all live segments, also of those that can't be read, in ascending order.
-    #[must_use]
-    pub fn live_numbers(&self) -> Vec<u64> {
-        let mut numbers = self.manifest.segments.clone();
-        numbers.sort_unstable();
-        numbers
-    }
-
     /// Returns the numbers of the live segments that can be read, in the same order. The names of their files have
     /// them.
     #[must_use]
@@ -1016,26 +1008,36 @@ fn list_segment_files(directory: &Path) -> Result<Vec<ListedFile>, StorageError>
 
 /// Returns the files of the live segments, oldest first, without creating or opening anything.
 pub fn live_paths(directory: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let numbers = live_segment_numbers(directory)?;
+    let paths = numbers
+        .iter()
+        .map(|&number| segment_path(directory, number));
+    Ok(paths.collect())
+}
+
+/// Returns the numbers of the live segments in a directory, also of those that can't be read, oldest first, without
+/// creating or opening anything.
+///
+/// # Errors
+///
+/// Returns an error if the manifest is damaged, or is missing although there are segments.
+pub fn live_segment_numbers(directory: &Path) -> Result<Vec<u64>, StorageError> {
     if !directory
         .try_exists()
         .map_err(|error| StorageError::io(directory, error))?
     {
         return Ok(Vec::new());
     }
-    let numbers = match Manifest::load(directory)? {
-        Some(manifest) => manifest.segments,
+    match Manifest::load(directory)? {
+        Some(manifest) => Ok(manifest.segments),
         None if list_segment_files(directory)?
             .iter()
             .any(|file| !file.temporary) =>
         {
-            return Err(StorageError::MissingManifest(directory.to_owned()));
+            Err(StorageError::MissingManifest(directory.to_owned()))
         }
-        None => Vec::new(),
-    };
-    let paths = numbers
-        .iter()
-        .map(|&number| segment_path(directory, number));
-    Ok(paths.collect())
+        None => Ok(Vec::new()),
+    }
 }
 
 pub fn open_live(

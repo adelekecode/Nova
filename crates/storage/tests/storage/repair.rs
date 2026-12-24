@@ -89,6 +89,7 @@ const fn notes(directory: &Path) -> LossNotes<'_> {
     LossNotes {
         directory,
         noticed_ms: 7,
+        fit: |notes, _| notes,
     }
 }
 

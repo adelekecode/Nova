@@ -159,6 +159,9 @@ pub struct LossNotes<'a> {
     pub directory: &'a Path,
     /// When a block without a note was found lost, in Unix milliseconds.
     pub noticed_ms: i64,
+    /// Returns notes that fit into `GAPS` and say at least what the given ones say, without joining those of the given
+    /// segment with others.
+    pub fit: fn(Vec<Gap>, u64) -> Vec<Gap>,
 }
 
 /// A segment that another one has replaced.
@@ -445,6 +448,7 @@ pub fn repair_segments(
         stored.retain(|note| note.block.is_some() || note.segment != number);
         if !carried.is_empty() || stored.len() < earlier {
             stored.extend(carried);
+            stored = (notes.fit)(stored, number);
             generation += 1;
             store_gaps(notes.directory, generation, &stored)?;
         }

@@ -43,5 +43,7 @@ block often comes from a disk that is failing, so other files can follow.
 
 The line is gone once Nova runs again after the repair, since there is nothing left to repair. The points are still
 missing, though, so answers go on saying so, and `/status` goes on counting them in `gaps` and `points_missing`, also
-after a restart, a merge, or a backup and its restore. The note goes once all of its points would have expired. Once you
-no longer need the kept file with `.damaged-` in its name, you can delete it.
+after a restart, a merge, or a backup and its restore. The note goes once all of its points would have expired or clients
+deleted them. If you have the points nowhere else, you can also give them up: `repair` lists them under the number of
+the damaged segment, and [accepting the loss](../../OPERATIONS.md#accepting-a-loss) ends the note. Once you no longer
+need the kept file with `.damaged-` in its name, you can delete it.

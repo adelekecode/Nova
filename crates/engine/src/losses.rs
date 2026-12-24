@@ -10,8 +10,8 @@ use std::{
 };
 
 use nova_storage::{
-    Gap, StorageError, UnusableSegment, find_unusable_segments, keep_lost_files, load_gaps,
-    remove_lost_segments, store_gaps,
+    Gap, StorageError, UnusableSegment, find_unusable_segments, keep_lost_files,
+    live_segment_numbers, load_gaps, remove_lost_segments, store_gaps,
 };
 
 use crate::{EngineError, backup::left_out_notes, required, segments::lock_existing, system_time};
@@ -70,7 +70,9 @@ pub fn find_losses(data_directory: impl AsRef<Path>) -> Result<Losses, EngineErr
     required::check(data_directory)?;
     let mut losses: BTreeMap<u64, Loss> = BTreeMap::new();
     let now = system_time();
+    let mut readable = live_segment_numbers(&segments_directory)?;
     for found in find_unusable_segments(&segments_directory)? {
+        readable.retain(|&number| number != found.segment.number);
         let loss = losses.entry(found.segment.number).or_default();
         loss.waiting = Some(WaitingSegment {
             points: left_out_notes(&found.segment, now),
@@ -79,8 +81,13 @@ pub fn find_losses(data_directory: impl AsRef<Path>) -> Result<Losses, EngineErr
         });
     }
     let (_, notes) = load_gaps(data_directory)?;
-    // Those of blocks are about segments that can be read otherwise, which a repair writes again.
-    for note in notes.into_iter().filter(|note| note.block.is_none()) {
+    // Those of blocks are about segments that can be read otherwise, which a repair writes again. So are notes without a
+    // block of segments that can be read: a repair that stopped before the manifest no longer had the segment wrote
+    // them, and until one is done, the notes of the blocks count instead.
+    readable.sort_unstable();
+    let is_lost =
+        |note: &Gap| note.block.is_none() && readable.binary_search(&note.segment).is_err();
+    for note in notes.into_iter().filter(is_lost) {
         losses.entry(note.segment).or_default().notes.push(note);
     }
     Ok(Losses {

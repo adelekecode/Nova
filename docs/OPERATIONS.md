@@ -801,9 +801,10 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
 - **Answers go on saying what was lost.** Before the new segment takes the place of the damaged one, `--apply` writes
   into `GAPS` which series lack points, from when to when, and how many at most. Queries then still say that they are
   incomplete there, and `/status` counts the points in `points_missing`, after restarts, merges, and a backup and its
-  restore too. A note goes once all of its points would have expired. If the repair stops before the new segment is in
-  place, the notes of the damaged blocks still count, and the new ones only once a repair is done, so nothing counts
-  twice.
+  restore too. A note goes once all of its points would have expired or clients deleted them, or once you
+  [accept the loss](#accepting-a-loss) under the number of the damaged segment. If the repair stops before the new
+  segment is in place, the notes of the damaged blocks still count, and the new ones only once a repair is done, so
+  nothing counts twice.
 - **A query that works doesn't show that a block is intact.** Queries such as `SUM` or `MAX` can often use what the file
   says about a block without reading it. Only this command reads every block.
 - **There is no way back to an earlier version of Nova after a repair.** `--apply` writes the newest format of segments,
