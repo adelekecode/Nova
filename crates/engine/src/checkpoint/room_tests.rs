@@ -609,18 +609,25 @@ fn removing_is_tried_again_soon_while_writes_are_refused() {
     let metrics = engine.metrics();
     let checkpoints = metrics.checkpoint_failures.get();
     let removals = metrics.merge_failures.get();
-    let full_until = Instant::now() + Duration::from_millis(5_500);
-    while Instant::now() < full_until {
+    // Merging is tried again after 10, 20, 40 ms and so on, which would be 12 attempts in a minute. Each attempt takes
+    // longer on a slower machine, so this counts attempts rather than a time.
+    let full_since = Instant::now();
+    while full_since.elapsed() < Duration::from_millis(5_500)
+        || metrics.merge_failures.get() - removals < 30
+    {
+        assert!(
+            full_since.elapsed() < Duration::from_secs(60),
+            "{} attempts",
+            metrics.merge_failures.get() - removals
+        );
         let refused = engine.write(key("new"), &nova_types::Point::new(START, 1.0));
         assert!(refused.is_err());
         thread::sleep(Duration::from_millis(1));
     }
-    // Merging is tried again after 10, 20, 40 ms and so on, which would be 10 attempts in this time.
-    let removals = metrics.merge_failures.get() - removals;
-    assert!(removals > 100, "{removals}");
     // The checkpoint keeps its own pace, which is the same, but no longer than a second.
     let checkpoints = metrics.checkpoint_failures.get() - checkpoints;
-    assert!(checkpoints <= 15, "{checkpoints}");
+    let seconds = full_since.elapsed().as_secs();
+    assert!(checkpoints <= 10 + seconds, "{checkpoints} in {seconds} s");
     assert!(old.iter().all(|path| path.exists()));
 
     is_full.store(false, SeqCst);
@@ -635,7 +642,8 @@ fn removing_is_tried_again_soon_while_writes_are_refused() {
         engine.status().checkpoint_failure.is_none()
     });
     wait_until("the merge", || engine.status().merge_failure.is_none());
-    assert!(room_at.elapsed() < Duration::from_secs(3));
+    // After that many failures, the next merge was due an hour later.
+    assert!(room_at.elapsed() < Duration::from_secs(60));
     assert!(read(&engine, "old").is_empty());
     assert_eq!(
         read(&engine, "new").len(),

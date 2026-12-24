@@ -30,7 +30,7 @@ const FIRST_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 /// How long it waits at most.
-const MAX_WAIT: Duration = if cfg!(test) {
+pub(super) const MAX_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(8)
 } else {
     Duration::from_secs(60 * 60)

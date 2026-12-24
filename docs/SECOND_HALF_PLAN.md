@@ -58,7 +58,7 @@ work should be planned.
 | Item | What exists | What is missing |
 | --- | --- | --- |
 | Fuzz targets | For both protocols, PromQL, replication, and every file format of a database. They run each week | On 2026-12-21, the target `manifest` failed. It expects Nova to refuse a database whose segment is missing, and Nova opens it now and reports the segment |
-| Sanitizer and Miri | A weekly job for each | A complete run on GitHub. On 2026-12-21, one test with a limit of 2 seconds took 2.7 under the sanitizer, and one Miri job reached its limit of 90 minutes |
+| Sanitizer and Miri | A weekly job for each | A complete run on GitHub. On 2026-12-21, one test with a limit of 2 seconds took 2.7 under the sanitizer, and one Miri job reached its limit of 90 minutes. Both were changed on 2026-12-22, and three later tests whose limits depended on the machine's speed on 2026-12-24. Neither job has run since |
 | Label explosions | Limits on series, labels, and memory | A benchmark that shows the effect |
 | Background work | It has a thread of its own, checkpoints go before merges, it waits for room on a full disk, and it syncs large files in parts, so that writes don't wait for long on a slow one | Nothing that [the measurements](rfcs/0012-full-and-slow-disks.md#measuring-a-slow-disk) show |
 | Reading from replicas | Replicas answer queries, refuse writes, and show how far they are behind | Documentation of what a client can see after its own write, with a test for each statement |
@@ -674,8 +674,9 @@ must not change.
 **Partly done.** The coverage limits, the random tests, and the jobs exist. The first ten fuzz targets ran on GitHub
 and found nothing. **Missing:**
 
-- A complete weekly run on GitHub. The sanitizer stopped early, because two tests depend on how fast the machine is.
-  It reported no data race until then. Four fuzz targets were added after that run
+- A complete weekly run on GitHub. On 2026-12-21, the sanitizer ran every test and reported no data race, but one test
+  took longer than its limit. That test, the slow Miri job, and three newer tests whose limits depended on the
+  machine's speed have been changed since, and neither job has run again. Four fuzz targets were added after that run
 - A flame graph. The script needs the program `samply`, which wasn't installed on the test machine
 
 **Goal:** Every parser and file format is tested with random and damaged input, automatically.
