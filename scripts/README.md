@@ -138,12 +138,15 @@ whether something fails, in `samples.csv`. Once the first expiry has settled, it
 stretch without a restart, and fails if the slope per hour is clearly above zero and above the limit: 2 MiB of memory,
 one open file, 4 MiB on disk, eight files, and 50 series per hour, each with an option such as `--limit-resident-mib`.
 They come from the first runs on GitHub. The
-table at the end gives each slope with its uncertainty and the smallest leak that the run could have seen. A run too
+table at the end gives each slope with its uncertainty and the smallest leak that the run could have seen. On Linux it
+also shows, without judging them, the slopes of the bytes that jemalloc counts in use and of those it holds: the first
+growing is a leak, and only the second growing is the allocator keeping freed pages. A run too
 short to judge exits with 2. It also fails if a write or a chore was refused, no write was confirmed for 30 seconds,
 merges waited during the whole last half, or Nova reported a fault or an unusable segment. The samples stay in the file
 also when it fails or is interrupted.
 
-It runs for five hours [every Saturday](../.github/workflows/soak.yml), and for half an hour on a disk that takes 20 MB
+It runs for five hours [every Saturday](../.github/workflows/soak.yml), and when started by hand, with a number of
+restarts and the minutes before the fit as inputs, and for half an hour on a disk that takes 20 MB
 and 200 writes per second, through `systemd-run` as in `slow_disk.sh`. Runs of days work the same way with `--hours 72`,
 on a machine of their own. `--check` tries the judging of growth with made-up samples, in a second, as the normal
 checks do. `--minutes 1` tries the rest.
