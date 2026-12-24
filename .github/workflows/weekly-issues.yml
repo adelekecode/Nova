@@ -45,8 +45,10 @@ jobs:
           : > failed.tsv
           while IFS=$'\t' read -r id conclusion name url; do
             if [ "$conclusion" = cancelled ]; then
-              out_of_time=$(gh api --paginate "repos/$GH_REPO/check-runs/$id/annotations" \
-                --jq 'map(select(.message | startswith("The job has exceeded the maximum execution time"))) | length')
+              # One count for each page of annotations, added up.
+              out_of_time=$(gh api --paginate "repos/$GH_REPO/check-runs/$id/annotations?per_page=100" \
+                --jq 'map(select(.message | startswith("The job has exceeded the maximum execution time"))) | length' |
+                awk '{ sum += $1 } END { print sum + 0 }')
               [ "$out_of_time" -gt 0 ] || continue
               how="ran out of time"
             else
