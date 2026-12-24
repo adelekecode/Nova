@@ -8,6 +8,10 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`nova-server restore --allow-damage` restores what is left of a backup that was damaged since it was made.** It
+  copies damaged segments as they are for `repair`, leaves out those that can't be opened with notes that queries
+  report, and with `--without RULES` or `--without DESCRIPTIONS` restores without a damaged file of limits, keeping
+  every point. A damaged `DELETIONS` is still refused, so that deleted points never come back.
 - **Upgrades have rules, a guide, and a command.** [RFC 0023](docs/rfcs/0023-upgrades.md) is accepted: every version
   opens the files of every release before it, and before 1.0, going back after an upgrade means restoring the backup
   from before it. A data directory can have a file `NEEDS` with the lowest version that reads it. A version that is

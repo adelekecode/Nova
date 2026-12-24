@@ -4,8 +4,8 @@ use std::{path::Path, process::ExitCode, time::Duration};
 
 use anyhow::{Context, bail};
 use nova_engine::{
-    AppliedLimit, Backup, RestoreOptions, RestoreReport, StillExpired, UtcTime, check_backup,
-    restore as create_database,
+    AllowDamage, AppliedLimit, Backup, LimitFile, RestoreOptions, RestoreReport, StillExpired,
+    UtcTime, check_backup, restore as create_database,
 };
 use nova_server::ServerConfig;
 use nova_types::Retention;
@@ -31,7 +31,10 @@ pub fn check(path: &Path) -> anyhow::Result<ExitCode> {
         for fault in &checked.faults {
             println!("{fault}");
         }
-        bail!("this backup can't be restored, because of the files above. Try another one");
+        bail!(
+            "this backup can't be restored, because of the files above. Try another one, or if it is the only one, \
+             `nova-server restore --allow-damage` restores what is left"
+        );
     }
     let default = Retention::from_millis(checked.backup.retention_ms);
     println!("Default limit   {default}");
@@ -45,7 +48,12 @@ pub fn check(path: &Path) -> anyhow::Result<ExitCode> {
 }
 
 /// Creates a database from a backup in the data directory of the settings.
-pub fn restore(path: &Path, config: &ServerConfig, keep_expired: bool) -> anyhow::Result<ExitCode> {
+pub fn restore(
+    path: &Path,
+    config: &ServerConfig,
+    keep_expired: bool,
+    allow_damage: Option<AllowDamage>,
+) -> anyhow::Result<ExitCode> {
     let directory = &config.data_dir;
     println!(
         "Restoring {} to {}. This reads every byte of it twice.",
@@ -55,14 +63,16 @@ pub fn restore(path: &Path, config: &ServerConfig, keep_expired: bool) -> anyhow
     let options = RestoreOptions {
         keep_expired,
         disk: config.engine.disk,
+        allow_damage,
     };
     let report = create_database(path, directory, options)
         .with_context(|| format!("failed to restore {}", path.display()))?;
     println!();
     print_backup(&report.backup);
     print_points(&report);
+    print_damage(&report);
     println!();
-    if report.gaps == 0 {
+    if report.gaps == 0 && report.damaged_segments.is_empty() {
         println!("The database is complete. Before you start the server:");
     } else {
         println!(
@@ -78,8 +88,15 @@ pub fn restore(path: &Path, config: &ServerConfig, keep_expired: bool) -> anyhow
          back, and limits that were shortened have their old length. Repeat what has to last, such as\n  deletions \
          that a law demands, before clients can connect."
     );
+    let keep_expired = keep_expired || !report.without.is_empty();
     print_expired(&report, keep_expired, config.engine.expiry_delay);
-    Ok(warn_of_damage(&report.backup, report.segment_gaps))
+    let code = warn_of_damage(&report.backup, report.segment_gaps);
+    let is_damaged = !report.damaged_segments.is_empty() || !report.without.is_empty();
+    Ok(if is_damaged {
+        ExitCode::from(DAMAGED)
+    } else {
+        code
+    })
 }
 
 fn print_backup(backup: &Backup) {
@@ -114,6 +131,42 @@ fn print_points(report: &RestoreReport) {
     println!("Other limits    {}", report.rules);
     println!("Descriptions    {}", report.descriptions);
     print_gaps(report.gaps);
+}
+
+/// Says what a restore with `--allow-damage` did with damage that happened after the backup was made.
+fn print_damage(report: &RestoreReport) {
+    if !report.damaged_segments.is_empty() {
+        println!();
+        println!(
+            "WARNING: these segments were damaged since the backup was made, and were copied as they are. Run\n\
+             `nova-server repair` before you start the server. It says which series and times are affected:"
+        );
+        for path in &report.damaged_segments {
+            println!("- {}", path.display());
+        }
+    }
+    if !report.left_out.is_empty() {
+        println!();
+        println!(
+            "WARNING: these segments of the backup couldn't be opened, and were left out. Nothing says which series\n\
+             they had, so queries say that they may miss points of every series, at any time:"
+        );
+        for (path, reason) in &report.left_out {
+            println!("- {}: {reason}", path.display());
+        }
+    }
+    for file in &report.without {
+        println!();
+        let lost = match file {
+            LimitFile::Rules => "the limits that RETENTION SET gave, and the rollups",
+            LimitFile::Descriptions => "the limits and labels that series were created with",
+        };
+        println!(
+            "WARNING: {file} was missing or damaged, so the database has an empty one, and {lost} are lost.\n\
+             No point was left out because it had expired, since those limits aren't known. Set them again before\n\
+             the server deletes points by the default limit."
+        );
+    }
 }
 
 /// Says that some points of the database couldn't be read when the backup was made.

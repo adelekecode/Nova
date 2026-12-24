@@ -94,6 +94,25 @@ impl RestoreWriter {
     ///
     /// Returns an error if the file isn't as the list of the backup says, or if it can't be read or written.
     pub fn copy(&mut self, entry: &BackupEntry) -> Result<(), StorageError> {
+        self.copy_file(entry, true)
+    }
+
+    /// Copies a segment as it is, even if it isn't as the list of the backup says, so that `nova-server repair` can
+    /// deal with what is damaged in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it isn't a segment, or if it can't be read or written.
+    pub fn copy_as_it_is(&mut self, entry: &BackupEntry) -> Result<(), StorageError> {
+        if !matches!(entry.file, BackupFile::Segment(_)) {
+            return Err(StorageError::InvalidInput(
+                "only segments are copied with damage",
+            ));
+        }
+        self.copy_file(entry, false)
+    }
+
+    fn copy_file(&mut self, entry: &BackupEntry, is_checked: bool) -> Result<(), StorageError> {
         if entry.file == BackupFile::Manifest {
             return Err(StorageError::InvalidInput(
                 "a restored database has a manifest of its own",
@@ -114,7 +133,7 @@ impl RestoreWriter {
             hasher.update(&self.buffer[..count]);
             output.write(&self.buffer[..count])?;
         }
-        if hasher.finalize() != entry.checksum {
+        if is_checked && hasher.finalize() != entry.checksum {
             return Err(StorageError::damaged(
                 &from,
                 "it isn't the same as a moment ago",
@@ -172,6 +191,11 @@ impl RestoreWriter {
         if let Some(rollup) = rollups.find(|rollup| rollup.number == number) {
             rollup.frozen = rollup.frozen.max(frozen);
         }
+    }
+
+    /// Forgets every rollup, because the rules that say what they calculate are lost. Their values stay as series.
+    pub fn forget_rollups(&mut self) {
+        self.manifest.rollups.clear();
     }
 
     /// Returns how far each rollup was in the backup. The segments that it is done with are the first of

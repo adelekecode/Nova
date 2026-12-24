@@ -16,7 +16,9 @@ use nova_types::{LabelSet, MetricName, Point, Retention, SeriesKey};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
-use super::{AppliedLimit, RestoreOptions, RestoreReport, Step, StillExpired, restore_at};
+use super::{
+    AllowDamage, AppliedLimit, RestoreOptions, RestoreReport, Step, StillExpired, restore_at,
+};
 use crate::{
     Description, DiskLimits, Engine, EngineError,
     checkpoint::{
@@ -35,10 +37,19 @@ use crate::{
 const KEEP: RestoreOptions = RestoreOptions {
     keep_expired: true,
     disk: UNLIMITED,
+    allow_damage: None,
 };
 const LEAVE_OUT: RestoreOptions = RestoreOptions {
     keep_expired: false,
     disk: UNLIMITED,
+    allow_damage: None,
+};
+const ALLOW_DAMAGE: RestoreOptions = RestoreOptions {
+    allow_damage: Some(AllowDamage {
+        without_rules: false,
+        without_descriptions: false,
+    }),
+    ..LEAVE_OUT
 };
 const UNLIMITED: DiskLimits = DiskLimits {
     warn_free_bytes: Some(0),
@@ -640,6 +651,138 @@ fn nothing_is_written_if_the_backup_or_the_directory_is_wrong() {
     assert_eq!(code, "DAMAGED_BACKUP");
     let name = segment.file_name().unwrap().to_str().unwrap();
     assert!(message.contains(name), "{message}");
+}
+
+/// The segments of a backup, oldest first.
+fn backup_segments(backup: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(backup.join("segments")).unwrap();
+    let mut paths: Vec<_> = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "seg"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn flip_byte(path: &Path, position: usize) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[position] ^= 1;
+    fs::write(path, bytes).unwrap();
+}
+
+/// Damage since the backup was made: a segment with a damaged block is copied as it is, and one that can't be opened is
+/// left out, with a note that says that its points are missing.
+#[test]
+fn with_damage_allowed_what_is_left_is_restored() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open_with(&places.data(), |stage| match stage {
+        Stage::MergeWritten => Err(io::Error::other("this test keeps every segment")),
+        _ => Ok(()),
+    });
+    write_segment(&engine, "cpu", &[0, 1, 2, 3]);
+    write_segment(&engine, "mem", &[4, 5, 6, 7]);
+    write_segment(&engine, "cpu", &[8, 9, 10, 11]);
+    let backup = engine.back_up(&places.backups(), None).unwrap().path;
+    drop(engine);
+    let [_, damaged, unusable] = &backup_segments(&backup)[..] else {
+        panic!("three segments");
+    };
+    damage_block(damaged, 0);
+    let damaged_bytes = fs::read(damaged).unwrap();
+    fs::write(unusable, b"not a segment").unwrap();
+    let now = setup.clock.now().wall;
+    let error = restore_at(now, &backup, &places.restored(), LEAVE_OUT, |_| Ok(())).unwrap_err();
+    assert_eq!(error.code(), "DAMAGED_BACKUP");
+    assert!(error.to_string().contains("--allow-damage"), "{error}");
+    assert!(!places.restored().exists());
+
+    let report = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, |_| Ok(())).unwrap();
+    let copied = places
+        .restored()
+        .join("segments")
+        .join(damaged.file_name().unwrap());
+    assert_eq!(report.damaged_segments, std::slice::from_ref(&copied));
+    assert_eq!(fs::read(&copied).unwrap(), damaged_bytes);
+    let [(path, _)] = &report.left_out[..] else {
+        panic!("{:?}", report.left_out);
+    };
+    assert_eq!(path, unusable);
+    assert_eq!((report.points, report.gaps, report.segment_gaps), (8, 1, 1));
+    assert!(report.without.is_empty());
+    assert!(required(&places.restored()).contains(RequiredFiles::GAPS));
+
+    // Queries say what they miss, and repair finds the damaged block.
+    let engine = setup.open(&places.restored());
+    assert_eq!(read(&engine, "cpu"), [0, 1, 2, 3]);
+    assert_eq!(lacked(&engine), [(i64::MIN, i64::MAX)]);
+    drop(engine);
+    let inspection = inspect_segments(places.restored(), None).unwrap();
+    assert!(inspection.segments().iter().any(|checked| {
+        checked
+            .result
+            .as_ref()
+            .is_ok_and(nova_storage::SegmentCheck::is_damaged)
+    }));
+}
+
+/// Without its limits, nothing can be said to have expired, and the file has to be named.
+#[test]
+fn a_lost_file_with_limits_has_to_be_named_and_then_no_point_expires() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    let old = START - DAY;
+    write_segment(&engine, "cpu", &[old, old + 1, old + 2, START]);
+    engine
+        .set_retention(key_selector("cpu"), "1h".parse().unwrap())
+        .unwrap();
+    let backup = engine.back_up(&places.backups(), None).unwrap().path;
+    drop(engine);
+    flip_byte(&backup.join("RULES"), 20);
+    let now = setup.clock.now().wall;
+    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, |_| Ok(())).unwrap_err();
+    assert_eq!(error.code(), "RESTORE_REFUSED");
+    assert!(error.to_string().contains("--without RULES"), "{error}");
+    assert!(!places.restored().exists());
+
+    let options = RestoreOptions {
+        allow_damage: Some(AllowDamage {
+            without_rules: true,
+            without_descriptions: false,
+        }),
+        ..LEAVE_OUT
+    };
+    let report = restore_at(now, &backup, &places.restored(), options, |_| Ok(())).unwrap();
+    assert_eq!(report.without, [LimitFile::Rules]);
+    assert_eq!((report.points, report.expired), (4, 0));
+    assert!(required(&places.restored()).contains(RequiredFiles::RULES));
+    let engine = setup.open(&places.restored());
+    assert!(engine.retention_rules().is_empty());
+    assert_eq!(read(&engine, "cpu"), [old, old + 1, old + 2, START]);
+}
+
+/// Deleted points must never come back, so a damaged `DELETIONS` is refused all the same.
+#[test]
+fn damaged_deletions_are_refused_even_with_damage_allowed() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    write_segment(&engine, "cpu", &[0, 1, 2, 3]);
+    engine.delete_series(key("cpu"), 1, 2).unwrap();
+    let backup = engine.back_up(&places.backups(), None).unwrap().path;
+    drop(engine);
+    flip_byte(&backup.join("DELETIONS"), 20);
+    let now = setup.clock.now().wall;
+    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, |_| Ok(())).unwrap_err();
+    assert_eq!(error.code(), "RESTORE_REFUSED");
+    assert!(
+        error
+            .to_string()
+            .contains("deleted points would be visible again"),
+        "{error}"
+    );
+    assert!(!places.restored().exists());
 }
 
 const SERIES: [&str; 3] = ["cpu", r#"cpu{host="a"}"#, "mem"];
