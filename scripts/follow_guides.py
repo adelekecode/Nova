@@ -9,7 +9,10 @@ Each guide gets an empty directory. In order, this
 - runs a block of `bash`, where nova-server without a command starts a server, after stopping the one on its port,
 - runs the lines of a block of `text` that start with `$`, and compares the answer with the lines below.
 
-Blocks of `sh` are shown, not run, such as those that need root or several machines.
+Blocks of `sh` are shown, not run, such as those that need root or several machines. Paths such as /var/lib/nova and
+/backups/nova are in the guide's directory instead, also in settings and in answers. Some guides start from a server
+that already has data, and some claims are checked after a guide, where one version of Nova can't show them in its
+blocks, such as that a database which needs a later version is refused.
 
 Times and other long numbers can differ. A line `...` stands for any lines. It stops if something else uses a port of the guides,
 such as 7422 or 7423, because the commands would change the data of that server. redis-cli is needed for the guide about Redis.
@@ -21,6 +24,7 @@ workflow for the container image runs those for Docker.
 
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -31,7 +35,16 @@ from pathlib import Path
 
 GUIDES = Path(__file__).resolve().parent.parent / "docs" / "guides"
 LEFT_OUT = {"README.md", "installing.md"}
-COMMANDS = {"check-config", "password", "repair", "segments", "help"}
+COMMANDS = {"check-config", "password", "repair", "segments", "help", "migrate", "check-backup", "restore", "changes"}
+# Directories that the guides name, as they are in the guide's own directory, under "root".
+PATHS = {named: "root" + named for named in ("/mnt/larger", "/var/lib/nova", "/backups/nova")}
+# What a guide starts from, as lines of a block of `bash`.
+SETUPS = {
+    "upgrades.md": [
+        "nova-server --data-dir /var/lib/nova --backup-dir /backups/nova --max-segment-points 2",
+        *[f"nova-cli WRITE cpu {second}000 {second}" for second in range(1, 6)],
+    ],
+}
 TIMEOUT = 30
 PORTS = (7422, 7423, 7432, 7433, 7442, 7443)
 
@@ -105,15 +118,26 @@ class Guide:
         self.environment["PATH"] = f"{programs}{os.pathsep}{self.environment['PATH']}"
         self.environment["NOVA_CLI_HISTORY"] = str(directory / "history")
 
+    def local(self, text):
+        """Puts the directories that a guide names in its own directory."""
+        for named, local in PATHS.items():
+            text = text.replace(named, str(self.directory / local))
+        return text
+
+    def named(self, text):
+        """Gives the directories in an answer the names that the guide uses."""
+        for named, local in PATHS.items():
+            text = text.replace(str(self.directory / local), named)
+        return text
+
     def run(self, command):
         # Without a terminal, redis-cli prints its answers in another form.
         command = re.sub(r"^redis-cli ", "redis-cli --no-raw ", command)
-        command = command.replace("/mnt/larger", str(self.directory / "larger"))
         done = subprocess.run(
-            command, shell=True, cwd=self.directory, env=self.environment, text=True, timeout=TIMEOUT,
+            self.local(command), shell=True, cwd=self.directory, env=self.environment, text=True, timeout=TIMEOUT,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )  # fmt: skip
-        return done.stdout, done.returncode
+        return self.named(done.stdout), done.returncode
 
     def stop(self, port=None):
         """Stops the server on this port, or all of them. One that a guide stopped has to have ended cleanly."""
@@ -130,7 +154,7 @@ class Guide:
             server.wait()
 
     def start(self, command):
-        command = command.replace("/mnt/larger", str(self.directory / "larger"))
+        command = self.local(command)
         own = ports(command, self.directory)
         self.stop(own[0])
         refuse_other_servers(own)
@@ -148,25 +172,34 @@ class Guide:
             time.sleep(0.1)
         raise AssertionError(f"no answer from: {command}")
 
+    def bash(self, line):
+        """Runs a line of a block of `bash`, and returns what it printed if it failed."""
+        words = line.split()
+        if words[0] == "nova-server" and not COMMANDS & set(words):
+            self.start(line)
+            return None
+        if words[0] == "cp":
+            self.stop()
+        output, status = self.run(line)
+        return output if status != 0 else None
+
     def follow(self):
         count = 0
-        (self.directory / "larger").mkdir()
+        for local in PATHS.values():
+            (self.directory / local).mkdir(parents=True)
+        for line in SETUPS.get(self.path.name, []):
+            failed = self.bash(line)
+            assert failed is None, f"{self.path.name}: {line}\nfailed: {failed}"
         for kind, lines in blocks(self.path.read_text()):
             if kind == "toml":
                 named = re.fullmatch(r"# (\S+\.toml)", lines[0]) if lines else None
-                (self.directory / (named[1] if named else "nova.toml")).write_text("\n".join(lines) + "\n")
+                (self.directory / (named[1] if named else "nova.toml")).write_text(self.local("\n".join(lines) + "\n"))
             elif kind == "bash":
                 for line in lines:
-                    words = line.split()
                     count += 1
-                    if words[0] == "nova-server" and not COMMANDS & set(words):
-                        self.start(line)
-                        continue
-                    if words[0] == "cp":
-                        self.stop()
-                    output, status = self.run(line)
-                    if status != 0:
-                        yield f"{self.path.name}: {line}\nfailed: {output}"
+                    failed = self.bash(line)
+                    if failed is not None:
+                        yield f"{self.path.name}: {line}\nfailed: {failed}"
             elif kind == "text":
                 for command, expected in steps(lines):
                     count += 1
@@ -176,8 +209,78 @@ class Guide:
                     output = re.sub(r"\n+$", "\n", output)
                     if not pattern(expected).fullmatch(output):
                         yield f"{self.path.name}: {command}\n--- the guide\n" + "\n".join(expected) + f"\n--- Nova\n{output}"
+        if self.path.name in CHECKS:
+            yield from CHECKS[self.path.name](self)
+            count += 1
         self.stop()
         print(f"{self.path.name}: {count} steps")
+
+
+def going_back_is_refused(guide):
+    """A database or a backup that needs a later version is refused with the line that the guide shows, and changing
+    files of a database that a server has open is refused."""
+    text = guide.path.read_text()
+    shown = re.search(r"^this database needs Nova (\S+) or later, and this is (\S+)\. .*$", text, re.M)
+    if not shown:
+        yield f"{guide.path.name}: no line about a database that needs a later version"
+        return
+    this = guide.run("nova-server --version")[0].split()[-1]
+    later = "99.0.0"
+    expected = shown[0].replace(shown[1], later).replace(shown[2], this)
+    guide.stop()
+    data, backups = guide.directory / PATHS["/var/lib/nova"], guide.directory / PATHS["/backups/nova"]
+    (data / "NEEDS").write_text(f"nova {later}\n")
+    for command in ["nova-server --no-banner --data-dir /var/lib/nova", "nova-server migrate --data-dir /var/lib/nova",
+                    "nova-server repair --data-dir /var/lib/nova"]:  # fmt: skip
+        output, status = guide.run(command)
+        if status == 0 or expected not in output:
+            yield f"{guide.path.name}: {command} with a note that needs {later}\n--- the guide\n{expected}\n--- Nova\n{output}"
+    (data / "NEEDS").unlink()
+    for backup in [found.parent for found in backups.glob("*/BACKUP")]:
+        (backup / "NEEDS").write_text(f"nova {later}\n")
+        output, status = guide.run(f"nova-server check-backup /backups/nova/{backup.name}")
+        if status == 0 or f"this backup needs Nova {later} or later" not in output:
+            yield f"{guide.path.name}: check-backup of a backup that needs {later}\n{output}"
+        (backup / "NEEDS").unlink()
+    guide.start("nova-server --data-dir /var/lib/nova")
+    output, status = guide.run("nova-server migrate --data-dir /var/lib/nova --apply")
+    if status == 0 or "already in use by another Nova instance" not in output:
+        yield f"{guide.path.name}: migrate --apply while a server has the database open\n{output}"
+
+
+def migrate_as_shown(guide):
+    """`migrate` answers as the guide shows, for a database whose points are still in a log."""
+    section = re.search(r"^## Bring all files to the newest format.*?(?=^## )", guide.path.read_text(), re.M | re.S)
+    shown = re.findall(r"^```\n(\$ nova-server migrate .*?)^```$", section[0] if section else "", re.M | re.S)
+    if len(shown) != 2:
+        yield f"{guide.path.name}: no two answers of migrate below 'Bring all files to the newest format'"
+        return
+    guide.stop()
+    shutil.rmtree(guide.directory / PATHS["/var/lib/nova"])
+    guide.start("nova-server --data-dir /var/lib/nova --max-segment-points 2")
+    for second in range(1, 6):
+        guide.run(f"nova-cli WRITE cpu {second}000 {second}")
+    guide.stop()
+    for block in shown:
+        (command, expected), *_ = steps(block.splitlines())
+        output, _ = guide.run(command)
+        # How many files there are, their sizes, and the free space differ, but not the versions.
+        def numbers(text):
+            return re.sub(r"\b\d+(\.\d+)?( (bytes|KiB|MiB|GiB))?(?!\.\d)", "N", text)
+
+        expected = [numbers(line) for line in expected]
+        output = numbers(output)
+        if not pattern(expected).fullmatch(re.sub(r"\n+$", "\n", output)):
+            yield f"{guide.path.name}: {command}\n--- the guide\n" + "\n".join(expected) + f"\n--- Nova\n{output}"
+
+
+def upgrades(guide):
+    yield from going_back_is_refused(guide)
+    yield from migrate_as_shown(guide)
+
+
+# Claims of a guide that one version of Nova can't show in its blocks.
+CHECKS = {"upgrades.md": upgrades}
 
 
 def main():
