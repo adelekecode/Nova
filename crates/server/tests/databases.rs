@@ -46,6 +46,10 @@ const HALL_TEMP: &str = r#"hall.temp{sensor="1"}"#;
 const HALL_HUMIDITY: &str = "hall.humidity";
 const DOOR: &str = "door.opened";
 const LOG_ONLY: &str = r#"log.only{"zone name"="eu west"}"#;
+/// A rule from one series into another, as `TS.CREATERULE` makes it, with all points of the source in the first
+/// segment.
+const WIND: &str = "wind.speed";
+const WIND_AVG: &str = "wind.speed.avg";
 const REQUESTS: [&str; 6] = [
     r#"requests{"http route"="/cart",service.name="shop",method="GET"}"#,
     r#"requests{"http route"="/cart",service.name="shop",method="POST"}"#,
@@ -232,6 +236,8 @@ fn all_series() -> Vec<String> {
         HALL_HUMIDITY,
         DOOR,
         LOG_ONLY,
+        WIND,
+        WIND_AVG,
     ]
     .into_iter()
     .chain(REQUESTS)
@@ -606,6 +612,10 @@ fn write_first_segment(session: &mut Session) {
         .map(|point| format!("{ODD_VALUES} {point}")),
     );
     points.extend([format!("{DOOR} {T0} 1"), format!("{DOOR} {} 0", T0 + STEP)]);
+    // 30 minutes, each with six points, and one point after them that closes the last minute.
+    points.extend(series_points(WIND, 0..181, |number| {
+        format!("{}.5", number % 9)
+    }));
     describe_series(&mut session.redis);
     write_points(&mut session.nova, &points);
 }
@@ -628,6 +638,9 @@ fn describe_series(redis: &mut Redis) {
         ][..],
         &["TS.CREATE", HALL_HUMIDITY, "LABELS", "room", "hall"],
         &["TS.CREATE", DOOR, "LABELS", "room", "hall", "é", "ü"],
+        &["TS.CREATE", WIND, "LABELS", "site", "roof"],
+        &["TS.CREATE", WIND_AVG, "LABELS", "site", "roof"],
+        &["TS.CREATERULE", WIND, WIND_AVG, "AGGREGATION", "avg", "60000"],
     ] {
         assert_eq!(redis.send(words), "+OK\r\n", "{words:?}");
     }
@@ -683,6 +696,10 @@ fn wait_for_rollup(nova: &mut Client) {
             .iter()
             .all(|rollup| rollup.complete.is_some() && rollup.waiting_segments == 0);
         is_done && nova.send(&values).starts_with("POINTS 30 ")
+    });
+    let values = format!("RANGE {WIND_AVG} {START} {END}");
+    wait_until("a value of the rule for each of 30 minutes", || {
+        nova.send(&values).starts_with("POINTS 30 ")
     });
 }
 
@@ -775,6 +792,8 @@ fn list_questions() -> Vec<String> {
         "power:1m:max",
         "power:1m:sum",
         "power:1m:count",
+        WIND,
+        WIND_AVG,
     ];
     questions.extend(metrics.map(|metric| format!("LIST SERIES {metric}")));
     questions
@@ -817,13 +836,15 @@ fn redis_questions() -> Vec<Vec<String>> {
     let (start, end) = (START.to_string(), END.to_string());
     let (t0, hour) = (T0.to_string(), (T0 + 3_600_000).to_string());
     let (start, end, t0, hour) = (start.as_str(), end.as_str(), t0.as_str(), hour.as_str());
-    let questions: [&[&str]; 6] = [
+    let questions: [&[&str]; 8] = [
         &["TS.RANGE", HALL_TEMP, start, end],
         &["TS.RANGE", DOOR, start, end],
         &["TS.MRANGE", start, end, "WITHLABELS", "FILTER", "room=hall"],
         &["TS.MGET", "WITHLABELS", "FILTER", "room=hall"],
         &["TS.RANGE", CPU_A, t0, hour, "AGGREGATION", "avg", "60000"],
         &["TS.MRANGE", t0, hour, "WITHLABELS", "FILTER", "host=a"],
+        &["TS.RANGE", WIND_AVG, start, end],
+        &["TS.QUERYINDEX", "site=roof"],
     ];
     questions
         .iter()
