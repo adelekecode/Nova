@@ -176,6 +176,7 @@ fn defaults_stay_the_same() {
                 min_free_bytes: None,
             },
             replication: None,
+            give_up_hours: Some(168),
         },
         memory_note: None,
         replication: crate::ReplicationSettings::default(),
@@ -457,8 +458,8 @@ NOVA_MAX_REQUEST_BYTES must be a whole number of at least 5, also with a unit: K
 }
 
 /// Many programs take 0 for "no limit", but Nova would refuse everything. Those that are left out have a use
-/// for it: expired points are deleted without a delay, the disk isn't watched, and idle clients make room for
-/// others at once.
+/// for it: expired points are deleted without a delay, the disk isn't watched, idle clients make room for
+/// others at once, and segments that can't be read are never given up.
 #[test]
 fn zero_is_only_accepted_where_it_has_a_meaning() {
     let settings = settings();
@@ -477,6 +478,7 @@ fn zero_is_only_accepted_where_it_has_a_meaning() {
             "min_free_disk_bytes",
             "client_idle_timeout_ms",
             "max_segment_age_ms",
+            "give_up_lost_files_days",
             "replication_log_bytes",
             "max_replica_lag_ms"
         ]

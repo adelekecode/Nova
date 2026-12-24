@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
+use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus, GivenUpSegment, SegmentWait, UtcTime};
 use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
@@ -523,6 +523,9 @@ impl Monitor {
             problems.push((Problem::ManySeries, warning.clone()));
         }
         problems.extend(missing_segments(status).map(|text| (Problem::SegmentsMissing, text)));
+        let waits = status.waiting_segments.iter().map(describe_wait);
+        let given_up = status.given_up_segments.iter().map(describe_given_up);
+        problems.extend(waits.chain(given_up).map(|text| (Problem::SegmentsMissing, text)));
         problems.extend(damaged_blocks(status).map(|text| (Problem::DamagedBlocks, text)));
         for log in &status.damaged_logs {
             // A missing log has nothing that could be kept.
@@ -682,6 +685,42 @@ fn missing_segments(status: &EngineStatus) -> Option<String> {
         }
     }
     Some(text)
+}
+
+/// Says how long a segment has been tried, and when it is given up, with the ways to keep its points.
+fn describe_wait(wait: &SegmentWait) -> String {
+    let path = format!("the segment {}", wait.path.display());
+    let tried = match wait.hours {
+        0 => String::new(),
+        1 => ", tried for 1 hour".to_owned(),
+        hours => format!(", tried for {hours} hours"),
+    };
+    match (&wait.not_counted, wait.gives_up_at_ms) {
+        (Some(reason), _) => format!("{path}{tried}: it isn't given up, since {reason}"),
+        (None, Some(at)) => format!(
+            "{path}{tried}: given up at about {} unless it can be read by then, and its points then count as lost. \
+             To keep them, put the file back, or restore a backup",
+            UtcTime::from_millis(at)
+        ),
+        (None, None) => format!("{path}{tried}: never given up, since give_up_lost_files_days is 0"),
+    }
+}
+
+/// Says that a segment was given up since the start, and where its files are kept.
+fn describe_given_up(segment: &GivenUpSegment) -> String {
+    let kept: Vec<_> = segment
+        .kept
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let kept = match &kept[..] {
+        [] => "Nothing was left of its files".to_owned(),
+        kept => format!("What was left of its files is kept as {}", kept.join(" and ")),
+    };
+    format!(
+        "segment {} was given up after {} hours of failed tries, so answers lack up to {} of its points. {kept}",
+        segment.number, segment.hours, segment.points
+    )
 }
 
 /// Says which blocks of segments in use are damaged. Once `nova-server repair` has taken them out, their notes stay,
@@ -1501,6 +1540,43 @@ mod tests {
         ServerLimits,
         writer::{Parts, WriteQueue},
     };
+
+    #[test]
+    fn the_status_says_when_a_segment_is_given_up_and_how_to_keep_it() {
+        let mut wait = nova_engine::SegmentWait {
+            number: 3,
+            path: "segments/00000000000000000003.seg".into(),
+            hours: 2,
+            since_ms: Some(0),
+            gives_up_at_ms: Some(7 * 24 * 60 * 60 * 1000),
+            not_counted: None,
+        };
+        assert_eq!(
+            super::describe_wait(&wait),
+            "the segment segments/00000000000000000003.seg, tried for 2 hours: given up at about \
+             1970-01-08 00:00:00 UTC unless it can be read by then, and its points then count as lost. To keep them, put \
+             the file back, or restore a backup"
+        );
+        wait.not_counted = Some("the disk is out of reach".to_owned());
+        wait.gives_up_at_ms = None;
+        assert_eq!(
+            super::describe_wait(&wait),
+            "the segment segments/00000000000000000003.seg, tried for 2 hours: it isn't given up, since the disk is \
+             out of reach"
+        );
+        let given_up = nova_engine::GivenUpSegment {
+            number: 3,
+            kept: vec!["segments/00000000000000000003.index.lost-1".into()],
+            hours: 168,
+            points: 40,
+            at_ms: 0,
+        };
+        assert_eq!(
+            super::describe_given_up(&given_up),
+            "segment 3 was given up after 168 hours of failed tries, so answers lack up to 40 of its points. What was \
+             left of its files is kept as segments/00000000000000000003.index.lost-1"
+        );
+    }
 
     #[test]
     fn an_expired_certificate_isnt_valid_for_0_more_days() {

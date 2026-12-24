@@ -181,6 +181,8 @@ pub struct Setup {
     pub retention: &'static str,
     pub delay: Duration,
     pub segment_points: usize,
+    /// See [`EngineOptions::give_up_hours`].
+    pub give_up_hours: Option<u32>,
 }
 
 impl Default for Setup {
@@ -191,6 +193,7 @@ impl Default for Setup {
             retention: "1d",
             delay: Duration::ZERO,
             segment_points: 4,
+            give_up_hours: EngineOptions::default().give_up_hours,
         }
     }
 }
@@ -240,6 +243,7 @@ impl Setup {
             expiry_delay: self.delay,
             disk: LIMITS,
             replication,
+            give_up_hours: self.give_up_hours,
             ..EngineOptions::default()
         };
         let clock = self.clock.clone();
