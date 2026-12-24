@@ -466,17 +466,29 @@ struct Buckets<'a> {
     current: Option<(Bucket, Partial)>,
     /// The results of the group, by the start of their bucket.
     rows: &'a mut BTreeMap<i64, Summary>,
-    /// The results of this series, in ascending order, while the group had none before it. They go into `rows` at
-    /// once when the series is done, which saves looking up the place of each one in it.
+    /// The results of this series that come after those in `rows`, in ascending order, when the group had none before
+    /// this series. Past [`DIRECT_ROWS`] they go into `rows` at once when the series is done, which saves looking up
+    /// the place of each one in it.
     fresh: Option<Vec<(i64, Summary)>>,
 }
+
+/// Rows of a group up to which each result of a series is looked up in its map. Beyond, a search costs more than
+/// keeping results aside and building the map once.
+const DIRECT_ROWS: usize = 512;
 
 impl Drop for Buckets<'_> {
     /// Keeps the results of a series that stopped early.
     fn drop(&mut self) {
         if let Some(fresh) = self.fresh.take() {
-            *self.rows = fresh.into_iter().collect();
+            put_after(self.rows, fresh);
         }
+    }
+}
+
+/// Adds results that all come after those of a map to it, building it again at once.
+fn put_after(rows: &mut BTreeMap<i64, Summary>, fresh: Vec<(i64, Summary)>) {
+    if !fresh.is_empty() {
+        *rows = std::mem::take(rows).into_iter().chain(fresh).collect();
     }
 }
 
@@ -563,16 +575,23 @@ impl Buckets<'_> {
         let Some(fresh) = &mut self.fresh else {
             return add_row(self.rows, timestamp, summary, budget);
         };
-        match fresh.last_mut() {
-            None => {}
+        if fresh.is_empty() && self.rows.len() < DIRECT_ROWS {
+            return add_row(self.rows, timestamp, summary, budget);
+        }
+        let after = match fresh.last_mut() {
+            None => self
+                .rows
+                .last_key_value()
+                .is_none_or(|(&last, _)| timestamp > last),
             Some((last, row)) => match timestamp.cmp(last) {
-                Ordering::Greater => {}
+                Ordering::Greater => true,
                 Ordering::Equal => return row.merge(summary),
-                Ordering::Less => {
-                    self.flush(budget);
-                    return add_row(self.rows, timestamp, summary, budget);
-                }
+                Ordering::Less => false,
             },
+        };
+        if !after {
+            self.flush(budget);
+            return add_row(self.rows, timestamp, summary, budget);
         }
         budget.return_point()?;
         budget.hold_memory(ROW_BYTES)?;
@@ -585,11 +604,11 @@ impl Buckets<'_> {
         Ok(())
     }
 
-    /// Puts the results held aside into the group, which had none before, all at once.
+    /// Puts the results held aside into the group, all at once.
     fn flush(&mut self, budget: &mut Budget) {
         if let Some(fresh) = self.fresh.take() {
             let bytes = (fresh.capacity() * size_of::<(i64, Summary)>()) as u64;
-            *self.rows = fresh.into_iter().collect();
+            put_after(self.rows, fresh);
             budget.release_memory(bytes);
         }
     }

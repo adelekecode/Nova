@@ -240,6 +240,56 @@ fn columns_go_back_to_the_source() {
     }
 }
 
+/// Groups with many buckets, whose results are kept aside and put into the group at once, give the results of the
+/// reference, also with series that come after them in the same group.
+#[test]
+fn many_buckets_match_the_reference() {
+    let series = |host: &str, name: &str, times: std::ops::Range<i64>, every: usize| {
+        let points: Vec<(i64, f64)> = times
+            .step_by(every)
+            .map(|time| (time, f64::from(u8::try_from(time % 7).unwrap()) * 0.25))
+            .collect();
+        let chunks = points.chunks(700).map(TestChunk::new).collect();
+        (key(&[("host", host), ("name", name)]), chunks)
+    };
+    let all: Vec<TestSeries> = vec![
+        series("a", "long", 0..3000, 1),
+        series("a", "short", 500..900, 3),
+        series("a", "late", 2500..4000, 2),
+        series("b", "few", 0..400, 1),
+        series("c", "just over", 0..1040, 2),
+    ];
+    let source = TestSource::new(all.clone());
+    for function in [
+        Function::Sum,
+        Function::Avg,
+        Function::Count,
+        Function::Min,
+        Function::Max,
+    ] {
+        for (bucket_width, group_by) in [
+            (Some(1), None),
+            (Some(2), Some(vec!["host".to_string()])),
+            (Some(5), Some(Vec::new())),
+            (None, Some(vec!["host".to_string()])),
+        ] {
+            let operation = Operation::Aggregate(Aggregation {
+                function,
+                bucket_width,
+                group_by,
+            });
+            let query = query((0, 4100), operation.clone());
+            let result = run(&query, &source);
+            let expected = reference::run(&query, &all);
+            assert_eq!(
+                format!("{:?}", result.series),
+                format!("{expected:?}"),
+                "{operation:?}"
+            );
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
