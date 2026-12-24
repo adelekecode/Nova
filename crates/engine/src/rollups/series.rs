@@ -17,7 +17,7 @@ impl RollupRule {
     /// Points from before the rule stay out, as in Redis, but points that are written after it count whatever their
     /// timestamps, as in Redis, where examples and imports create both series and the rule before they write. Decided
     /// on 24 December 2026, see `docs/rfcs/0019-rollups.md`.
-    pub(super) const fn first_series_period(&self) -> i64 {
+    pub(crate) const fn first_series_period(&self) -> i64 {
         if self.created == i64::MIN {
             i64::MIN
         } else {

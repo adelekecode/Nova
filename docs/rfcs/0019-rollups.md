@@ -349,7 +349,7 @@ In version 2, each deletion has a second list after its own fields, so that it s
 | 4 and variable | For each: length and text of its name |
 | 4 | Its functions, as in `RULES` |
 | 8, 8 | First and last deleted timestamp of the values, both `i64` |
-| 1 | What has to be calculated again: 1 for the first period, 2 for the last one, 3 for both, 0 for none |
+| 1 | What has to be calculated again: 1 for the first period, 2 for the last one, 3 for both, 0 for none. 4 more if the rollup is into one series of part 3, whose key the name is then |
 
 Giving each output an entry of its own would need no new version. But with four functions and three rollups, one
 deletion would take 13 of the 1,000 places for selectors, and 13 of 100 regular expressions.
@@ -596,6 +596,11 @@ These were decided on 24 December 2026, for part 3:
    has a value too, from the points so far.
 10. **Deleting the destination is refused while the rule is there,** where Redis deletes the rule. `TS.DELETERULE`
     keeps the values.
+11. **Deleting points of the source reaches the destination,** as with every other rollup: the values of periods that
+    lie entirely in the deleted range go in the same step, and the others are calculated again from the points that
+    are left. Whoever deletes points expects them to be gone from the averages too. Redis calculates them again as
+    well, and refuses `TS.DEL` if points of such a period have expired. Nova refuses it with `ROLLUP_FROZEN` by its
+    own rule for that. Points of the destination from before the rule are no values of it, and stay.
 
 ## Open questions
 

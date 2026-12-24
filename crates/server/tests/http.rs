@@ -6,7 +6,7 @@ mod prometheus;
 
 use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
-use nova_engine::{Durability, Engine, EngineOptions};
+use nova_engine::{Description, Durability, Engine, EngineOptions, RollupFunctions};
 use nova_server::{
     Access, Addresses, HttpAddress, Monitor, Password, Right, ServerLimits, Users, describe_user,
     serve,
@@ -285,6 +285,32 @@ async fn writes_points_and_finds_them() {
     let read = timeout(PATIENCE, nova.read(&mut answer));
     let read = read.await.expect("an answer in time").unwrap();
     assert_eq!(&answer[..read], b"POINTS 1 1000 0.30000000000000004\n");
+}
+
+/// Only Nova writes the destination of a rule from `TS.CREATERULE`, also over HTTP.
+#[tokio::test]
+async fn writes_to_the_destination_of_a_rule_are_refused() {
+    let server = Server::start().await;
+    let (source, destination): (SeriesKey, SeriesKey) =
+        ("cpu".parse().unwrap(), "cpu_min".parse().unwrap());
+    let engine = &server.engine;
+    for key in [&source, &destination] {
+        engine
+            .create_series(key.clone(), Description::default())
+            .unwrap();
+    }
+    engine
+        .create_rule(&source, &destination, RollupFunctions::MIN, 60_000)
+        .unwrap();
+    let answer = server.write("cpu_min 5000 1\n").await;
+    assert_eq!(
+        (answer.status, answer.code()),
+        (422, "ROLLUP_OUTPUT".to_owned()),
+        "{answer:?}"
+    );
+    assert_eq!(server.write("cpu 5000 1\n").await.status, 200);
+    let found = server.query("cpu_min 0 10000").await;
+    assert_eq!(found.json(), json!({"series": []}));
 }
 
 #[tokio::test]

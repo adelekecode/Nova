@@ -357,10 +357,17 @@ impl Cutoffs {
     }
 
     /// Returns the last timestamp of a series that reads can see. Values of rollups are hidden until their period is
-    /// complete.
+    /// complete. The points of a destination from before its rule are always visible, also while the rule catches up.
     pub fn last_visible(&self, key: &SeriesKey) -> i64 {
         let rule = self.rollups().output_of(key);
-        rule.map_or(i64::MAX, |rule| rule.times.last_visible())
+        rule.map_or(i64::MAX, |rule| {
+            let last = rule.times.last_visible();
+            if rule.destination().is_some() {
+                last.max(rule.first_series_period().saturating_sub(1))
+            } else {
+                last
+            }
+        })
     }
 
     /// Returns whether calculating this for many series of a metric can take long.

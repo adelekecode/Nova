@@ -883,11 +883,14 @@ impl Shared {
     pub fn values_of(&self, target: &Target, start: i64, end: i64) -> ValuesToDelete {
         let rules = self.rules.get();
         let rollups = rules.rollups().active();
-        // The values of a rollup into one series stay as they are, as when some of its points have expired.
-        let concerned = rollups.filter(|rule| {
-            rule.destination().is_none()
-                && rule.rollup.selector.metric == *target.metric()
-                && self.has_values(rule, target)
+        let concerned = rollups.filter(|rule| match rule.source() {
+            // Points of the destination from before the rule are no values of it.
+            Some(source) => {
+                target.includes(source) && rule.period(end) >= rule.first_series_period()
+            }
+            None => {
+                rule.rollup.selector.metric == *target.metric() && self.has_values(rule, target)
+            }
         });
         ValuesToDelete {
             range: (start, end),
@@ -972,7 +975,11 @@ impl ValuesToDelete {
     pub fn to_stored(&self) -> Vec<DeletedValues> {
         let (start, end) = self.range;
         let stored = |rule: &Arc<RollupRule>| {
-            let (first, last) = (rule.period(start), rule.period(end));
+            let mut first = rule.period(start);
+            if rule.source().is_some() {
+                first = first.max(rule.first_series_period());
+            }
+            let last = rule.period(end);
             DeletedValues {
                 name: rule.rollup.name.clone(),
                 functions: rule.rollup.functions,
@@ -980,6 +987,7 @@ impl ValuesToDelete {
                 end: last,
                 recalculate_first: first < start || (first == last && end < rule.period_end(end)),
                 recalculate_last: first < last && end < rule.period_end(end),
+                output: rule.rollup.output,
             }
         };
         self.rules.iter().map(stored).collect()

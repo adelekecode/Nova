@@ -16,8 +16,8 @@ use std::{
 use nova_index::Matcher;
 use nova_query::TimeRange;
 use nova_storage::{
-    DeletedValues, RequiredFiles, Segment as DiskSegment, SegmentStore, StoredDeletion,
-    StoredTarget, Wal, load_deletions, segment_number, store_deletions,
+    DeletedValues, RequiredFiles, RollupOutput, Segment as DiskSegment, SegmentStore,
+    StoredDeletion, StoredTarget, Wal, load_deletions, segment_number, store_deletions,
 };
 use nova_types::{LabelSet, MetricName, Selector, SeriesKey};
 use tracing::info;
@@ -171,14 +171,26 @@ impl Deletion {
     /// Prepares the deletions of values. Must be called whenever something else has changed.
     fn prepare_values(&mut self) -> Result<(), EngineError> {
         let deletions = self.values.iter().map(|values| {
-            let metrics = output_metrics(&values.name, values.functions)?;
+            let target = match values.output {
+                RollupOutput::Named => {
+                    let metrics = output_metrics(&values.name, values.functions)?;
+                    Target::Values {
+                        metrics: metrics.into_iter().map(|(_, metric)| metric).collect(),
+                        of: Arc::clone(&self.target),
+                    }
+                }
+                // The one series with the values.
+                RollupOutput::Series => Target::Series(values.name.parse().map_err(|error| {
+                    EngineError::StoredDeletion(format!(
+                        "`{}` was stored, but {error}",
+                        values.name
+                    ))
+                })?),
+            };
             Ok(Arc::new(Self {
                 start: values.start,
                 end: values.end,
-                target: Arc::new(Target::Values {
-                    metrics: metrics.into_iter().map(|(_, metric)| metric).collect(),
-                    of: Arc::clone(&self.target),
-                }),
+                target: Arc::new(target),
                 values: Vec::new(),
                 of_values: Vec::new(),
                 ..*self
@@ -272,12 +284,18 @@ impl Deletions {
             };
             deletions.push(Arc::clone(deletion));
             for of_values in &deletion.of_values {
-                let Target::Values { metrics, .. } = of_values.target.as_ref() else {
-                    continue;
-                };
-                for metric in metrics {
-                    let deletions = by_metric.entry(metric.clone()).or_default();
-                    deletions.push(Arc::clone(of_values));
+                match of_values.target.as_ref() {
+                    Target::Values { metrics, .. } => {
+                        for metric in metrics {
+                            let deletions = by_metric.entry(metric.clone()).or_default();
+                            deletions.push(Arc::clone(of_values));
+                        }
+                    }
+                    Target::Series(series) => {
+                        let deletions = by_series.entry(series.clone()).or_default();
+                        deletions.push(Arc::clone(of_values));
+                    }
+                    Target::Matching(_) => {}
                 }
             }
         }

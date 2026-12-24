@@ -5,10 +5,10 @@ use tempfile::tempdir;
 
 use crate::{
     Description, Engine, EngineError,
-    retention::tests::{DAY, HOUR, START, read, write},
+    retention::tests::{DAY, HOUR, START, Setup, read, wait_until, write},
     rollups::{
         RollupFunctions,
-        tests::{MINUTE, forever, settle, write_values},
+        tests::{MINUTE, forever, roll, settle, write_values},
     },
 };
 
@@ -385,4 +385,144 @@ fn a_rule_between_the_longest_keys_stays_after_a_restart_and_on_a_replica() {
         .map(|point| (point.timestamp, point.value))
         .collect();
     assert_eq!(values, [(START + MINUTE, 3.0), (START + 2 * MINUTE, 1.0)]);
+}
+
+/// Writes points of `cpu` into periods of a minute after a rule into `cpu_min`, which has a point from before it.
+fn with_deletable_values(engine: &Engine, setup: &Setup) {
+    write_values(engine, "cpu", [(START, 4.0)]);
+    create(engine, "cpu_min", None);
+    write_values(engine, "cpu_min", [(START, 9.0)]);
+    engine
+        .create_rule(&key("cpu"), &key("cpu_min"), RollupFunctions::MIN, MINUTE)
+        .unwrap();
+    write_values(
+        engine,
+        "cpu",
+        [
+            (START + MINUTE, 5.0),
+            (START + MINUTE + 30_000, 3.0),
+            (START + 2 * MINUTE, 7.0),
+            (START + 2 * MINUTE + 10, 1.0),
+            (START + 3 * MINUTE, 8.0),
+            (START + 4 * MINUTE, 2.0),
+        ],
+    );
+    write(engine, "other", [START + HOUR]);
+    settle(setup, engine);
+    assert_eq!(
+        values(engine, "cpu_min"),
+        [
+            (START, 9.0),
+            (START + MINUTE, 3.0),
+            (START + 2 * MINUTE, 1.0),
+            (START + 3 * MINUTE, 8.0),
+            (START + 4 * MINUTE, 2.0)
+        ]
+    );
+}
+
+/// Deleting points of the source deletes the values of whole periods at once, and calculates the others again, but
+/// leaves the points of the destination from before the rule.
+#[test]
+fn deleting_points_of_the_source_reaches_the_destination() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    with_deletable_values(&engine, &setup);
+    engine
+        .delete_series(key("cpu"), START + MINUTE + 20_000, START + 4 * MINUTE - 1)
+        .unwrap();
+    let left = values(&engine, "cpu_min");
+    assert!(
+        left.iter()
+            .all(|(time, _)| ![START + 2 * MINUTE, START + 3 * MINUTE].contains(time)),
+        "{left:?}"
+    );
+    settle(&setup, &engine);
+    assert_eq!(
+        values(&engine, "cpu_min"),
+        [
+            (START, 9.0),
+            (START + MINUTE, 5.0),
+            (START + 4 * MINUTE, 2.0)
+        ]
+    );
+
+    // From before the rule, with all that is left of a period.
+    engine
+        .delete_series(key("cpu"), i64::MIN, START + MINUTE + 10)
+        .unwrap();
+    settle(&setup, &engine);
+    let expected = [(START, 9.0), (START + 4 * MINUTE, 2.0)];
+    assert_eq!(values(&engine, "cpu_min"), expected);
+    drop(engine);
+    // The point from before the rule is there at once, and the values once the rule has caught up.
+    let engine = setup.open(directory.path());
+    assert_eq!(values(&engine, "cpu_min").first(), Some(&(START, 9.0)));
+    roll(&engine);
+    assert_eq!(values(&engine, "cpu_min"), expected);
+}
+
+/// A deletion that would have to calculate a period again whose points have expired is refused.
+#[test]
+fn a_deletion_that_cuts_a_period_without_points_is_refused() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open(directory.path());
+    write_values(&engine, "cpu", [(START, 4.0)]);
+    create(&engine, "cpu_min", Some(Retention::FOREVER));
+    engine
+        .create_rule(&key("cpu"), &key("cpu_min"), RollupFunctions::MIN, MINUTE)
+        .unwrap();
+    write_values(
+        &engine,
+        "cpu",
+        [(START + MINUTE, 5.0), (START + MINUTE + 30_000, 3.0)],
+    );
+    settle(&setup, &engine);
+    setup.clock.advance(3 * DAY);
+    write(&engine, "other", [setup.clock.now().wall]);
+    wait_until("the points to go", || {
+        roll(&engine);
+        engine
+            .rollups()
+            .iter()
+            .all(|rollup| rollup.frozen.is_some())
+    });
+    let refused = engine.delete_series(key("cpu"), START + MINUTE + 20_000, START + 2 * MINUTE);
+    assert_eq!(refusal(refused).split(' ').next(), Some("ROLLUP_FROZEN"));
+    assert_eq!(values(&engine, "cpu_min"), [(START + MINUTE, 3.0)]);
+}
+
+/// A follower gets the deletion and the values that its primary calculated again.
+#[test]
+fn a_follower_gets_a_deletion_of_points_of_the_source() {
+    use crate::replication::tests::changes_after;
+
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = forever();
+    let primary = setup.open_replicated(primary_directory.path());
+    let replica = setup.open_replicated(replica_directory.path());
+    replica.set_following(true);
+    with_deletable_values(&primary, &setup);
+    replica.apply_changes(&changes_after(&primary, 0)).unwrap();
+    roll(&replica);
+    assert_eq!(values(&replica, "cpu_min"), values(&primary, "cpu_min"));
+
+    primary
+        .delete_series(key("cpu"), START + MINUTE + 20_000, START + 4 * MINUTE - 1)
+        .unwrap();
+    settle(&setup, &primary);
+    let after = replica.replication_position().unwrap();
+    replica
+        .apply_changes(&changes_after(&primary, after))
+        .unwrap();
+    roll(&replica);
+    let expected = [
+        (START, 9.0),
+        (START + MINUTE, 5.0),
+        (START + 4 * MINUTE, 2.0),
+    ];
+    assert_eq!(values(&primary, "cpu_min"), expected);
+    assert_eq!(values(&replica, "cpu_min"), expected);
 }

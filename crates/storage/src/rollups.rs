@@ -247,10 +247,14 @@ pub struct DeletedValues {
     pub recalculate_first: bool,
     /// The same for the last period.
     pub recalculate_last: bool,
+    /// What the values are. With [`RollupOutput::Series`], the name is the key of the series that has them.
+    pub output: RollupOutput,
 }
 
 const RECALCULATE_FIRST: u8 = 1;
 const RECALCULATE_LAST: u8 = 2;
+/// The rollup is into one series.
+const INTO_SERIES: u8 = 4;
 
 impl DeletedValues {
     pub(crate) fn encode(&self, bytes: &mut Vec<u8>) -> Option<()> {
@@ -260,7 +264,8 @@ impl DeletedValues {
         bytes.extend_from_slice(&self.end.to_le_bytes());
         let first = u8::from(self.recalculate_first) * RECALCULATE_FIRST;
         let last = u8::from(self.recalculate_last) * RECALCULATE_LAST;
-        bytes.push(first | last);
+        let series = u8::from(self.output == RollupOutput::Series) * INTO_SERIES;
+        bytes.push(first | last | series);
         Some(())
     }
 
@@ -272,7 +277,7 @@ impl DeletedValues {
             return Err(Unreadable::Damaged("a deletion ends before it starts"));
         }
         let [again] = reader.array()?;
-        if again & !(RECALCULATE_FIRST | RECALCULATE_LAST) != 0 {
+        if again & !(RECALCULATE_FIRST | RECALCULATE_LAST | INTO_SERIES) != 0 {
             return Err(Unreadable::Unknown);
         }
         Ok(Self {
@@ -282,6 +287,11 @@ impl DeletedValues {
             end,
             recalculate_first: again & RECALCULATE_FIRST != 0,
             recalculate_last: again & RECALCULATE_LAST != 0,
+            output: if again & INTO_SERIES == 0 {
+                RollupOutput::Named
+            } else {
+                RollupOutput::Series
+            },
         })
     }
 }
