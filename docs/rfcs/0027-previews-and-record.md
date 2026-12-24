@@ -1,0 +1,187 @@
+# RFC 0027: Previews and a record of administrative commands
+
+- Status: proposed
+- Roadmap: Milestone 8, "Administrative dry-run and explain commands", and Milestone 10, "Audit logging for
+  administrative actions"
+
+## Problem
+
+`DELETE MATCHING` and `RETENTION SET` can remove a great many points, and nothing says how many before they do. The
+guide tells people to look first with `QUERY … COUNT`, which says nothing about files, and `RETENTION SET` has
+nothing to look with at all. Afterwards, nothing says who removed the points, or from where. The server log has a
+line for a deletion, without the user.
+
+## Goals
+
+- Before a command removes data, an operator can see what it would remove: series, points, segments, and bytes.
+- A preview decides with the same code as the command, and a test compares the two.
+- Afterwards, each administrative command is on record with its time, user, address, and result.
+- The record never has a password or the value of a point. It takes a limited number of bytes, in memory and on
+  disk.
+- Writing and reading points takes no longer than before.
+
+## Non-goals
+
+- A record of writes and queries. Its costs would be very different.
+- Undoing a command.
+- Protection from somebody who controls the machine of the server. They can change any file.
+
+## What Redis does
+
+Read in the source of Redis 8.4.0:
+
+| Redis | What it keeps |
+| --- | --- |
+| `ACL LOG` | Refusals only: failed logins, and commands, keys, and channels that a user may not use. In memory, 128 entries (`acllog-max-len`). An event that equals one of the latest 10 within 60 seconds raises its count instead of adding an entry. `ACL LOG RESET` empties it |
+| `SLOWLOG` | Commands that took more than 10 ms, whoever sent them. In memory, 128 entries, each with at most 32 arguments of 128 bytes |
+| `MONITOR` | Shows commands to a client while it is connected. Commands with the flag `admin` are left out |
+| `ACL DRYRUN` | Whether a user may run a command. It doesn't say what the command would do |
+
+So Redis has no record of who carried out an administrative command, and no preview of what one removes. It takes
+care to keep passwords out: the arguments of `ACL SETUSER` and of `AUTH` are replaced before `SLOWLOG` and `MONITOR`
+see them.
+
+Nova takes over a record in memory with a limit, which a command shows, and the counting of equal refusals. It
+differs in three places:
+
+- **Commands that were carried out are recorded too.** They are what an operator asks about later.
+- **The limit is in bytes.** A selector can have several KiB, so a number of entries says little about memory.
+- **Refusals have a part of their own.** In a single list, whoever guesses passwords could push out the entries that
+  matter, and that is just when they do.
+
+## Previews
+
+`EXPLAIN` before a command shows what the command would do, and does nothing. It already does this for `QUERY`.
+
+| Command | What it shows |
+| --- | --- |
+| `EXPLAIN DELETE …`, with everything that `DELETE` accepts | What the deletion would hide at once, and remove from files within a day |
+| `EXPLAIN RETENTION SET <selector> <limit>` | What would expire with this rule and hasn't yet, and what would be kept that has expired and is still there |
+| `EXPLAIN RETENTION REMOVE <selector>` | The same without the rule |
+| `EXPLAIN MERGE` | The merges that would run now, one after the other |
+
+The answer is one line, as for `EXPLAIN QUERY`:
+
+```text
+EXPLAIN series=12 points=34000 segments=3 bytes=81920
+```
+
+`series` counts those with at least one such point. `points` are those that a query could read before the command
+and not after it, so a point that was replaced counts once. `segments` and `bytes` are the files on disk that have
+some of them, and the blocks in these that have nothing else, which is what the disk gets back. Points that are only
+in memory so far count in `points` alone. For a rule, `returning_points` says how many expired points could be read
+again.
+
+**The same code.** A deletion is previewed with the same matching as the real one, and a rule with the same `Rules`
+that the command would store. What is then counted goes through a query, so it has the same limits:
+`query_timeout_ms`, the memory of a query, and a place among those that run. A preview that takes too long fails
+like a query, and says nothing half true.
+
+**Changes in between.** A preview counts what there is when it runs. Nothing is locked until the command follows,
+because that would stop writes. A rule also keeps removing: what expires tomorrow isn't in the count.
+
+**Who may ask:** those who may run the command.
+
+`nova-server repair` shows what it would do without `--apply` already, and stays as it is.
+
+## The record
+
+### What is recorded
+
+| Kind | Commands |
+| --- | --- |
+| Points removed | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `ROLLUP REMOVE` |
+| Rules | `ROLLUP SET` |
+| Backups | `BACKUP START`, and offline `repair --apply` and `restore` |
+| Replication | `REPLICA PROMOTE`, `REPLICA OF`, and a promotion by automatic failover |
+| Users | A change of the files with passwords and certificates: the names of users that came, went, or changed |
+| Refusals | Failed logins, and commands that the user has no right to |
+
+Previews, lists, queries, and writes aren't recorded. Neither is `TS.CREATE` with a limit: every client that may
+write can send it, often once for each of a million series, and it changes nothing about points that exist.
+
+Each entry has a number, the time, the user, the address of the client, the command, and its result: `OK`, the code
+of the error, or `UNANSWERED` if the connection ended before the answer, when the command may have been carried out.
+
+### No passwords and no values
+
+An entry is never made from what the client sent. It is made from the parsed command, by a function that names each
+command and writes the parts that may be seen: selectors, series, times, limits, and names. A command that is added
+later doesn't compile until somebody decides this for it, as is the case for rights already. `AUTH` and `HELLO`
+become the entry `LOGIN` without any arguments.
+
+**The user of a failed login is only recorded if there is such a user.** People type a password in place of the
+name. The check compares digests, as for logins, so its time tells nothing about which users exist.
+
+Text of more than 1 KiB, such as a long selector, is cut, and the entry says how long it was.
+
+### Where it is kept
+
+1. **In memory.** `AUDIT [<count>]` shows the newest entries. A quarter of the memory is for refusals. Within each
+   part, the oldest go first.
+2. **In the server log,** one line for each entry with the target `nova::audit`. Equal refusals within a minute are
+   one line.
+3. **In a file,** if `audit_file` is set: one JSON object per line. Before it would grow beyond `audit_file_bytes`,
+   it is renamed to the same name with `.1` at the end, in place of an earlier one. So it takes at most twice as
+   much. A line is in the file, and synchronized, before the client has its answer. Refusals aren't in the file,
+   because somebody who guesses passwords from many addresses could fill it, and so remove what it is for.
+
+`repair --apply` and `restore` run without a server. They write to the log and, if it is set, to the file.
+
+### Failure modes
+
+- **The file can't be written,** as on a full disk: the command is carried out and answered, since deleting is a way
+  out of that. The entry is in memory and in the log, and `/status` and `DOCTOR` report the problem until an entry
+  was written again.
+- **A crash between the command and its entry:** the client had no answer. The server log has the line of the engine
+  for a deletion.
+- **A file that ends in the middle of a line,** after a crash: the next entry begins on a new line.
+- **Many refusals:** equal ones are counted in one entry, and others only push out refusals.
+
+### Replicas
+
+Each server records what was sent to it. A deletion that a replica receives from its primary is on the record of the
+primary.
+
+## Commands and settings
+
+| Name | Meaning |
+| --- | --- |
+| `EXPLAIN DELETE`, `EXPLAIN RETENTION SET`, `EXPLAIN RETENTION REMOVE`, `EXPLAIN MERGE` | Previews. Right `admin` |
+| `AUDIT [<count>]` | The newest entries, 100 without a count. Right `admin` |
+| `audit_memory_bytes` | Default 1 MiB. 0 keeps none in memory |
+| `audit_file` | A path. Not set by default |
+| `audit_file_bytes` | Default 64 MiB |
+
+Clients can't empty the record: that would remove what they just did.
+
+## Compatibility
+
+No file of the database changes, so going back to an earlier version is possible. `EXPLAIN` and `AUDIT` followed by
+these words were errors before.
+
+## Testing
+
+- Each preview, then its command: the points that queries return before and after differ by exactly what the preview
+  said. This runs with points in memory, in several segments, replaced, deleted before, and expired.
+- A password as every argument of every command, over each protocol: it is never in the record, the log, or the
+  file.
+- Entries of every size: the memory never exceeds its limit, and refusals never push out a command.
+- The file at its limit, on a full disk, and after a crash in the middle of a line.
+
+## Alternatives
+
+- **A word after the command,** such as `DELETE … PREVIEW`. Whoever forgets it has deleted the points.
+- **The name `ACL LOG`.** Clients of Redis would expect its fields, and only refusals.
+- **A table in Nova itself.** Entries aren't numbers, and a deletion could remove them.
+
+## Open questions
+
+Recommendations are above. None blocks the parts that only count or keep entries in memory.
+
+1. Are previews commands with `EXPLAIN` in front?
+2. Is the name `AUDIT`, with only `admin` able to read it, and nobody able to empty it?
+3. Is the record on by default in memory and in the server log, with 1 MiB, and the file off until it has a path?
+4. Are refusals recorded, in a part of their own, and left out of the file?
+5. Does a command go on if the file can't be written?
+6. Does a failed login show the name only of users that exist?
