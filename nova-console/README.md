@@ -99,6 +99,8 @@ Everything happens in Railway's dashboard. [`server/.env.railway.example`](serve
 
 Railway deploys again for every push to the branch. **Settings > Watch Paths** can keep it to `/nova-console/server/**`, `/crates/**`, `/Cargo.toml` and `/Cargo.lock`. A deployment takes the databases away for a moment, because only one server can use the volume at a time. Run exactly one replica.
 
+**Before an update of a server that people use,** read [how it goes and how to go back](docs/updating.md): what to check first, what the log says when it worked, and when the older version can't open a database anymore.
+
 ### Server: a VPS
 
 [`deploy/README.md`](deploy/README.md) says how. GitHub builds the server and starts it there, with Caddy and Cloudflare in front, and Postgres can stay on Railway. The workflow for it is switched off until somebody sets it up.

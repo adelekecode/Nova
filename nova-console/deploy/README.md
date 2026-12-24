@@ -128,6 +128,7 @@ is right.
 
 ## Every day
 
+- Before an update of a server that people use, read [how it goes and how to go back](../docs/updating.md).
 - Every change on `dev` that touches the server or Nova deploys itself. Changes of the website deploy at Cloudflare.
 - Starting the new server stops the databases for a few seconds, and they write everything to disk first.
 - `docker compose logs -f server` in `/srv/nova-console` shows what happens. `sh update.sh` starts everything again.
