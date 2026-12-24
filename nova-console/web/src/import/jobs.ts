@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { ApiError, call, messageOf, type Limits } from "../lib/api.ts";
-import { requestsOf, type Plan, type Summary, type Window } from "./plan.ts";
+import { requestsOf, type Known, type Plan, type Summary, type Window } from "./plan.ts";
 import type { Opened, Table } from "./read.ts";
 
 /**
@@ -9,7 +9,12 @@ import type { Opened, Table } from "./read.ts";
  */
 const UPLOADS = 6;
 
-export type Loaded = { file: Opened; sheet: number; table: Table };
+export type Loaded = {
+  file: Opened;
+  sheet: number;
+  table: Table;
+  known: Known;
+};
 /** Everything that decides what is stored. */
 type Task = {
   database: { id: string; name: string };

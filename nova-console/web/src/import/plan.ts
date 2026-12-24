@@ -1,4 +1,5 @@
-import type { Table } from "./read.ts";
+import { fileNameOf, labelOfColumn } from "../data/sheet.ts";
+import { placeOf, type Table } from "./read.ts";
 
 // What the columns of a file mean. The first guess is made here, and the person who imports the file can change it.
 
@@ -11,6 +12,8 @@ export type Plan = {
   columns: Column[];
   form: TimeForm;
   isUtc: boolean;
+  /** The file was exported from here, so its texts are taken exactly. */
+  isExport?: boolean;
 };
 
 export const FORMS: [TimeForm, string][] = [
@@ -189,12 +192,39 @@ export const labelName = (text: string) =>
     .replace(/^(?=[\d.])/, "_")
     .slice(0, 60);
 
-/** The part of a file's name that says what is in it. */
-const subjectOf = (file: string) =>
-  metricName(file.replace(/\.[a-z]{2,5}$/i, "")) || "imported";
+/** Names that are in the database already. */
+export type Known = { metrics: string[]; labels: string[] };
+
+/** Without its ending, and without what a browser adds to the second file with the same name. */
+const stemOf = (file: string) =>
+  file.replace(/\.[a-z]{2,5}$/i, "").replace(/ \(\d+\)$/, "");
+
+/** The metric that a file is about, as far as its name says it. */
+function subjectOf(file: string, metrics: string[], isExport: boolean) {
+  const stem = stemOf(file);
+  const same = metrics.filter((name) => fileNameOf(name) === stem);
+  if (metrics.includes(stem)) return stem;
+  if (same.length === 1) return same[0]!;
+  if (isExport && /^[A-Za-z0-9_.:-]+$/.test(stem)) return stem;
+  return metricName(stem) || "imported";
+}
+
+/** Whether these are the columns of points that somebody exported from here. */
+const isOurs = (heads: string[], times: string[]) =>
+  heads.at(-1) === "value" &&
+  (heads[0] === "time (UTC)" ||
+    (heads[0] === "time" &&
+      times.length > 0 &&
+      times.every((text) =>
+        /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(text),
+      )));
 
 /** Makes sense of a table without asking. */
-export function guess(table: Table, file: string): Plan {
+export function guess(
+  table: Table,
+  file: string,
+  known: Known = { metrics: [], labels: [] },
+): Plan {
   const { rows } = table;
   const width = rows
     .slice(0, 200)
@@ -220,13 +250,15 @@ export function guess(table: Table, file: string): Plan {
     hasNames ? (rows[0]![column] ?? "") : "",
   );
 
+  // Such a file says itself what each column is, and every label keeps its name.
+  const isExport = isOurs(heads, cells[0] ?? []);
   const forms = cells.map(formOf);
   const named = forms.findIndex(
     (form, column) =>
       form &&
       /time|date|^ts$|^at$|zeit|datum|fecha|heure/i.test(heads[column]!),
   );
-  const time = named >= 0 ? named : forms.findIndex(Boolean);
+  const time = isExport ? 0 : named >= 0 ? named : forms.findIndex(Boolean);
   const onlyDays =
     time >= 0 &&
     cells[time]!.every((text) => !text.includes(":")) &&
@@ -245,7 +277,18 @@ export function guess(table: Table, file: string): Plan {
       (Boolean(table.hasDecimalComma) ||
         !withComma.every((text) => /^[+-]?\d{1,3}(,\d{3})+$/.test(text)));
     const part = { name: metricName(head) || `column_${column + 1}`, hasComma };
-    if (column === time || column === clock) return { ...part, role: "time" };
+    if (column === time || (column === clock && !isExport))
+      return { ...part, role: "time" };
+    if (isExport && column === width - 1) return { ...part, role: "value" };
+    const whole = table.spaced?.get(placeOf(0, column)) ?? head;
+    if (isExport)
+      return column === 1 && head === "metric"
+        ? { ...part, role: "metric" }
+        : {
+            ...part,
+            role: "label",
+            name: known.labels.includes(whole) ? whole : labelOfColumn(whole),
+          };
     if (!texts.length) return { ...part, role: "none" };
     const kinds = new Set(texts).size,
       isFew = kinds <= 50 && kinds <= Math.max(texts.length * 0.5, 1);
@@ -262,7 +305,9 @@ export function guess(table: Table, file: string): Plan {
       return { ...part, role: "metric" };
     return {
       ...part,
-      name: labelName(head) || `column_${column + 1}`,
+      name: known.labels.includes(head)
+        ? head
+        : labelName(head) || `column_${column + 1}`,
       role: isFew && !forms[column] ? "label" : "none",
     };
   });
@@ -275,10 +320,16 @@ export function guess(table: Table, file: string): Plan {
         values[0]!.name,
       ))
   )
-    values[0]!.name = subjectOf(file);
+    values[0]!.name = subjectOf(file, known.metrics, isExport);
   // Such as "time (UTC)", which is also how Excel files from here say it.
   const isUtc = /(^|[^a-z])(utc|gmt)([^a-z]|$)/i.test(heads[time] ?? "");
-  return { hasNames, columns, form: forms[time] ?? "year", isUtc };
+  return {
+    hasNames,
+    columns,
+    form: forms[time] ?? "year",
+    isUtc,
+    ...(isExport && { isExport }),
+  };
 }
 
 /** Why this can't be imported yet, for the person who has to change it. */
@@ -363,7 +414,8 @@ export function* pointsOf(
       continue;
     }
     const pairs = labels.flatMap((column): [string, string][] => {
-      const text = cells[column];
+      const whole = plan.isExport && table.spaced?.get(placeOf(row, column));
+      const text = whole || cells[column];
       return text ? [[plan.columns[column]!.name, text]] : [];
     });
     const own = Object.fromEntries(pairs);

@@ -2,7 +2,12 @@
 // file can say what its columns mean.
 
 /** Rows of text, and where each one was in the file. `hasDecimalComma` is only a hint. */
-export type Table = { rows: string[][]; lines: number[]; hasDecimalComma?: boolean };
+export type Table = { rows: string[][]; lines: number[]; hasDecimalComma?: boolean;
+  /** Texts with spaces around them, by row and column. `rows` has them without. */
+  spaced?: Map<string, string>;
+};
+/** Where a cell is in `spaced`. */
+export const placeOf = (row: number, column: number) => `${row}:${column}`;
 export type Opened = { name: string; sheets: { name: string; read: () => Promise<Table> }[] };
 
 /** More would take longer to read here than most people want to wait. */
@@ -53,7 +58,7 @@ export function readRows(text: string): Table {
   // Excel itself can say in the first line what separates the columns.
   const told = text.match(/^﻿?sep=(.)\r?\n/i);
   const separator = told?.[1] ?? separatorOf(text);
-  const rows: string[][] = [], lines: number[] = [];
+  const rows: string[][] = [], lines: number[] = [], spaced = new Map<string, string>();
   let at = told ? told[0].length : text.charCodeAt(0) === 0xfeff ? 1 : 0, line = told ? 2 : 1;
   while (at < text.length) {
     const row: string[] = [], start = line;
@@ -75,7 +80,10 @@ export function readRows(text: string): Table {
       }
       let end = at;
       while (end < text.length && text[end] !== separator && text[end] !== "\n" && text[end] !== "\r") end++;
-      row.push((value + text.slice(at, end)).trim());
+      const whole = value + text.slice(at, end), cell = whole.trim();
+      // Only between quotes, spaces can belong to the text.
+      if (value && whole !== cell) spaced.set(placeOf(rows.length, row.length), whole);
+      row.push(cell);
       at = end;
       if (text[at] !== separator) break;
       at++;
@@ -85,7 +93,7 @@ export function readRows(text: string): Table {
     line++;
     if (row.some(Boolean)) (rows.push(row), lines.push(start));
   }
-  return { rows, lines, hasDecimalComma: separator === ";" };
+  return { rows, lines, hasDecimalComma: separator === ";", ...(spaced.size && { spaced }) };
 }
 
 /** The files in a ZIP archive, unpacked when they are asked for. */
@@ -195,7 +203,7 @@ function dateText(days: number, is1904: boolean): string {
 const columnOf = (reference: string) => [...(reference.match(/^[A-Z]+/)?.[0] ?? "")].reduce((sum, letter) => sum * 26 + letter.charCodeAt(0) - 64, 0) - 1;
 
 function readSheet(xml: string, texts: string[], dates: boolean[], is1904: boolean): Table {
-  const rows: string[][] = [], lines: number[] = [];
+  const rows: string[][] = [], lines: number[] = [], spaced = new Map<string, string>();
   let row: string[] = [], line = 0;
   const finish = () => {
     if (row.some(Boolean)) (rows.push(Array.from(row, (cell) => cell ?? "")), lines.push(line));
@@ -212,9 +220,11 @@ function readSheet(xml: string, texts: string[], dates: boolean[], is1904: boole
     const named = columnOf(attribute(tag, "r") ?? ""), column = named < 0 ? row.length : named;
     // The last column that Excel has.
     if (column > 16_383) continue;
-    row[column] = (kind === "s" ? (texts[Number(stored)] ?? "") : kind === "inlineStr" ? textIn(inside) : kind === "b" ? (stored === "1" ? "true" : "false") : kind === "e" ? ""
-      : kind === undefined && stored && dates[Number(attribute(tag, "s") ?? 0)] ? dateText(Number(stored), is1904) : stored).trim();
+    const whole = kind === "s" ? texts[Number(stored)] ?? "" : kind === "inlineStr" ? textIn(inside) : kind === "b" ? (stored === "1" ? "true" : "false") : kind === "e" ? ""
+      : kind === undefined && stored && dates[Number(attribute(tag, "s") ?? 0)] ? dateText(Number(stored), is1904) : stored;
+    row[column] = whole.trim();
+    if (whole !== row[column]) spaced.set(placeOf(rows.length, column), whole);
   }
   finish();
-  return { rows, lines };
+  return { rows, lines, ...(spaced.size && { spaced }) };
 }

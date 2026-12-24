@@ -16,11 +16,18 @@ export const MAX_COLUMNS = 100;
 const metricsOf = (series: Series[]) => new Set(series.map((one) => one.metric));
 export const labelsOf = (series: { labels: [string, string][] }[]) => [...new Set(series.flatMap((one) => one.labels.map(([name]) => name)))].sort();
 
+const isTaken = (label: string) => label === "time" || label === "value" || label === "metric";
+/** The label that a column of `pointColumns` stands for. */
+export const labelOfColumn = (column: string) => column.startsWith("label ") && isTaken(column.slice(6)) ? column.slice(6) : column;
+
+/** What a file with this in it is called, without its ending. */
+export const fileNameOf = (name: string) => name.replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "nova";
+
 /** Columns for points with these labels. A label can have any name, also one that another column has. */
 export const pointColumns = (labels: string[], hasMetric: boolean): Column[] => [
   { name: "time", kind: "time" },
   ...(hasMetric ? [{ name: "metric", kind: "text" } as const] : []),
-  ...labels.map((name) => ({ name: name === "time" || name === "value" || name === "metric" ? `label ${name}` : name, kind: "text" as const, title: `Label ${name}` })),
+  ...labels.map((name) => ({ name: isTaken(name) ? `label ${name}` : name, kind: "text" as const, title: `Label ${name}` })),
   { name: "value", kind: "number" },
 ];
 

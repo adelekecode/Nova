@@ -3,6 +3,8 @@
 //   node --test src/import/import.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fileNameOf, sheetOfSeries } from "../data/sheet.ts";
+import { delimited } from "../data/texts.ts";
 import { workbook } from "../data/xlsx.ts";
 import {
   guess,
@@ -284,4 +286,56 @@ test("a label can have any name but none", () => {
   }
   assert.match(missingIn(labels("")), /a name/);
   assert.match(missingIn(labels("__name__")), /__name__/);
+});
+
+/** What comes back from a file that was exported from these series. */
+const roundTrip = async (series, form, known) => {
+  const { columns, rows } = sheetOfSeries(series, "long", true);
+  const metrics = new Set(series.map(({ metric }) => metric));
+  const name = fileNameOf(metrics.size === 1 ? [...metrics][0] : "nova");
+  const [mark, ending] = form === "tsv" ? ["\t", "tsv"] : [",", form];
+  const content = form === "xlsx" ? await workbook(columns, rows) : delimited(columns, rows, mark);
+  const file = await openFile(new File([content], `${name}.${ending}`));
+  const table = await file.sheets[0].read(), plan = guess(table, file.name, known);
+  assert.equal(missingIn(plan), undefined);
+  return [...pointsOf(table, plan)]
+    .map(({ point }) => [point.metric, Object.entries(point.labels).sort(), point.time, point.value])
+    .sort();
+};
+const T = Date.UTC(2026, 11, 14, 18, 30, 15, 250);
+const seriesOf = (metric, labels, ...values) => ({
+  key: "", metric, labels: Object.entries(labels).sort(), points: values.map((value, at) => [T + at * 1000, value]),
+});
+const pointsIn = (series) => series
+  .flatMap(({ metric, labels, points }) => points.map(([time, value]) => [metric, labels, time, value]))
+  .sort();
+
+test("an exported file comes back as the same series", async () => {
+  const odd = {
+    "http route": "/a,b", 'say "hi"': 'x"y', "line\nbreak": "two\nlines", "back\\slash": "\\", "名前": "東京", Größe: "L",
+    shard: "7", since: "2026-12-01", time: "noon", value: "high", metric: "none", id: "18446744073709551615", "a{b=c}": " spaces ", " x ": " ",
+  };
+  const one = [seriesOf("Room_Temp", odd, 21.5, -0.000001), seriesOf("Room_Temp", { ...odd, shard: "8" }, 1e21, 3)];
+  const several = [seriesOf("cpu:load", { "http route": "a" }, 1, 2), seriesOf("Mem.used-now", { shard: "1" }, 3)];
+  const bare = [seriesOf("up", {}, 1, 0, 1)];
+  for (const form of ["csv", "tsv", "xlsx"])
+    for (const series of [one, several, bare])
+      assert.deepEqual(await roundTrip(series, form), pointsIn(series), form);
+  // A file's name can't have the colon, so the metric is only found again where it exists.
+  const colon = [seriesOf("cpu:load", { shard: "1" }, 1)];
+  assert.deepEqual(await roundTrip(colon, "csv", { metrics: ["cpu:load"], labels: [] }), pointsIn(colon));
+});
+
+test("a column with the name of a label in the database is that label", () => {
+  const table = readRows("Time,http route,room no,watts\n2026-12-01 10:00,/a,4,20\n2026-12-01 10:01,/b,4,21\n2026-12-01 10:02,/a,4,20\n2026-12-01 10:03,/a,4,20");
+  assert.deepEqual(rolesOf(guess(table, "x.csv")).slice(1, 2), ["label http_route"]);
+  const known = { metrics: ["watts"], labels: ["http route"] };
+  assert.deepEqual(rolesOf(guess(table, "x.csv", known)).slice(1, 2), ["label http route"]);
+});
+
+test("spaces are left out, and only remembered between quotes", () => {
+  const table = readRows('a, b ,c\n" x ", y ,"z"');
+  assert.deepEqual(table.rows, [["a", "b", "c"], ["x", "y", "z"]]);
+  assert.deepEqual([...table.spaced], [["1:0", " x "]]);
+  assert.equal(readNumber(" 12.5 ", false), 12.5);
 });
