@@ -573,6 +573,13 @@ async fn an_older_replica_is_refused_until_it_is_upgraded() {
         replica.timestamps("cpu") == [1, 2, 3]
     })
     .await;
+    // Such as a series with the longest names, which needs the newer kind of record.
+    let long = format!(r#"m{{"a b"="x\ny",v="{}"}}"#, "x".repeat(12_270));
+    write(primary.address, &long, 1..=1).await;
+    wait_until("the replica has the longest series", || {
+        replica.timestamps(&long) == [1]
+    })
+    .await;
     replica.stop().await;
     primary.stop().await;
 }
