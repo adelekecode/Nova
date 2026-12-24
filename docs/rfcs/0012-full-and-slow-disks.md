@@ -428,12 +428,48 @@ merges took longer than in the runs above. In milliseconds, the middle of three 
 **Reads of recent points don't wait for merges.** They come from memory. One read in one run waited 121 ms.
 
 **Reads of older points from the disk** are measured since a later change: another client reads about 100 points of a
-random prepared series at a random time, in every run. Their columns follow here with the next runs.
+random prepared series at a random time, in every run. Their numbers are in the next table.
 
 **With `always`, merges cost writes on a slow disk.** Every write waits for a sync, and every sync can wait for a part
 of a merge, so 99% of writes waited up to 54 ms at 20 MB/s, against 0.81 without merges. At 125 MB/s there was no
 difference. Without a limit, the machine was too uneven to say anything: with `always` and without merges, 99% of
 writes waited 296 ms.
+
+### `group`, and reads of older points
+
+Run 51584981734 at c3457e41 added a run with `group`, at 500 requests per second from 64 clients, and the client that
+reads older points from the disk. In milliseconds, 99% and the longest, the middle of three runs for `fast` and one run
+for the others:
+
+| Disk | | Writes | Reads of recent points | Reads from the disk |
+| --- | --- | ---: | ---: | ---: |
+| 20 MB/s, 200 operations/s | `fast`, without merges | 0.31, 178 | 0.33, 114 | 0.34, 114 |
+| | `fast`, with merges | 36, 266 | 0.32, 194 | 0.35, 194 |
+| | `group`, without merges | 253, 459 | 0.32, 22 | 0.33, 22 |
+| | `group`, with merges | 288, 751 | 0.31, 22 | 0.34, 192 |
+| | `always`, without merges | 1,295, 1,759 | 0.22, 18 | 0.32, 18 |
+| | `always`, with merges | 1,494, 2,065 | 0.26, 22 | 0.32, 22 |
+| 125 MB/s, 3,000 operations/s | `fast`, without merges | 0.32, 20 | 0.42, 18 | 0.41, 18 |
+| | `fast`, with merges | 0.37, 23 | 0.38, 23 | 0.43, 25 |
+| | `group`, without merges | 3.9, 23 | 0.44, 18 | 0.43, 17 |
+| | `group`, with merges | 3.8, 22 | 0.39, 20 | 0.45, 20 |
+| | `always`, without merges | 2.8, 16 | 0.29, 16 | 0.39, 16 |
+| | `always`, with merges | 2.8, 16 | 0.32, 15 | 0.41, 15 |
+
+**At 20 MB/s, `always` no longer kept up.** 99% of its syncs took less than 100 ms, but at 100 requests per second
+they queued, and 99% of writes waited 1.3 to 1.5 seconds, against 0.81 and 54 ms in the runs above. The load differs
+only by the client that reads older points, which competes for the disk's 200 operations per second. The same client
+made `fast` with merges wait 36 ms for 99% of writes, against 0.38. On such a disk, one client that reads from it is
+enough to take the room that syncs need.
+
+**`group` waits for a sync of its own**, so at 20 MB/s 99% of writes waited about 250 to 290 ms. At 125 MB/s it was
+4 ms, close to `always`.
+
+**Reads don't wait for writes.** At 20 MB/s, 99% of reads from the disk took 0.35 ms or less, also with `always`.
+Their longest waits, up to 194 ms, came with merges, as with reads of recent points.
+
+Without a limit, the machine was again too uneven: `always` waited 3.8 ms for 99% of writes without merges and 7.3 ms
+with them, `group` 3.3 and 12.5 ms.
 
 ## Failure modes
 
