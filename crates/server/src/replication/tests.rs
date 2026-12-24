@@ -5,7 +5,10 @@ use std::{
     io::ErrorKind,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,7 +17,7 @@ use nova_replication::{Role, TermId};
 use nova_types::{Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinHandle,
@@ -2133,6 +2136,14 @@ async fn a_change_is_confirmed_only_with_a_lease() {
     let answer = ask(primary.address, &["DELETE cpu 1 1"]).await.remove(0);
     assert!(answer.starts_with("ERR NO_MAJORITY "), "{answer}");
     *voting.lease_checks_left.lock().unwrap() = None;
+    // Both were carried out here, as the answers say they may have been.
+    assert!(primary.timestamps("cpu").is_empty());
+    let again = ask(primary.address, &[create]).await.remove(0);
+    assert!(again.contains("already exists"), "{again}");
+    // Writing a point again with its time changes nothing.
+    write(primary.address, "cpu", 1..=1).await;
+    write(primary.address, "cpu", 1..=1).await;
+    assert_eq!(primary.timestamps("cpu"), [1]);
     primary.stop().await;
     replica.stop().await;
     witness.stop().await;
@@ -2981,6 +2992,7 @@ async fn replica_of_makes_a_replaced_primary_follow_the_new_one() {
     let old = primary.hub.as_ref().unwrap();
     wait_until("the old primary hears it", || old.role() == Role::Replaced).await;
     write(replica.address, "cpu", 4..=5).await;
+    assert_replaced_names_no_primary(primary.address).await;
 
     let answers = ask(
         primary.address,
@@ -2993,6 +3005,10 @@ async fn replica_of_makes_a_replaced_primary_follow_the_new_one() {
     assert_eq!(answers[0], "OK");
     assert!(answers[1].starts_with("ERR READ_ONLY "), "{answers:?}");
     assert_eq!(old.role(), Role::Replica);
+    // From now on, clients of Redis find the new primary here.
+    let (_, info) = shown_to_redis(primary.address).await;
+    let port = format!("master_port:{}", replica.address.port());
+    assert!(info.contains(&port), "{port} in {info:?}");
     wait_until("the old primary has the new writes", || {
         primary.timestamps("cpu") == [1, 2, 3, 4, 5]
     })
@@ -3373,7 +3389,103 @@ async fn a_replica_without_its_primary_answers_from_what_it_has() {
     assert!(answers[0].starts_with("POINTS 5 "), "{}", answers[0]);
     assert!(answers[1].contains(" connected=false"), "{}", answers[1]);
     assert!(replica.monitor.readiness().is_err());
+    assert!(!answers[0].contains("INCOMPLETE"), "{}", answers[0]);
     replica.stop().await;
+}
+
+/// Passes what a replica sends to its primary at `target`, and what comes back unless `is_held` is true.
+async fn hold_back(target: SocketAddr, is_held: Arc<AtomicBool>) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((replica, _)) = listener.accept().await {
+            let primary = TcpStream::connect(target).await.unwrap();
+            let (mut from_replica, mut to_replica) = replica.into_split();
+            let (mut from_primary, mut to_primary) = primary.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_replica, &mut to_primary).await;
+            });
+            let is_held = Arc::clone(&is_held);
+            tokio::spawn(async move {
+                let mut bytes = vec![0; 4096];
+                while let Ok(count @ 1..) = from_primary.read(&mut bytes).await {
+                    while is_held.load(Ordering::Relaxed) {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                    if to_replica.write_all(&bytes[..count]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (address, task)
+}
+
+/// "A replica shows it a little later": until it has a change, a read answers without it and doesn't say so. The
+/// primary says how many changes it is behind, and both say for how long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_is_behind_answers_without_the_change_and_both_say_how_far() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let is_held = Arc::new(AtomicBool::new(false));
+    let (proxy, task) = hold_back(primary.address, Arc::clone(&is_held)).await;
+    let settings = ReplicationSettings {
+        replica_of: Some(proxy.to_string()),
+        ..replica_settings(&primary)
+    };
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    let (replica_hub, primary_hub) = (
+        Arc::clone(replica.hub.as_ref().unwrap()),
+        Arc::clone(primary.hub.as_ref().unwrap()),
+    );
+    wait_until("both sides know that the replica is up to date", || {
+        let caught_up = replica_hub.report().primary.unwrap().behind_changes == Some(0);
+        let replicas = primary_hub.report().replicas;
+        caught_up && replicas.len() == 1 && replicas[0].behind_changes == 0
+    })
+    .await;
+
+    is_held.store(true, Ordering::Relaxed);
+    write(primary.address, "cpu", 6..=8).await;
+    let answer = ask(replica.address, &["RANGE cpu 0 100"]).await.remove(0);
+    assert!(answer.starts_with("POINTS 5 "), "{answer}");
+    assert!(!answer.contains("INCOMPLETE"), "{answer}");
+    assert_eq!(primary_hub.report().replicas[0].behind_changes, 3);
+    let metrics = primary.monitor.exposition();
+    let line = "nova_replica_lag_changes{replica=\"test\"} 3";
+    assert!(metrics.contains(line), "{line} in:\n{metrics}");
+    // The replica hasn't heard of the changes, but its distance in time grows.
+    let behind_ms = || replica_hub.report().primary.unwrap().behind_ms.unwrap();
+    wait_until("the replica is 2 seconds behind", || behind_ms() >= 2_000).await;
+    wait_until("the primary says a second too", || {
+        primary_hub.report().replicas[0].behind_ms >= 1_000
+    })
+    .await;
+    let answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(answer.contains("behind_ms="), "{answer}");
+    assert!(replica.monitor.describe().contains("behind_ms: "));
+    let metrics = replica.monitor.exposition();
+    let seconds = metrics
+        .lines()
+        .find_map(|line| line.strip_prefix("nova_replica_lag_seconds "))
+        .unwrap();
+    assert!(seconds.parse::<f64>().unwrap() >= 2.0, "{seconds}");
+
+    is_held.store(false, Ordering::Relaxed);
+    wait_until("the replica has the changes", || {
+        replica.timestamps("cpu").len() == 8
+    })
+    .await;
+    wait_until("the distance is small again", || {
+        behind_ms() < 2_000 && primary_hub.report().replicas[0].behind_changes == 0
+    })
+    .await;
+    drop((replica_hub, primary_hub));
+    replica.stop().await;
+    primary.stop().await;
+    task.abort();
 }
 
 /// "While nothing is written, an up-to-date replica is 0 to 1 second behind. The primary shows 0 for it."

@@ -517,8 +517,9 @@ The primary confirms a write before any replica has it, as Redis does. So what a
   other connections.
 - **A replica shows it a little later,** once the change has reached it and is stored. How long that takes depends on
   the network and the load. `REPLICA`, `/status`, and the metrics `nova_replica_lag_changes` and
-  `nova_replica_lag_seconds` say how far behind a replica is. Until it has the change, a read on the replica answers
-  without it, and doesn't say so.
+  `nova_replica_lag_seconds` say how far behind a replica is. If the link stalls, only the primary knows the number of
+  changes, but the distance in seconds grows on both. Until it has the change, a read on the replica answers without
+  it, and doesn't say so.
 - **A replica shows changes in the order in which the primary made them.** Once it shows a write, it also shows every
   change that the primary made before it.
 - **A replica without its primary still answers reads,** from what it has, however old that gets. `REPLICA` then says
