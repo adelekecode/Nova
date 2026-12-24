@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nova_metrics::Counter;
 use tokio::{sync::Notify, time};
 
 use crate::logins::Origin;
@@ -21,15 +22,19 @@ const MAX_GUESTS: usize = 128;
 ///
 /// Those that still have to log in are guests. There are fewer places for them, so that nobody without a
 /// password can take all.
+#[derive(Debug)]
 pub struct Slots {
     max: usize,
     idle_timeout: Duration,
     /// Whether new connections are guests.
     needs_login: bool,
     state: Mutex<State>,
+    refused: Counter,
+    evicted: Counter,
+    evicted_guests: Counter,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct State {
     next: u64,
     open: HashMap<u64, Arc<Waiting>>,
@@ -37,14 +42,14 @@ struct State {
     guests: BTreeMap<u64, Origin>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Waiting {
     /// When the connection began to wait for its next request, if it does.
     since: Mutex<Since>,
     evicted: Notify,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum Since {
     #[default]
     Working,
@@ -59,7 +64,30 @@ impl Slots {
             idle_timeout,
             needs_login,
             state: Mutex::default(),
+            refused: Counter::default(),
+            evicted: Counter::default(),
+            evicted_guests: Counter::default(),
         })
+    }
+
+    /// The most connections that can be open.
+    pub const fn max(&self) -> usize {
+        self.max
+    }
+
+    /// How many connections were refused since the start because there was no place, and none could be made.
+    pub fn refused(&self) -> u64 {
+        self.refused.get()
+    }
+
+    /// How many idle connections had to make room for others since the start.
+    pub fn evicted(&self) -> u64 {
+        self.evicted.get()
+    }
+
+    /// How many connections that still had to log in had to make room for others since the start.
+    pub fn evicted_guests(&self) -> u64 {
+        self.evicted_guests.get()
     }
 
     /// Returns a place for a new connection, or `None` if every other one is in use. This may ask the
@@ -71,7 +99,11 @@ impl Slots {
             self.make_room_for_guest(&mut state);
         }
         if state.open.len() >= self.max {
-            let idlest = self.idlest(&state)?;
+            let Some(idlest) = self.idlest(&state) else {
+                self.refused.increment();
+                return None;
+            };
+            self.evicted.increment();
             // It doesn't count anymore, although it may take a moment to close.
             state.open.remove(&idlest);
             state.guests.remove(&idlest);
@@ -115,6 +147,7 @@ impl Slots {
         if let Some(waiting) = state.open.remove(&id) {
             *lock(&waiting.since) = Since::Evicted;
             waiting.evicted.notify_one();
+            self.evicted_guests.increment();
         }
     }
 
@@ -252,6 +285,10 @@ mod tests {
         assert!(slots.enter(address(1)).is_none());
         drop(second);
         assert!(slots.enter(address(1)).is_some());
+        assert_eq!(
+            (slots.refused(), slots.evicted(), slots.evicted_guests()),
+            (2, 1, 0)
+        );
     }
 
     #[test]
@@ -301,5 +338,9 @@ mod tests {
         let guests = [1, 2, 3].map(|number| slots.enter(address(number)).unwrap());
         assert!(!guests[0].begin(), "the oldest of those with one each");
         assert!(guests[1].begin() && guests[2].begin());
+        assert_eq!(
+            (slots.refused(), slots.evicted(), slots.evicted_guests()),
+            (0, 0, 1)
+        );
     }
 }

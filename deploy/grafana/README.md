@@ -6,7 +6,7 @@ needed.
 | Dashboard | What it shows |
 | --- | --- |
 | [Nova: one metric](dashboards/nova-metrics.json) | Any metric in Nova, chosen at the top: each series, how fast it grows, the average, lowest and highest, and the newest value of each series |
-| [Nova: the server](dashboards/nova-server.json) | Nova's own metrics: whether it is ready, series and points, writes per second, memory, connections, disk, the oldest write not yet on disk, how far rollups are behind, and what is refused because of new series |
+| [Nova: the server](dashboards/nova-server.json) | Nova's own metrics: whether it is ready, series and points, writes per second, memory, connections, disk, the oldest write not yet on disk, how far rollups are behind, what is refused because of new series, and how often limits hold clients up |
 
 ## Try it
 
@@ -52,8 +52,8 @@ The data of Nova and Grafana is in volumes, so it is still there after `docker c
 ## In a Grafana of your own
 
 1. Start Nova with an [address for HTTP](../../docs/HTTP.md).
-2. In Grafana, add a data source of the type *Prometheus* with the address `http://<nova>:7424/prometheus`. If Nova has a
-   password, enter it under *Basic auth* with a [user](../../docs/OPERATIONS.md#users) that may only read, such as
+2. In Grafana, add a data source of the type *Prometheus* with the address `http://<nova>:7424/prometheus`. If Nova has
+   a password, enter it under *Basic auth* with a [user](../../docs/OPERATIONS.md#users) that may only read, such as
    `grafana`. `default` may also write and delete. Set *Scrape interval* to how often your programs write, because
    Grafana computes `$__rate_interval` from it.
 3. Import the files in [`dashboards`](dashboards), and choose that data source at the top of each.
@@ -75,7 +75,7 @@ Linux, and *How far rollups are behind* without a [rollup](../../docs/COMMANDS.m
 | `NovaRefusesNewSeries`, `NovaRefusesNewSeriesOfPrometheus` | Writes, or samples from Prometheus, were refused in the last 10 minutes because they would create series |
 | `NovaMemoryShort` | Series and the indexes of segments leave too little memory for points |
 | `NovaMachineShortOfMemory` | [Memory is short on the machine](../../docs/OPERATIONS.md#when-memory-gets-short), so that new series and large queries are refused |
-| `NovaConnectionsNearlyFull` | There are more than 8,000 connections. Change it if you change `max_connections` |
+| `NovaConnectionsNearlyFull` | There are 80% of the connections that Nova may have. Nothing is refused yet |
 | `NovaRollupBehind` | A rollup is more than two days behind. One with a value per day is up to a day behind without any problem |
 
 These are for [two servers that take over from each other](../../docs/guides/pairs.md#on-three-machines). They never

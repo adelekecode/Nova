@@ -1,7 +1,8 @@
 # RFC 0018: Answer PromQL queries
 
-- Status: accepted on 14 December 2026. The first three [steps](#rollout) and the routes are implemented. The tests
-  with Grafana and with a real Prometheus are missing. The [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. The first three [steps](#rollout) and the routes are implemented. CI compares
+  the answers with those of a real Prometheus, and checks the panels of two dashboards in Grafana. The
+  [decisions](#decisions) were made by the owner
 - Roadmap: Milestone 9 (issue N-29)
 
 ## Problem

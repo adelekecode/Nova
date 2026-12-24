@@ -168,6 +168,10 @@ export type Database = {
   failed_since: number | null;
   /** Its data was lost. `restored_from` is the time of the backup in its place, or null if it started empty. */
   loss: { at: number; restored_from: number | null } | null;
+  /** It runs, but points can be missing. `since` is when that was noticed. */
+  damage: { since: number } | null;
+  /** The time of a backup from before it failed or was damaged, if one is kept. */
+  kept_backup: number | null;
   has_sample: boolean;
   stats: Stats | null;
 };

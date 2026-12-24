@@ -1,6 +1,8 @@
 use std::{
     collections::HashSet,
+    fs::{self, OpenOptions},
     io,
+    os::unix::fs::FileExt,
     path::Path,
     sync::{
         Arc,
@@ -17,7 +19,10 @@ use tempfile::tempdir;
 use super::ReplicationOptions;
 use crate::{
     Durability, Engine, EngineError, EngineOptions, PreparedWrite,
-    checkpoint::{Stage, tests::hook},
+    checkpoint::{
+        Stage,
+        tests::{copy_at_one_moment, hook},
+    },
     commands::{Command, Record},
     logs,
     rollups::{Rollup, RollupFunctions},
@@ -140,6 +145,62 @@ fn positions_survive_a_restart_and_a_new_term_starts_a_new_log() {
     let engine = Engine::open_with_options(directory.path(), other).unwrap();
     assert_eq!(engine.replication_position(), Some(6));
     assert_eq!(changes_after(&engine, 0).len(), 6);
+}
+
+/// Some systems drop what they failed to synchronize, and then report success. A replica must not report such changes
+/// as durable until their points are in a segment: a primary hands over once the replica has its last change, and a
+/// loss of power would take them from the new primary.
+#[test]
+fn a_replica_reports_no_position_that_a_failed_synchronization_can_have_lost() {
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    for timestamp in 1..=3 {
+        primary
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    primary.flush().unwrap();
+    let changes = changes_after(&primary, 0);
+    let failing = Arc::new(AtomicBool::new(false));
+    let fails = Arc::clone(&failing);
+    let fail = hook(move |stage| {
+        if stage == Stage::LogSync && fails.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("planned"));
+        }
+        Ok(())
+    });
+    // Writes are confirmed before the disk synchronizes them, which the end of storing the changes does.
+    let fast = EngineOptions {
+        durability: Durability::Fast,
+        ..options(1 << 30)
+    };
+    let replica = Engine::open_with_hook(replica_directory.path(), fast, fail).unwrap();
+    assert_eq!(replica.apply_changes(&changes[..1]).unwrap(), 1);
+    let number = replica.shared.lock_log().number;
+    let synced = fs::metadata(replica.wal_path()).unwrap().len();
+
+    failing.store(true, Ordering::SeqCst);
+    assert_eq!(
+        replica.apply_changes(&changes[1..]).unwrap_err().code(),
+        "IO"
+    );
+    // The replica goes on, and the next synchronization works.
+    let reported = replica.durable_position().unwrap().unwrap();
+    let image = copy_at_one_moment(replica_directory.path());
+    drop(replica);
+    // What the failed synchronization would have written is gone after a loss of power, wherever the log is now.
+    let copy = logs::find(image.path(), number).expect("the log is kept for replicas");
+    let file = OpenOptions::new().write(true).open(&copy).unwrap();
+    let length = file.metadata().unwrap().len();
+    let zeros = vec![0; usize::try_from(length - synced).unwrap()];
+    file.write_all_at(&zeros, synced).unwrap();
+    let recovered = Engine::open_with_options(image.path(), fast).unwrap();
+    let found = recovered.replication_position().unwrap_or(0);
+    assert!(
+        found >= reported,
+        "the replica reported position {reported} as durable, but only {found} is left"
+    );
+    assert_eq!(timestamps(&recovered, "cpu"), [1, 2, 3]);
 }
 
 /// The position can be read while a write holds the log, as it does while the disk hangs, so that a voter that asks

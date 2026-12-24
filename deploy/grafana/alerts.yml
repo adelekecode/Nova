@@ -36,7 +36,7 @@ groups:
       - alert: NovaRefusesNewSeries
         expr: >-
           sum by (instance, code) (increase(nova_errors_total{command=~"write|batch|http_write",
-          code=~"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT"}[10m])) > 0
+          code=~"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT|MEMORY_SHORT"}[10m])) > 0
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.instance }} refuses writes with new series: {{ $labels.code }}."
@@ -62,9 +62,9 @@ groups:
         annotations:
           summary: "The machine of {{ $labels.instance }} is short of memory (level {{ $value }} of 3)."
 
-      # 80% of max_connections, which is 10000 if nothing else is set. Change this number together with it.
+      # Before anything is refused: 80% of max_connections, or of what the system's limit for open files allows.
       - alert: NovaConnectionsNearlyFull
-        expr: nova_connections > 8000
+        expr: nova_connections > 0.8 * nova_max_connections
         for: 5m
         labels: { severity: warning }
         annotations:

@@ -8,6 +8,7 @@ use nova_client::{Aggregation, Function, LabelSet, MetricName, Operation, Point,
 use uuid::Uuid;
 
 use crate::{
+    App, damage,
     error::ApiResult,
     instances::{Instance, Instances, SYSTEM},
     time,
@@ -33,13 +34,13 @@ fn series(metric: &str, database: Uuid) -> anyhow::Result<SeriesKey> {
 }
 
 /// Stores what was counted, again and again. Nothing is written for databases that nobody used.
-pub async fn record(instances: Arc<Instances>) {
+pub async fn record(app: Arc<App>) {
     let mut interval = tokio::time::interval(INTERVAL);
     for round in (0..SIZES_EVERY).cycle() {
         interval.tick().await;
-        let mut result = store(&instances).await;
+        let mut result = store(&app.instances).await;
         if round == 0 {
-            result = result.and(store_sizes(&instances).await);
+            result = result.and(store_sizes(&app).await);
         }
         if let Err(error) = result {
             tracing::warn!(error = format!("{error:#}"), "usage wasn't stored");
@@ -47,19 +48,30 @@ pub async fn record(instances: Arc<Instances>) {
     }
 }
 
-async fn store_sizes(instances: &Instances) -> anyhow::Result<()> {
-    let Some(system) = instances.get(SYSTEM) else {
+/// Also notes which databases are damaged, as their status says both.
+async fn store_sizes(app: &App) -> anyhow::Result<()> {
+    let Some(system) = app.instances.get(SYSTEM) else {
         return Ok(());
     };
-    let running = instances.running().into_iter();
+    let running = app.instances.running().into_iter();
     let sizes = running
         .filter(|(id, _)| *id != SYSTEM)
         .map(|(id, instance)| async move {
-            let (disk, memory) = tokio::join!(instance.disk_bytes(), instance.memory_bytes());
-            (id, disk, memory.unwrap_or(0))
+            let (disk, status) = tokio::join!(instance.disk_bytes(), instance.status(id));
+            (id, disk, status)
         });
     let mut points = Vec::new();
-    for (id, disk, memory) in together(8, sizes.collect()).await {
+    let (mut damaged, mut whole) = (Vec::new(), Vec::new());
+    for (id, disk, status) in together(8, sizes.collect()).await {
+        // Nothing is known about one that doesn't answer.
+        if let Some(status) = &status {
+            match damage::is_in(status) {
+                Some(true) => damaged.push(id),
+                Some(false) => whole.push(id),
+                None => {}
+            }
+        }
+        let memory = status.as_deref().and_then(memory_bytes).unwrap_or(0);
         for (metric, bytes) in [(DISK_BYTES, disk), (MEMORY_BYTES, memory)] {
             #[allow(clippy::cast_precision_loss)]
             let point = Point::new(time::now(), bytes as f64);
@@ -71,7 +83,12 @@ async fn store_sizes(instances: &Instances) -> anyhow::Result<()> {
     if !points.is_empty() {
         system.client.write_many(points).await?;
     }
-    Ok(())
+    damage::note(app, &damaged, &whole).await
+}
+
+fn memory_bytes(status: &[(String, String)]) -> Option<u64> {
+    let fact = status.iter().find(|(name, _)| name == "memory_bytes");
+    fact?.1.parse().ok()
 }
 
 pub async fn store(instances: &Instances) -> anyhow::Result<()> {
