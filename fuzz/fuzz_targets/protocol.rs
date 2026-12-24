@@ -76,7 +76,8 @@ fuzz_target!(|line: &str| {
         error => assert_eq!(Some(error), parse_auth("AUTH")),
     }
 
-    let asked = parse_hello(&format!("HELLO {line}")).expect("this is a HELLO");
+    let hello = format!("HELLO {line}");
+    let asked = parse_hello(&hello).expect("this is a HELLO");
     assert_eq!(asked.is_ok(), line.split_ascii_whitespace().count() <= 1);
     for start in ["", "HELLO server=nova version=1 protocol=1 protocols=1-1 "] {
         if let Some(hello) = Hello::parse(&format!("{start}{line}")) {
