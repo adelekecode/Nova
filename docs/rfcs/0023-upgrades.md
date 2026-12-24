@@ -1,6 +1,7 @@
 # RFC 0023: Upgrades and older files
 
-- Status: proposed. The [questions for the owner](#questions-for-the-owner) are at the end
+- Status: accepted on 24 December 2026, with the owner's [answers](#questions-for-the-owner) at the end. Built: see
+  [What was built](#what-was-built)
 - Roadmap: Milestones 10 and 13 (issue N-38). Once the questions are answered, a policy has the promises, and a guide
   has the steps for operators
 
@@ -24,12 +25,15 @@ which Nova is needed.
 
 ## What happens today
 
-| File | Versions | An old one becomes new |
+| File | Versions that are read | An old one becomes new |
 | --- | --- | --- |
-| Segment | 1 | When it is merged or written again |
-| Manifest | 1, and 2 if files must exist | With the next change |
-| `RULES`, `DELETIONS`, `DESCRIPTIONS` | 1 each | With the next change |
-| Log | Kinds of records | It is replaced every million points |
+| Segment | 1, and 2, whose index has long names and labels | When it is merged or written again |
+| Manifest | 1; 2 if files must exist; 3 with the progress of rollups | With the next change |
+| `RULES` | 1; 2 with kinds of rules, such as rollups | With the next change |
+| `DELETIONS` | 1; 2 with deleted values of rollups | With the next change |
+| `DESCRIPTIONS`, `GAPS` | 1 each | With the next change |
+| `BACKUP`, the list of a backup | 1 | Never: a backup isn't changed |
+| Log | Plain logs of earlier builds, which are only read, and salted ones. Kinds of records, the latest the long batch for long names | It is replaced every million points |
 
 Every file has its version in the first 12 bytes with a checksum of its own, so "too new" and "damaged" are different
 from each other. The server doesn't start in both cases, and names the file.
@@ -136,7 +140,7 @@ byte.
 
 | What happens | Result |
 | --- | --- |
-| The new version doesn't start after an upgrade | Install the old one again. Opening a database doesn't change its formats until the first write that needs it, so this usually works. Otherwise, the message names the version |
+| The new version doesn't start after an upgrade | Install the old one again. That works if the old one reads every format that the new one writes, which the changelog says. Otherwise the new one wrote `NEEDS` when it opened the database, and the old one names the version that is needed |
 | The disk is full during `migrate` | It stops after the current file. The database can be opened |
 | `NEEDS` can't be written | The change that needs it fails, like any other change of a file |
 | Someone edits `NEEDS` to get around it | The files themselves refuse |
@@ -150,7 +154,40 @@ byte.
 - **Converting back.** Each format would need a writer for the old one forever. Reading first and writing later gives
   the same for one version, without extra code.
 
+## What was built
+
+- **`NEEDS`** (`crates/storage/src/needs.rs`). A missing note means the first release, which reads every database
+  that exists today. Each build has the lowest version that reads everything it writes, `WRITTEN`, and the builds of
+  today have the first release there, so they write no note: a database of today is never refused by the first
+  release. When a build starts to write a format that the first release can't read, `WRITTEN` becomes the first version
+  that reads it, and the build writes and synchronizes the note when it opens a database, before it writes any file.
+  This is coarser than "before the first such file", and simpler: a version that writes a new format notes it at once.
+  With the answers below, that costs nothing. Before 1.0, going back means the backup anyway, and from 1.0 on, the
+  version before reads what a release writes, so `WRITTEN` names that version.
+- **The check** comes before the lock of the data directory and again with it, so every way of opening a database stops
+  with `NEEDS_NEWER_VERSION` and changes nothing: the server, `repair`, `segments`, and `migrate`. A missing, empty or
+  damaged note never stops anything. A damaged one is written again with the version of the build that has just read
+  the files.
+- **Backups** have the note next to their files, without it being in the list of `BACKUP`, so that a backup without it,
+  or with a damaged one, can still be restored. `check-backup` and `restore` check it first, and a restored database
+  gets it. A copy for a replica is a backup, so a replica gets the primary's note with it. Its own writes add its own
+  version's needs, and after a failover the new primary is a database like any other.
+- **`nova-server migrate`** shows what it would do and changes nothing without `--apply`. It checks every segment first,
+  and names `repair` if one is damaged. With `--apply`, it writes the note, moves the points of the logs to segments as
+  a backup does, and writes each segment of an earlier format again with the code of repairs, one at a time. Each
+  segment is replaced in one change of the manifest; the points of the new one plus the deleted ones that were left out
+  must equal those of the old one, or nothing is changed. Before each step, it stops if the disk would have less free
+  space than `min_free_disk_bytes` allows. Expired points stay: `migrate` changes formats, not data. The small files
+  need nothing yet: every version of them that is read is still written.
+- **Test databases** in `tests/databases/<version>`, made by the ignored test `make_a_test_database` in
+  `crates/server/tests/databases.rs`, and the test `every_earlier_database_opens_with_the_same_answers`, which opens a
+  copy of each, compares every answer, writes, restarts, runs `migrate --apply`, and compares again. There is no
+  release yet, so the first is made by a development build and its directory says so.
+- **The guide** is [docs/guides/upgrades.md](../guides/upgrades.md).
+
 ## Questions for the owner
+
+The owner answered all three on 24 December 2026, with yes to each recommendation.
 
 **1. After an update, should people be able to go back without losing anything?**
 
@@ -164,6 +201,8 @@ written for two days.
 I recommend B until version 1.0, because the files still change often, with a clear note in each release. From 1.0 on, I
 recommend A.
 
+**Answer:** B before 1.0, and A from 1.0 on.
+
 **2. How old may a database be?**
 
 Someone finds a disk with Nova data from three years ago. Should today's Nova open it?
@@ -172,7 +211,11 @@ I recommend: yes, every version opens the files of every release before it, with
 little code. If that ever changes, the last version that can do it has a command that converts everything, and the
 release says so a year ahead.
 
+**Answer:** yes, without an end date.
+
 **3. Should the note with the needed version be in the first release?**
 
 I recommend yes. Only the versions that know the note can explain themselves later, and the first one will be the one
 most people go back to.
+
+**Answer:** yes, it is in the first release.
