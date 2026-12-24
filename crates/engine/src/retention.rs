@@ -238,6 +238,24 @@ impl SharedRules {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
     }
 
+    /// Returns what the rules would be after a change, and what the file would hold then, or `None` if `change` returns
+    /// false.
+    pub fn changed(
+        &self,
+        before: &Rules,
+        change: impl FnOnce(&mut Vec<RetentionRule>, &mut Rollups) -> Result<bool, EngineError>,
+    ) -> Result<Option<(Arc<Rules>, StoredRules)>, EngineError> {
+        let mut rules = before.list();
+        let mut rollups = Rollups::clone(&before.rollups);
+        if !change(&mut rules, &mut rollups)? {
+            return Ok(None);
+        }
+        let stored = self.to_stored(&rules, &rollups);
+        let descriptions = Arc::clone(&before.descriptions);
+        let rules = Rules::new(before.default, rules, Arc::new(rollups), descriptions)?;
+        Ok(Some((Arc::new(rules), stored)))
+    }
+
     /// Changes the rules, on disk first, which `store` does. Nothing changes if `change` returns false or an error.
     ///
     /// `log` runs once the new rules are known to be valid, and before they are stored, so that the log never has a
@@ -250,15 +268,9 @@ impl SharedRules {
     ) -> Result<bool, EngineError> {
         let _changing = self.hold();
         let before = self.get();
-        let mut rules = before.list();
-        let mut rollups = Rollups::clone(&before.rollups);
-        if !change(&mut rules, &mut rollups)? {
+        let Some((rules, stored)) = self.changed(&before, change)? else {
             return Ok(false);
-        }
-        let stored = self.to_stored(&rules, &rollups);
-        let descriptions = Arc::clone(&before.descriptions);
-        let rules = Rules::new(before.default, rules, Arc::new(rollups), descriptions)?;
-        let rules = Arc::new(rules);
+        };
         log()?;
         if let Err(error) = store(&stored) {
             // The new file can be in place although it isn't certain to stay. Without this, rules that

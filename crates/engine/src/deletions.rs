@@ -630,8 +630,8 @@ impl Engine {
 }
 
 impl Shared {
-    /// Carries out a deletion. A record of it goes into the log, with replication.
-    pub fn delete(&self, command: &Command, record: Record<'_>) -> Result<(), EngineError> {
+    /// Returns what a command deletes, or an error if it can't be carried out whatever the database has.
+    pub fn checked_deletion(&self, command: &Command) -> Result<(Target, i64, i64), EngineError> {
         let (target, start, end) = deletion_of(command)?;
         if start > end {
             return Err(EngineError::InvalidRange);
@@ -640,6 +640,12 @@ impl Shared {
             return Err(EngineError::InvalidDeletion);
         }
         self.check_no_output(target.metric())?;
+        Ok((target, start, end))
+    }
+
+    /// Carries out a deletion. A record of it goes into the log, with replication.
+    pub fn delete(&self, command: &Command, record: Record<'_>) -> Result<(), EngineError> {
+        self.checked_deletion(command)?;
 
         // Each deletion between two writes adds a segment, however small. Waiting for them to reach the disk keeps
         // their number low. It happens without the log, so that writes go on meanwhile, also when other deletions

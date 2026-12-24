@@ -3,7 +3,8 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, btree_map},
+    collections::{HashMap, HashSet, btree_map},
+    path::PathBuf,
     sync::{Arc, RwLockReadGuard},
 };
 
@@ -207,6 +208,34 @@ impl View {
     /// Returns the series, in the order in which they were found.
     pub fn series(&self) -> &[VisibleSeries] {
         &self.series
+    }
+
+    /// Returns how many bytes on disk the blocks take that have nothing but points of these series in their ranges, and
+    /// adds the segments that have any of these points.
+    pub fn measure_disk(&self, segments: &mut HashSet<PathBuf>) -> u64 {
+        let mut bytes = 0;
+        for segment in self.disk.iter() {
+            for series in &self.series {
+                let Some(stored) = segment.get(&series.key) else {
+                    continue;
+                };
+                let blocks = stored.blocks(series.start, series.end);
+                if blocks.len() == 0 {
+                    continue;
+                }
+                let hidden = Hidden::on_disk(&series.deletions, segment);
+                for block in blocks.filter(|block| !is_hidden(&hidden, block)) {
+                    let stats = block.stats();
+                    if series.start <= stats.start && stats.end <= series.end {
+                        bytes += block.file_bytes();
+                    }
+                    if !segments.contains(segment.path()) {
+                        segments.insert(segment.path().to_owned());
+                    }
+                }
+            }
+        }
+        bytes
     }
 
     /// Returns a reader that counts the blocks it reads from disk.

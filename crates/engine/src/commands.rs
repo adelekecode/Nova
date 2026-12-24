@@ -240,7 +240,7 @@ pub enum Record<'a> {
 
 impl Command {
     /// Changes the rules as it says. Returns whether they changed.
-    fn change_rules(
+    pub fn change_rules(
         &self,
         rules: &mut Vec<RetentionRule>,
         rollups: &Rollups,

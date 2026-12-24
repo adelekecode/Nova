@@ -20,6 +20,7 @@ mod merge_policy;
 mod metrics;
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod power_loss;
+mod previews;
 mod recovery;
 mod removal_policy;
 mod replication;
@@ -91,6 +92,7 @@ use nova_storage::{
 use nova_types::{
     InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
 };
+pub use previews::{Preview, PreviewError};
 pub use replication::{ChangeCursor, ChangeLine, ReplicationOptions, describe_change};
 use replication::{Following, Replication};
 pub use required::{LimitFile, MissingFile, find_missing};

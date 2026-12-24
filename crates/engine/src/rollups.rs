@@ -795,6 +795,11 @@ pub struct ValuesToDelete {
 }
 
 impl ValuesToDelete {
+    /// Returns how many rollups have such values.
+    pub const fn rollups(&self) -> usize {
+        self.rules.len()
+    }
+
     /// Returns what the file of deletions holds for them.
     pub fn to_stored(&self) -> Vec<DeletedValues> {
         let (start, end) = self.range;
