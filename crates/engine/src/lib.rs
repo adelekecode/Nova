@@ -104,7 +104,8 @@ use replication::{Following, Replication};
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
 pub use restore::{
-    AllowDamage, AppliedLimit, DamagedBackup, RestoreOptions, RestoreReport, StillExpired, restore,
+    AllowDamage, AppliedLimit, DamagedBackup, RestoreLogs, RestoreOptions, RestoreReport,
+    StillExpired, Stopped, Until, restore, restore_with_logs,
 };
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};

@@ -1,0 +1,433 @@
+//! Which logs of an old data directory a restore replays after a backup, and where it stops (RFC 0020, part 3).
+//!
+//! The logs are copied into the new database as its live logs, the last one cut where the restore stops, and its first
+//! start replays them as any start does. Deletions, limits, rollups and created series are commands in the logs, so they
+//! come back in their order.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+};
+
+use nova_storage::{
+    LogPosition, Moment, MomentsEnd, WalError,
+    position::{LogStart, Noted},
+    read_moments, sync,
+};
+
+use crate::{EngineError, UtcTime, files::at, logs};
+
+/// Marks further apart than this say that the clock jumped, or that the log wasn't synchronized for a while.
+const JUMP_MS: i64 = 60_000;
+
+/// Where a restore with logs stops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Until {
+    /// At the end of the logs, the last intact write.
+    End,
+    /// In front of the first mark that is later than this time, in milliseconds since 1970.
+    Time(i64),
+    /// In front of this byte of this log, where a frame begins or the log ends.
+    Position { log: u64, byte: u64 },
+}
+
+/// The logs of an old data directory that a restore replays after a backup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestoreLogs {
+    pub directory: PathBuf,
+    pub until: Until,
+}
+
+/// Where a restore with logs stopped, and what it replayed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Stopped {
+    /// The log and the byte in front of which it stopped.
+    pub log: u64,
+    pub byte: u64,
+    /// The changes that it replays.
+    pub changes: u64,
+    /// The time of the last mark before the place where it stopped, and of the first one after it in the same log, if
+    /// there are.
+    pub mark_before: Option<i64>,
+    pub mark_after: Option<i64>,
+    /// Whether it stopped at the end of the live log of the old directory, which was intact.
+    pub is_end: bool,
+    /// Whether it stopped at the chosen moment or place, and not at the end of the logs.
+    pub is_moment: bool,
+    /// Marks after the place where it stopped, in the same log, that went back or jumped by more than a minute: the
+    /// times before and after.
+    pub jumps: Vec<(i64, i64)>,
+}
+
+/// A log to copy, and where it ends.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Part {
+    pub number: u64,
+    pub path: PathBuf,
+    pub cut: u64,
+}
+
+/// What reading one log found.
+#[derive(Default)]
+struct Read {
+    position: Option<LogPosition>,
+    cut: Option<u64>,
+}
+
+/// Finds the logs that follow a backup and where to stop, without changing anything in the old directory. Its server
+/// mustn't run, so its lock is held while it is read.
+pub(super) fn plan(
+    backup: &Path,
+    first_log: u64,
+    backup_ms: i64,
+    now_ms: i64,
+    options: &RestoreLogs,
+) -> Result<(Stopped, Vec<Part>), EngineError> {
+    let start = noted_start(backup)?;
+    if let Until::Time(time) = options.until {
+        if time < backup_ms {
+            return refuse(format!(
+                "the backup is from {}, after {}. Choose an older one",
+                UtcTime::from_millis(backup_ms),
+                UtcTime::from_millis(time)
+            ));
+        }
+        if time > now_ms {
+            return refuse(format!(
+                "{} is in the future: it is now {}",
+                UtcTime::from_millis(time),
+                UtcTime::from_millis(now_ms)
+            ));
+        }
+    }
+    let old = &options.directory;
+    if !old.is_dir() {
+        return refuse(format!("{} isn't a data directory", old.display()));
+    }
+    let _lock = crate::lock_data_directory(old)?;
+    let live = logs::list(old).map_err(WalError::from)?.last().copied();
+    let mut parts = Vec::new();
+    let mut stopped = Stopped::default();
+    let mut expected = start.position;
+    let mut is_stopped = false;
+    let mut number = first_log;
+    while !is_stopped {
+        let Some(path) = logs::find(old, number) else {
+            if number == first_log {
+                return refuse(format!(
+                    "{} has no log {number}, where the logs after the backup begin. It may have gone to make room on \
+                     the disk. Choose a later backup",
+                    old.display()
+                ));
+            }
+            break;
+        };
+        let mut read = Read::default();
+        let mut last_mark = stopped.mark_before;
+        let end = read_moments(&path, |before, moment| {
+            if !is_stopped
+                && let Until::Position { log, byte } = options.until
+                && log == number
+                && before == byte
+            {
+                is_stopped = true;
+                read.cut = Some(byte);
+            }
+            match moment {
+                Moment::Position(at) => read.position = Some(at),
+                Moment::Write if !is_stopped => stopped.changes += 1,
+                Moment::Write => {}
+                Moment::Mark(mark) => {
+                    let time = mark.time_ms;
+                    if !is_stopped && matches!(options.until, Until::Time(until) if time > until) {
+                        is_stopped = true;
+                        read.cut = Some(before);
+                    }
+                    if is_stopped {
+                        if let Some(last) = last_mark
+                            && (time < last || time - last > JUMP_MS)
+                        {
+                            stopped.jumps.push((last, time));
+                        }
+                        stopped.mark_after.get_or_insert(time);
+                    } else {
+                        stopped.mark_before = Some(time);
+                    }
+                    last_mark = Some(time);
+                }
+            }
+            true
+        })
+        .map_err(|error| refusal(format!("{} can't be read: {error}", path.display())))?;
+        // The first frame says where the log begins, and it must be where the logs before it end.
+        let at = read.position.filter(|at| at.stream == start.stream);
+        let Some(at) = at else {
+            return refuse(format!(
+                "{} belongs to another history than the backup. {}",
+                path.display(),
+                last_moment(&stopped)
+            ));
+        };
+        if at.position != expected {
+            return refuse(format!(
+                "{} doesn't begin where the logs before it end: changes are missing. {}",
+                path.display(),
+                last_moment(&stopped)
+            ));
+        }
+        expected = start.position + stopped.changes;
+        let (end_byte, is_damaged) = match end {
+            MomentsEnd::Intact(byte) => (byte, false),
+            MomentsEnd::Damaged(byte) => (byte, true),
+        };
+        if !is_stopped
+            && let Until::Position { log, byte } = options.until
+            && log == number
+            && byte == end_byte
+        {
+            is_stopped = true;
+            read.cut = Some(byte);
+        }
+        if is_damaged && !is_stopped {
+            return refuse(format!(
+                "{} is damaged at byte {end_byte}. {}",
+                path.display(),
+                last_moment(&stopped)
+            ));
+        }
+        stopped.log = number;
+        stopped.byte = read.cut.unwrap_or(end_byte);
+        // Also without a stop, a frame that was being written when the server ended is left out, as a start would.
+        parts.push(Part {
+            number,
+            path,
+            cut: stopped.byte,
+        });
+        number += 1;
+    }
+    stopped.is_moment = is_stopped;
+    if !is_stopped {
+        if let Until::Position { log, byte } = options.until {
+            return refuse(format!(
+                "no frame of log {log} begins at byte {byte}. Use a place that a restore printed"
+            ));
+        }
+        // Without a later mark, the restore reaches the end, which is the moment if nothing is missing after it.
+        stopped.is_end = live == Some(stopped.log) && logs::path(old, stopped.log).is_file();
+        if !stopped.is_end && matches!(options.until, Until::Time(_)) {
+            return refuse(format!(
+                "the logs reach until {}, and the live log of {} is missing, so writes after that may be missing",
+                stopped.mark_before.map_or_else(
+                    || "the backup".to_owned(),
+                    |ms| UtcTime::from_millis(ms).to_string()
+                ),
+                old.display()
+            ));
+        }
+    }
+    Ok((stopped, parts))
+}
+
+/// Returns where the logs after a backup begin, or refuses.
+fn noted_start(backup: &Path) -> Result<LogStart, EngineError> {
+    match nova_storage::position::read(backup).map_err(WalError::from)? {
+        Noted::At(start) => Ok(start),
+        Noted::Missing => refuse(format!(
+            "{} doesn't say where the logs after it begin: the database didn't archive logs when it was made. Choose a \
+             backup made after log_archive_max_bytes was set, or restore it without --logs",
+            backup.display()
+        )),
+        Noted::Damaged(reason) => refuse(format!(
+            "{} is damaged ({reason}), so the logs after the backup can't be found. Restore it without --logs, or \
+             choose another backup",
+            backup.join(nova_storage::position::FILE_NAME).display()
+        )),
+    }
+}
+
+fn last_moment(stopped: &Stopped) -> String {
+    match stopped.mark_before {
+        Some(ms) => format!("The last moment before it is {}", UtcTime::from_millis(ms)),
+        None => "No moment after the backup can be reached".to_owned(),
+    }
+}
+
+const fn refusal(text: String) -> EngineError {
+    EngineError::RestoreRefused(text)
+}
+
+fn refuse<T>(text: String) -> Result<T, EngineError> {
+    Err(refusal(text))
+}
+
+/// Copies the logs into the new database, the last one cut where the restore stops, in place of the empty log that a
+/// restore begins with. Each copy is complete before it gets its name.
+pub(super) fn copy(directory: &Path, parts: &[Part]) -> Result<(), EngineError> {
+    for part in parts {
+        let to = logs::path(directory, part.number);
+        let temporary = to.with_extension("restoring");
+        fs::copy(&part.path, &temporary).map_err(|error| at(&temporary, error))?;
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&temporary)
+            .map_err(|error| at(&temporary, error))?;
+        file.set_len(part.cut).map_err(|error| at(&temporary, error))?;
+        sync::file(&file).map_err(|error| at(&temporary, error))?;
+        drop(file);
+        fs::rename(&temporary, &to).map_err(|error| at(&to, error))?;
+    }
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| at(directory, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, thread, time::Duration};
+
+    use nova_types::Point;
+    use tempfile::tempdir;
+
+    use super::{RestoreLogs, Until};
+    use crate::{
+        Durability, Engine, EngineOptions, ReplicationOptions, RestoreOptions, restore,
+        restore_with_logs, system_time,
+    };
+
+    fn engine_options(stream: u8) -> EngineOptions {
+        EngineOptions {
+            durability: Durability::Always,
+            replication: Some(ReplicationOptions {
+                stream: [stream; 16],
+                term: (1, [8; 16]),
+                start: 0,
+                keep_log_bytes: 1 << 30,
+            }),
+            ..EngineOptions::default()
+        }
+    }
+
+    fn write(engine: &Engine, timestamps: std::ops::RangeInclusive<i64>) {
+        for timestamp in timestamps {
+            engine
+                .write("cpu".parse().unwrap(), &Point::new(timestamp, 1.0))
+                .unwrap();
+        }
+    }
+
+    fn timestamps(directory: &Path) -> Vec<i64> {
+        let engine = Engine::open(directory).unwrap();
+        let points = engine
+            .range(&"cpu".parse().unwrap(), i64::MIN, i64::MAX)
+            .unwrap();
+        points.iter().map(|point| point.timestamp).collect()
+    }
+
+    /// A database with a backup after points 1 to 3, and points 4 to 7 after it, with a moment between 5 and 6. Some
+    /// of the later ones are in a kept log.
+    fn old_database(old: &Path, backups: &Path) -> i64 {
+        let engine = Engine::open_with_options(old, engine_options(7)).unwrap();
+        write(&engine, 1..=3);
+        engine.back_up(backups, Some("a")).unwrap();
+        write(&engine, 4..=4);
+        engine.move_logs_to_segments().unwrap();
+        write(&engine, 5..=5);
+        thread::sleep(Duration::from_millis(20));
+        let moment = system_time();
+        thread::sleep(Duration::from_millis(20));
+        write(&engine, 6..=7);
+        moment
+    }
+
+    #[test]
+    fn the_logs_after_a_backup_are_replayed_to_the_end_or_a_moment() {
+        let (old, backups, places) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        let moment = old_database(old.path(), backups.path());
+        let backup = backups.path().join("a");
+        let logs = |until| RestoreLogs {
+            directory: old.path().to_owned(),
+            until,
+        };
+        let options = RestoreOptions::default();
+        for (name, until, expected) in [
+            ("end", Until::End, 1..=7),
+            ("moment", Until::Time(moment), 1..=5),
+        ] {
+            let restored = places.path().join(name);
+            let report = restore_with_logs(&backup, &restored, options, &logs(until)).unwrap();
+            let stopped = report.logs.unwrap();
+            assert_eq!(stopped.changes, *expected.end() as u64 - 3, "{name}");
+            assert_eq!(stopped.is_end, until == Until::End, "{name}");
+            assert_eq!(timestamps(&restored), expected.collect::<Vec<_>>(), "{name}");
+        }
+        // The backup alone.
+        let restored = places.path().join("alone");
+        restore(&backup, &restored, options).unwrap();
+        assert_eq!(timestamps(&restored), [1, 2, 3]);
+
+        // The place that a restore printed stops there too.
+        let stopped = restore_with_logs(
+            &backup,
+            &places.path().join("again"),
+            options,
+            &logs(Until::Time(moment)),
+        )
+        .unwrap()
+        .logs
+        .unwrap();
+        let restored = places.path().join("position");
+        let until = Until::Position {
+            log: stopped.log,
+            byte: stopped.byte,
+        };
+        restore_with_logs(&backup, &restored, options, &logs(until)).unwrap();
+        assert_eq!(timestamps(&restored), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn logs_that_dont_fit_are_refused_and_nothing_is_written() {
+        let (old, backups, places) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        old_database(old.path(), backups.path());
+        let backup = backups.path().join("a");
+        let options = RestoreOptions::default();
+        let refused = |directory: &Path, until| {
+            let restored = places.path().join("refused");
+            let logs = RestoreLogs {
+                directory: directory.to_owned(),
+                until,
+            };
+            let error = restore_with_logs(&backup, &restored, options, &logs).unwrap_err();
+            assert_eq!(error.code(), "RESTORE_REFUSED", "{error}");
+            assert!(!restored.exists());
+            error.to_string()
+        };
+        assert!(refused(old.path(), Until::Time(0)).contains("Choose an older one"));
+        let future = system_time() + 3_600_000;
+        assert!(refused(old.path(), Until::Time(future)).contains("in the future"));
+
+        // Another history, with the same numbers of logs.
+        let other = tempdir().unwrap();
+        let engine = Engine::open_with_options(other.path(), options_of_other()).unwrap();
+        write(&engine, 1..=3);
+        engine.back_up(places.path(), Some("other")).unwrap();
+        write(&engine, 4..=7);
+        drop(engine);
+        assert!(refused(other.path(), Until::End).contains("another history"));
+
+        // A server that runs there.
+        let engine = Engine::open_with_options(old.path(), engine_options(7)).unwrap();
+        let restored = places.path().join("locked");
+        let logs = RestoreLogs {
+            directory: old.path().to_owned(),
+            until: Until::End,
+        };
+        let error = restore_with_logs(&backup, &restored, options, &logs).unwrap_err();
+        assert_eq!(error.code(), "DATA_DIRECTORY_LOCKED", "{error}");
+        assert!(!restored.exists());
+        drop(engine);
+    }
+
+    fn options_of_other() -> EngineOptions {
+        engine_options(9)
+    }
+}

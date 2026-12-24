@@ -89,7 +89,7 @@ impl Places {
 }
 
 fn try_restore(setup: &Setup, backup: &Path, to: &Path) -> Result<RestoreReport, EngineError> {
-    restore_at(setup.clock.now().wall, backup, to, LEAVE_OUT, |_| Ok(()))
+    restore_at(setup.clock.now().wall, backup, to, LEAVE_OUT, None, |_| Ok(()))
 }
 
 /// Opens a database as if its setting for the limit had this value.
@@ -446,7 +446,7 @@ fn every_kind_of_limit_decides() {
 
     let kept = places.0.path().join("kept");
     let now = setup.clock.now().wall;
-    let report = restore_at(now, &backup.path, &kept, KEEP, |_| Ok(())).unwrap();
+    let report = restore_at(now, &backup.path, &kept, KEEP, None, |_| Ok(())).unwrap();
     assert_eq!((report.points, report.expired), (21, 0));
     let mut still_expired = report.still_expired;
     still_expired.sort_by_key(|expired| expired.points);
@@ -575,7 +575,7 @@ fn an_interrupted_restore_is_never_opened() {
     let steps = Cell::new(0);
     let attempt = |last: usize| {
         steps.set(0);
-        restore_at(now, &backup.path, &restored, LEAVE_OUT, |step| {
+        restore_at(now, &backup.path, &restored, LEAVE_OUT, None, |step| {
             steps.set(steps.get() + 1);
             // Builds that don't know the marker need to see that something is missing.
             let has_manifest = restored.join("segments").join("MANIFEST").exists();
@@ -610,7 +610,7 @@ fn nothing_is_written_if_the_backup_or_the_directory_is_wrong() {
     let backup = engine.back_up(&places.backups(), None).unwrap().path;
     let (restored, now) = (places.restored(), setup.clock.now().wall);
     let refused = |directory: &Path, options| {
-        let error = restore_at(now, &backup, directory, options, |_| Ok(())).unwrap_err();
+        let error = restore_at(now, &backup, directory, options, None, |_| Ok(())).unwrap_err();
         assert!(!restored.exists());
         (error.code(), error.to_string())
     };
@@ -692,12 +692,12 @@ fn with_damage_allowed_what_is_left_is_restored() {
     let damaged_bytes = fs::read(damaged).unwrap();
     fs::write(unusable, b"not a segment").unwrap();
     let now = setup.clock.now().wall;
-    let error = restore_at(now, &backup, &places.restored(), LEAVE_OUT, |_| Ok(())).unwrap_err();
+    let error = restore_at(now, &backup, &places.restored(), LEAVE_OUT, None, |_| Ok(())).unwrap_err();
     assert_eq!(error.code(), "DAMAGED_BACKUP");
     assert!(error.to_string().contains("--allow-damage"), "{error}");
     assert!(!places.restored().exists());
 
-    let report = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, |_| Ok(())).unwrap();
+    let report = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| Ok(())).unwrap();
     let copied = places
         .restored()
         .join("segments")
@@ -741,7 +741,7 @@ fn a_lost_file_with_limits_has_to_be_named_and_then_no_point_expires() {
     drop(engine);
     flip_byte(&backup.join("RULES"), 20);
     let now = setup.clock.now().wall;
-    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, |_| Ok(())).unwrap_err();
+    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| Ok(())).unwrap_err();
     assert_eq!(error.code(), "RESTORE_REFUSED");
     assert!(error.to_string().contains("--without RULES"), "{error}");
     assert!(!places.restored().exists());
@@ -753,7 +753,7 @@ fn a_lost_file_with_limits_has_to_be_named_and_then_no_point_expires() {
         }),
         ..LEAVE_OUT
     };
-    let report = restore_at(now, &backup, &places.restored(), options, |_| Ok(())).unwrap();
+    let report = restore_at(now, &backup, &places.restored(), options, None, |_| Ok(())).unwrap();
     assert_eq!(report.without, [LimitFile::Rules]);
     assert_eq!((report.points, report.expired), (4, 0));
     assert!(required(&places.restored()).contains(RequiredFiles::RULES));
@@ -774,7 +774,7 @@ fn damaged_deletions_are_refused_even_with_damage_allowed() {
     drop(engine);
     flip_byte(&backup.join("DELETIONS"), 20);
     let now = setup.clock.now().wall;
-    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, |_| Ok(())).unwrap_err();
+    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| Ok(())).unwrap_err();
     assert_eq!(error.code(), "RESTORE_REFUSED");
     assert!(
         error
@@ -849,7 +849,7 @@ proptest! {
         let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
         prop_assert!(report.still_expired.is_empty());
         let kept = places.0.path().join("kept");
-        restore_at(now, &backup.path, &kept, KEEP, |_| Ok(())).unwrap();
+        restore_at(now, &backup.path, &kept, KEEP, None, |_| Ok(())).unwrap();
 
         let limits: [Retention; 3] = [limits[0], limits[2], limits[1]].map(|limit| limit.parse().unwrap());
         for (directory, is_complete) in [(places.restored(), false), (kept, true)] {

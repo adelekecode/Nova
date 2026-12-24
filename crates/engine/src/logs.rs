@@ -160,7 +160,7 @@ fn parse_name(name: &str) -> Option<u64> {
 }
 
 /// Returns the numbers of all logs in ascending order, including those that are no longer needed.
-fn list(directory: &Path) -> io::Result<Vec<u64>> {
+pub(crate) fn list(directory: &Path) -> io::Result<Vec<u64>> {
     let mut numbers = Vec::new();
     for entry in fs::read_dir(directory)? {
         numbers.extend(entry?.file_name().to_str().and_then(parse_name));
