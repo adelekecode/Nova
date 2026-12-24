@@ -390,6 +390,8 @@ Nova has not had a release yet.
 - **Notes about lost points end.** A database that was restored from a backup without some segments kept its notes about
   them for good, even after their points would have expired. Now a note ends then, or once `DELETE` covers all of its
   time, and the log says so. [When notes end](docs/rfcs/0020-backup-and-restore.md#when-notes-end)
+- **A series stays known while a note says that it lacks points.** If its other points expired, Nova forgot it, and
+  queries by metric or label no longer said that anything was missing.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
