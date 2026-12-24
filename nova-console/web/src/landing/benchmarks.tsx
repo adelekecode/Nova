@@ -14,7 +14,7 @@ const MOST = 7_846;
 const OTHERS = [
   ["0.06 ms", "to find the newest value of a series, among 8 million readings"],
   ["244 ms", "to turn all 8 million readings into hourly averages for each region"],
-  ["Up to 3.3 million", "readings stored per second, if you can accept losing the last second when the power fails"],
+  ["270,000", "readings stored per second, 37 in each write, if every one is on disk before the answer"],
 ] as const;
 
 /** Writes per second with a different number of programs, next to a database that saves every write by itself. */
@@ -53,17 +53,18 @@ export function Benchmarks() {
       <div className="mx-auto max-w-[1200px] px-5 py-20 sm:px-8 lg:px-12 lg:py-32">
         <div className="grid gap-x-20 gap-y-16 lg:grid-cols-2">
           <div>
-            <h2 className="display text-[clamp(2.6rem,4.6vw,4rem)]">Fast, and already on disk</h2>
+            <h2 className="display text-[clamp(2.6rem,4.6vw,4rem)]">Fast, and safe from a crash</h2>
             <p className="mt-5 max-w-[46ch] text-[17px] text-muted">
-              Nova only says that a reading is stored once it really is on disk. Readings that arrive together share that work, so it stores more when more programs write.
+              When Nova says that a reading is stored, it survives a crash or a restart. Readings reach the disk about once a second, so only if the whole machine fails at once, as when its power goes, can the last second be lost.
             </p>
             <p className="mt-12 lg:mt-16">
-              <span className="display figures block text-[clamp(4rem,8.4vw,7rem)] text-accent">270,000</span>
-              <span className="mt-4 block max-w-[38ch] text-[17px]">readings stored per second, when 64 programs send 37 at a time. All of them on disk before Nova answers.</span>
+              <span className="display figures block text-[clamp(3.3rem,7vw,5.8rem)] text-accent">3.3 million</span>
+              <span className="mt-4 block max-w-[38ch] text-[17px]">readings stored per second, when 64 programs send 37 at a time.</span>
             </p>
           </div>
           <div className="self-end">
-            <h3 className="title mb-5 text-lg">Writes per second, with one reading each</h3>
+            <h3 className="title text-lg">Writes per second, each on disk before the answer</h3>
+            <p className="mt-1.5 mb-5 max-w-[52ch] text-sm text-muted">If you run Nova yourself, you can choose that not even a power failure takes a reading. Writes that arrive together then share the wait for the disk. Here, each has one reading.</p>
             <WritesChart />
           </div>
         </div>
