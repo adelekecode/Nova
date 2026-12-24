@@ -202,11 +202,11 @@ test("mistakes are explained", async () => {
     "INVALID_METRIC",
   ]);
   assert.deepEqual(
-    await write({ metric: "a", labels: { "b c": "d" }, value: 1 }),
+    await write({ metric: "a", labels: { "": "d" }, value: 1 }),
     [400, "INVALID_LABELS"],
   );
   assert.deepEqual(
-    await write({ metric: "a", labels: { b: "c\nWRITE x 1 1" }, value: 1 }),
+    await write({ metric: "a", labels: { __name__: "d" }, value: 1 }),
     [400, "INVALID_LABELS"],
   );
   assert.deepEqual(await write({ metric: "a", value: "1" }), [
@@ -235,7 +235,7 @@ test("mistakes are explained", async () => {
   const json = { "content-type": "application/json" };
   assert.deepEqual(await post(json, "{"), [400, "INVALID_REQUEST"]);
   assert.deepEqual(await post({}, "{}"), [415, "INVALID_REQUEST"]);
-  assert.deepEqual(await post(json, " ".repeat(1024 * 1024 + 1)), [
+  assert.deepEqual(await post(json, " ".repeat(4 * 1024 * 1024 + 1)), [
     413,
     "INVALID_REQUEST",
   ]);
@@ -378,12 +378,22 @@ test("new points arrive at once at those who watch", async () => {
 });
 
 test("the assistant writes commands that can run, and only those that read", async () => {
-  const ask = (text) =>
-    ada("POST", `/databases/${shop.id}/assistant`, {
+  // It answers in the background, and the website asks for the result.
+  const ask = async (text) => {
+    const started = await ada("POST", `/databases/${shop.id}/assistant`, {
       turns: [{ is_person: true, text }],
       result: "nothing",
       clock: "noon",
     });
+    if (started.status !== 202) return started;
+    for (;;) {
+      const path = `/jobs/${started.body.job}`;
+      const { status, body } = await ada("GET", path);
+      if (body.state !== "running") return { status, body: body.result ?? body };
+      assert.equal((await bola("GET", path)).status, 404);
+      await sleep(20);
+    }
+  };
   const answer = {
     reply: "Here it is.",
     command: "QUERY visitors -1h now LAST 1",
@@ -464,7 +474,7 @@ test("points can be imported in the console", async () => {
     status: 200,
     body: { written: 2 },
   });
-  assert.deepEqual(codeOf(await small(" ".repeat(1024 * 1024 + 1))), [
+  assert.deepEqual(codeOf(await small(" ".repeat(4 * 1024 * 1024 + 1))), [
     413,
     "INVALID_REQUEST",
   ]);
