@@ -899,7 +899,6 @@ pub fn segment_number(segment: &Segment) -> Option<u64> {
     parse_segment_name(name)
 }
 
-/// A file named like a segment, whether or not it is live.
 /// A live segment that can't be read.
 #[derive(Debug)]
 pub struct UnusableSegment {
@@ -953,6 +952,7 @@ impl ListedSegment {
     }
 }
 
+/// A file named like a segment, whether or not it is live.
 struct ListedFile {
     path: PathBuf,
     number: u64,
