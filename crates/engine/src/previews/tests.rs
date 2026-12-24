@@ -7,7 +7,7 @@ use tempfile::tempdir;
 
 use super::{Preview, PreviewError};
 use crate::{
-    Engine, EngineError, Rollup, RollupFunctions,
+    Engine, EngineError, Rollup, RollupFunctions, RollupOutput,
     retention::tests::{
         DAY, HOUR, START, Setup, files, key, key_selector, let_it_run, read, wait_until, write,
     },
@@ -216,6 +216,7 @@ fn what_would_be_refused_has_no_preview() {
         width_ms: HOUR,
         functions: RollupFunctions::MAX,
         retention: Retention::FOREVER,
+        output: RollupOutput::Named,
     };
     engine.set_rollup(rollup).unwrap();
     let is_output = |result| {

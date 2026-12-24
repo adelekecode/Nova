@@ -107,7 +107,6 @@ impl Engine {
         let query = Query::new(selection, range, operation.clone())?;
         let (mut result, incomplete) = self.read_destination(
             &rule,
-            destination,
             stored,
             |last| TimeRange::new(first.max(boundary), range.end().min(last)).ok(),
             latest,
@@ -144,7 +143,6 @@ impl Engine {
         )?;
         let (result, mut incomplete) = self.read_destination(
             &rule,
-            destination,
             stored,
             |last| TimeRange::new(boundary, last).ok(),
             latest,
@@ -167,7 +165,6 @@ impl Engine {
     fn read_destination<T>(
         &self,
         rule: &RollupRule,
-        destination: &SeriesKey,
         stored: Option<TimeRange>,
         calculated: impl FnOnce(i64) -> Option<TimeRange>,
         latest: bool,
@@ -175,6 +172,7 @@ impl Engine {
         answer: impl FnOnce(&WithPoints<'_, crate::view::Reader<'_>>) -> Result<T, QueryError>,
     ) -> Result<(T, Vec<Incomplete>), QueryError> {
         let source = rule.source().expect("a rule into one series").clone();
+        let destination = rule.destination().expect("a rule into one series");
         let width = rule.rollup.width_ms;
         let newest = self.latest(&source, limits, cancellation)?.latest;
         // As in Redis, a period has ended once the source has a point after it.
