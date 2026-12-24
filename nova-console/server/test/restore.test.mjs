@@ -139,7 +139,7 @@ test("a lost database comes back from its newest backup, and its owner is told",
   await running(shop);
   assert.deepEqual(await valuesIn(shop), [1, 2]);
   const { loss } = await about(shop);
-  const time = (stamp) => Date.parse(stamp.replace(/T(\d\d)-(\d\d)-/, "T$1:$2:"));
+  const time = (stamp) => Date.parse(stamp.slice(0, 20).replace(/T(\d\d)-(\d\d)-/, "T$1:$2:"));
   assert.equal(loss.restored_from, time(newest));
   assert.ok(Date.now() - loss.at < 60_000);
   assert.ok(storage.asked.every((asked) => asked.startsWith("GET ")));

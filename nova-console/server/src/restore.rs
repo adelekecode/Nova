@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::{
     App,
     activity::Event,
-    backup::{self, Backups, Stored, Trouble, blocking, read_stamp, remove, stamp},
+    backup::{self, Backups, Stored, Trouble, blocking, remove, stamp},
     db,
     instances::State,
     time::{self, MINUTE},
@@ -238,7 +238,7 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
             let settled = settle_restored(app, id, &stored, &staging.unpacked).await;
             if matches!(settled, Ok(true)) {
                 app.activity.tell(id, None, Event::Restored);
-                let from = &stored.stamp;
+                let from = &stored.name;
                 if is_kept {
                     warn!(database = %id, %from, "a database was lost, and restored from its backup");
                 } else {
@@ -313,7 +313,7 @@ async fn newest_readable(
             Fetched::Missing => {}
             Fetched::Damaged(error) => {
                 unreadable += 1;
-                warn!(database = %id, backup = stored.stamp, error = format!("{error:#}"), "a backup can't be read, so the one before it is tried");
+                warn!(database = %id, backup = stored.name, error = format!("{error:#}"), "a backup can't be read, so the one before it is tried");
             }
         }
     }
@@ -346,7 +346,7 @@ async fn fetch(
     let folder = staging.folder.clone();
     blocking(move || Ok(fs::create_dir_all(&folder)?)).await?;
     has_room(&staging.folder, stored.bytes)?;
-    let name = Backups::name(id, &stored.stamp);
+    let name = Backups::name(id, &stored.name);
     match backup::download(http, backups, &name, &staging.packed).await? {
         Ok(()) => {}
         Err(Trouble::Missing) => return Ok(Fetched::Missing),
@@ -491,14 +491,10 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
         .context("BACKUP_URL is not set, so there are no backups")?;
     let name = backup.trim_end_matches(".nbk").rsplit('/').next();
     let name = name.unwrap_or(backup);
-    let at = read_stamp(name).with_context(|| {
-        format!("{name} is not the date of a backup, such as 2026-12-15T03-00-00Z")
+    let stored = Stored::read(name, 0).with_context(|| {
+        format!("{name} is not the name of a backup, such as 2026-12-15T03-00-00Z")
     })?;
-    let stored = Stored {
-        stamp: name.to_owned(),
-        at,
-        bytes: 0,
-    };
+    let at = stored.at;
     let root = &config.data_dir;
     let staging = Staging::new(root, id);
     staging.clear().await;

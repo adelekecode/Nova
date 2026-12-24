@@ -25,9 +25,16 @@ function isSigned(request, url, secret) {
   return hmac(key, text).toString("hex") === signature;
 }
 
-/** `files` can be changed. `mode` is "normal", "down", "refusing", or "slow", which sends little at a time. */
+/**
+ * `files` can be changed. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do. `mode` is "normal", "down", "refusing", or "slow", which sends little at a time.
+ */
 export async function fakeStorage(port, secret, bucket) {
-  const storage = { files: new Map(), mode: "normal", asked: [], changed: [], pageSize: 1000 };
+  const storage = { files: new Map(), mode: "normal", asked: [], changed: [], pageSize: 1000, keepMs: Infinity };
+  const stored = new Map();
+  const deleteOld = () => {
+    for (const [name, at] of stored) if (Date.now() - at > storage.keepMs) stored.delete(name), storage.files.delete(name);
+  };
+  const rules = setInterval(deleteOld, 100);
   const fail = (answer, status, code) => answer.writeHead(status).end(`<?xml version="1.0"?><Error><Code>${code}</Code></Error>`);
   const server = createServer(async (request, answer) => {
     const url = new URL(request.url, "http://storage");
@@ -36,11 +43,24 @@ export async function fakeStorage(port, secret, bucket) {
     if (storage.mode === "refusing" || !isSigned(request, url, secret)) return fail(answer, 403, "SignatureDoesNotMatch");
     const [, asked, ...rest] = url.pathname.split("/"), name = rest.join("/");
     if (asked !== bucket) return fail(answer, 404, "NoSuchBucket");
+    deleteOld();
     if (request.method === "PUT") {
+      // Another rule of the bucket: nobody replaces a backup.
+      if (storage.files.has(name)) return fail(answer, 409, "ObjectLockedByBucketPolicy");
+      const source = request.headers["x-amz-copy-source"];
+      if (source !== undefined) {
+        const file = storage.files.get(source.replace(`/${bucket}/`, ""));
+        if (!file || !/SignedHeaders=[^,]*x-amz-copy-source/.test(request.headers.authorization)) return fail(answer, 404, "NoSuchKey");
+        storage.changed.push(name);
+        storage.files.set(name, file);
+        stored.set(name, Date.now());
+        return answer.end(`<?xml version="1.0"?><CopyObjectResult><ETag>"1"</ETag></CopyObjectResult>`);
+      }
       const parts = [];
       for await (const part of request) parts.push(part);
       storage.changed.push(name);
       storage.files.set(name, Buffer.concat(parts));
+      stored.set(name, Date.now());
       return answer.end();
     }
     if (request.method !== "GET") {
@@ -66,6 +86,6 @@ export async function fakeStorage(port, secret, bucket) {
   });
   server.listen(port, "127.0.0.1");
   await once(server, "listening");
-  storage.close = () => (server.close(), server.closeAllConnections());
+  storage.close = () => (clearInterval(rules), server.close(), server.closeAllConnections());
   return storage;
 }

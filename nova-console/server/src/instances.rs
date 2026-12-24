@@ -733,12 +733,6 @@ impl Instance {
         bytes
     }
 
-    pub async fn memory_bytes(&self) -> Option<u64> {
-        let info = self.client.info().await.ok()?;
-        let fact = info.iter().find(|(name, _)| name == "memory_bytes");
-        fact?.1.parse().ok()
-    }
-
     pub fn count_query(&self, took_us: u64) {
         self.queries.fetch_add(1, Ordering::Relaxed);
         self.answer_us.fetch_add(took_us, Ordering::Relaxed);

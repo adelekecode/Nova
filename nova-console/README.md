@@ -161,6 +161,7 @@ node --test nova-console/server/test/console.test.mjs
 node --test nova-console/server/test/ending.test.mjs
 node --test nova-console/server/test/restore.test.mjs
 node --test nova-console/server/test/failing.test.mjs
+node --test nova-console/server/test/keeping.test.mjs
 node --test nova-console/server/test/activity.test.mjs
 node --test nova-console/server/test/admin.test.mjs
 ```
