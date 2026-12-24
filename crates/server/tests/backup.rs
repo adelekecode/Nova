@@ -297,6 +297,10 @@ fn allow_damage_restores_what_is_left() {
     );
     assert!(output.contains(name), "{output}");
     assert!(output.contains("RULES was missing or damaged"), "{output}");
+    assert!(
+        output.contains("--allow-damage --without RULES: lacks 1 segment copied with damage, RULES"),
+        "{output}"
+    );
     let (code, output) = run(&["repair", "--data-dir", restored.to_str().unwrap()]);
     assert_eq!(code, Some(2), "{output}");
     let (_server, mut client) = places.serve(&restored);
