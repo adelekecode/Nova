@@ -1760,8 +1760,10 @@ async fn a_primary_goes_on_when_the_replica_leaves_after_the_last_change() {
 /// taken over, and it accepts writes again at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_goes_on_at_once_when_the_replica_leaves_before_the_last_change() {
-    // A lease of 4 s: had the primary given it up, the replica could win until the voters' lease ended, so the primary
-    // couldn't go on within 4 s. Going on sooner can only be at once, also on a slow machine.
+    // A lease of 4 s: had the primary given it up at the handover, the replica could win until the voters' lease ended.
+    // Their last round can be up to half a second older than the handover, and they wait a second longer, so the primary
+    // couldn't go on within 4.5 s of the handover. Going on within 4 s of asking can only be at once, also on a slow
+    // machine.
     let Voters {
         servers: [primary, replica, witness],
         addresses: _,
@@ -1770,6 +1772,7 @@ async fn a_primary_goes_on_at_once_when_the_replica_leaves_before_the_last_chang
     let replica_hub = replica.hub.as_ref().unwrap();
     replica_hub.store_paused.store(true, Ordering::Relaxed);
     write(primary.address, "cpu", 4..=5).await;
+    let asked = Instant::now();
     let promoting = ask_to_promote(&replica).await;
     let hub = Arc::clone(primary.hub.as_ref().unwrap());
     wait_until("the primary hands over", || hub.role() == Role::HandingOver).await;
@@ -1781,7 +1784,8 @@ async fn a_primary_goes_on_at_once_when_the_replica_leaves_before_the_last_chang
         slow.store_paused.store(false, Ordering::Relaxed);
     });
     replica.stop().await;
-    let went_on = wait_for_write(primary.address, "cpu", 6).await;
+    wait_for_write(primary.address, "cpu", 6).await;
+    let went_on = asked.elapsed();
     assert!(went_on < Duration::from_secs(4), "{went_on:?}");
     assert!(hub.lease_refusal().is_none());
     assert_eq!(hub.role(), Role::Primary);
