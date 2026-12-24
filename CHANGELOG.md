@@ -12,6 +12,11 @@ Nova has not had a release yet.
   copies damaged segments as they are for `repair`, leaves out those that can't be opened with notes that queries
   report, and with `--without RULES` or `--without DESCRIPTIONS` restores without a damaged file of limits, keeping
   every point. A damaged `DELETIONS` is still refused, so that deleted points never come back.
+- **Limits for each user.** In `users_file`, `max_connections` limits how many connections a user may have at once, and
+  `max_waiting_bytes` how much memory answers may take that its clients haven't read. Both are off unless they are set.
+  A login past `max_connections` is refused with `USER_CONNECTION_LIMIT`, counted, and on record, and the connections
+  that are there go on. `/status` and `/metrics` show both for each user that has one.
+  [Users](docs/OPERATIONS.md#users)
 - **Upgrades have rules, a guide, and a command.** [RFC 0023](docs/rfcs/0023-upgrades.md) is accepted: every version
   opens the files of every release before it, and before 1.0, going back after an upgrade means restoring the backup
   from before it. A data directory can have a file `NEEDS` with the lowest version that reads it. A version that is

@@ -103,10 +103,11 @@ impl Session<'_> {
         let request = Request::read(endpoint, &parameters, now())?;
         drop(parameters);
 
-        let queries = &self.services.queries;
+        let user = self.user_waiting();
+        let queries = self.services.queries.for_user(user.as_ref());
         let queries = match request.timeout() {
             Some(timeout) => queries.within(timeout),
-            None => queries.clone(),
+            None => queries.into_owned(),
         };
         let max_text_bytes = self.limits.max_request_bytes;
         let answer = queries.run(move |runner| {
