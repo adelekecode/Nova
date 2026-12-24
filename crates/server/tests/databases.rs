@@ -698,8 +698,9 @@ fn wait_for_rollup(nova: &mut Client) {
         is_done && nova.send(&values).starts_with("POINTS 30 ")
     });
     let values = format!("RANGE {WIND_AVG} {START} {END}");
-    wait_until("a value of the rule for each of 30 minutes", || {
-        nova.send(&values).starts_with("POINTS 30 ")
+    // The points begin 20 seconds into a minute, so their 30 minutes touch 31 whole ones.
+    wait_until("a value of the rule for each of 31 minutes", || {
+        nova.send(&values).starts_with("POINTS 31 ")
     });
 }
 
