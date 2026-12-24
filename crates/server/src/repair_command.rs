@@ -264,7 +264,9 @@ fn print_loss(number: u64, loss: &Loss, most: usize) {
     match &loss.waiting {
         Some(WaitingSegment { segment, .. }) => println!("Reason          {}", segment.error),
         None => {
-            println!("Reason          The backup or copy that this database came from lacked it")
+            println!(
+                "Reason          They were lost before, here or where this database was copied from"
+            )
         }
     }
     let noticed = loss.notes.iter().map(|note| note.noticed_ms).min();

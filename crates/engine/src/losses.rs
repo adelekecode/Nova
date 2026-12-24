@@ -30,7 +30,7 @@ pub struct Losses {
 pub struct Loss {
     /// The segment, if the database has it and waits for it.
     pub waiting: Option<WaitingSegment>,
-    /// The notes about points that the database never got, because the backup or copy it came from lacked them.
+    /// The notes about points that no segment here has, such as those that the backup or copy it came from lacked.
     pub notes: Vec<Gap>,
 }
 
