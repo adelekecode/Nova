@@ -242,31 +242,42 @@ errors. If it says neither which series nor when, that is every answer about poi
 - **The log names each note that ended,** with its series, times, segment and the reason.
 - A backup doesn't copy notes that have ended by these rules, and a replica ends its own.
 
-**By a person: proposed, not built.** With `forever` as a limit, or without a time, only a person can say that the
+**By a person.** With `forever` as a limit, or without a time, only a person can say that the
 points are gone. Others do this in two ways. Redis doesn't start with a file that is damaged in the middle.
 `redis-check-aof --fix` cuts it off there while the server is stopped, and its documentation doesn't mention any record
 of what was lost. Ceph and Elasticsearch have a command for it that names what is lost and says so in its words:
 `mark_unfound_lost`, and `allocate_empty_primary` with `accept_data_loss`.
 
-`nova-server repair` already gives up a lost file on purpose, with `--without RULES`. It gets one more option of that
-kind:
+`nova-server repair` already gives up a lost file on purpose, with `--without RULES`. `--accept-loss` is one more
+option of that kind:
 
 ```bash
 nova-server repair --data-dir ./nova-data --accept-loss 17
 ```
 
 - **The number is that of the segment,** and the option can be repeated. `repair` without it lists what can be
-  accepted: the number, the series and times if they are known, when Nova noticed, and whether the file is there. There
-  is no word for all of them, so that everyone looks at the list first.
-- **It ends the notes of that segment** that have no block. For a segment that is still in the manifest but can't be
-  opened, it also takes it out, and keeps the file with `.lost-1` added to its name. That matters too: while such a
-  segment is waited for, [some things stay](#while-a-segment-is-waited-for).
+  accepted: the number, the reason, the series and times if they are known, and when a note was made. There is no word
+  for all of them, so that everyone looks at the list first.
+- **It ends the notes of that segment.** If the segment is still in the manifest but can't be opened, it also takes it
+  out, and keeps its file and the copy of its index with `.lost-1` added to their names. Nothing ever deletes these.
+  That matters too: while such a segment is waited for, [some things stay](#while-a-segment-is-waited-for).
+- **Only a segment that is lost can be given up.** Its file is missing, or both the file and the copy of its index are
+  damaged. An error of the disk, missing rights, or a format of a newer version may pass, and are refused. That is
+  stricter than the test for starting without a segment, which also counts an error of the disk.
 - **Without `--apply`, it only says what would change:** also that earlier values can become visible again, where the
-  lost points had replaced them, and that older backups may still have them.
-- **There is always a record.** The output names each note, and the [record of administrative
+  lost points had replaced them, and that backups may still have them. On a replica, it first says that a new copy from
+  the primary brings the points back.
+- **There is always a record.** The output names each series with its times, and the [record of administrative
   commands](../OPERATIONS.md#who-did-what) gets an entry if it is kept in a file, as for every `repair --apply`.
-- **On a replica, the same step is needed,** since it brought the notes along with its copy. Copies and backups that
-  are made after it don't have them. An earlier backup still does, and so does what is restored from it.
+- **It can be interrupted at any step.** First, the files durably get their second names. Then one change of the
+  manifest takes out all named segments, and only after that, their usual files are deleted. The notes in `GAPS` end
+  last. A segment that is still in the manifest is waited for, and a note that hasn't ended is still in answers. So
+  whatever isn't done yet is still said to be missing, and the same command does the rest. The other order would also
+  be safe, but would end notes for a loss that the manifest may still have.
+- **On a replica, the same step is needed** for notes, since it brought them along with its copy. Copies and backups
+  that are made after it don't have them. An earlier backup still does, and so does what is restored from it.
+- **Many notes are joined into fewer.** Such a note has the highest number of the segments that it is about, and
+  accepting that one accepts all of them. The list shows the time that it covers.
 - **Why not a command for clients?** It would need a record in the log, which older replicas can't read, for something
   that happens once in years. A server whose answers are all refused loses nothing by a stop, and one that only marks
   them can wait for a quiet hour.
@@ -673,6 +684,5 @@ The owner decided these on 14 December 2026:
 
 ## Open questions
 
-- Whether a person can end a note with `repair --accept-loss`, see [When notes end](#when-notes-end).
 - Whether `nova-server repair` should take damaged blocks from a backup, if it has the same segment.
 - Whether `nova-server` should also make a backup of a stopped database. Copying the directory does the same.

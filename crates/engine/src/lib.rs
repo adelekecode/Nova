@@ -15,6 +15,7 @@ mod files;
 mod gaps;
 mod latest;
 mod logs;
+mod losses;
 #[cfg(test)]
 mod lost_tests;
 mod memory;
@@ -74,6 +75,7 @@ pub use durability::{Durability, UnknownDurability};
 pub use files::Bytes;
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
+pub use losses::{Loss, Losses, WaitingSegment, find_losses};
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
 pub use merge_policy::MergePreview;
@@ -88,9 +90,9 @@ use nova_query::{
 };
 pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
-    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, LiveSegment,
-    LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions, RepairedSegment,
-    SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup, needs,
+    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, Gap,
+    LiveSegment, LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions,
+    RepairedSegment, SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup, needs,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,

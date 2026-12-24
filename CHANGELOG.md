@@ -103,6 +103,9 @@ Nova has not had a release yet.
   backups have these times too, so they end once the points would have expired.
 - **What an interrupted backup left is removed again** if it already had notes about missing points or a note of the
   version that it needs. Such a directory stayed until someone removed it.
+- **`nova-server repair --accept-loss <segment>` gives up points that are lost for good,** so that answers no longer
+  say that they may be missing. `repair` lists what is lost, with the numbers. It refuses a segment whose points may be
+  intact, says first if a new copy from the primary has them, and keeps what is left of the files.
 - **Merging, expiry, and deletions go on while a segment can't be read.** Until now, older segments weren't merged, no
   points left the disk, and deletions waited, so the disk could fill up. Only expired points that may be newer values of
   points in the lost segment stay, and the deletions that concern it. Once all of its points would have expired, Nova

@@ -774,7 +774,7 @@ fn on_backup_disk(error: StorageError) -> EngineError {
 /// Returns notes about the points of a segment that can't be read: one for each of its series if the copy of its index
 /// says what they are, or else one for the whole segment. That one is for all time if nothing says when its points were,
 /// as the server says while it has the segment.
-fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
+pub(crate) fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
     let note = |series, start, end, points| Gap {
         segment: segment.number,
         block: None,

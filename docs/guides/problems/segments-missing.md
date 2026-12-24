@@ -33,6 +33,8 @@ answers, set [`incomplete_answers = "refuse"`](../../OPERATIONS.md#configuration
    the one of the backup to its place, and start the server. Nothing else changes, so later writes stay.
 4. If no backup has a file with this name, an older backup may still have the points in other files. Restore it to a new
    data directory, and get from there what is missing. Without any backup, the points are lost.
+5. If nothing has the points anymore, [accept the loss](../../OPERATIONS.md#accepting-a-loss). Answers then no longer
+   say that they lack something.
 
 If the disk was full before a restart, Nova may have deleted the file itself, because all of its points had expired.
 Then nothing is missing, and the line goes once there is [space](disk-full.md) again.

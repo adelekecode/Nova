@@ -19,6 +19,7 @@ mod gaps;
 mod index;
 mod index_copy;
 mod index_v2;
+mod lost;
 mod manifest;
 mod merge;
 pub mod needs;
@@ -69,6 +70,7 @@ pub use gaps::{
     store_gaps,
 };
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
+pub use lost::{FoundUnusable, find_unusable_segments, keep_lost_files, remove_lost_segments};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{

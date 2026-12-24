@@ -138,9 +138,14 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Durably gives a file a second name that is not in use yet and that nothing reads or deletes, and
 /// returns it. The file is copied only where the filesystem doesn't support that.
 pub fn keep_original(path: &Path) -> Result<PathBuf, StorageError> {
+    keep_as(path, "damaged")
+}
+
+/// Does the same as [`keep_original`], with another word at the end of the name.
+pub fn keep_as(path: &Path, word: &str) -> Result<PathBuf, StorageError> {
     let mut number = 1;
     loop {
-        let backup = with_suffix(path, &format!(".damaged-{number}"));
+        let backup = with_suffix(path, &format!(".{word}-{number}"));
         let is_used = backup
             .try_exists()
             .map_err(|error| StorageError::io(&backup, error))?;
