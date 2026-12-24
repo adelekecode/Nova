@@ -134,8 +134,8 @@ export function readBackupStatus(answer: string): Record<string, string> {
 }
 
 /**
- * Splits a line in the same way as Nova: at white space, except between braces, and between quotes if they begin the word.
- * Returns nothing if a brace isn't closed.
+ * Splits a line in the same way as Nova: at white space, except between braces and between quotes, as in `host,"http route"`.
+ * Returns nothing if a brace or a quote isn't closed.
  */
 export function splitWords(line: string): string[] | undefined {
   const words: string[] = [];
@@ -153,10 +153,8 @@ export function splitWords(line: string): string[] | undefined {
       if (start >= 0) words.push(line.slice(start, index));
       start = -1;
     } else {
-      if (start < 0) {
-        start = index;
-        inQuotes = character === '"';
-      }
+      if (start < 0) start = index;
+      inQuotes = character === '"';
       inLabels = character === "{";
     }
   }
