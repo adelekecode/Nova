@@ -411,7 +411,8 @@ send `localhost` in the header `Host`, or allow any name with `status_allow_with
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
 or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
-machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric.
+machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric, and
+[deploy/grafana](../deploy/grafana/README.md#alerts) has these alerts as rules for Prometheus.
 
 ### Replicas and load balancers
 
