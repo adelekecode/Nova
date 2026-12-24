@@ -1139,6 +1139,21 @@ async fn both_sides_report_how_far_the_replica_is_behind() {
     assert!(report.connected);
     assert!(report.behind_ms.unwrap() < 3_000);
     assert_eq!(replica.monitor.readiness(), Ok(()));
+    // Also while the state is held, as it is while it is written to a disk that may hang.
+    let held = hub.lock_state();
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let answers = (
+                replica.monitor.readiness(),
+                replica.monitor.primary_readiness(),
+            );
+            let _ = answer.send(answers);
+        });
+        let answers = answered.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        assert_eq!(answers, Ok((Ok(()), Err("not the primary"))));
+    });
     // scripts/install.sh relies on this text to restart a replica.
     assert_eq!(replica.monitor.primary_readiness(), Err("not the primary"));
     assert_eq!(primary.monitor.primary_readiness(), Ok(()));
