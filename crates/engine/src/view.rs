@@ -20,7 +20,7 @@ use crate::{
     deletions::{Deletion, Deletions, Hidden},
     gaps::{self, GapBook},
     is_hidden,
-    memory::{Memory, Segment, Unusable},
+    memory::{LeftOut, Memory, Segment, Unusable},
     retention::Cutoffs,
 };
 
@@ -38,6 +38,8 @@ pub struct View {
     disk: Arc<Vec<Arc<DiskSegment>>>,
     /// Live segments that can't be read.
     unusable: Arc<Vec<Unusable>>,
+    /// What segments had that this database never got.
+    left_out: Arc<LeftOut>,
     /// Oldest first, and later than those on disk.
     memory: Vec<Arc<Segment>>,
 }
@@ -197,6 +199,7 @@ impl View {
             series,
             disk: memory.disk(),
             unusable: memory.unusable(),
+            left_out: memory.left_out(),
             memory: segments,
         })
     }
@@ -316,9 +319,10 @@ impl<'a> Source for Reader<'a> {
     }
 
     fn missing(&self, series: &Self::Series, range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
+        let (start, end) = (range.start(), range.end());
         let unusable = self.view.unusable.iter();
-        let missing =
-            unusable.filter_map(|segment| segment.missing(&series.key, range.start(), range.end()));
+        let missing = unusable.filter_map(|segment| segment.missing(&series.key, start, end));
+        let missing = missing.chain(self.view.left_out.missing(&series.key, start, end));
         let ranges = missing
             .filter_map(|((start, end), points)| Some((TimeRange::new(start, end).ok()?, points)));
         ranges.collect()

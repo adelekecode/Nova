@@ -627,6 +627,24 @@ mod tests {
         }
     }
 
+    /// `DELETE MATCHING` of earlier builds took names of labels that aren't plain without quotes, and logged them so.
+    #[test]
+    fn logged_selectors_with_names_without_quotes_are_read() {
+        let mut writer = Writer(Vec::new());
+        writer.byte(DELETE_MATCHING);
+        writer.text("cpu{!my-host}");
+        writer.number(1);
+        writer.number(2);
+        let command = Command::decode(&writer.0).unwrap();
+        let quoted = Command::DeleteMatching {
+            selector: Selector::from_client(r#"cpu{!"my-host"}"#).unwrap(),
+            start: 1,
+            end: 2,
+        };
+        assert_eq!(command, quoted);
+        assert_eq!(Command::decode(&quoted.encode()).unwrap(), quoted);
+    }
+
     #[test]
     fn unknown_or_invalid_commands_are_refused() {
         assert!(matches!(

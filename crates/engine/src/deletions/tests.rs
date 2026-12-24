@@ -17,7 +17,7 @@ use nova_query::{
     SystemClock, TimeRange,
 };
 use nova_storage::{WalFrame, WalRecord};
-use nova_types::{LabelMatcher, Listed, MatchKind, NameKind, Point, Selector};
+use nova_types::{LabelMatcher, LabelSet, Listed, MatchKind, NameKind, Point, Selector, SeriesKey};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
@@ -350,6 +350,49 @@ fn points_ranges_and_series_can_be_deleted() {
     check(&setup.open(directory.path()));
 }
 
+/// Selects the series of `cpu` that have a label.
+fn with_label(name: &str) -> Selector {
+    Selector {
+        matchers: vec![LabelMatcher {
+            name: name.into(),
+            kind: MatchKind::Exists,
+            value: String::new(),
+        }],
+        ..key_selector("cpu")
+    }
+}
+
+/// Names of labels can be any text, which is stored so that it means the same after a restart.
+#[test]
+fn any_name_of_a_label_means_itself_after_a_restart() {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let engine = setup.open(directory.path());
+    let names = ["a=\"b\",c", "a}", "two\nlines", "a"];
+    let series = names.map(|name| {
+        let labels = LabelSet::new([(name, "b")]).unwrap();
+        SeriesKey::new(key("cpu").metric, labels)
+    });
+    for series in &series {
+        engine.write(series.clone(), &Point::new(1, 1.0)).unwrap();
+    }
+    for name in &names[..3] {
+        engine
+            .delete_matching(with_label(name), ALL.0, ALL.1)
+            .unwrap();
+    }
+    let check = |engine: &Engine| {
+        let left = series.each_ref().map(|series| {
+            let points = engine.range(series, ALL.0, ALL.1).unwrap();
+            points.len()
+        });
+        assert_eq!(left, [0, 0, 0, 1]);
+    };
+    check(&engine);
+    drop(engine);
+    check(&setup.open(directory.path()));
+}
+
 #[test]
 fn deletions_that_make_no_sense_are_refused() {
     let directory = tempdir().unwrap();
@@ -360,19 +403,9 @@ fn deletions_that_make_no_sense_are_refused() {
     assert_eq!(code(delete(&engine, "*cpu", (2, 1))), "INVALID_RANGE");
     let selector = r#"*cpu{a=~"("}"#;
     assert_eq!(code(delete(&engine, selector, ALL)), "INVALID_REGEX");
-    // As text, these would mean something else after a restart, or nothing.
-    for name in ["a=\"b\",c", "", "a}"] {
-        let selector = Selector {
-            matchers: vec![LabelMatcher {
-                name: name.into(),
-                kind: MatchKind::Exists,
-                value: String::new(),
-            }],
-            ..key_selector("cpu")
-        };
-        let result = engine.delete_matching(selector, ALL.0, ALL.1);
-        assert_eq!(code(result), "INVALID_DELETION", "{name}");
-    }
+    // As text, it would mean nothing after a restart.
+    let result = engine.delete_matching(with_label(""), ALL.0, ALL.1);
+    assert_eq!(code(result), "INVALID_DELETION");
     // Nothing was changed, and the database can still be used by earlier versions.
     assert!(!directory.path().join("DELETIONS").exists());
     assert_eq!(engine.metrics().deletions.get(), 0);
@@ -1646,8 +1679,9 @@ proptest! {
             let calls = AtomicUsize::new(0);
             setup.open_with(directory, move |stage| {
                 // An engine can't be opened while its log can't be synchronized. Space is needed several times in a row
-                // without any progress, so if every second time failed, a deletion would never succeed.
-                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::SpaceNeeded)
+                // without any progress, so if every second time failed, a deletion would never succeed. The same goes
+                // for the moment before a new log is created, which `LogCreated` stands for here.
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::SpaceNeeded | Stage::LogCreating)
                     && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
             })
@@ -1794,7 +1828,7 @@ proptest! {
             };
             let calls = AtomicUsize::new(0);
             let engine = setup.open_with(directory.path(), move |stage| {
-                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::SpaceNeeded)
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::SpaceNeeded | Stage::LogCreating)
                     && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing {
                     return Err(io::Error::other("planned"));
@@ -1880,4 +1914,43 @@ fn run_steps(
         let expected = f64::from(u32::try_from(model.len()).unwrap());
         assert_eq!(count, vec![expected; usize::from(!model.is_empty())]);
     }
+}
+
+/// `DELETE MATCHING` of earlier builds took names of labels that aren't plain without quotes, and stored them so.
+#[test]
+fn a_deletion_stored_with_a_name_without_quotes_still_applies() {
+    let setup = setup();
+    let directory = tempdir().unwrap();
+    let engine = setup.open(directory.path());
+    write_value(&engine, r#"cpu{host="a"}"#, 1, 1.0);
+    write_value(&engine, r#"cpu{"my-host"="x"}"#, 1, 2.0);
+    delete(&engine, r#"*cpu{!"my-host"}"#, ALL).unwrap();
+    drop(engine);
+    let mut stored = nova_storage::load_deletions(directory.path())
+        .unwrap()
+        .unwrap();
+    let quoted = nova_storage::StoredTarget::Matching(r#"cpu{!"my-host"}"#.into());
+    assert_eq!(stored[0].target, quoted);
+    stored[0].target = nova_storage::StoredTarget::Matching("cpu{!my-host}".into());
+    nova_storage::store_deletions(directory.path(), &stored).unwrap();
+
+    let engine = setup.open(directory.path());
+    assert!(values(&engine, r#"cpu{host="a"}"#).is_empty());
+    assert_eq!(values(&engine, r#"cpu{"my-host"="x"}"#), [(1, 2.0)]);
+    setup.clock.advance(DUE_AFTER_MS);
+    wait_until_erased(&engine);
+    assert!(values(&engine, r#"cpu{host="a"}"#).is_empty());
+    assert_eq!(values(&engine, r#"cpu{"my-host"="x"}"#), [(1, 2.0)]);
+    drop(engine);
+    // The next time that the deletions are stored, the name is in quotes.
+    let engine = setup.open(directory.path());
+    delete(&engine, r#"cpu{host="b"}"#, ALL).unwrap();
+    drop(engine);
+    let stored = nova_storage::load_deletions(directory.path())
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.iter().all(|deletion| deletion.target
+            != nova_storage::StoredTarget::Matching("cpu{!my-host}".into()))
+    );
 }

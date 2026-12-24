@@ -295,5 +295,7 @@ the commands. Times are in milliseconds here: only `nova-cli` understands `-1h` 
   others wait.
 - If Nova refuses something, the error is a `ServerError` with a `code`, such as `SCAN_LIMIT` or `READ_ONLY`. A wrong name, number, or time is a
   `RangeError` or a `TypeError`, before anything is sent.
+- Names and values of labels can have any text, as in `{ "http route": "/cart" }`. A series has at most 256 labels, and its
+  name and labels at most 12,288 bytes together, where each label counts two more.
 - Labels with very many values, such as the id of a request, need much memory. Nova stops at 100,000 series for a name.
 - Nova also understands the [usual client for Redis](../README.md). This package is easier if you only need time series.

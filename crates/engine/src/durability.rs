@@ -3,10 +3,12 @@
 //! RFC 0007 describes what each mode guarantees.
 
 use std::{
+    cell::Cell,
     fmt, io,
+    ops::{Deref, DerefMut},
     str::FromStr,
     sync::{
-        Arc,
+        Arc, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -109,42 +111,84 @@ impl Unsynced {
 
 /// Since when the log's disk has kept a write or a synchronization waiting, so that automatic failover notices a disk
 /// that hangs (RFC 0026). Read without a lock, since a voter asks twice a second.
+///
+/// Waits can overlap, since the threads that use the disk don't all keep the log locked. Each kind has a time of its
+/// own, so that one that ends never hides another.
+///
+/// The background threads' work on the disk keeps writes waiting only while the thread that holds the log waits for
+/// them, so it counts only then, and only from the later of the two starts.
 #[derive(Debug)]
 pub struct Busy {
     base: Instant,
-    /// Microseconds after `base`, plus 1, when the oldest wait that hasn't ended began. 0 while nothing waits.
-    since: AtomicU64,
+    /// For each [`Waiter`], microseconds after `base`, plus 1, when its wait began. 0 while it doesn't wait.
+    since: [AtomicU64; 5],
+}
+
+/// Who waits. Each waits at most once at a time.
+#[derive(Clone, Copy, Debug)]
+pub enum Waiter {
+    /// A store or synchronization of the log while it is locked.
+    Log,
+    /// The background thread's synchronization, which doesn't keep the log locked.
+    Syncer,
+    /// The thread that holds the log, for another thread, such as for room in memory.
+    Blocked,
+    /// A single operation of the thread that moves points to disk and merges segments.
+    Checkpoint,
+    /// A single operation of the thread that rolls points up.
+    Rollup,
 }
 
 impl Default for Busy {
     fn default() -> Self {
         Self {
             base: Instant::now(),
-            since: AtomicU64::new(0),
+            since: Default::default(),
         }
     }
 }
 
 impl Busy {
-    /// Notes that a wait for the disk begins, unless an older one hasn't ended. It ends when the result is dropped.
-    pub fn wait(&self) -> Waiting<'_> {
-        let micros = u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX - 1);
-        let mark = micros + 1;
-        let started = self
-            .since
-            .compare_exchange(0, mark, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
+    /// Notes that a wait for the disk begins. It ends when the result is dropped.
+    pub fn wait(&self, waiter: Waiter) -> Waiting<'_> {
+        self.begin(waiter);
         Waiting {
-            busy: self,
-            mark: if started { mark } else { 0 },
+            since: &self.since[waiter as usize],
         }
     }
 
-    /// Returns for how long the oldest wait that hasn't ended has lasted.
+    /// Notes that a wait begins, which [`Busy::end`] ends.
+    pub fn begin(&self, waiter: Waiter) {
+        let micros = u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX - 1);
+        let since = &self.since[waiter as usize];
+        debug_assert_eq!(since.load(Ordering::Acquire), 0, "{waiter:?} waits twice");
+        since.store(micros + 1, Ordering::Release);
+    }
+
+    pub fn end(&self, waiter: Waiter) {
+        self.since[waiter as usize].store(0, Ordering::Release);
+    }
+
+    /// Returns for how long the oldest wait that keeps writes waiting has lasted, and hasn't ended.
     pub fn waited(&self) -> Duration {
-        match self.since.load(Ordering::Acquire) {
-            0 => Duration::ZERO,
-            since => self
+        let begun = |waiter: Waiter| match self.since[waiter as usize].load(Ordering::Acquire) {
+            0 => None,
+            since => Some(since),
+        };
+        let log = [Waiter::Log, Waiter::Syncer]
+            .into_iter()
+            .filter_map(begun)
+            .min();
+        let background = [Waiter::Checkpoint, Waiter::Rollup]
+            .into_iter()
+            .filter_map(begun)
+            .min();
+        let blocked = begun(Waiter::Blocked)
+            .zip(background)
+            .map(|(blocked, disk)| blocked.max(disk));
+        match log.into_iter().chain(blocked).min() {
+            None => Duration::ZERO,
+            Some(since) => self
                 .base
                 .elapsed()
                 .saturating_sub(Duration::from_micros(since - 1)),
@@ -152,18 +196,83 @@ impl Busy {
     }
 }
 
+impl Busy {
+    /// Notes a wait for the disk if this thread holds the log, since every write waits then. It ends when the result is
+    /// dropped. Only around a single operation on the disk, never one that waits for another thread or notes a wait of
+    /// its own.
+    pub fn on_disk(&self) -> Option<Waiting<'_>> {
+        HOLDS_LOG.get().then(|| self.wait(Waiter::Log))
+    }
+
+    /// Notes that this thread waits for another one, if it holds the log. It ends when the result is dropped.
+    pub fn on_others(&self) -> Option<Waiting<'_>> {
+        HOLDS_LOG.get().then(|| self.wait(Waiter::Blocked))
+    }
+}
+
+thread_local! {
+    /// Whether this thread holds the log.
+    static HOLDS_LOG: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The locked log. While it is held, [`Busy::on_disk`] counts what this thread does on the disk.
+pub(crate) struct LockedLog<'a>(MutexGuard<'a, ActiveLog>);
+
+impl<'a> LockedLog<'a> {
+    pub(crate) fn new(log: MutexGuard<'a, ActiveLog>) -> Self {
+        HOLDS_LOG.set(true);
+        Self(log)
+    }
+}
+
+impl Deref for LockedLog<'_> {
+    type Target = ActiveLog;
+
+    fn deref(&self) -> &ActiveLog {
+        &self.0
+    }
+}
+
+impl DerefMut for LockedLog<'_> {
+    fn deref_mut(&mut self) -> &mut ActiveLog {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedLog<'_> {
+    fn drop(&mut self) {
+        HOLDS_LOG.set(false);
+    }
+}
+
+/// Notes each single operation of a background thread on the disk.
+pub struct BackgroundWatch {
+    pub shared: Arc<Shared>,
+    pub waiter: Waiter,
+}
+
+impl nova_storage::OperationWatch for BackgroundWatch {
+    fn begin(&self) {
+        self.shared.busy.begin(self.waiter);
+        #[cfg(test)]
+        if let Some(call) = &self.shared.hook.background_disk {
+            call(self.waiter);
+        }
+    }
+
+    fn end(&self) {
+        self.shared.busy.end(self.waiter);
+    }
+}
+
 /// A wait for the disk, which ends when this is dropped.
 pub struct Waiting<'a> {
-    busy: &'a Busy,
-    mark: u64,
+    since: &'a AtomicU64,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        if self.mark != 0 {
-            let since = &self.busy.since;
-            let _ = since.compare_exchange(self.mark, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
+        self.since.store(0, Ordering::Release);
     }
 }
 
@@ -212,7 +321,7 @@ impl Shared {
             return Ok(());
         }
         let started = Instant::now();
-        let waiting = self.busy.wait();
+        let waiting = self.busy.wait(Waiter::Log);
         let result = self.reach(Stage::LogSync).and_then(|()| log.wal.flush());
         drop(waiting);
         self.finish_sync(log, started, &result);
@@ -238,7 +347,7 @@ impl Shared {
         drop(log);
 
         let started = Instant::now();
-        let waiting = self.busy.wait();
+        let waiting = self.busy.wait(Waiter::Syncer);
         let result = self.reach(Stage::LogSync).and_then(|()| syncer.sync());
         drop(waiting);
         let mut log = self.lock_log();
@@ -260,7 +369,10 @@ impl Shared {
             return;
         }
         let before = log.wal.bytes();
-        if let Err(error) = log.wal.mark() {
+        let waiting = self.busy.on_disk();
+        let marked = log.wal.mark();
+        drop(waiting);
+        if let Err(error) = marked {
             warn!(%error, "failed to note in the log how far it was synchronized");
         }
         let bytes = log.wal.bytes() - before;
@@ -272,7 +384,9 @@ impl Shared {
     pub fn sync_after_start(&self) {
         let mut log = self.lock_log();
         // Reading the log can have removed an unfinished write from its end.
+        let waiting = self.busy.on_disk();
         let result = log.wal.reread_length().and_then(|()| log.wal.flush());
+        drop(waiting);
         log.bytes = log.wal.bytes();
         match result {
             Ok(()) => self.mark_log(&mut log),

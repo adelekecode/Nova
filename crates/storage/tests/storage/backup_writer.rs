@@ -3,9 +3,10 @@
 use std::{fs, path::Path, sync::Arc};
 
 use nova_storage::{
-    Backup, BackupFile, BackupState, BackupWriter, RequiredFiles, RestoreWriter, RollupFunctions,
-    SegmentStore, StorageError, StoredDeletion, StoredDescription, StoredRollup, StoredRule,
-    StoredRules, StoredTarget, check_backup, load_deletions, load_rules, read_descriptions,
+    Backup, BackupFile, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, RestoreWriter,
+    RollupFunctions, SegmentStore, StorageError, StoredDeletion, StoredDescription, StoredRollup,
+    StoredRule, StoredRules, StoredTarget, check_backup, load_deletions, load_rules,
+    read_descriptions,
 };
 use nova_types::SeriesKey;
 use tempfile::{TempDir, tempdir};
@@ -193,6 +194,39 @@ fn a_database_without_anything_has_a_backup_too() {
     let checked = check_backup(&path).unwrap();
     assert!(checked.is_intact());
     assert_eq!(checked.backup.points, 0);
+}
+
+/// Notes about lost points go into a backup of version 2, whose manifest requires them, and only if there are any.
+#[test]
+fn notes_of_gaps_are_listed_only_if_there_are_any() {
+    let (_source, store) = store();
+    let directory = tempdir().unwrap();
+    let mut writer = BackupWriter::start(directory.path(), "gaps").unwrap();
+    let error = writer.add_gaps(1, &[], 0).unwrap_err();
+    assert_eq!(error.code(), "INVALID_INPUT");
+    let note = Gap {
+        segment: 99,
+        block: None,
+        fault: GapFault::Unusable,
+        series: None,
+        start: 10,
+        end: 20,
+        points: 4,
+        noticed_ms: 1_765_678_500_000,
+        summary: None,
+    };
+    writer.add_gaps(1, &[note], 1).unwrap();
+    add_segments(&mut writer, &store);
+    let state = BackupState {
+        required: store.required_files().with(RequiredFiles::GAPS),
+        ..state(&store)
+    };
+    writer.finish(state).unwrap();
+    let checked = check_backup(&directory.path().join("gaps")).unwrap();
+    assert!(checked.is_intact(), "{:?}", checked.faults);
+    assert!(checked.backup.has_gaps());
+    assert_eq!(checked.gaps, 1);
+    assert_eq!(checked.backup.left_out_segments, 1);
 }
 
 #[cfg(unix)]

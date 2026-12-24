@@ -154,6 +154,9 @@ connection is lost, the backup goes on, and `backup_status()` tells how it ended
   the writer the same.
 - `write()` refuses a wrong name or number with a `ValueError` or `TypeError`, before anything is sent. So one wrong
   point doesn't spoil a batch.
+- Names and values of labels can have any text, as in `series_name("requests", **{"http route": "/cart"})`, which
+  writes the name in quotes. A series has at most 256 labels, and its name and labels at most 12,288 bytes together,
+  where each label counts two more.
 - The order counts: if you write two values for the same series and time, the second one stays.
 - A batch is stored completely or not at all. Several batches aren't.
 - The writer has a thread of its own, and threads can share it. After `os.fork()`, create a new one.

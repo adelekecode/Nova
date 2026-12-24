@@ -13,7 +13,12 @@ use nova_types::{Selector, SeriesKey};
 use tracing::{debug, warn};
 
 use super::{RollupRule, SERIES_PER_LOCK, round::Halt, round::Round};
-use crate::{EngineError, Shared, checkpoint::Stage, deletions::Deletion};
+use crate::{
+    EngineError, Shared,
+    checkpoint::Stage,
+    deletions::Deletion,
+    durability::{BackgroundWatch, Waiter},
+};
 
 /// How often to look whether there is something to do, if there are rollups.
 const PERIOD: Duration = if cfg!(test) {
@@ -167,6 +172,11 @@ impl Roller {
 
     fn run(mut self) {
         let shared = Arc::clone(&self.shared);
+        let waiter = Waiter::Rollup;
+        nova_storage::watch_thread(Arc::new(BackgroundWatch {
+            shared: Arc::clone(&shared),
+            waiter,
+        }));
         loop {
             let failure = match self.work() {
                 Ok(is_busy) if is_busy => None,

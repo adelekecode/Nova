@@ -57,7 +57,8 @@ LIST 1 END cpu.usage{host="web 1"}
 
 `MORE` says that there is at least one other name after the last one. Words are separated by single spaces. A name
 that can't be the name of a metric is in quotes, with `\"` and `\\` as in the values of labels. That includes every name
-over 255 bytes. One that is written like a series, such as `cpu{a="b"}`, needs none. Names in commands are written in the
+over 255 bytes. ([RFC 0016](0016-longer-names-and-labels.md) raised that limit to 12,288 bytes, and added the escapes of
+values.) One that is written like a series, such as `cpu{a="b"}`, needs none. Names in commands are written in the
 same way. Series are never in quotes, because they only have spaces between braces. In RESP, the answer is the same text,
 and a name with a space needs its quotes in the argument, too.
 

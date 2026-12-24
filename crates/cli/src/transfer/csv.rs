@@ -241,6 +241,7 @@ mod tests {
     #[test]
     fn mistakes_are_explained() {
         let header = "series,timestamp,value";
+        let too_long = format!("cpu,{},1,2", "x".repeat(12_800));
         for (header, line, expected) in [
             ("cpu,1,2", "", "none called timestamp"),
             ("timestamp,series", "", "none called value"),
@@ -254,9 +255,9 @@ mod tests {
             (header, "c/u,1,2", "c/u"),
             ("metric,timestamp,value", "c/u,1,2", "c/u"),
             (
-                "metric,my host,timestamp,value",
-                "cpu,a,1,2",
-                "invalid label name",
+                "metric,host,timestamp,value",
+                &too_long,
+                "at most 12,288 are allowed",
             ),
             (header, "\"cpu,1,2", "not closed"),
         ] {

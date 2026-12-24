@@ -157,7 +157,7 @@ fn a_restored_server_gives_the_same_answers() {
     let answer = client.send("BACKUP START nightly");
     let words: Vec<_> = answer.split(' ').collect();
     assert!(
-        matches!(words[..], ["BACKUP", "nightly", _, _, "0", "0"]),
+        matches!(words[..], ["BACKUP", "nightly", _, _, "0", "0", "0"]),
         "{answer}"
     );
     let refused = client.send("BACKUP START nightly");
@@ -243,7 +243,7 @@ fn damage_in_the_database_is_told_apart_from_a_broken_backup() {
     let (_server, mut client) = places.serve(&places.data());
     let answer = client.send("BACKUP START damaged");
     assert!(
-        answer.starts_with("BACKUP damaged 1 ") && answer.ends_with(" 1 0"),
+        answer.starts_with("BACKUP damaged 1 ") && answer.ends_with(" 1 0 0"),
         "{answer}"
     );
     let backup = places.backups().join("damaged");
@@ -254,6 +254,70 @@ fn damage_in_the_database_is_told_apart_from_a_broken_backup() {
     }
     let (code, output) = run(&["repair", "--data-dir", restored.to_str().unwrap()]);
     assert_eq!(code, Some(2), "{output}");
+}
+
+/// A segment that can't be read isn't in a backup, and the script that deletes old ones must stop at it. So the backup
+/// says how many it lacks, also once the server has restarted.
+#[test]
+fn a_backup_says_how_many_segments_it_lacks() {
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    client.send("WRITE cpu 1 2");
+    client.send("BACKUP START intact");
+    server.kill();
+    let segments = places.data().join("segments");
+    fs::remove_file(damage_first_block(&segments)).unwrap();
+
+    let (mut server, mut client) = places.serve(&places.data());
+    let answer = client.send("BACKUP START lacking");
+    assert!(
+        answer.starts_with("BACKUP lacking 0 ") && answer.ends_with(" 0 0 1"),
+        "{answer}"
+    );
+    let backup = places.backups().join("lacking");
+    let restored = places.0.path().join("new");
+    for (code, output) in [check(&backup), restore(&backup, &restored, &[])] {
+        assert_eq!(code, Some(3), "{output}");
+        assert!(
+            output.contains("WARNING: this backup lacks points"),
+            "{output}"
+        );
+    }
+    server.kill();
+
+    // The number comes from the backup itself.
+    let backups = places.backups();
+    let mut server = ServerProcess::spawn_with(
+        &places.data(),
+        &[
+            "--backup-dir",
+            backups.to_str().unwrap(),
+            "--status-listen",
+            "127.0.0.1:0",
+        ],
+    );
+    let status = server.wait_for_status_address();
+    let mut client = Client::open(server.wait_until_ready());
+    let started = Instant::now();
+    while field(&client.send("BACKUP STATUS"), "newest") == "none" {
+        assert!(started.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let answer = client.send("BACKUP STATUS");
+    assert_eq!(field(&answer, "newest"), "lacking");
+    assert_eq!(field(&answer, "newest_left_out_segments"), "1");
+    let metrics = get(status, "/metrics");
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line == "nova_backup_left_out_segments 1"),
+        "{metrics}"
+    );
+    let text = get(status, "/status");
+    assert!(
+        text.contains("the newest backup lacks the points of 1 segment of"),
+        "{text}"
+    );
 }
 
 /// The limit that a server was given isn't stored in its database, so a backup has it.
@@ -427,6 +491,57 @@ fn the_newest_backup_is_still_known_after_a_restart() {
         metrics.contains("\nnova_backup_duration_seconds "),
         "{metrics}"
     );
+}
+
+/// The longest series that a client may write, with names of labels in quotes and every kind of escape, is the same after
+/// a restart, and in a backup and the server restored from it. One byte more is refused.
+#[test]
+fn the_longest_names_survive_a_restart_and_a_backup() {
+    // 12,288 bytes: the metric, and each name and value with two more.
+    let odd = r#""http route"="a\nb\r\t\"\\\u{1b}\u{85}\u{2028}é""#;
+    let odd_bytes = "http route".len() + "a\nb\r\t\"\\\u{1b}\u{85}\u{2028}é".len() + 2;
+    let fill = 12_288 - 1 - odd_bytes - 3 - 2;
+    let series = format!("m{{{odd},v.1=\"{}\"}}", "x".repeat(fill));
+    let too_long = format!("m{{{odd},v.1=\"{}\"}}", "x".repeat(fill + 1));
+    let questions = [
+        "LIST SERIES m".to_owned(),
+        format!("RANGE {series} 0 10"),
+        r#"QUERY m 0 10 SUM BY "http route",v.1"#.to_owned(),
+    ];
+
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    assert_eq!(client.send(&format!("WRITE {series} 1 2.5")), "OK");
+    let refused = client.send(&format!("WRITE {too_long} 1 2.5"));
+    assert!(refused.starts_with("ERR INVALID_LABELS "), "{refused}");
+    assert!(
+        refused.contains("12,289 bytes of names and labels, and at most 12,288 are allowed"),
+        "{refused}"
+    );
+    let before = questions.clone().map(|question| client.send(&question));
+    assert_eq!(before[0], format!("LIST 1 END {series}"));
+    assert_eq!(before[1], "POINTS 1 1 2.5");
+    assert!(
+        before[2].starts_with(r#"SERIES 1 m{"http route"="a\nb"#),
+        "{}",
+        before[2]
+    );
+
+    server.kill();
+    let (mut server, mut client) = places.serve(&places.data());
+    assert_eq!(
+        questions.clone().map(|question| client.send(&question)),
+        before
+    );
+    let answer = client.send("BACKUP START long");
+    assert!(answer.starts_with("BACKUP long 1 "), "{answer}");
+    server.kill();
+
+    let restored = places.0.path().join("restored");
+    let (code, output) = restore(&places.backups().join("long"), &restored, &[]);
+    assert_eq!(code, Some(0), "{output}");
+    let (_server, mut client) = places.serve(&restored);
+    assert_eq!(questions.map(|question| client.send(&question)), before);
 }
 
 fn get(address: SocketAddr, path: &str) -> String {

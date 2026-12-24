@@ -1,8 +1,9 @@
 # RFC 0012: Full and slow disks
 
 - Status: accepted. [Free space](#free-space), [both limits](#two-limits), and what happens
-  [on a full disk](#on-a-full-disk) are implemented in `crates/engine` and `crates/storage`. The
-  [limit on merging](#limiting-merges) is planned, and so far only has what is needed to measure it
+  [on a full disk](#on-a-full-disk) are implemented in `crates/engine` and `crates/storage`. So is syncing
+  [large files in parts](#one-thread-or-two). The [limit on merging](#limiting-merges) isn't built, because
+  [the measurements](#measuring-a-slow-disk) don't show a need for it
 - Roadmap: Milestones 3 and 8
 
 ## Problem
@@ -193,7 +194,7 @@ in that time, the points are gone although the new limit would keep them. Nothin
 The segment counts as one that can't be read until the new limit lets its points expire too, and nothing else is deleted
 until then. Setting the limit back ends that at once.
 
-## Background work (planned)
+## Background work
 
 ### One thread or two
 
@@ -202,15 +203,20 @@ only wait for the thread if one step takes longer than memory needs to fill up. 
 [measured rates](../../benchmarks/results/2026-12-13-durability-modes/README.md) for batches of 37 points, and 32 bytes
 for each point in memory, 1 GiB lasts about 2 minutes with `group` and 10 seconds with `fast`.
 
-**The risk is the sync at the end of a large merge.** On Linux, a large part of a 4 GiB file can still be only in the
-system's memory then. A disk with 20 MB/s needs more than a minute for 2 GiB, and nothing can interrupt that. So this
-has to be measured. `nova_checkpoint_wait_seconds` shows it in operation.
+**Large files are synced in parts.** Each 4 MiB of a segment are synced once they are written, and the file once more at
+its end. Redis does this for its snapshots and when it writes its log again, also every 4 MiB. Without it, a large part
+of a merged segment was still only in the system's memory at the end. Syncing the log then took as long as writing all
+of that, and with `fast`, [writes wait](0007-durability-modes.md#what-fast-promises) once the log is a second behind.
+[The measurements](#measuring-a-slow-disk) show waits of 51 seconds without it.
 
 **When to change this:** if `nova_memory_wait_seconds_total` grows on a slow disk while segments wait more than 10
-seconds for their checkpoint, even if large files are synced in parts. Then only writing merged files moves to a second
+seconds for their checkpoint (`nova_checkpoint_wait_seconds`). Then only writing merged files moves to a second
 thread. The first one stays the only one that changes the manifest, the store, and the index.
 
 ### Limiting merges
+
+This isn't built. Since large files are synced in parts, [the measurements](#measuring-a-slow-disk) don't show a need
+for it.
 
 `max_merge_bytes_per_second` counts bytes written by merges and by rewrites for expiry. Checkpoints are never limited.
 
@@ -233,11 +239,29 @@ So the limit is `16 MiB/s * 2^n`, where `n` is how many more merges the policy w
 ### Measuring a slow disk
 
 [`scripts/slow_disk.sh`](../../scripts/README.md#slow-disks) puts the same load on servers with different background
-work: none (A), only checkpoints (B), and checkpoints and merges (C). On Linux it can limit the speed of the disk, for the
-log and for background work together. Run D will add the limit on merges, with and without syncing large files in parts.
+work: only checkpoints (B), and checkpoints and merges (C). On Linux it can limit the speed of the disk, for the log and
+for background work together.
 
-The limit is worth it if D is clearly closer to B than C is. If C is no worse than B on the slowest disk, the limit
-should stay off by default.
+These are the waits of writes in milliseconds on 2026-12-24, with 500 requests of 20 points per second and `fast`, on
+GitHub's machines. Each is the middle of three runs of 5 minutes:
+
+| Disk | Large files synced | 99% without merges | 99% with merges | Longest without merges | Longest with merges |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 20 MB/s, 200 operations/s | at the end | 0.47 | 47,609 | 21 | 51,409 |
+| | in parts | 0.69 | **0.74** | 19 | **215** |
+| 125 MB/s, 3,000 operations/s | at the end | 0.75 | 828 | 15 | 2,414 |
+| | in parts | 0.86 | **4.4** | 223 | **378** |
+| No limit | at the end | 0.82 | 0.74 | 15 | 91 |
+| | in parts | 0.47 | **0.43** | 19 | **22** |
+
+Every row is from another machine, so small differences mean nothing. The machine for 125 MB/s in parts was slower than
+the others without merges too. The largest merged segment had about 1,160 MiB, but only 845 MiB for 20 MB/s in parts and
+for no limit at the end.
+
+Merges take longer in parts: 9% at 125 MB/s, for the same number of bytes, and about 11% for each byte at 20 MB/s.
+
+A limit on merges would be worth it if it brought C clearly closer to B. With files synced in parts, 99% of writes wait
+hardly longer with merges on the slowest disk. What is left is that a few writes wait for some tenths of a second.
 
 ## Failure modes
 

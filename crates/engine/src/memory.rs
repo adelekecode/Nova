@@ -2,14 +2,14 @@
 //! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque, btree_map},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
     fmt,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_storage::{Segment as DiskSegment, SegmentStore, WalRecord};
+use nova_storage::{Gap, Segment as DiskSegment, SegmentStore, WalRecord};
 use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
@@ -96,6 +96,8 @@ pub struct Memory {
     deletions: Arc<Deletions>,
     /// Live segments that can't be read, oldest first.
     unusable: Arc<Vec<Unusable>>,
+    /// What segments had that this database never got.
+    left_out: Arc<LeftOut>,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
     /// add theirs while others read, which is why this has a lock of its own.
     storing: Mutex<Vec<SeriesId>>,
@@ -203,6 +205,84 @@ impl Unusable {
     }
 }
 
+/// Points of segments that this database never got, since the backup or copy that it came from couldn't read them.
+/// Only notes in `GAPS` say what they were. Reads look them up by series, and in a short list for notes of every
+/// series, since a query reads many series.
+#[derive(Default)]
+pub struct LeftOut {
+    series: HashMap<SeriesKey, TimeRanges>,
+    every: TimeRanges,
+}
+
+/// Times in which points may be missing, sorted, without overlaps, and with how many at most, if that is known.
+#[derive(Default)]
+struct TimeRanges(Vec<(i64, i64, Option<u64>)>);
+
+impl TimeRanges {
+    fn new(mut ranges: Vec<(i64, i64, Option<u64>)>) -> Self {
+        ranges.sort_unstable_by_key(|&(start, ..)| start);
+        let mut joined: Vec<(i64, i64, Option<u64>)> = Vec::with_capacity(ranges.len());
+        for (start, end, points) in ranges {
+            match joined.last_mut() {
+                Some(last) if start <= last.1 => {
+                    last.1 = last.1.max(end);
+                    last.2 = last.2.zip(points).map(|(a, b)| a.saturating_add(b));
+                }
+                _ => joined.push((start, end, points)),
+            }
+        }
+        Self(joined)
+    }
+
+    /// Returns those within a range, cut to it.
+    fn within(&self, start: i64, end: i64) -> impl Iterator<Item = ((i64, i64), Option<u64>)> + '_ {
+        let first = self.0.partition_point(|&(_, last, _)| last < start);
+        let ranges = self.0[first..]
+            .iter()
+            .take_while(move |&&(first, ..)| first <= end);
+        ranges.map(move |&(first, last, points)| ((first.max(start), last.min(end)), points))
+    }
+}
+
+impl LeftOut {
+    /// Learns the notes of whole segments, or of all points of a series in a segment. Their numbers stay unused, so
+    /// that the notes never apply to a segment of this database.
+    pub fn new(notes: Vec<Gap>, store: &mut SegmentStore) -> Self {
+        if let Some(highest) = notes.iter().map(|note| note.segment).max() {
+            store.skip_segments_before(highest.saturating_add(1));
+        }
+        let mut series: HashMap<SeriesKey, Vec<_>> = HashMap::new();
+        let mut every = Vec::new();
+        for note in notes {
+            let points = (note.points != u64::MAX).then_some(note.points);
+            let range = (note.start, note.end, points);
+            match note.series {
+                Some(key) => series.entry(key).or_default().push(range),
+                None => every.push(range),
+            }
+        }
+        Self {
+            series: series
+                .into_iter()
+                .map(|(key, ranges)| (key, TimeRanges::new(ranges)))
+                .collect(),
+            every: TimeRanges::new(every),
+        }
+    }
+
+    /// Returns the times in which a series may lack points within a range, and how many at most, if that is known.
+    pub fn missing(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> impl Iterator<Item = ((i64, i64), Option<u64>)> + '_ {
+        let series = self.series.get(key).into_iter();
+        let series = series.flat_map(move |ranges| ranges.within(start, end));
+        series.chain(self.every.within(start, end))
+    }
+}
+
 impl Memory {
     /// Creates an empty memory that accepts any number of series.
     pub fn new(limits: MemoryLimits) -> Self {
@@ -220,6 +300,7 @@ impl Memory {
             description_bytes: 0,
             deletions: Arc::default(),
             unusable: Arc::default(),
+            left_out: Arc::default(),
             storing: Mutex::default(),
             warned: None,
             limits_series: false,
@@ -241,6 +322,21 @@ impl Memory {
     /// Returns the live segments that can't be read.
     pub fn unusable(&self) -> Arc<Vec<Unusable>> {
         Arc::clone(&self.unusable)
+    }
+
+    /// Learns what the store has at a start: the segments on disk, those that can't be read, and what notes say that
+    /// segments had which this database never got.
+    pub fn learn_store(&mut self, store: &mut SegmentStore, left_out: Vec<Gap>) {
+        for segment in store.segments() {
+            self.add_disk_segment(Arc::clone(segment));
+        }
+        self.set_unusable(store);
+        self.left_out = Arc::new(LeftOut::new(left_out, store));
+    }
+
+    /// Returns what segments had that this database never got.
+    pub fn left_out(&self) -> Arc<LeftOut> {
+        Arc::clone(&self.left_out)
     }
 
     /// Returns whether a live segment can't be read.
@@ -313,7 +409,7 @@ impl Memory {
             return Ok(known);
         }
         let mut found = Hints::new(hints);
-        self.check_room_for_series()?;
+        self.make_room_for_series()?;
         if is_careful {
             let series = records.iter().map(|record| &record.series);
             self.check_room(bytes + self.index.growth_bytes_of_all(series))?;
@@ -326,7 +422,7 @@ impl Memory {
                 let id = if let Some(id) = self.find(series, hint) {
                     id
                 } else {
-                    self.check_room_for_series()?;
+                    self.make_room_for_series()?;
                     let id = self.index.get_or_create(series)?;
                     created.push(id);
                     if let Some(hint) = hint {
@@ -365,15 +461,11 @@ impl Memory {
         self.warn_of_series();
     }
 
-    /// Returns an error if there are so many series that points would soon have no room.
+    /// Returns an error if there are so many series, with descriptions that take this many bytes, that points would
+    /// soon have no room.
     ///
     /// Series can take three quarters of the memory. Each counts twice, because every segment on disk that has the
     /// series needs some memory for it too. With short names, this is enough for about six segments.
-    pub fn check_room_for_series(&self) -> Result<(), EngineError> {
-        self.check_room_with(self.description_bytes)
-    }
-
-    /// Does the same for when the descriptions of series take this many bytes.
     pub fn check_room_with(&self, description_bytes: usize) -> Result<(), EngineError> {
         if self.refuses_series {
             return Err(EngineError::MemoryShort);
@@ -384,6 +476,25 @@ impl Memory {
             return Err(EngineError::SeriesMemoryLimit { limit });
         }
         Ok(())
+    }
+
+    /// Does the same as [`Memory::check_room_with`] for the descriptions there are, but first compacts the index if a
+    /// new series would be refused and removed series take enough of it that this may give room. Only creating series
+    /// calls it, so writes to series that exist never wait for it.
+    pub fn make_room_for_series(&mut self) -> Result<(), EngineError> {
+        self.make_room_with(self.description_bytes)
+    }
+
+    /// Does the same for when the descriptions of series take this many bytes.
+    pub fn make_room_with(&mut self, description_bytes: usize) -> Result<(), EngineError> {
+        let checked = self.check_room_with(description_bytes);
+        if matches!(checked, Err(EngineError::SeriesMemoryLimit { .. }))
+            && self.index.is_worth_compacting()
+        {
+            self.index.compact();
+            return self.check_room_with(description_bytes);
+        }
+        checked
     }
 
     /// Returns how much memory counts for series if their descriptions take this many bytes, and how much can.
@@ -1036,9 +1147,11 @@ pub fn merge(points: &mut Vec<Point>) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
 
-    use nova_types::{Point, STALE_MARKER, SeriesId};
+    use nova_index::IndexLimits;
+    use nova_storage::WalRecord;
+    use nova_types::{Point, STALE_MARKER, SeriesId, SeriesKey};
     use proptest::prelude::*;
 
     use super::{Memory, MemoryLimits, Segment, merge};
@@ -1168,6 +1281,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Creates a series through the path that writes take.
+    fn create(memory: &mut Memory, number: usize) -> Result<SeriesId, &'static str> {
+        let series: SeriesKey = format!(
+            r#"cpu{{host="web-{number:06}",region="eu-{}"}}"#,
+            number % 3
+        )
+        .parse()
+        .unwrap();
+        let records = [WalRecord {
+            series,
+            point: Point::new(0, 1.0),
+        }];
+        let mut created = Vec::new();
+        let resolved = memory.resolve((&records, &[]), 0, false, &mut created);
+        resolved
+            .map(|resolved| resolved[0].0)
+            .map_err(|error| error.code())
+    }
+
+    /// Series that come and go near the limit are never refused while they fit: what removed series leave behind is
+    /// compacted away first. One that really doesn't fit still is.
+    #[test]
+    fn series_that_come_and_go_near_the_limit_are_not_refused() {
+        let limits = MemoryLimits {
+            total_bytes: 1024 * 1024,
+            ..MemoryLimits::default()
+        };
+        let mut memory = Memory::new(limits);
+        memory.limit_series(IndexLimits::default());
+        let mut live = VecDeque::new();
+        let fill = |memory: &mut Memory, live: &mut VecDeque<SeriesId>, next: &mut usize| loop {
+            match create(memory, *next) {
+                Ok(id) => live.push_back(id),
+                Err(code) => break code,
+            }
+            *next += 1;
+        };
+        let mut next = 0;
+        assert_eq!(
+            fill(&mut memory, &mut live, &mut next),
+            "SERIES_MEMORY_LIMIT"
+        );
+        let most = live.len();
+        assert!(most > 500, "{most}");
+
+        // Removed series that are not compacted yet take less than an eighth of the series, so a quarter is enough room.
+        while live.len() > most / 4 * 3 {
+            memory.index.remove(live.pop_front().unwrap());
+        }
+        for _ in 0..10 * most {
+            let id =
+                create(&mut memory, next).unwrap_or_else(|code| panic!("series {next}: {code}"));
+            next += 1;
+            live.push_back(id);
+            memory.index.remove(live.pop_front().unwrap());
+        }
+
+        assert_eq!(
+            fill(&mut memory, &mut live, &mut next),
+            "SERIES_MEMORY_LIMIT"
+        );
+        let again = live.len();
+        assert!(
+            (most / 8 * 7..=most / 8 * 9).contains(&again),
+            "{again} of {most}"
+        );
     }
 
     #[test]

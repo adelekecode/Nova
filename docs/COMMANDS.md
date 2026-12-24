@@ -299,8 +299,9 @@ BACKUP 2026-12-14T021500Z 86400000 135266304 0 0
 
 The answer comes **once the backup is complete, which can take hours**. It has everything that was confirmed before the
 command. The words are its name, the number of points, its size in bytes, how many blocks in it are
-[damaged](OPERATIONS.md#damage-in-a-backup), and how many files of the database are damaged so that it can't be opened
-again. Programs should accept more words after these.
+[damaged](OPERATIONS.md#damage-in-a-backup), how many files of the database are damaged so that it can't be opened
+again, and how many segments the backup lacks because the server couldn't read them. Servers before the last word
+leave it out. Programs should accept more words after these.
 
 - **The name** is the time in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`, but can't start
   with a dot or end with `.partial`. A client can't choose another directory.
@@ -328,6 +329,7 @@ BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_
 | `newest` | The name of the newest complete backup, also from before the server started, or `none` |
 | `newest_time` | It has everything that was confirmed before this time |
 | `newest_points`, `newest_bytes`, `newest_damaged_blocks` | What is in it |
+| `newest_left_out_segments` | How many segments of the database it lacks, because they couldn't be read |
 | `message` | Why the last one failed. It is at the end, and can have spaces |
 
 Times are in milliseconds since 1970. `nova-cli` shows them as dates.
@@ -347,14 +349,26 @@ its primary in the message. Over Redis, the code is `READONLY`, as Redis clients
 it is connected, how many changes and milliseconds it is behind, how many copies it got, and `clock_off_ms`: how far
 its clock is ahead of the primary's, behind if negative. `fits_primary=false` means that its clock differs from the
 primary's by more than a minute, or its default `retention` from the primary's; `/status` says which. A primary adds one
-`replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. The last failure, if any, comes at
-the end. It needs the right `admin`.
+`replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. A replica whose copy from the
+primary doesn't fit on its disk adds `copy_needs_bytes`, `copy_free_bytes` and `copy_next_try_ms`, a Unix time in
+milliseconds. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
+`rejoin_next_try_ms` unless only a person can go on. `replaced_changes` and `replaced_restored` count the files in
+`replaced/`. The last failure, if any, comes at the end. It needs the right `admin`.
 
 A replica can refuse a change of its primary that it can't store with what it has, such as a rollup whose name its own
 series use already. It then gets a new copy, which has the change, by itself, and the failure says which change it
 refused and why. If the same happens again after that copy, it waits before the next one: a minute, doubling up to an
 hour, and the failure says when the next copy comes. Meanwhile it keeps its data and answers reads. Nothing needs doing;
 the note goes once the replica follows past that change.
+
+### Upgrading
+
+**Upgrade the replicas first, then the primary.** A newer primary can write kinds of records that an older replica
+can't read, such as series with [long names](#formats-and-limits). So when a replica joins, it says which kinds it
+knows, and a primary refuses one that knows fewer, with `REPLICA_TOO_OLD`. The message names the primary's version, and
+says to upgrade the replica. Such a replica keeps its data, answers reads with it, and tries again as after a lost
+connection. Once it runs the primary's version or a later one, it follows by itself. Nothing has to be done on the
+primary. `REPLICA` and `/status` on the replica show the refusal as its last failure until then.
 
 ### What a client sees on a replica
 
@@ -472,8 +486,10 @@ witness, the voters take a replica for the primary when the old one is gone for 
 - The replica that wins becomes the primary in a new term, and the other replicas follow it by themselves. The settings
   `primary_user`, `primary_password_file`, and `primary_tls` count for every voter on every server with data, since any
   of them may follow another one.
-- The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. What it had confirmed
-  and the new primary lacks stays in its log.
+- The old primary refuses writes with `REPLACED` once it reaches a voter, also after a restart. Then it follows the new
+  primary by itself, as `REPLICA OF` would. What it had confirmed and the new primary lacks goes to a file in
+  `replaced/`, and it gets a new copy, which needs room for a second copy of the data beside the first. If its logs lack
+  some of those changes, it stays replaced with `rejoin_failing=CHANGES_LOST`, for a person.
 - A primary whose disk has kept writes waiting for `failover_stall_ms` asks for no lease, so a replica takes over once
   the lease is over. If the disk answers again before that, the primary gets a lease again.
 - A replica doesn't stand while its clock differs from the primary's by more than a minute, or its default `retention`
@@ -525,9 +541,22 @@ A client can send `AUTH` and more commands without waiting: they are carried out
 Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
 Redis](REDIS.md), in which commands are sent as lists of arguments.
 
-Current safety limits are deliberately conservative: metric names are capped at 255 bytes,
-a series can have 32 labels with names up to 64 and values up to 255 bytes, WAL
-frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
+**The name of the metric and all labels have at most 12,288 bytes together, where each label counts two more. There are
+at most 256 labels.** A single name or value has no limit of its own. That is about the length of the series as it is
+written, without quotes, so the longest has about 12,000 letters of English, 6,000 of Cyrillic or Arabic, or 4,000 of
+Chinese. A longer one is refused with `INVALID_LABELS`, and the message says both sizes: "the series has 13,001 bytes of
+names and labels, and at most 12,288 are allowed". [Rollups](#rollups) may add up to 512 bytes to the names that they
+make, and queries take those. The labels of a description (`TS.CREATE … LABELS`) have the same limit, counted on their
+own. [RFC 0016](rfcs/0016-longer-names-and-labels.md) explains the numbers.
+
+**Values, and names of labels, can be any text** that isn't empty, also with line breaks. In quotes, `\"` and `\\` stand
+for themselves, `\n`, `\r`, and `\t` for a line break, a carriage return, and a tab, and `\u{1b}` for any character by
+its number in hexadecimal. Nova writes control characters, U+0080 to U+009F, U+2028, and U+2029 that way in answers, so
+an answer stays one line. A name of a label without quotes starts with a letter or `_`, and only letters, digits, `_`, and
+dots follow, as in `service.name`. Any other is in quotes: `requests{"http route"="/cart"}`. Two names are the same only
+if their bytes are, so `a.b` and `a_b` are two labels. Names of metrics have letters, digits, `_`, `-`, `.`, and `:`.
+
+Other limits: WAL frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
 allows up to 10,000 active TCP connections, and clients are closed if they don't accept any of a pending
 response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
 all connections are in use and another client needs one.
@@ -612,6 +641,7 @@ identifier that a client can match on without parsing the human-readable message
 | `PROMOTE_FAILED` | The primary didn't hand over in time, or the connection broke during the handover. The message says what to do |
 | `REPLICATION_OFF` | `REPLICATE` was sent to a server without the setting `replication` |
 | `REPLICATION_VERSION` | Two servers have no version of replication in common. The message says which to upgrade |
+| `REPLICA_TOO_OLD` | A replica of an older version can't read what its primary writes. [Upgrade it](#upgrading): it follows by itself then |
 | `FAILOVER_OFF` | `VOTE` was sent to a server without the setting `failover`, or on which `REPLICA PROMOTE ALONE` turned it off |
 | `FAILOVER_ON` | `REPLICA PROMOTE` was sent to a server that isn't a replica, or `REPLICA OF` to a primary, while [automatic failover](#automatic-failover) chooses the primary |
 | `NO_MAJORITY` | With [automatic failover](#automatic-failover), the primary can't reach a majority of the voters, so it accepts no writes or other changes until it can. A write or other change with this answer may have been carried out |
@@ -861,8 +891,10 @@ How both behave:
   lines. Import the file again to complete it.
 - Importing a file again is safe, because points that are stored already are replaced with themselves. Lines in InfluxDB's
   format without a timestamp are the exception: they get a new one each time, and are stored again.
-- An import sends several batches at once, over up to 16 connections. A batch has at most 8,192 bytes and takes at most
-  16 KiB in the server's log, so a server with default limits accepts it. If a file has several lines for the same timestamp of a
+- An import sends several batches at once, over up to 16 connections. A batch takes at most 16 KiB in the server's log,
+  which is at most 96 KiB as text, so a server with default limits accepts it. When memory is short, the server takes
+  requests of up to 64 KiB only (see [when memory gets short](OPERATIONS.md#when-memory-gets-short)), so a batch whose names have very
+  many escapes can be refused with `REQUEST_TOO_LARGE` then. If a file has several lines for the same timestamp of a
   series, the last one counts, as if they had been written one after the other.
 - If the connection is lost during an import, the CLI reports the lines whose points may or may not be stored.
 - Points that are older than their [limit](#retention) are imported and counted like all others, but they have expired

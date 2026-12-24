@@ -1,6 +1,7 @@
 //! Automatic failover with real processes (RFC 0026): a primary that is killed, and one that freezes and comes back.
-//! Writes go on in a loop throughout. Afterwards every confirmed write must be on the new primary or in the old one's
-//! log, and the old primary must not have confirmed a write that was sent after the new one confirmed its first.
+//! Writes go on in a loop throughout. The old primary then follows the new one by itself, and sets aside the changes
+//! that only it had. Every confirmed write must be on the new primary or in a file that the old one set aside, and the
+//! old primary must not have confirmed a write that was sent after the new one confirmed its first.
 #![cfg(unix)]
 
 mod support;
@@ -109,15 +110,64 @@ fn request(address: SocketAddr, command: &str) -> Option<String> {
 }
 
 fn timestamps(address: SocketAddr) -> BTreeSet<i64> {
-    let answer = request(address, &format!("RANGE cpu {} {}", i64::MIN, i64::MAX)).unwrap();
+    try_timestamps(address).unwrap()
+}
+
+/// Returns the timestamps of `cpu`, unless the server doesn't answer, as while it puts a copy in place.
+fn try_timestamps(address: SocketAddr) -> Option<BTreeSet<i64>> {
+    let answer = request(address, &format!("RANGE cpu {} {}", i64::MIN, i64::MAX))?;
     let body = answer
         .strip_prefix("POINTS ")
         .and_then(|rest| rest.split_once(' '))
         .map_or("", |(_, body)| body);
-    body.split(';')
-        .filter(|point| !point.is_empty())
-        .map(|point| point.split_once(' ').unwrap().0.parse().unwrap())
-        .collect()
+    Some(
+        body.split(';')
+            .filter(|point| !point.is_empty())
+            .map(|point| point.split_once(' ').unwrap().0.parse().unwrap())
+            .collect(),
+    )
+}
+
+/// Waits until the old primary at `address` follows the new one by itself, with the new one's data `on_new`, and
+/// returns the timestamps of the writes in the files of changes that it set aside, in the data directory `data`.
+fn follows_and_set_aside(
+    address: SocketAddr,
+    on_new: &BTreeSet<i64>,
+    data: &std::path::Path,
+) -> BTreeSet<i64> {
+    wait_until(
+        "the old primary follows the new one",
+        Duration::from_secs(60),
+        || {
+            request(address, "REPLICA").is_some_and(|answer| answer.contains("role=replica "))
+                && try_timestamps(address).as_ref() == Some(on_new)
+        },
+    );
+    let Ok(files) = std::fs::read_dir(data.join("replaced")) else {
+        return BTreeSet::new();
+    };
+    let mut set_aside = BTreeSet::new();
+    for file in files {
+        let path = file.unwrap().path();
+        if path
+            .extension()
+            .is_none_or(|extension| extension != "changes")
+        {
+            continue;
+        }
+        let listed = std::process::Command::new(env!("CARGO_BIN_EXE_nova-server"))
+            .arg("changes")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(listed.status.success(), "{listed:?}");
+        let text = String::from_utf8(listed.stdout).unwrap();
+        set_aside.extend(text.lines().filter_map(|line| {
+            let mut words = line.strip_prefix("WRITE cpu ")?.split(' ');
+            words.next()?.parse::<i64>().ok()
+        }));
+    }
+    set_aside
 }
 
 /// A write that a server confirmed: its timestamp, when it was sent, and when the answer came.
@@ -269,12 +319,17 @@ fn confirmed_writes_survive_when_the_primary_is_killed() {
     let new = to_replica.stop();
 
     let on_new = timestamps(replica_address);
-    // The old primary comes back as replaced, with what it had.
+    // The old primary comes back as replaced, with what it had, and follows the new one by itself. What only it had is
+    // in the file that it set aside then.
     let (_old, old_address) = cluster.start(0);
-    let on_old = timestamps(old_address);
-    let only_old = check_nothing_confirmed_is_lost(&old, &new, &on_new, &on_old);
+    let set_aside = follows_and_set_aside(
+        old_address,
+        &on_new,
+        &cluster.directories[0].path().join("data"),
+    );
+    let only_old = check_nothing_confirmed_is_lost(&old, &new, &on_new, &set_aside);
     eprintln!(
-        "{} writes confirmed by the old primary, {only_old} of them only in its log",
+        "{} writes confirmed by the old primary, {only_old} of them only in the file that it set aside",
         old.len()
     );
     // A replica gets only what the primary synchronized, so this is about one synchronization at most.
@@ -339,12 +394,16 @@ fn a_frozen_primary_confirms_nothing_once_a_replica_took_over() {
         "the old primary confirmed writes sent after the new one confirmed its first: {split:?}"
     );
     let on_new = timestamps(replica_address);
-    let on_old = timestamps(primary_address);
-    let only_old = check_nothing_confirmed_is_lost(&old, &new, &on_new, &on_old);
+    let set_aside = follows_and_set_aside(
+        primary_address,
+        &on_new,
+        &cluster.directories[0].path().join("data"),
+    );
+    let only_old = check_nothing_confirmed_is_lost(&old, &new, &on_new, &set_aside);
     eprintln!(
-        "{} writes confirmed by the old primary, {only_old} of them only in its log",
+        "{} writes confirmed by the old primary, {only_old} of them only in the file that it set aside",
         old.len()
     );
     let answer = request(primary_address, "WRITE cpu 1 1.5").unwrap();
-    assert!(answer.starts_with("ERR REPLACED "), "{answer}");
+    assert!(answer.starts_with("ERR READ_ONLY "), "{answer}");
 }

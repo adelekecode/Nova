@@ -41,7 +41,7 @@ The setting `backup_dir` names a directory for all backups. Without it, backups 
 
 | Command for a running server | Answer |
 | --- | --- |
-| `BACKUP START [<name>]` | `BACKUP <name> <points> <bytes> <damaged blocks> <unusable segments>`, once it is complete. The last number counts files of the database with a [damaged index or length](#damage) |
+| `BACKUP START [<name>]` | `BACKUP <name> <points> <bytes> <damaged blocks> <unusable segments> <left-out segments>`, once it is complete. The fifth number counts files of the database with a [damaged index or length](#damage), which the backup has intact. The last counts segments that the backup lacks, because the server couldn't read them. Earlier servers leave it out, and clients read that as 0 |
 | `BACKUP STATUS` | Whether one is running and how far it is, and how the last one ended |
 
 | Command without a server | What it does |
@@ -70,8 +70,10 @@ nova-cli BACKUP START
 - `backup_dir` must not be in the data directory. It should be on another disk, or be copied to one, because a
   backup on the same disk is lost with it.
 
-`nova-cli` exits with 0 for a backup without damage, with 3 if [something is damaged](#damage), and with 1 if there is
-none. `check-backup` and `restore` do the same. It isn't 2, because that also stands for a mistake in the command
+`nova-cli` exits with 0 for a backup without damage, with 3 if [something is damaged](#damage) or the backup lacks
+segments that couldn't be read, and with 1 if there is none. `check-backup` and `restore` do the same, and also exit
+with 3 for any note in `GAPS` without a block, whether it is from this backup or one that the database brought along
+from an earlier restore. It isn't 2, because that also stands for a mistake in the command
 line, and nobody should take that for a backup.
 
 ### Free space
@@ -173,14 +175,24 @@ backup.
 | The index or the length of a segment | An intact one, written from memory. The file on the disk couldn't be opened anymore: **after a restart, this server wouldn't start, and `repair` couldn't help.** The warning says so, and that the server must not be stopped before this backup is complete |
 | The same, but the segment was replaced meanwhile | Its index isn't in memory anymore. The backup starts again, once. The segment isn't needed then |
 | `RULES`, `DELETIONS`, or `DESCRIPTIONS` | An intact one from memory |
+| A segment that the server couldn't open at its start, or since | Not the segment, which can't be read. **`GAPS` says what it had**: one note for each of its series, with their times and how many points, if the copy of its index can still be read, or else one note for the whole segment, for all time, since nothing else that can be read says when its points were. The backup also has the notes that the database has already, about blocks that can't be read. If they don't fit into `GAPS`, the notes of the segments with the most are joined into one for each segment, and then notes of neighboring segments into one, until notes without a block take at most half of the 10,000 notes and half of the 64 MiB that `GAPS` may have. A note of a block that doesn't fit into the other half loses its block and is joined in the same way. Joined notes say that more points may be missing than were, never fewer, and the restored database keeps half of the room for damage that it finds itself |
 
 As for `nova-server repair`, blocks in which everything has expired don't count. Otherwise, there would be a
-warning every night for something that nobody misses.
+warning every night for something that nobody misses. The same goes for notes in `GAPS`: one whose points have all
+expired isn't copied, and a segment that has only such points isn't counted as left out.
 
 The answer, the log, `/status`, and `BACKUP` say how many blocks are damaged. `nova-cli` prints more:
 
 > WARNING: 3 damaged blocks are in this backup as well. **Keep your older backups:** they may have these blocks
 > intact. Don't let a script delete them before you have checked. `nova-server repair` shows what is affected.
+
+**A backup that lacks segments says so in the same places.** The answer, `/status`, and `BACKUP` say how many
+segments of the database this backup left out, because the server couldn't read them. Notes that the database only
+brought along from an earlier restore aren't counted there: nothing can remove them, so every backup would count them,
+and a script would never delete a backup again. `nova-cli` warns and exits with 3:
+
+> WARNING: this backup lacks the points of 2 segments of the database, which the server couldn't read. **Keep your
+> older backups:** they may have them. Don't let a script delete them before you have checked.
 
 | Damage | Restore |
 | --- | --- |
@@ -220,14 +232,20 @@ The conventions are those of [RFC 0001](0001-segment-storage.md#conventions).
 
 | Part | Contents |
 | --- | --- |
-| Header, 12 bytes | `NVBK`, the version 1, and the checksum of both |
+| Header, 12 bytes | `NVBK`, the version 1 or 2, and the checksum of both |
 | 8 | When step 1 happened, in Unix milliseconds, `i64` |
 | 8 | The default limit for expiry that was in effect, `u64`, where 0 means forever |
 | `text` | Nova's version |
 | 8 | Number of points, `u64` |
 | 4 | Number of files, `u32` |
 | For each file | Its path as `text`, its length as `u64`, the checksum of its contents, and the number of damaged blocks as a `u32` |
+| 8, only in version 2 | Number of segments that the backup lacks, because they couldn't be read, `u64` |
 | End, 4 bytes | Checksum of everything after the header |
+
+**Version 2 is only for a backup with notes about lost points.** It lists `GAPS`, and its manifest requires that file,
+so a server never opens the restored database without them. A backup with nothing missing stays version 1, byte for
+byte, and earlier builds restore it as before. They refuse version 2 as newer, rather than restore a database that
+lacks points without saying so. A version 1 that lists `GAPS`, or a version 2 that doesn't, counts as damaged.
 
 Paths are relative, and only the names shown above are valid. Otherwise, a prepared backup could write outside of
 the directory. The file is at most 64 MiB long, which is enough for as many segments as a manifest can have.
@@ -241,7 +259,7 @@ the directory. The file is at most 64 MiB long, which is enough for as many segm
 2. Create the directory with an empty file `RESTORING`. A server refuses to open a directory that has it, and says
    that the restore didn't finish.
 3. Copy the segments, and [leave out what has expired](#points-that-have-expired).
-4. Write `RULES`, `DELETIONS`, `DESCRIPTIONS`, the marker that replaces log 0, an empty log with the number that
+4. Write `RULES`, `DELETIONS`, `DESCRIPTIONS`, `GAPS`, the marker that replaces log 0, an empty log with the number that
    the manifest expects, and the manifest last. Earlier builds don't know `RESTORING`, but refuse segments without
    a manifest.
 5. Synchronize everything, and remove `RESTORING`.
@@ -418,6 +436,10 @@ This needs its own details before it is built, above all together with replicati
 - A segment that is written again without expired points gets the version that merges write at that time, so a
   build before that can't open the restored database. The backup itself stays as it is.
 - Nothing changes for databases without `backup_dir`. Their files stay the same.
+- A backup with notes about lost points has version 2 of `BACKUP`, which earlier builds refuse as newer. Every other
+  backup keeps version 1. The restored database has the notes in `GAPS`, and its queries say which points they lack,
+  as those of the original did. New segments there get numbers above those of the notes, so that a note never applies
+  to another segment. A replica gets its copy the same way, so it says the same.
 - The restored `RULES` holds the default limit as entry of kind 3, after the kinds 1 and 2 of [RFC
   0019](0019-rollups.md#rules-next-version). This needs the same next version of that file. If backups are built
   first, they add that version. An earlier build refuses it. If the default limit was `forever`, nothing is stored,
@@ -427,9 +449,9 @@ This needs its own details before it is built, above all together with replicati
 
 - `nova_backup_last_success_timestamp_seconds`. **This is the one to alert on,** because backups that stop working
   are rarely noticed.
-- `nova_backup_damaged_blocks`, of the last backup.
+- `nova_backup_damaged_blocks` and `nova_backup_left_out_segments`, of the newest backup.
 - `nova_backup_duration_seconds`, `nova_backup_bytes_total`, and `nova_backup_failures_total`.
-- `/status` shows the last backup, and warns if it failed or held damage.
+- `/status` shows the last backup, and warns if it failed, held damage, or lacks segments.
 
 After a restart, the time of the last success is read from the newest complete backup in `backup_dir`. This happens in
 the background, so that a disk that is slow or away doesn't hold up the start. For the same reason, the server starts
@@ -536,5 +558,7 @@ The owner decided these on 14 December 2026:
 
 ## Open questions
 
+- When notes of segments that a restored database never got should leave `GAPS`. Queries stop reporting them once
+  their points would have expired, but the notes stay, and take room, until something removes them.
 - Whether `nova-server repair` should take damaged blocks from a backup, if it has the same segment.
 - Whether `nova-server` should also make a backup of a stopped database. Copying the directory does the same.

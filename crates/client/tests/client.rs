@@ -8,8 +8,8 @@ use std::{
 };
 
 use nova_client::{
-    Aggregation, Client, Error, Function, LabelMatcher, MatchKind, Operation, Options, Point,
-    Retention, Selector, SeriesKey,
+    Aggregation, Client, Error, Function, LabelMatcher, LabelSet, MatchKind, Operation, Options,
+    Point, Retention, Selector, SeriesKey,
 };
 use nova_server::ServerLimits;
 use support::{Fault, Network, Server};
@@ -221,27 +221,37 @@ async fn queries_select_and_aggregate() {
     assert_eq!(client.query(&all, ALL, rate).await.unwrap().series.len(), 2);
 }
 
-/// Label names and values in queries can be any text, so they could hold another request.
+/// Label names and values can be any text, so they could hold another request. They only ever mean themselves.
 #[tokio::test]
 async fn text_in_a_query_can_not_become_another_request() {
     let directory = tempdir().unwrap();
     let server = Server::start(directory.path()).await;
     let client = Client::connect(server.address.to_string()).await.unwrap();
     let attack = "x\nWRITE planted 1 1";
+    let metric = cpu().metric;
 
     for (name, value) in [("host", attack), (attack, "a"), (r#"a="b"} 0 1 x{"#, "a")] {
+        let labels = LabelSet::new([(name, value)]).unwrap();
+        let series = SeriesKey::new(metric.clone(), labels);
+        client.write(&series, Point::new(1, 1.0)).await.unwrap();
         let selector = Selector {
-            metric: "cpu".parse::<SeriesKey>().unwrap().metric,
+            metric: metric.clone(),
             matchers: vec![LabelMatcher {
                 name: name.to_owned(),
                 kind: MatchKind::Equal,
                 value: value.to_owned(),
             }],
         };
-        let query = client.query(&selector, ALL, Operation::Points).await;
-        assert!(matches!(query, Err(Error::Invalid(_))), "{query:?}");
-        let set = client.set_retention(&selector, Retention::FOREVER).await;
-        assert!(matches!(set, Err(Error::Invalid(_))), "{set:?}");
+        let found = client.query(&selector, ALL, Operation::Points).await;
+        let found = found.unwrap().series;
+        assert_eq!(found.len(), 1, "{name}: {found:?}");
+        assert_eq!(found[0].points, [Point::new(1, 1.0)]);
+        client
+            .set_retention(&selector, Retention::FOREVER)
+            .await
+            .unwrap();
+        let rules = client.retention().await.unwrap().rules;
+        assert!(rules.contains(&(selector, Retention::FOREVER)), "{rules:?}");
     }
     for label in [attack, "a b", "a,b", ""] {
         let operation = Operation::Aggregate(Aggregation {
@@ -250,10 +260,11 @@ async fn text_in_a_query_can_not_become_another_request() {
             group_by: Some(vec![label.to_owned()]),
         });
         let query = client.query(&"cpu".parse().unwrap(), ALL, operation).await;
-        assert!(
-            matches!(query, Err(Error::Invalid(_))),
-            "{label}: {query:?}"
-        );
+        if label.is_empty() {
+            assert!(matches!(query, Err(Error::Invalid(_))), "{query:?}");
+        } else {
+            assert!(!query.unwrap().series.is_empty(), "{label}");
+        }
     }
     let planted = "planted".parse().unwrap();
     assert_eq!(client.range(&planted, ALL).await.unwrap(), []);

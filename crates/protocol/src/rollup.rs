@@ -74,7 +74,7 @@ pub(crate) fn parse(arguments: &str) -> Result<RollupCommand, ParseError> {
 fn parse_set(words: &[&str]) -> Result<RollupCommand, ParseError> {
     let wrong_arity = || ParseError::WrongArity(forms::ROLLUP_SET);
     let (selector, options) = words.split_first().ok_or_else(wrong_arity)?;
-    let selector = selector.parse()?;
+    let selector = Selector::from_client(selector)?;
     let (options, rest) = options.as_chunks::<2>();
     if !rest.is_empty() {
         return Err(wrong_arity());

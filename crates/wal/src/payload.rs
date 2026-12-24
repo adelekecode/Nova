@@ -1,7 +1,9 @@
 //! The contents of a frame: one point, or a batch of points that is stored completely or not at
 //! all. RFC 0003 specifies the layouts.
 
-use nova_types::{InvalidSeries, LabelSet, MetricName, Point, SeriesKey};
+use nova_types::{
+    InvalidLabels, InvalidMetricName, InvalidSeries, LabelSet, MetricName, Point, SeriesKey,
+};
 
 use crate::{LogPosition, Mark, WalError, WalRecord, format::START_MARKER};
 
@@ -309,8 +311,39 @@ pub fn record_size(series: &SeriesKey) -> usize {
 /// Creates the key of a series from what a log has. Salted logs can have longer names than plain ones.
 type NewKey = fn(&str, &[(&str, &str)]) -> Result<SeriesKey, InvalidSeries>;
 
+/// The rules for names of the builds that wrote plain logs. Later builds only write salted logs, so these never change
+/// again, also when clients may write longer names: a plain log holds what those builds accepted, and nothing else.
+const PLAIN_METRIC_BYTES: usize = 255;
+const PLAIN_LABELS: usize = 32;
+const PLAIN_NAME_BYTES: usize = 64;
+const PLAIN_VALUE_BYTES: usize = 255;
+
 fn plain_key(metric: &str, labels: &[(&str, &str)]) -> Result<SeriesKey, InvalidSeries> {
+    if metric.len() > PLAIN_METRIC_BYTES {
+        return Err(InvalidSeries::Metric(InvalidMetricName));
+    }
     let metric = MetricName::new(metric).map_err(InvalidSeries::Metric)?;
+    if labels.len() > PLAIN_LABELS {
+        return Err(InvalidSeries::Labels(InvalidLabels::TooMany));
+    }
+    let is_plain_name = |name: &str| {
+        let mut bytes = name.bytes();
+        name.len() <= PLAIN_NAME_BYTES
+            && bytes
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    let is_plain_value = |value: &str| {
+        (1..=PLAIN_VALUE_BYTES).contains(&value.len()) && !value.chars().any(char::is_control)
+    };
+    if !labels
+        .iter()
+        .all(|&(name, value)| is_plain_name(name) && is_plain_value(value))
+    {
+        return Err(InvalidSeries::Labels(InvalidLabels::Name));
+    }
+    // This also refuses a name twice.
     let labels = LabelSet::new(labels.iter().copied()).map_err(InvalidSeries::Labels)?;
     Ok(SeriesKey::new(metric, labels))
 }
@@ -437,9 +470,8 @@ fn take_array<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], WalError> {
 #[cfg(test)]
 mod tests {
     use nova_types::{
-        LabelSet, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_METRIC_NAME_BYTES,
-        MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, MetricName, Point, STORED_LABEL_BYTES,
-        SeriesKey,
+        LabelSet, MAX_LABELS, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES,
+        MetricName, Point, STORED_LABEL_BYTES, SeriesKey,
     };
 
     use super::{check_point, decode, decode_plain, encode_batch, encode_point, record_size};
@@ -570,12 +602,84 @@ mod tests {
         let series = &decode(&payload).unwrap()[0].series;
         assert_eq!(series.labels.get("a.b"), Some("a\nb"));
 
-        let metric = "m".repeat(MAX_METRIC_NAME_BYTES + 1);
+        // Earlier builds took metrics of up to 255 bytes.
+        let metric = "m".repeat(256);
         let len = u16::try_from(metric.len()).unwrap().to_le_bytes();
         let payload = [&len[..], metric.as_bytes(), &point].concat();
         let error = decode_plain(&payload, false).unwrap_err();
         assert!(matches!(error, WalError::InvalidMetric));
         assert_eq!(decode(&payload).unwrap()[0].series.metric.as_str(), metric);
+    }
+
+    /// A labeled record of a plain log with one point.
+    fn plain_record(metric: &str, labels: &[(&str, &str)]) -> Vec<u8> {
+        let mut payload = b"\xFE\xFF\x01\0".to_vec();
+        payload.extend(u16::try_from(metric.len()).unwrap().to_le_bytes());
+        payload.extend(metric.as_bytes());
+        payload.push(u8::try_from(labels.len()).unwrap());
+        for text in labels.iter().flat_map(|&(name, value)| [name, value]) {
+            payload.push(u8::try_from(text.len()).unwrap());
+            payload.extend(text.as_bytes());
+        }
+        payload.extend([0; 16]);
+        payload
+    }
+
+    #[test]
+    fn plain_logs_accept_what_earlier_builds_wrote_and_nothing_more() {
+        let metric = |bytes: usize| "m".repeat(bytes);
+        let error = |metric: &str, labels: &[(&str, &str)]| {
+            decode_plain(&plain_record(metric, labels), false).err()
+        };
+        // The metric: at most 255 bytes, of the characters that it has always had.
+        assert!(error(&metric(255), &[]).is_none());
+        for refused in [metric(256), "m/".to_owned(), String::new()] {
+            assert!(
+                matches!(error(&refused, &[]), Some(WalError::InvalidMetric)),
+                "{refused}"
+            );
+        }
+        let invalid = |labels: &[(&str, &str)]| {
+            matches!(
+                error("cpu", labels),
+                Some(WalError::Corrupt("invalid labels"))
+            )
+        };
+        // At most 32 labels.
+        let names: Vec<_> = (0..33).map(|index| format!("l{index}")).collect();
+        let labels: Vec<_> = names.iter().map(|name| (name.as_str(), "v")).collect();
+        assert!(error("cpu", &labels[..32]).is_none());
+        assert!(invalid(&labels));
+        // Names of at most 64 bytes, a letter or _ first, then letters, digits, and _.
+        let (longest, too_long) = ("n".repeat(64), "n".repeat(65));
+        for name in [longest.as_str(), "_", "_a1", "A_9"] {
+            assert!(error("cpu", &[(name, "v")]).is_none(), "{name}");
+        }
+        for name in [too_long.as_str(), "", "1a", "a.b", "a-b", "a b", "é"] {
+            assert!(invalid(&[(name, "v")]), "{name}");
+        }
+        // Values of 1 to 255 bytes, without control characters.
+        let longest = "v".repeat(255);
+        for value in [longest.as_str(), "a b", "é", "\u{2028}"] {
+            assert!(error("cpu", &[("a", value)]).is_none(), "{value}");
+        }
+        // One more byte needs a length of two bytes, which only the long kind of record has, and plain logs refuse.
+        let too_long = "v".repeat(254) + "é";
+        let series = SeriesKey::from_stored("cpu", &[("a", too_long.as_str())]).unwrap();
+        let payload = encode_point(&series, &Point::new(1, 1.0)).unwrap();
+        assert!(payload.starts_with(b"\xFC\xFF"));
+        assert!(decode_plain(&payload, false).is_err());
+        for value in ["", "a\nb", "\0", "\u{7f}", "\u{85}"] {
+            assert!(invalid(&[("a", value)]), "{value:?}");
+        }
+        // No name twice.
+        assert!(invalid(&[("a", "1"), ("a", "2")]));
+        // Salted logs take all of these.
+        let payload = plain_record(&metric(256), &[("a.b", "a\nb")]);
+        assert_eq!(
+            decode(&payload).unwrap()[0].series.metric.as_str(),
+            metric(256)
+        );
     }
 
     #[test]
@@ -593,18 +697,37 @@ mod tests {
 
     #[test]
     fn the_largest_valid_series_fits_in_one_frame() {
-        let labels = LabelSet::new((0..MAX_LABELS).map(|index| {
-            (
-                format!("l{index:0width$}", width = MAX_LABEL_NAME_BYTES - 1),
-                "v".repeat(MAX_LABEL_VALUE_BYTES),
-            )
-        }))
-        .unwrap();
-        let metric = MetricName::new("m".repeat(MAX_METRIC_NAME_BYTES)).unwrap();
-        let series = SeriesKey::new(metric, labels);
-        let payload = encode_point(&series, &Point::new(1, 1.0)).unwrap();
-        assert!(payload.len() <= MAX_PAYLOAD_BYTES as usize);
-        assert_eq!(decode(&payload).unwrap()[0].series, series);
+        // The largest by the earlier limits: 32 labels, names of 64 bytes, values and the metric of 255.
+        let earlier = SeriesKey::new(
+            MetricName::new("m".repeat(255)).unwrap(),
+            LabelSet::new((0..32).map(|index| (format!("l{index:063}"), "v".repeat(255)))).unwrap(),
+        );
+        // The largest that a client may write now: 12,288 bytes with 256 labels, and 12,288 bytes in one label.
+        let names: Vec<_> = (0..MAX_LABELS).map(|n| format!("{n:03}")).collect();
+        let (short, long) = ("v".repeat(42), "v".repeat(297));
+        let mut labels: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), short.as_str()))
+            .collect();
+        labels[0].1 = &long;
+        let many = SeriesKey::new(
+            MetricName::new("m").unwrap(),
+            LabelSet::new(labels).unwrap(),
+        );
+        let one = SeriesKey::new(
+            MetricName::new("m").unwrap(),
+            LabelSet::new([("l", "v".repeat(MAX_WRITTEN_SERIES_BYTES - 4))]).unwrap(),
+        );
+        for series in [&many, &one] {
+            assert_eq!(series.stored_bytes(), MAX_WRITTEN_SERIES_BYTES);
+            series.check_written().unwrap();
+        }
+        assert_eq!(many.labels.len(), 256);
+        for series in [earlier, many, one] {
+            let payload = encode_point(&series, &Point::new(1, 1.0)).unwrap();
+            assert!(payload.len() <= MAX_PAYLOAD_BYTES as usize);
+            assert_eq!(decode(&payload).unwrap()[0].series, series);
+        }
     }
 
     #[test]

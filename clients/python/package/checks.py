@@ -84,6 +84,10 @@ def accepts_names():
     names = [f"{run}.names{{}}", f'{run}.names{{ b = "1" ,\ta="2"}}']
     for characters in itertools.product('a "\\{},=é\u2028', repeat=3):
         names.append(series_name(f"{run}.names", value="".join(characters)))
+    # The longest series that a client may write, and names of labels with any text.
+    longest = 12_288 - len(f"{run}.names") - len("value") - 2
+    names.append(series_name(f"{run}.names", value="x" * longest))
+    names.append(series_name(f"{run}.names", **{"http route": "a\nb", "service.name": "\x1b", "a,b": "1"}))
     with nova.writer() as writer:
         for name in names:
             writer.write(name, start, 1)

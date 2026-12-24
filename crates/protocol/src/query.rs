@@ -65,7 +65,7 @@ fn parse_words(
         None => number(word, Number::Timestamp),
     };
     Ok(QueryCommand {
-        selector: selector.parse()?,
+        selector: Selector::from_client(selector)?,
         start: time(start)?,
         end: time(end)?,
         operation: parse_operation(operation, now.is_some())?,
@@ -111,9 +111,10 @@ fn parse_operation(words: &[&str], has_units: bool) -> Result<Operation, ParseEr
     let group_by = match rest {
         [] => None,
         [keyword] if keyword.eq_ignore_ascii_case("COMBINED") => Some(Vec::new()),
-        [keyword, labels] if keyword.eq_ignore_ascii_case("BY") => {
-            Some(labels.split(',').map(str::to_owned).collect())
-        }
+        [keyword, labels] if keyword.eq_ignore_ascii_case("BY") => Some(
+            nova_types::parse_label_names(labels)
+                .ok_or(ParseError::InvalidLabels(InvalidSeries::Syntax))?,
+        ),
         _ => return Err(ParseError::InvalidOperation),
     };
     Ok(Operation::Aggregate(Aggregation {
@@ -286,7 +287,7 @@ fn next<'a, T: FromStr>(words: &mut impl Iterator<Item = &'a str>) -> Result<T, 
 #[cfg(test)]
 mod tests {
     use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
-    use nova_types::Point;
+    use nova_types::{InvalidSeries, Point};
 
     use super::{
         MAX_INCOMPLETE, MalformedResult, QueryAnswer, parse_query, parse_result, write_result,
@@ -336,6 +337,13 @@ mod tests {
         let query = parse_query("cpu -1h now avg every 1m30s by host", now).unwrap();
         let same = parse("QUERY cpu 1699996400000 1700000000000 AVG EVERY 90000 BY host").unwrap();
         assert_eq!(same, Command::Query(query));
+        // Names that aren't plain are in quotes, also with spaces in them.
+        let query = parse_query(r#"cpu -1h now max by host,"http route",service.name"#, now);
+        let Operation::Aggregate(aggregation) = query.unwrap().operation else {
+            panic!("not an aggregation");
+        };
+        let names = ["host", "http route", "service.name"].map(str::to_owned);
+        assert_eq!(aggregation.group_by, Some(names.to_vec()));
         // What a command understands means the same here.
         let query = parse_query(" cpu  -5 10 LAST 2 ", now).unwrap();
         assert_eq!(
@@ -376,13 +384,14 @@ mod tests {
             // The query itself refuses these, with codes that say why.
             ("LAST 0", Operation::Last(0)),
             ("SUM EVERY -1", aggregation(Function::Sum, Some(-1), None)),
-            (
-                "SUM BY a,",
-                aggregation(Function::Sum, None, Some(&["a", ""])),
-            ),
         ] {
             assert_eq!(operation(text), Ok(expected), "{text}");
         }
+        // An empty name of a label.
+        assert_eq!(
+            operation("SUM BY a,"),
+            Err(ParseError::InvalidLabels(InvalidSeries::Syntax))
+        );
     }
 
     #[test]

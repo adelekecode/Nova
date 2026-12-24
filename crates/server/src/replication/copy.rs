@@ -489,6 +489,70 @@ impl Hub {
     }
 }
 
+/// A copy that the disk has no room for: it would need `needed` bytes, with what `min_free_disk_bytes` keeps free, and
+/// has `free`. Nothing of it was written.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NoRoom {
+    pub needed: u64,
+    pub free: u64,
+    /// When the replica asks for a copy again, as a Unix time in milliseconds, unless the disk has room before.
+    pub next_try_ms: Option<i64>,
+}
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "DISK_FULL the copy from the primary needs {} bytes with what min_free_disk_bytes keeps free, and the disk \
+             has {} bytes free. The data and the copy are on the disk at once until the copy is in place",
+            self.needed, self.free
+        )
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+impl Hub {
+    /// Returns how many bytes the disk of the data directory has free for Nova.
+    pub(super) fn free_bytes(&self) -> io::Result<u64> {
+        #[cfg(test)]
+        if let Some(free) = *self
+            .free_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return Ok(free);
+        }
+        let disk = rustix::fs::statvfs(self.directory()).map_err(io::Error::from)?;
+        Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+    }
+
+    /// Returns how many bytes the disk keeps free for deleting and moving data: `min_free_disk_bytes`.
+    fn min_free_bytes(&self) -> u64 {
+        self.engine
+            .status()
+            .disk
+            .map_or(0, |disk| disk.minimum.bytes)
+    }
+
+    /// Fails with [`NoRoom`] unless the disk has room for a copy of `bytes`.
+    fn check_room(&self, bytes: u64) -> anyhow::Result<()> {
+        let needed = bytes.saturating_add(self.min_free_bytes());
+        let free = self
+            .free_bytes()
+            .context("failed to find out how much room the disk has")?;
+        if free < needed {
+            return Err(NoRoom {
+                needed,
+                free,
+                next_try_ms: None,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 /// Returns a path of a copy as one in the data directory, if it stays in there.
 fn relative_path(path: &str) -> anyhow::Result<PathBuf> {
     let relative = PathBuf::from(path);
@@ -514,6 +578,9 @@ fn write_copy(
     let partial = directory.join(PARTIAL_NAME);
     remove_all(&partial)?;
     remove_all(&directory.join(INCOMING_NAME))?;
+    // Once what an earlier copy left is gone, the copy beside the data must fit, before anything is written.
+    hub.check_room(files.iter().map(|file| file.len).sum())?;
+    hub.note_following(|following| following.room = None);
     let root = partial.join(FILES_NAME);
     fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;
     let mut open: Option<(u32, File, u64)> = None;

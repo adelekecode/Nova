@@ -10,7 +10,10 @@ use std::{
 
 use axum::http::StatusCode;
 use nova_protocol::{Command, RetentionCommand};
-use nova_types::{LabelSet, MetricName, Point, SeriesKey};
+use nova_types::{
+    LabelSet, MetricName, Point, SeriesKey, escape, is_valid_label_name, label_name,
+    write_label_names,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -595,8 +598,9 @@ impl Question {
                 return Err(ApiError::invalid("A condition is =, !=, =~, or !~."));
             }
             check_label(&condition.label)?;
-            let value = condition.value.replace('\\', "\\\\").replace('"', "\\\"");
-            conditions.push(format!("{}{}\"{value}\"", condition.label, condition.is));
+            // Quotes keep any other text in its place, so that it can't become a part of the command.
+            let (label, value) = (label_name(&condition.label), escape(&condition.value));
+            conditions.push(format!("{label}{}\"{value}\"", condition.is));
         }
         let selector = match &conditions[..] {
             [] => self.metric.clone(),
@@ -641,19 +645,20 @@ impl Question {
             Some([]) => command.push_str(" COMBINED"),
             Some(labels) => {
                 labels.iter().try_for_each(|label| check_label(label))?;
-                command = format!("{command} BY {}", labels.join(","));
+                let labels = write_label_names(labels.iter().map(String::as_str));
+                command = format!("{command} BY {labels}");
             }
         }
         Ok(command)
     }
 }
 
-/// Labels become part of a command, so they can't contain anything else.
-pub fn check_label(name: &str) -> ApiResult<()> {
-    if nova_types::is_valid_label_name(name) {
+/// Any other text can name a label.
+fn check_label(name: &str) -> ApiResult<()> {
+    if is_valid_label_name(name) {
         Ok(())
     } else {
-        Err(ApiError::invalid("The name of a label isn't valid."))
+        Err(ApiError::invalid("The name of a label can't be empty."))
     }
 }
 
@@ -916,6 +921,16 @@ mod tests {
             .unwrap(),
             r#"QUERY cpu{host="a\" b\\"} 1 2 AVG EVERY 60000 BY host,zone"#
         );
+        // Any text can name a label, and none of it becomes another part of the command.
+        assert_eq!(
+            command(
+                r#"{"metric":"cpu","where":[{"label":"http route","is":"!=","value":"a\nb"},
+                    {"label":"x=\"1\"} 5 6","value":"c"}],"from":1,"to":2,"show":"sum",
+                    "by":["http route","a,b","k8s.pod"]}"#
+            )
+            .unwrap(),
+            r#"QUERY cpu{"http route"!="a\nb","x=\"1\"} 5 6"="c"} 1 2 SUM BY "http route","a,b",k8s.pod"#
+        );
         assert_eq!(
             command(r#"{"metric":"cpu","from":1,"to":2,"show":"max","by":[]}"#).unwrap(),
             "QUERY cpu 1 2 MAX COMBINED"
@@ -931,9 +946,9 @@ mod tests {
         );
         for json in [
             r#"{"metric":"cpu 1 2"}"#,
-            r#"{"metric":"cpu","where":[{"label":"a b","value":"c"}]}"#,
+            r#"{"metric":"cpu","where":[{"label":"","value":"c"}]}"#,
             r#"{"metric":"cpu","where":[{"label":"a","is":"=\"","value":"c"}]}"#,
-            r#"{"metric":"cpu","show":"avg","by":["a b"]}"#,
+            r#"{"metric":"cpu","show":"avg","by":[""]}"#,
             r#"{"metric":"cpu","show":"avg","every":"0s"}"#,
             r#"{"metric":"cpu","from":"yesterday"}"#,
         ] {

@@ -39,6 +39,10 @@ pub struct ServerSettings {
     /// log and writer, and divide the clients among them.
     #[arg(long, default_value_t = 1, value_parser = value_parser!(u32).range(1..=64))]
     pub shards: u32,
+    /// Memory for series and points in the temporary server, in MiB, instead of the engine's default. A small limit
+    /// shows what happens once new series fill it.
+    #[arg(long, value_parser = value_parser!(u64).range(1..))]
+    pub max_memory_mib: Option<u64>,
 }
 
 /// A server with an empty database, which is deleted afterwards.
@@ -115,6 +119,13 @@ impl ServerProcess {
             .args(["--durability", settings.durability.name()])
             .args(["--max-unsynced-ms", &settings.max_unsynced_ms.to_string()])
             .args(["--shards", &settings.shards.to_string()])
+            .args(
+                settings
+                    .max_memory_mib
+                    .map(|mib| ["--max-memory-mib".to_owned(), mib.to_string()])
+                    .into_iter()
+                    .flatten(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -155,11 +166,14 @@ impl Drop for ServerProcess {
 /// They stop when the standard input closes. That also happens if the process that started them dies,
 /// so a benchmark never leaves a server behind.
 pub async fn serve(data_directory: &Path, settings: ServerSettings) -> anyhow::Result<()> {
-    let options = EngineOptions {
+    let mut options = EngineOptions {
         durability: settings.durability,
         max_unsynced: Duration::from_millis(settings.max_unsynced_ms),
         ..EngineOptions::default()
     };
+    if let Some(mib) = settings.max_memory_mib {
+        options.limits.memory.total_bytes = usize::try_from(mib * 1024 * 1024)?;
+    }
     let (shutdown, shutdown_requested) = watch::channel(false);
     let mut addresses = Vec::new();
     let mut shards = JoinSet::new();

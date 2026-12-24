@@ -71,7 +71,7 @@ enum Command {
 struct LoadArguments {
     /// Benchmark a running server instead of a temporary one. This writes generated metrics to its
     /// database. If it has a password, set `NOVA_PASSWORD_FILE` or `NOVA_PASSWORD`.
-    #[arg(long, conflicts_with_all = ["durability", "max_unsynced_ms", "shards"])]
+    #[arg(long, conflicts_with_all = ["durability", "max_unsynced_ms", "shards", "max_memory_mib"])]
     address: Option<SocketAddr>,
     /// Encrypt the connections to `--address`, and trust a server with a certificate in this PEM file.
     #[arg(long, value_name = "FILE", requires = "address")]
@@ -88,6 +88,10 @@ struct LoadArguments {
     /// Numbers of concurrent clients to test.
     #[arg(long, value_delimiter = ',', default_value = "1,4,16")]
     clients: Vec<usize>,
+    /// Numbers of clients to test that create new series as fast as they can while the others write to theirs, to
+    /// show what a client that floods the server with series takes from the others. Each request has 50.
+    #[arg(long, value_delimiter = ',', default_value = "0")]
+    flooders: Vec<usize>,
     /// Numbers of points per request to test. One uses `WRITE`, more use `BATCH`. Defaults to
     /// 1,10,37, or to 1,10,20 for datasets with longer metric names.
     #[arg(long, value_delimiter = ',')]
@@ -237,10 +241,11 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
 
     let mut report: Option<Report> = None;
     for &batch_size in &arguments.batch_sizes {
-        for &clients in &arguments.clients {
+        for (&clients, &flooders) in pairs(&arguments.clients, &arguments.flooders) {
             let scenario = Scenario {
                 clients,
                 batch_size,
+                flooders,
                 warmup: Duration::from_secs(arguments.warmup_seconds),
                 duration: Duration::from_secs(arguments.seconds),
                 workload: arguments.workload(),
@@ -280,6 +285,17 @@ async fn measure(mut arguments: LoadArguments) -> anyhow::Result<()> {
             .with_context(|| format!("failed to write {}", path.display()))?;
     }
     Ok(())
+}
+
+/// Every combination of the two lists, with the second one changing fastest, so that runs with and without flooding
+/// are next to each other.
+fn pairs<'a>(
+    first: &'a [usize],
+    second: &'a [usize],
+) -> impl Iterator<Item = (&'a usize, &'a usize)> {
+    first
+        .iter()
+        .flat_map(move |a| second.iter().map(move |b| (a, b)))
 }
 
 /// Runs a scenario on a server of its own, then restarts it to measure recovery. Every acknowledged

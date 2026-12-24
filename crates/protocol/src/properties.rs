@@ -4,8 +4,8 @@ use std::num::NonZeroUsize;
 
 use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
 use nova_types::{
-    LabelMatcher, LabelSet, Listed, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, NameKind, Point,
-    Retention, Selector, SeriesKey, quote,
+    LabelMatcher, LabelSet, Listed, MatchKind, MetricName, NameKind, Point, Retention, Selector,
+    SeriesKey, quote,
 };
 use proptest::{
     collection::{btree_map, vec},
@@ -28,7 +28,8 @@ fn metric() -> impl Strategy<Value = MetricName> {
         .chain('0'..='9')
         .chain("_-.:".chars())
         .collect::<Vec<_>>();
-    vec(select(characters), 1..=MAX_METRIC_NAME_BYTES)
+    // Up to the length that metrics had before RFC 0016, which keeps cases fast. Longer ones have tests of their own.
+    vec(select(characters), 1..=255)
         .prop_map(|name| MetricName::new(name.into_iter().collect::<String>()).unwrap())
 }
 
@@ -453,7 +454,10 @@ fn query_words(query: &QueryCommand) -> Vec<String> {
             match aggregation.group_by.as_deref() {
                 None => {}
                 Some([]) => words.push("COMBINED".to_owned()),
-                Some(names) => words.extend(["BY".to_owned(), names.join(",")]),
+                Some(names) => words.extend([
+                    "BY".to_owned(),
+                    nova_types::write_label_names(names.iter().map(String::as_str)),
+                ]),
             }
         }
     }

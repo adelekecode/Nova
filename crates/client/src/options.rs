@@ -59,7 +59,7 @@ impl Options {
             #[cfg(feature = "tls")]
             encryption: None,
             max_connections: 8,
-            max_request_bytes: 8 * 1024,
+            max_request_bytes: 96 * 1024,
             connect_timeout: Duration::from_secs(5),
             pool_timeout: Duration::from_secs(5),
             answer_timeout: Duration::from_secs(60),
@@ -110,10 +110,11 @@ impl Options {
         self
     }
 
-    /// The longest request that the server accepts, 8192 bytes by default.
+    /// The longest request that the server accepts, 96 KiB by default.
     ///
-    /// This must not be more than the server's `max_request_bytes`. With a larger limit in both places,
-    /// more points fit in one batch, up to the 16 KiB that a batch can take in the server's log.
+    /// This must not be more than the server's `max_request_bytes`, which is 256 KiB by default. A batch takes at
+    /// most 16 KiB in the server's log, which is at most 96 KiB as text, also if every character of its names is an
+    /// escape. So a larger limit puts no more points into a batch.
     #[must_use]
     pub const fn max_request_bytes(mut self, bytes: usize) -> Self {
         self.max_request_bytes = bytes;

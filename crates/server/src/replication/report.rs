@@ -48,6 +48,12 @@ pub struct Report {
     pub primary: Option<PrimaryReport>,
     /// Automatic failover, if it is on.
     pub failover: Option<FailoverReport>,
+    /// Why this server, which the voters replaced, doesn't follow the primary that they chose yet.
+    pub rejoin_failing: Option<super::rejoin::Failing>,
+    /// The files in `replaced` with changes that only this server had, and the files whose changes are part of its
+    /// data again: how many, and their bytes.
+    pub set_aside: (u64, u64),
+    pub restored: (u64, u64),
 }
 
 /// A replica, as its primary sees it.
@@ -77,6 +83,8 @@ pub struct PrimaryReport {
     pub clock_off_ms: Option<i64>,
     /// How this server's clock or default limit differs from the primary's, if it does by too much.
     pub unfit: Option<String>,
+    /// Set while a copy from the primary waits for room on the disk.
+    pub room: Option<super::copy::NoRoom>,
 }
 
 /// Returns the section `# Replication` of `INFO`, with the fields of Redis that clients such as Lettuce read to find
@@ -217,8 +225,10 @@ impl Hub {
                 heard_ms_ago,
                 clock_off_ms: comparison.map(|comparison| comparison.clock_off_ms),
                 unfit,
+                room: following.room.clone(),
             }
         });
+        let (set_aside, restored) = self.replaced_files();
         Report {
             role,
             position,
@@ -227,7 +237,33 @@ impl Hub {
             replicas: replicas.collect(),
             primary,
             failover: self.voting.as_ref().map(super::failover::Voting::report),
+            rejoin_failing: self.rejoin_failing(),
+            set_aside,
+            restored,
         }
+    }
+
+    /// Counts the files in `replaced`, and their bytes: those with changes that only this server had, and those whose
+    /// changes are part of its data again.
+    fn replaced_files(&self) -> ((u64, u64), (u64, u64)) {
+        let mut set_aside = (0, 0);
+        let mut restored = (0, 0);
+        let Ok(entries) =
+            std::fs::read_dir(self.directory().join(super::aside::REPLACED_DIRECTORY))
+        else {
+            return (set_aside, restored);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let counted = match path.extension().and_then(|extension| extension.to_str()) {
+                Some("changes") => &mut set_aside,
+                Some(super::rejoin::RESTORED_EXTENSION) => &mut restored,
+                _ => continue,
+            };
+            counted.0 += 1;
+            counted.1 += entry.metadata().map_or(0, |metadata| metadata.len());
+        }
+        (set_aside, restored)
     }
 
     /// Fails while a replica shouldn't get reads from a load balancer: until it has the data of its primary, and, with
@@ -326,17 +362,22 @@ impl Report {
             if let Some(failure) = &primary.failure {
                 line("primary_failure", failure.clone());
             }
+            if let Some(room) = &primary.room {
+                let next = room
+                    .next_try_ms
+                    .map(|next| format!(", or at {}", nova_engine::UtcTime::from_millis(next)))
+                    .unwrap_or_default();
+                line(
+                    "copy_waits_for_room",
+                    format!(
+                        "{} bytes needed, {} free. It asks for the copy again once the disk has room{next}",
+                        room.needed, room.free
+                    ),
+                );
+            }
             line("copies", self.copies.to_string());
         }
-        for replica in &self.replicas {
-            line(
-                &format!("replica {}", replica.name),
-                format!(
-                    "confirmed {}, {} changes and {} ms behind",
-                    replica.confirmed, replica.behind_changes, replica.behind_ms
-                ),
-            );
-        }
+        self.describe_rejoin(&mut line);
         if let Some(failover) = &self.failover {
             line("failover", failover.mode.to_string());
             line("failover_term", failover.term.to_string());
@@ -366,6 +407,53 @@ impl Report {
             }
         }
         lines
+    }
+
+    /// Describes why a replaced server doesn't follow the new primary yet, and the files in `replaced`.
+    fn describe_rejoin(&self, line: &mut impl FnMut(&str, String)) {
+        if let Some(failing) = &self.rejoin_failing {
+            let next = failing.next_try_ms.map_or_else(
+                || ". Only a person can go on".to_owned(),
+                |next| {
+                    format!(
+                        ". It tries again at {}",
+                        nova_engine::UtcTime::from_millis(next)
+                    )
+                },
+            );
+            line(
+                "rejoin_failing",
+                format!("{} {}{next}", failing.code, failing.text),
+            );
+        }
+        if self.set_aside.0 > 0 {
+            line(
+                "replaced_changes",
+                format!(
+                    "{} files, {} bytes: changes that only this server had. nova-server changes lists them, and only a \
+                     person deletes them",
+                    self.set_aside.0, self.set_aside.1
+                ),
+            );
+        }
+        if self.restored.0 > 0 {
+            line(
+                "replaced_restored",
+                format!(
+                    "{} files, {} bytes: changes that are part of this server's data again, so nobody needs to send them",
+                    self.restored.0, self.restored.1
+                ),
+            );
+        }
+        for replica in &self.replicas {
+            line(
+                &format!("replica {}", replica.name),
+                format!(
+                    "confirmed {}, {} changes and {} ms behind",
+                    replica.confirmed, replica.behind_changes, replica.behind_ms
+                ),
+            );
+        }
     }
 
     /// Writes the metrics of replication.
@@ -489,6 +577,7 @@ mod tests {
             heard_ms_ago,
             clock_off_ms: None,
             unfit: None,
+            room: None,
         }
     }
 

@@ -9,10 +9,19 @@ use std::{
 
 use nova_wal::sync;
 
-use crate::StorageError;
+use crate::{
+    StorageError,
+    watch::{Watched, on_disk},
+};
 
 /// Suffix of files that were never completed. Nothing reads them.
 pub const TEMPORARY_SUFFIX: &str = ".tmp";
+
+/// After how many bytes a file is synchronized while it is written.
+///
+/// Otherwise the system can keep a gigabyte in memory until the end. Synchronizing the log then has to wait until a slow
+/// disk has written all of that, and writes wait for the log.
+const PART_BYTES: usize = 4 << 20;
 
 /// A file that appears under its final name only once it is complete and durable.
 ///
@@ -22,18 +31,22 @@ pub const TEMPORARY_SUFFIX: &str = ".tmp";
 pub struct UnpublishedFile {
     path: PathBuf,
     temporary: PathBuf,
-    output: BufWriter<File>,
+    output: BufWriter<Watched<File>>,
+    /// Bytes written since the file was last synchronized.
+    unsynced: usize,
     renamed: bool,
 }
 
 impl UnpublishedFile {
     pub fn create(path: PathBuf) -> Result<Self, StorageError> {
         let temporary = with_suffix(&path, TEMPORARY_SUFFIX);
-        let file = File::create(&temporary).map_err(|error| StorageError::io(&temporary, error))?;
+        let file = on_disk(|| File::create(&temporary))
+            .map_err(|error| StorageError::io(&temporary, error))?;
         Ok(Self {
             path,
             temporary,
-            output: BufWriter::new(file),
+            output: BufWriter::new(Watched(file)),
+            unsynced: 0,
             renamed: false,
         })
     }
@@ -43,10 +56,27 @@ impl UnpublishedFile {
         &self.path
     }
 
+    /// Adds bytes, and synchronizes each part of a large file once it is complete.
+    ///
+    /// If this fails, the file can only be dropped. A later synchronization could succeed although bytes are missing.
+    /// Each step on the disk is an operation of its own, so a large file on a slow disk doesn't look like a disk that
+    /// hangs.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
-        self.output
-            .write_all(bytes)
+        self.write_parts(bytes)
             .map_err(|error| StorageError::io(&self.temporary, error))
+    }
+
+    fn write_parts(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while self.unsynced + bytes.len() >= PART_BYTES {
+            let (part, rest) = bytes.split_at(PART_BYTES - self.unsynced);
+            self.output.write_all(part)?;
+            self.output.flush()?;
+            on_disk(|| sync::file(&self.output.get_ref().0))?;
+            self.unsynced = 0;
+            bytes = rest;
+        }
+        self.unsynced += bytes.len();
+        self.output.write_all(bytes)
     }
 
     /// Replaces the first bytes, which must have been written already. Nothing can be written after this.
@@ -69,10 +99,10 @@ impl UnpublishedFile {
     pub fn publish_noting(mut self, may_be_in_place: &mut bool) -> Result<(), StorageError> {
         self.output
             .flush()
-            .and_then(|()| sync::file(self.output.get_ref()))
+            .and_then(|()| on_disk(|| sync::file(&self.output.get_ref().0)))
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         *may_be_in_place = true;
-        fs::rename(&self.temporary, &self.path)
+        on_disk(|| fs::rename(&self.temporary, &self.path))
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         self.renamed = true;
         sync_parent(&self.path)
@@ -83,7 +113,7 @@ impl Drop for UnpublishedFile {
     fn drop(&mut self) {
         if !self.renamed {
             // A leftover is harmless, so there is nothing to report.
-            let _ = fs::remove_file(&self.temporary);
+            let _ = on_disk(|| fs::remove_file(&self.temporary));
         }
     }
 }
@@ -126,7 +156,7 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
 
 /// Makes new names in a file's directory durable.
 pub fn sync_parent(path: &Path) -> Result<(), StorageError> {
-    sync::parent(path).map_err(|error| StorageError::io(path, error))
+    on_disk(|| sync::parent(path)).map_err(|error| StorageError::io(path, error))
 }
 
 /// How much space a disk has.
@@ -171,12 +201,13 @@ pub fn disk_space(_: &Path) -> io::Result<DiskSpace> {
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset)
+    on_disk(|| std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset))
 }
 
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
 #[cfg(windows)]
 pub fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    let _operation = crate::watch::operation();
     while !buffer.is_empty() {
         match std::os::windows::fs::FileExt::seek_read(file, buffer, offset) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -198,6 +229,156 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{copy, disk_space, keep_original};
+
+    #[cfg(unix)]
+    mod parts {
+        use std::{
+            fs, io,
+            os::unix::fs::MetadataExt,
+            path::Path,
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicUsize, Ordering::SeqCst},
+            },
+            thread,
+        };
+
+        use nova_wal::sync::watch::{Synced, Watch, watch};
+        use tempfile::tempdir;
+
+        use crate::{
+            files::{PART_BYTES, UnpublishedFile},
+            watch::{OperationWatch, watch_thread},
+        };
+
+        /// Notes how long a file is whenever it is synchronized, and lets the one with number `failing` fail.
+        fn sizes(path: &Path, failing: usize) -> (Arc<Mutex<Vec<usize>>>, Watch) {
+            let number = fs::metadata(path).unwrap().ino();
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let noted = Arc::clone(&sizes);
+            let watch = watch(move |synced| {
+                let Synced::File(file) = synced else {
+                    return None;
+                };
+                let file = file.metadata().unwrap();
+                if file.ino() != number {
+                    return None;
+                }
+                let mut noted = noted.lock().unwrap();
+                noted.push(usize::try_from(file.len()).unwrap());
+                Some(if noted.len() == failing {
+                    Err(io::Error::other("the disk failed"))
+                } else {
+                    Ok(())
+                })
+            });
+            (sizes, watch)
+        }
+
+        #[test]
+        fn a_large_file_is_synchronized_in_parts() {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("1.seg");
+            let bytes: Vec<u8> = (0..=250).cycle().take(PART_BYTES * 3 + 5).collect();
+            let mut file = UnpublishedFile::create(path.clone()).unwrap();
+            let (sizes, _watch) = sizes(&file.temporary, usize::MAX);
+            // Many small writes, one that ends exactly with a part, and one with more than a part in it.
+            let (small, rest) = bytes.split_at(PART_BYTES - 1000);
+            for bytes in small.chunks(999) {
+                file.write(bytes).unwrap();
+            }
+            assert!(sizes.lock().unwrap().is_empty());
+            let (end, rest) = rest.split_at(1000);
+            file.write(end).unwrap();
+            assert_eq!(*sizes.lock().unwrap(), [PART_BYTES]);
+            file.write(rest).unwrap();
+            file.write_start(&bytes[..64]).unwrap();
+            file.publish().unwrap();
+            let parts = [1, 2, 3].map(|parts| parts * PART_BYTES);
+            assert_eq!(sizes.lock().unwrap()[..3], parts);
+            assert_eq!(sizes.lock().unwrap()[3..], [bytes.len()]);
+            assert!(fs::read(&path).unwrap() == bytes);
+        }
+
+        #[test]
+        fn a_small_file_is_synchronized_once() {
+            let directory = tempdir().unwrap();
+            let mut file = UnpublishedFile::create(directory.path().join("1.seg")).unwrap();
+            let (sizes, _watch) = sizes(&file.temporary, usize::MAX);
+            file.write(&vec![1; PART_BYTES - 1]).unwrap();
+            file.publish().unwrap();
+            assert_eq!(*sizes.lock().unwrap(), [PART_BYTES - 1]);
+        }
+
+        /// Counts the operations that began and those that ended.
+        #[derive(Default)]
+        struct Operations {
+            begun: AtomicUsize,
+            ended: AtomicUsize,
+        }
+
+        impl OperationWatch for Operations {
+            fn begin(&self) {
+                self.begun.fetch_add(1, SeqCst);
+            }
+
+            fn end(&self) {
+                self.ended.fetch_add(1, SeqCst);
+            }
+        }
+
+        /// Otherwise, a large file on a slow disk would look like a disk that hangs.
+        #[test]
+        fn the_parts_of_a_large_write_are_not_one_long_operation() {
+            const PARTS: usize = 6;
+            let operations = Arc::new(Operations::default());
+            let counted = Arc::clone(&operations);
+            // Only this thread is watched, and for as long as it runs.
+            let writing = thread::spawn(move || {
+                let directory = tempdir().unwrap();
+                let mut file = UnpublishedFile::create(directory.path().join("1.seg")).unwrap();
+                let number = fs::metadata(&file.temporary).unwrap().ino();
+                // How many operations had begun and ended when each part was synchronized.
+                let synced = Arc::new(Mutex::new(Vec::new()));
+                let noted = Arc::clone(&synced);
+                let now = Arc::clone(&counted);
+                let _watch = watch(move |synced| {
+                    if let Synced::File(file) = synced
+                        && file.metadata().unwrap().ino() == number
+                    {
+                        let counts = (now.begun.load(SeqCst), now.ended.load(SeqCst));
+                        noted.lock().unwrap().push(counts);
+                        return Some(Ok(()));
+                    }
+                    None
+                });
+                watch_thread(counted);
+                file.write(&vec![1; PARTS * PART_BYTES]).unwrap();
+                synced.lock().unwrap().clone()
+            });
+            let synced = writing.join().unwrap();
+            assert_eq!(synced.len(), PARTS);
+            for (begun, ended) in &synced {
+                assert_eq!(*begun, ended + 1, "a part is synchronized in an operation");
+            }
+            for pair in synced.windows(2) {
+                // The synchronization of the part before, and at least one write of this part.
+                assert!(pair[1].1 >= pair[0].1 + 2, "parts share one: {synced:?}");
+            }
+            assert_eq!(operations.begun.load(SeqCst), operations.ended.load(SeqCst));
+        }
+
+        #[test]
+        fn a_part_that_cannot_be_synchronized_fails_the_write() {
+            let directory = tempdir().unwrap();
+            let mut file = UnpublishedFile::create(directory.path().join("1.seg")).unwrap();
+            let (_, _watch) = sizes(&file.temporary, 2);
+            file.write(&vec![1; PART_BYTES]).unwrap();
+            assert!(file.write(&vec![1; PART_BYTES]).is_err());
+            drop(file);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+        }
+    }
 
     #[cfg(unix)]
     #[test]

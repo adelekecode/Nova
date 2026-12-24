@@ -33,13 +33,13 @@ pub(crate) fn parse(arguments: &str) -> Result<RetentionCommand, ParseError> {
     if name.eq_ignore_ascii_case("SET") {
         let [selector, retention] = words(arguments, forms::RETENTION_SET)?;
         Ok(RetentionCommand::Set {
-            selector: selector.parse()?,
+            selector: Selector::from_client(selector)?,
             retention: retention.parse().map_err(ParseError::InvalidRetention)?,
         })
     } else if name.eq_ignore_ascii_case("REMOVE") {
         let [selector] = words(arguments, forms::RETENTION_REMOVE)?;
         Ok(RetentionCommand::Remove {
-            selector: selector.parse()?,
+            selector: Selector::from_client(selector)?,
         })
     } else {
         Err(ParseError::UnknownCommand(Some(forms::RETENTION)))

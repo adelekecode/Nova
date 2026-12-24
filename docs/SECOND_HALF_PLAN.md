@@ -15,8 +15,8 @@ keeps its number when the order changes.
 - **Most issues are done.** Since the last update, these were added: encryption and users with rights (N-18), rollups
   (N-22), complete backups (N-26), data from Prometheus (N-28), PromQL (N-29), segment format 2 (N-33), and replication
   with automatic failover (N-41 to N-45). [Section 2](#2-issues) says what is missing in each.
-- **What holds up the first release** is its version and date (decision 3), and longer names
-  ([RFC 0016](rfcs/0016-longer-names-and-labels.md)), which change the files.
+- **What holds up the first release** is its version and date (decision 3). Longer names
+  ([RFC 0016](rfcs/0016-longer-names-and-labels.md)), which change the files, are built.
 - **The owner has answered almost everything that held up work.** [Section 4](#4-decisions-for-the-owner) says what is
   still open, and [section 3](#3-what-comes-next) what comes next.
 
@@ -38,7 +38,7 @@ server, and count as open.
 | 3 Memory segments | 11 | 10 | 1 | | 1 | |
 | 4 Segment storage | 11 | 10 | 1 | | 1 | |
 | 5 Compression | 11 | 10 | 1 | 1 | 1 | |
-| 6 Labels and index | 10 | 9 | 1 | | 1 | |
+| 6 Labels and index | 11 | 10 | 1 | | 1 | |
 | 7 Queries | 13 | 11 | 2 | | 2 | |
 | 8 Retention and compaction | 10 | 8 | 2 | | 2 | |
 | 9 Protocols and integrations | 11 | 9 | 2 | | 2 | |
@@ -46,7 +46,7 @@ server, and count as open.
 | 11 Replication | 10 | 8 | 2 | | 2 | |
 | 12 Clustering and tiering | 10 | 1 | 9 | | 2 | 7 |
 | 13 Nova 1.0 | 9 | 0 | 9 | | 6 | 3 |
-| **Total** | **162** | **121** | **41** | **1** | **27** | **14** |
+| **Total** | **163** | **122** | **41** | **1** | **27** | **14** |
 
 ### What exists of the open items
 
@@ -58,9 +58,9 @@ work should be planned.
 | Item | What exists | What is missing |
 | --- | --- | --- |
 | Fuzz targets | For both protocols, PromQL, replication, and every file format of a database. They run each week | On 2026-12-21, the target `manifest` failed. It expects Nova to refuse a database whose segment is missing, and Nova opens it now and reports the segment |
-| Sanitizer and Miri | A weekly job for each | A complete run on GitHub. On 2026-12-21, one test with a limit of 2 seconds took 2.7 under the sanitizer, and one Miri job reached its limit of 90 minutes |
+| Sanitizer and Miri | A weekly job for each | A complete run on GitHub. On 2026-12-21, one test with a limit of 2 seconds took 2.7 under the sanitizer, and one Miri job reached its limit of 90 minutes. Both were changed on 2026-12-22, and three later tests whose limits depended on the machine's speed on 2026-12-24. Neither job has run since |
 | Label explosions | Limits on series, labels, and memory | A benchmark that shows the effect |
-| Background work | It has a thread of its own, checkpoints go before merges, and it waits for room on a full disk | A limit on how much it writes, if measurements on a slow disk show that it helps |
+| Background work | It has a thread of its own, checkpoints go before merges, it waits for room on a full disk, and it syncs large files in parts, so that writes don't wait for long on a slow one | Nothing that [the measurements](rfcs/0012-full-and-slow-disks.md#measuring-a-slow-disk) show |
 | Reading from replicas | Replicas answer queries, refuse writes, and show how far they are behind | Documentation of what a client can see after its own write, with a test for each statement |
 | Replication between versions | Servers agree on a version when they connect | A second version, and a test with both |
 | Grafana | Its Prometheus data source works with Nova | A ready dashboard |
@@ -103,7 +103,7 @@ an RFC and several pull requests.
 | [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow (**full disk done**) | 3 | Medium | N-14 |
 | [N-26](#n-26-back-up-and-restore) | Back up and restore (**complete backups done**) | 2 | Large | N-25 |
 | [N-27](#n-27-write-and-query-over-http) | Write and query over HTTP (**done**) | 1 | Medium | N-18, N-24 |
-| [N-28](#n-28-receive-data-from-prometheus) | Receive data from Prometheus (**done**, longer names missing) | 1 | Medium | N-27 |
+| [N-28](#n-28-receive-data-from-prometheus) | Receive data from Prometheus (**done**) | 1 | Medium | N-27 |
 | [N-29](#n-29-answer-promql-queries) | Answer PromQL queries (**done**) | 1 | Large | N-20, N-27 |
 | [N-30](#n-30-show-nova-in-grafana) | Show Nova in Grafana (**ready dashboard missing**) | 1 | Small | N-29 |
 | [N-31](#n-31-check-and-repair-segments) | Check and repair segments (**done**) | 1 | Medium | |
@@ -374,8 +374,8 @@ segments and logs tells which is which.
 ### N-20: See and limit what is stored
 
 **Built, except for the benchmark.** [RFC 0011](rfcs/0011-listing-names.md) describes the lists, with measurements for
-1,000,000 series. One address can create 100,000 series at once, and then 1,000 per second
-(`max_new_series_per_second`). Long names count more than once, and some memory is kept for points. **Missing** is the
+1,000,000 series. Nova doesn't limit how fast series are created, only how many there are (`max_series`) and the
+memory that they take, of which some is always kept for points. **Missing** is the
 benchmark that shows how writes to existing series go on meanwhile.
 
 **Goal:** A user can find out which metrics and labels exist and what uses memory, and one client can't fill the
@@ -486,8 +486,10 @@ rollups have to match it.
 ### N-25: Keep working when the disk is full or slow
 
 **A full disk is done.** [RFC 0012](rfcs/0012-full-and-slow-disks.md) describes it, and
-[OPERATIONS.md](OPERATIONS.md#disk-space) the limits. **Missing** is the last part, a slow disk: first a measurement of
-how long writes wait with and without merges, and a limit on merging only if that shows that it helps.
+[OPERATIONS.md](OPERATIONS.md#disk-space) the limits.
+
+**A slow disk was measured.** Merges made writes wait for up to 51 seconds at 20 MB/s. Since large files are synced in
+parts, it is some tenths of a second, so [a limit on merging](rfcs/0012-full-and-slow-disks.md#limiting-merges) isn't built.
 
 **Goal:** A disk that fills up leads to early warnings and refused writes, and background work doesn't slow down
 clients.
@@ -570,8 +572,8 @@ moves onto the same base or stays separate. **RFC**.
 
 ### N-28: Receive data from Prometheus
 
-**The design is accepted,** as [RFC 0017](rfcs/0017-receive-data-from-prometheus.md). It needs the longer names of
-[RFC 0016](rfcs/0016-longer-names-and-labels.md), which is accepted too.
+**The design is accepted,** as [RFC 0017](rfcs/0017-receive-data-from-prometheus.md). The longer names of
+[RFC 0016](rfcs/0016-longer-names-and-labels.md) that it needs are built.
 
 **Goal:** A Prometheus server can use Nova as its long-term storage.
 
@@ -672,8 +674,9 @@ must not change.
 **Partly done.** The coverage limits, the random tests, and the jobs exist. The first ten fuzz targets ran on GitHub
 and found nothing. **Missing:**
 
-- A complete weekly run on GitHub. The sanitizer stopped early, because two tests depend on how fast the machine is.
-  It reported no data race until then. Four fuzz targets were added after that run
+- A complete weekly run on GitHub. On 2026-12-21, the sanitizer ran every test and reported no data race, but one test
+  took longer than its limit. That test, the slow Miri job, and three newer tests whose limits depended on the
+  machine's speed have been changed since, and neither job has run again. Four fuzz targets were added after that run
 - A flame graph. The script needs the program `samply`, which wasn't installed on the test machine
 
 **Goal:** Every parser and file format is tested with random and damaged input, automatically.
@@ -877,6 +880,12 @@ CI.
 ready before, and take effect with 1.0.
 
 ### N-39: Cause failures on purpose
+
+**Begun:** A server's clock jumps forward and back in [`clock.rs`](../crates/server/tests/clock.rs), set with
+libfaketime for that process alone, and a proxy makes links between a client and a server or between a primary and its
+replica slow, stall, or break in the middle of a message in [`network.rs`](../crates/server/tests/network.rs). Both run
+in the weekly workflow, which hasn't run them yet. The Milestone 10 item is done once it has passed. Containers in
+`tests/faults` and an issue for a failed run are missing.
 
 **Goal:** Nova's behavior under failure is tested all the time, and not only described.
 
@@ -1136,7 +1145,6 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 
 | What | Issue | Lane |
 | --- | --- | --- |
-| Longer names and labels ([RFC 0016](rfcs/0016-longer-names-and-labels.md)), before the first release | N-28 | Engine |
 | The failures of the weekly run, listed in [section 1](#what-exists-of-the-open-items) | N-32 | Separate |
 | What a client sees on a replica, documented and tested | N-43 | Server |
 | The weekly failover test with a cut network | N-39, N-45 | Separate |
@@ -1163,7 +1171,7 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | ---: | --- | --- |
 | 1 | N-14, N-15 (done) | Stored retention rules, and what `TS.CREATE` stores |
 | 2 | N-19 (done) | Stored deletions, and which files must exist, in the manifest |
-| 3 | N-33, and longer names | Segments, version 2, and how long names can be |
+| 3 | N-33, and longer names (**done**) | Segments, version 2, and how long names can be |
 | 4 | N-26 | Nothing for complete backups. The time in log records comes with restoring to a moment |
 | 5 | N-22 | Stored rollup rules |
 | 6 | N-46 | The location of segments in the manifest |
@@ -1327,7 +1335,7 @@ N-31 and N-23 weren't required, but are done too.
 **Left out on purpose:** rollups, HTTP, Prometheus, Grafana, and replicas. Deleting was on this list too, and is done.
 The first people to try Nova should tell us which of these they miss. What they say can change the order after that.
 
-**Before the tag:** longer names and segment format 2, because they change files, everything in the [release
+**Before the tag:** longer names and segment format 2 (both built), because they change files, everything in the [release
 checklist](policies/releases.md#checklist), a complete weekly run on GitHub, and a sentence in the README that this is a
 preview.
 

@@ -282,6 +282,14 @@ tries again after one second, and after at most 10.
 around, the primary could send a kind of record that the replica doesn't know. So the replica says which ones it knows,
 and the primary refuses it at once if it may use others, and not days later when the first one comes.
 
+**Built:** the `JOIN` of a replica carries the newest kind of record that it can store. 1 is the batches that every
+build knows, and 2 adds those with [long names](0016-longer-names-and-labels.md#log). A primary refuses a replica that
+knows fewer kinds than it may write, before it decides anything else, also before a copy, with `REFUSED` and the code
+`REPLICA_TOO_OLD` (byte 4). The text names the primary's version, and says that replicas are upgraded before their
+primary. The replica keeps its data, answers reads, and tries again after a second and after at most 10, as after a
+lost connection, so it follows by itself once it is upgraded. An older build reads the code as its own
+`REPLICATION_VERSION`, with the same text.
+
 The promise, from the first release with replication on: a replica can follow a primary of the same or the previous
 minor version. With that, an upgrade needs no more than the seconds of a [planned
 promotion](#planned-the-primary-is-reachable).
@@ -582,6 +590,32 @@ If some of these changes aren't in its logs anymore, they can't be listed. Then 
 
 The same holds for a replica that had more than the one that was promoted.
 
+**With automatic failover on,** ([RFC 0026](0026-automatic-failover.md)), the old primary does this by itself once the
+voters name the new primary, also after a restart, and goes on with the primary that they name last. It needs no
+person, except for `CHANGES_LOST`, which it shows as `rejoin_failing` in `REPLICA` and `/status`. After a crash or a cut
+network with the fast durability, it almost always has changes of its own, so a full copy is usual:
+
+- **Room.** The copy goes beside the old data, which is deleted only once the copy is in place. Before anything is
+  written, the replica compares the bytes that the copy's header lists, and `min_free_disk_bytes`, with what the disk
+  has free. Without the room it writes nothing, shows `DISK_FULL` with both numbers in `REPLICA` and `/status`, and asks
+  again after a minute, doubling up to an hour, since each request makes the primary prepare a copy. It asks at once
+  when the disk has the room. Setting its own changes aside asks nothing of the primary, so after a full disk there it
+  tries again after a second, doubling up to a minute. Meanwhile `REPLICA OF` makes it follow another server at once.
+- **Crashes.** A file of changes is written to `.changes.new`, synchronized, and renamed; at a start, what ends in
+  `.new` is deleted. A set-aside that finds a complete file of the same term with the same changes uses it again, so a
+  crash leaves one file. `COPY_WANTED` names the files whose changes are still in the data: a replaced server keeps it at a
+  start, and deletes only what a copy left. Whenever a server goes on with its data, as the primary or as a replica
+  whose history fits, the files are marked `.restored` and `COPY_WANTED` goes; when a copy is in place, it goes with the
+  old data.
+- **Files.** Only a person deletes a file in `replaced/`. `/status` counts them and their bytes, as `replaced_changes`
+  and `replaced_restored`.
+- **When it doesn't happen:** with `failover = "observe"`, after `REPLICA PROMOTE ALONE` (`FAILOVER_OFF`), and when a
+  person sends `REPLICA OF`, `REPLICA PROMOTE` or `ALONE` meanwhile.
+
+Redis does the same with Sentinel, which sends an old master that is back `REPLICAOF` the new one, but the full sync
+then replaces its data, and what only it had is gone. Redis also writes the copy beside the data with
+`repl-diskless-load disabled`, its default, and fails and tries again when the disk has no room.
+
 ## Failure modes
 
 | What happens | Result |
@@ -703,7 +737,7 @@ These came up while Part 1 was built, and the code follows them:
 | A replica keeps its old data until the copy is in place | And a person can **go on with it**: `REPLICA PROMOTE FORCE`, through the voters, or `ALONE` promotes a replica that waits for a copy or receives one, with the data that it has, until the copy is renamed to `incoming`. Then the answer is `COPY_INCOMPLETE`, since the copy goes in place at once. Without a person, such a replica never stands. A lock keeps a complete copy from being renamed while the promotion runs. Once the role `primary` is stored, the server renames the files in `replaced` that `COPY_WANTED` names to end in `.restored`, since its data has those changes again, so that nobody sends them twice, and never over a file that has that name already; then it deletes `incoming.partial`, and last `COPY_WANTED`. `COPY_WANTED` names one file on each line, and is replaced by a new file once that is durable, so that a crash leaves the old names or the new ones. Only names of the form `<term>-<time>.changes` count: a path, a line that isn't text or anything else is ignored with a warning. A file that can't be renamed, or a `COPY_WANTED` that can't be read, gives a warning and doesn't stop the start: `COPY_WANTED` then stays, and the next start tries again. A crash in between leaves a replica that waits for its copy, or a primary on its old data that finishes these steps at its next start, where a server that isn't a replica deletes what a copy left. The answer is `OK` with what the server lacks: what the other primary confirmed after the position that both share, or after its own last change if it was only behind, in which term, and up to at least where its copy ended, with how many changes that is. Redis lets `REPLICAOF NO ONE` stop a transfer and keep the old data too, and Sentinel may promote such a replica by itself; Nova leaves it to a person, who reads what is lost |
 | The replica says it before a promotion | Built: `REPLICA` shows `clock_off_ms` and `fits_primary=false`, `/status` shows `unfit_to_promote`, and the answer to `REPLICA PROMOTE` is `OK` followed by what differs |
 | A replica refuses a change of its primary | It can't store anything after that change, which comes again each time it joins, so it **asks for a new copy**, which has the change, with the same file `COPY_WANTED`. Only a change counts that trying again can't change: a rule, rollup, or deletion that isn't valid, the limits on rules and rollups, which every server of a version shares, a rollup that exists already or doesn't exist, the name of a rollup that series of the replica use already, a change to the values of a rollup, and a deletion that cuts a period of a rollup whose points are gone on the replica. A disk or memory that is short or fails, the limits that the replica's settings set, and deletions that wait for their points are tried again, and a change that only a newer version can read keeps the replica where it is, since a copy can't help with any of them. The file **`REFUSED`**, which the copy keeps, says which change of which primary was refused and why, and counts the copies in a row. A refusal can come back after the copy: each server checks a new rollup against the series that it still has points for, and points expire by each server's own clock, and a newer primary can accept what an older replica refuses. So a refusal before the replica stored anything after the last one waits before the next copy, a minute, doubling up to an hour, and never longer than that, also if the clock was ahead when the time was set. Meanwhile the replica keeps its data and answers reads, and `REPLICA` and `/status` say which change was refused, why, and when the next copy comes. Another primary may not have the change, so a replica that follows another one joins it at once, and counts on if it sends the same change. The file goes once the replica stored a change after the refused one, and on a server that isn't a replica |
-| Not built yet | `REPLICA COPY DISCARD`, the new primary calling the old one every second, the wait of 5 seconds at a start, `min_replicas`, `/status` saying what was set aside, and a replica using the default limit that its primary sends; it compares it with its own instead. Other replicas don't follow a new primary by themselves |
+| Not built yet | `REPLICA COPY DISCARD`, the new primary calling the old one every second, the wait of 5 seconds at a start, `min_replicas`, and a replica using the default limit that its primary sends; it compares it with its own instead. Other replicas don't follow a new primary by themselves |
 
 ## Alternatives
 

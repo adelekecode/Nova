@@ -10,7 +10,7 @@ use std::{
     io, mem,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -26,6 +26,7 @@ use crate::{
     EngineError, Shared,
     deletions::{Deletions, Hidden},
     disk::DiskWatch,
+    durability::{BackgroundWatch, Waiter},
     gaps::{self, Suspect},
     logs,
     memory::{self, Sealed},
@@ -109,6 +110,9 @@ const MAX_ROLLUP_DELAY: Duration = Duration::from_secs(10 * 60);
 /// Points between two steps at which tests interrupt an engine.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Stage {
+    /// A new log is about to be created.
+    #[cfg(test)]
+    LogCreating,
     /// A new log exists, but the old one is still in use.
     LogCreated,
     /// A segment is written under its temporary name.
@@ -600,6 +604,11 @@ impl Checkpointer {
 
     fn run(mut self) {
         let shared = Arc::clone(&self.shared);
+        let waiter = Waiter::Checkpoint;
+        nova_storage::watch_thread(Arc::new(BackgroundWatch {
+            shared: Arc::clone(&shared),
+            waiter,
+        }));
         // Also when a panic ends the thread, so that no write waits for it forever.
         let _stopped = ReportStopped(&shared.signals);
         while shared.signals.wait_for_work(self.next_wait()) {
@@ -944,7 +953,8 @@ impl Checkpointer {
         if self.kept_due().is_some_and(|due| due > Instant::now()) {
             return;
         }
-        match recovery::remove_oldest_kept(&self.shared.directory) {
+        // A few deletions and a synchronization of the directory, as one.
+        match nova_storage::on_disk(|| recovery::remove_oldest_kept(&self.shared.directory)) {
             Ok(Some(note)) => {
                 self.kept_removed_at = Some(Instant::now());
                 self.shared.metrics.damaged_logs_removed.increment();
@@ -1422,10 +1432,8 @@ impl Checkpointer {
     /// Moves points to disk that have been in memory for long.
     fn seal_old_points(&mut self) {
         // A write that holds the lock may be waiting for this thread. The next attempt is soon enough.
-        let mut log = match self.shared.log.try_lock() {
-            Ok(log) => log,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
+        let Some(mut log) = self.shared.try_lock_log() else {
+            return;
         };
         // Carrying out a command can wait for this thread. The next write does it, or the thread that synchronizes.
         if log.unfinished.is_some() {
@@ -2155,7 +2163,10 @@ pub mod tests {
             let path = directory.path().to_owned();
             hook(move |stage| {
                 // Nothing has happened yet that isn't in an earlier image.
-                if matches!(stage, Stage::Append | Stage::SpaceNeeded) {
+                if matches!(
+                    stage,
+                    Stage::Append | Stage::SpaceNeeded | Stage::LogCreating
+                ) {
                     return Ok(());
                 }
                 let operation = *current.lock().unwrap();
@@ -2574,7 +2585,8 @@ pub mod tests {
     fn every_log_that_is_not_in_segments_is_repaired() {
         let directory = tempdir().unwrap();
         let fail = hook(|stage| match stage {
-            Stage::LogCreated
+            Stage::LogCreating
+            | Stage::LogCreated
             | Stage::SpaceNeeded
             | Stage::Append
             | Stage::Describe

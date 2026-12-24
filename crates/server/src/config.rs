@@ -256,7 +256,8 @@ fn settings() -> Vec<Setting> {
         .in_bytes()
         // The shortest request is PING with the end of its line.
         .at_least(5)
-        .unwise_below(8_192, "clients such as nova-cli send requests with up to 8192 bytes"),
+        // A batch that fits into the log has at most this as text, also if every character of a name is an escape.
+        .unwise_below(96 << 10, "clients such as nova-cli send requests with up to 96 KiB"),
         setting(
             "client_idle_timeout_ms",
             "How long a client can be idle before its connection can be closed to make room for another, and how \
@@ -424,7 +425,8 @@ fn settings() -> Vec<Setting> {
         setting(
             "failover",
             "Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which \
-             promotes a replica when the primary is gone. See docs/rfcs/0026-automatic-failover.md",
+             promotes a replica when the primary is gone, and has the old primary follow the new one when it comes \
+             back. See docs/rfcs/0026-automatic-failover.md",
             |config| &mut config.replication.failover.mode,
         ),
         setting(

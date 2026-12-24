@@ -51,6 +51,9 @@ pub struct CompleteBackup {
     /// How many files of the database are so damaged that it can't be opened again once the server stops. The backup
     /// has them intact.
     pub unusable_segments: u64,
+    /// How many segments the backup lacks, because they couldn't be read. Notes in it say what they had, and older
+    /// backups may have them. Servers before this field send nothing, which reads as 0.
+    pub left_out_segments: u64,
 }
 
 /// The text is not the answer to a backup.
@@ -67,8 +70,11 @@ pub fn write_backup(backup: &CompleteBackup) -> String {
         bytes,
         damaged_blocks,
         unusable_segments,
+        left_out_segments,
     } = backup;
-    format!("BACKUP {name} {points} {bytes} {damaged_blocks} {unusable_segments}")
+    format!(
+        "BACKUP {name} {points} {bytes} {damaged_blocks} {unusable_segments} {left_out_segments}"
+    )
 }
 
 /// Parses what [`write_backup`] wrote. Later versions may add words at the end, which are ignored.
@@ -85,7 +91,7 @@ pub fn parse_backup(text: &str) -> Result<CompleteBackup, MalformedBackup> {
         bytes,
         damaged_blocks,
         unusable_segments,
-        ..,
+        ref later @ ..,
     ] = words[..]
     else {
         return Err(MalformedBackup);
@@ -97,6 +103,7 @@ pub fn parse_backup(text: &str) -> Result<CompleteBackup, MalformedBackup> {
         bytes: number(bytes)?,
         damaged_blocks: number(damaged_blocks)?,
         unusable_segments: number(unusable_segments)?,
+        left_out_segments: later.first().map_or(Ok(0), |word| number(word))?,
     })
 }
 
@@ -176,16 +183,27 @@ mod tests {
             bytes: 345,
             damaged_blocks: 6,
             unusable_segments: 1,
+            left_out_segments: 2,
         };
         let text = write_backup(&backup);
-        assert_eq!(text, "BACKUP 2026-12-14T021500Z 12 345 6 1");
+        assert_eq!(text, "BACKUP 2026-12-14T021500Z 12 345 6 1 2");
         assert_eq!(parse_backup(&text), Ok(backup.clone()));
-        assert_eq!(parse_backup(&format!("{text} 7")), Ok(backup));
+        assert_eq!(parse_backup(&format!("{text} 7")), Ok(backup.clone()));
+        // A server before the last field.
+        let older = CompleteBackup {
+            left_out_segments: 0,
+            ..backup
+        };
+        assert_eq!(
+            parse_backup("BACKUP 2026-12-14T021500Z 12 345 6 1"),
+            Ok(older)
+        );
         for text in [
             "",
             "BACKUP",
             "BACKUP a 1 2 3",
             "BACKUP a 1 2 x 0",
+            "BACKUP a 1 2 3 0 x",
             "BACKUPS a 1 2 3 4",
         ] {
             assert!(parse_backup(text).is_err(), "{text}");

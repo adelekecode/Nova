@@ -139,7 +139,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Group commit that shares each sync without adding a delay
 - [x] Single logical command executor benchmarked against sharded alternatives
 - [ ] Background worker scheduling isolated from foreground latency. Background work has a thread of its own and waits
-  for room on a full disk. A limit on how much it writes waits for measurements on slow disks
+  for room on a full disk. It syncs large files in parts, so that writes don't wait for long on slow disks
 
 **Exit criteria**
 
@@ -202,6 +202,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Tombstones for deleted or expired series
 - [x] Index compaction and garbage collection
 - [x] APIs for cardinality discovery and top label values
+- [x] Long names and labels: 12,288 bytes and 256 labels for a series, with any text in names and values
+  ([RFC 0016](docs/rfcs/0016-longer-names-and-labels.md))
 - [ ] Protections against adversarial label explosions. Limits on series, labels, and memory exist, and a benchmark of
   their effect doesn't
 
@@ -269,8 +271,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Import/export tools for CSV and line-oriented formats
 - [x] Rust client with connection pooling, batching, retries, and timeouts
 - [x] Go, Python, Java, and TypeScript clients based on demonstrated demand
-- [ ] Grafana data-source integration. Grafana's own Prometheus data source works with Nova
-  ([how to set it up](docs/PROMQL.md#using-it)), and a ready dashboard doesn't exist yet
+- [x] Grafana data-source integration. Grafana's own Prometheus data source works with Nova
+  ([how to set it up](docs/PROMQL.md#using-it)), and [a dashboard](deploy/grafana/README.md) is ready to use
 - [x] Docker image, Compose example, and package artifacts
 
 **Exit criteria**
@@ -294,7 +296,10 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has
   [a page](docs/guides/problems/README.md) that says what to do, and the guide to capacity is missing
 - [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
-  power, full and slow disks, and memory pressure are tested, and clock changes and network faults aren't
+  power, full and slow disks, and memory pressure are tested. Tests of
+  [clocks that jump forward and back](crates/server/tests/clock.rs) and
+  [slow, stalled, and cut links](crates/server/tests/network.rs) are written, and the weekly job that runs them hasn't
+  run yet
 - [ ] Release candidates and long-running upgrade tests
 
 **Exit criteria**
@@ -310,8 +315,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Full snapshot plus incremental catch-up
 - [x] Primary-to-replica streaming
 - [x] Replica lag, health, and durability metrics
-- [ ] Read-only replicas and documented consistency. Replicas answer queries and refuse writes. The documentation doesn't
-  say yet what a client can see on a replica after its own write
+- [x] Read-only replicas and documented consistency. Replicas answer queries and refuse writes, and
+  [the documentation](docs/COMMANDS.md#replication) says what a client can see on a replica after its own write
 - [x] Reconnect and partial resynchronization
 - [x] Manual promotion with fencing ([how to use it](docs/COMMANDS.md#promoting-a-replica))
 - [x] Automated failover design and failure model ([RFC 0026](docs/rfcs/0026-automatic-failover.md)). It is built too, and

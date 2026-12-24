@@ -11,13 +11,14 @@ use nova_types::SeriesKey;
 use nova_wal::sync;
 
 use crate::{
-    Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, RollupProgress, Segment,
+    Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, Gap, RollupProgress, Segment,
     StorageError, StoredDeletion, StoredDescription, StoredRules,
     backup::{self, SEGMENTS_DIRECTORY},
     copies, copy_segment, deletions, descriptions,
     files::{TEMPORARY_SUFFIX, sync_parent},
+    gaps,
     manifest::{self, Manifest, RequiredFiles},
-    rules, store, store_deletions, store_no_descriptions, store_rules,
+    rules, store, store_deletions, store_gaps, store_no_descriptions, store_rules,
 };
 
 /// Ends the name of a directory that is not a complete backup.
@@ -56,6 +57,7 @@ pub struct BackupWriter {
     partial: PathBuf,
     files: Vec<BackupEntry>,
     points: u64,
+    left_out_segments: u64,
     descriptions: Option<DescriptionFile>,
     leftovers: Vec<PathBuf>,
     is_renamed: bool,
@@ -98,6 +100,7 @@ impl BackupWriter {
             partial,
             files: Vec::new(),
             points: 0,
+            left_out_segments: 0,
             descriptions: None,
             leftovers,
             is_renamed: false,
@@ -159,6 +162,30 @@ impl BackupWriter {
         store_deletions(&self.partial, deletions)?;
         without_second(&deletions::deletions_path(&self.partial))?;
         self.list(BackupFile::Deletions)
+    }
+
+    /// Stores notes about points that can't be read, also those of the `left_out` segments that the backup lacks for
+    /// that reason, see [`Backup::left_out_segments`]. Only a backup with notes has the file, which makes it one of
+    /// version 2.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they can't be written, or if there are none.
+    pub fn add_gaps(
+        &mut self,
+        generation: u64,
+        notes: &[Gap],
+        left_out: u64,
+    ) -> Result<(), StorageError> {
+        if notes.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "a backup without notes of gaps has no file for them",
+            ));
+        }
+        store_gaps(&self.partial, generation, notes)?;
+        without_second(&gaps::gaps_path(&self.partial))?;
+        self.left_out_segments = left_out;
+        self.list(BackupFile::Gaps)
     }
 
     /// Stores descriptions of series, after those of earlier calls. A database that requires its file of descriptions
@@ -229,6 +256,7 @@ impl BackupWriter {
             version: state.version,
             points: self.points,
             files: mem::take(&mut self.files),
+            left_out_segments: self.left_out_segments,
         };
         // This also makes the name of the directory with the segments durable.
         backup.store(&self.partial)?;

@@ -3,11 +3,16 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
-use nova_storage::{RequiredFiles, SegmentStore, load_rules};
-use nova_types::{Point, Retention};
+use nova_query::{Cancellation, Limits, Operation, Query, TimeRange};
+use nova_storage::{
+    Gap, GapFault, MAX_GAPS, RequiredFiles, SegmentStore, check_backup, load_rules, segment_number,
+    store_gaps,
+};
+use nova_types::{LabelSet, MetricName, Point, Retention, SeriesKey};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
@@ -18,7 +23,9 @@ use crate::{
         Stage,
         tests::{damage_block, remove_both},
     },
-    find_missing, inspect_segments,
+    find_missing,
+    gaps::MAX_WIDE,
+    inspect_segments,
     required::LimitFile,
     retention::tests::{
         DAY, HOUR, START, Setup, files, key, key_selector, read, wait_until, write,
@@ -84,6 +91,14 @@ fn open_with_limit(setup: &Setup, directory: &Path, retention: &'static str) -> 
     setup.open(directory)
 }
 
+/// Refuses merges, for tests with three segments of the same size, which would be merged sooner or later.
+fn keep_every_segment(stage: Stage) -> io::Result<()> {
+    match stage {
+        Stage::MergeWritten => Err(io::Error::other("this test keeps every segment")),
+        _ => Ok(()),
+    }
+}
+
 /// Writes points that get a segment of their own.
 fn write_segment(engine: &Engine, series: &str, timestamps: &[i64]) {
     let count = engine.disk_segment_count();
@@ -98,6 +113,183 @@ fn damage(engine: &Engine, position: usize) {
         .path()
         .to_owned();
     damage_block(&path, 0);
+}
+
+/// Returns the times that a query of all points of `cpu` says it lacks.
+fn lacked(engine: &Engine) -> Vec<(i64, i64)> {
+    let range = TimeRange::new(i64::MIN, i64::MAX).unwrap();
+    let query = Query::new(key_selector("cpu"), range, Operation::Points).unwrap();
+    let result = engine
+        .query(&query, &Limits::default(), &Cancellation::new())
+        .unwrap();
+    let ranges = result.incomplete.iter();
+    ranges
+        .map(|lacked| (lacked.range.start(), lacked.range.end()))
+        .collect()
+}
+
+/// Returns what the manifest of a database or backup requires.
+fn required(directory: &Path) -> RequiredFiles {
+    SegmentStore::read_required_files(&directory.join("segments")).unwrap()
+}
+
+/// A database whose notes fill `GAPS` already, with several segments that can't be read, one of them without the copy
+/// of its index: the backup joins notes until they fit, keeps half of the room free, and says the same.
+#[test]
+fn a_backup_with_more_notes_than_fit_joins_them() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open_with(&places.data(), keep_every_segment);
+    for first in [10, 20, 30, 40] {
+        write_segment(&engine, "cpu", &[first, first + 1, first + 2, first + 3]);
+    }
+    let disk = engine.shared.read_memory().disk().to_vec();
+    for segment in &disk {
+        wait_until("the copy of its index", || segment.has_index_copy());
+    }
+    let paths: Vec<_> = disk[1..3]
+        .iter()
+        .map(|segment| segment.path().to_owned())
+        .collect();
+    drop((disk, engine));
+    for path in &paths {
+        fs::remove_file(path).unwrap();
+    }
+    // Nothing says what the last of them had.
+    fs::remove_file(paths[1].with_extension("index")).unwrap();
+    // Notes of a database that this one was restored from, before it had a limit for them.
+    let earlier: Vec<_> = (0..MAX_GAPS as u64)
+        .map(|n| Gap {
+            segment: 1_000_000 + n,
+            block: None,
+            fault: GapFault::Unusable,
+            series: Some(SeriesKey::new(
+                MetricName::new(format!("m{n}")).unwrap(),
+                LabelSet::default(),
+            )),
+            start: 1_000 + i64::try_from(n).unwrap(),
+            end: 1_000 + i64::try_from(n).unwrap(),
+            points: 1,
+            noticed_ms: 0,
+            summary: None,
+        })
+        .collect();
+    store_gaps(&places.data(), 1, &earlier).unwrap();
+    let engine = setup.open(&places.data());
+    assert_eq!(engine.status().unusable_segments, 2);
+
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    let checked = check_backup(&backup.path).unwrap();
+    assert!(checked.is_intact(), "{:?}", checked.faults);
+    assert!(checked.gaps <= MAX_WIDE, "{}", checked.gaps);
+    try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    let restored = setup.open(&places.restored());
+    assert_eq!(read(&restored, "cpu"), [10, 11, 12, 13, 40, 41, 42, 43]);
+    let wide = restored.shared.gaps.wide();
+    assert_eq!(wide.len(), checked.gaps);
+    // The segment without a copy of its index may have had points at any time.
+    assert_eq!(lacked(&restored), [(i64::MIN, i64::MAX)]);
+    for note in [&earlier[0], &earlier[MAX_GAPS - 1]] {
+        let series = note.series.as_ref().unwrap();
+        let lacks = restored
+            .shared
+            .read_memory()
+            .left_out()
+            .missing(series, note.start, note.end)
+            .count();
+        assert!(lacks > 0, "{series}");
+    }
+}
+
+/// A backup is written as earlier builds read it, unless it has to say that it lacks points.
+#[test]
+fn a_backup_without_lost_points_stays_one_of_version_1() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    write_segment(&engine, "cpu", &[10, 11, 12, 13]);
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    assert!(!backup.contents.has_gaps());
+    let bytes = fs::read(backup.path.join("BACKUP")).unwrap();
+    assert_eq!(&bytes[..8], b"NVBK\x01\0\0\0");
+    assert!(!backup.path.join("GAPS").exists());
+    assert!(!required(&backup.path).contains(RequiredFiles::GAPS));
+    let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    assert_eq!(report.gaps, 0);
+    assert!(!places.restored().join("GAPS").exists());
+}
+
+/// A segment that can't be read can't be in a backup either. Notes say what it had, which makes the backup one of
+/// version 2, and its manifest requires them. Queries of the restored database say what they lack, as before.
+#[test]
+fn a_backup_notes_what_a_segment_had_that_it_lacks() {
+    let places = Places::new();
+    let setup = setup("forever");
+    let engine = setup.open(&places.data());
+    write_segment(&engine, "cpu", &[10, 11, 12, 13]);
+    write_segment(&engine, "cpu", &[20, 21, 22, 23]);
+    // The newest, whose number a new segment would get next.
+    let segment = Arc::clone(&engine.shared.read_memory().disk()[1]);
+    wait_until("the copy of its index", || segment.has_index_copy());
+    let path = segment.path().to_owned();
+    let number = segment_number(&segment).unwrap();
+    drop((segment, engine));
+    // The copy of its index still says what it had.
+    fs::remove_file(&path).unwrap();
+    let engine = setup.open(&places.data());
+    assert_eq!(engine.status().unusable_segments, 1);
+    assert_eq!(lacked(&engine), [(20, 23)]);
+
+    let backup = engine.back_up(&places.backups(), None).unwrap();
+    assert!(backup.contents.has_gaps());
+    let bytes = fs::read(backup.path.join("BACKUP")).unwrap();
+    assert_eq!(&bytes[..8], b"NVBK\x02\0\0\0");
+    assert!(required(&backup.path).contains(RequiredFiles::GAPS));
+    assert_eq!(backup.contents.left_out_segments, 1);
+    let checked = check_backup(&backup.path).unwrap();
+    assert!(checked.is_intact(), "{:?}", checked.faults);
+    assert_eq!((checked.gaps, checked.segment_gaps), (1, 1));
+
+    let report = try_restore(&setup, &backup.path, &places.restored()).unwrap();
+    assert_eq!((report.gaps, report.segment_gaps), (1, 1));
+    assert!(required(&places.restored()).contains(RequiredFiles::GAPS));
+    let restored = setup.open(&places.restored());
+    assert_eq!(restored.status().unusable_segments, 0);
+    assert_eq!(read(&restored, "cpu"), [10, 11, 12, 13]);
+    assert_eq!(lacked(&restored), [(20, 23)]);
+    // New segments get other numbers than the one that it lacks, so the note never applies to them.
+    write_segment(&restored, "cpu", &[30, 31, 32, 33]);
+    let numbers: Vec<_> = restored
+        .shared
+        .read_memory()
+        .disk()
+        .iter()
+        .map(|segment| segment_number(segment).unwrap())
+        .collect();
+    assert!(!numbers.contains(&number), "{numbers:?}");
+    assert_eq!(lacked(&restored), [(20, 23)]);
+
+    // A backup of it says so as well, but it left out no segment of its own: nothing could ever remove the note, so
+    // every later backup would count it.
+    let again = restored.back_up(&places.backups(), Some("again")).unwrap();
+    assert_eq!(again.contents.left_out_segments, 0);
+    let checked = check_backup(&again.path).unwrap();
+    assert_eq!((checked.gaps, checked.segment_gaps), (1, 1));
+    drop(restored);
+    let restored = setup.open(&places.restored());
+    assert_eq!(lacked(&restored), [(20, 23)]);
+
+    // A note of points that have all expired isn't copied, as damaged blocks that have don't count. Points expire by
+    // the newest one.
+    restored
+        .set_retention(key_selector("cpu"), "1d".parse().unwrap())
+        .unwrap();
+    write(&restored, "mem", [3 * DAY]);
+    let expired = restored
+        .back_up(&places.backups(), Some("expired"))
+        .unwrap();
+    assert!(!expired.contents.has_gaps());
+    assert_eq!(check_backup(&expired.path).unwrap().gaps, 0);
 }
 
 #[test]
@@ -167,10 +359,7 @@ fn points_that_have_expired_do_not_come_back() {
     let setup = setup("1d");
     // Three segments of the same size would be merged into one, sooner or later, so that the backup could have
     // one or three.
-    let engine = setup.open_with(&places.data(), |stage| match stage {
-        Stage::MergeWritten => Err(io::Error::other("this test keeps every segment")),
-        _ => Ok(()),
-    });
+    let engine = setup.open_with(&places.data(), keep_every_segment);
     let old = START - DAY;
     write_segment(&engine, "cpu", &[old, old + 1, old + 2, old + 3]);
     write_segment(&engine, "cpu", &[old + 4, old + 5, START, START + 1]);
@@ -364,7 +553,7 @@ fn a_limit_is_only_stored_if_there_is_one() {
 fn an_interrupted_restore_is_never_opened() {
     let places = Places::new();
     let setup = setup("1d");
-    let engine = setup.open(&places.data());
+    let engine = setup.open_with(&places.data(), keep_every_segment);
     let old = START - DAY;
     write_segment(&engine, "cpu", &[old - 4, old - 3, old - 2, old - 1]);
     write_segment(&engine, "cpu", &[old - 1, START, START + 1, START + 2]);

@@ -251,6 +251,18 @@ fn warning_about_backup(answer: &str) -> Option<String> {
             backup.unusable_segments
         ));
     }
+    if backup.left_out_segments > 0 {
+        let segments = if backup.left_out_segments == 1 {
+            "1 segment"
+        } else {
+            &format!("{} segments", backup.left_out_segments)
+        };
+        warnings.push(format!(
+            "WARNING: this backup lacks the points of {segments} of the database, which the server couldn't read. \
+             Keep your older backups: they may have them. Don't let a script delete them before you have checked. \
+             `nova-server check-backup` shows how many notes it has about them."
+        ));
+    }
     (!warnings.is_empty()).then(|| warnings.join("\n"))
 }
 
@@ -384,12 +396,14 @@ mod tests {
             "BACKUP a 1 2 0 0\n",
             "BACKUP a 1 2 3 0\n",
             "BACKUP a 1 2 0 1\n",
+            "BACKUP a 1 2 0 0 2\n",
             "ERR BACKUP_EXISTS there is one\n",
             "",
         ]])
         .await;
         for expected in [
             Outcome::Done,
+            Outcome::Damaged,
             Outcome::Damaged,
             Outcome::Damaged,
             Outcome::Refused,
@@ -406,6 +420,16 @@ mod tests {
         let both = warning_about_backup("BACKUP a 1 2 1 1").unwrap();
         for expected in ["1 damaged block is", "older backups", "check-backup"] {
             assert!(both.contains(expected), "{both}");
+        }
+        // A server before the last field sends five words.
+        assert_eq!(warning_about_backup("BACKUP a 1 2 0 0 0"), None);
+        let lacks = warning_about_backup("BACKUP a 1 2 0 0 2").unwrap();
+        for expected in [
+            "lacks the points of 2 segments",
+            "couldn't read",
+            "Keep your older backups",
+        ] {
+            assert!(lacks.contains(expected), "{lacks}");
         }
     }
 

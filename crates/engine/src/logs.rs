@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nova_storage::{LogEnd, UNFINISHED_LOG_SUFFIX, Wal, WalError};
+use nova_storage::{LogEnd, UNFINISHED_LOG_SUFFIX, Wal, WalError, on_disk};
 
 use crate::{EngineError, recovery};
 
@@ -67,14 +67,14 @@ pub fn retire(directory: &Path, number: u64, keep: Option<u64>) -> Result<(), Wa
         return remove(directory, number);
     };
     let path = path(directory, number);
-    let has_position = !recovery::has_note(&path)
-        && !matches!(Wal::is_moved(&path), Ok(true))
-        && matches!(Wal::read_position(&path), Ok(Some(_)));
+    let has_position = !on_disk(|| recovery::has_note(&path))
+        && !matches!(on_disk(|| Wal::is_moved(&path)), Ok(true))
+        && matches!(on_disk(|| Wal::read_position(&path)), Ok(Some(_)));
     if has_position {
         let kept = kept_path(directory, number);
         let parent = kept.parent().expect("in a directory");
-        fs::create_dir_all(parent)?;
-        fs::rename(&path, &kept)?;
+        on_disk(|| fs::create_dir_all(parent))?;
+        on_disk(|| fs::rename(&path, &kept))?;
     }
     remove(directory, number)?;
     trim_kept(directory, keep)?;
@@ -84,14 +84,15 @@ pub fn retire(directory: &Path, number: u64, keep: Option<u64>) -> Result<(), Wa
 /// Deletes the oldest logs that are kept for replicas until the rest take at most `keep` bytes.
 pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
     let kept = directory.join(KEPT_DIRECTORY_NAME);
-    let numbers = match list(&kept) {
+    let numbers = match on_disk(|| list(&kept)) {
         Ok(numbers) => numbers,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     let mut sizes = Vec::with_capacity(numbers.len());
     for &number in &numbers {
-        let len = fs::metadata(kept_path(directory, number)).map_or(0, |metadata| metadata.len());
+        let len = on_disk(|| fs::metadata(kept_path(directory, number)))
+            .map_or(0, |metadata| metadata.len());
         sizes.push((number, len));
     }
     let mut total: u64 = sizes.iter().map(|(_, len)| len).sum();
@@ -99,7 +100,7 @@ pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
         if total <= keep {
             break;
         }
-        match fs::remove_file(kept_path(directory, number)) {
+        match on_disk(|| fs::remove_file(kept_path(directory, number))) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
             _ => total -= len,
         }
@@ -224,19 +225,24 @@ pub fn remove(directory: &Path, number: u64) -> Result<(), WalError> {
     let path = path(directory, number);
     // A start kept it because writes are missing. It stays until someone deletes it, or a full disk needs the space
     // (`recovery::remove_oldest_kept`).
-    if recovery::has_note(&path) && !matches!(Wal::is_moved(&path), Ok(true)) {
-        recovery::rename_kept(&path)?;
+    if on_disk(|| recovery::has_note(&path))
+        && !matches!(on_disk(|| Wal::is_moved(&path)), Ok(true))
+    {
+        // The rename and the synchronization of its directory, as one.
+        on_disk(|| recovery::rename_kept(&path))?;
     }
     if number > 0 {
-        return match fs::remove_file(path) {
+        return match on_disk(|| fs::remove_file(path)) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         };
     }
-    match Wal::is_moved(&path) {
+    match on_disk(|| Wal::is_moved(&path)) {
         Ok(true) => Ok(()),
-        Ok(false) => Wal::mark_moved(path),
-        Err(WalError::Io(error)) if error.kind() == ErrorKind::NotFound => Wal::mark_moved(path),
+        Ok(false) => on_disk(|| Wal::mark_moved(path)),
+        Err(WalError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            on_disk(|| Wal::mark_moved(path))
+        }
         Err(error) => Err(error),
     }
 }

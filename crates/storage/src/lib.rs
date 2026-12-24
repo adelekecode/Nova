@@ -29,6 +29,7 @@ mod segment;
 mod segment_copy;
 mod segment_writer;
 mod store;
+mod watch;
 
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
@@ -42,7 +43,10 @@ pub use descriptions::{
 };
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
-pub use gaps::{Gap, GapFault, GapSummary, MAX_GAPS, gaps_path, load_gaps, store_gaps};
+pub use gaps::{
+    GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS, MAX_GAPS_BYTES, gaps_path, load_gaps,
+    store_gaps,
+};
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
@@ -64,3 +68,4 @@ pub use segment::{
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{SegmentStore, UnusableSegment, segment_number};
+pub use watch::{OperationWatch, on_disk, watch_thread};

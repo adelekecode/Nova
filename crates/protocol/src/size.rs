@@ -61,7 +61,7 @@ pub fn parse_memory(arguments: &str) -> Result<Option<Selector>, ParseError> {
     })?;
     match words[..] {
         [] => Ok(None),
-        [selector] => Ok(Some(selector.parse()?)),
+        [selector] => Ok(Some(Selector::from_client(selector)?)),
         _ => Err(ParseError::WrongArity(forms::MEMORY)),
     }
 }

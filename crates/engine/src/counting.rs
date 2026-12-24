@@ -6,24 +6,14 @@
 use nova_index::most_series_bytes;
 use nova_types::SeriesKey;
 
-use crate::{Engine, PreparedWrite};
+use crate::Engine;
 
 /// A series counts once for each time that it takes this much memory, rounded up.
 const COUNTED_BYTES: usize = 4096;
 
 /// Returns about the most that a new series can count, with labels that its description has next to those in its key.
-#[must_use]
-pub fn most_counted(series: &SeriesKey, described: &[(String, String)]) -> usize {
+fn most_counted(series: &SeriesKey, described: &[(String, String)]) -> usize {
     most_series_bytes(series, described).div_ceil(COUNTED_BYTES)
-}
-
-impl PreparedWrite {
-    /// Returns the most that the series of this write can count if all of them are new. This doesn't look for them,
-    /// and one with several points counts for each.
-    #[must_use]
-    pub fn most_counted(&self) -> usize {
-        self.series().map(|series| most_counted(series, &[])).sum()
-    }
 }
 
 impl Engine {
@@ -100,9 +90,6 @@ mod tests {
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
         assert_eq!(most_counted(&key(&"m".repeat(255), []), &described), 8);
-
-        let both = write([short(3), short(3), longest(1)]);
-        assert_eq!(both.most_counted(), 10);
     }
 
     #[test]

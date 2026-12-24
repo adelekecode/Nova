@@ -21,7 +21,8 @@ use nova_index::{IndexError, IndexLimits, Matcher, Patterns};
 pub use nova_storage::RollupFunctions;
 use nova_storage::{DeletedValues, RollupProgress, SegmentStore, StoredRollup, rules_path};
 use nova_types::{
-    LabelSet, MatchKind, MetricName, Retention, Selector, SeriesId, SeriesKey, is_valid_label_name,
+    ADDED_SERIES_BYTES, LabelSet, MatchKind, MetricName, Retention, Selector, SeriesId, SeriesKey,
+    is_valid_label_name,
 };
 pub use roller::{Roller, RollupSignals};
 use tracing::info;
@@ -141,8 +142,17 @@ impl RollupRule {
         if let Some(matcher) = matchers.find(|matcher| !is_valid_label_name(&matcher.name)) {
             return refuse(format!("`{}` is not a valid label name", matcher.name));
         }
+        let outputs = output_metrics(&rollup.name, rollup.functions)?;
+        // Values have the labels of their series. Together with a longer name, readers would take them for damage.
+        let most = rollup.selector.metric.as_str().len() + ADDED_SERIES_BYTES;
+        if outputs
+            .iter()
+            .any(|(_, metric)| metric.as_str().len() > most)
+        {
+            return Err(invalid_name(&rollup.name));
+        }
         Ok(Self {
-            outputs: output_metrics(&rollup.name, rollup.functions)?,
+            outputs,
             matcher: Matcher::compile(rollup.selector.clone())?,
             number: 0,
             is_removed: false,
@@ -224,8 +234,8 @@ pub fn output_metrics(
 
 fn invalid_name(name: &str) -> EngineError {
     EngineError::RollupName(format!(
-        "`{name}` can't be the name of a rollup. With `:count` at its end, it must be a valid metric name of at most \
-         255 bytes"
+        "`{name}` can't be the name of a rollup. With `:count` at its end, it must be a valid metric name that is at \
+         most {ADDED_SERIES_BYTES} bytes longer than the metric of its series"
     ))
 }
 
@@ -662,7 +672,15 @@ impl Shared {
                 limit: series,
             }));
         }
-        memory.check_room_with(memory.description_bytes + 2 * bytes)
+        match memory.check_room_with(memory.description_bytes + 2 * bytes) {
+            Err(EngineError::SeriesMemoryLimit { .. }) => {
+                drop(memory);
+                let mut memory = self.write_memory();
+                let description_bytes = memory.description_bytes;
+                memory.make_room_with(description_bytes + 2 * bytes)
+            }
+            checked => checked,
+        }
     }
 
     /// Returns whether points of a series that a rollup selects aren't on disk yet.
@@ -736,7 +754,10 @@ impl Shared {
         }
         for &number in &removed {
             let mut files = self.settled_files()?;
-            self.with_reserve(|| Ok(files.store.remove_rollup(number)?))?;
+            self.with_reserve(|| {
+                let _waiting = self.busy.on_disk();
+                Ok(files.store.remove_rollup(number)?)
+            })?;
         }
         self.change_rules(
             |_, rollups| {

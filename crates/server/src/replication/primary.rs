@@ -267,11 +267,17 @@ async fn welcome<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         Answer::Refuse(refusal) => {
             let text = match refusal {
-                Refusal::Diverged => "the replica has changes that this primary doesn't",
-                Refusal::OtherStream => "the replica belongs to another stream",
-                _ => "the replica can't follow this primary",
+                Refusal::Diverged => "the replica has changes that this primary doesn't".to_owned(),
+                Refusal::OtherStream => "the replica belongs to another stream".to_owned(),
+                Refusal::TooOld => format!(
+                    "this primary runs Nova {}, whose logs this replica can't read. Upgrade the replica: replicas are \
+                     upgraded before their primary. It keeps its data, and follows by itself once it runs this version \
+                     or a later one",
+                    crate::VERSION
+                ),
+                _ => "the replica can't follow this primary".to_owned(),
             };
-            refuse(writer, refusal, text).await.map(|()| None)
+            refuse(writer, refusal, &text).await.map(|()| None)
         }
     }
 }

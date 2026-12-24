@@ -61,8 +61,10 @@ const VERSION: u32 = 1;
 const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
 const DEFAULT_LOG_BYTES: u64 = 4 << 30;
-/// The newest kind of record in a log that this version can store.
-const NEWEST_RECORD: u8 = 1;
+/// The newest kind of record in a log that this version can store. 2 has batches with long names and labels
+/// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)). A primary refuses a replica that knows fewer,
+/// since it may send such records at any time.
+const NEWEST_RECORD: u8 = 2;
 /// A connection ends if the primary sends nothing for this long.
 const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 /// A connection ends if a replica confirms nothing for this long.
@@ -392,6 +394,8 @@ pub struct Following {
     pub refused: Option<refused::Refused>,
     /// Whether a connection is open.
     pub connected: bool,
+    /// Set while a copy from the primary waits for room on the disk.
+    pub room: Option<copy::NoRoom>,
     /// When the primary reached which position, by its clock.
     lag: lag::Lag,
     /// When the primary said something last.
@@ -469,6 +473,11 @@ pub struct Hub {
     copy_writer: Mutex<()>,
     /// Held while the file that asks for a copy is written or deleted, so that nobody drops another's names.
     copy_mark: Mutex<()>,
+    /// The term of the takeover and the primary that the voters chose then, which this server follows by itself once it
+    /// was replaced. The same server can take over again in a later term.
+    rejoin_to: watch::Sender<Option<(u64, String)>>,
+    /// Why this replaced server can't follow that primary yet, and when it tries again.
+    rejoin_failing: Mutex<Option<rejoin::Failing>>,
     /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
     #[cfg(test)]
     pub(super) copy_held_at: std::sync::atomic::AtomicU8,
@@ -481,6 +490,9 @@ pub struct Hub {
     /// How tests make this replica fail to store what its primary sends: 1 refuses it, 2 fails to store it.
     #[cfg(test)]
     pub(super) store_fails: std::sync::atomic::AtomicU8,
+    /// The newest kind of record that this server says it can store, which tests lower to be an older build.
+    #[cfg(test)]
+    pub(super) newest_record: std::sync::atomic::AtomicU8,
     /// Whether tests keep this replica from storing what its primary sends, as a disk that is slow.
     #[cfg(test)]
     pub(super) store_paused: AtomicBool,
@@ -496,6 +508,20 @@ pub struct Hub {
     /// Whether tests make writing a copy fail, as a disk that is full.
     #[cfg(test)]
     pub(super) copy_disk_full: AtomicBool,
+    /// How many bytes tests say the disk has free, instead of the system.
+    #[cfg(test)]
+    pub(super) free_bytes: std::sync::Mutex<Option<u64>>,
+    /// Whether tests keep a replaced server from following the new primary by itself, which most tests of a replaced
+    /// server need. Tests of that let it.
+    #[cfg(test)]
+    pub(super) rejoin_held: AtomicBool,
+    /// Whether tests make setting changes aside for a rejoin fail, as a disk that is full.
+    #[cfg(test)]
+    pub(super) aside_disk_full: AtomicBool,
+    /// After which step tests make setting changes aside for a rejoin end, as if the server crashed there: 1 once the
+    /// file is written, 2 once the file asking for a copy is.
+    #[cfg(test)]
+    pub(super) rejoin_crashes_after: std::sync::atomic::AtomicU8,
     /// How often a handover ended without the replica taking over, for tests.
     #[cfg(test)]
     pub(super) handovers_failed: AtomicU64,
@@ -557,6 +583,8 @@ impl Hub {
             copying_from: Mutex::default(),
             copy_writer: Mutex::default(),
             copy_mark: Mutex::default(),
+            rejoin_to: watch::Sender::new(None),
+            rejoin_failing: Mutex::default(),
             #[cfg(test)]
             copy_held_at: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
@@ -568,6 +596,8 @@ impl Hub {
             #[cfg(test)]
             store_fails: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
+            newest_record: std::sync::atomic::AtomicU8::new(NEWEST_RECORD),
+            #[cfg(test)]
             store_delay_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             cut_from_primary: AtomicBool::new(false),
@@ -575,6 +605,14 @@ impl Hub {
             promotion_fails: AtomicBool::new(false),
             #[cfg(test)]
             copy_disk_full: AtomicBool::new(false),
+            #[cfg(test)]
+            free_bytes: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            rejoin_held: AtomicBool::new(true),
+            #[cfg(test)]
+            aside_disk_full: AtomicBool::new(false),
+            #[cfg(test)]
+            rejoin_crashes_after: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             handovers_failed: AtomicU64::new(0),
             #[cfg(test)]
@@ -919,6 +957,10 @@ impl Hub {
     }
 
     fn decide_now(&self, join: &JoinRequest) -> anyhow::Result<Answer> {
+        // Before anything else, also before a copy: it couldn't read the logs or segments that it would get.
+        if join.newest_record < self.newest_record() {
+            return Ok(Answer::Refuse(nova_replication::Refusal::TooOld));
+        }
         let (stream, terms) = {
             let state = self.lock_state();
             (state.stream, state.terms.clone())
@@ -975,6 +1017,14 @@ impl Hub {
         }
     }
 
+    #[allow(clippy::unused_self, reason = "tests lower it on the hub")]
+    fn newest_record(&self) -> u8 {
+        #[cfg(test)]
+        return self.newest_record.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        NEWEST_RECORD
+    }
+
     /// Returns what a replica sends when it joins. Reads its logs.
     fn join_request(&self) -> anyhow::Result<JoinRequest> {
         let (server, stream, terms) = {
@@ -1016,7 +1066,7 @@ impl Hub {
             name: self.name.clone(),
             stream,
             last,
-            newest_record: NEWEST_RECORD,
+            newest_record: self.newest_record(),
             wants_copy: self.wants_copy.load(Ordering::Relaxed),
         })
     }

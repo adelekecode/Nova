@@ -13,15 +13,13 @@ pub use marker::{STALE_MARKER, is_stale_marker};
 pub use retention::{InvalidRetention, Retention};
 pub use series::{
     ADDED_SERIES_BYTES, Counted, IdHasher, IdMap, InvalidLabels, InvalidSelector, InvalidSeries,
-    LabelFilter, LabelMatcher, LabelSet, Listed, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES,
-    MAX_LABELS, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind,
-    NameKind, RESERVED_LABEL, STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey,
-    is_valid_label_name, quote, unquote,
+    LabelFilter, LabelMatcher, LabelSet, Listed, MAX_LABELS, MAX_STORED_LABELS,
+    MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, NameKind, RESERVED_LABEL,
+    STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey, cut, escape, is_plain_label_name,
+    is_valid_label_name, label_name, parse_label_names, quote, shortened, unquote,
+    write_label_names,
 };
 pub use sum::Sum;
-
-/// Maximum accepted metric-name length, in bytes.
-pub const MAX_METRIC_NAME_BYTES: usize = 255;
 
 /// A single time-series sample.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,15 +43,16 @@ impl Point {
 pub struct MetricName(Arc<str>);
 
 impl MetricName {
-    /// Creates a metric name containing ASCII letters, digits, `_`, `-`, `.`, or `:`.
+    /// Creates a metric name containing ASCII letters, digits, `_`, `-`, `.`, or `:`. It has no limit of its own,
+    /// only that of the whole series, which it can't be longer than. See [`SeriesKey::check_written`].
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidMetricName`] when the value is empty, longer than 255 bytes, or contains
+    /// Returns [`InvalidMetricName`] when the value is empty, longer than [`MAX_STORED_SERIES_BYTES`], or contains
     /// unsupported characters.
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidMetricName> {
         let value = value.into();
-        if value.len() > MAX_METRIC_NAME_BYTES || !Self::has_valid_characters(&value) {
+        if value.len() > MAX_STORED_SERIES_BYTES || !Self::has_valid_characters(&value) {
             return Err(InvalidMetricName);
         }
         Ok(Self(value.into()))
@@ -91,7 +90,7 @@ pub struct InvalidMetricName;
 impl fmt::Display for InvalidMetricName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(
-            "metric names must be 1-255 characters and contain only letters, digits, _, -, ., or :",
+            "metric names must not be empty, and contain only letters, digits, _, -, ., or :",
         )
     }
 }
@@ -100,7 +99,7 @@ impl std::error::Error for InvalidMetricName {}
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_METRIC_NAME_BYTES, MetricName};
+    use super::{MAX_STORED_SERIES_BYTES, MetricName};
 
     #[test]
     fn validates_metric_names() {
@@ -111,7 +110,7 @@ mod tests {
 
     #[test]
     fn enforces_metric_name_length_limit() {
-        assert!(MetricName::new("a".repeat(MAX_METRIC_NAME_BYTES)).is_ok());
-        assert!(MetricName::new("a".repeat(MAX_METRIC_NAME_BYTES + 1)).is_err());
+        assert!(MetricName::new("a".repeat(MAX_STORED_SERIES_BYTES)).is_ok());
+        assert!(MetricName::new("a".repeat(MAX_STORED_SERIES_BYTES + 1)).is_err());
     }
 }

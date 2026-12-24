@@ -50,7 +50,8 @@ A request that is cut off by the end of the connection isn't carried out, since 
 ## Keys, labels, and limits
 
 **A key is a Nova series**, such as `cpu` or `cpu{host="a"}`. A point that is written with one protocol can be read
-with the other. Keys with other characters are refused.
+with the other. Keys with other characters are refused. The limits of a series, and of the labels of a description, are
+those of [RFC 0016](0016-longer-names-and-labels.md): 12,288 bytes and 256 labels, with any text in names and values.
 
 In Nova, labels are part of what a series is. In Redis, they are said once, when a key is created, and the key alone
 names the series. So `TS.CREATE` and `TS.ADD` store a **description** for the key: its labels, and its limit for data

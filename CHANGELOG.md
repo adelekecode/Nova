@@ -210,6 +210,26 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **With `failover = "on"`, an old primary follows the new one by itself.** Once the voters name the new primary, it
+  does what `REPLICA OF` does: with nothing of its own, it goes on where it was; otherwise it writes its own changes to
+  a file in `replaced/` and gets a full copy, which is usual after a crash or a cut network, and needs room for a second
+  copy of the data. Without the room it writes nothing and says so with `DISK_FULL`. If its logs lack some of its
+  changes, it stays replaced for a person, with `rejoin_failing=CHANGES_LOST`. **A server that is replaced when you
+  upgrade does this at its first start**, so its own changes are then only in `replaced/`: `nova-server changes <file>`
+  lists them. `/status` counts the files there. A replica that waits for a copy can also be promoted with its old data,
+  with `REPLICA PROMOTE FORCE` or `ALONE`, and the answer says what it lacks.
+  [An old primary after a takeover](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
+- **Series can have much longer names and labels.** A series may have 256 labels, and its metric and labels 12,288
+  bytes together, where each label counts two more, instead of 32 labels, 64 bytes for a name and 255 for a value.
+  Values and names of labels can have any text, also dots and line breaks: `\n`, `\r`, `\t` and `\u{1b}` are new
+  escapes, and a name that isn't plain is in quotes, as in `requests{"http route"="/cart"}`, also in `QUERY … BY`.
+  Answers and errors write control characters as escapes, so they stay one line. Prometheus, the Python, Node.js and
+  Rust clients and `nova-cli` take the same limits; `nova-cli` and the Rust client send batches of up to 96 KiB, and
+  `check-config` warns of a `max_request_bytes` below that. **Upgrade replicas before their primary:** a primary
+  refuses a replica that can't read its records with `REPLICA_TOO_OLD`, and the replica follows by itself once it is
+  upgraded. Earlier builds can't read data with such names, and say that it is from a newer version.
+  [Limits](docs/COMMANDS.md#formats-and-limits), [RFC 0016](docs/rfcs/0016-longer-names-and-labels.md)
+
 - **Writes over HTTP take about half the processor time they did.** Nova remembers the series that recent requests
   named, so a name that comes again isn't read, put in order and checked again, and points of one series are found by a
   number rather than by their whole name. Points that come a little late, as they do when several clients write at
@@ -290,6 +310,13 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **On a slow disk, writes waited up to a minute while Nova merged files.** A merged file was synchronized only once it
+  was complete, so up to a gigabyte waited in memory, and the next writes waited for all of it. Large files are now
+  synchronized in parts of 4 MiB while they are written. On a disk that takes 20 MB a second, the longest wait of a write
+  went from 51 seconds to 0.2.
+- **With `failover = "on"`, a primary whose disk hung in the background could stay primary** while its writes waited for
+  room in memory. It now counts that wait as it does for a disk that hangs while it writes the log, so a replica takes
+  over.
 - **A replica that refused a change of its primary never followed again** until a person gave it a new copy. Such a
   change, for example a rollup whose name the replica's own series use already, can never be stored where it was
   refused. The replica now gets a new copy by itself, which has the change. If that happens again right after the copy,
@@ -301,6 +328,15 @@ Nova has not had a release yet.
   to follow, or put a copy in place of changes that only it had, without setting them aside or answering
   `CHANGES_LOST`. Logs go when they are larger than `log_bytes`, or when the disk is almost full. It now always says
   where it is, and the primary compares the terms.
+- **A backup or a replica's copy lost the points of a segment that couldn't be read, without saying so.** The backup
+  now has notes that say which series and times that segment held, and `check-backup` and `restore` show how many. The
+  answer to `BACKUP START` has a sixth number, how many segments the backup lacks, and `BACKUP STATUS`, `/status` and
+  `nova_backup_left_out_segments` say the same of the newest backup. `nova-cli` then warns to keep older backups and
+  exits with 3, as `check-backup` and `restore` do for any note of a missing segment or series. The
+  restored database, and a replica that got such a copy, say in their answers which points they lack, as the server
+  did. **Breaking** only for such backups: they are written in version 2 of `BACKUP`, which earlier builds refuse as
+  newer, so restore them with this version or a later one. Every other backup stays as before.
+  [RFC 0020](docs/rfcs/0020-backup-and-restore.md#damage)
 - **nova-cli left the terminal without echo when it was ended with `kill`** or its terminal closed, during a live
   view, at the prompt or while it asked for a password. It now puts the terminal back first, and ends with 128 and
   the number of the signal. A Linux CI job checks this in a pseudo-terminal.

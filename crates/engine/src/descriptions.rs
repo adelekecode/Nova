@@ -19,12 +19,12 @@ use std::{
 
 use nova_storage::{DescriptionFile, StorageError, StoredDescription, read_descriptions};
 use nova_types::{
-    Counted, InvalidLabels, LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
-    MatchKind, MetricName, NameKind, RESERVED_LABEL, Retention, Selector, SeriesKey,
+    Counted, InvalidLabels, LabelFilter, MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, MatchKind,
+    MetricName, NameKind, RESERVED_LABEL, Retention, STORED_LABEL_BYTES, Selector, SeriesKey,
 };
 use tracing::warn;
 
-use crate::EngineError;
+use crate::{EngineError, durability::Busy};
 
 /// What a client said about one series.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -36,28 +36,36 @@ pub struct Description {
 }
 
 impl Description {
+    /// Its labels have the same limit as those of a series that a client writes, counted on their own. Counting them
+    /// with the series would refuse descriptions that were possible before that limit.
     fn validate(&self, series: &SeriesKey) -> Result<(), InvalidLabels> {
-        let is_text = |text: &str, max_bytes| {
-            !text.is_empty() && text.len() <= max_bytes && !text.chars().any(char::is_control)
-        };
         if self.labels.len() > MAX_LABELS {
             return Err(InvalidLabels::TooMany);
         }
         series.labels.check_writable()?;
+        series.check_written()?;
         let mut names = HashSet::new();
+        let mut bytes = 0;
         for (name, value) in &self.labels {
-            if !is_text(name, MAX_LABEL_NAME_BYTES) {
+            if name.is_empty() {
                 return Err(InvalidLabels::Name);
             }
             if name == RESERVED_LABEL {
                 return Err(InvalidLabels::Reserved);
             }
-            if !is_text(value, MAX_LABEL_VALUE_BYTES) {
+            if value.is_empty() {
                 return Err(InvalidLabels::Value);
             }
             if !names.insert(name) || series.labels.get(name).is_some() {
                 return Err(InvalidLabels::Duplicate);
             }
+            bytes += name.len() + value.len() + STORED_LABEL_BYTES;
+        }
+        if bytes > MAX_WRITTEN_SERIES_BYTES {
+            return Err(InvalidLabels::TooLong {
+                bytes,
+                limit: MAX_WRITTEN_SERIES_BYTES,
+            });
         }
         Ok(())
     }
@@ -213,6 +221,7 @@ impl Descriptions {
         series: Vec<(SeriesKey, Description)>,
         has_points: &dyn Fn(&SeriesKey) -> bool,
         has_room: &dyn Fn(usize) -> Result<(), EngineError>,
+        busy: &Busy,
     ) -> Vec<Result<(), EngineError>> {
         let request = Arc::new(Request {
             series: Mutex::new(series),
@@ -227,7 +236,7 @@ impl Descriptions {
         // Nobody has taken this request yet, so it is among these.
         let requests = std::mem::take(&mut *lock(&self.waiting));
         let file = file.as_mut().expect("the database is open");
-        self.store(file, &requests, has_points, has_room);
+        self.store(file, &requests, has_points, has_room, busy);
         let results = lock(&request.results).take();
         results.unwrap_or_default()
     }
@@ -239,6 +248,7 @@ impl Descriptions {
         requests: &[Arc<Request>],
         has_points: &dyn Fn(&SeriesKey) -> bool,
         has_room: &dyn Fn(usize) -> Result<(), EngineError>,
+        busy: &Busy,
     ) {
         let (count, mut bytes) = {
             let state = self.read();
@@ -281,7 +291,10 @@ impl Descriptions {
         let mut accepted = accepted.into_iter();
         let mut next = 0;
         while next < stored.len() {
-            match file.add(&stored[next..]) {
+            let waiting = busy.on_disk();
+            let added = file.add(&stored[next..]);
+            drop(waiting);
+            match added {
                 Ok(count) => {
                     let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
                     for (_, series, description) in accepted.by_ref().take(count) {

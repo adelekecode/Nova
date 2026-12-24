@@ -380,9 +380,14 @@ fn rollups_that_make_no_sense_or_have_no_room_are_refused() {
         name: name.to_owned(),
         ..cpu()
     };
-    for invalid in ["", "a b", &"a".repeat(255)] {
+    // With `:count`, a name can have 512 bytes more than the metric.
+    let longest = "cpu".len() + 512 - ":count".len();
+    for invalid in ["", "a b", &"a".repeat(longest + 1)] {
         assert_eq!(code(name(invalid)), "ROLLUP_NAME", "{invalid}");
     }
+    let longest = "a".repeat(longest);
+    engine.set_rollup(name(&longest)).unwrap();
+    engine.remove_rollup(&longest).unwrap();
     write(&engine, "taken:sum", [1]);
     assert_eq!(code(name("taken")), "ROLLUP_NAME");
 

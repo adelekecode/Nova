@@ -13,8 +13,9 @@ use std::{
 };
 
 use nova_storage::{
-    Backup, BackupState, BackupWriter, RequiredFiles, Segment as DiskSegment, SegmentFile,
-    StorageError, StoredDeletion, StoredRules, disk_space, is_backup_name,
+    Backup, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, Segment as DiskSegment,
+    SegmentFile, StorageError, StoredDeletion, StoredRules, UnusableSegment, disk_space,
+    is_backup_name,
 };
 use tracing::{info, warn};
 
@@ -22,7 +23,7 @@ use crate::{
     Engine, EngineError, Shared, UtcTime,
     checkpoint::{MAX_CHECKPOINT_RETRY, Stage},
     files::{Bytes, at},
-    logs,
+    gaps, logs,
     retention::Cutoffs,
 };
 
@@ -83,6 +84,8 @@ pub struct BackupSummary {
     pub bytes: u64,
     /// How many blocks were already damaged in the database.
     pub damaged_blocks: u64,
+    /// How many segments it lacks, because they couldn't be read, see [`Backup::left_out_segments`].
+    pub left_out_segments: u64,
 }
 
 impl BackupSummary {
@@ -93,6 +96,7 @@ impl BackupSummary {
             points: contents.points,
             bytes: contents.bytes(),
             damaged_blocks: contents.damaged_blocks(),
+            left_out_segments: contents.left_out_segments,
         }
     }
 }
@@ -198,6 +202,11 @@ struct Captured {
     deletions: Option<Vec<StoredDeletion>>,
     /// The first ones that were added.
     descriptions: Option<usize>,
+    /// Notes about points that can't be read, also of segments that the backup lacks for that reason. Without any,
+    /// the backup has no file for them, and keeps the version that earlier builds read.
+    gaps: Vec<Gap>,
+    /// How many segments the backup lacks, see [`Backup::left_out_segments`].
+    left_out: u64,
     /// What has expired. Damage to it doesn't count.
     cutoffs: Cutoffs,
 }
@@ -432,22 +441,7 @@ impl Shared {
         drop(no_records);
         self.reach(Stage::BackupCaptured)?;
 
-        if let Some(rules) = &captured.rules {
-            writer.add_rules(rules).map_err(on_backup_disk)?;
-        }
-        if let Some(deletions) = &captured.deletions {
-            writer.add_deletions(deletions).map_err(on_backup_disk)?;
-        }
-        if let Some(count) = captured.descriptions {
-            // Also if there are none.
-            writer.add_descriptions(&[]).map_err(on_backup_disk)?;
-            for first in (0..count).step_by(DESCRIPTIONS_PER_PART) {
-                let part = first..count.min(first + DESCRIPTIONS_PER_PART);
-                let part = self.descriptions.stored(part);
-                writer.add_descriptions(&part).map_err(on_backup_disk)?;
-                self.check_backup_is_wanted()?;
-            }
-        }
+        self.add_small_files(&mut writer, &captured)?;
 
         let bytes = captured.segments.iter().map(|segment| segment.file.bytes());
         let bytes = bytes.sum();
@@ -507,6 +501,37 @@ impl Shared {
         }))
     }
 
+    /// Adds the files other than segments that the backup has.
+    fn add_small_files(
+        &self,
+        writer: &mut BackupWriter,
+        captured: &Captured,
+    ) -> Result<(), EngineError> {
+        if let Some(rules) = &captured.rules {
+            writer.add_rules(rules).map_err(on_backup_disk)?;
+        }
+        if let Some(deletions) = &captured.deletions {
+            writer.add_deletions(deletions).map_err(on_backup_disk)?;
+        }
+        if let Some(count) = captured.descriptions {
+            // Also if there are none.
+            writer.add_descriptions(&[]).map_err(on_backup_disk)?;
+            for first in (0..count).step_by(DESCRIPTIONS_PER_PART) {
+                let part = first..count.min(first + DESCRIPTIONS_PER_PART);
+                let part = self.descriptions.stored(part);
+                writer.add_descriptions(&part).map_err(on_backup_disk)?;
+                self.check_backup_is_wanted()?;
+            }
+        }
+        if !captured.gaps.is_empty() {
+            let generation = self.gaps.next_generation();
+            writer
+                .add_gaps(generation, &captured.gaps, captured.left_out)
+                .map_err(on_backup_disk)?;
+        }
+        Ok(())
+    }
+
     /// Waits until all logs before one have moved to segments.
     fn wait_for_segments(&self, log: u64) -> Result<(), EngineError> {
         let mut failing_since = None;
@@ -537,20 +562,45 @@ impl Shared {
         let _same_rules = self.rules.hold();
         let files = self.settled_files()?;
         let store = &files.store;
-        // They keep their place in the database, but the backup can only have what can be read. One whose file was
-        // deleted to make room has only points that expired.
+        let rules = self.rules.get();
+        let cutoffs = Cutoffs::new(
+            Arc::clone(&rules),
+            self.newest()
+                .map_or(timestamp, |newest| newest.min(timestamp)),
+        );
+        // As for damaged blocks, a note of points that have all expired doesn't count, and isn't needed anymore.
+        let lasts = |note: &Gap| {
+            note.block.is_some()
+                || note
+                    .series
+                    .as_ref()
+                    .is_none_or(|key| note.end >= cutoffs.of(key))
+        };
+        let mut gaps: Vec<_> = self.gaps.notes().into_iter().filter(lasts).collect();
+        // They keep their place in the database, but the backup can only have what can be read, and notes say what it
+        // lacks. One whose file was deleted to make room has only points that expired.
+        let mut left_out = 0_u64;
         for unusable in store
             .unusable()
             .iter()
             .filter(|segment| !segment.is_released)
         {
+            let notes: Vec<_> = left_out_notes(unusable, timestamp)
+                .into_iter()
+                .filter(lasts)
+                .collect();
+            if notes.is_empty() {
+                continue;
+            }
             warn!(
                 path = %unusable.path.display(),
                 error = %unusable.error,
-                "a segment can't be read, so the backup doesn't have its points"
+                "a segment can't be read, so the backup doesn't have its points, and notes say which ones they were"
             );
+            left_out += 1;
+            gaps.extend(notes);
         }
-        let rules = self.rules.get();
+        let gaps = gaps::fit(gaps);
         let deletions = self.deletions();
         let descriptions = self.descriptions.len();
         let segments = store.segments().iter().map(|segment| CapturedSegment {
@@ -567,6 +617,8 @@ impl Shared {
                 .then(|| deletions.to_stored()),
             descriptions: (descriptions > 0 || needs(RequiredFiles::DESCRIPTIONS))
                 .then_some(descriptions),
+            gaps,
+            left_out,
             state: BackupState {
                 timestamp,
                 retention_ms: rules
@@ -580,11 +632,7 @@ impl Shared {
                 required: RequiredFiles::default(),
                 rollups: store.readable_rollups(),
             },
-            cutoffs: Cutoffs::new(
-                rules,
-                self.newest()
-                    .map_or(timestamp, |newest| newest.min(timestamp)),
-            ),
+            cutoffs,
         };
         drop(files);
         // Its manifest names all files that the backup has, even if that of the database doesn't yet.
@@ -601,6 +649,9 @@ impl Shared {
                 "DESCRIPTIONS",
             ),
         ];
+        if !captured.gaps.is_empty() {
+            captured.state.required = captured.state.required.with(RequiredFiles::GAPS);
+        }
         let existing = RequiredFiles::existing(&self.directory)?;
         for (_, file, name) in files.into_iter().filter(|(has_file, ..)| *has_file) {
             captured.state.required = captured.state.required.with(file);
@@ -703,6 +754,49 @@ fn on_backup_disk(error: StorageError) -> EngineError {
         ));
     }
     error
+}
+
+/// Returns notes about the points of a segment that can't be read: one for each of its series if the copy of its index
+/// says what they are, or else one for the whole segment. Nothing else that can be read says when its points were, so
+/// that note is for all time, as the server says while it has the segment.
+fn left_out_notes(segment: &UnusableSegment, noticed_ms: i64) -> Vec<Gap> {
+    let note = |series, start, end, points| Gap {
+        segment: segment.number,
+        block: None,
+        fault: GapFault::Unusable,
+        series,
+        start,
+        end,
+        points,
+        noticed_ms,
+        summary: None,
+    };
+    let Some(index) = &segment.index else {
+        return vec![note(None, i64::MIN, i64::MAX, u64::MAX)];
+    };
+    let series = index.series().filter_map(|series| {
+        let (mut start, mut end, mut points) = (i64::MAX, i64::MIN, 0_u64);
+        for block in series.blocks(i64::MIN, i64::MAX) {
+            let stats = block.stats();
+            start = start.min(stats.start);
+            end = end.max(stats.end);
+            points += u64::from(stats.count);
+        }
+        (points > 0).then(|| note(Some(series.key().clone()), start, end, points))
+    });
+    // So many would be joined into one anyway.
+    if index.series().nth(gaps::MAX_WIDE).is_none() {
+        return series.collect();
+    }
+    let (start, end, points) =
+        series.fold((i64::MAX, i64::MIN, 0_u64), |(start, end, points), note| {
+            (
+                start.min(note.start),
+                end.max(note.end),
+                points.saturating_add(note.points),
+            )
+        });
+    vec![note(None, start, end, points)]
 }
 
 /// Returns the name of a backup that started at some time in Unix milliseconds, such as `2026-12-14T021500Z`. The names

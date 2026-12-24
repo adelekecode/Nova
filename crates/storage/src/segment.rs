@@ -101,11 +101,11 @@ impl Drop for SegmentFile {
     fn drop(&mut self) {
         if *self.is_replaced.get_mut() {
             // If this fails, the file is an orphan that the next start removes.
-            let _ = fs::remove_file(&self.path);
+            let _ = crate::watch::on_disk(|| fs::remove_file(&self.path));
             index_copy::remove(&self.path);
         } else if *self.is_released.get_mut() {
             // If this fails, the space stays used until the segment is removed from the manifest.
-            let _ = fs::remove_file(&self.path);
+            let _ = crate::watch::on_disk(|| fs::remove_file(&self.path));
         }
     }
 }
@@ -846,7 +846,7 @@ fn read_index_v1(
 }
 
 pub fn open_file(path: &Path) -> Result<File, StorageError> {
-    File::open(path).map_err(|error| StorageError::io(path, error))
+    crate::watch::on_disk(|| File::open(path)).map_err(|error| StorageError::io(path, error))
 }
 
 /// Reads part of a file. The range must lie within the file, which bounds the allocation.

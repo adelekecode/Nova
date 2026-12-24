@@ -398,13 +398,14 @@ fn invalid_queries_are_rejected() {
         });
         assert_eq!(code(with_operation(operation)), "INVALID_BUCKET");
     }
-    assert_eq!(code(with_groups(&["host", "1st"])), "INVALID_GROUPING");
+    // Any text is a name of a label, but not an empty one.
+    assert_eq!(code(with_groups(&["host", ""])), "INVALID_GROUPING");
     assert_eq!(code(with_groups(&["a", "b", "a"])), "INVALID_GROUPING");
     assert!(with_groups(&["b", "a"]).is_ok());
 
     let selector = Selector {
         matchers: vec![LabelMatcher {
-            name: "not valid".into(),
+            name: String::new(),
             kind: MatchKind::Exists,
             value: String::new(),
         }],
