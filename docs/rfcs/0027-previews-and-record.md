@@ -1,6 +1,6 @@
 # RFC 0027: Previews and a record of administrative commands
 
-- Status: proposed
+- Status: accepted on 24 December 2026
 - Roadmap: Milestone 8, "Administrative dry-run and explain commands", and Milestone 10, "Audit logging for
   administrative actions"
 
@@ -84,6 +84,8 @@ because that would stop writes. A rule also keeps removing: what expires tomorro
 
 `nova-server repair` shows what it would do without `--apply` already, and stays as it is.
 
+`EXPLAIN MERGE` comes last, and shows the merges with the same function that decides them.
+
 ## The record
 
 ### What is recorded
@@ -96,6 +98,10 @@ because that would stop writes. A rule also keeps removing: what expires tomorro
 | Replication | `REPLICA PROMOTE`, `REPLICA OF`, and a promotion by automatic failover |
 | Users | A change of the files with passwords and certificates: the names of users that came, went, or changed |
 | Refusals | Failed logins, and commands that the user has no right to |
+
+**What counts is the effect, and not the name.** Every way to remove points or to change rules is recorded, whatever
+protocol it arrives in. Nova has no command of Redis yet that does either, and none over HTTP. Those that come later,
+such as `TS.DEL`, `TS.ALTER` and `TS.CREATERULE`, belong in the record from the start.
 
 Previews, lists, queries, and writes aren't recorded. Neither is `TS.CREATE` with a limit: every client that may
 write can send it, often once for each of a million series, and it changes nothing about points that exist.
@@ -113,18 +119,38 @@ become the entry `LOGIN` without any arguments.
 **The user of a failed login is only recorded if there is such a user.** People type a password in place of the
 name. The check compares digests, as for logins, so its time tells nothing about which users exist.
 
+**Of a refused command, only the name is recorded,** without its arguments. Whoever sent it had no right to it, so its
+text would only let that client fill the record.
+
+An address of a primary, as in `REPLICA OF`, is recorded without anything before an `@`, since some people write a
+password there.
+
 Text of more than 1 KiB, such as a long selector, is cut, and the entry says how long it was.
+
+**Nobody can make up a line.** Line breaks, other control characters, and invisible ones that change how a terminal
+shows text are escaped once, when the entry is made. So the answer to `AUDIT`, the log, and the file all have the same
+harmless text.
 
 ### Where it is kept
 
 1. **In memory.** `AUDIT [<count>]` shows the newest entries. A quarter of the memory is for refusals. Within each
    part, the oldest go first.
-2. **In the server log,** one line for each entry with the target `nova::audit`. Equal refusals within a minute are
-   one line.
+2. **In the server log,** one line for each entry with the target `nova::audit`. Refusals with the same user, address,
+   command and code are counted in one entry and have one line, for a minute after the first.
 3. **In a file,** if `audit_file` is set: one JSON object per line. Before it would grow beyond `audit_file_bytes`,
    it is renamed to the same name with `.1` at the end, in place of an earlier one. So it takes at most twice as
    much. A line is in the file, and synchronized, before the client has its answer. Refusals aren't in the file,
    because somebody who guesses passwords from many addresses could fill it, and so remove what it is for.
+
+**A thread of its own writes the file,** and no lock of the engine is held meanwhile. Only the client that sent the
+command waits for its line, and for at most 10 seconds. A takeover by automatic failover hands its entry over and goes
+on, and so does stopping the server. Lines that wait for the disk take at most 1 MiB. Those that don't fit are missing
+in the file, and `/status` says so.
+
+**The file is opened for each line,** since administrative commands are rare. So another program can move it away, and a
+disk that was gone can come back, without a restart. Nova creates it with the mode 0600. It has to be a normal file: a
+symbolic link isn't followed, because whoever can write to the directory could make Nova write anywhere with one. A path
+inside the data directory is refused at the start, where `repair`, `restore`, and backups would meet it.
 
 `repair --apply` and `restore` run without a server. They write to the log and, if it is set, to the file.
 
@@ -133,6 +159,12 @@ Text of more than 1 KiB, such as a long selector, is cut, and the entry says how
 - **The file can't be written,** as on a full disk: the command is carried out and answered, since deleting is a way
   out of that. The entry is in memory and in the log, and `/status` and `DOCTOR` report the problem until an entry
   was written again.
+- **The file can't be used at the start,** such as when its directory is missing: the server starts, and reports the
+  same problem. A mistake in the settings is refused, as always.
+- **The disk with the file hangs:** the client has its answer after 10 seconds, and `/status` reports the problem.
+  Everyone else notices nothing.
+- **The server stops while a line is written:** it doesn't wait. A client that has its answer has its line in the file,
+  unless a problem was reported. The entry of one without an answer may only be in the log.
 - **A crash between the command and its entry:** the client had no answer. The server log has the line of the engine
   for a deletion.
 - **A file that ends in the middle of a line,** after a crash: the next entry begins on a new line.
@@ -149,9 +181,9 @@ primary.
 | --- | --- |
 | `EXPLAIN DELETE`, `EXPLAIN RETENTION SET`, `EXPLAIN RETENTION REMOVE`, `EXPLAIN MERGE` | Previews. Right `admin` |
 | `AUDIT [<count>]` | The newest entries, 100 without a count. Right `admin` |
-| `audit_memory_bytes` | Default 1 MiB. 0 keeps none in memory |
-| `audit_file` | A path. Not set by default |
-| `audit_file_bytes` | Default 64 MiB |
+| `audit_memory_bytes` | Default 1 MiB, and at least 64 KiB. Without any memory, equal refusals couldn't be counted, and each would be a line in the log |
+| `audit_file` | A path outside of the data directory. Not set by default |
+| `audit_file_bytes` | Default 64 MiB, and at least 64 KiB |
 
 Clients can't empty the record: that would remove what they just did.
 
@@ -167,7 +199,8 @@ these words were errors before.
 - A password as every argument of every command, over each protocol: it is never in the record, the log, or the
   file.
 - Entries of every size: the memory never exceeds its limit, and refusals never push out a command.
-- The file at its limit, on a full disk, and after a crash in the middle of a line.
+- The file at its limit, on a full disk, after a crash in the middle of a line, and as a symbolic link.
+- A disk that hangs: other clients go on, a promotion and a stop don't wait, and the client has its answer in time.
 
 ## Alternatives
 
@@ -175,13 +208,11 @@ these words were errors before.
 - **The name `ACL LOG`.** Clients of Redis would expect its fields, and only refusals.
 - **A table in Nova itself.** Entries aren't numbers, and a deletion could remove them.
 
-## Open questions
+## Decisions
 
-Recommendations are above. None blocks the parts that only count or keep entries in memory.
-
-1. Are previews commands with `EXPLAIN` in front?
-2. Is the name `AUDIT`, with only `admin` able to read it, and nobody able to empty it?
-3. Is the record on by default in memory and in the server log, with 1 MiB, and the file off until it has a path?
-4. Are refusals recorded, in a part of their own, and left out of the file?
-5. Does a command go on if the file can't be written?
-6. Does a failed login show the name only of users that exist?
+1. Previews are commands with `EXPLAIN` in front.
+2. The name is `AUDIT`. Only `admin` can read it, and nobody can empty it.
+3. The record is on by default in memory, with 1 MiB, and in the server log. The file is off until it has a path.
+4. Refusals are recorded in a part of their own, and left out of the file.
+5. A command goes on if the file can't be written.
+6. A failed login shows the name only of users that exist.

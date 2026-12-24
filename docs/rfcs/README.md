@@ -41,4 +41,4 @@ Copy [the template](template.md) to the next number.
 - [0024: Queries on several cores](0024-queries-on-several-cores.md) (proposed)
 - [0025: Store the index, or not](0025-store-the-index.md)
 - [0026: Automatic failover](0026-automatic-failover.md)
-- [0027: Previews and a record of administrative commands](0027-previews-and-record.md) (proposed)
+- [0027: Previews and a record of administrative commands](0027-previews-and-record.md)
