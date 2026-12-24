@@ -36,6 +36,10 @@ jobs:
       - run: python3 scripts/check_versions.py
       - run: python3 scripts/licenses.py --check
       - run: python3 scripts/soak.py --check
+      - name: Check that answers of the protocol stay the same
+        run: |
+          git fetch --quiet --depth=1 origin main
+          python3 scripts/check_protocol.py FETCH_HEAD
       # What stores and selects data has to stay free of the rules of Prometheus, which only the server may use.
       - name: Check that the engine doesn't use PromQL
         run: |

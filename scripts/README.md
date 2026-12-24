@@ -15,6 +15,12 @@ Small helpers for development. They fail clearly, document what they need, and c
 `python3 scripts/check_versions.py` checks that Nova and its packages for Python and Node.js have the same version,
 because they are released together. It runs in CI and only needs Python 3.11 or newer.
 
+## Answers that stay the same
+
+`python3 scripts/check_protocol.py origin/main` checks that no request and answer in `crates/server/tests/protocol` was
+changed or removed since that commit, because [programs rely on them](../docs/COMPATIBILITY.md). Requests can be added. It
+runs in CI and only needs Python 3.9 or newer. That the server gives these answers is a test of `nova-server`.
+
 ## Licenses
 
 `python3 scripts/licenses.py` writes `THIRD-PARTY-LICENSES.txt` again, which is part of every release.
