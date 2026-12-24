@@ -603,12 +603,8 @@ impl Checkpointer {
             refusals_seen: 0,
         };
         // So that the status is right before the first round. Damage that no one has read yet isn't known.
-        let (_, divided) = checkpointer.sizes_to_merge();
-        checkpointer
-            .shared
-            .metrics
-            .waiting_merges
-            .count(&divided.sizes);
+        let (segments, divided) = checkpointer.sizes_to_merge();
+        checkpointer.count_waiting(&segments, &divided);
         thread::Builder::new()
             .name("nova-checkpoint".into())
             .spawn(move || checkpointer.run())
@@ -1507,7 +1503,7 @@ impl Checkpointer {
             self.keep_reserve();
             let (segments, divided) = self.sizes_to_merge();
             // Also when this merge fails or has no room: then it still waits.
-            self.shared.metrics.waiting_merges.count(&divided.sizes);
+            self.count_waiting(&segments, &divided);
             let next = self
                 .next_relief(&segments, &divided)
                 .or_else(|| next_merge(&divided.sizes));
@@ -1535,6 +1531,12 @@ impl Checkpointer {
                 return Ok(());
             }
         }
+    }
+
+    /// Counts the merges that wait, for the status and [`Engine::preview_merge`](crate::Engine::preview_merge).
+    fn count_waiting(&self, segments: &[Arc<DiskSegment>], divided: &Divided) {
+        let waiting = &self.shared.metrics.waiting_merges;
+        waiting.count(divided, |position| segments[position].points());
     }
 
     /// Returns the segments on disk, and their sizes as the merge policy sees them: with [`FINISHED_BYTES`] for those
@@ -1945,7 +1947,9 @@ pub mod tests {
     use super::{DiskSegment, Stage};
     use crate::{
         Engine, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions, UnclearStart,
-        inspect_logs, logs, repair_logs,
+        inspect_logs, logs,
+        merge_policy::{FAN_OUT, MergePreview},
+        repair_logs,
         retention::tests::{DAY, START, Setup, let_it_run, read, wait_until, write},
     };
 
@@ -2403,6 +2407,42 @@ pub mod tests {
         assert_complete(&engine, written + 500);
         let points = u64::try_from(written + 500).unwrap();
         assert_eq!(engine.metrics().points_written.get(), points);
+    }
+
+    #[test]
+    fn a_preview_says_what_merging_then_does() {
+        let directory = tempdir().unwrap();
+        let fail = |stage| match stage {
+            Stage::Merging => Err(Error::other("injected failure")),
+            _ => Ok(()),
+        };
+        let engine = Engine::open_with_hook(directory.path(), limits(500), hook(fail)).unwrap();
+        for start in 0..FAN_OUT {
+            assert_eq!(engine.preview_merge(), MergePreview::default());
+            let first = i64::try_from(start * 500).unwrap();
+            engine.commit_one(batch(first, 500)).unwrap();
+            wait_until("a segment", || engine.disk_segment_count() == start + 1);
+        }
+        wait_until("a merge", || engine.status().merge_failure.is_some());
+        let (preview, status) = (engine.preview_merge(), engine.status());
+        let expected = MergePreview {
+            merges: 1,
+            segments: FAN_OUT,
+            points: u64::try_from(FAN_OUT * 500).unwrap(),
+            bytes: status.disk_bytes,
+        };
+        assert_eq!(preview, expected);
+        assert_eq!(preview.merges, status.merges_waiting);
+        assert_eq!(preview.bytes, status.merge_waiting_bytes);
+        drop(engine);
+
+        let engine = Engine::open_with_limits(directory.path(), limits(500)).unwrap();
+        wait_until("the merge", || engine.disk_segment_count() == 1);
+        wait_until_idle(&engine);
+        assert_eq!(engine.preview_merge(), MergePreview::default());
+        let merged = engine.shared.read_memory().disk()[0].points();
+        assert_eq!(merged, preview.points);
+        assert_complete(&engine, i64::try_from(FAN_OUT * 500).unwrap());
     }
 
     #[test]

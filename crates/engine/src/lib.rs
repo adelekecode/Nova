@@ -70,6 +70,7 @@ use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
+pub use merge_policy::MergePreview;
 use metrics::Failures;
 pub use metrics::{DamagedLog, EngineMetrics, EngineStatus};
 use nova_index::IndexError;
@@ -1864,6 +1865,13 @@ impl Engine {
         self.shared.write_memory()
     }
 
+    /// Says what merging would do now if no new segments came, as it was last counted where segments are merged. A merge
+    /// that is running still counts. This never waits for the disk.
+    #[must_use]
+    pub fn preview_merge(&self) -> MergePreview {
+        self.shared.metrics.waiting_merges.get()
+    }
+
     /// Describes the engine's current state. This never waits for the disk.
     #[must_use]
     pub fn status(&self) -> EngineStatus {
@@ -1887,8 +1895,8 @@ impl Engine {
             series_warning: memory.series_warning(),
             sealed_segments: memory.sealed_count(),
             disk_segments: disk.len(),
-            merges_waiting: waiting_merges.0,
-            merge_waiting_bytes: waiting_merges.1,
+            merges_waiting: waiting_merges.merges,
+            merge_waiting_bytes: waiting_merges.bytes,
             unusable_segments: memory.unusable_count(),
             gaps: gap_totals.0,
             missing_points: gap_totals.1,
