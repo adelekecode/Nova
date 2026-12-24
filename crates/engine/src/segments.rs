@@ -129,10 +129,13 @@ mod tests {
     use nova_types::{Point, Retention, SeriesKey};
     use tempfile::tempdir;
 
+    use nova_query::{Cancellation, Incomplete, Limits, Operation, Query, Selection, TimeRange};
+
     use super::{SegmentInspection, inspect_segments, list_segments};
     use crate::{
         Description, Engine, EngineError, SEGMENTS_DIRECTORY_NAME,
         checkpoint::tests::{damage_block, remove_both, write_both},
+        retention::tests::wait_until,
         system_time,
     };
 
@@ -176,6 +179,62 @@ mod tests {
         remove_both(&directory.path().join("DELETIONS"));
         let error = inspect_segments(directory.path(), FOREVER).unwrap_err();
         assert_eq!(error.code(), "MISSING_DELETIONS");
+    }
+
+    /// The points of a block that a repair left out stay missing: answers say so after every start, and so does the
+    /// status, but the problem of damaged blocks ends, since there is nothing left to repair.
+    #[test]
+    fn answers_still_lack_what_a_repair_left_out() {
+        let directory = tempdir().unwrap();
+        let points: Vec<_> = (0..10_000).map(|time| (time, 1.0)).collect();
+        add_segment(directory.path(), &points);
+        add_segment(directory.path(), &[(20_000, 2.0)]);
+        let path = list_segments(directory.path()).unwrap()[0].path.clone();
+        // The second block, from 4096 to 8191.
+        damage_block(&path, 1);
+        let block = i64::try_from(nova_storage::MAX_BLOCK_POINTS).unwrap();
+        let lost = (block, 2 * block - 1);
+        let points = nova_storage::MAX_BLOCK_POINTS as u64;
+
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(lacked(&engine), [(lost, Some(points))]);
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap().1;
+        wait_until("a note about the block", || stored().len() == 1);
+        assert_eq!(engine.status().damaged_blocks, (1, points));
+        drop(engine);
+
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert_eq!(repair(inspection).len(), 1);
+        // Twice, since a start deletes the files that are no longer in use, and checks the notes again.
+        for _ in 0..2 {
+            let engine = Engine::open(directory.path()).unwrap();
+            wait_until("the notes to be checked", || {
+                engine.shared.signals.is_waiting()
+            });
+            assert_eq!(lacked(&engine), [(lost, Some(points))]);
+            let status = engine.status();
+            assert_eq!(
+                (status.gaps, status.missing_points, status.damaged_blocks),
+                (1, points, (0, 0))
+            );
+            assert_eq!(
+                engine.range(&cpu(), 0, 30_000).unwrap().len(),
+                10_000 - 4096 + 1
+            );
+        }
+    }
+
+    /// What a query of all points of `cpu` lacks: the times, and at most how many points.
+    fn lacked(engine: &Engine) -> Vec<((i64, i64), Option<u64>)> {
+        let range = TimeRange::new(0, 30_000).unwrap();
+        let query = Query::new(Selection::Series(vec![cpu()]), range, Operation::Points).unwrap();
+        let result = engine.query(&query, &Limits::default(), &Cancellation::new());
+        let incomplete = result.unwrap().incomplete;
+        let times = |missing: &Incomplete| (missing.range.start(), missing.range.end());
+        incomplete
+            .iter()
+            .map(|missing| (times(missing), missing.points))
+            .collect()
     }
 
     /// Adds a live segment to a closed database, and returns nothing that keeps its file in use.
