@@ -392,6 +392,8 @@ pub struct Following {
     pub refused: Option<refused::Refused>,
     /// Whether a connection is open.
     pub connected: bool,
+    /// Set while a copy from the primary waits for room on the disk.
+    pub room: Option<copy::NoRoom>,
     /// When the primary reached which position, by its clock.
     lag: lag::Lag,
     /// When the primary said something last.
@@ -469,6 +471,10 @@ pub struct Hub {
     copy_writer: Mutex<()>,
     /// Held while the file that asks for a copy is written or deleted, so that nobody drops another's names.
     copy_mark: Mutex<()>,
+    /// The primary that the voters chose, which this server follows by itself once it was replaced.
+    rejoin_to: watch::Sender<Option<String>>,
+    /// Why this replaced server can't follow that primary yet, and when it tries again.
+    rejoin_failing: Mutex<Option<rejoin::Failing>>,
     /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
     #[cfg(test)]
     pub(super) copy_held_at: std::sync::atomic::AtomicU8,
@@ -496,6 +502,17 @@ pub struct Hub {
     /// Whether tests make writing a copy fail, as a disk that is full.
     #[cfg(test)]
     pub(super) copy_disk_full: AtomicBool,
+    /// How many bytes tests say the disk has free, instead of the system.
+    #[cfg(test)]
+    pub(super) free_bytes: std::sync::Mutex<Option<u64>>,
+    /// Whether tests keep a replaced server from following the new primary by itself, which most tests of a replaced
+    /// server need. Tests of that let it.
+    #[cfg(test)]
+    pub(super) rejoin_held: AtomicBool,
+    /// After which step tests make setting changes aside for a rejoin end, as if the server crashed there: 1 once the
+    /// file is written, 2 once the file asking for a copy is.
+    #[cfg(test)]
+    pub(super) rejoin_crashes_after: std::sync::atomic::AtomicU8,
     /// How often a handover ended without the replica taking over, for tests.
     #[cfg(test)]
     pub(super) handovers_failed: AtomicU64,
@@ -557,6 +574,8 @@ impl Hub {
             copying_from: Mutex::default(),
             copy_writer: Mutex::default(),
             copy_mark: Mutex::default(),
+            rejoin_to: watch::Sender::new(None),
+            rejoin_failing: Mutex::default(),
             #[cfg(test)]
             copy_held_at: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
@@ -575,6 +594,12 @@ impl Hub {
             promotion_fails: AtomicBool::new(false),
             #[cfg(test)]
             copy_disk_full: AtomicBool::new(false),
+            #[cfg(test)]
+            free_bytes: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            rejoin_held: AtomicBool::new(true),
+            #[cfg(test)]
+            rejoin_crashes_after: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             handovers_failed: AtomicU64::new(0),
             #[cfg(test)]

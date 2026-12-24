@@ -379,6 +379,28 @@ and the load balancer takes the replica out and puts it back again and again. `c
 A replica that is ready can still lack the latest writes. [What a client sees on a
 replica](COMMANDS.md#what-a-client-sees-on-a-replica) says what to expect, and how to read a write of your own.
 
+### An old primary after a takeover
+
+With `failover = "on"`, an old primary that comes back follows the new one by itself. After a crash or a cut network,
+it almost always had writes that the new primary lacks, since with the fast durability a primary confirms before a
+replica has a write. It then:
+
+- writes them to a file in `replaced/` of its data directory, such as `replaced/3-20261216T104500Z.changes`.
+  `nova-server changes <file>` prints them as commands. Nova never sends them again, and never deletes the file: only
+  you do, once you have decided which to send again.
+- gets a **full copy** of the new primary's data, puts it in place, and starts again by itself.
+
+**The copy needs room for a second copy of the data**, beside the first, which goes only once the copy is in place.
+Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `copy_free_bytes`, `/status` shows
+`copy_waits_for_room`, and the server asks again after a minute, then after two, up to once an hour, or as soon as the
+disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
+full can't follow by itself after such a takeover.
+
+If its logs no longer have all of its own writes, it can't keep them, and it stays replaced: `REPLICA` shows
+`rejoin_failing=CHANGES_LOST`, and `/status` says why. Keep its data directory if the writes matter, and start a
+replica with an empty one. `/status` counts the files in `replaced/` as `replaced_changes`; `replaced_restored` counts
+files whose changes are part of the data again, which nobody needs to send.
+
 ### Disk space
 
 Nova looks at the free space of its disk every second. Alert on `nova_disk_low`, which is 1 below a limit:
@@ -805,7 +827,7 @@ the directory, or write `./~/` to use it.
 | `primary_tls` | `false` | true or false | Whether a replica encrypts its connection to the primary |
 | `primary_tls_ca` | not set | a path | Certificates that a replica trusts for its primary, in PEM. Those of the system by default |
 | `primary_allow_unencrypted` | `false` | true or false | Whether a replica may connect without encryption to a primary on another machine. Off by default |
-| `failover` | `off` | off, observe, or on | Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which promotes a replica when the primary is gone. See docs/rfcs/0026-automatic-failover.md |
+| `failover` | `off` | off, observe, or on | Automatic failover: off, the default; observe, which votes and logs what it would do; or on, which promotes a replica when the primary is gone, and has the old primary follow the new one when it comes back. See docs/rfcs/0026-automatic-failover.md |
 | `voters` | not set | a list of hosts and ports, such as ["10.0.0.5:7422", "10.0.0.6:7422", "10.0.0.7:7422"], or with commas between them in an option | The address of every voter for automatic failover, this server included, in the same order on all of them. At least three, such as two servers with data and a witness |
 | `failover_lease_ms` | `4000` | a whole number of at least 500 | How long the primary's lease lasts, in milliseconds. Without one, it confirms no writes once failover is on, and the other voters wait a second longer before they choose another primary |
 | `max_failover_lag_ms` | `10000` | a whole number of at least 1 | How old a replica's data may be, in milliseconds, and the replica still take over by itself: how far behind its primary it was at its last contact, and how long the primary went on after that, by what the other voters heard, less the second in which a replica hears from its primary. Set on the replica; the voters use the value that it sends. With the fast durability, a replica that keeps up is up to about half of max_unsynced_ms behind, plus one synchronization, so keep it well above that |

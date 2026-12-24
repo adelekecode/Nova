@@ -93,13 +93,16 @@ pub fn set_aside(
     after: u64,
     last: u64,
 ) -> Result<(PathBuf, Summary), NotSetAside> {
+    let replaced = directory.join(REPLACED_DIRECTORY);
+    fs::create_dir_all(&replaced)
+        .with_context(|| format!("failed to create {}", replaced.display()))?;
+    if let Some(found) = find_complete(&replaced, term, after, last) {
+        return Ok(found);
+    }
     let mut cursor = engine
         .find_change(after)
         .context("failed to read the logs")?
         .ok_or(NotSetAside::Lost)?;
-    let replaced = directory.join(REPLACED_DIRECTORY);
-    fs::create_dir_all(&replaced)
-        .with_context(|| format!("failed to create {}", replaced.display()))?;
     let path = new_name(&replaced, term);
     let temporary = path.with_extension("new");
     let mut summary = Summary {
@@ -149,6 +152,45 @@ pub fn set_aside(
     }
     written?;
     Ok((path, summary))
+}
+
+/// Deletes what a set-aside that a crash ended left: files in `replaced` of `directory` whose names end in `.new`.
+///
+/// # Errors
+///
+/// Returns an error if one can't be deleted.
+pub fn remove_unfinished(directory: &Path) -> anyhow::Result<()> {
+    let replaced = directory.join(REPLACED_DIRECTORY);
+    let entries = match fs::read_dir(&replaced) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context(format!("failed to read {}", replaced.display())),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "new") {
+            fs::remove_file(&path)
+                .with_context(|| format!("failed to delete {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns a complete file in `replaced` with the changes of `term` after `after` up to `last`, and what it holds: a
+/// set-aside that a crash or another primary ended before the server followed one. A damaged file doesn't count.
+fn find_complete(replaced: &Path, term: u64, after: u64, last: u64) -> Option<(PathBuf, Summary)> {
+    let prefix = format!("{term}-");
+    let mut names: Vec<_> = fs::read_dir(replaced)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&prefix) && name.ends_with(".changes"))
+        .collect();
+    names.sort();
+    names.into_iter().find_map(|name| {
+        let path = replaced.join(name);
+        let summary = print_changes(&path, &mut io::sink()).ok()?;
+        (summary.after == after && after + summary.changes == last).then_some((path, summary))
+    })
 }
 
 /// Returns a name that no file in `replaced` has: the term, then the time in UTC.
@@ -292,9 +334,16 @@ mod tests {
             summary.describe(),
             "3 changes with 2 points from 1970-01-01 00:00:02 UTC to 1970-01-01 00:00:03 UTC"
         );
-        // A second file at the same second gets another name.
-        let (again, _) = set_aside(&engine, directory.path(), 3, 1, last).unwrap();
-        assert_ne!(again, path);
+        // The same changes again use the complete file, as after a crash before the server followed another primary.
+        let (again, summary) = set_aside(&engine, directory.path(), 3, 1, last).unwrap();
+        assert_eq!((&again, &summary), (&path, &expected));
+        // Others get another file, also in the same second.
+        let (other, _) = set_aside(&engine, directory.path(), 3, 2, last).unwrap();
+        assert_ne!(other, path);
+        // What a crash left while one was written goes at the next start.
+        std::fs::write(other.with_extension("new"), "part").unwrap();
+        remove_unfinished(directory.path()).unwrap();
+        assert!(!other.with_extension("new").exists());
 
         let mut out = Vec::new();
         assert_eq!(print_changes(&path, &mut out).unwrap(), expected);

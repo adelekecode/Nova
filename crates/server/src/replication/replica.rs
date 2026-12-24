@@ -29,6 +29,12 @@ use crate::commands::Refusal;
 /// The first pause before connecting again, which doubles after each failure up to [`MAX_PAUSE`].
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(10);
+/// The first pause before a replica asks again for a copy that the disk had no room for, which doubles up to
+/// [`MAX_ROOM_PAUSE`]. Each request makes the primary prepare a copy.
+pub(super) const FIRST_ROOM_PAUSE: Duration = Duration::from_secs(60);
+pub(super) const MAX_ROOM_PAUSE: Duration = Duration::from_secs(60 * 60);
+/// How often a replica that waits for room looks whether the disk has it now.
+const ROOM_CHECK: Duration = Duration::from_secs(1);
 /// How many messages of changes wait to be stored at most. The primary waits beyond that.
 const WAITING_CHANGES: usize = 4;
 
@@ -51,18 +57,33 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         ),
         Err(error) => warn!(%error, "can't read which change this replica refused"),
     }
+    let mut rejoin_to = hub.rejoin_to.subscribe();
+    // The primary that a rejoin gave up on, since only a person can go on.
+    let mut gave_up_on = None;
     loop {
         // A server that was promoted refused nothing of a primary. If it follows one again later, it starts afresh.
         if hub.role() != Role::Replica {
             forget_refusal(&hub, "this server isn't a replica").await;
         }
         while hub.follow_options().is_none() || hub.role() != Role::Replica {
+            let to = rejoin_to.borrow().clone();
+            #[cfg(test)]
+            let to = to.filter(|_| !hub.rejoin_held.load(Ordering::Relaxed));
+            if hub.role() == Role::Replaced && to.is_some() && to != gave_up_on {
+                match rejoin(&hub, &mut rejoin_to, &mut promotions, &mut shutdown).await {
+                    Rejoined::Stopped => return,
+                    Rejoined::GaveUp(address) => gave_up_on = Some(address),
+                    Rejoined::Follows | Rejoined::RoleChanged => {}
+                }
+                continue;
+            }
             tokio::select! {
                 changed = retarget.changed() => {
                     if changed.is_err() {
                         return;
                     }
                 }
+                _ = rejoin_to.changed() => {}
                 Some(promotion) = promotions.recv() => {
                     // The role changed while it was asked.
                     if promotion.force {
@@ -90,6 +111,7 @@ async fn follow_while_replica(
     shutdown: &mut watch::Receiver<bool>,
 ) {
     let mut pause = FIRST_PAUSE;
+    let mut room_pause = FIRST_ROOM_PAUSE;
     loop {
         #[cfg(test)]
         if hub.cut_from_primary.load(Ordering::Relaxed) {
@@ -117,7 +139,7 @@ async fn follow_while_replica(
         // After a refusal that came back after a copy, the next copy waits, and so does joining, which would only bring
         // the change again.
         if let Some(wait) = copy_after_refusal(hub).await {
-            if !pause_unless_stopped(hub, wait, promotions, retarget, shutdown).await {
+            if !pause_unless_stopped(hub, wait, None, promotions, retarget, shutdown).await {
                 return;
             }
             continue;
@@ -131,13 +153,18 @@ async fn follow_while_replica(
             return;
         }
         let mut is_refused = false;
+        let mut no_room = None;
         match result {
-            Ok(None) => pause = FIRST_PAUSE,
+            Ok(None) => {
+                pause = FIRST_PAUSE;
+                room_pause = FIRST_ROOM_PAUSE;
+            }
             Ok(Some(promotion)) => {
                 promote_now(hub, promotion).await;
             }
             Err(error) => {
                 let refused = error.downcast_ref::<RefusedChange>().cloned();
+                no_room = error.downcast_ref::<copy::NoRoom>().cloned();
                 let error = format!("{error:#}");
                 warn!(%error, "can't follow the primary");
                 hub.note_following(|following| following.failure = Some(error));
@@ -156,26 +183,48 @@ async fn follow_while_replica(
             pause = FIRST_PAUSE;
             continue;
         }
-        if !pause_unless_stopped(hub, pause, promotions, retarget, shutdown).await {
+        // Asking for a copy again makes the primary prepare one: not before the disk has room, or after a long pause.
+        let (wait, room) = if let Some(mut no_room) = no_room {
+            no_room.next_try_ms = Some(
+                super::primary::now_ms()
+                    .saturating_add(i64::try_from(room_pause.as_millis()).unwrap_or(i64::MAX)),
+            );
+            let needed = no_room.needed;
+            hub.note_following(|following| following.room = Some(no_room));
+            let wait = room_pause;
+            room_pause = (room_pause * 2).min(MAX_ROOM_PAUSE);
+            (wait, Some(needed))
+        } else {
+            (pause, None)
+        };
+        if !pause_unless_stopped(hub, wait, room, promotions, retarget, shutdown).await {
             return;
         }
         pause = (pause * 2).min(MAX_PAUSE);
     }
 }
 
-/// Waits for `pause` while not connected. Returns `false` once the server shuts down or isn't a replica anymore.
+/// Waits for `pause` while not connected, and with `room`, no longer than until the disk has that many bytes free.
+/// Returns `false` once the server shuts down or isn't a replica anymore.
 async fn pause_unless_stopped(
     hub: &Arc<Hub>,
     pause: Duration,
+    room: Option<u64>,
     promotions: &mut mpsc::Receiver<Promotion>,
     retarget: &mut watch::Receiver<u64>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
     let paused = sleep(pause);
     tokio::pin!(paused);
+    let mut checks = interval(ROOM_CHECK);
     loop {
         tokio::select! {
             () = &mut paused => return true,
+            _ = checks.tick(), if room.is_some() => {
+                if room.is_some_and(|needed| hub.free_bytes().is_ok_and(|free| free >= needed)) {
+                    return true;
+                }
+            }
             Some(promotion) = promotions.recv() => {
                 // Not connected: only a forced promotion can happen.
                 if promotion.force {
@@ -309,6 +358,109 @@ async fn copy_after_refusal(hub: &Arc<Hub>) -> Option<Duration> {
             warn!(%error, "can't ask for a new copy");
             hub.note_following(|following| following.failure = Some(error));
             Some(MAX_PAUSE)
+        }
+    }
+}
+
+/// How [`rejoin`] ended.
+enum Rejoined {
+    /// This server follows the primary that the voters chose.
+    Follows,
+    /// Only a person can go on: the refusal says why.
+    GaveUp(String),
+    /// A person, or the voters, made it something else than a replaced server.
+    RoleChanged,
+    Stopped,
+}
+
+/// Has a server that the voters replaced follow the primary that they chose, as `REPLICA OF` would, with automatic
+/// failover on: if it has changes that the primary lacks, it sets them aside and gets a copy. Tries again after a
+/// failure, and goes on with another primary that the voters choose meanwhile.
+async fn rejoin(
+    hub: &Arc<Hub>,
+    to: &mut watch::Receiver<Option<String>>,
+    promotions: &mut mpsc::Receiver<Promotion>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Rejoined {
+    let mut pause = FIRST_PAUSE;
+    let mut room_pause = FIRST_ROOM_PAUSE;
+    loop {
+        let Some(address) = to.borrow_and_update().clone() else {
+            return Rejoined::RoleChanged;
+        };
+        if hub.role() != Role::Replaced {
+            hub.note_rejoin_failing(None);
+            return Rejoined::RoleChanged;
+        }
+        let result = tokio::select! {
+            result = hub.follow_other(&address) => result,
+            _ = shutdown.changed() => return Rejoined::Stopped,
+        };
+        let refusal = match result {
+            Ok((text, set_aside)) => {
+                hub.note_rejoin_failing(None);
+                info!(
+                    primary = address,
+                    answer = text,
+                    set_aside = set_aside.unwrap_or_default(),
+                    "this server, which the voters replaced, follows the primary that they chose"
+                );
+                hub.follow_latest(to, &address).await;
+                return Rejoined::Follows;
+            }
+            Err(refusal) => refusal,
+        };
+        let wait = if refusal.code == "DISK_FULL" {
+            let wait = room_pause;
+            room_pause = (room_pause * 2).min(MAX_ROOM_PAUSE);
+            wait
+        } else {
+            let wait = pause;
+            pause = (pause * 2).min(MAX_PAUSE);
+            wait
+        };
+        let gives_up = refusal.code == "CHANGES_LOST";
+        warn!(
+            primary = address,
+            code = refusal.code,
+            error = refusal.message,
+            "this server, which the voters replaced, can't follow the primary that they chose"
+        );
+        let next_try_ms = (!gives_up).then(|| {
+            super::primary::now_ms()
+                .saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX))
+        });
+        hub.note_rejoin_failing(Some(super::rejoin::Failing {
+            code: refusal.code,
+            text: refusal.message,
+            next_try_ms,
+        }));
+        if gives_up {
+            return Rejoined::GaveUp(address);
+        }
+        let paused = sleep(wait);
+        tokio::pin!(paused);
+        loop {
+            tokio::select! {
+                () = &mut paused => break,
+                _ = to.changed() => {
+                    pause = FIRST_PAUSE;
+                    room_pause = FIRST_ROOM_PAUSE;
+                    break;
+                }
+                Some(promotion) = promotions.recv() => {
+                    if promotion.force {
+                        promote_now(hub, promotion).await;
+                        if hub.role() != Role::Replaced {
+                            hub.note_rejoin_failing(None);
+                            return Rejoined::RoleChanged;
+                        }
+                    } else {
+                        promotion.into_answer().send(Err(Refusal::new("NOT_REPLICA", "this server isn't a replica")));
+                    }
+                }
+                _ = shutdown.changed() => return Rejoined::Stopped,
+            }
         }
     }
 }

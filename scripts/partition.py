@@ -10,7 +10,9 @@ The clients reach every server at all times: only the links between the servers 
   one is elected only after the voters' extra second. So no server may confirm a write that was sent after another
   one confirmed a write, and answer it within a second of that.
 - Every confirmed write is on the last primary, or in a file in `replaced/` of the server that confirmed it, which
-  `REPLICA OF` writes when that server follows the new primary. Nothing is dropped silently.
+  that server writes when it follows the new primary. Nothing is dropped silently.
+- A server that was replaced follows the new primary by itself, without `REPLICA OF`, once the links are well again:
+  it sets aside what only it had, and gets a copy if it needs one.
 - A primary cut off from the others is replaced in less than 7 seconds, as RFC 0026 promises with the default lease.
   Links to only one voter, or between the replicas and the primary alone, change nothing, not even the term.
 - Once all links are well again, there is exactly one primary, and it confirms writes.
@@ -47,6 +49,9 @@ EXTRA_SECONDS = 1.0
 READ_CHUNK = 5_000
 # What `REPLICA` says of failover: who a server takes for the primary, whom it waits for, and why the voters refused it.
 FAILOVER_FACTS = ("role", "failover_term", "failover_failing", "failover_waits_for", "failover_refused", "failure")
+# What `REPLICA` says of a server that doesn't follow the new primary by itself.
+REJOIN_FACTS = ("role", "primary", "connected", "rejoin_failing", "rejoin_next_try_ms", "copy_needs_bytes",
+                "copy_free_bytes", "copy_next_try_ms", "replaced_changes", "failure")
 # How often the facts are read during a cut.
 SAMPLE_SECONDS = 0.5
 
@@ -401,29 +406,34 @@ class Cluster:
         self.wait(f"a confirmed write on the primary after {title}", 30,
                   lambda: self.confirmed_by(primary, since))
         for voter in self.data_voters():
-            if voter == primary:
-                continue
-            report = replica_report(self.servers[voter].address) or {}
-            if report.get("role") == "replaced":
-                self.rejoin(voter, primary)
-        for voter in self.data_voters():
             if voter != primary:
-                self.wait(f"voter {voter} to follow voter {primary}", 120, lambda voter=voter: self.follows(voter))
+                self.follows_by_itself(title, voter, primary, since)
         return primary
+
+    def follows_by_itself(self, title, voter, primary, since):
+        """Waits until `voter` follows `primary` without help, as a server that was replaced does with failover on,
+        also when it needs a copy first. Says why if it doesn't."""
+        report = replica_report(self.servers[voter].address) or {}
+        was = report.get("role")
+        try:
+            self.wait(f"voter {voter} to follow voter {primary} by itself after {title}", 180,
+                      lambda: self.follows(voter))
+        except Failure:
+            report = replica_report(self.servers[voter].address) or {}
+            facts = {name: report[name] for name in REJOIN_FACTS if name in report}
+            raise Failure(f"voter {voter} doesn't follow voter {primary} by itself after {title}: {facts}") from None
+        if was == "replaced":
+            report = replica_report(self.servers[voter].address) or {}
+            files, copies = report.get("replaced_changes", "0"), report.get("copies", "0")
+            print(f"{title}: voter {voter}, which was replaced, follows voter {primary} by itself "
+                  f"{time.monotonic() - since:.1f} s after the links were well, with {files} files of its own changes "
+                  f"and {copies} copies", flush=True)
 
     def follows(self, voter):
         report = replica_report(self.servers[voter].address) or {}
         # Writes go on, so it is rarely exactly where the primary is.
         return (report.get("role") == "replica" and report.get("connected") == "true"
                 and int(report.get("behind_changes", "-1")) in range(0, 1_000) and "fits_primary" not in report)
-
-    def rejoin(self, voter, primary):
-        """`REPLICA OF` makes a replaced server follow the new primary, and sets aside what only it had."""
-        server = self.servers[voter]
-        answer = request(server.address, f"REPLICA OF {self.servers[primary].address}", timeout=60.0)
-        print(f"voter {voter}: REPLICA OF voter {primary}: {answer}", flush=True)
-        if answer is None or not answer.startswith("OK"):
-            self.fail(f"REPLICA OF on voter {voter} answered {answer!r}")
 
     def cut_off(self, title, cut, expect_takeover, seconds):
         """Applies a cut, and checks whether another server took over, and how fast. With `None` for

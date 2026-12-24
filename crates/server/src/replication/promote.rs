@@ -555,9 +555,9 @@ impl Hub {
         *state = promoted;
         drop(state);
         drop(gate);
-        if was == Role::Replica {
-            // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data. A
-            // crash leaves what the next start finishes.
+        {
+            // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data, also
+            // when it was replaced or handed over. A crash leaves what the next start finishes.
             let mark = self
                 .copy_mark
                 .lock()
@@ -779,6 +779,13 @@ pub fn show(report: &Report) -> String {
         if primary.unfit.is_some() {
             field("fits_primary", &false);
         }
+        if let Some(room) = &primary.room {
+            field("copy_needs_bytes", &room.needed);
+            field("copy_free_bytes", &room.free);
+            if let Some(next) = room.next_try_ms {
+                field("copy_next_try_ms", &next);
+            }
+        }
         failure = primary.failure.as_deref();
     }
     for replica in &report.replicas {
@@ -825,6 +832,18 @@ pub fn show(report: &Report) -> String {
                 .collect();
             field("failover_refused", &refused.join(","));
         }
+    }
+    if let Some(failing) = &report.rejoin_failing {
+        field("rejoin_failing", &failing.code);
+        if let Some(next) = failing.next_try_ms {
+            field("rejoin_next_try_ms", &next);
+        }
+    }
+    if report.set_aside.0 > 0 {
+        field("replaced_changes", &report.set_aside.0);
+    }
+    if report.restored.0 > 0 {
+        field("replaced_restored", &report.restored.0);
     }
     if let Some(failure) = failure {
         field("failure", &failure.replace(['\r', '\n'], " "));
@@ -935,6 +954,9 @@ mod tests {
             replicas: Vec::new(),
             primary: None,
             failover: Some(failover),
+            rejoin_failing: None,
+            set_aside: (0, 0),
+            restored: (0, 0),
         };
         let line = show(&report);
         assert!(
