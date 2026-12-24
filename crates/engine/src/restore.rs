@@ -180,7 +180,7 @@ pub fn restore(
 
 /// Restores a backup as [`restore`] does, and then the changes after it, up to a chosen moment, from the logs of the
 /// data directory that it was made of. Those logs are only read, and that directory is locked meanwhile, so its server
-/// mustn't run. The new database replays them at its first start.
+/// mustn't run. The changes are carried out in order, as a replica carries out those of its primary.
 ///
 /// # Errors
 ///
@@ -234,11 +234,11 @@ fn restore_at(
             }
             let (stopped, parts) =
                 until::plan(backup, first_log, checked.backup.timestamp, now, logs_options)?;
-            Some((first_log, stopped, parts))
+            Some((stopped, parts))
         }
         None => None,
     };
-    let log_bytes = planned.as_ref().map_or(0, |(_, _, parts)| {
+    let log_bytes = planned.as_ref().map_or(0, |(_, parts)| {
         parts
             .iter()
             .map(|part| part.cut)
@@ -256,7 +256,7 @@ fn restore_at(
     created
         .and_then(|_| sync::parent(&marker))
         .map_err(|error| at(&marker, error))?;
-    let _lock = lock_directory(directory)?;
+    let lock = lock_directory(directory)?;
     // Before the files that need it.
     nova_storage::needs::note(directory, nova_storage::needs::needed(backup))
         .map_err(|error| at(directory, error))?;
@@ -271,13 +271,14 @@ fn restore_at(
     let mut report = restore.report;
     let (writer, first_log) = (restore.writer, restore.first_log);
     add_logs(directory, first_log)?;
-    if let Some((planned_first, stopped, parts)) = planned {
-        debug_assert_eq!(planned_first, first_log);
-        until::copy(directory, &parts)?;
-        report.logs = Some(stopped);
-    }
     reach(Step::Files)?;
     writer.finish(first_log)?;
+    if let Some((stopped, parts)) = planned {
+        // The marker stays until every change is there.
+        drop(lock);
+        until::apply(directory, &parts, options.disk)?;
+        report.logs = Some(stopped);
+    }
     reach(Step::Manifest)?;
     fs::remove_file(&marker)
         .and_then(|()| sync::parent(&marker))

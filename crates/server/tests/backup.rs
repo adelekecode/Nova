@@ -307,6 +307,74 @@ fn allow_damage_restores_what_is_left() {
     assert_eq!(client.send("RETENTION"), "RETENTION forever 0");
 }
 
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_millis()).unwrap()
+}
+
+/// A DELETE by mistake is undone with a backup and the logs after it, up to the moment before it, as the guide says.
+#[test]
+fn a_restore_with_logs_goes_to_the_moment_before_a_mistake() {
+    let places = Places::new();
+    let data = places.data();
+    let archive = ["--log-archive-max-bytes", "1GiB"];
+    let backups = places.backups();
+    let arguments = [
+        &["--backup-dir", backups.to_str().unwrap(), "--min-free-disk-bytes", "0"][..],
+        &archive,
+    ]
+    .concat();
+    let mut server = ServerProcess::spawn_with(&data, &arguments);
+    let mut client = Client::open(server.wait_until_ready());
+    for command in ["WRITE cpu 1 1", "WRITE cpu 2 2", "WRITE cpu 3 3"] {
+        assert_eq!(client.send(command), "OK");
+    }
+    assert!(client.send("BACKUP START a").starts_with("BACKUP a 3 "));
+    assert_eq!(client.send("WRITE cpu 4 4"), "OK");
+    // A whole second after the last write that is to stay, and a mark more than that before the mistake.
+    let moment = (now_ms() / 1000 + 2) * 1000;
+    thread::sleep(Duration::from_millis(u64::try_from(moment + 1200 - now_ms()).unwrap()));
+    for command in ["DELETE cpu ALL", "WRITE cpu 5 5"] {
+        assert_eq!(client.send(command), "OK");
+    }
+    server.kill();
+
+    let backup = backups.join("a");
+    let until = nova_engine::UtcTime::from_millis(moment).to_string();
+    let logs = data.to_str().unwrap();
+    let restored = places.0.path().join("restored");
+    let (code, output) = restore(&backup, &restored, &["--logs", logs, "--until", &until]);
+    assert_eq!(code, Some(0), "{output}");
+    for expected in ["Carried out     1 change ", "Stopped at      ", "Between marks   "] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert!(output.contains(&format!("--logs {logs} --until {until}")), "{output}");
+    {
+        let (_server, mut client) = places.serve(&restored);
+        assert_eq!(client.send("RANGE cpu 0 10"), "POINTS 4 1 1;2 2;3 3;4 4");
+    }
+
+    // Without a moment, to the end.
+    let everything = places.0.path().join("everything");
+    let (code, output) = restore(&backup, &everything, &["--logs", logs]);
+    assert_eq!(code, Some(0), "{output}");
+    assert!(output.contains("the end of the logs"), "{output}");
+    let (_server, mut client) = places.serve(&everything);
+    assert_eq!(client.send("RANGE cpu 0 10"), "POINTS 1 5 5");
+
+    // A moment before the backup, and one in the future, are refused, and nothing is written.
+    let refused = places.0.path().join("refused");
+    for until in ["2000-01-01T00:00:00Z", "2999-01-01T00:00:00Z"] {
+        let (code, output) = restore(&backup, &refused, &["--logs", logs, "--until", until]);
+        assert_eq!(code, Some(1), "{output}");
+        assert!(!refused.exists());
+    }
+    let (code, output) = restore(&backup, &refused, &["--until", "2000-01-01T00:00:00Z"]);
+    assert_eq!(code, Some(2), "{output}");
+}
+
 /// A segment that can't be read isn't in a backup, and the script that deletes old ones must stop at it. So the backup
 /// says how many it lacks, also once the server has restarted.
 #[test]

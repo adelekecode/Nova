@@ -1,21 +1,18 @@
 //! Which logs of an old data directory a restore replays after a backup, and where it stops (RFC 0020, part 3).
 //!
-//! The logs are copied into the new database as its live logs, the last one cut where the restore stops, and its first
-//! start replays them as any start does. Deletions, limits, rollups and created series are commands in the logs, so they
-//! come back in their order.
+//! Their changes are carried out in the new database as a replica carries out those of its primary, up to the place
+//! where the restore stops. Deletions, limits, rollups and created series are commands in the logs, so they come back
+//! in their order.
 
-use std::{
-    fs::{self, File, OpenOptions},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use nova_storage::{
-    LogPosition, Moment, MomentsEnd, WalError,
+    Change, LogPosition, Moment, MomentsEnd, WalError,
     position::{LogStart, Noted},
-    read_moments, sync,
+    read_changes, read_moments,
 };
 
-use crate::{EngineError, UtcTime, files::at, logs};
+use crate::{DiskLimits, Engine, EngineError, EngineOptions, UtcTime, logs};
 
 /// Marks further apart than this say that the clock jumped, or that the log wasn't synchronized for a while.
 const JUMP_MS: i64 = 60_000;
@@ -44,7 +41,7 @@ pub struct Stopped {
     /// The log and the byte in front of which it stopped.
     pub log: u64,
     pub byte: u64,
-    /// The changes that it replays.
+    /// The changes that it carried out.
     pub changes: u64,
     /// The time of the last mark before the place where it stopped, and of the first one after it in the same log, if
     /// there are.
@@ -260,25 +257,44 @@ fn refuse<T>(text: String) -> Result<T, EngineError> {
     Err(refusal(text))
 }
 
-/// Copies the logs into the new database, the last one cut where the restore stops, in place of the empty log that a
-/// restore begins with. Each copy is complete before it gets its name.
-pub(super) fn copy(directory: &Path, parts: &[Part]) -> Result<(), EngineError> {
+/// How many bytes of changes are carried out at a time.
+const BATCH_BYTES: usize = 4 << 20;
+
+/// Carries out the changes of the logs in the database that a restore has written, in order, as a replica carries out
+/// those of its primary. So deletions and other commands take effect as they did, which a start, that only replays
+/// writes, wouldn't do.
+pub(super) fn apply(directory: &Path, parts: &[Part], disk: DiskLimits) -> Result<(), EngineError> {
+    let options = EngineOptions {
+        disk,
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_restoring(directory, options)?;
+    let mut payloads = Vec::new();
+    let mut bytes = 0;
     for part in parts {
-        let to = logs::path(directory, part.number);
-        let temporary = to.with_extension("restoring");
-        fs::copy(&part.path, &temporary).map_err(|error| at(&temporary, error))?;
-        let file = OpenOptions::new()
-            .write(true)
-            .open(&temporary)
-            .map_err(|error| at(&temporary, error))?;
-        file.set_len(part.cut).map_err(|error| at(&temporary, error))?;
-        sync::file(&file).map_err(|error| at(&temporary, error))?;
-        drop(file);
-        fs::rename(&temporary, &to).map_err(|error| at(&to, error))?;
+        let mut failed = None;
+        read_changes(&part.path, 0, part.cut, |_, change| {
+            let Change::Write(payload) = change else {
+                return true;
+            };
+            payloads.push(payload.to_vec());
+            bytes += payload.len();
+            if bytes < BATCH_BYTES {
+                return true;
+            }
+            bytes = 0;
+            let applied = engine.apply_changes(&payloads);
+            payloads.clear();
+            failed = applied.err();
+            failed.is_none()
+        })
+        .map_err(|error| refusal(format!("{} can't be read: {error}", part.path.display())))?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
     }
-    File::open(directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| at(directory, error))
+    engine.apply_changes(&payloads)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -323,8 +339,8 @@ mod tests {
         points.iter().map(|point| point.timestamp).collect()
     }
 
-    /// A database with a backup after points 1 to 3, and points 4 to 7 after it, with a moment between 5 and 6. Some
-    /// of the later ones are in a kept log.
+    /// A database with a backup after points 1 to 3, and points 4 to 7 after it, with a moment between 5 and 6, when
+    /// points 1 to 5 are deleted. Some of the later ones are in a kept log.
     fn old_database(old: &Path, backups: &Path) -> i64 {
         let engine = Engine::open_with_options(old, engine_options(7)).unwrap();
         write(&engine, 1..=3);
@@ -335,6 +351,9 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         let moment = system_time();
         thread::sleep(Duration::from_millis(20));
+        engine
+            .delete_series("cpu".parse().unwrap(), 1, 5)
+            .unwrap();
         write(&engine, 6..=7);
         moment
     }
@@ -349,16 +368,17 @@ mod tests {
             until,
         };
         let options = RestoreOptions::default();
-        for (name, until, expected) in [
-            ("end", Until::End, 1..=7),
-            ("moment", Until::Time(moment), 1..=5),
+        for (name, until, changes, expected) in [
+            ("end", Until::End, 5, &[6, 7][..]),
+            ("moment", Until::Time(moment), 2, &[1, 2, 3, 4, 5]),
         ] {
             let restored = places.path().join(name);
             let report = restore_with_logs(&backup, &restored, options, &logs(until)).unwrap();
             let stopped = report.logs.unwrap();
-            assert_eq!(stopped.changes, *expected.end() as u64 - 3, "{name}");
+            assert_eq!(stopped.changes, changes, "{name}");
             assert_eq!(stopped.is_end, until == Until::End, "{name}");
-            assert_eq!(timestamps(&restored), expected.collect::<Vec<_>>(), "{name}");
+            assert_eq!(stopped.is_moment, until != Until::End, "{name}");
+            assert_eq!(timestamps(&restored), expected, "{name}");
         }
         // The backup alone.
         let restored = places.path().join("alone");

@@ -271,6 +271,8 @@ struct AfterUnfinished {
 /// Lets tests observe or fail the steps of a checkpoint.
 #[derive(Default)]
 struct Hook {
+    /// Opens a directory that a restore is still writing, to carry out the changes after its backup.
+    is_restoring: bool,
     #[cfg(test)]
     call: Option<Box<dyn Fn(Stage) -> std::io::Result<()> + Send + Sync>>,
     /// Replaces both clocks.
@@ -946,6 +948,15 @@ impl Engine {
         Self::open_with_hook(data_directory.as_ref(), options, Hook::default())
     }
 
+    /// Opens a directory that a restore has written, before it is complete, to carry out the changes after its backup.
+    fn open_restoring(directory: &Path, options: EngineOptions) -> Result<Self, EngineError> {
+        let hook = Hook {
+            is_restoring: true,
+            ..Hook::default()
+        };
+        Self::open_with_hook(directory, options, hook)
+    }
+
     fn open_with_hook(
         directory: &Path,
         options: impl Into<EngineOptions>,
@@ -962,7 +973,11 @@ impl Engine {
         } = options.into();
         let keep_logs = replication.map(|replication| replication.keep_log_bytes);
         // Recovery removes files, so the lock must be held before it starts.
-        let directory_lock = lock_data_directory(directory)?;
+        let directory_lock = if hook.is_restoring {
+            lock_known_directory(directory)?
+        } else {
+            lock_data_directory(directory)?
+        };
         // Before the first file that this build writes.
         needs::note(directory, needs::needed(directory)).map_err(WalError::from)?;
         let healed = heal_small_files(directory)?;
@@ -2904,6 +2919,11 @@ fn open_active_log(
 /// so a leftover lock file never blocks a restart. Fails if the directory can't be a database.
 fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
     restore::refuse_unusable(directory)?;
+    lock_known_directory(directory)
+}
+
+/// Does the same for a directory that can be opened, also one that a restore is still writing.
+fn lock_known_directory(directory: &Path) -> Result<File, EngineError> {
     // Before anything can be changed, and again with the lock, which a later version can have held until now.
     let this = needs::Version::this();
     needs::check(directory, this).map_err(EngineError::NeedsNewerVersion)?;

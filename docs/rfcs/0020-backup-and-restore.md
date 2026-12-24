@@ -440,9 +440,11 @@ can stop. Every restore prints the distance between the two marks around the pla
 nova-server restore <backup> --logs <old data directory> [--until 2026-12-14T13:59:00Z | --until-position 42:81234]
 ```
 
-The backup is restored as in part 1. Then the logs of the old data directory, archived and live, are replayed from the
-first one that the backup needs, as a start replays them. Deletions, limits, rollups and created series are commands in
-the logs, so they come back in their order, with the limits of that moment.
+The backup is restored as in part 1. Then the changes in the logs of the old data directory, archived and live, are
+carried out in the new database, from the first log that the backup needs, as a replica carries out those of its
+primary. Deletions, limits, rollups and created series are commands in the logs, so they come back in their order,
+with the limits of that moment. Copying the logs for the first start to replay wouldn't do: a start only replays
+writes, since the commands before the last one are in the files already.
 
 - **Without `--until`, it goes to the end:** the backup and every log there is, to the last intact write. This is the
   most common need after an accident, and the last second before it has no later mark.
@@ -459,7 +461,7 @@ the logs, so they come back in their order, with the limits of that moment.
   with the moments around it. `--until-position <log>:<byte>` stops in front of an exact place instead, which the
   output of every restore names.
 - **It always prints where it really stopped:** the time of the last mark before it, the distance to the next one, the
-  log and the byte, and how many changes it replayed.
+  log and the byte, and how many changes it carried out.
 - **The old data directory is only read.** The restore takes the lock that the server takes, so it refuses while the
   server runs there, and while it reads, that server can't start.
 
@@ -485,8 +487,8 @@ Positions of replication fit this: every archived log begins with the ID of its 
   position of its first log, and a checksum of its own. Earlier builds ignore it. A damaged one counts as missing: the
   backup alone can still be restored, and with `--logs` it is refused. A restore with `--logs` also refuses logs of
   another stream, and a gap in the positions.
-- **A restored database gets a new stream ID,** and its logs numbers after the last log that was replayed. Its replicas
-  need a copy, as after any restore.
+- **A restored database gets a new stream ID.** Its own logs have the changes that the restore carried out, without
+  positions of the old stream. Its replicas need a copy, as after any restore.
 - **A replica can keep an archive of its own.** Its logs have the positions of its primary's stream, so its archive
   fits the primary's backups, and serves when the primary's disk is gone.
 
