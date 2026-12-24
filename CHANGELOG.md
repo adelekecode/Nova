@@ -310,6 +310,11 @@ Nova has not had a release yet.
   place of `ERR TOO_MANY_CONNECTIONS ...`, which libraries for Redis couldn't read. nova-cli and the Rust client still
   show the code, and the Node.js package says that all connections are taken. Update them together with the server: an
   older nova-cli takes the new line for a normal answer. [Codes](docs/COMMANDS.md#formats-and-limits)
+- **Reading a block from disk takes 10 to 30% less time.** Queries read its bytes and decode its columns into the
+  memory of the blocks they read before, and check that its timestamps ascend eight at a time, which the processor does
+  with wide instructions. On a Mac, an hourly maximum over a million points whose values change took 2.7 ms instead of
+  3.0 ms, and reading them all 8.7 ms instead of 9.3 ms. Answers are the same.
+  [ADR 0003](docs/adr/0003-reading-blocks.md)
 - **Aggregations over values that rarely change take a fraction of the time.** A block whose values are stored as
   runs of one value at a regular interval is added up run by run, without unpacking its points, wherever no other
   block overlaps it. On a Mac, an hourly maximum over a million points of one constant series took 0.24 ms instead of

@@ -182,7 +182,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Optional LZ4/Zstandard compression for appropriate blocks. Names, labels, and the index of a segment are
   compressed with LZ4. Zstandard would save too little ([RFC 0014](docs/rfcs/0014-segment-format-2.md))
 - [x] Codec selection by measured data characteristics
-- [~] Zero-copy or low-copy decoding interfaces
+- [x] Zero-copy or low-copy decoding interfaces. Queries read a block's bytes and decode its columns into the memory
+  of the blocks read before ([ADR 0003](docs/adr/0003-reading-blocks.md))
 - [x] Corruption, truncation, and decompression-bomb protections
 - [x] Compression ratio and decode-throughput benchmark suite
 
@@ -230,7 +231,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] Grouping by labels
 - [x] Aggregate pushdown into segment scans. `MIN`, `MAX`, `COUNT`, `SUM`, `AVG`, and `LAST 1` use what each block
   stores, without reading its points
-- [ ] Vectorized/SIMD execution where benchmarks justify it
+- [x] Vectorized/SIMD execution where benchmarks justify it. The check that a block's timestamps ascend compares
+  eight pairs at a time, and bounds are found without branches. Sums stay one value after the other, in the order
+  that RFC 0002 sets ([ADR 0003](docs/adr/0003-reading-blocks.md))
 - [x] Query memory budgets, deadlines, cancellation, and result limits
 - [x] Consistent-read semantics during concurrent ingestion and compaction
 
