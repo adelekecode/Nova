@@ -100,7 +100,16 @@ disk limited, while 64 clients wrote 10,000 points per second and segments of 1.
 Nova writes large files in parts of 4 MiB, and synchronizes each part, so that no write waits for a whole file. On a
 disk of 20 MB/s, one part takes about 200 ms, and a write that starts a new log while a part is on its way waits for it.
 With `durability = "always"` or `"group"`, each write waits for a synchronization, so the disk's time for one counts for
-every write **(to be measured with merges)**.
+every write, and so does a part of a merge that the synchronization waits behind. With `always`, one client writing 100
+times per second:
+
+| Disk | Slowest of 100 writes, without and with merges | Slowest write, without and with merges |
+| --- | --- | --- |
+| 20 MB/s, 200 operations per second | 0.8 and 54 ms | 16 and 264 ms |
+| 125 MB/s, 3,000 operations per second | 1.4 and 1.4 ms | 19 and 18 ms |
+
+So on a disk as slow as the first, merges make `always` much slower, and `fast` is the better choice. `group` is
+**(to be measured)**.
 
 ## Two examples
 
