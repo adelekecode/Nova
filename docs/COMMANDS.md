@@ -445,7 +445,7 @@ BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_
 | `last` | The name of the last one since the server started, or `none` |
 | `last_ended`, `last_took_ms` | When it ended, and how long it took |
 | `last_result` | `complete`, or the code of the error |
-| `last_unusable_segments` | How many files of the database were so damaged that it can't be opened again |
+| `last_unusable_segments` | How many segments of the database were so damaged that their points [can't be read anymore](OPERATIONS.md#damage-in-a-backup) once the server stops |
 | `newest` | The name of the newest complete backup, also from before the server started, or `none` |
 | `newest_time` | It has everything that was confirmed before this time |
 | `newest_points`, `newest_bytes`, `newest_damaged_blocks` | What is in it |

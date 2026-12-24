@@ -187,6 +187,22 @@ fn an_index_that_was_damaged_comes_from_memory() {
     }
 }
 
+/// The original is only lost if the copy of its index is damaged as well.
+#[test]
+fn a_segment_with_a_copy_of_its_index_can_be_opened_again() {
+    let setup = Setup::new(layout::segment(NEWEST, &sample(), &PLAIN));
+    setup.segment.write_index_copy().unwrap();
+    let mut damaged = setup.contents.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    setup.damage(&damaged);
+    assert!(setup.copy(never_expired).is_original_usable);
+    let copy = setup.segment.path().with_extension("index");
+    let mut contents = fs::read(&copy).unwrap();
+    *contents.last_mut().unwrap() ^= 1;
+    fs::write(&copy, contents).unwrap();
+    assert!(!setup.copy(never_expired).is_original_usable);
+}
+
 /// An index can have other bytes than this build would write. They are only replaced if they are damaged.
 #[test]
 fn an_index_of_another_build_is_copied_as_it_is() {

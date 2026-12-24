@@ -593,8 +593,9 @@ is, so that a failing disk never leaves you without any backup. `nova-cli` then 
 3. Either restore an older backup, or stop the server and [repair](#repairing-damaged-segments) the database, which
    shows what is lost.
 
-If the index of a file is damaged, the database can't be opened again once the server has stopped, although it still
-works. The backup has the index intact, because the server has it in memory. **Don't stop the server before you have
+If the index of a segment is damaged, Nova uses [its copy](#repairing-damaged-segments). If that is damaged too, the points in
+the segment can't be read anymore once the server has stopped, although everything still works. `nova-cli` and `/status`
+say so. The backup has the index intact, because the server has it in memory. **Don't stop the server before you have
 checked this backup.** Then restore it.
 
 A file that the server can't read at all, not even from memory, can't be in a backup either. The backup has notes

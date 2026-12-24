@@ -28,8 +28,8 @@ const PART_BYTES: usize = 64 * 1024;
 pub struct CopiedSegment {
     /// The copy, for the list of the backup.
     pub entry: BackupEntry,
-    /// Whether the index and the length of the original are as they should be. Otherwise, the copy has them
-    /// from memory, but the original can't be opened again.
+    /// Whether the original can be opened again, from its own index or from the copy of it next to the segment. Otherwise,
+    /// only this copy has the index, from memory.
     pub is_original_usable: bool,
 }
 
@@ -83,7 +83,7 @@ pub fn copy_segment(
         Some(sections) => copy.write(&sections)?,
         None => copy.add_index_1(segment)?,
     }
-    let is_original_usable = copy.is_same_file;
+    let is_original_usable = copy.is_same_file || Segment::open(segment.path()).is_ok();
     let (bytes, checksum) = copy.finish()?;
     Ok(Some(CopiedSegment {
         entry: BackupEntry {

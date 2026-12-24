@@ -379,6 +379,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A backup warns of a segment with a damaged index only if its points would be lost.** Nova keeps a copy of each index
+  and uses it at the next start, but the warning said that the database couldn't be opened again. It now appears only if
+  the copy is damaged too, and says that the points in these segments can't be read anymore after a stop.
+  [What to do](docs/guides/problems/segments-unusable.md)
 - **On a slow disk, writes waited up to a minute while Nova merged files.** A merged file was synchronized only once it
   was complete, so up to a gigabyte waited in memory, and the next writes waited for all of it. Large files are now
   synchronized in parts of 4 MiB while they are written. On a disk that takes 20 MB a second, the longest wait of a write
@@ -425,7 +429,7 @@ Nova has not had a release yet.
 - Running out of file handles no longer stops the server. Systems that allow a process 256 of them, as macOS
   often does, reached that with about 250 clients. New clients now wait until others leave.
 - `nova-server repair` also repairs logs that have records from a newer version. It lists them, and only drops them with
-  `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#repairing-a-damaged-log)
+  `--drop-unknown-records`. [How to use it](docs/OPERATIONS.md#looking-at-a-log)
 - **The log has a new format.** Each entry has a checksum over its header, so Nova always knows where it ends. The first start moves
   everything from an earlier log to a segment and begins a new one, so it needs a little space on the disk. **Earlier builds then
   refuse to open the database.** If the start of a log is so damaged that its format is unclear, the repair changes

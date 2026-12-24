@@ -48,8 +48,8 @@ pub struct CompleteBackup {
     pub bytes: u64,
     /// How many blocks are damaged, because they were already in the database.
     pub damaged_blocks: u64,
-    /// How many files of the database are so damaged that it can't be opened again once the server stops. The backup
-    /// has them intact.
+    /// How many segments of the database are so damaged that their points can't be read anymore once the server stops.
+    /// The backup has their indexes from memory.
     pub unusable_segments: u64,
     /// How many segments the backup lacks, because they couldn't be read. Notes in it say what they had, and older
     /// backups may have them. Servers before this field send nothing, which reads as 0.
