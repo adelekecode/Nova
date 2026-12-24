@@ -26,6 +26,7 @@ mod news;
 mod overview;
 mod sample;
 mod secret;
+mod storage;
 mod time;
 mod together;
 mod usage;
@@ -132,6 +133,7 @@ async fn main() -> anyhow::Result<()> {
     if app.config.claude.is_none() {
         info!("there is no assistant: ANTHROPIC_API_KEY is not set");
     }
+    storage::tell(app.instances.root(), app.config.backups.is_some());
     tokio::spawn(start_databases(Arc::clone(&app)));
     tokio::spawn(cache::keep(Arc::clone(&app)));
     tokio::spawn(backup::keep(Arc::clone(&app)));
