@@ -11,11 +11,12 @@ use super::Row;
 use crate::data::Value;
 
 const COMMAND: &str = "BATCH";
-/// The longest request that a server accepts by default, with its line break.
-const MAX_REQUEST_BYTES: usize = 8192;
+/// The longest request that is sent, with its line break. A batch that fits into the log has at most this as text, also
+/// if every character of its names is an escape. Servers accept 256 KiB by default.
+const MAX_REQUEST_BYTES: usize = 96 * 1024;
 /// How much a batch can take in the server's log.
 const MAX_LOG_BYTES: usize = 16 * 1024;
-/// At most what each batch, and each point in it, takes there in addition to the text of its series.
+/// At most what each batch, and each point in it, takes there in addition to the names and labels of its series.
 const LOG_BYTES_PER_BATCH: usize = 4;
 const LOG_BYTES_PER_POINT: usize = 19;
 
@@ -62,7 +63,7 @@ impl BatchBuilder {
     pub fn push(&mut self, row: &Row, line: u64) -> Result<Option<Batch>, TooLong> {
         let series = row.series.to_string();
         let point = format!(" {series} {} {}", row.timestamp, Value(row.value));
-        let log_bytes = LOG_BYTES_PER_POINT + series.len();
+        let log_bytes = LOG_BYTES_PER_POINT + row.series.stored_bytes();
 
         if COMMAND.len() + point.len() >= MAX_REQUEST_BYTES {
             return Err(TooLong);
@@ -125,7 +126,7 @@ impl InFlight {
 mod tests {
     use nova_protocol::{Command, parse};
 
-    use super::{Batch, BatchBuilder, InFlight, MAX_REQUEST_BYTES, TooLong};
+    use super::{Batch, BatchBuilder, InFlight, MAX_REQUEST_BYTES};
     use crate::transfer::Row;
 
     fn row(series: &str, timestamp: i64) -> Row {
@@ -172,17 +173,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_point_that_fits_in_no_request_is_refused() {
-        let labels: Vec<_> = (0..32)
-            .map(|index| format!("l{index}=\"{}\"", "x".repeat(255)))
+    /// The longest series that a client may write, where every character has to be written as an escape.
+    fn longest(timestamp: i64) -> Row {
+        let value = r"\u{1}".repeat(250);
+        let labels: Vec<_> = (0..48)
+            .map(|index| format!("l{index:02}=\"{value}\""))
             .collect();
-        let long = row(&format!("cpu{{{}}}", labels.join(",")), 1);
+        let row = row(&format!("m{{{}}}", labels.join(",")), timestamp);
+        row.series.check_written().unwrap();
+        row
+    }
+
+    #[test]
+    fn the_longest_series_fits_into_a_request_with_a_point_of_its_own() {
         let mut builder = BatchBuilder::new();
-        assert_eq!(builder.push(&long, 1).unwrap_err(), TooLong);
-        builder.push(&row("cpu", 1), 1).unwrap();
-        assert_eq!(builder.push(&long, 2).unwrap_err(), TooLong);
-        assert_eq!(builder.take().unwrap().command, "BATCH cpu 1 0.5");
+        assert!(builder.push(&row("cpu", 1), 1).unwrap().is_none());
+        // Each takes more than half of what a batch may take in the log.
+        let first = builder.push(&longest(1), 2).unwrap().unwrap();
+        assert_eq!(first.command, "BATCH cpu 1 0.5");
+        let second = builder.push(&longest(2), 3).unwrap().unwrap();
+        assert!(second.command.len() > 60_000, "{}", second.command.len());
+        assert!(second.command.len() < MAX_REQUEST_BYTES);
+        let Ok(Command::Batch { writes }) = parse(&second.command) else {
+            panic!("{}", second.command);
+        };
+        assert_eq!(writes[0].series, longest(1).series);
+        assert_eq!(builder.take().unwrap().lines, 3..=3);
     }
 
     #[test]

@@ -129,13 +129,19 @@ async fn send_all(
             break Err(Problem::Line(number, error));
         }
         for row in &rows {
-            match batches.push(row, number) {
+            // The server would refuse the whole batch, also the points of other lines.
+            let pushed = match row.series.check_written() {
+                Ok(()) => batches.push(row, number).map_err(|_| {
+                    "the name and labels of the series are too long for a request".to_owned()
+                }),
+                Err(error) => Err(error.to_string()),
+            };
+            match pushed {
                 Ok(None) => {}
                 Ok(Some(batch)) => sender.send(batch).await?,
-                Err(_) => {
-                    let error = "the name and labels of the series are too long for a request";
+                Err(error) => {
                     sender.send_rest(&mut batches).await?;
-                    return Err(Problem::Line(number, error.to_owned()));
+                    return Err(Problem::Line(number, error));
                 }
             }
         }
