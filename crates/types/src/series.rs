@@ -156,13 +156,14 @@ impl LabelSet {
                 return Err(InvalidLabels::Value);
             }
             bytes += name.len() + value.len() + STORED_LABEL_BYTES;
-            if bytes > MAX_STORED_SERIES_BYTES {
-                return Err(InvalidLabels::TooLong {
-                    bytes,
-                    limit: MAX_STORED_SERIES_BYTES,
-                });
-            }
             sorted.push((name, value));
+        }
+        if bytes > MAX_STORED_SERIES_BYTES {
+            // Only what a client sends can be this long, so the error names its limit.
+            return Err(InvalidLabels::TooLong {
+                bytes,
+                limit: MAX_WRITTEN_SERIES_BYTES,
+            });
         }
         Self::sorted(sorted)
     }
@@ -947,7 +948,7 @@ mod tests {
             error(&[("n", &long)]),
             InvalidLabels::TooLong {
                 bytes: MAX_STORED_SERIES_BYTES + 3,
-                limit: MAX_STORED_SERIES_BYTES
+                limit: MAX_WRITTEN_SERIES_BYTES
             }
         );
     }

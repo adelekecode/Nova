@@ -8,6 +8,7 @@ import {
   connect, exists, type Labels, matches, type Measurement, not, NotConnected, NotStored, Nova, oneOf, type Query, ServerError,
 } from "nova-timeseries";
 // Only to send what the package itself refuses.
+import { labelName, quoted } from "./src/names.ts";
 import { openConnection } from "./src/redis.ts";
 import { NASTY } from "./tests/nasty.ts";
 
@@ -83,6 +84,12 @@ await check("writes 10,000 points of two series", async () => {
   const large = Object.fromEntries([..."abcdefghijklmnopqrstuvwxyz"].map((letter) => [letter.padEnd(64, "_"), "x".repeat(255)]));
   await nova.writeMany([1, 2, 3].map((id) => ({ metric: `${run}.large`, labels: { ...large, id }, value: id })));
   strictEqual((await nova.series(`${run}.large`)).length, 3);
+  // The longest series that a client may write, and names of labels with any text.
+  const longest = { a: "x".repeat(12_288 - `${run}.longest`.length - 3) };
+  const odd = { "http route": "a\nb", "service.name": "\x1b", "a,b": "\u2028" };
+  await nova.writeMany([longest, odd].map((labels) => ({ metric: `${run}.longest`, labels, value: 1 })));
+  const found = (await nova.query(`${run}.longest`)).map(({ labels }) => labels);
+  deepStrictEqual(found.sort((first, second) => Object.keys(first).length - Object.keys(second).length), [longest, odd]);
 });
 
 await check("writes every number and every time", async () => {
@@ -111,9 +118,9 @@ await check("refuses the names that the server refuses", async () => {
   // If only the server refused a name, it would refuse the other points of the batch too.
   const connection = await openConnection({ host: "127.0.0.1", port, user: undefined, password: undefined });
   const characters = [...Array.from({ length: 0xa1 }, (_, code) => String.fromCharCode(code)), "é", "😀", "\u2028"];
-  const metrics = ["", "a".repeat(255), "a".repeat(256), ...characters.map((character) => `x${character}`)];
-  const labels = ["", "__name__", "__name", "a".repeat(64), "a".repeat(65), "1a", ...characters.map((character) => `x${character}`), ...characters];
-  const texts = ["", "a".repeat(255), "a".repeat(256), "é".repeat(127), "é".repeat(128), ...characters];
+  const metrics = ["", "a".repeat(12_000), "a".repeat(12_300), ...characters.map((character) => `x${character}`)];
+  const labels = ["", "__name__", "__name", "a".repeat(12_000), "a".repeat(12_300), "1a", ...characters.map((character) => `x${character}`), ...characters];
+  const texts = ["", "a".repeat(12_000), "a".repeat(12_300), "é".repeat(6_000), "é".repeat(6_200), ...characters];
   const points: [string, string, string][] = [
     ...metrics.map((metric): [string, string, string] => [metric, "a", "1"]),
     ...labels.map((label): [string, string, string] => [`${run}.odd`, label, "1"]),
@@ -121,7 +128,7 @@ await check("refuses the names that the server refuses", async () => {
   ];
   let accepted = 0;
   for (const [metric, label, text] of points) {
-    const series = `${metric}{${label}="${text.replace(/["\\]/g, "\\$&")}"}`;
+    const series = `${metric}{${labelName(label)}=${quoted(text)}}`;
     const [answer] = await connection.send([["BATCH", series, "1", "1"]], 5000);
     // The server leaves out white space around names, which nobody needs. For Rust, \x85 is some too.
     const isPadded = label !== label.trim() || label.endsWith("\x85");
@@ -130,7 +137,7 @@ await check("refuses the names that the server refuses", async () => {
     if (!isPadded) strictEqual(result === "OK", answer === "OK", `${JSON.stringify(series)}: ${answer}`);
     if (result === "OK") accepted++;
   }
-  ok(accepted > 200 && accepted < points.length - 100, `${accepted} of ${points.length}`);
+  ok(accepted > 200 && accepted < points.length - 50, `${accepted} of ${points.length}`);
   connection.close();
 });
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use nova_protocol::{NameList, parse_list};
-use nova_types::{Selector, escape, is_valid_label_name, label_name, quote, unquote};
+use nova_types::{Selector, escape, is_plain_label_name, is_valid_label_name, label_name, quote, unquote};
 use rustyline::completion::Pair;
 use tokio::{runtime::Handle, time::timeout};
 
@@ -267,7 +267,9 @@ impl Wanted {
             let label = label.strip_suffix('=')?;
             let label = label.strip_suffix('!').unwrap_or(label).trim();
             let typed = &inside[value..];
-            return is_valid_label_name(label).then_some(Self {
+            // A name in quotes goes to LIST as it is.
+            let is_quoted = label.starts_with('"') && unquote(label).is_some_and(|name| !name.is_empty());
+            return (is_plain_label_name(label) || is_quoted).then_some(Self {
                 kind: Kind::Value,
                 list: format!("LIST VALUES {label} {scope}"),
                 prefix: unquote(&format!("\"{typed}\""))?,
@@ -281,7 +283,8 @@ impl Wanted {
             Some(label) => (Kind::MissingLabel, label.trim_start()),
             None => (Kind::Label, condition),
         };
-        (typed.is_empty() || is_valid_label_name(typed)).then(|| Self {
+        // Names in quotes aren't completed while they are typed, but offered before.
+        (typed.is_empty() || is_plain_label_name(typed)).then(|| Self {
             kind,
             list: format!("LIST LABELS {scope}"),
             prefix: typed.to_owned(),
@@ -457,16 +460,20 @@ mod tests {
             ("QUERY cpu{h|} 1", &["host"], &[r#"QUERY cpu{host="|} 1"#]),
             ("QUERY cpu{h|=", &["host"], &["QUERY cpu{host|="]),
             ("QUERY cpu{!h|", &["host"], &["QUERY cpu{!host|"]),
-            // Once is enough, and `TS.CREATE` allows names that braces don't.
+            // Once is enough, and names that aren't plain are in quotes.
             (
                 r#"QUERY cpu{az="b",|"#,
                 &["az", "sensor id", "host"],
-                &[r#"QUERY cpu{az="b",host="|"#],
+                &[r#"QUERY cpu{az="b","sensor id"="|"#, r#"QUERY cpu{az="b",host="|"#],
             ),
             (
                 r#"QUERY cpu{host="|"#,
                 &["a b", r#"a"\"#, "\u{1b}[2J"],
-                &[r#"QUERY cpu{host="a b"|"#, r#"QUERY cpu{host="a\"\\"|"#],
+                &[
+                    r#"QUERY cpu{host="a b"|"#,
+                    r#"QUERY cpu{host="a\"\\"|"#,
+                    r#"QUERY cpu{host="\u{1b}[2J"|"#,
+                ],
             ),
             (
                 r#"QUERY cpu{host="w|"} 1"#,

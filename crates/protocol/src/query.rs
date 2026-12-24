@@ -287,7 +287,7 @@ fn next<'a, T: FromStr>(words: &mut impl Iterator<Item = &'a str>) -> Result<T, 
 #[cfg(test)]
 mod tests {
     use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
-    use nova_types::Point;
+    use nova_types::{InvalidSeries, Point};
 
     use super::{
         MAX_INCOMPLETE, MalformedResult, QueryAnswer, parse_query, parse_result, write_result,
@@ -384,13 +384,14 @@ mod tests {
             // The query itself refuses these, with codes that say why.
             ("LAST 0", Operation::Last(0)),
             ("SUM EVERY -1", aggregation(Function::Sum, Some(-1), None)),
-            (
-                "SUM BY a,",
-                aggregation(Function::Sum, None, Some(&["a", ""])),
-            ),
         ] {
             assert_eq!(operation(text), Ok(expected), "{text}");
         }
+        // An empty name of a label.
+        assert_eq!(
+            operation("SUM BY a,"),
+            Err(ParseError::InvalidLabels(InvalidSeries::Syntax))
+        );
     }
 
     #[test]

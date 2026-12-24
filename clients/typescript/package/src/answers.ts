@@ -59,7 +59,10 @@ export function readList(answer: string): { names: string[]; hasMore: boolean } 
 }
 
 export function readName(word: string): string {
-  return word.startsWith('"') ? unquoted(word) : word;
+  if (!word.startsWith('"')) return word;
+  const name = unquoted(word);
+  if (name === undefined) throw unexpected(word);
+  return name;
 }
 
 export function readSeriesName(word: string): SeriesName {

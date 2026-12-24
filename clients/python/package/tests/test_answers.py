@@ -54,17 +54,30 @@ class Names(unittest.TestCase):
 
     def test_what_the_server_would_refuse_is_refused_here(self):
         for name in (
-            "", "a b", "a/b", "a" * 256, "cpu 1 2 mem", "cpu\n", "cpu{", "cpu}", "cpu{a}", "cpu{a=1}", 'cpu{a="1"',
-            'cpu{a="1",}', 'cpu{a="1"} ', 'cpu{a="1"}\n', 'cpu{a="1"}b', 'cpu{a="1" b="2"}', 'cpu{a="\\n"}', 'cpu{a=""}',
-            'cpu{1a="1"}', 'cpu{a="1",a="2"}', 'cpu{a="\n"}', 'cpu{a="\x85"}', '{a="1"}', "cpu{{}", 'cpu{\x1ca="1"}',
-            'cpu{a="' + "é" * 128 + '"}', "cpu{" + "a" * 65 + '="1"}',
-            "cpu{" + ",".join(f'a{index}="1"' for index in range(33)) + "}",
+            "", "a b", "a/b", "a" * 12_289, "cpu 1 2 mem", "cpu\n", "cpu{", "cpu}", "cpu{a}", "cpu{a=1}", 'cpu{a="1"',
+            'cpu{a="1",}', 'cpu{a="1"} ', 'cpu{a="1"}\n', 'cpu{a="1"}b', 'cpu{a="1" b="2"}', 'cpu{a="\\x"}', 'cpu{a=""}',
+            'cpu{1a="1"}', 'cpu{a="1",a="2"}', 'cpu{"a"="1",a="2"}', 'cpu{a="\\u{110000}"}', 'cpu{a="\\u{d800}"}',
+            'cpu{a="\\u{}"}', 'cpu{a="\\u{1234567}"}', '{a="1"}', "cpu{{}", 'cpu{\x1ca="1"}', 'cpu{.a="1"}',
+            'cpu{""="1"}', 'cpu{a-b="1"}', 'cpu{a="' + "é" * 6142 + '"}',
+            "cpu{" + ",".join(f'a{index}="1"' for index in range(257)) + "}",
         ):  # fmt: skip
-            with self.subTest(name), self.assertRaises(ValueError):
+            with self.subTest(name[:50]), self.assertRaises(ValueError):
                 parse_series(name)
-        for labels in ({"a b": "1"}, {"a": ""}, {"a": "x\ny"}):
-            with self.subTest(labels), self.assertRaises(ValueError):
+        for labels in ({"": "1"}, {"a": ""}, {"a": "x" * 12_284}):
+            with self.subTest(labels.keys()), self.assertRaises(ValueError):
                 series_name("cpu", **labels)
+
+    def test_names_and_values_can_have_any_text(self):
+        for name, labels in (
+            ('cpu{a="\n",b="\\n\\r\\t\\u{1b}\\u{85}",c="\x85"}', {"a": "\n", "b": "\n\r\t\x1b\x85", "c": "\x85"}),
+            ('cpu{"http route"="/",service.name="x","a\\"b"="1"}', {"http route": "/", "service.name": "x", 'a"b': "1"}),
+            ("cpu{" + ",".join(f'a{index}="1"' for index in range(256)) + "}", {f"a{index}": "1" for index in range(256)}),
+            ('cpu{a="' + "é" * 6141 + '"}', {"a": "é" * 6141}),
+        ):  # fmt: skip
+            with self.subTest(name[:50]):
+                self.assertEqual(parse_series(name), ("cpu", labels))
+        self.assertEqual(series_name("m", **{"a b": "1\n", "x": "\u2028"}), 'm{"a b"="1\\n",x="\\u{2028}"}')
+        self.assertEqual(len(series_name("m", a="x" * 12_284)), 12_291)
 
 
 class Answers(unittest.TestCase):

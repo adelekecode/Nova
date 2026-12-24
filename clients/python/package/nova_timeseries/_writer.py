@@ -353,7 +353,7 @@ def _encode_name(series: str) -> tuple[bytes, int, int]:
     if _RESERVED_LABEL in labels:
         raise ValueError(f"the label {_RESERVED_LABEL} is reserved for the name of the metric")
     name = series.encode()
-    log_bytes = 19 + len(metric) + sum(2 + len(label) + len(value.encode()) for label, value in labels.items())
+    log_bytes = 19 + len(metric) + sum(2 + len(label.encode()) + len(value.encode()) for label, value in labels.items())
     return name, _argument_bytes(name), log_bytes
 
 

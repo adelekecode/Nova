@@ -107,6 +107,10 @@ mod tests {
 
     #[test]
     fn mistakes_are_explained() {
+        let too_long = format!(
+            r#"{{"metric":"cpu","labels":{{"a":"{}"}},"timestamp":1,"value":2}}"#,
+            "x".repeat(12_800)
+        );
         for (line, expected) in [
             ("{", "EOF"),
             ("[]", "invalid"),
@@ -115,10 +119,7 @@ mod tests {
             (r#"{"metric":"cpu","timestamp":1,"value":"two"}"#, "two"),
             (r#"{"metric":"c/u","timestamp":1,"value":2}"#, "c/u"),
             (r#"{"metric":"cpu","time":1,"value":2}"#, "time"),
-            (
-                r#"{"metric":"cpu","labels":{"a b":"1"},"timestamp":1,"value":2}"#,
-                "label name",
-            ),
+            (&too_long, "at most 12,288 are allowed"),
             (r#"{"metric":"cpu","timestamp":1,"value":2} x"#, "trailing"),
         ] {
             let error = read(line).unwrap_err();
