@@ -74,7 +74,8 @@ sudo systemctl daemon-reload
 ### On Kubernetes
 
 [`deploy/kubernetes`](../deploy/kubernetes/README.md) has manifests and a small Helm chart, for one server and for a
-primary with replicas. Automatic failover is off in them, and they haven't run on a cluster yet.
+primary with replicas. Automatic failover is off in them. A test follows their guide on a cluster
+of one machine.
 
 ## Durability
 
