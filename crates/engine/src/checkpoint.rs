@@ -2203,7 +2203,9 @@ pub mod tests {
             fs::create_dir(copy.path().join("segments")).unwrap();
             let attempt = list_files(from).and_then(|files| {
                 for path in files.keys() {
-                    fs::copy(path, copy.path().join(path.strip_prefix(from).unwrap()))?;
+                    let to = copy.path().join(path.strip_prefix(from).unwrap());
+                    fs::create_dir_all(to.parent().unwrap())?;
+                    fs::copy(path, to)?;
                 }
                 Ok(files == list_files(from)?)
             });
