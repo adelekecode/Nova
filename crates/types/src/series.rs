@@ -697,6 +697,8 @@ pub enum InvalidSelector {
     Metric(InvalidMetricName),
     /// The conditions are not written correctly.
     Syntax,
+    /// A client wrote a name of a label without quotes that isn't [plain](is_plain_label_name).
+    UnquotedName,
 }
 
 impl fmt::Display for InvalidSelector {
@@ -705,6 +707,9 @@ impl fmt::Display for InvalidSelector {
             Self::Metric(error) => error.fmt(formatter),
             Self::Syntax => formatter.write_str(
                 r#"conditions must be written as {name="value",...} with =, !=, =~, or !~, or as name or !name"#,
+            ),
+            Self::UnquotedName => formatter.write_str(
+                r#"a name of a label that isn't of the form [A-Za-z_][A-Za-z0-9_.]* is written in quotes, as in {"http route"="/"}"#,
             ),
         }
     }
@@ -842,8 +847,8 @@ fn parse_matcher(text: &str, is_sent: bool) -> Result<(LabelMatcher, &str), Inva
             .ok_or(InvalidSelector::Syntax)?;
         let (name, rest) = text.split_at(end);
         let name = name.trim();
-        if is_sent && !is_plain_label_name(name) {
-            return Err(InvalidSelector::Syntax);
+        if is_sent && !name.is_empty() && !is_plain_label_name(name) {
+            return Err(InvalidSelector::UnquotedName);
         }
         (name.to_owned(), rest)
     };
@@ -1043,7 +1048,7 @@ mod tests {
         ] {
             assert_eq!(
                 Selector::from_client(sent),
-                Err(InvalidSelector::Syntax),
+                Err(InvalidSelector::UnquotedName),
                 "{sent}"
             );
             // Files and logs of earlier builds can have them without quotes.

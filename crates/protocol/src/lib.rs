@@ -188,7 +188,7 @@ impl From<InvalidSelector> for ParseError {
     fn from(error: InvalidSelector) -> Self {
         match error {
             InvalidSelector::Metric(_) => Self::InvalidMetric,
-            InvalidSelector::Syntax => Self::InvalidMatcher(error),
+            InvalidSelector::Syntax | InvalidSelector::UnquotedName => Self::InvalidMatcher(error),
         }
     }
 }
