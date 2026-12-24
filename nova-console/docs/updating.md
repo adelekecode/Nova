@@ -17,9 +17,9 @@ the log and the backups, and only the way to start another version differs.
 
 ## Before
 
-1. **Look for the volume.** In Railway, the service has one with the mount path `/data`. The log of a running server says
-   it too, right after its start, if it is new enough: with `THE DATABASES ARE LIKELY TO BE LOST`, stop here and read
-   [the first start on a new volume](#the-first-start-on-a-new-volume).
+1. **Look for the volume.** In Railway, the service has one with the mount path `/data`. If there is none, stop here and
+   read [the first start on a new volume](#the-first-start-on-a-new-volume). A server newer than `279edfcc` also says it
+   in its log, right after its start: `THE DATABASES ARE LIKELY TO BE LOST`. `279edfcc` and older ones say nothing.
 2. **Have a backup of last night.** The log has `the backups of tonight are finished` with `failed=0`. Points that were
    written after it aren't in it.
 3. **Check one that matters**, as [below](#checking-a-backup). `nova-server check-backup` can't do that: it reads what
@@ -59,8 +59,9 @@ deployments go back to that backup, so points written since then are lost.
 
    Then, only this once, it says `databases are without their files, and are restored now`, and for each database
    `a database was lost, and restored from its backup` or `a database was lost, and starts empty`.
-3. Write a point to a database of your own, deploy once more, and read the point again. This is the only proof that the
-   volume holds, and the only one that an older version gives at all. The lines of step 2 must not come again.
+3. **The check that works with every version:** write a point to a database of your own, deploy the same version once
+   more, and read the point again. Do it right after adding the volume, before anybody relies on it: if the volume
+   isn't there after all, this deployment empties every database. The lines of step 2 must not come again.
 
 Only the log says where the databases are. The console shows it to nobody.
 
