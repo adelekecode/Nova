@@ -609,11 +609,12 @@ fn removing_is_tried_again_soon_while_writes_are_refused() {
     let metrics = engine.metrics();
     let checkpoints = metrics.checkpoint_failures.get();
     let removals = metrics.merge_failures.get();
-    // Merging is tried again after 10, 20, 40 ms and so on, which would be 12 attempts in a minute. Each attempt takes
-    // longer on a slower machine, so this counts attempts rather than a time.
+    // Merging is tried again after 10, 20, 40 ms and so on, which would be 12 attempts in a minute, and a pace of one a
+    // second, as the checkpoint's, 60. Each attempt takes longer on a slower machine, so this counts attempts, and gives
+    // them a minute.
     let full_since = Instant::now();
     while full_since.elapsed() < Duration::from_millis(5_500)
-        || metrics.merge_failures.get() - removals < 30
+        || metrics.merge_failures.get() - removals <= 100
     {
         assert!(
             full_since.elapsed() < Duration::from_secs(60),
