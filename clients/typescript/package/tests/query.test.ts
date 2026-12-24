@@ -1,6 +1,7 @@
 import { deepStrictEqual, ok, rejects, strictEqual, throws } from "node:assert";
 import { test } from "node:test";
 import { readBackup, readBackupStatus, readList, readQuery, readRetention, readRollups, splitWords } from "../src/answers.ts";
+import { readSeries } from "../src/names.ts";
 import { type Duration, exists, Nova, NotConnected, not, ServerError, UnexpectedAnswer } from "../src/index.ts";
 import { FakeServer } from "./fake.ts";
 import { NASTY } from "./nasty.ts";
@@ -61,7 +62,7 @@ test("mistakes in a query are reported before anything is sent", async () => {
   for (const wrong of [
     () => cpu.max().min(), () => cpu.newest(1).max(), () => cpu.last("1h").between(1, 2), () => cpu.max().every("1h").every("2h"),
     () => cpu.max().by("a").combined(), () => cpu.between(2, 1), () => cpu.newest(0), () => cpu.newest(1.5), () => cpu.every("1h MAX"),
-    () => cpu.max().by("a b"), () => cpu.max().by("a,b"), () => (cpu.max().by as unknown as () => void)(), () => String(cpu.every("1h")),
+    () => cpu.max().by(""), () => cpu.max().by("a", ""), () => (cpu.max().by as unknown as () => void)(), () => String(cpu.every("1h")),
     () => String(cpu.newest(1).by("host")),
   ]) {
     throws(wrong, RangeError, String(wrong));
@@ -79,7 +80,11 @@ test("text from somebody else can't change a query", async () => {
     deepStrictEqual([command.length, command.at(-1)], [5, "MAX"]);
     // Nova would split the line into the same words.
     deepStrictEqual(splitWords(command.join(" ")), command);
-    strictEqual(command[1], `cpu{user="${text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"}`);
+    deepStrictEqual(readSeries(command[1]!)?.labels, { user: text });
+    await nova.query("cpu").between(1, 2).max().by("host", text);
+    const grouped = server.commands.at(-1)!;
+    deepStrictEqual([grouped.length, grouped[5]], [7, "BY"]);
+    deepStrictEqual(splitWords(grouped.join(" ")), grouped);
     server.answer = () => "LIST 0 END";
     await nova.values(text);
     deepStrictEqual(splitWords(server.commands.at(-1)!.join(" "))!.length, 3);
@@ -100,6 +105,8 @@ test("lines go to the server as they are", async () => {
   const { server, nova } = start(() => "SERIES 0");
   await nova.queryLine('QUERY cpu{a="b c", d!="}"}  1 2 MEDIAN EVERY 5');
   deepStrictEqual(server.commands.at(-1), ["QUERY", 'cpu{a="b c", d!="}"}', "1", "2", "MEDIAN", "EVERY", "5"]);
+  await nova.queryLine('QUERY cpu 1 2 MAX BY host,"http route",v.1');
+  deepStrictEqual(server.commands.at(-1), ["QUERY", "cpu", "1", "2", "MAX", "BY", 'host,"http route",v.1']);
   server.answer = () => "OK";
   strictEqual(await nova.command(" retention set cpu 30d "), "OK");
   deepStrictEqual(server.commands.at(-1), ["retention", "set", "cpu", "30d"]);
