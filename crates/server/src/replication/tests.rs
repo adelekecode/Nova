@@ -1811,6 +1811,76 @@ async fn a_forced_promotion_doesnt_override_a_lease() {
     witness.stop().await;
 }
 
+/// A primary whose clock jumps ahead, as after a suspend, confirms no write from then on until it has a lease again,
+/// which a majority confirmed after the jump. Nobody else takes over meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_whose_clock_jumps_ahead_confirms_nothing_until_it_has_a_lease_again() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    let term = failover_of(&primary).term;
+    let voting = hub.voting.as_ref().unwrap();
+    // Longer than the lease and the extra second.
+    voting.clock_ahead_ms.store(10_000, Ordering::Relaxed);
+    // A write would be refused now. Its next round, within a tick, wins it a lease again.
+    assert!(hub.lease_refusal().is_some());
+    wait_for_write(primary.address, "cpu", 2).await;
+    assert_eq!(hub.role(), Role::Primary);
+    assert_eq!(failover_of(&primary).term, term);
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    drop(hub);
+    primary.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// Voters whose clocks jump ahead, as if far more time had passed, keep the promise that they gave the primary: they vote
+/// for nobody for a lease and the extra second after the jump. Otherwise they would elect the replica at once, while the
+/// primary might still hold its lease by its own clock, and both would confirm writes. The primary stops here, so that
+/// its rounds don't renew the promises meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voters_whose_clocks_jump_ahead_keep_their_promise() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = start_voters_in(super::FailoverMode::On, true).await;
+    wait_for_write(primary.address, "cpu", 1).await;
+    wait_until("the replica has the write", || {
+        replica.timestamps("cpu") == [1]
+    })
+    .await;
+    // Its voter starts once it has a copy, and promises the primary once it hears its rounds.
+    wait_until("the replica's voter hears the primary", || {
+        failover_of(&replica).hears_primary
+    })
+    .await;
+    primary.stop().await;
+    let jumped = Instant::now();
+    for server in [&witness, &replica] {
+        let voting = server.hub.as_ref().unwrap().voting.as_ref().unwrap();
+        voting.clock_ahead_ms.store(30_000, Ordering::Relaxed);
+    }
+    // It stands at once, and votes for itself only once its promise is over, as the witness does.
+    let address = replica.address;
+    let promote = tokio::spawn(async move { ask(address, &["REPLICA PROMOTE FORCE"]).await });
+    while !failover_of(&replica).is_primary {
+        sleep(Duration::from_millis(10)).await;
+    }
+    // The lease of 1 second and the extra second, less a tick of the voters. Without waiting, they elect it within half
+    // a second.
+    let elected = jumped.elapsed();
+    assert!(elected >= Duration::from_millis(1_900), "{elected:?}");
+    let answer = promote.await.unwrap().remove(0);
+    assert_eq!(answer, "OK");
+    replica.stop().await;
+    witness.stop().await;
+}
+
 /// A change other than a write of points is confirmed only if the lease still holds once it is carried out, and the
 /// answer says that it may have been.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
