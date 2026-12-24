@@ -1127,7 +1127,7 @@ function Preview({ rule, isReady }: { rule: AlertRule; isReady: boolean }) {
   }
   return (
     <div className="mt-4 rounded-lg border border-line bg-sunken/60 px-4 py-3 text-sm">
-      <p className="mb-1.5 text-[11px] font-semibold tracking-wide text-faint uppercase">
+      <p className="mb-1.5 text-[11px] font-semibold tracking-wide text-muted uppercase">
         Right now
       </p>
       {body}
