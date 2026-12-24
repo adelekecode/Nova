@@ -147,7 +147,7 @@ Numbers alone say less about memory if series differ this much in size. So these
 
 | Limit | Then |
 | --- | --- |
-| New series of one address, 100,000 at once and 1,000 per second | **A series counts once for each 4 KiB of memory that it takes, rounded up.** Nearly all count once, also most with 1 KB of labels. The longest count about 7 times, or 18 with 256 values of their own |
+| New series of one address, 100,000 at once and 1,000 per second | **This limit was removed** after this RFC was accepted, and `max_new_series_per_second` has no effect. Long series are limited by the memory that they take, as [above](#memory), and by `max_series` |
 | Writes that wait in the queue | **They have a limit in bytes.** Others wait in their connections |
 | A log, which ends after 1,000,000 points or 64 MiB of them in memory | **It also ends once it has 1 GiB,** which limits how long a start takes |
 | New series of `TS.CREATE` in a pipeline | They are stored together once they have 1 MiB, and the memory is checked for each |
@@ -240,7 +240,7 @@ the server writes any. They accept 12,800 bytes in answers, and refuse more than
 | `docs/COMMANDS.md`, "Formats and limits" | 255 bytes for metrics, 32 labels, 64 bytes for names, 255 for values. The new rule, and how many long series fit |
 | `docs/COMMANDS.md`, where series and answers are described | The escapes |
 | `docs/COMMANDS.md`, "Import and export" | 8,192 bytes for a batch |
-| `docs/OPERATIONS.md`, settings | `max_request_bytes`, `max_new_series_per_second`, and `max_memory_bytes` |
+| `docs/OPERATIONS.md`, settings | `max_request_bytes` and `max_memory_bytes`. `max_new_series_per_second` was removed, and needs nothing |
 | `docs/REDIS.md`, "What is different" | "A metric of up to 255 letters", and which values labels can have |
 | RFC 0003, 0009, and 0011 | A line at the limits that points to this RFC. The rest describes how it was |
 | RFC 0017 and 0019 | Nothing. They already name the new limits |
@@ -377,4 +377,5 @@ All six parts. Where the build differs from the text above, or the text left som
 
 ## Open questions
 
-- Whether 1 GiB for a log and 4 KiB for a counted series are the right sizes. Measurements in part 2 decide this.
+- Whether 1 GiB for a log is the right size. Measurements in part 2 decide this. (A second question, about 4 KiB for
+  a series counted towards new series per second, went with that limit.)

@@ -8,9 +8,7 @@ use std::{
     path::Path,
 };
 
-use nova_types::{
-    LabelSet, MAX_LABEL_VALUE_BYTES, MAX_METRIC_NAME_BYTES, MetricName, Point, SeriesKey,
-};
+use nova_types::{LabelSet, MetricName, Point, SeriesKey};
 use nova_wal::{
     LogEnd, RepairOptions, UnclearStart, Wal, WalError, WalFrame, WalRecord, inspect, repair,
 };
@@ -29,11 +27,12 @@ const LABEL_VALUE: &str = "\\PC{1,8}";
 fn series() -> impl Strategy<Value = SeriesKey> {
     let metric = prop_oneof![
         9 => METRIC.boxed(),
-        1 => Just("m".repeat(MAX_METRIC_NAME_BYTES)).boxed(),
+        // The longest of earlier builds.
+        1 => Just("m".repeat(255)).boxed(),
     ];
     let value = prop_oneof![
         9 => LABEL_VALUE.boxed(),
-        1 => Just("v".repeat(MAX_LABEL_VALUE_BYTES)).boxed(),
+        1 => Just("v".repeat(255)).boxed(),
     ];
     let labels = prop_oneof![
         Just(BTreeMap::new()).boxed(),
