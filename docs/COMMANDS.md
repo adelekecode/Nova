@@ -34,7 +34,7 @@ to write and query over HTTP.
 | `BACKUP STATUS` | Show whether a backup is running, how the last one ended, and which is the newest |
 | `AUDIT [<count>]` | Show [who carried out administrative commands](#who-did-what), and what was refused |
 | `HELLO [<version>]` | Show [what the server can do](#asking-what-a-server-can-do), and choose a version of the protocol |
-| `INFO` | Show version, build, metric, series, segment, and point counts, and memory use |
+| `INFO` | Show version, build, metric, series, segment, and point counts, memory use, and [what is missing](#what-is-missing-in-info) |
 | `REPLICA` | Show the [role](#replication) of this server, how far it is behind, and its replicas, on one line |
 | `REPLICA PROMOTE [FORCE \| ALONE]` | Make a replica the [primary](#promoting-a-replica) |
 | `REPLICA OF <address>` | Follow [another primary](#following-another-primary) of the same data |
@@ -184,6 +184,20 @@ MEMORY series=700 total_bytes=1023400 index_bytes=672000 point_bytes=288400 segm
 
 `series` is the number of these series that have points. What follows the command is always a selector. So `MEMORY STATS`,
 which Redis has, shows the metric `STATS`.
+
+## What is missing in INFO
+
+The last facts of `INFO` tell whether the database lost anything. All of them are 0 while it is whole:
+
+| Name | Meaning |
+|---|---|
+| `segments_unusable` | Files of points that can't be opened, or are gone |
+| `gaps` | Blocks of points in other files that can't be read |
+| `points_missing` | The points in those blocks |
+| `damaged_logs` | [Damaged logs](guides/problems/damaged-log.md) that were kept. Writes in them can be missing |
+
+`/status` has the same names and says more about each. A server from before these names shows none of them, which doesn't
+mean that nothing is missing.
 
 ## Retention
 

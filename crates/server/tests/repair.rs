@@ -4,6 +4,8 @@ mod support;
 
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{Mutex, MutexGuard, PoisonError},
@@ -65,7 +67,12 @@ fn a_damaged_database_starts_by_itself() {
     let wal_path = directory.path().join("nova.wal");
     let damaged = fs::read(&wal_path).unwrap();
     let mut server = ServerProcess::spawn(directory.path());
-    server.wait_until_ready();
+    let mut client = TcpStream::connect(server.wait_until_ready()).unwrap();
+    client.write_all(b"INFO\n").unwrap();
+    let mut info = String::new();
+    BufReader::new(client).read_line(&mut info).unwrap();
+    let missing = " segments_unusable=0 gaps=0 points_missing=0 damaged_logs=1";
+    assert!(info.trim_end().ends_with(missing), "{info}");
     server.kill();
     // Every intact write is there, and the log is kept as it is.
     assert_eq!(fs::read(&wal_path).unwrap(), damaged);

@@ -125,7 +125,7 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 
 ### Admin site: Cloudflare Pages
 
-A second site from the same code, for the people who run the server. It shows what needs attention, everybody with an account, every database with the reason if it isn't running, what people do in the console, and the state of the server and its backups. It changes nothing, and has no points and no names of metrics.
+A second site from the same code, for the people who run the server. It shows what needs attention, everybody with an account, every database with the reason if it isn't running and what is wrong with it if it is, what people do in the console, and the state of the server and its backups. It changes nothing, and has no points and no names of metrics.
 
 Create another Pages project for the same repository, with the same fields as the website but for these two:
 
@@ -161,6 +161,7 @@ node --test nova-console/server/test/console.test.mjs
 node --test nova-console/server/test/ending.test.mjs
 node --test nova-console/server/test/restore.test.mjs
 node --test nova-console/server/test/failing.test.mjs
+node --test nova-console/server/test/keeping.test.mjs
 node --test nova-console/server/test/activity.test.mjs
 node --test nova-console/server/test/admin.test.mjs
 ```
