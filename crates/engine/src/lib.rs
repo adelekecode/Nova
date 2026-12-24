@@ -15,6 +15,8 @@ mod files;
 mod gaps;
 mod latest;
 mod logs;
+#[cfg(test)]
+mod lost_tests;
 mod memory;
 mod merge_policy;
 mod metrics;
@@ -81,7 +83,8 @@ pub use migrate::{MigrationPlan, MigrationStep, SegmentFormat, migrate, plan_mig
 use nova_index::IndexError;
 pub use nova_index::{IndexLimits, key_bytes};
 use nova_query::{
-    Cancellation, Execution, Limits, Query, QueryError, QueryResult, Selection, SystemClock,
+    Cancellation, Execution, Incomplete, Limits, Query, QueryError, QueryResult, Selection,
+    SystemClock, TimeRange,
 };
 pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
@@ -1386,6 +1389,30 @@ impl Engine {
         self.start_range(series, start, end)?.finish()
     }
 
+    /// Returns the times in which a series may have points that can't be read, because whole segments can't be. This also
+    /// says so of a series that the engine doesn't know, since it may have been in one of them.
+    #[must_use]
+    pub fn missing_points(&self, series: &SeriesKey) -> Vec<Incomplete> {
+        let visible = self.shared.visible();
+        let (start, end) = (visible.of(series), visible.last_visible(series));
+        if start > end {
+            return Vec::new();
+        }
+        let lost = self.shared.read_memory().lost().clone();
+        lost.of_series(series, start, end).collect()
+    }
+
+    /// Returns whether there may be series with points in a range that the engine doesn't know, because segments that had
+    /// them can't be read, and nothing says which series those were.
+    #[must_use]
+    pub fn lacks_series(&self, range: TimeRange) -> bool {
+        let memory = self.shared.read_memory();
+        let lost = memory.lost();
+        !lost
+            .of_unknown_series(range.start(), range.end())
+            .is_empty()
+    }
+
     /// Does the part of [`Engine::range`] that needs no disk access, so that the caller can decide
     /// where to run the rest. The result does not include later writes.
     ///
@@ -1442,6 +1469,11 @@ impl Engine {
             .add_since(earlier, series, &mut deletions);
         let id = memory.index.id(series).filter(|_| start <= end);
         let mut recent = Vec::new();
+        let missing = if start <= end && !memory.lost().is_empty() {
+            memory.lost().of_series(series, start, end).collect()
+        } else {
+            Vec::new()
+        };
         let (disk, sealed) = if let Some(id) = id {
             memory.active().read(id, start, end, &mut recent);
             (memory.disk(), memory.sealed())
@@ -1482,6 +1514,7 @@ impl Engine {
             id,
             sealed,
             recent,
+            missing,
         })
     }
 
@@ -1509,9 +1542,10 @@ impl Engine {
         let mut execution = Execution::new(limits, &SystemClock, cancellation);
         let cutoffs = self.shared.visible();
         let deletions = self.shared.deletions();
-        let view = View::open(query, &mut execution, &cutoffs, &deletions, || {
+        let mut view = View::open(query, &mut execution, &cutoffs, &deletions, || {
             self.shared.read_memory()
         })?;
+        view.note_lost(query, &cutoffs);
         self.run_view(&view, query, execution)
     }
 
@@ -1906,6 +1940,7 @@ impl Engine {
         let disk = memory.disk();
         let deletions = memory.deletions();
         let waiting_merges = self.shared.metrics.waiting_merges.get();
+        let (missing_segments, unlisted_segments) = memory.missing_segments();
         EngineStatus {
             metrics: memory.index.metric_count(),
             series: memory.index.len(),
@@ -1918,6 +1953,8 @@ impl Engine {
             merges_waiting: waiting_merges.merges,
             merge_waiting_bytes: waiting_merges.bytes,
             unusable_segments: memory.unusable_count(),
+            missing_segments,
+            unlisted_segments,
             gaps: gap_totals.0,
             missing_points: gap_totals.1,
             disk_bytes: disk.iter().map(|segment| segment.file_bytes()).sum(),
@@ -2643,6 +2680,17 @@ pub struct RangeRead {
     /// Sealed segments in memory, in the same way.
     sealed: Vec<(Arc<Segment>, Hidden)>,
     recent: Vec<Point>,
+    /// Points that can't be read.
+    missing: Vec<Incomplete>,
+}
+
+/// The points of a series in a range, from [`RangeRead::finish_at_most`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangePoints {
+    /// Ordered by timestamp.
+    pub points: Vec<Point>,
+    /// The times in which points may be missing that can't be read.
+    pub incomplete: Vec<Incomplete>,
 }
 
 impl RangeRead {
@@ -2652,24 +2700,24 @@ impl RangeRead {
         !self.disk.is_empty()
     }
 
-    /// Returns the points ordered by timestamp. Points that can't be read are left out, because the protocols that
-    /// read this have no place to say so. Segments that can't be read at all are left out as well.
+    /// Returns the points ordered by timestamp, without those that can't be read. [`RangeRead::finish_at_most`] says
+    /// which ones those are.
     ///
     /// # Errors
     ///
     /// Returns an error if a segment cannot be read for another reason than damage.
     pub fn finish(self) -> Result<Vec<Point>, EngineError> {
         let points = self.finish_at_most(usize::MAX)?;
-        Ok(points.unwrap_or_default())
+        Ok(points.map(|read| read.points).unwrap_or_default())
     }
 
-    /// Returns the points ordered by timestamp, or `None` if there are more than `max_points`. This stops reading
-    /// soon after there are, so that the memory it takes is bounded. Points are left out as by [`RangeRead::finish`].
+    /// Returns the points ordered by timestamp, and where points are missing that can't be read. Returns `None` if there
+    /// are more than `max_points`. This stops reading soon after there are, so that the memory it takes is bounded.
     ///
     /// # Errors
     ///
     /// Returns an error if a segment cannot be read for another reason than damage.
-    pub fn finish_at_most(mut self, max_points: usize) -> Result<Option<Vec<Point>>, EngineError> {
+    pub fn finish_at_most(mut self, max_points: usize) -> Result<Option<RangePoints>, EngineError> {
         let (start, end) = (self.start, self.end);
         // Points that were written twice count twice until they are merged, so this can stop a little early.
         let too_many =
@@ -2713,6 +2761,13 @@ impl RangeRead {
                     std::mem::take(&mut spare),
                 );
                 let Some(columns) = read? else {
+                    let stats = block.stats();
+                    let range = TimeRange::new(stats.start.max(start), stats.end.min(end));
+                    self.missing.extend(range.ok().map(|range| Incomplete {
+                        series: self.series.clone(),
+                        range,
+                        points: Some(u64::from(stats.count)),
+                    }));
                     continue;
                 };
                 let (timestamps, values) = &columns;
@@ -2742,7 +2797,10 @@ impl RangeRead {
         memory::merge(&mut points);
         // These only say that the series ended. Earlier, they can still replace another value.
         points.retain(|point| !is_stale_marker(point.value));
-        Ok(Some(points))
+        Ok(Some(RangePoints {
+            points,
+            incomplete: self.missing,
+        }))
     }
 }
 
@@ -3105,6 +3163,10 @@ mod tests {
                 .unwrap()
                 .finish_at_most(max)
                 .unwrap()
+                .map(|read| {
+                    assert_eq!(read.incomplete, []);
+                    read.points
+                })
         };
         assert_eq!(read(15).unwrap().len(), 15);
         assert_eq!(read(14), None);
@@ -3114,7 +3176,7 @@ mod tests {
             .unwrap()
             .finish_at_most(3)
             .unwrap();
-        assert_eq!(end.unwrap().len(), 3);
+        assert_eq!(end.unwrap().points.len(), 3);
     }
 
     #[test]

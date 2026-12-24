@@ -262,6 +262,12 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **`incomplete_answers = "refuse"` applies to `RANGE` too. Check this before you upgrade if you use the setting.** If
+  a point that `RANGE` needs can't be read, it now answers with the error `INCOMPLETE`, as `QUERY`, HTTP, PromQL and
+  the `TS` commands do. Before, it left the point out without a word. A series that Nova doesn't know, but that may
+  have been in a segment that can't be read, is refused as well, and so is `TS.GET` if a newer point than the one it
+  found may be missing. Such answers count in `nova_incomplete_answers_total` with either setting. With `answer`, the
+  default, `RANGE` answers as before.
 - **Requests over HTTP take less memory while memory is short on the machine**: half at level 1, and a quarter from level 2
   on, as answers do. More of them wait for room then, and get the status 503 with `MEMORY_LIMIT` after
   `query_timeout_ms`, so Prometheus sends them again. [Memory for requests](docs/HTTP.md#memory-for-requests)
@@ -375,6 +381,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
+  the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
+  `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
+  for searches without a metric. A database that was restored from a backup with such gaps lists the series that the
+  backup names. `/status` shows a [problem](docs/guides/problems/segments-missing.md) while a segment can't be read.
 - **A backup warns of a segment with a damaged index only if its points would be lost.** Nova keeps a copy of each index
   and uses it at the next start, but the warning said that the database couldn't be opened again. It now appears only if
   the copy is damaged too, and says that the points in these segments can't be read anymore after a stop.

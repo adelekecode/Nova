@@ -119,6 +119,20 @@ impl<'a> Execution<'a> {
         &self.budget.incomplete
     }
 
+    /// Notes points that could be in the answer, but can't be read, for a caller that finds the series itself. Each is
+    /// only noted once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query would need more memory than allowed.
+    pub fn add_incomplete(&mut self, missing: &Incomplete) -> Result<(), QueryError> {
+        if self.budget.incomplete.contains(missing) {
+            return Ok(());
+        }
+        self.budget
+            .add_incomplete(&missing.series, missing.range, missing.points)
+    }
+
     pub(crate) const fn budget(&mut self) -> &mut Budget<'a> {
         &mut self.budget
     }
@@ -231,6 +245,9 @@ pub fn find<S: Source>(
             series: pair[0].0.clone(),
             problem: "series is listed more than once",
         });
+    }
+    for lost in source.lost_series(query.selection(), query.range()) {
+        budget.add_incomplete(&lost.series, lost.range, lost.points)?;
     }
     Ok(found)
 }

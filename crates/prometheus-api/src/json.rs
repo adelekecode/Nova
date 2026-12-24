@@ -8,12 +8,18 @@ use nova_query::Incomplete;
 /// Begins an answer. What follows is its data, and then [`finish`].
 pub const START: &str = r#"{"status":"success","data":"#;
 const TRUNCATED: &str = "results truncated due to limit";
+const LACKS_SERIES: &str = "a segment can't be read, so series that only it has are missing, and nothing says which ones they are";
 /// How many times with points that can't be read are named. A count stands for the others.
 const MAX_INCOMPLETE: usize = 10;
 
 /// Ends an answer, and says if something is missing in it: because of a limit, or because points that it needs can't
-/// be read.
-pub fn finish(text: &mut String, is_truncated: bool, incomplete: &[Incomplete]) {
+/// be read. `lacks_series` says that nobody knows which series some of those points were of.
+pub fn finish(
+    text: &mut String,
+    is_truncated: bool,
+    incomplete: &[Incomplete],
+    lacks_series: bool,
+) {
     let mut warnings = Vec::new();
     if is_truncated {
         warnings.push(TRUNCATED.to_owned());
@@ -35,6 +41,9 @@ pub fn finish(text: &mut String, is_truncated: bool, incomplete: &[Incomplete]) 
         warnings.push(format!(
             "points of {others} more series or times can't be read"
         ));
+    }
+    if lacks_series {
+        warnings.push(LACKS_SERIES.to_owned());
     }
     if !warnings.is_empty() {
         text.push_str(r#","warnings":"#);

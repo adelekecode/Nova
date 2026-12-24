@@ -35,6 +35,8 @@ problems! {
     ManySeries => "many-series",
     /// Writes can be missing from a log that a start found damaged or missing.
     DamagedLog => "damaged-log",
+    /// Segments on disk can't be read, so answers lack their points.
+    SegmentsMissing => "segments-missing",
     /// Merging segments, or removing points from them, needs more space than there is.
     WaitingForRoom => "waiting-for-room",
     DiskFull => "disk-full",

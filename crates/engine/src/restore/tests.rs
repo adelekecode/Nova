@@ -194,8 +194,8 @@ fn a_backup_with_more_notes_than_fit_joins_them() {
         let lacks = restored
             .shared
             .read_memory()
-            .left_out()
-            .missing(series, note.start, note.end)
+            .lost()
+            .of(series, note.start, note.end)
             .count();
         assert!(lacks > 0, "{series}");
     }
