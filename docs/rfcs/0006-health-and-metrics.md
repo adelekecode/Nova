@@ -71,6 +71,9 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_errors_total` | counter | Error responses, by `command` and `code` |
 | `nova_queries_running` | gauge | Queries that don't wait for others |
 | `nova_query_wait_seconds` | histogram | Time that queries waited for others |
+| `nova_waiting_query_bytes` | gauge | Memory for what clients asked for in queries that wait for others, except over HTTP |
+| `nova_waiting_query_limit_bytes` | gauge | How much that may be now |
+| `nova_waiting_queries_refused_total` | counter | Queries that were refused because those that waited left no room |
 | `nova_query_points_scanned_total` | counter | Points that successful queries read |
 | `nova_points_written_total` | counter | Points that were stored and acknowledged |
 | `nova_log_append_duration_seconds` | histogram | Time to write a group, and to synchronize it unless the durability is `fast` |

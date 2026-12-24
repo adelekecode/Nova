@@ -1004,7 +1004,9 @@ If `max_query_memory_bytes` isn't set:
 | 64 | 64 GiB | 32 | 8 GiB |
 
 The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
-toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit.
+toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit. What the client
+asked for doesn't count toward it while the query runs. That is at most the largest request, as Nova keeps it, times the
+number of queries that run at once.
 
 **On a machine or in a container with little memory, Nova lowers the limits for memory by itself**, unless they are
 set. This is the memory of the machine, or of its container or service if that has a lower limit:
@@ -1014,8 +1016,14 @@ set. This is the memory of the machine, or of its container or service if that h
   once can then use an eighth of the memory together.
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
   points and the series that recent requests named. That is 128 MiB from 2 GiB on.
-- So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
-  and other programs.
+- What clients asked for in queries that [wait for others](#queries-at-once) can use a third of what answers can, which
+  is a forty-eighth of the memory, and 42 MiB from 2 GiB on. A query that doesn't fit is refused with `MEMORY_LIMIT`. One
+  alone always fits.
+- So all of them together use a little more than half of the memory. The rest is for the other parts of the process, the
+  system, and other programs.
+- Connections come on top of that. Each keeps 8 KiB for what arrives next, so 10,000 of them take about 80 MiB while
+  nothing happens. Each can also have up to 64 KiB of answers that its client hasn't taken, before those count toward the
+  limit above. That is up to 625 MiB more if none of 10,000 clients reads. On a small machine, lower `max_connections`.
 - None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
   the default.
 
@@ -1041,8 +1049,8 @@ memory. From that it chooses a level, and uses less at each one:
 | Level | Starts when | What Nova does | What clients see |
 | --- | --- | --- | --- |
 | 0 | | Uses the limits from the start | Nothing |
-| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory, and so do [requests over HTTP](HTTP.md#memory-for-requests) | A large answer or a request over HTTP can wait longer for room, and fail with `MEMORY_LIMIT` |
-| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers and requests over HTTP get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused, except over HTTP | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `MEMORY_SHORT`, and a longer request `REQUEST_TOO_LARGE` |
+| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory, and so do queries that wait for others and [requests over HTTP](HTTP.md#memory-for-requests) | A large answer or a request over HTTP can wait longer for room, and fail with `MEMORY_LIMIT` |
+| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers, queries that wait, and requests over HTTP get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused, except over HTTP | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `MEMORY_SHORT`, and a longer request `REQUEST_TOO_LARGE` |
 | 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once, if writing them fits in `max_memory_bytes`. Every 5 seconds, stops the query that holds the most memory, if it holds more than a quarter of `max_query_memory_bytes`. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
 
 Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when

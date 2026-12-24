@@ -129,6 +129,11 @@ impl Unsent {
         self.freed.notify_waiters();
     }
 
+    /// The most that they can take while memory isn't short.
+    pub const fn most(&self) -> usize {
+        self.base
+    }
+
     /// How many bytes are taken now.
     pub fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
@@ -1066,7 +1071,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             Ok(Prepared::Read(command)) => {
                 self.finish_writes().await;
                 let queries = self.services.queries.for_user(self.reservation.user());
-                let answered = commands::execute(command, self.services, &queries).await;
+                let answered =
+                    commands::execute(command, self.services, &queries, self.input.held()).await;
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
             }
@@ -1152,7 +1158,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     _ => Version::default(),
                 };
                 let queries = self.services.queries.for_user(self.reservation.user());
-                let answered = timeseries::read(command, &queries, version).await;
+                let answered =
+                    timeseries::read(command, &queries, self.input.held(), version).await;
                 let answered = answered.map(|answered| (answered.answer, Some(answered.room)));
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
@@ -1729,6 +1736,11 @@ impl<R: AsyncRead + Unpin> Input<R> {
         &self.bytes[self.start..]
     }
 
+    /// How much memory this takes, without what every connection has.
+    const fn held(&self) -> usize {
+        self.bytes.capacity().saturating_sub(MIN_READ_BYTES)
+    }
+
     fn consume(&mut self, length: usize) {
         self.start += length;
         self.searched = 0;
@@ -1877,7 +1889,7 @@ mod tests {
     };
     use crate::{
         Access, Password, Right, ServerLimits, Services, Users, admin::Audit, describe_user,
-        monitor::Monitor, serve_with_limits_until_shutdown, slots::Slots,
+        monitor::Monitor, pressure::CRITICAL, serve_with_limits_until_shutdown, slots::Slots,
     };
 
     /// Otherwise, a client could make the server keep far more than it sent.
@@ -2324,6 +2336,118 @@ mod tests {
         // Otherwise, nothing was tested.
         assert_eq!(fullest, 900, "there was room for one more");
         assert_eq!(total.bytes(), 0);
+    }
+
+    /// Returns the next line that the server sends.
+    async fn line(client: &mut DuplexStream) -> String {
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\n") {
+            let read = timeout(Duration::from_secs(20), client.read_buf(&mut answer));
+            assert_ne!(read.await.expect("an answer").unwrap(), 0);
+        }
+        String::from_utf8(answer).unwrap()
+    }
+
+    /// Queries that wait for their turn count with what Nova keeps of them, and are refused once that is too much.
+    #[tokio::test]
+    async fn queries_that_wait_are_counted() {
+        const LIMIT: usize = 1 << 20;
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let limits = ServerLimits {
+            max_concurrent_queries: Some(1),
+            max_waiting_bytes: 3 * LIMIT,
+            ..ServerLimits::default()
+        };
+        let monitor = Arc::new(Monitor::default());
+        let (services, _) = Services::start(&engine, limits, None, &monitor, None);
+        monitor.start(&engine, limits, None, None);
+        let turns = Arc::clone(monitor.turns.get().unwrap());
+        let slots = Slots::new(100, limits.client_idle_timeout, false);
+        let (shutdown, receiver) = watch::channel(false);
+        let mut connections = JoinSet::new();
+        let mut connect = async |request: &str| {
+            let slot = slots.enter([127, 0, 0, 1].into()).unwrap();
+            let (mut client, stream) = duplex(1 << 20);
+            let (services, receiver) = (services.clone(), receiver.clone());
+            connections.spawn(async move {
+                let (reader, writer) = split(stream);
+                serve(reader, writer, &services, receiver, limits, &slot).await
+            });
+            client.write_all(request.as_bytes()).await.unwrap();
+            client
+        };
+        let waits = async |bytes: std::ops::Range<usize>| {
+            let state = async {
+                while !bytes.contains(&monitor.waiting_reads.state().0) {
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let is_reached = timeout(Duration::from_secs(20), state).await.is_ok();
+            assert!(is_reached, "{:?}", monitor.waiting_reads.state());
+        };
+
+        // One that runs at once isn't counted.
+        assert_eq!(
+            line(&mut connect("QUERY cpu 0 10\n").await).await,
+            "SERIES 0\n"
+        );
+        let turn = turns.acquire().await.unwrap();
+        // 5 KB of text, for which Nova keeps 4,096 conditions of 56 bytes and a name for each of 2,501.
+        let short = format!("QUERY cpu{{{}n}} 0 10\n", "n,".repeat(2_500));
+        let mut waiting = Vec::new();
+        for number in 1..=3 {
+            waiting.push(connect(&short).await);
+            waits(number * 260_000..number * 300_000).await;
+        }
+        for _ in 0..3 {
+            let answer = line(&mut connect(&short).await).await;
+            assert!(answer.starts_with("ERR MEMORY_LIMIT "), "{answer}");
+            assert!(answer.ends_with("try again later\n"), "{answer}");
+        }
+        // Those that need little still fit.
+        waiting.push(connect("QUERY cpu 0 10\n").await);
+        waiting.push(connect("RANGE cpu 0 10\n").await);
+        waiting.push(connect("LIST METRICS\n").await);
+        let filter = format!("a=(b,{}b)", "b,".repeat(20_000));
+        let request = format!(
+            "*3\r\n$7\r\nTS.MGET\r\n$6\r\nFILTER\r\n${}\r\n{filter}\r\n",
+            filter.len()
+        );
+        let answer = line(&mut connect(&request).await).await;
+        assert!(answer.starts_with("-MEMORY_LIMIT "), "{answer}");
+        let shown = monitor.exposition();
+        for expected in [
+            format!("nova_waiting_query_limit_bytes {LIMIT}\n"),
+            "nova_waiting_queries_refused_total 4\n".to_owned(),
+        ] {
+            assert!(shown.contains(&expected), "{expected} isn't in {shown}");
+        }
+
+        // All of it is free once they run.
+        drop(turn);
+        let answers = [
+            "SERIES 0", "SERIES 0", "SERIES 0", "SERIES 0", "POINTS 0", "",
+        ];
+        for (client, expected) in waiting.iter_mut().zip(answers) {
+            let answer = line(client).await;
+            assert!(answer.starts_with(expected), "{answer}");
+        }
+        waits(0..1).await;
+
+        // However short memory is, one alone has room.
+        monitor.pressure.fix_level(CRITICAL);
+        let turn = turns.acquire().await.unwrap();
+        // 20,001 conditions, for which there are 32,768 places.
+        let long = format!("QUERY cpu{{{}n}} 0 10\n", "n,".repeat(20_000));
+        let mut alone = connect(&long).await;
+        waits(LIMIT..4 * LIMIT).await;
+        let answer = line(&mut connect(&short).await).await;
+        assert!(answer.starts_with("ERR MEMORY_LIMIT "), "{answer}");
+        drop(turn);
+        assert_eq!(line(&mut alone).await, "SERIES 0\n");
+        waits(0..1).await;
+        drop(shutdown);
     }
 
     /// Serves one client through a pipe, with a writer that keeps up to 64 KiB until it is flushed. Encryption
