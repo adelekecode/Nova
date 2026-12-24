@@ -46,17 +46,24 @@ pub struct ChangeCursor {
 /// What a [`Shared`] keeps for replication.
 pub struct Replication {
     pub options: ReplicationOptions,
-    /// The log that takes writes, and how far it is durable. Readers look here without locking the log.
-    active: Mutex<(u64, LogSync)>,
-    /// The log before the one that takes writes, while it isn't durable through its end. Until then, readers go no
-    /// further than it is durable, and nothing of the newer log.
-    pending: Mutex<Option<(u64, LogSync)>>,
+    /// The logs that readers look at without locking the log. Both change together, so that no reader sees the newer
+    /// log without the one before it.
+    logs: Mutex<DurableLogs>,
     /// Called whenever more may be durable.
     notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// The position after the last change in the log, or [`UNKNOWN`] while the stream has no position. Set with the
     /// log locked whenever that changes, so that it can be read while a write holds the log for as long as the disk
     /// takes.
     end: AtomicU64,
+}
+
+/// The logs that [`Replication::frontier`] reads.
+struct DurableLogs {
+    /// The log that takes writes, and how far it is durable.
+    active: (u64, LogSync),
+    /// The log before the one that takes writes, while it isn't durable through its end. Until then, readers go no
+    /// further than it is durable, and nothing of the newer log.
+    pending: Option<(u64, LogSync)>,
 }
 
 /// What [`Replication::end`] holds while the stream has no position.
@@ -75,8 +82,10 @@ impl Replication {
     pub fn new(options: ReplicationOptions, log: &ActiveLog) -> Self {
         Self {
             options,
-            active: Mutex::new((log.number, log.wal.syncer())),
-            pending: Mutex::new(None),
+            logs: Mutex::new(DurableLogs {
+                active: (log.number, log.wal.syncer()),
+                pending: None,
+            }),
             notify: OnceLock::new(),
             end: AtomicU64::new(end_of(log)),
         }
@@ -110,40 +119,34 @@ impl Replication {
     }
 
     pub fn note_new_log(&self, log: &ActiveLog) {
-        *self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = (log.number, log.wal.syncer());
-        *self.lock_pending() = log
-            .previous
-            .as_ref()
-            .map(|previous| (previous.number, previous.syncer.clone()));
+        *self.lock_logs() = DurableLogs {
+            active: (log.number, log.wal.syncer()),
+            pending: log
+                .previous
+                .as_ref()
+                .map(|previous| (previous.number, previous.syncer.clone())),
+        };
         self.note_end(log);
         self.notify();
     }
 
     /// Notes that the log before the one that takes writes is durable through its end, and the newer one has the mark.
     pub fn note_previous_durable(&self) {
-        *self.lock_pending() = None;
+        self.lock_logs().pending = None;
         self.notify();
     }
 
-    fn lock_pending(&self) -> std::sync::MutexGuard<'_, Option<(u64, LogSync)>> {
-        self.pending
+    fn lock_logs(&self) -> std::sync::MutexGuard<'_, DurableLogs> {
+        self.logs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns the number of the log that takes writes, and how much of it is durable.
     fn frontier(&self) -> (u64, u64) {
-        if let Some((number, syncer)) = &*self.lock_pending() {
-            return (*number, syncer.synced_bytes());
-        }
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (active.0, active.1.synced_bytes())
+        let logs = self.lock_logs();
+        let (number, syncer) = logs.pending.as_ref().unwrap_or(&logs.active);
+        (*number, syncer.synced_bytes())
     }
 
     /// Returns what the first frame of a new log says.
