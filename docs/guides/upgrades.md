@@ -137,8 +137,8 @@ The order is the same: first the replicas and the witness, one at a time, then t
 When the primary stops, a replica that is already upgraded takes over within about 5 seconds, as after any failure. That
 can lose the last writes that only the old primary had. So **hand over first:** send `REPLICA PROMOTE` to an upgraded
 replica, which loses no confirmed write. The other replicas follow the new primary by themselves. Then upgrade the old
-primary. It refuses writes with `REPLACED` when it comes back, until you make it a replica with
-[`REPLICA OF <address>`](../COMMANDS.md#following-another-primary).
+primary. When it comes back, it follows the new primary by itself too. If it can't, it goes on refusing writes with
+`REPLACED`, and `REPLICA` on it says why in [`rejoin_failing`](../OPERATIONS.md#an-old-primary-after-a-takeover).
 
 Read the changelog for anything about voting: if the new version can't vote together with the old one, the changelog
 says what to do during the upgrade, such as setting `failover = "observe"` on all servers until they are all new.
@@ -252,6 +252,6 @@ it changes the first file. Make a backup before you run it.
 | --- | --- |
 | `NEEDS_NEWER_VERSION` | A version that is too old was started. Nothing was changed. Install the version that the message names, or [restore a backup](#before-10-restore-the-backup) from before the upgrade |
 | `REPLICA_TOO_OLD` on a replica | Its primary is newer. [Upgrade the replica](#a-replica-refused-with-replica_too_old): it follows by itself then |
-| `REPLACED` on the old primary | A replica took over. Make the old primary a replica with `REPLICA OF` |
+| `REPLACED` on the old primary | A replica took over. With automatic failover, the old primary follows it by itself. Without, make it a replica with `REPLICA OF` |
 | A file that is named as damaged | Run `nova-server repair` with the newest version that opened the database |
 | `check-backup` reports damage | Don't upgrade yet. Keep your older backups, and see [damage in a backup](../OPERATIONS.md#damage-in-a-backup) |

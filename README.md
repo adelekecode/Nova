@@ -113,11 +113,8 @@ The data is in a volume, so it is still there after `docker compose down` and th
 
 ## What comes next
 
-1. **A first release,** so that Nova can be installed in one step, without building it. Everything for it is ready
-   except the decision on its version and date.
-2. **Protocol versions and upgrades,** so that clients and stored data keep working from one version to the next.
-
-The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
+**Protocol versions and upgrades,** so that clients and stored data keep working from one version to the next, are being
+finished now. The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
 
 ## How fast is it?
 
