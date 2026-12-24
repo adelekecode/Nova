@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use nova_engine::{Engine, Reading};
+use nova_engine::{Engine, Metrics, Reading};
 use nova_promql::{Expression, LOOK_BACK_MS, PROMETHEUS_VERSION, Query, Steps, evaluate, parse};
 use nova_query::{Cancellation, Execution, Incomplete, Limits, SystemClock, TimeRange};
 use nova_types::{RESERVED_LABEL, SeriesKey};
@@ -82,6 +82,8 @@ pub struct Context<'a> {
     pub cancellation: &'a Cancellation,
     /// The longest text of a query.
     pub max_text_bytes: usize,
+    /// The only metrics whose series the request may find, if there is a limit. Others are as if they weren't there.
+    pub metrics: Option<Metrics<'a>>,
 }
 
 /// An answer without problems.
@@ -247,7 +249,7 @@ fn run(
         .iter()
         .map(|wanted| wanted.selector)
         .collect();
-    let snapshot = with_filters(&selectors, |filters| {
+    let snapshot = with_filters(&selectors, context.metrics, |filters| {
         let readings = filters.iter().zip(query.wanted()).map(|(filter, wanted)| {
             Ok(Reading {
                 filter: *filter,

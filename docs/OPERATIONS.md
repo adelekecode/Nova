@@ -315,21 +315,31 @@ metrics = ["team_a_*", "shared_uptime"]
 
 - A command that names another metric is refused with `NOPERM`, which names only the metric that was sent: `your user
   may not use the metric cpu`. The answer is the same whether that metric exists, so it tells nothing about it. This
-  holds for every protocol: `WRITE`, `BATCH`, `RANGE`, `QUERY`, `MEMORY <selector>`, `TS.ADD`, `TS.MADD`, `TS.CREATE`,
-  `TS.GET`, `TS.RANGE`, `/v1/write`, and `/v1/query`. A batch with one such metric is refused whole.
+  holds for every protocol: `WRITE`, `BATCH`, `RANGE`, `QUERY`, `EXPLAIN QUERY`, `MEMORY <selector>`, `LIST` with a
+  selector, `TS.ADD`, `TS.MADD`, `TS.CREATE`, `TS.GET`, `TS.RANGE`, `TS.INFO`, `/v1/write`, and `/v1/query`. A batch
+  with one such metric is refused whole.
+- What finds series by their labels finds only those of the user's metrics, as if there were no others, and counts
+  only those for its limits: `TS.MGET`, `TS.MRANGE`, every selector of PromQL, also in `count()` or `absent()`, and
+  `/prometheus/api/v1/series`, `labels`, and `label/<name>/values`. Lists and counts without a selector are of those
+  metrics too: `LIST METRICS`, `LIST LABELS`, `LIST VALUES`, and `TOP`. Without a selector, `LIST LABELS`,
+  `LIST VALUES`, `TOP LABELS`, and `TOP VALUES` go through every series of those metrics, which takes about as long as
+  `LIST SERIES` of each.
+- `INFO` leaves out the numbers about all series, and the section on replication has only the role. `RETENTION` and
+  `ROLLUP` show only the rules and rollups of the user's metrics, and `TS.INFO` leaves out rules from or into series
+  of other metrics.
+- From Prometheus, the samples of other metrics are refused with the reason `not_allowed`, and the others are stored,
+  as for other reasons.
 - The values of a rollup are made of the points of the metric that it selects. If that is a metric that the user may
-  not use, its name and its values are refused in the same way, also if the name of the rollup is one that it may use.
-- Commands about all series, which can't yet leave out the others, are refused with `NOPERM`: `INFO`, `LIST`, `TOP`,
-  `MEMORY` without a selector, `EXPLAIN QUERY`, `RETENTION`, `ROLLUP`, `TS.INFO`, `TS.MGET`, `TS.MRANGE`, PromQL,
-  Prometheus remote write, `/metrics`, and `/status`.
+  not use, the name and the values of the rollup are as if they weren't there, also if the user may use that name.
+- `MEMORY` without a selector, `/metrics`, and `/status` are about all series, and are refused with `NOPERM`.
 - Such a user can't have the right `admin` or `replicate`, which are about every series. A users file in which one has
   is refused, with the line.
 - A refusal is in the [record](#who-did-what), with the user and the command. The limit is the one that the file has
   at the time of each request: after the file was read again, the next request of a connection that is there already
   has the new one.
 - Redis limits keys in the same way, with patterns such as `~team_a:*` in its users' rules, but finds series by labels
-  across all keys, so that `TS.MGET` and `TS.MRANGE` show others' series there. Nova refuses those until they can show
-  only the user's own.
+  across all keys, so that `TS.MGET` and `TS.MRANGE` show others' series there. In Nova, they show only the user's
+  own.
 
 **Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
 trust, or [encrypt the connections](#encryption).

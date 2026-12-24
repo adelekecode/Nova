@@ -1128,46 +1128,49 @@ async fn a_user_with_metrics_only_reaches_those() {
     };
     let (team, admin) = (login("team"), login("admin"));
     let mut client = server.connect().await;
-    let written = client
-        .post("/v1/write", &admin, "other_cpu 1 2\nteam_cpu 1 2\n")
-        .await;
+    let written = "other_cpu{secret=\"s\"} 1000 2\nteam_cpu{a=\"b\"} 1000 2\n";
+    let written = client.post("/v1/write", &admin, written).await;
     assert_eq!(written.status, 200, "{written:?}");
 
     // A batch with another's metric is refused whole, with only the name that was sent.
-    let answer = client
-        .post("/v1/write", &team, "team_cpu 3 4\nother_cpu 3 4\n")
-        .await;
+    let refused = "team_cpu{a=\"b\"} 3 4\nother_cpu 3 4\n";
+    let answer = client.post("/v1/write", &team, refused).await;
     assert_eq!(answer.code(), "NOPERM", "{answer:?}");
-    assert!(
-        answer
-            .body
-            .contains("your user may not use the metric other_cpu"),
-        "{answer:?}"
-    );
-    let answer = client.post("/v1/write", &team, "team_cpu 5 6\n").await;
+    let expected = "your user may not use the metric other_cpu";
+    assert!(answer.body.contains(expected), "{answer:?}");
+    let answer = client
+        .post("/v1/write", &team, "team_cpu{a=\"b\"} 5 6\n")
+        .await;
     assert_eq!(answer.status, 200, "{answer:?}");
-    let answer = client.post("/v1/query", &team, "team_cpu 0 9").await;
+    let answer = client.post("/v1/query", &team, "team_cpu 0 9999").await;
     assert_eq!(answer.status, 200, "{answer:?}");
     assert!(
-        answer.body.contains("team_cpu") && !answer.body.contains('3'),
+        !answer.body.contains("\"3\"") && answer.body.contains("team_cpu"),
         "{answer:?}"
     );
-    for query in ["other_cpu 0 9", "missing 0 9"] {
+    for query in ["other_cpu 0 9999", "missing 0 9999"] {
         let answer = client.post("/v1/query", &team, query).await;
         assert_eq!(answer.code(), "NOPERM", "{answer:?}");
     }
 
-    // What is about all series is refused, until it can leave out the others.
-    let answer = client
-        .get("/prometheus/api/v1/query?query=team_cpu", &team)
-        .await;
-    assert!(answer.status >= 400, "{answer:?}");
-    assert!(
-        answer.body.contains("your user may only use some metrics"),
-        "{answer:?}"
-    );
-    let answer = client
-        .get("/prometheus/api/v1/query?query=team_cpu", &admin)
-        .await;
-    assert_eq!(answer.status, 200, "{answer:?}");
+    // PromQL finds only the series of the user's metrics, as if there were no others.
+    let prometheus = [
+        ("query?query=team_cpu&time=2", "team_cpu"),
+        ("query?query=count(%7Ba%3D%22b%22%7D)&time=2", "\"1\""),
+        ("query?query=other_cpu&time=2", "\"result\":[]"),
+        ("labels", "\"a\""),
+        ("label/__name__/values", "\"team_cpu\""),
+        ("series?match%5B%5D=%7Ba%3D%22b%22%7D", "team_cpu"),
+    ];
+    for (path, expected) in prometheus {
+        let path = format!("/prometheus/api/v1/{path}");
+        let answer = client.get(&path, &team).await;
+        assert_eq!(answer.status, 200, "{path}: {answer:?}");
+        assert!(answer.body.contains(expected), "{path}: {answer:?}");
+        for hidden in ["other_cpu\"", "secret"] {
+            assert!(!answer.body.contains(hidden), "{path}: {answer:?}");
+        }
+    }
+    let answer = client.get("/prometheus/api/v1/labels", &admin).await;
+    assert!(answer.body.contains("secret"), "{answer:?}");
 }

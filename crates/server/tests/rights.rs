@@ -477,39 +477,40 @@ fn with_prefix(command: &str, prefix: &str) -> String {
 /// leave out the others. Nothing else changes.
 #[tokio::test]
 async fn a_user_with_metrics_only_reaches_those() {
-    // What such a user may send now. Everything else is refused.
-    const ALLOWED: [&str; 17] = [
+    // What such a user may send now, of both lists. Everything else is refused.
+    const ALLOWED: [&str; 30] = [
         "PING",
-        "RANGE",
-        "QUERY",
+        "RANGE cpu 0 9",
+        "QUERY cpu 0 9",
+        "EXPLAIN QUERY cpu 0 9",
+        "INFO",
+        "RETENTION",
+        "LIST METRICS",
+        "LIST LABELS",
+        "LIST SERIES cpu",
+        "TOP METRICS",
         "MEMORY cpu",
-        "WRITE",
-        "BATCH",
-        "ECHO",
-        "SELECT",
-        "CLIENT",
-        "COMMAND",
-        "TS.GET",
-        "TS.RANGE",
-        "TS.ADD",
-        "TS.MADD",
-        "TS.CREATE",
-        "AUTH",
-        "HELLO",
+        "WRITE cpu 1 2",
+        "BATCH cpu 1 2 cpu 2 3",
+        "ROLLUP",
+        "ECHO x",
+        "SELECT 0",
+        "CLIENT ID",
+        "CLIENT SETINFO lib-name x",
+        "COMMAND DOCS",
+        "TS.GET mem",
+        "TS.MGET FILTER a=b",
+        "TS.RANGE mem - +",
+        "TS.MRANGE - + FILTER a=b",
+        "TS.INFO mem",
+        "INFO server",
+        "TS.ADD mem 1 2",
+        "TS.MADD mem 1 2",
+        "TS.CREATE mem",
+        "TS.CREATE disk RETENTION 1000",
+        "TS.ADD disk 1 2 RETENTION 1000",
     ];
-    let team: &[(&str, &[Right])] = &[("team", &[Right::Read, Right::Write])];
-    let known = with_limited_users(Users::new(None), team, "metrics = [\"team_*\"]\n");
-    let known = with_users(known, &[("admin", &ALL)]);
-    let server = Server::start_with(&known).await;
-    let mut admin = server.log_in("admin").await;
-    for command in ["WRITE other_cpu 1 2", "WRITE team_cpu 1 2"] {
-        assert!(admin.ask(command).await.starts_with("OK"), "{command}");
-    }
-    let is_allowed = |command: &str| {
-        let fits =
-            |allowed: &&str| command == *allowed || command.starts_with(&format!("{allowed} "));
-        ALLOWED.iter().any(fits)
-    };
+    let (server, _admin) = start_with_team().await;
     let commands = COMMANDS.iter().map(|(command, _)| (*command, false));
     let commands = commands.chain(REDIS_COMMANDS.iter().map(|(command, _)| (*command, true)));
     for (command, is_redis) in commands {
@@ -525,13 +526,13 @@ async fn a_user_with_metrics_only_reaches_those() {
                 server.log_in("team").await.ask(&sent).await
             };
             let names_metric = sent != command;
-            let expected_allowed = is_allowed(command) && (prefix == "team_" || !names_metric);
-            if expected_allowed {
+            let is_allowed = ALLOWED.contains(&command);
+            if is_allowed && (prefix == "team_" || !names_metric) {
                 assert!(!answer.contains("NOPERM"), "{sent}: {answer}");
             } else {
                 assert!(answer.contains("NOPERM"), "{sent}: {answer}");
             }
-            if prefix == "other_" && names_metric && is_allowed(command) {
+            if prefix == "other_" && names_metric && is_allowed {
                 let metric = sent
                     .split(' ')
                     .find(|word| word.starts_with("other_"))
@@ -539,23 +540,83 @@ async fn a_user_with_metrics_only_reaches_those() {
                 let expected = format!("NOPERM your user may not use the metric {metric}");
                 assert!(answer.ends_with(&expected), "{sent}: {answer}");
             }
-            assert!(
-                prefix == "other_" || !answer.contains("other_"),
-                "{sent}: {answer}"
-            );
+            for hidden in ["other_", "secret"] {
+                assert!(
+                    sent.contains(hidden) || !answer.contains(hidden),
+                    "{sent}: {answer}"
+                );
+            }
         }
     }
+}
+
+/// Starts a server with the user `team`, which may only use the metrics `team_*`, and `admin`, who has written series
+/// of `team` and of others, and rules and rollups for both.
+async fn start_with_team() -> (Server, Client) {
+    let team: &[(&str, &[Right])] = &[("team", &[Right::Read, Right::Write])];
+    let known = with_limited_users(Users::new(None), team, "metrics = [\"team_*\"]\n");
+    let known = with_users(known, &[("admin", &ALL)]);
+    let server = Server::start_with(&known).await;
+    let mut admin = server.log_in("admin").await;
+    let setup = [
+        "WRITE other_cpu{a=\"b\",secret=\"s\"} 1 2",
+        "WRITE team_cpu{a=\"b\"} 1 2",
+        "WRITE team_mem 1 2",
+        "RETENTION SET other_cpu 10y",
+        "RETENTION SET team_cpu 10y",
+        "ROLLUP SET other_cpu EVERY 1h",
+        "ROLLUP SET team_cpu EVERY 1h",
+    ];
+    for command in setup {
+        let answer = admin.ask(command).await;
+        assert!(!answer.starts_with("ERR"), "{command}: {answer}");
+    }
+    (server, admin)
+}
+
+/// Answers about many series are about those of the user's metrics only, as if there were no others.
+#[tokio::test]
+async fn a_user_with_metrics_sees_only_those() {
+    let (server, mut admin) = start_with_team().await;
+    let mut client = server.log_in("team").await;
+    let answers = [
+        ("LIST METRICS", "LIST 2 END team_cpu team_mem"),
+        ("LIST LABELS", "LIST 1 END a"),
+        ("LIST VALUES a", "LIST 1 END b"),
+        ("TOP METRICS", "TOP 2 team_cpu 1 team_mem 1"),
+        ("TOP LABELS", "TOP 1 a 1 1"),
+    ];
+    for (command, expected) in answers {
+        assert_eq!(client.ask(command).await, expected, "{command}");
+    }
+    let info = client.ask("INFO").await;
+    assert!(
+        info.contains(" retention=") && !info.contains(" series="),
+        "{info}"
+    );
+    let retention = client.ask("RETENTION").await;
+    assert!(
+        retention.starts_with("RETENTION ") && retention.contains(" 1 team_cpu "),
+        "{retention}"
+    );
+    let rollups = client.ask("ROLLUP").await;
+    assert!(rollups.starts_with("ROLLUPS 1 "), "{rollups}");
+    let mut redis = server.connect().await;
+    let login = resp(&format!("AUTH team {}", password_of("team")));
+    redis.send(&(login + &resp("TS.MGET FILTER a=b"))).await;
+    assert_eq!(redis.line().await, "+OK");
+    assert_eq!(redis.line().await, "*1", "only the series of the user");
 
     // A rollup with a name that the user may use, whose values are made of another's points, is refused as that
-    // metric would be.
-    let rollup = "ROLLUP SET other_cpu EVERY 1h AS team_sneaky";
+    // metric would be, and isn't listed.
+    let rollup = "ROLLUP SET other_cpu EVERY 1m AS team_sneaky";
     let answer = admin.ask(rollup).await;
     assert!(!answer.starts_with("ERR"), "{answer}");
-    let mut client = server.log_in("team").await;
     assert_eq!(
         client.ask("QUERY team_sneaky 0 9").await,
         "ERR NOPERM your user may not use the metric team_sneaky"
     );
+    assert!(client.ask("ROLLUP").await.starts_with("ROLLUPS 1 "));
     let answer = client.ask("QUERY team_cpu 0 9").await;
     assert!(answer.starts_with("SERIES"), "{answer}");
     // The refusals are on record.

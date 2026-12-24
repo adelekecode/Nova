@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use nova_engine::{Engine, EngineLimits, MemoryLimits};
+use nova_engine::{Engine, EngineLimits, MemoryLimits, Metrics};
 use nova_prometheus_api::{Context, Endpoint, Request};
 use nova_query::{Cancellation, Limits};
 use nova_storage::{Segment, Wal};
@@ -58,6 +58,16 @@ impl Nova {
     }
 
     fn ask(&self, path: &str, parameters: &[(&str, &str)]) -> Result<Value, Refused> {
+        self.ask_for(path, parameters, None)
+    }
+
+    /// Asks for a user who may only use the metrics that `metrics` accepts.
+    fn ask_for(
+        &self,
+        path: &str,
+        parameters: &[(&str, &str)],
+        metrics: Option<Metrics<'_>>,
+    ) -> Result<Value, Refused> {
         let endpoint = Endpoint::find(path).expect("a known path");
         let parameters = parameters.iter();
         let parameters = parameters.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
@@ -73,6 +83,7 @@ impl Nova {
                 limits: &limits,
                 cancellation: &cancellation,
                 max_text_bytes: 4096,
+                metrics,
             })
         });
         match answer {
@@ -383,6 +394,7 @@ fn what_is_missing_can_be_counted() {
         limits: &nova.limits,
         cancellation: &Cancellation::new(),
         max_text_bytes: 4096,
+        metrics: None,
     });
     let failure = failure.unwrap_err();
     assert_eq!((failure.status, failure.unsupported), (400, Some("topk")));
@@ -604,4 +616,90 @@ fn answers_say_which_points_they_lack() {
         nova.now("mem"),
         json!([{"metric": {"__name__": "mem"}, "value": [1_700_000_100, "2"]}])
     );
+}
+
+/// A user that may only use some metrics gets the same answers as from a database without the others, refusals
+/// included.
+#[test]
+fn a_user_with_some_metrics_sees_a_database_of_those_only() {
+    let all = Nova::new();
+    let theirs = Nova::new();
+    let series = [
+        (r#"team_cpu{a="b",job="x"}"#, true),
+        (r#"team_cpu{a="c",job="x"}"#, true),
+        (r#"team_mem{a="b"}"#, true),
+        (r#"other_cpu{a="b",secret="s"}"#, false),
+        (r#"other_mem{secret="t",job="y"}"#, false),
+        (r#"xteam_cpu{a="b"}"#, false),
+    ];
+    for ((series, is_theirs), number) in series.into_iter().zip(1_u8..) {
+        let number = f64::from(number);
+        let points = [(300, 1.0), (120, number), (60, 2.0 * number)];
+        all.write(series, &points);
+        if is_theirs {
+            theirs.write(series, &points);
+        }
+    }
+    let metrics: Metrics<'_> = &|metric: &str| metric.starts_with("team_");
+    let queries = [
+        "team_cpu",
+        "other_cpu",
+        r#"{a="b"}"#,
+        r#"{a=~"b|c"}"#,
+        r#"{__name__=~".*cpu"}"#,
+        r#"{__name__=~"team_.*|other_.*", a!=""}"#,
+        r#"{job!="x", a=~".+"}"#,
+        r#"count({a=~".+"})"#,
+        r#"count by (__name__) ({a=~".+"})"#,
+        r#"sum by (secret) ({a="b"})"#,
+        r#"topk(1, {a="b"})"#,
+        r#"count({a="b"}) + count(team_mem)"#,
+        r#"rate({a="b"}[5m])"#,
+        r#"max_over_time({a=~".+"}[10m])"#,
+        r#"{a="b"} * on(a) group_left team_mem"#,
+        r#"count({secret=~".+"})"#,
+    ];
+    let end = (NOW / 1000).to_string();
+    let mut asked = Vec::new();
+    for query in queries {
+        asked.push(("/api/v1/query", vec![("query", query)]));
+        let range = [
+            ("start", "1700000000"),
+            ("end", end.as_str()),
+            ("step", "30"),
+        ];
+        let mut range = range.to_vec();
+        range.push(("query", query));
+        asked.push(("/api/v1/query_range", range));
+    }
+    for listed in [
+        "/api/v1/labels",
+        "/api/v1/label/__name__/values",
+        "/api/v1/label/a/values",
+    ] {
+        asked.push((listed, vec![]));
+        asked.push((listed, vec![("match[]", r#"{a=~".+"}"#)]));
+        asked.push((listed, vec![("match[]", "other_cpu")]));
+    }
+    for selector in [
+        r#"{a="b"}"#,
+        r#"{__name__=~".+"}"#,
+        "other_mem",
+        r#"{secret="s"}"#,
+    ] {
+        asked.push(("/api/v1/series", vec![("match[]", selector)]));
+    }
+    for (path, parameters) in asked {
+        let limited = all.ask_for(path, &parameters, Some(metrics));
+        let expected = theirs.ask(path, &parameters);
+        assert_eq!(limited, expected, "{path} {parameters:?}");
+        // An error may repeat the query, but an answer names only what is there.
+        if let Ok(answer) = limited {
+            let text = answer.to_string();
+            assert!(
+                !text.contains("other_") && !text.contains("\"s\""),
+                "{text}"
+            );
+        }
+    }
 }

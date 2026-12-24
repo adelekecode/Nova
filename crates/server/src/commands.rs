@@ -21,6 +21,7 @@ use crate::{
     queries::{Answer, Queries},
     rollups,
     timeseries::{WriteAnswer, Writes},
+    users::View,
     writer::{CommitError, Parts},
 };
 
@@ -199,8 +200,14 @@ pub async fn execute(
         Read::Range { series, start, end } => queries.range(series, start, end).await?,
         Read::Query(query, answer) => queries.answer(query, answer).await?,
         Read::Preview(command) => queries.preview(command).await?,
-        Read::Retention(command) => return Ok((execute_retention(command, engine).await?, None)),
-        Read::Rollup(command) => return Ok((rollups::execute(command, engine).await?, None)),
+        Read::Retention(command) => {
+            let reply = execute_retention(command, engine, queries.view()).await?;
+            return Ok((reply, None));
+        }
+        Read::Rollup(command) => {
+            let reply = rollups::execute(command, engine, queries.view()).await?;
+            return Ok((reply, None));
+        }
         Read::List(list) => queries.list(list).await?,
         Read::Top(top) => queries.top(top).await?,
         Read::Memory(selector) => queries.memory(selector).await?,
@@ -211,12 +218,36 @@ pub async fn execute(
             return Ok((Reply::Bulk(monitor.audit.show(count)), None));
         }
         Read::Info => {
-            let facts = info(engine);
-            let facts = facts.map(|(name, value)| format!(" {name}={value}"));
-            return Ok((Reply::Bulk(format!("INFO{}", facts.concat())), None));
+            let facts = info_for(engine, queries.view().is_some());
+            let facts = facts
+                .into_iter()
+                .map(|(name, value)| format!(" {name}={value}"));
+            return Ok((
+                Reply::Bulk(format!("INFO{}", facts.collect::<String>())),
+                None,
+            ));
         }
     };
     Ok((Reply::Bulk(answered.answer), Some(answered.room)))
+}
+
+/// The facts of [`info`] that are about all series, and that a user that may only use some metrics doesn't get. The
+/// number of rules for retention is one, since they name metrics of all users.
+const TOTALS: [&str; 6] = [
+    "retention_rules",
+    "metrics",
+    "series",
+    "memory_bytes",
+    "segments",
+    "points",
+];
+
+/// Returns what [`info`] returns, without the facts about all series if the user may only use some metrics.
+pub fn info_for(engine: &Engine, limited: bool) -> Vec<(&'static str, String)> {
+    let facts = info(engine).into_iter();
+    facts
+        .filter(|(name, _)| !(limited && TOTALS.contains(name)))
+        .collect()
 }
 
 /// Returns what is known about the server and its database.
@@ -244,9 +275,13 @@ pub fn info(engine: &Engine) -> [(&'static str, String); 12] {
 async fn execute_retention(
     command: RetentionCommand,
     engine: &SharedEngine,
+    view: Option<&View>,
 ) -> Result<Reply, Refusal> {
     if command == RetentionCommand::List {
         let rules = engine.retention_rules().into_iter();
+        // A user that may only use some metrics sees the rules of those. Each selector has one metric.
+        let rules =
+            rules.filter(|rule| view.is_none_or(|view| view.allows(rule.selector.metric.as_str())));
         return Ok(Reply::Bulk(write_retention_list(&RetentionList {
             default: engine.default_retention(),
             rules: rules.map(|rule| (rule.selector, rule.retention)).collect(),

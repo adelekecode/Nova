@@ -15,7 +15,7 @@ use nova_storage::{Segment as DiskSegment, SegmentBlock};
 use nova_types::{LabelFilter, Point, SeriesId, SeriesKey, is_stale_marker};
 
 use crate::{
-    Engine,
+    Engine, Metrics,
     deletions::{Deletion, Deletions, Hidden},
     memory::{Memory, Segment},
     retention::Cutoffs,
@@ -84,9 +84,24 @@ impl Engine {
         limits: &Limits,
         cancellation: &Cancellation,
     ) -> Result<LatestRead<Vec<Latest>>, QueryError> {
+        self.latest_matching_of(filters, limits, cancellation, &|_| true)
+    }
+
+    /// Does what [`Engine::latest_matching`] does, but only for series of the metrics that `metrics` accepts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Engine::latest_matching`], and counts only those series for its limit.
+    pub fn latest_matching_of(
+        &self,
+        filters: &[LabelFilter],
+        limits: &Limits,
+        cancellation: &Cancellation,
+        metrics: Metrics<'_>,
+    ) -> Result<LatestRead<Vec<Latest>>, QueryError> {
         let max_series = limits.max_series;
         // One more than allowed, to notice that there are too many.
-        let series = self.find_shared(filters, max_series.saturating_add(1));
+        let series = self.find_shared(filters, max_series.saturating_add(1), metrics);
         if series.len() > max_series {
             return Err(QueryError::SeriesLimit(max_series));
         }

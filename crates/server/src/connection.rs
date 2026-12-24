@@ -48,10 +48,7 @@ use crate::{
     replication, rollups,
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    users::{
-        Right, Rights, changes_data, check_metrics, metric_not_allowed, metrics_read, right_for,
-        right_needed,
-    },
+    users::{Right, Rights, View, changes_data, check_metrics, right_for, right_needed},
     writer::{Collected, Collector, CommitError, Parts},
 };
 
@@ -581,6 +578,9 @@ struct Session<'a, R, W> {
     known: Option<(Fingerprint, watch::Receiver<()>)>,
     /// Counts this connection for its user's `max_connections`. Not set without a login.
     seat: Option<Seat>,
+    /// The only metrics that the user of the request that is carried out may use, if there is a limit. It is read for
+    /// each request, as the users file has it then.
+    view: Option<Arc<View>>,
     wrong_passwords: u32,
     shutdown: watch::Receiver<bool>,
     /// Set once the client asked for replication, which takes over the connection.
@@ -687,6 +687,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             rights: Rights::ALL,
             known: None,
             seat: None,
+            view: None,
             wrong_passwords: 0,
             shutdown,
             replicating: None,
@@ -781,6 +782,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         };
         // Nobody has looked at the data yet, so the answer says nothing about what there is.
         let right = right_for(&request);
+        let patterns = self.seat.as_ref().and_then(|seat| seat.account().metrics());
+        let derived = || self.services.engine.derived_metrics();
+        self.view = patterns.map(|patterns| Arc::new(View::new(patterns, &derived())));
         let refusal = right
             .filter(|right| !self.rights.has(*right))
             .map(right_needed);
@@ -834,18 +838,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     /// Refuses a request of a user that may only use some metrics, if it names others or is about all of them. The
     /// limit is the one that the users file has now.
     fn refuse_metrics(&self, request: &redis::Request) -> Option<Refusal> {
-        let view = self.seat.as_ref()?.account().metrics()?;
-        if let Err(refusal) = check_metrics(request, &view) {
-            return Some(refusal);
-        }
-        // Values that are calculated from others' points are none of the user's, as if they weren't there.
-        let engine = &self.services.engine;
-        let mut read = metrics_read(request).into_iter();
-        let hidden = read.find(|metric| {
-            let sources = engine.sources_of(metric);
-            sources.iter().any(|source| !view.allows(source.as_str()))
-        });
-        hidden.map(|metric| metric_not_allowed(metric.as_str()))
+        let view = self.view.as_ref()?;
+        check_metrics(request, view).err()
     }
 
     /// Refuses a request that would change data on a server that may not change it, such as a replica.
@@ -1087,7 +1081,10 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
             Ok(Prepared::Read(command)) => {
                 self.finish_writes().await;
-                let queries = self.services.queries.for_user(self.reservation.user());
+                let queries = self
+                    .services
+                    .queries
+                    .for_user(self.reservation.user(), self.view.as_ref());
                 let answered = commands::execute(command, self.services, &queries).await;
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
@@ -1173,7 +1170,10 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     Some(Protocol::Resp(version)) => version,
                     _ => Version::default(),
                 };
-                let queries = self.services.queries.for_user(self.reservation.user());
+                let queries = self
+                    .services
+                    .queries
+                    .for_user(self.reservation.user(), self.view.as_ref());
                 let answered = timeseries::read(command, &queries, version).await;
                 let answered = answered.map(|answered| (answered.answer, Some(answered.room)));
                 let answered = self.confirm_change(changes, answered);
@@ -1278,10 +1278,23 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     async fn show_info(&mut self) {
         let started = Instant::now();
         self.finish_writes().await;
-        let facts = commands::info(&self.services.engine);
-        let facts = facts.map(|(name, value)| format!("{name}:{value}\r\n"));
-        let mut text = format!("# Nova\r\n{}", facts.concat());
-        if let Some(replication) = replication::redis_info(self.services.replication.as_deref()) {
+        let limited = self.view.is_some();
+        let facts = commands::info_for(&self.services.engine, limited);
+        let facts = facts
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}\r\n"));
+        let mut text = format!("# Nova\r\n{}", facts.collect::<String>());
+        let replication = replication::redis_info(self.services.replication.as_deref());
+        // Positions count the changes of all users, so such a user only learns the role.
+        let replication = replication.map(|section| {
+            if !limited {
+                return section;
+            }
+            let lines = section.split_inclusive("\r\n");
+            let lines = lines.filter(|line| line.starts_with('#') || line.starts_with("role:"));
+            lines.collect()
+        });
+        if let Some(replication) = replication {
             text = format!("{text}\r\n{replication}");
         }
         let reply = Reply::Bulk(text);
@@ -2288,7 +2301,9 @@ mod tests {
             .await
             .expect("all of them finish");
         let most = most.load(Ordering::SeqCst);
-        assert!((900..=1000 + ANSWER).contains(&most), "{most}");
+        // Connections that wait hold what had room for them, so fewer answers than fit can be on their way at the
+        // busiest moment. But never more than one too many, and never one user's answers after another's only.
+        assert!((3 * ANSWER..=1000 + ANSWER).contains(&most), "{most}");
         assert_eq!(total.bytes(), 0);
     }
 

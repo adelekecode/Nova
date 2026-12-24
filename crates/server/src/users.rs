@@ -1,7 +1,7 @@
 //! Who may connect to a server, and what each of them may do.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt::{self, Write as _},
     io::Read as _,
     path::Path,
@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::{Context, anyhow, bail, ensure};
 use nova_protocol::{
-    Command, DEFAULT_USER, Login, RetentionCommand, RollupCommand, timeseries::TimeSeriesCommand,
+    Command, DEFAULT_USER, ListCommand, Login, QueryCommand, RetentionCommand, RollupCommand,
+    timeseries::TimeSeriesCommand,
 };
-use nova_types::{MetricName, SeriesKey};
+use nova_types::{Listed, MetricName, SeriesKey};
 use sha2::{Digest as _, Sha256};
 use toml::{
     Spanned,
@@ -184,6 +185,51 @@ impl MetricPatterns {
     }
 }
 
+/// What a user that may only use some metrics sees during one request: the metrics of its patterns, without those whose
+/// values are calculated from points of others, as if they weren't there.
+#[derive(Debug)]
+pub struct View {
+    patterns: Arc<MetricPatterns>,
+    hidden: HashSet<String>,
+}
+
+impl View {
+    /// Returns the view of a user with these patterns, given each metric whose values are calculated from points of
+    /// another, with that one.
+    pub fn new(patterns: Arc<MetricPatterns>, derived: &[(String, MetricName)]) -> Self {
+        let mut view = Self {
+            patterns,
+            hidden: HashSet::new(),
+        };
+        // A rollup can be calculated from the values of another, which can be hidden too.
+        loop {
+            let hidden = derived.iter().filter(|(metric, source)| {
+                !view.hidden.contains(metric)
+                    && view.patterns.allows(metric)
+                    && !view.allows(source.as_str())
+            });
+            let hidden: Vec<_> = hidden.map(|(metric, _)| metric.clone()).collect();
+            if hidden.is_empty() {
+                return view;
+            }
+            view.hidden.extend(hidden);
+        }
+    }
+
+    /// Returns whether the user may use a metric.
+    #[must_use]
+    pub fn allows(&self, metric: &str) -> bool {
+        self.patterns.allows(metric) && !self.hidden.contains(metric)
+    }
+
+    /// A view of the metrics with these patterns, without any that are calculated.
+    #[cfg(test)]
+    pub(crate) fn of(patterns: &[&str]) -> Self {
+        let patterns = patterns.iter().map(|pattern| Box::from(*pattern)).collect();
+        Self::new(Arc::new(MetricPatterns(patterns)), &[])
+    }
+}
+
 /// Returns whether a whole text matches a pattern in which `*` stands for any text.
 fn matches_pattern(pattern: &str, text: &str) -> bool {
     let mut parts = pattern.split('*');
@@ -229,7 +275,7 @@ pub fn not_for_limited_users(name: &str) -> Refusal {
 /// # Errors
 ///
 /// Returns the refusal for the first name that isn't allowed, or for the request.
-pub fn check_metrics(request: &Request, view: &MetricPatterns) -> Result<(), Refusal> {
+pub fn check_metrics(request: &Request, view: &View) -> Result<(), Refusal> {
     let metric = |metric: &MetricName| {
         if view.allows(metric.as_str()) {
             Ok(())
@@ -240,64 +286,73 @@ pub fn check_metrics(request: &Request, view: &MetricPatterns) -> Result<(), Ref
     let series = |key: &SeriesKey| metric(&key.metric);
     let refused = |name: &str| Err(not_for_limited_users(name));
     match request {
-        Request::Login(_) | Request::Connection(_) | Request::Hello => Ok(()),
+        // A selector has one metric. What `EXPLAIN QUERY` counts is of the series of the query only.
+        Request::Nova(
+            Command::Query(QueryCommand { selector, .. })
+            | Command::Explain(QueryCommand { selector, .. })
+            | Command::Memory(Some(selector))
+            | Command::List(ListCommand {
+                listed:
+                    Listed::Labels(Some(selector))
+                    | Listed::Values {
+                        selector: Some(selector),
+                        ..
+                    }
+                    | Listed::Series(selector),
+                ..
+            }),
+        ) => metric(&selector.metric),
+        // `TS.INFO` leaves out rules from or into others' series.
+        Request::Nova(Command::Write { series: key, .. } | Command::Range { series: key, .. })
+        | Request::TimeSeries(
+            TimeSeriesCommand::Create { series: key, .. }
+            | TimeSeriesCommand::Add { series: key, .. }
+            | TimeSeriesCommand::Get(key, _)
+            | TimeSeriesCommand::Range(key, _)
+            | TimeSeriesCommand::Info(key),
+        ) => series(key),
+        Request::Nova(Command::Batch { writes }) => {
+            writes.iter().try_for_each(|write| series(&write.series))
+        }
+        // Points that can't be read are refused on their own, as they are for everyone.
+        Request::TimeSeries(TimeSeriesCommand::AddMany(points)) => {
+            let mut keys = points.iter().filter_map(|point| point.as_ref().ok());
+            keys.try_for_each(|point| series(&point.series))
+        }
+        // Without names: `INFO` leaves out what is about all series, lists and counts are of the user's series, and
+        // so are those of `TS.MGET` and `TS.MRANGE`. `RETENTION` and `ROLLUP` show the rules and rollups of the
+        // user's metrics.
+        Request::Login(_)
+        | Request::Connection(_)
+        | Request::Hello
+        | Request::Info
+        | Request::Nova(
+            Command::Ping
+            | Command::Info
+            | Command::List(_)
+            | Command::Top(_)
+            | Command::Retention(RetentionCommand::List)
+            | Command::Rollup(RollupCommand::List),
+        )
+        | Request::TimeSeries(TimeSeriesCommand::GetMany(..) | TimeSeriesCommand::RangeMany(..)) => {
+            Ok(())
+        }
+        Request::Nova(Command::Memory(None)) => refused("MEMORY"),
         Request::Replicate(..) | Request::Vote(..) => refused("REPLICATE"),
         Request::Replica(_) => refused("REPLICA"),
-        Request::Info => refused("INFO"),
-        Request::Nova(command) => match command {
-            Command::Ping => Ok(()),
-            Command::Write { series: key, .. } | Command::Range { series: key, .. } => series(key),
-            Command::Batch { writes } => writes.iter().try_for_each(|write| series(&write.series)),
-            Command::Query(query) => metric(&query.selector.metric),
-            Command::Memory(Some(selector)) => metric(&selector.metric),
-            // What these leave out for such users comes later.
-            Command::Explain(_) => refused("EXPLAIN QUERY"),
-            Command::List(_) => refused("LIST"),
-            Command::Top(_) => refused("TOP"),
-            Command::Memory(None) => refused("MEMORY"),
-            Command::Info => refused("INFO"),
-            Command::Retention(RetentionCommand::List) => refused("RETENTION"),
-            Command::Rollup(RollupCommand::List) => refused("ROLLUP"),
-            // They need `admin`, which such users can't have.
-            Command::Retention(RetentionCommand::Set { .. } | RetentionCommand::Remove { .. })
+        // They need `admin`, which such users can't have.
+        Request::Nova(
+            command @ (Command::Retention(
+                RetentionCommand::Set { .. } | RetentionCommand::Remove { .. },
+            )
             | Command::Rollup(RollupCommand::Set { .. } | RollupCommand::Remove { .. })
             | Command::Delete(_)
             | Command::Preview(_)
             | Command::Audit(_)
-            | Command::Backup(_) => refused(admin_name(command)),
-        },
-        Request::TimeSeries(command) => match command {
-            TimeSeriesCommand::Create { series: key, .. }
-            | TimeSeriesCommand::Add { series: key, .. }
-            | TimeSeriesCommand::Get(key, _)
-            | TimeSeriesCommand::Range(key, _) => series(key),
-            // Points that can't be read are refused on their own, as they are for everyone.
-            TimeSeriesCommand::AddMany(points) => {
-                let mut keys = points.iter().filter_map(|point| point.as_ref().ok());
-                keys.try_for_each(|point| series(&point.series))
-            }
-            TimeSeriesCommand::Info(_) => refused("TS.INFO"),
-            TimeSeriesCommand::GetMany(..) => refused("TS.MGET"),
-            TimeSeriesCommand::RangeMany(..) => refused("TS.MRANGE"),
-            TimeSeriesCommand::CreateRule(_) => refused("TS.CREATERULE"),
-            TimeSeriesCommand::DeleteRule { .. } => refused("TS.DELETERULE"),
-        },
-    }
-}
-
-/// Returns the metrics whose points a request reads, if it names them. The values of a rollup are made of the points of
-/// another metric, which can be one that the user may not read.
-pub fn metrics_read(request: &Request) -> Vec<&MetricName> {
-    match request {
-        Request::Nova(Command::Range { series, .. })
-        | Request::TimeSeries(
-            TimeSeriesCommand::Get(series, _) | TimeSeriesCommand::Range(series, _),
-        ) => {
-            vec![&series.metric]
-        }
-        Request::Nova(Command::Query(query)) => vec![&query.selector.metric],
-        Request::Nova(Command::Memory(Some(selector))) => vec![&selector.metric],
-        _ => Vec::new(),
+            | Command::Backup(_)),
+        ) => refused(admin_name(command)),
+        Request::TimeSeries(TimeSeriesCommand::CreateRule(_)) => refused("TS.CREATERULE"),
+        Request::TimeSeries(TimeSeriesCommand::DeleteRule { .. }) => refused("TS.DELETERULE"),
     }
 }
 
@@ -833,6 +888,27 @@ mod tests {
         ];
         for (pattern, name, expected) in cases {
             assert_eq!(matches_pattern(pattern, name), expected, "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn values_made_of_others_points_are_hidden() {
+        let patterns = Arc::new(MetricPatterns(vec!["team_*".into()]));
+        let derived = [
+            ("team_a:1h", "team_a"),
+            ("team_b", "other"),
+            ("team_c", "team_b"),
+            ("other:1h", "other"),
+        ];
+        let derived: Vec<_> = derived
+            .iter()
+            .map(|(metric, source)| ((*metric).to_owned(), MetricName::new(*source).unwrap()))
+            .collect();
+        let view = View::new(patterns, &derived);
+        assert!(view.allows("team_a") && view.allows("team_a:1h"));
+        // Also what is calculated from those, which are made of another's points.
+        for hidden in ["team_b", "team_c", "other:1h", "other"] {
+            assert!(!view.allows(hidden), "{hidden}");
         }
     }
 

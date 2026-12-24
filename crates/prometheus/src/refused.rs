@@ -28,11 +28,13 @@ pub enum Reason {
     Histogram,
     /// Links from samples to something else, such as a trace.
     Exemplar,
+    /// The metric is one that the user who sends it may not use.
+    NotAllowed,
 }
 
 impl Reason {
     /// All reasons, in the order of the variants.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Labels,
         Self::TooLong,
         Self::LabelName,
@@ -42,6 +44,7 @@ impl Reason {
         Self::SeriesLimit,
         Self::Histogram,
         Self::Exemplar,
+        Self::NotAllowed,
     ];
 
     /// Returns a short name that never changes, for metrics.
@@ -57,6 +60,7 @@ impl Reason {
             Self::SeriesLimit => "series_limit",
             Self::Histogram => "histogram",
             Self::Exemplar => "exemplar",
+            Self::NotAllowed => "not_allowed",
         }
     }
 
@@ -94,6 +98,7 @@ impl fmt::Display for Reason {
             Self::Exemplar => {
                 "Nova can't store exemplars, so turn off send_exemplars in prometheus.yml"
             }
+            Self::NotAllowed => "a metric that the user may not use, as `metrics` in users_file says",
         })
     }
 }
