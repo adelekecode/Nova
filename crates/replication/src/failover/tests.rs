@@ -856,7 +856,7 @@ fn a_release_lost_on_the_way_to_the_replica_doesnt_hold_it_up() {
         }
         let out = sim.release(0, false);
         sim.carry_out(0, out).unwrap();
-        let lost: Vec<_> = sim
+        let dropped: Vec<_> = sim
             .queue
             .iter()
             .filter(|(_, delivery)| {
@@ -864,8 +864,8 @@ fn a_release_lost_on_the_way_to_the_replica_doesnt_hold_it_up() {
             })
             .map(|(key, _)| *key)
             .collect();
-        assert_eq!(lost.len(), 1, "seed {seed}");
-        sim.queue.remove(&lost[0]);
+        assert_eq!(dropped.len(), 1, "seed {seed}");
+        sim.queue.remove(&dropped[0]);
         let clock = sim.slots[1].clock(sim.now);
         let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
         sim.carry_out(1, out).unwrap();
@@ -879,6 +879,118 @@ fn a_release_lost_on_the_way_to_the_replica_doesnt_hold_it_up() {
                 "seed {seed}: the replica waited for the lease that it confirmed"
             );
         }
+    }
+}
+
+/// Holds up, loses, or doubles each `RELEASE` and its copies at random, by up to 3 s, so that they also arrive out of
+/// order with the beats and after the primary went on. Returns the keys of the deliveries that it looked at.
+fn disturb_releases(sim: &mut Sim, seen: &mut std::collections::HashSet<u64>) {
+    let fresh: Vec<_> = sim
+        .queue
+        .iter()
+        .filter(|(key, delivery)| {
+            matches!(delivery.message, VoterMessage::Release { .. }) && !seen.contains(&key.1)
+        })
+        .map(|(key, _)| *key)
+        .collect();
+    for key in fresh {
+        seen.insert(key.1);
+        let delay = 1 + sim.random.below(3_000);
+        match sim.random.below(4) {
+            0 => {}
+            1 => {
+                sim.queue.remove(&key);
+            }
+            2 => {
+                let delivery = sim.queue.remove(&key).unwrap();
+                sim.queue.insert((key.0 + delay, key.1), delivery);
+            }
+            _ => {
+                let delivery = &sim.queue[&key];
+                let copy = Delivery {
+                    from: delivery.from,
+                    to: delivery.to,
+                    envelope: delivery.envelope,
+                    message: delivery.message.clone(),
+                };
+                sim.sent += 1;
+                seen.insert(sim.sent);
+                sim.queue.insert((key.0 + delay, sim.sent), copy);
+            }
+        }
+    }
+}
+
+/// A planned promotion whose `RELEASE` and its copies are lost, late, doubled, and out of order, with and without the
+/// primary going on if nobody takes over. A replica that is asked to stand still wins long before the lease would
+/// have ended, and with one that isn't asked, the primary goes on in its term. The checker finds nothing either way.
+#[test]
+fn releases_that_are_lost_late_doubled_or_out_of_order_neither_hold_up_nor_mislead() {
+    for seed in 0..60 {
+        let resume = seed % 2 == 1;
+        // Without either, nobody would take over, as intended.
+        let replica_stands = !resume || seed % 4 == 1;
+        let mut sim = Sim::new(seed, THREE);
+        while sim.now < 3_000 {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        assert_eq!(sim.holder(), Some(0), "seed {seed}");
+        sim.slots[0].handing_over = true;
+        if !replica_stands {
+            sim.slots[1].may_stand = false;
+            let history = sim.slots[1].history;
+            sim.slots[1]
+                .node
+                .as_mut()
+                .unwrap()
+                .set_history(history, false);
+        }
+        let last = sim.slots[0].history.position;
+        while sim.slots[1].history.position < last {
+            sim.step().unwrap();
+            sim.now += STEP;
+        }
+        let term = sim.slots[0].node.as_ref().unwrap().votes().term;
+        let out = sim.release(0, resume);
+        sim.carry_out(0, out).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        disturb_releases(&mut sim, &mut seen);
+        if replica_stands {
+            let clock = sim.slots[1].clock(sim.now);
+            let out = sim.slots[1].node.as_mut().unwrap().stand_now(clock, false);
+            sim.carry_out(1, out).unwrap();
+            sim.slots[1].handing_over = true;
+        }
+        let released = sim.now;
+        let expected = usize::from(replica_stands);
+        let limit = if replica_stands { 4_000 } else { 13_000 };
+        while sim.holder() != Some(expected) {
+            sim.step()
+                .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+            disturb_releases(&mut sim, &mut seen);
+            sim.now += STEP;
+            assert!(
+                sim.now - released < limit,
+                "seed {seed}: voter {expected} didn't hold the lease in time, resume {resume}"
+            );
+        }
+        if !replica_stands {
+            assert_eq!(
+                sim.slots[0].node.as_ref().unwrap().votes().term,
+                term,
+                "seed {seed}"
+            );
+        }
+        // Late copies arrive after this, and still mislead nobody.
+        let until = sim.now + 4_000;
+        while sim.now < until {
+            sim.step()
+                .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+            disturb_releases(&mut sim, &mut seen);
+            sim.now += STEP;
+        }
+        assert_eq!(sim.holder(), Some(expected), "seed {seed}");
     }
 }
 

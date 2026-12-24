@@ -563,6 +563,11 @@ impl FailoverReport {
             "Elections that this server won.",
             self.wins,
         );
+        text.counter(
+            "nova_failover_messages_dropped_total",
+            "Messages for other voters that were dropped, since their connection was too slow.",
+            self.dropped,
+        );
     }
 }
 

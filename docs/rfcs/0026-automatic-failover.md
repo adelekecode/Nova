@@ -409,6 +409,7 @@ be refused only when no such safe subset exists.
 | `nova_failover_lease_seconds` | On the primary, how long its lease lasts still. 0 means that it refuses writes |
 | `nova_failover_voters_reachable` | How many voters answered in the last 4 s, this one included |
 | `nova_failovers_total` | Elections that this server won |
+| `nova_failover_messages_dropped_total` | Messages for other voters that were dropped, since their connection was too slow. A primary that gave up its lease repeats its `RELEASE` with every beat, so one lost message doesn't hold up a planned promotion |
 | `nova_failing{task="failover"}` | No majority, or no replica that may take over. `/status` says why |
 
 `/ready?role=primary` answers 200 only on the primary with a lease, so a load balancer for writes can follow it. The

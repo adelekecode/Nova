@@ -438,6 +438,8 @@ pub struct FailoverReport {
     pub reachable: usize,
     /// Elections that this server won.
     pub wins: u64,
+    /// Messages for other voters that were dropped because their connection was too slow or remade.
+    pub dropped: u64,
     /// Whether another primary reached this voter within a lease, so that its lease may rest on this voter.
     pub hears_primary: bool,
     /// Why failover can't do its work, if it can't.
@@ -1221,14 +1223,7 @@ async fn carry_out(
                 to,
                 envelope,
                 message,
-            } => {
-                if let Some(Some(outbox)) = outboxes.get(to) {
-                    let mut bytes = Vec::new();
-                    encode_voter(&envelope, &message, &mut bytes);
-                    // A full outbox means that the connection is gone or slow. The voter copes with lost messages.
-                    let _ = outbox.try_send(bytes);
-                }
-            }
+            } => send(voting, outboxes, to, &envelope, &message),
             Output::Promote { term, term_id } => {
                 voting.lock_report().wins += 1;
                 if !voting.promotes() {
@@ -1290,6 +1285,37 @@ async fn carry_out(
         }
     }
     Ok(())
+}
+
+/// Hands a message to the connection to voter `to`. A full outbox means that the connection is gone or slow, and the
+/// message is dropped: the voter copes with lost messages, and what matters is sent again, as `RELEASE` is with every
+/// beat. Drops are counted, and logged when their number doubles.
+fn send(
+    voting: &Voting,
+    outboxes: &[Option<mpsc::Sender<Vec<u8>>>],
+    to: usize,
+    envelope: &Envelope,
+    message: &VoterMessage,
+) {
+    let Some(Some(outbox)) = outboxes.get(to) else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    encode_voter(envelope, message, &mut bytes);
+    if outbox.try_send(bytes).is_ok() {
+        return;
+    }
+    let dropped = {
+        let mut report = voting.lock_report();
+        report.dropped += 1;
+        report.dropped
+    };
+    if dropped.is_power_of_two() {
+        warn!(
+            voter = voting.plan.voters[to],
+            dropped, "a message for a voter was dropped, since its connection was too slow"
+        );
+    }
 }
 
 /// Makes this replica the primary of the term that the voters elected it in.

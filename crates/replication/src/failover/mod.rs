@@ -688,6 +688,20 @@ impl Node {
             },
         };
         self.broadcast(out, &VoterMessage::Beat(beat));
+        // A primary that gave up its lease says so again with every beat, until a newer term begins or it goes on: a
+        // voter that missed the first `RELEASE` would otherwise wait for the whole lease, and so would a replica that
+        // was asked to stand. Its round keeps a late copy from counting once it went on.
+        if let Some(released) = self.released
+            && released.term == self.votes.term
+            && matches!(self.role, Role::Follower)
+        {
+            self.broadcast(
+                out,
+                &VoterMessage::Release {
+                    round: released.round,
+                },
+            );
+        }
     }
 
     /// Asks the others for votes in the next term: first only whether they would, then for real.
@@ -853,7 +867,10 @@ impl Node {
                 });
                 #[cfg(test)]
                 let late = late && self.mistake != Some(Mistake::ReleaseWithoutRound);
-                if envelope.term == self.votes.term && self.primary == Some(from) && !late {
+                // A copy of one that this voter took already changes nothing, and doesn't make it stand again.
+                let taken = self.primary_seen_at == 0 && self.no_vote_until <= now;
+                if envelope.term == self.votes.term && self.primary == Some(from) && !late && !taken
+                {
                     self.no_vote_until = now;
                     self.primary_seen_at = 0;
                     let trying = match &self.role {
