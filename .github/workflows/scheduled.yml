@@ -18,6 +18,7 @@ on:
           - long-tests
           - prometheus
           - partition
+          - faults
           - advisories
 
 permissions:
@@ -209,6 +210,23 @@ jobs:
           name: partition-${{ matrix.voters }}
           path: ${{ runner.temp }}/partition/*/nova.log
           if-no-files-found: ignore
+
+  # A server whose wall clock jumps forward and back, set with libfaketime for that process alone, and links between a
+  # client and a server or between a primary and its replica that are slow, stall, or are cut in the middle of a message.
+  # A removal pass of a real server comes once a minute, so these take a few minutes.
+  faults:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'faults'
+    name: Clock changes and network faults
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NOVA_FAULTS: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - run: sudo apt-get update && sudo apt-get install -y libfaketime
+      - run: cargo test --locked -p nova-server --test clock --test network -- --test-threads 1
 
   advisories:
     # A manual start may pick this job alone. The weekly schedule runs every job.
