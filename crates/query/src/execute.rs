@@ -11,6 +11,7 @@ use crate::{
     bucket::Bucket,
     budget::Budget,
     merge::{Direction, Merge, POINT_BYTES, Piece, Run, count_before},
+    rollup::{RollupRead, read_rollup},
     summarize::{summarize, whole_periods},
 };
 
@@ -128,6 +129,23 @@ impl<'a> Execution<'a> {
     /// Returns the same errors as [`execute`].
     pub fn run<S: Source>(self, query: &Query, source: &S) -> Result<QueryResult, QueryError> {
         run(query, source, self.limits, self.budget)
+    }
+
+    /// Runs a query by the name of a rollup. Its selection lists the series of the points and of the values that it
+    /// needs, and its operation is one that [`RollupRead::needs`] accepted. At most `max_series` series of the source
+    /// may have either.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`execute`].
+    pub fn read_rollup<S: Source>(
+        self,
+        query: &Query,
+        read: &RollupRead,
+        max_series: usize,
+        source: &S,
+    ) -> Result<QueryResult, QueryError> {
+        read_rollup(query, read, max_series, source, self.limits, self.budget)
     }
 
     /// Computes every function that can be combined, for whole periods of `width` milliseconds and in one
@@ -329,11 +347,53 @@ pub fn add_series<S: Source>(
     rows: &mut BTreeMap<i64, Summary>,
     budget: &mut Budget,
 ) -> Result<(), QueryError> {
-    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
-    let mut buckets = Buckets {
+    let parts = Parts {
+        start: None,
+        convert: |summary| summary,
+    };
+    add_series_with(
         query,
         aggregation,
         needs,
+        parts,
+        source,
+        series,
+        rows,
+        budget,
+    )
+}
+
+/// Where the rows of [`add_series_with`] go, and what becomes of them.
+#[derive(Clone, Copy)]
+pub struct Parts {
+    /// The timestamp of the one bucket of an aggregation without a width, if it isn't the start of the range that is
+    /// read.
+    pub start: Option<i64>,
+    /// Changes each finished row before it is added.
+    pub convert: fn(Summary) -> Summary,
+}
+
+/// Like [`add_series`], for one part of what the rows need.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the same as add_series, and one more"
+)]
+pub fn add_series_with<S: Source>(
+    query: &Query,
+    aggregation: &Aggregation,
+    needs: Needs,
+    parts: Parts,
+    source: &S,
+    series: &(SeriesKey, S::Series),
+    rows: &mut BTreeMap<i64, Summary>,
+    budget: &mut Budget,
+) -> Result<(), QueryError> {
+    let mut merge = Merge::open(query, source, series, Direction::OldestFirst, budget)?;
+    let mut buckets = Buckets {
+        range: query.range(),
+        aggregation,
+        needs,
+        parts,
         current: None,
         rows,
     };
@@ -369,9 +429,10 @@ pub fn add_series<S: Source>(
 
 /// The buckets of one series, one after the other.
 struct Buckets<'a> {
-    query: &'a Query,
+    range: TimeRange,
     aggregation: &'a Aggregation,
     needs: Needs,
+    parts: Parts,
     current: Option<(Bucket, Partial)>,
     /// The results of the group, by the start of their bucket.
     rows: &'a mut BTreeMap<i64, Summary>,
@@ -389,7 +450,7 @@ impl Buckets<'_> {
         {
             self.finish(budget)?;
         }
-        let (width, range) = (self.aggregation.bucket_width, self.query.range());
+        let (width, range) = (self.aggregation.bucket_width, self.range);
         Ok(self.current.get_or_insert_with(|| {
             let bucket = Bucket::containing(timestamp, width, range);
             (bucket, Partial::new(self.aggregation.function, self.needs))
@@ -422,7 +483,11 @@ impl Buckets<'_> {
         if let Some((bucket, partial)) = self.current.take()
             && let Some(summary) = partial.finish()
         {
-            add_row(self.rows, bucket.start, &summary, budget)?;
+            let start = match (self.aggregation.bucket_width, self.parts.start) {
+                (None, Some(start)) => start,
+                _ => bucket.start,
+            };
+            add_row(self.rows, start, &(self.parts.convert)(summary), budget)?;
         }
         Ok(())
     }
@@ -446,7 +511,7 @@ fn add_row(
 }
 
 /// Returns the key of the group a series belongs to. Without grouping that is its own key.
-fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
+pub fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
     let Some(names) = group_by else {
         return series.clone();
     };

@@ -27,10 +27,10 @@ use crate::{
     },
 };
 
-const MINUTE: i64 = 60_000;
+pub(super) const MINUTE: i64 = 60_000;
 const ALL: (i64, i64) = (i64::MIN, i64::MAX);
 
-fn rollup(selector: &str, width_ms: i64) -> Rollup {
+pub(super) fn rollup(selector: &str, width_ms: i64) -> Rollup {
     let selector = key_selector(selector);
     Rollup {
         name: Rollup::default_name(&selector.metric, width_ms),
@@ -41,7 +41,7 @@ fn rollup(selector: &str, width_ms: i64) -> Rollup {
     }
 }
 
-fn forever() -> Setup {
+pub(super) fn forever() -> Setup {
     Setup {
         retention: "forever",
         ..Setup::default()
@@ -49,7 +49,7 @@ fn forever() -> Setup {
 }
 
 /// Waits until the rollups have everything that they can have now.
-fn roll(engine: &Engine) {
+pub(super) fn roll(engine: &Engine) {
     // Values take the same way as other writes, which can lead to more segments and merges.
     for _ in 0..3 {
         let_it_run(engine);
@@ -60,13 +60,17 @@ fn roll(engine: &Engine) {
 }
 
 /// Lets enough time pass for all points to move to disk, and then to the rollups.
-fn settle(setup: &Setup, engine: &Engine) {
+pub(super) fn settle(setup: &Setup, engine: &Engine) {
     let_it_run(engine);
     setup.clock.advance(10 * MINUTE);
     roll(engine);
 }
 
-fn write_values(engine: &Engine, series: &str, points: impl IntoIterator<Item = (i64, f64)>) {
+pub(super) fn write_values(
+    engine: &Engine,
+    series: &str,
+    points: impl IntoIterator<Item = (i64, f64)>,
+) {
     let points = points.into_iter();
     let points = points.map(|(time, value)| (key(series), Point::new(time, value)));
     engine.write_batch(points.collect::<Vec<_>>()).unwrap();

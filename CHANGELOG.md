@@ -12,6 +12,13 @@ Nova has not had a release yet.
   one after the other if no new segments came, and `nova_merge_waiting_bytes` what they would read. Numbers that keep
   rising mean that merging doesn't keep up with the writes.
   [Metrics](docs/rfcs/0006-health-and-metrics.md)
+- **A query can read a rollup by its name**, such as `QUERY cpu:1m{region="eu"} … AVG EVERY 3600000 BY host`, with
+  `MIN`, `MAX`, `SUM`, `COUNT` and `AVG`. The periods that the rollup doesn't have yet are calculated from the points,
+  so nothing is missing or late, and the answer is what the same query over the points returns, except that a period
+  counts as a whole if it starts in the range. Points, `FIRST`, `LAST`, `RATE` and functions that the rollup doesn't
+  keep are refused with `NOT_IN_ROLLUP`, and an `EVERY` that isn't a multiple of the width with `INVALID_BUCKET`.
+  Writes to the name of a rollup without a colon, as `AS` can give it, are refused with `ROLLUP_OUTPUT` now too.
+  [Rollups](docs/COMMANDS.md#rollups)
 - **A server can follow another one as a replica.** With `replication = true` on the primary, a server with
   `replica_of` and an empty data directory takes every change from it over the usual address, keeps up as writes come
   in, and catches up after it was away. When the primary no longer has the logs that a replica needs, it sends a copy of

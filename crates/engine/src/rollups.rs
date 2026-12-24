@@ -4,6 +4,7 @@
 //! rollup and a function, such as `cpu:1m:max`.
 
 mod needs;
+mod read;
 mod roller;
 mod round;
 
@@ -201,6 +202,13 @@ impl RollupRule {
         patterns(&self.rollup.selector)
     }
 
+    /// Returns the metric of the values of a function, if it is kept.
+    pub fn output(&self, function: RollupFunctions) -> Option<&MetricName> {
+        let mut outputs = self.outputs.iter();
+        let output = outputs.find(|(kept, _)| *kept == function);
+        output.map(|(_, metric)| metric)
+    }
+
     fn metrics(&self) -> impl Iterator<Item = &MetricName> {
         self.outputs.iter().map(|(_, metric)| metric)
     }
@@ -248,6 +256,8 @@ pub struct Rollups {
     by_output: HashMap<String, Arc<RollupRule>>,
     /// Those that aren't removed, by the metric of their series.
     by_metric: HashMap<MetricName, Vec<Arc<RollupRule>>>,
+    /// Whether one that isn't removed has a name without a colon. The names of all values have one.
+    has_plain_names: bool,
     /// See [`StoredRules::next_rollup`](nova_storage::StoredRules::next_rollup).
     next: u64,
 }
@@ -266,10 +276,12 @@ impl Rollups {
             let metric = rule.rollup.selector.metric.clone();
             by_metric.entry(metric).or_default().push(Arc::clone(rule));
         }
+        let has_plain_names = by_output.keys().any(|name| !name.contains(':'));
         Self {
             list,
             by_output,
             by_metric,
+            has_plain_names,
             next,
         }
     }
@@ -341,11 +353,17 @@ impl Rollups {
 
     /// Returns the rollup whose name or values a metric belongs to.
     pub fn with_output(&self, metric: &MetricName) -> Option<&Arc<RollupRule>> {
-        // All of them have one, so that most metrics need no search.
-        if self.is_empty() || !metric.as_str().contains(':') {
+        // The names of values have a colon, so that most metrics need no search.
+        if self.is_empty() || !(self.has_plain_names || metric.as_str().contains(':')) {
             return None;
         }
         self.by_output.get(metric.as_str())
+    }
+
+    /// Returns the rollup that has a name, unless it is removed.
+    pub fn named(&self, name: &MetricName) -> Option<&Arc<RollupRule>> {
+        let rule = self.by_output.get(name.as_str())?;
+        (rule.rollup.name == name.as_str()).then_some(rule)
     }
 
     /// Returns the shortest limit for values.
