@@ -738,7 +738,7 @@ fn with_damage_allowed_what_is_left_is_restored() {
     // Backups that earlier builds wrote don't say when the points of a segment were.
     fs::remove_file(backup.join("segments/TIMES")).unwrap();
     let elsewhere = places.restored().with_extension("again");
-    restore_at(now, &backup, &elsewhere, ALLOW_DAMAGE, |_| Ok(())).unwrap();
+    restore_at(now, &backup, &elsewhere, ALLOW_DAMAGE, None, |_| Ok(())).unwrap();
     assert_eq!(lacked(&setup.open(&elsewhere)), [(i64::MIN, i64::MAX)]);
     let inspection = inspect_segments(places.restored(), None).unwrap();
     assert!(inspection.segments().iter().any(|checked| {

@@ -307,7 +307,7 @@ struct Hook {
     background_disk: Option<Box<dyn Fn(Waiter) + Send + Sync>>,
     /// Replaces how the thread that looks at the disk makes room.
     #[cfg(test)]
-    room_from_thread: Option<Box<dyn Fn(u64) -> u64 + Send>>,
+    room_from_thread: Option<Box<dyn Fn(u64) -> u64 + Send + Sync>>,
     /// Runs when a write tries to make room.
     #[cfg(test)]
     room_from_write: Option<Box<dyn Fn() + Send + Sync>>,
@@ -3059,7 +3059,8 @@ fn watch_disk(
     #[cfg(test)]
     let look = hook.disk.take().unwrap_or(look);
     let kept = directory.to_owned();
-    let room: Box<dyn Fn(u64) -> u64 + Send> = Box::new(move |needed| make_room(&kept, needed));
+    let room: Box<dyn Fn(u64) -> u64 + Send + Sync> =
+        Box::new(move |needed| make_room(&kept, needed));
     #[cfg(test)]
     let room = hook.room_from_thread.take().unwrap_or(room);
     let woken = Arc::clone(signals);
