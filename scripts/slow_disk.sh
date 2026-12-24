@@ -30,6 +30,8 @@ prepare_seconds=${PREPARE_SECONDS:-1800}
 requests=${RATE:-500}
 # With a synchronization for every write, which a disk with 200 operations per second can take.
 always_requests=${ALWAYS_RATE:-100}
+# With group, writes that wait share a synchronization, so it gets the whole load.
+group_requests=${GROUP_RATE:-$requests}
 # A client that reads the latest points of one series after another while the others write, in every run. It
 # waits for nothing but its answers, so more would take processors from the server.
 readers=${READERS:-1}
@@ -100,7 +102,7 @@ mkdir -p "$output"
     echo "disk: ${bandwidth:-no limit on} bytes/s, ${operations:-no limit on} operations/s"
     echo "load: $requests requests/s with $points points of $dataset from $clients clients for $seconds s," \
         "$readers clients that read the latest points and $disk_readers older ones;" \
-        "$always_requests requests/s with durability always"
+        "$always_requests requests/s with durability always, and $group_requests with group"
     echo "segments: $segment_points points"
     df "$directory"
 } | tee "$output/README.txt"
@@ -242,7 +244,7 @@ import json, pathlib, re, statistics, sys
 
 output = pathlib.Path(sys.argv[1])
 print(f"{'middle of all runs':20} {'p50 ms':>9} {'p99 ms':>9} {'p99.9 ms':>9} {'longest ms':>11} {'reads p99 ms':>13} {'longest read ms':>16} {'disk p99 ms':>12} {'longest disk ms':>16} {'memory wait s':>14} {'checkpoint wait s':>18}")
-for server in ["b-checkpoints", "c-merges", "b-always", "c-always"]:
+for server in ["b-checkpoints", "c-merges", "b-always", "c-always", "b-group", "c-group"]:
     rows = []
     for path in sorted(output.glob(f"{server}-*.json")):
         result = json.loads(path.read_text())["results"][0]
@@ -288,6 +290,12 @@ rate=$always_requests measure b-always-1 "$without_merges" --max-segment-points 
 rate=$always_requests measure c-always-1 target/release/nova-server --max-segment-points "$segment_points" \
     --durability always
 echo "largest merged file: $(largest_merge c-always-1) MiB" | tee -a "$output/results.txt"
+# And with writes that share a synchronization.
+rate=$group_requests measure b-group-1 "$without_merges" --max-segment-points "$segment_points" --durability group
+[[ $(count b-group-1 merge) == 0 ]] || fail "run B merged segments"
+rate=$group_requests measure c-group-1 target/release/nova-server --max-segment-points "$segment_points" \
+    --durability group
+echo "largest merged file: $(largest_merge c-group-1) MiB" | tee -a "$output/results.txt"
 
 summarize | tee -a "$output/results.txt"
 echo "Saved $output"

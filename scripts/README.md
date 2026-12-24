@@ -213,7 +213,8 @@ It needs Python 3.9 or newer, and the program `prometheus` of version 3.17. Its 
 not merged yet. Then it puts the same load on two servers in turns, each with a copy of that database: one that only
 moves points to disk (B), and one that also merges (C). One more client reads the latest points meanwhile, and another one older points of the prepared database, which come
 from the disk. At the end,
-each server runs once more with `--durability always`, where every write waits for a synchronization of its own.
+each server runs once more with `--durability always`, where every write waits for a synchronization of its own, and
+once with `--durability group`, where the writes that wait share one.
 
 ```bash
 scripts/slow_disk.sh /mnt/data            # the disk as it is
@@ -241,12 +242,13 @@ If `nova-bench` warns that requests were never sent, the results only show that 
 | --- | ---: | --- |
 | `RATE` | 500 | Requests per second |
 | `ALWAYS_RATE` | 100 | Requests per second in the runs with `--durability always` |
+| `GROUP_RATE` | the rate of the other runs | Requests per second in the runs with `--durability group` |
 | `READERS` | 1 | Clients that read the latest points, in every run. Each sends its next read as soon as it has an answer |
 | `DISK_READERS` | 1 | Clients that read about 100 older points of a random prepared series at a random time, in every run |
 | `DATASET` | iot | Data to write, as for `nova-bench`. Data that compresses well leaves little to merge |
 | `BATCH_SIZE` | 20 | Points in each request |
 | `CLIENTS` | 64 | Connections |
-| `SECONDS_PER_RUN` | 300 | There are eight runs |
+| `SECONDS_PER_RUN` | 300 | There are ten runs |
 | `REPEATS` | 3 | How often each server is measured |
 | `SEGMENT_POINTS` | 100000 | Points after which a segment is moved to disk |
 | `PREPARED_SEGMENTS` | 64 | Segments of the prepared database, at least 8 |

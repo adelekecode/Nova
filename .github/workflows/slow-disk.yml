@@ -17,7 +17,7 @@ jobs:
   measure:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    # Preparing takes a few minutes, and the eight runs 45 minutes.
+    # Preparing takes a few minutes, and the ten runs 55 minutes.
     timeout-minutes: 100
     strategy:
       fail-fast: false
