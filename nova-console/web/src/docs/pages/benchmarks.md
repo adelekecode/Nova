@@ -47,7 +47,7 @@ The rest of this page is from an Apple M4 laptop with 16 GB of memory, on 13 Dec
 
 ### Writing
 
-By default, Nova answers a write once it is on disk. That takes about 5 ms on this laptop, however little is written. Writes that arrive in the meantime go to disk together, so more programs are served without waiting much longer:
+With `durability` set to `group`, Nova answers a write once it is on disk. That takes about 5 ms on this laptop, however little is written. Writes that arrive in the meantime go to disk together, so more programs are served without waiting much longer:
 
 @figure writes
 
