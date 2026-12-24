@@ -78,3 +78,39 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "The rollup {{ $labels.rollup }} of {{ $labels.instance }} is {{ $value | humanizeDuration }} behind. Points wait for it on disk before they expire."
+
+  # For two servers that take over from each other, as docs/guides/pairs.md sets them up. That guide has the same list.
+  # A server without replication or failover doesn't have these metrics, so nothing fires there.
+  - name: nova-pairs
+    rules:
+      # Only a primary has this metric.
+      - alert: NovaPrimaryWithoutReplica
+        expr: nova_replicas == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "No replica is connected to the primary {{ $labels.instance }}, so there is no copy of new writes."
+
+      # 10 seconds is max_failover_lag_ms if nothing else is set. Change this number together with it. The primary has
+      # this metric too, with the label `replica`, and would fire a second time.
+      - alert: NovaReplicaBehind
+        expr: nova_replica_lag_seconds{replica=""} > 10
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "The replica {{ $labels.instance }} is {{ $value | humanizeDuration }} behind its primary, too far to take over."
+
+      # All three voters. A server sees this even if it is another one that is gone.
+      - alert: NovaVoterUnreachable
+        expr: nova_failover_voters_reachable < 3
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} reaches {{ $value }} of 3 voters. If one more fails, nobody can take over."
+
+      # It fires after REPLICA PROMOTE too, which is an election like any other.
+      - alert: NovaTookOver
+        expr: increase(nova_failovers_total[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} took over as the primary. See whether the old one set writes aside in its directory replaced/."

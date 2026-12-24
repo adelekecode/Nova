@@ -78,6 +78,16 @@ Linux, and *How far rollups are behind* without a [rollup](../../docs/COMMANDS.m
 | `NovaConnectionsNearlyFull` | There are more than 8,000 connections. Change it if you change `max_connections` |
 | `NovaRollupBehind` | A rollup is more than two days behind. One with a value per day is up to a day behind without any problem |
 
+These are for [two servers that take over from each other](../../docs/guides/pairs.md#on-three-machines). They never
+fire for a server without replication, which doesn't have their metrics:
+
+| Alert | When |
+| --- | --- |
+| `NovaPrimaryWithoutReplica` | No replica has been connected to a primary for a minute, so there is no copy of new writes |
+| `NovaReplicaBehind` | A replica has been more than 10 seconds behind for a minute. It would not take over by itself. Change it if you change `max_failover_lag_ms` |
+| `NovaVoterUnreachable` | A server has reached fewer than all three voters for a minute: one more failure, and nobody takes over |
+| `NovaTookOver` | A server took over in the last 10 minutes, and the old primary may have set writes aside. It fires after `REPLICA PROMOTE` too |
+
 In this setup, Prometheus checks them, and sends what fires to Nova as the metric `ALERTS`, which the first dashboard
 can show. Nobody is told yet: for that, add an
 [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) to [`prometheus.yml`](prometheus.yml). For a
