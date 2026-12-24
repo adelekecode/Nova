@@ -58,9 +58,7 @@ use crate::{
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
     slots::Slot,
-    users::{
-        MetricPatterns, Right, Rights, metric_not_allowed, not_for_limited_users, right_needed,
-    },
+    users::{Right, Rights, View, metric_not_allowed, right_needed},
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -629,16 +627,12 @@ impl<'a> Session<'a> {
         let started = std::time::Instant::now();
         let result = match (action, view) {
             (Action::Write, view) => self.write(head, body, view.as_deref()).await,
-            (Action::Query, view) => self.query(head, body, view.as_deref()).await,
+            (Action::Query, view) => self.query(head, body, view.as_ref()).await,
             // What these leave out for a user that may only use some metrics comes later.
-            (Action::Prometheus, Some(_)) => {
-                Err(self.refuse_view(head, not_for_limited_users("Prometheus remote write")))
+            (Action::Prometheus, view) => self.receive(head, body, view.as_deref()).await,
+            (Action::Promql(endpoint), view) => {
+                self.ask_promql(head, body, endpoint, view.as_ref()).await
             }
-            (Action::Promql(_), Some(_)) => {
-                Err(self.refuse_view(head, not_for_limited_users("PromQL")))
-            }
-            (Action::Prometheus, None) => self.receive(head, body).await,
-            (Action::Promql(endpoint), None) => self.ask_promql(head, body, endpoint).await,
             (Action::Health | Action::Ready, _) => unreachable!("answered before"),
         };
         // A primary confirms writes only while the voters still take it for the primary.
@@ -657,7 +651,7 @@ impl<'a> Session<'a> {
     }
 
     /// Returns what a request asks for, if it may, and the only metrics that its user may use, if there is a limit.
-    async fn route(&self, head: &Parts) -> Result<(Action, Option<Arc<MetricPatterns>>), Failure> {
+    async fn route(&self, head: &Parts) -> Result<(Action, Option<Arc<View>>), Failure> {
         self.check_origin(head)?;
         let path = head.uri.path();
         let route = find_route(path);
@@ -706,14 +700,10 @@ impl<'a> Session<'a> {
         refusal.into()
     }
 
-    /// Refuses a metric that a user may not use, also if its values are made of the points of such a metric.
-    fn refuse_metric(&self, head: &Parts, view: &MetricPatterns, metric: &str) -> Option<Failure> {
-        let mut allowed = view.allows(metric);
-        if allowed && let Ok(metric) = nova_types::MetricName::new(metric) {
-            let sources = self.services.engine.sources_of(&metric);
-            allowed = sources.iter().all(|source| view.allows(source.as_str()));
-        }
-        (!allowed).then(|| self.refuse_view(head, metric_not_allowed(metric)))
+    /// Refuses a metric that a user may not use.
+    fn refuse_metric(&self, head: &Parts, view: &View, metric: &str) -> Option<Failure> {
+        let refused = !view.allows(metric);
+        refused.then(|| self.refuse_view(head, metric_not_allowed(metric)))
     }
 
     /// Refuses what a web page makes the browser of its visitor send.
@@ -746,10 +736,7 @@ impl<'a> Session<'a> {
 
     /// Checks who sends a request, if the server has a password, and returns what they may do, and the only metrics
     /// that they may use if there is a limit.
-    async fn log_in(
-        &self,
-        headers: &HeaderMap,
-    ) -> Result<(Rights, Option<Arc<MetricPatterns>>), Failure> {
+    async fn log_in(&self, headers: &HeaderMap) -> Result<(Rights, Option<Arc<View>>), Failure> {
         let header = headers.get(header::AUTHORIZATION);
         let Some(logins) = &self.services.logins else {
             if header.is_some() {
@@ -771,9 +758,9 @@ impl<'a> Session<'a> {
         let is_known = known == Some(fingerprint);
         // The view is the one that the users file has now.
         let view = || {
-            logins
-                .account(fingerprint)
-                .and_then(|account| account.metrics())
+            let patterns = logins.account(fingerprint)?.metrics()?;
+            let derived = self.services.engine.derived_metrics();
+            Some(Arc::new(View::new(patterns, &derived)))
         };
         // The user can be gone since then.
         if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
@@ -914,7 +901,7 @@ impl<'a> Session<'a> {
         &self,
         head: &Parts,
         body: &mut RequestBody,
-        view: Option<&MetricPatterns>,
+        view: Option<&View>,
     ) -> Result<Response<Answer>, Failure> {
         refuse_parameters(head)?;
         let (text, received) = self.read(head, body, self.http.max_body_bytes).await?;
@@ -974,7 +961,7 @@ impl<'a> Session<'a> {
         &self,
         head: &Parts,
         body: &mut RequestBody,
-        view: Option<&MetricPatterns>,
+        view: Option<&Arc<View>>,
     ) -> Result<Response<Answer>, Failure> {
         let max_bytes = self.limits.max_request_bytes;
         let text = if head.method == Method::GET {
@@ -999,7 +986,7 @@ impl<'a> Session<'a> {
             return Err(failure);
         }
         let user = self.user_waiting();
-        let queries = self.services.queries.for_user(user.as_ref());
+        let queries = self.services.queries.for_user(user.as_ref(), view);
         let answered = queries
             .answer_with(command, JSON_POINT_BYTES, |result, _| {
                 json::write_result(&result.series, &result.incomplete)

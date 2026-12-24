@@ -15,7 +15,7 @@ use nova_query::Function;
 use nova_types::{Retention, SeriesKey};
 use tokio::task;
 
-use crate::{SharedEngine, commands::Refusal};
+use crate::{SharedEngine, commands::Refusal, users::View};
 
 /// Each function that a rollup can keep, with what stands for it in the engine.
 const FUNCTIONS: [(Function, RollupFunctions); 4] = [
@@ -26,10 +26,21 @@ const FUNCTIONS: [(Function, RollupFunctions); 4] = [
 ];
 
 /// Carries out a `ROLLUP` command.
-pub async fn execute(command: RollupCommand, engine: &SharedEngine) -> Result<Reply, Refusal> {
+pub async fn execute(
+    command: RollupCommand,
+    engine: &SharedEngine,
+    view: Option<&View>,
+) -> Result<Reply, Refusal> {
     if command == RollupCommand::List {
-        let rollups = engine.rollups();
-        let listed: Vec<_> = rollups.into_iter().map(listed).collect();
+        let rollups = engine.rollups().into_iter();
+        // A user that may only use some metrics sees the rollups of those, whose names it may use too.
+        let rollups = rollups.filter(|status| {
+            let rollup = &status.rollup;
+            view.is_none_or(|view| {
+                view.allows(&rollup.name) && view.allows(rollup.selector.metric.as_str())
+            })
+        });
+        let listed: Vec<_> = rollups.map(listed).collect();
         return Ok(Reply::Bulk(write_rollup_list(&listed)));
     }
     let engine = Arc::clone(engine);
