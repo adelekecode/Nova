@@ -233,7 +233,7 @@ mod tests {
             ),
             (labels(r#"{"a": "1", "a": "1"}"#), "INVALID_LABELS"),
             (labels(r#"{"a": ""}"#), "INVALID_LABELS"),
-            (labels(r#"{"a-b": "1"}"#), "INVALID_LABELS"),
+            (labels(r#"{"": "1"}"#), "INVALID_LABELS"),
             (labels(r#"{"__name__": "b"}"#), "INVALID_LABELS"),
             (labels(&format!("{{{}}}", many.join(","))), "INVALID_LABELS"),
             (labels(r#"{"a": 1}"#), "INVALID_ARGUMENT"),
