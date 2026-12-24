@@ -395,6 +395,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "COPY_INCOMPLETE",
             "INVALID_ROLLUP",
             "ROLLUP_NAME",
+            "NOT_IN_ROLLUP",
             "SERIES_REFUSED",
         ],
     ),
