@@ -5,9 +5,13 @@
 //! then. Requests held up behind a slow response are therefore measured as slow too, instead of
 //! quietly being sent later ("coordinated omission").
 
-use std::time::{Duration, Instant, SystemTime};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
+    time::{Duration, Instant, SystemTime},
+};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use nova_client::{Batch, Client, Point, SeriesKey};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinSet, time};
@@ -15,8 +19,9 @@ use tokio::{sync::watch, task::JoinSet, time};
 use crate::{
     client::Server,
     dataset::{Dataset, Generator, Order, Written},
+    local_server::ProcessUsage,
     raw::{Command, Connection, MRANGE_LABEL, MRANGE_SERIES, RANGE_POINTS},
-    report::{Flood, LongestWaits, Measurement, ScenarioResult},
+    report::{LongestWaits, Measurement, Phase, Phases, ScenarioResult, ServerMemory},
 };
 
 /// Timers are only accurate to a millisecond and fire late, so they are set this much early.
@@ -24,6 +29,47 @@ const TIMER_LEAD: Duration = Duration::from_millis(1);
 
 /// New series in each request of a client that floods the server with them.
 const FLOOD_BATCH: usize = 50;
+/// Requests whose series share a metric name, so that the flood reaches the limits of memory and of all series rather
+/// than that of series with one name.
+const FLOOD_REQUESTS_PER_METRIC: u64 = 200;
+/// Requests of `churn` whose series are kept, so few that they fit whatever the memory. Those of older ones are deleted.
+const CHURN_REQUESTS: usize = 20;
+/// How often the memory of the server's process is looked at during a flood.
+const MEMORY_SAMPLE: Duration = Duration::from_millis(250);
+
+/// What a client does that creates new series as fast as it can, in the middle third of the measurement, while the
+/// others write to and read their own.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum FloodMode {
+    /// There is no such client.
+    #[default]
+    None,
+    /// It goes on after it is refused, with other new series.
+    Keep,
+    /// It stops at the first refusal, which leaves only what the series it created cost the others.
+    Stop,
+    /// It deletes the series of older requests, so that series come and go and only the newest 1,000 stay.
+    Churn,
+}
+
+impl FloodMode {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde passes a reference"
+    )]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+/// The server's process, if this program started it, to look at its memory.
+#[derive(Clone, Copy)]
+pub struct Process {
+    pub id: u32,
+    /// What it may use for series and points, if this program set it.
+    pub memory_limit_bytes: Option<u64>,
+}
 
 /// What is sent, and when. Results are only comparable if these settings are equal.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -78,8 +124,8 @@ impl Default for Workload {
 pub struct Scenario {
     pub clients: usize,
     pub batch_size: usize,
-    /// Clients that create new series as fast as they can while the others write.
-    pub flooders: usize,
+    /// What a client does that creates new series meanwhile.
+    pub flood: FloodMode,
     pub warmup: Duration,
     pub duration: Duration,
     pub workload: Workload,
@@ -96,6 +142,12 @@ struct Window {
 impl Window {
     fn contains(&self, instant: Instant) -> bool {
         (self.from..self.until).contains(&instant)
+    }
+
+    /// The first, second, or third part of the measurement: before, during, and after a flood.
+    fn third(&self, number: u32) -> Range<Instant> {
+        let third = (self.until - self.from) / 3;
+        self.from + third * number..self.from + third * (number + 1)
     }
 }
 
@@ -114,12 +166,15 @@ struct Writes {
     points: usize,
     /// Requests that were due inside the measurement window, but were still held up at its end.
     unsent: usize,
+    /// When each of `latencies` was due or sent, with it.
+    timed: Vec<(Instant, Duration)>,
 }
 
 impl Writes {
     /// Counts the latency of a request that was due, or sent if there is no schedule, at some time.
     fn add(&mut self, window: Window, started: Instant, latency: Duration) {
         self.latencies.push(latency);
+        self.timed.push((started, latency));
         // One that was sent during the warm-up counts if it was answered later.
         let second = started.saturating_duration_since(window.from).as_secs();
         let second = usize::try_from(second).unwrap_or(usize::MAX);
@@ -130,6 +185,20 @@ impl Writes {
     }
 }
 
+impl Reads {
+    /// Adds up what all reading clients observed.
+    async fn join(mut reads: JoinSet<anyhow::Result<Self>>) -> anyhow::Result<Self> {
+        let mut total = Self::default();
+        while let Some(client) = reads.join_next().await {
+            let client = client??;
+            total.latencies.extend(client.latencies);
+            total.timed.extend(client.timed);
+            total.points += client.points;
+        }
+        Ok(total)
+    }
+}
+
 impl Writes {
     /// Adds up what all writing clients observed.
     async fn join(mut writes: JoinSet<anyhow::Result<Self>>) -> anyhow::Result<Self> {
@@ -137,6 +206,7 @@ impl Writes {
         while let Some(client) = writes.join_next().await {
             let client = client??;
             total.latencies.extend(client.latencies);
+            total.timed.extend(client.timed);
             let seconds = total.longest.len().max(client.longest.len());
             total.longest.resize(seconds, Duration::ZERO);
             for (longest, latency) in total.longest.iter_mut().zip(client.longest) {
@@ -156,12 +226,16 @@ impl Writes {
 struct Reads {
     latencies: Vec<Duration>,
     points: usize,
+    /// When each read was sent, with its latency and points.
+    timed: Vec<(Instant, Duration, usize)>,
 }
 
 /// How many requests were answered in a scenario, including the warm-up, and how many points the server holds.
 pub struct Totals {
     pub requests: usize,
     pub points: usize,
+    /// Whether the server holds exactly `points`. Deleted points count until they are removed from the disk.
+    pub is_exact: bool,
 }
 
 /// Runs one scenario.
@@ -171,6 +245,7 @@ pub struct Totals {
 pub async fn run(
     shards: &[Server],
     scenario: Scenario,
+    process: Option<Process>,
 ) -> anyhow::Result<(ScenarioResult, Totals)> {
     let Workload {
         dataset,
@@ -184,12 +259,6 @@ pub async fn run(
         .collect();
     let senders = open(shards, scenario.workload, &mut generators).await?;
     let read_clients = connect(shards, scenario.workload.readers).await?;
-    let flood_clients = connect(shards, scenario.flooders).await?;
-    // Series that no earlier run created, also on a server that was already running.
-    let run = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_nanos();
-
     let start = Instant::now();
     let measured_from = SystemTime::now() + scenario.warmup;
     let from = start + scenario.warmup;
@@ -216,10 +285,7 @@ pub async fn run(
         }
     }
     drop(latest);
-    let mut floods = JoinSet::new();
-    for (number, client) in flood_clients.into_iter().enumerate() {
-        floods.spawn(flood(client, format!("{run}-{number}"), window));
-    }
+    let floods = start_flood(shards, scenario.flood, window, process).await?;
     let mut reads = JoinSet::new();
     for client in read_clients {
         let span = dataset.read_span();
@@ -228,20 +294,20 @@ pub async fn run(
 
     let total = Writes::join(writes).await?;
     let total_flood = Flooding::join(floods).await?;
-    let mut total_reads = Reads::default();
-    while let Some(client) = reads.join_next().await {
-        let client = client??;
-        total_reads.latencies.extend(client.latencies);
-        total_reads.points += client.points;
-    }
+    let total_reads = Reads::join(reads).await?;
 
-    let flood_points = total_flood.acknowledged_points;
-    let flood = (scenario.flooders > 0).then(|| total_flood.result(window, scenario.duration));
+    let flood_points = total_flood.created - total_flood.deleted;
+    let phases = (!scenario.flood.is_none()).then(|| {
+        let points = points_per_request(command, scenario.batch_size);
+        phases(window, &total.timed, points, &total_reads.timed)
+    });
+    let flood = (!scenario.flood.is_none()).then(|| total_flood.result(process));
     let result = ScenarioResult {
         clients: scenario.clients,
         batch_size: scenario.batch_size,
-        flooders: scenario.flooders,
+        flood_mode: scenario.flood,
         flood,
+        phases,
         writes: Measurement::new(
             scenario.duration,
             total.measured,
@@ -271,6 +337,7 @@ pub async fn run(
     let totals = Totals {
         requests: total.acknowledged,
         points: total.points + flood_points,
+        is_exact: scenario.flood != FloodMode::Churn,
     };
     Ok((result, totals))
 }
@@ -590,86 +657,280 @@ async fn write(
     Ok(result)
 }
 
-/// What one client that floods the server with new series observed.
+/// Starts the client that floods the server with new series, if there is one, and what looks at the server's memory
+/// meanwhile.
+async fn start_flood(
+    shards: &[Server],
+    mode: FloodMode,
+    window: Window,
+    process: Option<Process>,
+) -> anyhow::Result<JoinSet<anyhow::Result<Flooding>>> {
+    let mut floods = JoinSet::new();
+    let Some((client, deleter)) = connect_flood(shards, mode).await? else {
+        return Ok(floods);
+    };
+    // Series that no earlier run created, also on a server that was already running.
+    let run = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let flood = Flooder {
+        mode,
+        run,
+        window,
+        process,
+    };
+    floods.spawn(flood.run(client, deleter));
+    if let Some(process) = process {
+        floods.spawn(sample_memory(process.id, window.until));
+    }
+    Ok(floods)
+}
+
+/// Connects the client that floods the server with new series, if there is one, and with [`FloodMode::Churn`] the
+/// connection that deletes them.
+async fn connect_flood(
+    shards: &[Server],
+    mode: FloodMode,
+) -> anyhow::Result<Option<(Client, Option<Connection>)>> {
+    if mode.is_none() {
+        return Ok(None);
+    }
+    let deleter = match mode {
+        FloodMode::Churn => Some(Connection::open(&shards[0], Command::Write).await?),
+        _ => None,
+    };
+    Ok(Some((shards[0].options().connect().await?, deleter)))
+}
+
+/// Divides the others' writes and reads into the thirds of the measurement: before, during, and after a flood.
+fn phases(
+    window: Window,
+    writes: &[(Instant, Duration)],
+    points: usize,
+    reads: &[(Instant, Duration, usize)],
+) -> Phases {
+    let writes: Vec<_> = writes
+        .iter()
+        .map(|&(at, latency)| (at, latency, points))
+        .collect();
+    let phase = |number| Phase {
+        writes: measure_part(window.third(number), &writes),
+        reads: measure_part(window.third(number), reads),
+    };
+    Phases {
+        before: phase(0),
+        during: phase(1),
+        after: phase(2),
+    }
+}
+
+/// Measures the requests that were due or sent in one part of the measurement, if there were any.
+fn measure_part(part: Range<Instant>, timed: &[(Instant, Duration, usize)]) -> Option<Measurement> {
+    let found = timed.iter().filter(|(at, ..)| part.contains(at));
+    let (latencies, points): (Vec<_>, Vec<_>) =
+        found.map(|&(_, latency, points)| (latency, points)).unzip();
+    let requests = latencies.len();
+    Measurement::new(
+        part.end - part.start,
+        requests,
+        points.iter().sum(),
+        latencies,
+    )
+    .ok()
+}
+
+/// A client that creates new series as fast as it can in the middle third of the measurement.
+struct Flooder {
+    mode: FloodMode,
+    /// Tells the series of this run apart from those of earlier ones.
+    run: u128,
+    window: Window,
+    process: Option<Process>,
+}
+
+/// What the client that floods the server with new series observed, and the memory of the server meanwhile.
 #[derive(Default)]
 struct Flooding {
-    /// Series created in the measured part of the run.
+    /// Series created.
     created: usize,
-    /// Points that the server holds because of this client, including the warm-up.
-    acknowledged_points: usize,
-    /// Requests refused in the measured part, by their code.
-    refused: std::collections::BTreeMap<String, usize>,
-    /// When a request was first refused in the measured part.
+    /// Series of these that were deleted again.
+    deleted: usize,
+    /// Requests refused, by their code.
+    refused: BTreeMap<String, usize>,
+    /// Requests that deleted the series of an older one, and those of them that were refused.
+    deletions: usize,
+    refused_deletions: usize,
+    /// When the flood began and ended, and when a request was first refused.
+    began: Option<Instant>,
+    ended: Option<Instant>,
     first_refusal: Option<Instant>,
+    /// Memory of the server's process at the first refusal, at most, and at the end.
+    memory_at_first_refusal: Option<u64>,
+    most_memory: Option<u64>,
+    last_memory: Option<u64>,
 }
 
 impl Flooding {
-    /// Adds up what all clients that flooded the server observed.
+    /// Adds up what the flood and the samples of memory observed.
     async fn join(mut floods: JoinSet<anyhow::Result<Self>>) -> anyhow::Result<Self> {
         let mut total = Self::default();
-        while let Some(client) = floods.join_next().await {
-            let client = client??;
-            total.created += client.created;
-            total.acknowledged_points += client.acknowledged_points;
-            for (code, count) in client.refused {
+        while let Some(part) = floods.join_next().await {
+            let part = part??;
+            total.created += part.created;
+            total.deleted += part.deleted;
+            for (code, count) in part.refused {
                 *total.refused.entry(code).or_default() += count;
             }
-            total.first_refusal = match (total.first_refusal, client.first_refusal) {
-                (Some(first), Some(other)) => Some(first.min(other)),
-                (first, other) => first.or(other),
-            };
+            total.deletions += part.deletions;
+            total.refused_deletions += part.refused_deletions;
+            total.began = total.began.or(part.began);
+            total.ended = total.ended.or(part.ended);
+            total.first_refusal = total.first_refusal.or(part.first_refusal);
+            total.memory_at_first_refusal = total
+                .memory_at_first_refusal
+                .or(part.memory_at_first_refusal);
+            total.most_memory = total.most_memory.max(part.most_memory);
+            total.last_memory = total.last_memory.or(part.last_memory);
         }
         Ok(total)
     }
 
-    /// What the flood achieved in the measured part of the run.
-    fn result(self, window: Window, duration: Duration) -> Flood {
+    fn result(self, process: Option<Process>) -> crate::report::Flood {
+        let began = self.began.unwrap_or_else(Instant::now);
+        let seconds = self
+            .ended
+            .unwrap_or(began)
+            .saturating_duration_since(began)
+            .as_secs_f64();
         let created = f64::from(u32::try_from(self.created).unwrap_or(u32::MAX));
-        Flood {
+        crate::report::Flood {
             created_series: self.created,
-            series_per_second: created / duration.as_secs_f64(),
+            series_per_second: if seconds > 0.0 {
+                created / seconds
+            } else {
+                0.0
+            },
             refused: self.refused,
             first_refusal_s: self
                 .first_refusal
-                .map(|first| first.saturating_duration_since(window.from).as_secs_f64()),
+                .map(|first| first.saturating_duration_since(began).as_secs_f64()),
+            deletions: self.deletions,
+            refused_deletions: self.refused_deletions,
+            server_memory: ServerMemory {
+                limit: process.and_then(|process| process.memory_limit_bytes),
+                at_first_refusal: self.memory_at_first_refusal,
+                most: self.most_memory,
+                at_end: self.last_memory,
+            },
         }
     }
 }
 
-/// Creates new series, as many in each request as fit easily, as fast as the server answers, until the window ends.
-/// A refusal doesn't end it: the client tries again with other new series, as a client that floods a server would.
-async fn flood(client: Client, run: String, window: Window) -> anyhow::Result<Flooding> {
-    let mut result = Flooding::default();
-    let mut next = 0_u64;
-    loop {
-        let mut batch = client.batch();
-        for _ in 0..FLOOD_BATCH {
-            let key: SeriesKey =
-                format!(r#"nova_bench.flood{{run="{run}",series="{next}"}}"#).parse()?;
-            next += 1;
-            batch.add(&key, Point::new(1_700_000_000_000, 1.0))?;
-        }
-        let response = client.write_batch(&batch).await;
-        let received = Instant::now();
-        let measured = window.contains(received);
-        match response {
-            Ok(()) => {
-                result.acknowledged_points += FLOOD_BATCH;
-                if measured {
+impl Flooder {
+    /// Creates series until the middle third of the measurement ends, or until the first refusal with
+    /// [`FloodMode::Stop`]. With [`FloodMode::Churn`], `deleter` deletes those of older requests.
+    async fn run(
+        self,
+        client: Client,
+        mut deleter: Option<Connection>,
+    ) -> anyhow::Result<Flooding> {
+        let Self {
+            mode,
+            run,
+            window,
+            process,
+        } = self;
+        let during = window.third(1);
+        time::sleep_until(during.start.into()).await;
+        let mut result = Flooding {
+            began: Some(Instant::now()),
+            ..Flooding::default()
+        };
+        let mut kept = VecDeque::new();
+        let mut number = 0_u64;
+        while Instant::now() < during.end {
+            let mut batch = client.batch();
+            for series in 0..FLOOD_BATCH {
+                let key: SeriesKey = format!(
+                    r#"{}{{run="{run}",request="{number}",series="{series}"}}"#,
+                    metric(number)
+                )
+                .parse()?;
+                batch.add(&key, Point::new(1_700_000_000_000, 1.0))?;
+            }
+            match client.write_batch(&batch).await {
+                Ok(()) => {
                     result.created += FLOOD_BATCH;
+                    kept.push_back(number);
                 }
-            }
-            Err(nova_client::Error::Refused { code, .. }) => {
-                if measured {
+                Err(nova_client::Error::Refused { code, .. }) => {
                     *result.refused.entry(code).or_default() += 1;
-                    result.first_refusal.get_or_insert(received);
+                    if result.first_refusal.is_none() {
+                        result.first_refusal = Some(Instant::now());
+                        result.memory_at_first_refusal = memory_of(process).await;
+                    }
+                    if mode == FloodMode::Stop {
+                        break;
+                    }
+                }
+                Err(error) => return Err(error).context("a write of new series failed"),
+            }
+            number += 1;
+            if let Some(deleter) = &mut deleter
+                && kept.len() > CHURN_REQUESTS
+                && let Some(old) = kept.pop_front()
+            {
+                let selector = format!(r#"{}{{run="{run}",request="{old}"}}"#, metric(old));
+                let answer = deleter
+                    .ask(&["DELETE", "MATCHING", &selector, "ALL"])
+                    .await?;
+                result.deletions += 1;
+                if answer == "OK" {
+                    result.deleted += FLOOD_BATCH;
+                } else if answer.starts_with("ERR ") {
+                    result.refused_deletions += 1;
+                    // Tried again with the next request.
+                    kept.push_front(old);
+                } else {
+                    bail!("unexpected answer to a deletion: {answer}");
                 }
             }
-            Err(error) => return Err(error).context("a write of new series failed"),
         }
-        if received >= window.until {
+        result.ended = Some(Instant::now());
+        Ok(result)
+    }
+}
+
+/// The metric of the series of a request of the flood.
+fn metric(request: u64) -> String {
+    format!("nova_bench.flood_{}", request / FLOOD_REQUESTS_PER_METRIC)
+}
+
+/// Returns what the server's process has in memory, as the system reports it.
+async fn memory_of(process: Option<Process>) -> Option<u64> {
+    let id = process?.id;
+    let usage = tokio::task::spawn_blocking(move || ProcessUsage::of(id))
+        .await
+        .ok()?;
+    usage.ok().map(|usage| usage.memory_bytes)
+}
+
+/// Looks at the memory of the server's process until the measurement ends.
+async fn sample_memory(id: u32, until: Instant) -> anyhow::Result<Flooding> {
+    let process = Some(Process {
+        id,
+        memory_limit_bytes: None,
+    });
+    let mut result = Flooding::default();
+    loop {
+        if let Some(bytes) = memory_of(process).await {
+            result.most_memory = result.most_memory.max(Some(bytes));
+            result.last_memory = Some(bytes);
+        }
+        if Instant::now() >= until {
             return Ok(result);
         }
+        time::sleep(MEMORY_SAMPLE).await;
     }
 }
 
@@ -712,6 +973,7 @@ async fn read(
         if received >= window.from {
             result.latencies.push(received - sent);
             result.points += points;
+            result.timed.push((sent, received - sent, points));
         }
     }
 }
@@ -726,7 +988,7 @@ mod tests {
         time::sleep,
     };
 
-    use super::{Scenario, Workload, run, send_offset};
+    use super::{FloodMode, Scenario, Workload, run, send_offset};
     use crate::{
         client::Server,
         raw::{Command, RANGE_POINTS},
@@ -796,7 +1058,7 @@ mod tests {
         Scenario {
             clients: 1,
             batch_size: 1,
-            flooders: 0,
+            flood: FloodMode::None,
             warmup: Duration::ZERO,
             duration: Duration::from_secs(1),
             workload: Workload {
@@ -821,7 +1083,7 @@ mod tests {
     async fn a_stall_counts_against_every_request_it_holds_up() {
         let server =
             slow_server(|number| Duration::from_millis(if number == 20 { 400 } else { 0 })).await;
-        let (result, _) = run(&[server], scenario()).await.unwrap();
+        let (result, _) = run(&[server], scenario(), None).await.unwrap();
         assert!(result.writes.p95_ms > 200.0, "{result:?}");
     }
 
@@ -836,7 +1098,7 @@ mod tests {
             ..scenario()
         };
         let before = SystemTime::now();
-        let (result, _) = run(&[server], scenario).await.unwrap();
+        let (result, _) = run(&[server], scenario, None).await.unwrap();
         let waits = &result.longest_waits;
         let [first, second] = waits.seconds[..] else {
             panic!("{waits:?}");
@@ -860,7 +1122,7 @@ mod tests {
             },
             ..scenario()
         };
-        let (result, totals) = run(&[server], scenario).await.unwrap();
+        let (result, totals) = run(&[server], scenario, None).await.unwrap();
         assert!(totals.requests >= 10, "{result:?}");
         assert_eq!(totals.requests % 10, 0, "{result:?}");
         assert_eq!(totals.points, totals.requests, "{result:?}");
@@ -876,7 +1138,7 @@ mod tests {
             },
             ..scenario()
         };
-        let (result, totals) = run(&[quick_server().await], scenario).await.unwrap();
+        let (result, totals) = run(&[quick_server().await], scenario, None).await.unwrap();
         assert!(totals.requests >= 2, "{result:?}");
         assert_eq!(totals.points, 0, "{result:?}");
     }
@@ -892,7 +1154,7 @@ mod tests {
             },
             ..scenario()
         };
-        let (result, totals) = run(&[quick_server().await], scenario).await.unwrap();
+        let (result, totals) = run(&[quick_server().await], scenario, None).await.unwrap();
         let writes = &result.writes;
         assert!(writes.requests >= 2, "{result:?}");
         let points = writes.requests_per_second * f64::from(u32::try_from(RANGE_POINTS).unwrap());
@@ -906,7 +1168,7 @@ mod tests {
     #[tokio::test]
     async fn requests_an_overloaded_server_never_received_are_counted() {
         let server = slow_server(|_| Duration::from_millis(50)).await;
-        let (result, totals) = run(&[server], scenario()).await.unwrap();
+        let (result, totals) = run(&[server], scenario(), None).await.unwrap();
         assert!(totals.points <= 21, "{result:?}");
         assert!(result.unsent_requests >= 79, "{result:?}");
         assert!(result.writes.p50_ms > 200.0, "{result:?}");
