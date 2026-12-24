@@ -1056,6 +1056,7 @@ mod tests {
     };
     use crate::{
         Access, Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, Users, serve,
+        users::Right,
     };
 
     /// Documented codes that mean that something is wrong in the server.
@@ -1102,6 +1103,11 @@ mod tests {
 
         /// All bodies together can take 8 MiB.
         async fn start_with(limits: ServerLimits) -> Self {
+            Self::start_for(limits, Access::new(&Users::default()).unwrap()).await
+        }
+
+        /// Does the same with these users.
+        async fn start_for(limits: ServerLimits, access: Access) -> Self {
             let directory = tempdir().unwrap();
             let engine = Arc::new(Engine::open(directory.path()).unwrap());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1126,7 +1132,7 @@ mod tests {
                 addresses,
                 Arc::clone(&engine),
                 limits,
-                Access::new(&Users::default()).unwrap(),
+                access,
                 Arc::clone(&monitor),
                 future::pending(),
             ));
@@ -1389,6 +1395,73 @@ mod tests {
             assert!(answer.contains("[1,1"), "{answer}");
         }
         assert_eq!(held(), 0);
+    }
+
+    /// A query of a user that may only use some metrics keeps the metrics with which it arrived while it waits for its
+    /// turn, in both of its readings, also if the users file is read again with others meanwhile. The next one has the
+    /// new ones.
+    #[tokio::test]
+    async fn a_query_that_waits_keeps_the_metrics_with_which_it_arrived() {
+        const ADMIN: &str = "Authorization: Basic YWRtaW46dGhlLXBhc3N3b3JkLW9mLWFkbWlu\r\n";
+        const TEAM: &str = "Authorization: Basic dGVhbTp0aGUtcGFzc3dvcmQtb2YtdGVhbQ==\r\n";
+        let directory = tempdir().unwrap();
+        let users = |team: &str| {
+            let user = |name: &str, rights: &[Right], settings: &str| {
+                let password = crate::Password::new(format!("the-password-of-{name}")).unwrap();
+                crate::users::describe_user(name, rights, &password).unwrap() + settings
+            };
+            let file = directory.path().join("users.toml");
+            let all = [Right::Read, Right::Write, Right::Admin];
+            let text = user("admin", &all, "") + &user("team", &[Right::Read], team);
+            std::fs::write(&file, text).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let access = Access::new(&users("metrics = [\"team_*\"]\n")).unwrap();
+        let limits = ServerLimits {
+            max_concurrent_queries: Some(1),
+            ..ServerLimits::default()
+        };
+        let server = Server::start_for(limits, access.clone()).await;
+        let started = Instant::now();
+        let ask = async |path: &str, login: &str, body: &str| {
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{login}\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream
+        };
+        let (written, _) = rest(
+            &mut ask("/v1/write", ADMIN, "team_cpu 1 1\n").await,
+            started,
+        )
+        .await;
+        assert!(written.starts_with("HTTP/1.1 200 "), "{written}");
+        let turns = Arc::clone(server.monitor.turns.get().unwrap());
+        let turn = turns.acquire().await.unwrap();
+        let (text, form) = ("team_cpu 0 10", "query=team_cpu&time=0.005");
+        let query = ask("/v1/query", TEAM, text).await;
+        let promql = ask("/prometheus/api/v1/query", TEAM, form).await;
+        // Both wait for the turn, with their text.
+        let waiting = async {
+            while reserved(&server) < text.len() + form.len() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(20), waiting).await.unwrap();
+        access.replace(&users("metrics = [\"other_*\"]\n")).unwrap();
+        drop(turn);
+        for (mut stream, expected) in [(query, "[1,1"), (promql, "\"1\"")] {
+            let (answer, _) = rest(&mut stream, started).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 200 ") && answer.contains(expected),
+                "{answer}"
+            );
+        }
+        let (answer, _) = rest(&mut ask("/v1/query", TEAM, "team_cpu 0 10").await, started).await;
+        assert!(answer.contains("NOPERM"), "{answer}");
     }
 
     /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are.
