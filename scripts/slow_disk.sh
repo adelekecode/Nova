@@ -33,6 +33,8 @@ always_requests=${ALWAYS_RATE:-100}
 # A client that reads the latest points of one series after another while the others write, in every run. It
 # waits for nothing but its answers, so more would take processors from the server.
 readers=${READERS:-1}
+# A client that reads older points of a random prepared series at a random time, from the disk.
+disk_readers=${DISK_READERS:-1}
 # Not the default of nova-bench, whose values never change. Segments would then be almost empty.
 dataset=${DATASET:-iot}
 clients=${CLIENTS:-64}
@@ -97,7 +99,8 @@ mkdir -p "$output"
     echo "system: $(uname -srm)"
     echo "disk: ${bandwidth:-no limit on} bytes/s, ${operations:-no limit on} operations/s"
     echo "load: $requests requests/s with $points points of $dataset from $clients clients for $seconds s," \
-        "and $readers clients that read; $always_requests requests/s with durability always"
+        "$readers clients that read the latest points and $disk_readers older ones;" \
+        "$always_requests requests/s with durability always"
     echo "segments: $segment_points points"
     df "$directory"
 } | tee "$output/README.txt"
@@ -164,6 +167,11 @@ metric() {
     curl --silent --fail "http://$status/metrics" | awk -v metric="$1" '$1 == metric { print $2 }'
 }
 
+# The prepared database has 50 series for each client, with a point every 250 ms on average. Clients write at different
+# speeds, so the readers from the disk stay within half of what the average one wrote.
+prepare_clients=16
+disk_span_ms=$((prepared_segments * prepared_points / (prepare_clients * 50) * 250 / 2))
+
 # Writes the database that all runs start with, as fast as the disk can. Nothing is merged yet.
 prepare() {
     # Also for the functions that this calls.
@@ -173,7 +181,7 @@ prepare() {
         --max-segment-points "$prepared_points" --max-segment-bytes 1000000000
     # All in one run, because another one would write the same timestamps again. These are other series than those of
     # the load. Stopped below.
-    target/release/nova-bench --address "$address" --clients 16 --batch-sizes 20 --dataset financial \
+    target/release/nova-bench --address "$address" --clients "$prepare_clients" --batch-sizes 20 --dataset financial \
         --seconds "$prepare_seconds" --warmup-seconds 0 >"$output/prepare.txt" 2>&1 &
     writer=$!
     while ((moved < prepared_segments)); do
@@ -203,7 +211,9 @@ measure() {
 
     echo "== $name" | tee -a "$output/results.txt"
     target/release/nova-bench --address "$address" --clients "$clients" --batch-sizes "$points" \
-        --dataset "$dataset" --rate "${rate:-$requests}" --readers "$readers" --seconds "$seconds" --warmup-seconds 5 \
+        --dataset "$dataset" --rate "${rate:-$requests}" --readers "$readers" \
+        --disk-readers "$disk_readers" --disk-dataset financial --disk-clients "$prepare_clients" \
+        --disk-span-ms "$disk_span_ms" --seconds "$seconds" --warmup-seconds 5 \
         --json "$output/$name.json" --longest-waits "$output/$name.csv" | tee -a "$output/results.txt"
     curl --silent --fail "http://$status/metrics" >"$output/$name.metrics"
     grep -E '^nova_(checkpoint|merge)_((duration|wait)_seconds_(sum|count)|written_bytes)|^nova_memory_wait' \
@@ -231,25 +241,29 @@ summarize() {
 import json, pathlib, re, statistics, sys
 
 output = pathlib.Path(sys.argv[1])
-print(f"{'middle of all runs':20} {'p50 ms':>9} {'p99 ms':>9} {'p99.9 ms':>9} {'longest ms':>11} {'reads p99 ms':>13} {'longest read ms':>16} {'memory wait s':>14} {'checkpoint wait s':>18}")
+print(f"{'middle of all runs':20} {'p50 ms':>9} {'p99 ms':>9} {'p99.9 ms':>9} {'longest ms':>11} {'reads p99 ms':>13} {'longest read ms':>16} {'disk p99 ms':>12} {'longest disk ms':>16} {'memory wait s':>14} {'checkpoint wait s':>18}")
 for server in ["b-checkpoints", "c-merges", "b-always", "c-always"]:
     rows = []
     for path in sorted(output.glob(f"{server}-*.json")):
         result = json.loads(path.read_text())["results"][0]
-        reads = result.get("reads") or {"p99_ms": float("nan"), "max_ms": float("nan")}
+        none = {"p99_ms": float("nan"), "max_ms": float("nan")}
+        reads = result.get("reads") or none
+        disk = result.get("disk_reads") or none
         metrics = dict(re.findall(r"^(\w+) (\S+)$", path.with_suffix(".metrics").read_text(), re.M))
         moved = float(metrics["nova_checkpoint_wait_seconds_count"])
         rows.append([
             *(result[name] for name in ["p50_ms", "p99_ms", "p999_ms", "max_ms"]),
             reads["p99_ms"],
             reads["max_ms"],
+            disk["p99_ms"],
+            disk["max_ms"],
             float(metrics["nova_memory_wait_seconds_total"]),
             float(metrics["nova_checkpoint_wait_seconds_sum"]) / max(moved, 1),
         ])
     if not rows:
         continue
     middle = [statistics.median(column) for column in zip(*rows)]
-    print("{:20} {:9.2f} {:9.2f} {:9.2f} {:11.1f} {:13.2f} {:16.1f} {:14.1f} {:18.2f}".format(server, *middle))
+    print("{:20} {:9.2f} {:9.2f} {:9.2f} {:11.1f} {:13.2f} {:16.1f} {:12.2f} {:16.1f} {:14.1f} {:18.2f}".format(server, *middle))
 PYTHON
 }
 
