@@ -808,7 +808,8 @@ pub enum EngineError {
     InvalidRange,
     /// Memory is short on the machine, so no series are created for now. Writes to existing series still work.
     #[error(
-        "memory is short on this machine, so no series are created for now; writes to existing series still work"
+        "memory is short on this machine, so no series are created for now; writes to existing series still work. Try \
+         again later"
     )]
     MemoryShort,
     /// Another engine already has the data directory open.
@@ -835,7 +836,8 @@ impl EngineError {
             Self::Storage(error) => error.code(),
             Self::DiskFull(_) => "DISK_FULL",
             Self::MemoryLimit(_) => "MEMORY_LIMIT",
-            Self::SeriesMemoryLimit { .. } | Self::MemoryShort => "SERIES_MEMORY_LIMIT",
+            Self::SeriesMemoryLimit { .. } => "SERIES_MEMORY_LIMIT",
+            Self::MemoryShort => "MEMORY_SHORT",
             Self::InvalidRule(_) => "INVALID_RULE",
             Self::RuleLimit => "RULE_LIMIT",
             Self::InvalidRollup(_) => "INVALID_ROLLUP",
@@ -3165,7 +3167,7 @@ mod tests {
 
         // Writes to existing series go on, but none create a series.
         engine.refuse_new_series(true);
-        assert_eq!(write("mem", 500).unwrap_err().code(), "SERIES_MEMORY_LIMIT");
+        assert_eq!(write("mem", 500).unwrap_err().code(), "MEMORY_SHORT");
         write("cpu", 500).unwrap();
         engine.refuse_new_series(false);
         write("mem", 500).unwrap();

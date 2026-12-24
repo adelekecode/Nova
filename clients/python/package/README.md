@@ -98,6 +98,7 @@ After `write()` alone, a point is only in the memory of your program:
 | `flush()` takes longer than `timeout`, 30 seconds by default | It raises `NotStored`. The points still wait, and the writer goes on trying |
 | `close()` takes longer than that | It raises `NotStored`, and the writer ends. The points are only in `error.points` |
 | The server refuses them, for example because there are too many series | `flush()` or `close()` raises `NotStored` with them, and until then `write()` raises it too. The server stored nothing of their batch, and all other batches |
+| Memory is short on the machine of the server, and they would create a series (`MEMORY_SHORT`) | The same, so that points of other series don't wait for them. Write `error.points` again later |
 | The server wants another password | `flush()` and `close()` raise `NotStored` as soon as redis-py gives up, which takes about 15 seconds. The writer then tries again once a minute |
 | 100,000 points wait already (`max_waiting`) | `write()` waits for room. If the server is away, it raises `NotStored` at once, and doesn't take the point |
 | The program ends without `close()`, or crashes | **They are lost** |

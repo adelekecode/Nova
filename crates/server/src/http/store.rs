@@ -35,6 +35,9 @@ pub struct Piece<P> {
     pub write: Result<PreparedWrite, Refusal>,
 }
 
+/// No series are created while the machine is short of memory. That passes by itself.
+const MEMORY_SHORT: &str = "MEMORY_SHORT";
+
 /// What became of some points.
 #[derive(Debug, Default)]
 pub struct Outcome {
@@ -116,7 +119,10 @@ impl<'a> Writer<'a> {
                 Ok(()) => outcome.stored += points,
                 Err(error) if is_limit(&error) => {
                     source.refuse(&part, points);
-                    outcome.limit.get_or_insert_with(|| error.into());
+                    // If others need fewer series but this one only has to wait, sending all of it again helps.
+                    if outcome.limit.is_none() || error.code() == MEMORY_SHORT {
+                        outcome.limit = Some(error.into());
+                    }
                 }
                 Err(error) => {
                     outcome.failure.get_or_insert_with(|| error.into());
@@ -134,10 +140,14 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Whether a write was refused only because of the series that it would create.
+/// Whether a write was refused only because of the series that it would create, so that all other points can be stored.
 fn is_limit(error: &CommitError) -> bool {
     matches!(
         error.code(),
-        "SERIES_LIMIT" | "METRIC_SERIES_LIMIT" | "LABEL_VALUES_LIMIT" | "SERIES_MEMORY_LIMIT"
+        "SERIES_LIMIT"
+            | "METRIC_SERIES_LIMIT"
+            | "LABEL_VALUES_LIMIT"
+            | "SERIES_MEMORY_LIMIT"
+            | MEMORY_SHORT
     )
 }

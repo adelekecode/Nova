@@ -102,6 +102,35 @@ async fn samples_are_stored_and_found() {
     assert_eq!(send(&mut client, b"").await.status, 204);
 }
 
+/// Prometheus sends a request again after 503, and nothing else before that works. New series would hold back all others.
+#[tokio::test]
+async fn only_new_series_are_left_out_while_the_machine_is_short_of_memory() {
+    let server = Server::start().await;
+    let all = |time: i64| {
+        let known = |name| series(name, &[], vec![(time, 1.0)]);
+        vec![known("a"), known("new"), known("b")]
+    };
+    let mut known = all(1);
+    known.remove(1);
+    assert_eq!(receive(&server, known).await.status, 204);
+
+    server.engine.refuse_new_series(true);
+    let answer = receive(&server, all(2)).await;
+    assert_eq!(answer.status, 400, "{answer:?}");
+    assert!(answer.head.contains(&format!("\r\n{WRITTEN}2\r\n")));
+    assert!(
+        answer
+            .body
+            .starts_with("SERIES_REFUSED: Nova stored 2 of 3 samples."),
+        "{answer:?}"
+    );
+    assert_eq!(server.points(), 4);
+
+    server.engine.refuse_new_series(false);
+    assert_eq!(receive(&server, all(3)).await.status, 204);
+    assert_eq!(server.points(), 7);
+}
+
 /// A large request has many parts, and the samples of one series can be in several of them.
 #[tokio::test]
 async fn nothing_of_a_large_request_is_missing() {
