@@ -58,7 +58,8 @@ const inState = (database, state) => until(state, async () => {
 const fileOf = ({ id }, ...names) => join(folders, id, ...names);
 const write = (database, value) => viaKey("write", database, { metric: "kept", value });
 const valuesIn = async (database) => {
-  const { body } = await viaKey("query", database, { metric: "kept", from: "-1h" });
+  const { status, body } = await viaKey("query", database, { metric: "kept", from: "-1h" });
+  assert.equal(status, 200, JSON.stringify(body));
   return body.series.flatMap(({ points }) => points.map(([, value]) => value));
 };
 async function databaseOf(name, ...values) {

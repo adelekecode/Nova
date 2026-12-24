@@ -130,6 +130,7 @@ impl ApiError {
     pub fn refused(code: &str, message: &str) -> Self {
         let status = match code {
             "SERIES_LIMIT"
+            | "SERIES_MEMORY_LIMIT"
             | "METRIC_SERIES_LIMIT"
             | "LABEL_VALUES_LIMIT"
             | "SCAN_LIMIT"
@@ -145,5 +146,27 @@ impl ApiError {
 impl From<nova_protocol::ParseError> for ApiError {
     fn from(error: nova_protocol::ParseError) -> Self {
         Self::refused(error.code(), &error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_on_series_is_never_called_a_mistake_in_the_request() {
+        for code in [
+            "SERIES_LIMIT",
+            "SERIES_MEMORY_LIMIT",
+            "METRIC_SERIES_LIMIT",
+            "LABEL_VALUES_LIMIT",
+        ] {
+            let error = ApiError::refused(code, "too many");
+            assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY, "{code}");
+            assert_eq!(
+                (error.code.as_str(), error.message.as_str()),
+                (code, "too many")
+            );
+        }
     }
 }
