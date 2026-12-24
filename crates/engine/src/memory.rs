@@ -365,15 +365,11 @@ impl Memory {
         self.warn_of_series();
     }
 
-    /// Returns an error if there are so many series that points would soon have no room.
+    /// Returns an error if there are so many series, with descriptions that take this many bytes, that points would
+    /// soon have no room.
     ///
     /// Series can take three quarters of the memory. Each counts twice, because every segment on disk that has the
     /// series needs some memory for it too. With short names, this is enough for about six segments.
-    pub fn check_room_for_series(&self) -> Result<(), EngineError> {
-        self.check_room_with(self.description_bytes)
-    }
-
-    /// Does the same for when the descriptions of series take this many bytes.
     pub fn check_room_with(&self, description_bytes: usize) -> Result<(), EngineError> {
         if self.refuses_series {
             return Err(EngineError::MemoryShort);
@@ -386,8 +382,9 @@ impl Memory {
         Ok(())
     }
 
-    /// Does the same, but first compacts the index if the series would be refused and removed series take enough of
-    /// it that this may give room. Only creating series calls it, so writes to series that exist never wait for it.
+    /// Does the same as [`Memory::check_room_with`] for the descriptions there are, but first compacts the index if a
+    /// new series would be refused and removed series take enough of it that this may give room. Only creating series
+    /// calls it, so writes to series that exist never wait for it.
     pub fn make_room_for_series(&mut self) -> Result<(), EngineError> {
         self.make_room_with(self.description_bytes)
     }
@@ -1214,7 +1211,7 @@ mod tests {
     #[test]
     fn series_that_come_and_go_near_the_limit_are_not_refused() {
         let limits = MemoryLimits {
-            total_bytes: 512 * 1024,
+            total_bytes: 1024 * 1024,
             ..MemoryLimits::default()
         };
         let mut memory = Memory::new(limits);

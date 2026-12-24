@@ -8,8 +8,6 @@ use crate::{SeriesIndex, index::Label, postings::Postings};
 
 /// Allocators hand out memory in steps of about this many bytes.
 const ALLOCATION_STEP: usize = 16;
-/// What one more series adds to a posting list, with the unused space of a growing list.
-const POSTING_BYTES: usize = 2 * size_of::<SeriesId>();
 /// Even a tree with one entry has space for about this many.
 const FIRST_TREE_ENTRIES: usize = 7;
 /// The smallest allocation of a posting list.
@@ -80,55 +78,69 @@ impl SeriesIndex {
         Some(key_bytes(key) + tables + metric + labels.sum::<usize>())
     }
 
-    /// Estimates what adding a series does to `content_bytes`, before it is added.
-    pub(crate) fn growth_bytes(&self, key: &SeriesKey) -> usize {
-        let metric = if self.metrics.contains_key(&key.metric) {
-            POSTING_BYTES
-        } else {
-            allocated(key.metric.as_str().len()) + FIRST_POSTING_BYTES
-        };
-        let labels = key.labels.iter().map(|(name, value)| {
-            let label = self.labels.get(name);
-            let name_bytes = label.map_or(allocated(name.len()) + FIRST_POSTING_BYTES, |_| {
-                POSTING_BYTES
-            });
-            let value_bytes = if label.is_some_and(|label| label.values.contains_key(value)) {
-                POSTING_BYTES
-            } else {
-                let values = label.map_or(0, |label| label.values.len());
-                let new_entries = tree_entries(values + 1) - tree_entries(values);
-                new_entries * tree_entry_bytes::<String, Postings>()
-                    + allocated(value.len())
-                    + FIRST_POSTING_BYTES
-            };
-            name_bytes + value_bytes
-        });
-        key_bytes(key) + metric + labels.sum::<usize>()
-    }
-
-    /// Estimates the most that [`SeriesIndex::approximate_bytes`] grows if those of some series are added that don't
-    /// exist yet. They can occur several times.
+    /// Works out how much [`SeriesIndex::approximate_bytes`] grows if those of some series are added that don't exist
+    /// yet. They can occur several times.
     #[must_use]
     pub fn growth_bytes_of_all<'a>(&self, keys: impl IntoIterator<Item = &'a SeriesKey>) -> usize {
         let is_new = |key: &&SeriesKey| !self.ids.contains_key(*key);
         let new: HashSet<_> = keys.into_iter().filter(is_new).collect();
-        let (mut metrics, mut names) = (HashSet::new(), HashSet::new());
+        // How many series each posting list gets, and which values each label name gets that it doesn't have.
+        let mut metrics: HashMap<&MetricName, usize> = HashMap::new();
+        let mut names: HashMap<&str, usize> = HashMap::new();
+        let mut values: HashMap<(&str, &str), usize> = HashMap::new();
         let mut bytes = 0;
         for key in &new {
-            if !self.metrics.contains_key(&key.metric) {
-                metrics.insert(&key.metric);
+            bytes += key_bytes(key);
+            *metrics.entry(&key.metric).or_default() += 1;
+            for (name, value) in key.labels.iter() {
+                *names.entry(name).or_default() += 1;
+                *values.entry((name, value)).or_default() += 1;
             }
-            let unknown = key.labels.iter().map(|(name, _)| name);
-            names.extend(unknown.filter(|name| !self.labels.contains_key(*name)));
-            // Each is counted as if it were the only one, which can leave out the place of a value in its tree.
-            bytes += self.growth_bytes(key)
-                + key.labels.iter().len() * tree_entry_bytes::<String, Postings>();
+        }
+        let empty = Postings::default();
+        let mut new_metrics = 0;
+        for (metric, added) in metrics {
+            let postings = self.metrics.get(metric).unwrap_or_else(|| {
+                new_metrics += 1;
+                bytes += text_bytes(metric.as_str());
+                &empty
+            });
+            bytes += list_growth(postings, added);
+        }
+        let mut new_names = 0;
+        let mut new_values: HashMap<&str, usize> = HashMap::new();
+        for (name, added) in names {
+            let postings = self.labels.get(name).map_or_else(
+                || {
+                    new_names += 1;
+                    bytes += text_bytes(name);
+                    &empty
+                },
+                |label| &label.series,
+            );
+            bytes += list_growth(postings, added);
+        }
+        for ((name, value), added) in values {
+            let label = self.labels.get(name);
+            let postings = label
+                .and_then(|label| label.values.get(value))
+                .unwrap_or_else(|| {
+                    *new_values.entry(name).or_default() += 1;
+                    bytes += text_bytes(value);
+                    &empty
+                });
+            bytes += list_growth(postings, added);
+        }
+        for (name, added) in new_values {
+            let values = self.labels.get(name).map_or(0, |label| label.values.len());
+            bytes += (tree_entries(values + added) - tree_entries(values))
+                * tree_entry_bytes::<String, Postings>();
         }
         bytes
             + table_growth(&self.ids, new.len())
             + table_growth(&self.keys, new.len())
-            + tree_growth(&self.metrics, metrics.len())
-            + tree_growth(&self.labels, names.len())
+            + tree_growth(&self.metrics, new_metrics)
+            + tree_growth(&self.labels, new_names)
     }
 
     /// Replaces the running estimate with an exact sum.
@@ -197,6 +209,11 @@ fn entry_bytes(name: &str, postings: &Postings) -> usize {
 /// What the text of a name or value takes.
 pub(crate) const fn text_bytes(text: &str) -> usize {
     allocated(text.len())
+}
+
+/// What a posting list grows by when this many series are added.
+fn list_growth(postings: &Postings, added: usize) -> usize {
+    allocated(postings.allocated_bytes_after(added)) - list_bytes(postings)
 }
 
 /// What a posting list takes now, which grows only when its capacity does.
