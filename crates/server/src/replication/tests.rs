@@ -2503,6 +2503,160 @@ async fn replica_of_sets_aside_what_only_an_old_primary_had() {
     replica.stop().await;
 }
 
+/// Settings of a primary that keeps no logs for replicas.
+fn without_logs() -> ReplicationSettings {
+    ReplicationSettings {
+        log_bytes: Some(0),
+        ..primary_settings()
+    }
+}
+
+/// Small segments, so that logs are soon replaced, and old ones go once their points are in segments.
+fn small_segments() -> EngineOptions {
+    let mut options = EngineOptions::default();
+    options.limits.memory.segment_points = 2;
+    options
+}
+
+/// Starts the server of `directory` again, and waits until its last change is in none of its logs: a start moves what
+/// the logs have to segments, and a server that keeps no logs for replicas deletes them then.
+async fn start_without_last_change(directory: &Path, settings: &ReplicationSettings) -> Server {
+    let server = Server::start_with(directory, settings, small_segments()).await;
+    wait_until("the last change is in no log", || {
+        let last = server.engine.durable_position().unwrap().unwrap();
+        server.engine.change_checksum(last).unwrap().is_none()
+    })
+    .await;
+    server
+}
+
+/// A server whose last change is in none of its logs still says where it is when it joins. With changes that the new
+/// primary lacks, which its logs don't have either, `REPLICA OF` refuses with `CHANGES_LOST` and changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_of_refuses_with_changes_lost_when_the_last_change_left_the_logs() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary =
+        Server::start_with(primary_directory.path(), &without_logs(), small_segments()).await;
+    // The replica follows from the start, since the primary keeps no logs for one that comes later.
+    let settings = replica_settings(&primary);
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    write(primary.address, "cpu", 1..=2).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 2
+    })
+    .await;
+    replica.stop().await;
+    write(primary.address, "cpu", 3..=8).await;
+    primary.stop().await;
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(answer.starts_with("OK "), "{answer}");
+    write(replica.address, "cpu", 10..=10).await;
+
+    let primary = start_without_last_change(primary_directory.path(), &without_logs()).await;
+    let answer = &ask(
+        primary.address,
+        &[&format!("REPLICA OF {}", replica.address)],
+    )
+    .await[0];
+    assert!(answer.starts_with("ERR CHANGES_LOST "), "{answer}");
+    assert_eq!(primary.hub.as_ref().unwrap().role(), Role::Primary);
+    assert_eq!(primary.timestamps("cpu"), [1, 2, 3, 4, 5, 6, 7, 8]);
+    write(primary.address, "cpu", 9..=9).await;
+    for name in [
+        super::aside::REPLACED_DIRECTORY,
+        super::rejoin::COPY_WANTED_NAME,
+    ] {
+        assert!(!primary_directory.path().join(name).exists(), "{name}");
+    }
+    primary.stop().await;
+    replica.stop().await;
+}
+
+/// After a planned promotion, an old primary whose last change is in none of its logs follows the new one: from where
+/// it is if the new primary has the logs after that, or else with a copy. It isn't taken for a new replica.
+async fn replica_of_follows_without_the_last_change_in_a_log(new_keeps_logs: bool) {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary =
+        Server::start_with(primary_directory.path(), &without_logs(), small_segments()).await;
+    let (settings, options) = if new_keeps_logs {
+        (replica_settings(&primary), EngineOptions::default())
+    } else {
+        let settings = ReplicationSettings {
+            log_bytes: Some(0),
+            ..replica_settings(&primary)
+        };
+        (settings, small_segments())
+    };
+    // The replica follows from the start, since the primary keeps no logs for one that comes later.
+    let replica = Server::start_with(replica_directory.path(), &settings, options).await;
+    write(primary.address, "cpu", 1..=3).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 3
+    })
+    .await;
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    let old = Arc::clone(primary.hub.as_ref().unwrap());
+    wait_until("the old primary hears it", || old.role() == Role::Replaced).await;
+    drop(old);
+    primary.stop().await;
+    write(replica.address, "cpu", 4..=7).await;
+    if !new_keeps_logs {
+        wait_until("the new primary's logs lack the changes after 3", || {
+            replica.engine.find_change(3).unwrap().is_none()
+        })
+        .await;
+    }
+
+    let primary = start_without_last_change(primary_directory.path(), &without_logs()).await;
+    let old = Arc::clone(primary.hub.as_ref().unwrap());
+    assert_eq!(old.role(), Role::Replaced);
+    let answer = ask(
+        primary.address,
+        &[&format!("REPLICA OF {}", replica.address)],
+    )
+    .await;
+    assert_eq!(answer, ["OK"]);
+    let primary = if new_keeps_logs {
+        wait_until("the old primary follows from where it is", || {
+            primary.timestamps("cpu") == [1, 2, 3, 4, 5, 6, 7]
+        })
+        .await;
+        assert!(!old.has_copy());
+        drop(old);
+        primary
+    } else {
+        wait_until("the old primary received a copy", || old.has_copy()).await;
+        drop(old);
+        primary.stop().await;
+        Server::start_with(primary_directory.path(), &without_logs(), small_segments()).await
+    };
+    assert_eq!(primary.hub.as_ref().unwrap().role(), Role::Replica);
+    for name in [
+        super::aside::REPLACED_DIRECTORY,
+        super::rejoin::COPY_WANTED_NAME,
+    ] {
+        assert!(!primary_directory.path().join(name).exists(), "{name}");
+    }
+    write(replica.address, "cpu", 8..=8).await;
+    wait_until("it keeps following", || {
+        primary.timestamps("cpu") == [1, 2, 3, 4, 5, 6, 7, 8]
+    })
+    .await;
+    primary.stop().await;
+    replica.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_of_continues_when_the_last_change_left_the_logs() {
+    replica_of_follows_without_the_last_change_in_a_log(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_of_gets_a_copy_when_the_last_change_left_the_logs_of_both() {
+    replica_of_follows_without_the_last_change_in_a_log(false).await;
+}
+
 // What a client sees on a replica: each test backs one statement of docs/COMMANDS.md#what-a-client-sees-on-a-replica.
 
 /// Sends one command over RESP, and returns the first line of the answer.
