@@ -143,9 +143,9 @@ fn check_both_ways(killed: &Path, expected: &[String], when: &str) {
     copy_tree(killed, &as_it_is);
     copy_tree(killed, &migrated);
     assert_eq!(points(&as_it_is), expected, "{when}, opened as it is");
-    migrate(&migrated, EngineOptions::default(), |_| {})
+    migrate(&migrated, EngineOptions::default(), &[], |_| {})
         .unwrap_or_else(|error| panic!("{when}, migrated again: {error}"));
-    let plan = plan_migration(&migrated, None, |_| 0).unwrap();
+    let plan = plan_migration(&migrated, None, |_| 0, &[]).unwrap();
     assert!(plan.is_done(), "{when}: {plan:?}");
     assert!(
         plan.segments
@@ -163,7 +163,7 @@ fn child() {
     let directory = PathBuf::from(env::var_os(DIRECTORY).expect("started by the parent"));
     let wait_after: Option<usize> = env::var(WAIT_AFTER).ok().map(|text| text.parse().unwrap());
     let mut steps = 0;
-    migrate(&directory, EngineOptions::default(), |step| {
+    migrate(&directory, EngineOptions::default(), &[], |step| {
         steps += 1;
         println!("{STEP} {steps} {step:?}");
         if wait_after == Some(steps) {
@@ -181,16 +181,14 @@ fn child() {
 #[test]
 fn migrate_killed_at_every_step_loses_nothing() {
     let original = old_database();
-    let plan = plan_migration(original.path(), None, |_| 0).unwrap();
+    let plan = plan_migration(original.path(), None, |_| 0, &[]).unwrap();
     assert!(
         plan.segments.iter().any(|segment| segment.version == 1) && plan.logs.0 > 0,
         "the database has nothing old to migrate: {plan:?}"
     );
-    let expected = points(&{
-        let copy = tempdir().unwrap().keep();
-        copy_tree(original.path(), &copy);
-        copy
-    });
+    let copy = tempdir().unwrap();
+    copy_tree(original.path(), copy.path());
+    let expected = points(copy.path());
     assert_eq!(expected.len(), 6 - 1 + SERIES.len() * 40, "{expected:?}");
 
     // A whole run, to count the steps and to see how long the work takes once the harness of the child runs.
