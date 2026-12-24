@@ -17,7 +17,7 @@ use tempfile::{TempDir, tempdir};
 use crate::{
     Description, DiskLimits, Engine, Hint, Reading, RestoreOptions, Rollup, RollupFunctions,
     SeriesFilter, restore,
-    retention::tests::{DAY, Setup, key, key_selector, let_it_run, read, wait_until, write},
+    retention::tests::{DAY, START, Setup, key, key_selector, let_it_run, read, wait_until, write},
 };
 
 const ALL: (i64, i64) = (i64::MIN, i64::MAX);
@@ -540,6 +540,8 @@ fn a_note_that_cant_be_stored_ends_later() {
 #[test]
 fn a_series_stays_known_while_a_note_names_it() {
     let setup = Setup::default();
+    // Reads leave out what has expired by the clock.
+    setup.clock.jump(9 * DAY + 10 - START);
     let directory = tempdir().unwrap();
     drop(setup.open(directory.path()));
     let lost = (9 * DAY, 9 * DAY + 5);
@@ -554,6 +556,7 @@ fn a_series_stays_known_while_a_note_names_it() {
     let expected = vec![("mem".to_owned(), lost.0, lost.1, Some(7))];
     assert_eq!(lacked(&engine, "mem", ALL), expected);
 
+    setup.clock.advance(11 * DAY);
     write(&engine, "cpu", [20 * DAY]);
     wait_until("the note to end", || stored(directory.path()).is_empty());
     wait_until("its series to go", || !engine.has_series(&key("mem")));
