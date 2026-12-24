@@ -4284,8 +4284,7 @@ async fn a_leftover_request_for_a_copy_asks_for_none_once_the_history_fits() {
         old.timestamps("cpu") == [1, 2, 3, 4, 5]
     })
     .await;
-    let shown = &ask(old.address, &["REPLICA"]).await[0];
-    assert!(shown.contains(" copies=0 "), "{shown}");
+    assert!(!hub.has_copy());
     drop(hub);
     old.stop().await;
     new.stop().await;
@@ -4342,12 +4341,11 @@ async fn an_old_primary_follows_by_itself_after_each_of_several_handovers() {
             servers[old].timestamps("cpu") == written
         })
         .await;
+        // The count of copies in `REPLICA` is the process's, which other tests share.
         assert!(
             hubs.iter().all(|hub| !hub.has_copy()),
             "handover {handover}"
         );
-        let shown = &ask(servers[old].address, &["REPLICA"]).await[0];
-        assert!(shown.contains(" copies=0 "), "handover {handover}: {shown}");
     }
     drop(hubs);
     first.stop().await;

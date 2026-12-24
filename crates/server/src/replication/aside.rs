@@ -94,8 +94,6 @@ pub fn set_aside(
     last: u64,
 ) -> Result<(PathBuf, Summary), NotSetAside> {
     let replaced = directory.join(REPLACED_DIRECTORY);
-    fs::create_dir_all(&replaced)
-        .with_context(|| format!("failed to create {}", replaced.display()))?;
     if let Some(found) = find_complete(&replaced, term, after, last) {
         return Ok(found);
     }
@@ -103,6 +101,9 @@ pub fn set_aside(
         .find_change(after)
         .context("failed to read the logs")?
         .ok_or(NotSetAside::Lost)?;
+    // Only now, so that changes that can't be kept leave nothing behind.
+    fs::create_dir_all(&replaced)
+        .with_context(|| format!("failed to create {}", replaced.display()))?;
     let path = new_name(&replaced, term);
     let temporary = path.with_extension("new");
     let mut summary = Summary {
