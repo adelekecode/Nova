@@ -222,6 +222,18 @@ struct ActiveLog {
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
+    /// The log before, until it is durable through its end and this one has a mark that says so (RFC 0012). Until
+    /// then nothing in this log counts as synchronized.
+    previous: Option<PendingLog>,
+}
+
+/// A log that a new one replaced before it was durable through its end.
+struct PendingLog {
+    number: u64,
+    syncer: nova_storage::LogSync,
+    salt: u32,
+    /// Its length, with the mark that ends it.
+    len: u64,
 }
 
 impl ActiveLog {
@@ -247,6 +259,7 @@ impl ActiveLog {
                 is_new_log_due: false,
             },
             is_closed: false,
+            previous: None,
         }
     }
 }
@@ -997,6 +1010,7 @@ impl Engine {
         memory.set_deletions(Arc::new(deletions));
         memory.learn_store(&mut store, gaps.wide());
         let first_log = store.first_log();
+        let unmarked = logs::settle_switch(directory, first_log)?;
         let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
         let bytes = wal.file_bytes()?;
 
@@ -1011,7 +1025,16 @@ impl Engine {
         let disk =
             DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
 
-        let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
+        let mut active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
+        // The start makes it durable, and adds the mark, before it confirms anything.
+        if let Some(previous) = unmarked.filter(|previous| previous.number + 1 == number) {
+            active.previous = Some(PendingLog {
+                number: previous.number,
+                syncer: Wal::open(logs::path(directory, previous.number))?.syncer(),
+                salt: previous.salt,
+                len: previous.len,
+            });
+        }
         let replicating = Replication::lock_for(replication, &active);
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
@@ -2036,7 +2059,11 @@ impl Drop for Engine {
             let _ = thread.map(JoinHandle::join);
         }
         // So that a start knows how far the log was synchronized. Without it, a start is only more careful.
-        self.shared.mark_log(&mut self.shared.lock_log());
+        let mut log = self.shared.lock_log();
+        if let Err(error) = self.shared.finish_previous(&mut log) {
+            warn!(%error, "failed to synchronize the log before the last one");
+        }
+        self.shared.mark_log(&mut log);
     }
 }
 
@@ -2283,8 +2310,12 @@ impl Shared {
             return Err(io::Error::other(error).into());
         }
         let started = Instant::now();
-        let before = log.wal.bytes();
         let is_fast = self.durability == Durability::Fast;
+        // A write that is synchronized now is confirmed, so the log before has to be durable through its end first.
+        if !is_fast {
+            self.finish_previous(log)?;
+        }
+        let before = log.wal.bytes();
         let mut append = || {
             #[cfg(test)]
             self.reach(Stage::Append)?;
@@ -2382,7 +2413,9 @@ impl Shared {
     /// Does the same as [`Shared::replace_log`], and returns why it failed.
     fn try_replace_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let number = log.number + 1;
-        // The mark says that nothing follows. A new log proves that the old one was durable, so its mark has to be too.
+        // At most one log is ahead of those that are durable through their end.
+        self.finish_previous(log)?;
+        // The mark says that nothing follows.
         if !log.is_suspect {
             let waiting = self.busy.on_disk();
             let ended = log.wal.end();
@@ -2390,7 +2423,20 @@ impl Shared {
             ended.inspect_err(|_| self.suspect_unsynced(log))?;
             self.add_unsynced(Instant::now());
         }
-        self.sync_contents(log)?;
+        // The thread that synchronizes makes it durable, while writes go to the new log. A mark in the new log says
+        // when that is done. After a failure it is synchronized now, and the mark comes at once: without it, a start
+        // would take the new log for one that came before the end of this one, and remove it. Without salt there are
+        // no marks, and nothing is removed.
+        let is_synced = log.is_suspect || log.wal.salt().is_none();
+        if is_synced {
+            self.sync_contents(log)?;
+        }
+        let previous = log.wal.salt().map(|salt| PendingLog {
+            number: log.number,
+            syncer: log.wal.syncer(),
+            salt,
+            len: log.wal.bytes(),
+        });
         let position = self
             .replication
             .get()
@@ -2413,6 +2459,10 @@ impl Shared {
             (log.unfinished.take(), log.after_unfinished, log.is_closed);
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
         (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
+        log.previous = previous;
+        if is_synced {
+            self.note_previous(log)?;
+        }
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log);
         }

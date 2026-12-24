@@ -96,9 +96,25 @@ pub struct Mark {
     pub time_ms: i64,
     /// Whether the log was complete, and a new one was about to replace it.
     pub is_last: bool,
+    /// The log before this one, once it was durable through its end. See [`Wal::note_previous`].
+    pub previous: Option<Previous>,
+}
+
+/// The log before, as a mark names it once that log is durable through its end. Writes before the mark may have come
+/// before that. A start that finds no such mark can't know that the log before is whole, since the system may have
+/// written this log's pages first (RFC 0012).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Previous {
+    /// Its number.
+    pub number: u64,
+    /// Its salt, so that another log with the same number isn't taken for it.
+    pub salt: u32,
+    /// Its length in bytes, up to and including the mark that ends it.
+    pub len: u64,
 }
 
 /// Synchronizes a log while it takes more writes. See [`Wal::write_frames`].
+#[derive(Clone)]
 pub struct LogSync {
     file: Arc<File>,
     synced: Arc<Synced>,
@@ -552,6 +568,33 @@ impl Wal {
         }
     }
 
+    /// Returns the salt, or `None` for a plain log.
+    #[must_use]
+    pub const fn salt(&self) -> Option<u32> {
+        match self.format {
+            Format::Salted(salt) => Some(salt),
+            Format::Plain => None,
+        }
+    }
+
+    /// Adds a mark that says that the log before is durable through its end, without synchronizing this one. Writes that
+    /// follow came after that. Nova synchronizes the log before through its end first, and confirms no write in this one
+    /// until this mark is durable too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mark can't be written, or this log can't have marks anymore.
+    pub fn note_previous(&mut self, previous: Previous) -> Result<(), WalError> {
+        let Some(mark) = self.next_mark(false) else {
+            return Err(io::Error::other("the log can't have marks anymore").into());
+        };
+        let mark = Mark {
+            previous: Some(previous),
+            ..mark
+        };
+        self.write(&self.encode_mark(mark), Some(mark), false)
+    }
+
     /// Returns whether writes can be added. If not, an earlier version of Nova wrote the log, or a start keeps it as
     /// it is, and a new one has to be created for them.
     #[must_use]
@@ -813,6 +856,7 @@ impl Wal {
             synced,
             time_ms: i64::try_from(time.as_millis()).unwrap_or(i64::MAX),
             is_last,
+            previous: None,
         })
     }
 

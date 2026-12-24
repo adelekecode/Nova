@@ -10,8 +10,8 @@ use nova_types::{MetricName, Point, SeriesKey};
 use tempfile::tempdir;
 
 use crate::{
-    FrameLog, HEADER_BYTES, LogEnd, Mark, RepairOptions, START_BYTES, UnclearStart, Wal, WalError,
-    WalFrame,
+    FrameLog, HEADER_BYTES, LogEnd, Mark, Previous, RepairOptions, START_BYTES, UnclearStart, Wal,
+    WalError, WalFrame,
     frames::{Frame, FrameReader, parse},
     inspect,
     payload::{decode_mark, decode_plain, encode_mark},
@@ -64,6 +64,7 @@ fn the_bytes_of_a_mark_are_fixed() {
         synced: 0x0102_0304_0506_0708,
         time_ms: 1_765_000_000_000,
         is_last: false,
+        previous: None,
     };
     let payload = encode_mark(mark);
     let expected = [
@@ -78,6 +79,32 @@ fn the_bytes_of_a_mark_are_fixed() {
     };
     assert_eq!(encode_mark(last)[2], 2);
     assert_eq!(decode_mark(&encode_mark(last)).unwrap(), last);
+    let after = Mark {
+        previous: Some(Previous {
+            number: 7,
+            salt: 0x0A0B_0C0D,
+            len: 0x1122,
+        }),
+        ..mark
+    };
+    let payload = encode_mark(after);
+    assert_eq!(
+        payload[..19],
+        [&[0xFA, 0xFF, 0x03][..], &expected[3..]].concat()
+    );
+    assert_eq!(
+        payload[19..],
+        [
+            7, 0, 0, 0, 0, 0, 0, 0, 0x0D, 0x0C, 0x0B, 0x0A, 0x22, 0x11, 0, 0, 0, 0, 0, 0
+        ]
+    );
+    assert_eq!(decode_mark(&payload).unwrap(), after);
+    // The end of a log never names the one before.
+    let ending = Mark {
+        is_last: true,
+        ..after
+    };
+    assert_eq!(encode_mark(ending), encode_mark(last));
 }
 
 #[test]
@@ -86,8 +113,9 @@ fn only_known_marks_of_the_right_length_are_read() {
         synced: 1,
         time_ms: 2,
         is_last: false,
+        previous: None,
     });
-    for kind in [3, 255] {
+    for kind in [4, 255] {
         payload[2] = kind;
         assert!(matches!(
             decode_mark(&payload),
@@ -95,6 +123,9 @@ fn only_known_marks_of_the_right_length_are_read() {
         ));
     }
     payload[2] = 0;
+    assert!(decode_mark(&payload).unwrap_err().is_damage());
+    // A mark that names the log before is longer.
+    payload[2] = 3;
     assert!(decode_mark(&payload).unwrap_err().is_damage());
     payload[2] = 1;
     for len in [3, 18] {

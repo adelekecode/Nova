@@ -48,6 +48,9 @@ pub struct Replication {
     pub options: ReplicationOptions,
     /// The log that takes writes, and how far it is durable. Readers look here without locking the log.
     active: Mutex<(u64, LogSync)>,
+    /// The log before the one that takes writes, while it isn't durable through its end. Until then, readers go no
+    /// further than it is durable, and nothing of the newer log.
+    pending: Mutex<Option<(u64, LogSync)>>,
     /// Called whenever more may be durable.
     notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// The position after the last change in the log, or [`UNKNOWN`] while the stream has no position. Set with the
@@ -73,6 +76,7 @@ impl Replication {
         Self {
             options,
             active: Mutex::new((log.number, log.wal.syncer())),
+            pending: Mutex::new(None),
             notify: OnceLock::new(),
             end: AtomicU64::new(end_of(log)),
         }
@@ -110,12 +114,31 @@ impl Replication {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = (log.number, log.wal.syncer());
+        *self.lock_pending() = log
+            .previous
+            .as_ref()
+            .map(|previous| (previous.number, previous.syncer.clone()));
         self.note_end(log);
         self.notify();
     }
 
+    /// Notes that the log before the one that takes writes is durable through its end, and the newer one has the mark.
+    pub fn note_previous_durable(&self) {
+        *self.lock_pending() = None;
+        self.notify();
+    }
+
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, Option<(u64, LogSync)>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Returns the number of the log that takes writes, and how much of it is durable.
     fn frontier(&self) -> (u64, u64) {
+        if let Some((number, syncer)) = &*self.lock_pending() {
+            return (*number, syncer.synced_bytes());
+        }
         let active = self
             .active
             .lock()

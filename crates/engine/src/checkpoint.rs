@@ -144,6 +144,8 @@ pub enum Stage {
     DeletionsRetired,
     /// Acknowledged writes are about to be synchronized.
     LogSync,
+    /// The log before the one that takes writes is about to be synchronized through its end.
+    PreviousLogSync,
     /// Everything that a backup needs is before the active log.
     BackupCut,
     /// A backup knows which segments, rules, deletions, and descriptions it has.
@@ -1038,6 +1040,9 @@ impl Checkpointer {
     fn checkpoint(&mut self) -> Result<(), EngineError> {
         // An earlier attempt may have stopped between these steps.
         self.commit()?;
+        // Sealed points go to a segment only once their log is durable through its end, so that a start never finds
+        // them in a segment while it removes a later log after a torn one (RFC 0012).
+        self.shared.sync_previous(None)?;
         loop {
             let Some(sealed) = self.shared.read_memory().oldest_sealed() else {
                 return Ok(());
@@ -2240,8 +2245,11 @@ pub mod tests {
 
         let images = std::mem::take(&mut *images.lock().unwrap());
         let stages: HashSet<_> = images.iter().map(|image| image.stage).collect();
-        // Before a new log starts, the mark at the end of the old one is synchronized.
-        let expected = STAGES.into_iter().chain([Stage::LogSync]).collect();
+        // The log is synchronized, and so is the old one through its end after a new log starts.
+        let expected = STAGES
+            .into_iter()
+            .chain([Stage::LogSync, Stage::PreviousLogSync])
+            .collect();
         assert_eq!(stages, expected);
         let mut nested_stages = HashSet::new();
         let (mut kinds, mut nested_kinds) = (HashSet::new(), HashSet::new());
@@ -2648,7 +2656,7 @@ pub mod tests {
         let directory = tempdir().unwrap();
         // A new log needs the old one synchronized with its end, as any disk that can take writes does.
         let fail = hook(|stage| match stage {
-            Stage::Append | Stage::Describe | Stage::LogSync => Ok(()),
+            Stage::Append | Stage::Describe | Stage::LogSync | Stage::PreviousLogSync => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
@@ -2670,7 +2678,8 @@ pub mod tests {
             | Stage::SpaceNeeded
             | Stage::Append
             | Stage::Describe
-            | Stage::LogSync => Ok(()),
+            | Stage::LogSync
+            | Stage::PreviousLogSync => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
