@@ -598,7 +598,7 @@ impl Monitor {
     }
 }
 
-/// Returns how many whole days are left until a time in seconds since 1970.
+/// Returns the time now, in seconds since 1970.
 fn now_seconds() -> u64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     now.unwrap_or_default().as_secs()
