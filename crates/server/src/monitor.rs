@@ -107,6 +107,32 @@ struct Serving {
 }
 
 /// Describes for people how clients reach the server.
+/// Writes how many users there are, what those with limits hold, and which names each one can learn exist, although
+/// it may not read them.
+fn describe_users(
+    logins: &Logins,
+    engine: &nova_engine::Engine,
+    line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+) {
+    line("users", &logins.users());
+    // Only those with a limit, so that a file with many users doesn't make this long.
+    for account in logins
+        .accounts()
+        .iter()
+        .filter(|account| account.is_limited())
+    {
+        line(
+            &format!("user_{}", account.name()),
+            &describe_account(account),
+        );
+    }
+    for account in logins.accounts() {
+        if let Some(hidden) = account.view(engine).as_deref().and_then(describe_hidden) {
+            line(&format!("user_{}_hidden", account.name()), &hidden);
+        }
+    }
+}
+
 fn describe_addresses(
     addresses: &ShownAddresses,
     line: &mut impl FnMut(&str, &dyn std::fmt::Display),
@@ -339,25 +365,7 @@ impl Monitor {
             let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
             if let Some(logins) = &serving.logins {
-                line("users", &logins.users());
-                // Only those with a limit, so that a file with many users doesn't make this long.
-                for account in logins
-                    .accounts()
-                    .iter()
-                    .filter(|account| account.is_limited())
-                {
-                    line(
-                        &format!("user_{}", account.name()),
-                        &describe_account(account),
-                    );
-                }
-                // Names that such a user can learn exist, although it may not read them.
-                for account in logins.accounts() {
-                    if let Some(hidden) = account.view(&engine).as_deref().and_then(describe_hidden)
-                    {
-                        line(&format!("user_{}_hidden", account.name()), &hidden);
-                    }
-                }
+                describe_users(logins, &engine, &mut line);
             }
             if let Some(addresses) = self.addresses.get() {
                 describe_addresses(addresses, &mut line);
