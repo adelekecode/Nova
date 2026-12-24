@@ -479,6 +479,42 @@ pub fn label_name(name: &str) -> Cow<'_, str> {
     }
 }
 
+/// Reads names of labels with commas between them, such as `host,"http route"`: each as it is if it is
+/// [plain](is_plain_label_name), and otherwise in quotes, as [`label_name`] writes it. Returns `None` if one is empty
+/// or isn't written correctly.
+#[must_use]
+pub fn parse_label_names(mut text: &str) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    loop {
+        let (name, rest) = if let Some(quoted) = text.strip_prefix('"') {
+            parse_value(quoted).ok()?
+        } else {
+            let end = text.find(',').unwrap_or(text.len());
+            let name = &text[..end];
+            if !is_plain_label_name(name) {
+                return None;
+            }
+            (name.to_owned(), &text[end..])
+        };
+        if name.is_empty() {
+            return None;
+        }
+        names.push(name);
+        match rest.strip_prefix(',') {
+            Some(after) => text = after,
+            None if rest.is_empty() => return Some(names),
+            None => return None,
+        }
+    }
+}
+
+/// Writes names of labels as [`parse_label_names`] reads them.
+#[must_use]
+pub fn write_label_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: Vec<_> = names.into_iter().map(label_name).collect();
+    names.join(",")
+}
+
 /// Writes any text as one word: as it is if it only has characters that a metric name can have, and
 /// otherwise in quotes, like the value of a label.
 #[must_use]
@@ -801,7 +837,7 @@ mod tests {
     use super::{
         InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABELS, MAX_STORED_LABELS,
         MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES,
-        Selector, SeriesKey, escape, label_name,
+        Selector, SeriesKey, escape, label_name, parse_label_names, write_label_names,
     };
     use crate::{InvalidMetricName, MetricName};
 
@@ -944,6 +980,21 @@ mod tests {
         let rollup = format!("cpu:1m:count{{a=\"{}\"}}", "x".repeat(MAX_WRITTEN_SERIES_BYTES));
         assert!(rollup.parse::<SeriesKey>().is_ok());
         assert!(rollup.parse::<Selector>().is_ok());
+    }
+
+    #[test]
+    fn names_of_labels_in_a_list_can_have_any_text() {
+        let names = ["host", "service.name", "http route", "a,b", "say \"hi\"\n", "_x9"];
+        let written = write_label_names(names);
+        assert_eq!(
+            written,
+            r#"host,service.name,"http route","a,b","say \"hi\"\n",_x9"#
+        );
+        assert_eq!(parse_label_names(&written).unwrap(), names);
+        let invalid = ["", "a,", ",a", "a,,b", "\"\"", "\"a\"b", "\"a", "9a", "a b", "a-b"];
+        for invalid in invalid {
+            assert_eq!(parse_label_names(invalid), None, "{invalid}");
+        }
     }
 
     #[test]

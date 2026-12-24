@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 use nova_query::{Cancellation, Limits, Operation, Query, Selection, TimeRange};
 use nova_storage::{DescriptionFile, StoredDescription};
 use nova_types::{
-    LabelFilter, MAX_WRITTEN_SERIES_BYTES, Point, Retention, STORED_LABEL_BYTES, SeriesKey,
+    LabelFilter, MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, Point, Retention, STORED_LABEL_BYTES, SeriesKey,
 };
 use proptest::{collection::vec, option, prelude::*, sample::Index, sample::select};
 use tempfile::tempdir;
@@ -129,15 +129,13 @@ fn invalid_descriptions_are_refused() {
         ..EngineOptions::default()
     };
     let engine = Engine::open_with_options(directory.path(), options).unwrap();
-    let (long_name, long_value) = ("x".repeat(65), "x".repeat(256));
-    let many: Vec<_> = (0..33).map(|index| index.to_string()).collect();
+    // Names and values can have any text, but together at most 12,288 bytes, where each label counts two more.
+    let long_value = "x".repeat(MAX_WRITTEN_SERIES_BYTES - 2);
+    let many: Vec<_> = (0..=MAX_LABELS).map(|index| index.to_string()).collect();
     let many: Vec<_> = many.iter().map(|name| (name.as_str(), "1")).collect();
     for invalid in [
         &[("", "1")][..],
         &[("x", "")],
-        &[("x", "a\nb")],
-        &[("x\0", "1")],
-        &[(&long_name, "1")],
         &[("x", &long_value)],
         &[("x", "1"), ("x", "1")],
         // This would hide the label of the key, or be hidden by it.
@@ -148,7 +146,10 @@ fn invalid_descriptions_are_refused() {
         assert_eq!(refused.unwrap_err().code(), "INVALID_LABELS", "{invalid:?}");
     }
     assert!(!directory.path().join("DESCRIPTIONS").exists());
-    engine.create_series(key("a"), labels(&many[1..])).unwrap();
+    // 256 labels, one of them with any text.
+    let mut most = many[2..].to_vec();
+    most.push(("x\0", "a\nb"));
+    engine.create_series(key("a"), labels(&most)).unwrap();
     let refused = engine.create_series(key("b"), labels(&[]));
     assert!(matches!(refused, Err(EngineError::DescriptionLimit)));
 }

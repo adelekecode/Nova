@@ -454,7 +454,10 @@ fn query_words(query: &QueryCommand) -> Vec<String> {
             match aggregation.group_by.as_deref() {
                 None => {}
                 Some([]) => words.push("COMBINED".to_owned()),
-                Some(names) => words.extend(["BY".to_owned(), names.join(",")]),
+                Some(names) => words.extend([
+                    "BY".to_owned(),
+                    nova_types::write_label_names(names.iter().map(String::as_str)),
+                ]),
             }
         }
     }

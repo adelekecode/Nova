@@ -7,7 +7,7 @@ use std::{
 };
 
 use nova_protocol::{NameList, parse_list};
-use nova_types::{Selector, is_valid_label_name, quote, unquote};
+use nova_types::{Selector, escape, is_valid_label_name, label_name, quote, unquote};
 use rustyline::completion::Pair;
 use tokio::{runtime::Handle, time::timeout};
 
@@ -297,7 +297,8 @@ impl Wanted {
             .filter(|name| name.starts_with(&self.prefix) && self.can_have(name))
             .map(|name| Pair {
                 replacement: self.written(name, after),
-                display: name.clone(),
+                // Control characters would change the terminal.
+                display: escape(name).into_owned(),
             })
             .collect();
         let has_more = list.has_more
@@ -316,28 +317,28 @@ impl Wanted {
         candidates
     }
 
-    /// Whether the name can be written here. Those that `TS.CREATE` gives can have any characters.
+    /// Whether the name can be written here. Those that `TS.CREATE` gives can have any characters. Names of labels can
+    /// too, and are written in quotes then.
     fn can_have(&self, name: &str) -> bool {
         match self.kind {
             Kind::Metric => quote(name) == name,
             Kind::Label | Kind::MissingLabel => {
                 is_valid_label_name(name) && !self.used.iter().any(|used| used == name)
             }
-            // They would change the terminal.
-            Kind::Value => !name.contains(char::is_control),
+            Kind::Value => true,
         }
     }
 
     fn written(&self, name: &str, after: &str) -> String {
         match self.kind {
             Kind::Label if after.is_empty() || after.starts_with(['}', ',']) => {
-                format!("{name}=\"")
+                format!("{}=\"", label_name(name))
             }
-            Kind::Metric | Kind::Label | Kind::MissingLabel => name.to_owned(),
+            Kind::Label | Kind::MissingLabel => label_name(name).into_owned(),
+            Kind::Metric => name.to_owned(),
             Kind::Value => {
                 let quote = if after.starts_with('"') { "" } else { "\"" };
-                let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
-                format!("{escaped}{quote}")
+                format!("{}{quote}", escape(name))
             }
         }
     }

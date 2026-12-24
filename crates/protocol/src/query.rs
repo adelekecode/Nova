@@ -111,9 +111,10 @@ fn parse_operation(words: &[&str], has_units: bool) -> Result<Operation, ParseEr
     let group_by = match rest {
         [] => None,
         [keyword] if keyword.eq_ignore_ascii_case("COMBINED") => Some(Vec::new()),
-        [keyword, labels] if keyword.eq_ignore_ascii_case("BY") => {
-            Some(labels.split(',').map(str::to_owned).collect())
-        }
+        [keyword, labels] if keyword.eq_ignore_ascii_case("BY") => Some(
+            nova_types::parse_label_names(labels)
+                .ok_or(ParseError::InvalidLabels(InvalidSeries::Syntax))?,
+        ),
         _ => return Err(ParseError::InvalidOperation),
     };
     Ok(Operation::Aggregate(Aggregation {
@@ -336,6 +337,13 @@ mod tests {
         let query = parse_query("cpu -1h now avg every 1m30s by host", now).unwrap();
         let same = parse("QUERY cpu 1699996400000 1700000000000 AVG EVERY 90000 BY host").unwrap();
         assert_eq!(same, Command::Query(query));
+        // Names that aren't plain are in quotes, also with spaces in them.
+        let query = parse_query(r#"cpu -1h now max by host,"http route",service.name"#, now);
+        let Operation::Aggregate(aggregation) = query.unwrap().operation else {
+            panic!("not an aggregation");
+        };
+        let names = ["host", "http route", "service.name"].map(str::to_owned);
+        assert_eq!(aggregation.group_by, Some(names.to_vec()));
         // What a command understands means the same here.
         let query = parse_query(" cpu  -5 10 LAST 2 ", now).unwrap();
         assert_eq!(
