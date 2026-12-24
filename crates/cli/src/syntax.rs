@@ -51,7 +51,7 @@ const RANGE: &[&str] = &["<series>", "<start>", "<end>"];
 const QUERY: &[&str] = &["<selector>", "<start>", "<end>", "[<operation>]"];
 const LIVE: &[&str] = &["<selector>", "[<period>]", "[<operation>]"];
 const EXPLAIN: &[&str] = &[
-    "QUERY <selector> <start> <end> [<operation>] | DELETE ... | RETENTION SET <selector> <limit> | RETENTION REMOVE <selector>",
+    "QUERY <selector> <start> <end> [<operation>] | DELETE ... | RETENTION SET <selector> <limit> | RETENTION REMOVE <selector> | MERGE",
 ];
 const EVERY: &[&str] = &["[EVERY <period>]", GROUPING];
 const GROUPING: &str = "[BY <label>,... | COMBINED]";
@@ -108,7 +108,7 @@ pub fn following(words: &[&str]) -> Following {
         "LATENCY" if arguments.is_empty() => Following::arguments(&["[<period>]"]),
         "EXPLAIN" => match arguments.split_first() {
             None => Following {
-                keywords: &["QUERY", "DELETE", "RETENTION"],
+                keywords: &["QUERY", "DELETE", "RETENTION", "MERGE"],
                 arguments: EXPLAIN,
             },
             Some((name, arguments)) => match name.to_ascii_uppercase().as_str() {
@@ -491,8 +491,9 @@ mod tests {
             (
                 "EXPLAIN",
                 "QUERY <selector> <start> <end> [<operation>] | DELETE ... | RETENTION SET <selector> <limit> | \
-                 RETENTION REMOVE <selector>",
+                 RETENTION REMOVE <selector> | MERGE",
             ),
+            ("EXPLAIN MERGE", ""),
             ("EXPLAIN DELETE cpu", "<start> <end> | ALL"),
             (
                 "EXPLAIN RETENTION",
@@ -719,6 +720,7 @@ mod tests {
             "EXPLAIN DELETE MATCHING cpu ALL",
             "EXPLAIN RETENTION SET cpu 1d",
             "EXPLAIN RETENTION REMOVE cpu",
+            "EXPLAIN MERGE",
             "AUDIT",
             "AUDIT 5",
             "QUERY cpu 1 2 AVG EVERY 5 BY host",

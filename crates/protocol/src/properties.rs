@@ -281,6 +281,7 @@ fn result() -> impl Strategy<Value = QueryAnswer> {
 
 fn preview() -> impl Strategy<Value = PreviewCommand> {
     prop_oneof![
+        Just(PreviewCommand::Merge),
         delete_command().prop_map(PreviewCommand::Delete),
         retention_command().prop_filter_map("a list has no effect", |command| match command {
             RetentionCommand::List => None,
@@ -363,7 +364,8 @@ fn words(command: &Command) -> Vec<String> {
             .chain(query_words(query))
             .collect(),
         Command::Preview(preview) => {
-            let rest = words(&preview.clone().command());
+            let command = preview.clone().command();
+            let rest = command.map_or_else(|| vec!["Merge".to_owned()], |command| words(&command));
             std::iter::once("Explain".to_owned()).chain(rest).collect()
         }
         Command::Audit(count) => std::iter::once("AUDIT".to_owned())

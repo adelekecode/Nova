@@ -800,8 +800,8 @@ Two thirds of it create the index. `scripts/restart.py` repeats this.
 
 ### N-36: Preview and record administrative commands
 
-**Done, except for a preview of merging.** [RFC 0027](rfcs/0027-previews-and-record.md) describes it, and
-[COMMANDS.md](COMMANDS.md) how to use `EXPLAIN DELETE`, `EXPLAIN RETENTION`, and `AUDIT`.
+**Done.** [RFC 0027](rfcs/0027-previews-and-record.md) describes it, and
+[COMMANDS.md](COMMANDS.md) how to use `EXPLAIN DELETE`, `EXPLAIN RETENTION`, `EXPLAIN MERGE`, and `AUDIT`.
 
 **Goal:** An operator can see what a command would remove before it does, and who ran it afterwards.
 

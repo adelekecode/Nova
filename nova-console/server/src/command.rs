@@ -10,7 +10,7 @@ use std::{
 };
 
 use axum::http::StatusCode;
-use nova_protocol::{Command, RetentionCommand};
+use nova_protocol::{Command, PreviewCommand, RetentionCommand};
 use nova_types::{
     LabelSet, MetricName, Point, SeriesKey, escape, is_valid_label_name, label_name,
     write_label_names,
@@ -287,8 +287,17 @@ fn read(text: &str) -> ApiResult<(String, Command)> {
 /// The answers to commands that only read, but show what nobody can do here.
 const NO_PREVIEW: &str = "Points can't be deleted here yet, and how long they are kept can't be changed, so there is \
     nothing to preview. EXPLAIN shows what a query costs, as in EXPLAIN QUERY cpu -1h now.";
+const NO_MERGE_PREVIEW: &str = "EXPLAIN MERGE only works on a server of your own. There, it shows which work on its \
+    files still waits.";
 const NO_AUDIT: &str = "AUDIT only works on a server of your own. There, it shows who deleted points or changed \
     rules.";
+
+fn no_preview(command: &PreviewCommand) -> ApiError {
+    ApiError::invalid(match command {
+        PreviewCommand::Merge => NO_MERGE_PREVIEW,
+        _ => NO_PREVIEW,
+    })
+}
 
 /// Says what is wrong with a command, without running it. Those that change something count as wrong.
 pub fn check_reading(text: &str) -> ApiResult<()> {
@@ -302,7 +311,7 @@ pub fn check_reading(text: &str) -> ApiResult<()> {
         | Command::Explain(_)
         | Command::Ping
         | Command::Retention(RetentionCommand::List) => Ok(()),
-        Command::Preview(_) => Err(ApiError::invalid(NO_PREVIEW)),
+        Command::Preview(command) => Err(no_preview(&command)),
         Command::Audit(_) => Err(ApiError::invalid(NO_AUDIT)),
         _ => Err(ApiError::invalid("Only commands that read are allowed.")),
     }
@@ -399,8 +408,8 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
         Command::Backup(_) => {
             return Err(ApiError::invalid("Backups can't be made here."));
         }
-        Command::Preview(_) => {
-            return Err(ApiError::invalid(NO_PREVIEW));
+        Command::Preview(command) => {
+            return Err(no_preview(&command));
         }
         Command::Audit(_) => {
             return Err(ApiError::invalid(NO_AUDIT));
@@ -874,6 +883,7 @@ mod tests {
         for (command, expected) in [
             ("EXPLAIN DELETE cpu ALL", "nothing to preview"),
             ("EXPLAIN RETENTION SET cpu 1d", "nothing to preview"),
+            ("EXPLAIN MERGE", "on a server of your own"),
             ("AUDIT", "on a server of your own"),
         ] {
             let refusal = check_reading(command).unwrap_err();

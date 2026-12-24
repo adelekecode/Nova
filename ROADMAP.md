@@ -251,7 +251,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
   for as long as its own limit says
 - [x] Disk-space watermarks and emergency backpressure
 - [ ] Compaction throttling and observable debt
-- [ ] Administrative dry-run and explain commands
+- [x] Administrative dry-run and explain commands: [seeing what a command would remove](docs/COMMANDS.md#seeing-what-a-command-would-remove)
 
 **Exit criteria**
 

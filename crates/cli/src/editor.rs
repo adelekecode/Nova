@@ -215,7 +215,12 @@ mod tests {
     fn completes_arguments() {
         assert_eq!(
             press_tab("EXPLAIN |"),
-            ["EXPLAIN QUERY |", "EXPLAIN DELETE |", "EXPLAIN RETENTION |"]
+            [
+                "EXPLAIN QUERY |",
+                "EXPLAIN DELETE |",
+                "EXPLAIN RETENTION |",
+                "EXPLAIN MERGE|"
+            ]
         );
         assert_eq!(press_tab("EXPLAIN d|"), ["EXPLAIN DELETE |"]);
         assert_eq!(press_tab("RETENTION s|"), ["RETENTION SET |"]);

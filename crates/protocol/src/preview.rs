@@ -21,14 +21,16 @@ pub enum PreviewCommand {
         /// The conditions of the rule.
         selector: Selector,
     },
+    /// Merging segments, which the server does by itself. There is no command for it.
+    Merge,
 }
 
 #[cfg(test)]
 impl PreviewCommand {
-    /// Returns the command that this shows the effect of.
-    pub(crate) fn command(self) -> crate::Command {
+    /// Returns the command that this shows the effect of, if there is one.
+    pub(crate) fn command(self) -> Option<crate::Command> {
         use crate::Command;
-        match self {
+        Some(match self {
             Self::Delete(command) => Command::Delete(command),
             Self::SetRetention {
                 selector,
@@ -40,7 +42,8 @@ impl PreviewCommand {
             Self::RemoveRetention { selector } => {
                 Command::Retention(RetentionCommand::Remove { selector })
             }
-        }
+            Self::Merge => return None,
+        })
     }
 }
 
@@ -63,6 +66,8 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Result<PreviewCommand, Parse
                 return Ok(PreviewCommand::RemoveRetention { selector });
             }
         },
+        "MERGE" if arguments.trim().is_empty() => return Ok(PreviewCommand::Merge),
+        "MERGE" => return Err(ParseError::WrongArity(forms::EXPLAIN_MERGE)),
         _ => {}
     }
     Err(ParseError::UnknownCommand(Some(forms::EXPLAIN_ANY)))
@@ -70,6 +75,7 @@ pub(crate) fn parse(name: &str, arguments: &str) -> Result<PreviewCommand, Parse
 
 #[cfg(test)]
 mod tests {
+    use super::PreviewCommand;
     use crate::{Command, parse};
 
     #[test]
@@ -83,8 +89,10 @@ mod tests {
             let Command::Preview(preview) = parse(&format!("EXPLAIN {command}")).unwrap() else {
                 panic!("{command}");
             };
-            assert_eq!(parse(command), Ok(preview.command()), "{command}");
+            assert_eq!(parse(command).ok(), preview.command(), "{command}");
         }
+        let merge = Ok(Command::Preview(PreviewCommand::Merge));
+        assert_eq!(parse("explain merge "), merge);
     }
 
     #[test]
@@ -95,6 +103,8 @@ mod tests {
             ("EXPLAIN ROLLUP REMOVE a", "UNKNOWN_COMMAND"),
             ("EXPLAIN WRITE cpu 1 2", "UNKNOWN_COMMAND"),
             ("EXPLAIN EXPLAIN DELETE cpu ALL", "UNKNOWN_COMMAND"),
+            ("MERGE", "UNKNOWN_COMMAND"),
+            ("EXPLAIN MERGE cpu", "WRONG_ARITY"),
             ("EXPLAIN DELETE cpu", "WRONG_ARITY"),
             ("EXPLAIN DELETE cpu 1 x", "INVALID_NUMBER"),
             ("EXPLAIN RETENTION SET cpu 0d", "INVALID_RETENTION"),

@@ -14,6 +14,7 @@ to write and query over HTTP.
 | `QUERY <selector> <start-ms> <end-ms> [<operation>]` | Read or [aggregate](#queries) every series that matches conditions on labels |
 | `EXPLAIN QUERY ...` | Run a query and show what it cost instead of its result |
 | `EXPLAIN DELETE ...`, `EXPLAIN RETENTION SET ...`, `EXPLAIN RETENTION REMOVE ...` | Show [what the command would remove](#seeing-what-a-command-would-remove), and change nothing |
+| `EXPLAIN MERGE` | Show [which merges wait](#seeing-which-merges-wait) |
 | `RETENTION` | Show [how long points are kept](#retention) |
 | `RETENTION SET <selector> <limit>` | Set how long the points of some series are kept |
 | `RETENTION REMOVE <selector>` | Remove such a rule |
@@ -343,6 +344,26 @@ EXPLAIN series=12 points=34000 segments=3 bytes=81920 returning_points=0 rollups
   more is refused, rather than answered in part.
 - **It shows the points of this moment.** Those that arrive before you send the command itself are removed as well. For a
   rule, it doesn't count what expires later.
+
+## Seeing which merges wait
+
+Nova merges files on disk by itself, so there is no command for it. `EXPLAIN MERGE` shows what it would do now if no new
+files came:
+
+```text
+EXPLAIN merges=4 segments=24 points=1200000 bytes=5898240
+```
+
+| Field | Meaning |
+| --- | --- |
+| `merges` | How many merges would run, one after the other. The same as `nova_merges_waiting` |
+| `segments`, `points` | How many files that are there now would be replaced, and the points in them |
+| `bytes` | What the merges would read, the same as `nova_merge_waiting_bytes`. What one writes and a later one reads counts again |
+
+- A merge that is running still counts. Files that can't be merged now, such as damaged ones, don't.
+- A few waiting merges are normal after many writes. If the numbers keep rising, the disk doesn't keep up.
+- When memory is short, Nova may merge other files first, to need less of it.
+- It needs the right `admin`.
 
 ## Who did what
 

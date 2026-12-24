@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_engine::{EngineError, MemoryUse, Names, Preview};
+use nova_engine::{EngineError, MemoryUse, MergePreview, Names, Preview};
 use nova_protocol::{
     DeleteCommand, DeleteTarget, ListCommand, NameList, PreviewCommand, QueryCommand, TopCommand,
     resp::Reply, write_list, write_result, write_top,
@@ -604,6 +604,17 @@ impl QueryRunner {
                 .preview_remove_retention(selector, limits, cancellation)?
                 .ok_or_else(unknown_rule)
                 .map(Ok)?,
+            PreviewCommand::Merge => {
+                let MergePreview {
+                    merges,
+                    segments,
+                    points,
+                    bytes,
+                } = engine.preview_merge();
+                return Ok(format!(
+                    "EXPLAIN merges={merges} segments={segments} points={points} bytes={bytes}"
+                ));
+            }
         }?;
         Ok(format!(
             "EXPLAIN series={series} points={points} segments={segments} bytes={bytes} \

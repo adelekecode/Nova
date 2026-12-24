@@ -22,7 +22,9 @@ pub(crate) mod forms {
     pub const POINT: &str = "<series> <timestamp-ms> <value>";
     pub const EXPLAIN: &str = "EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>]";
     pub const EXPLAIN_ANY: &str = "EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>], EXPLAIN DELETE and \
-         what follows DELETE, EXPLAIN RETENTION SET <selector> <limit>, or EXPLAIN RETENTION REMOVE <selector>";
+         what follows DELETE, EXPLAIN RETENTION SET <selector> <limit>, EXPLAIN RETENTION REMOVE <selector>, or \
+         EXPLAIN MERGE";
+    pub const EXPLAIN_MERGE: &str = "EXPLAIN MERGE";
     pub const RETENTION: &str =
         "RETENTION, RETENTION SET <selector> <limit>, or RETENTION REMOVE <selector>";
     pub const RETENTION_SET: &str = "RETENTION SET <selector> <limit>";
@@ -171,8 +173,8 @@ mod tests {
             (
                 "EXPLAIN RANGE cpu 1 2",
                 "unknown command, expected EXPLAIN QUERY <selector> <start-ms> <end-ms> [<operation>], EXPLAIN DELETE \
-                 and what follows DELETE, EXPLAIN RETENTION SET <selector> <limit>, or EXPLAIN RETENTION REMOVE \
-                 <selector>",
+                 and what follows DELETE, EXPLAIN RETENTION SET <selector> <limit>, EXPLAIN RETENTION REMOVE \
+                 <selector>, or EXPLAIN MERGE",
             ),
             (
                 "GET cpu",

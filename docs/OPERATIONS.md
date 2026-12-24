@@ -258,7 +258,7 @@ nobody can find the password with it.
 | --- | --- |
 | `read` | `RANGE`, `QUERY`, `EXPLAIN QUERY`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
-| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `EXPLAIN` before one of these three, `ROLLUP SET`, `ROLLUP REMOVE`, `AUDIT`, `BACKUP`, and `REPLICA` |
+| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `EXPLAIN` before one of these three, `EXPLAIN MERGE`, `ROLLUP SET`, `ROLLUP REMOVE`, `AUDIT`, `BACKUP`, and `REPLICA` |
 | `replicate` | `REPLICATE`, which only replicas send to their primary |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as

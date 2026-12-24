@@ -61,6 +61,7 @@ Server commands:
   EXPLAIN RETENTION SET <selector> <limit>
   EXPLAIN RETENTION REMOVE <selector>
                        What would expire at once
+  EXPLAIN MERGE        The merges of files on disk that wait
   RETENTION
   RETENTION SET <selector> <limit>
   RETENTION REMOVE <selector>

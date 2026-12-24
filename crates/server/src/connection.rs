@@ -1811,7 +1811,7 @@ mod tests {
         let requests = b"BATCH cpu 1 2 cpu 2 3 mem 1 4\nEXPLAIN DELETE cpu 2 9\n\
             EXPLAIN DELETE MATCHING cpu{!host} ALL\nEXPLAIN DELETE cpu 9 2\n\
             EXPLAIN RETENTION SET cpu 1d\nEXPLAIN RETENTION REMOVE cpu\nRETENTION\nDELETE cpu 2 9\n\
-            EXPLAIN DELETE cpu ALL\nAUDIT\n";
+            EXPLAIN DELETE cpu ALL\nAUDIT\nEXPLAIN MERGE\n";
         let mut answers = Vec::new();
         serve(
             &requests[..],
@@ -1838,6 +1838,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].command, "DELETE cpu 2 9");
         assert_eq!(entries[0].address, Some([192, 0, 2, 7].into()));
+        assert_eq!(answers[10], "EXPLAIN merges=0 segments=0 points=0 bytes=0");
     }
 
     /// People type a password in place of a name, and clients send values that nobody else may see.

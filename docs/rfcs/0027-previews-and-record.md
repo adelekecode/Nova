@@ -85,7 +85,9 @@ because that would stop writes. A rule also keeps removing: what expires tomorro
 
 `nova-server repair` shows what it would do without `--apply` already, and stays as it is.
 
-`EXPLAIN MERGE` comes last, and shows the merges with the same function that decides them.
+`EXPLAIN MERGE` shows the merges with the same function that decides them, and from the same count as
+`nova_merges_waiting`: `EXPLAIN merges=4 segments=24 points=1200000 bytes=5898240`. `segments` and `points` are those on
+disk now that would be written again. `bytes` is what all of the merges read, so some of it counts more than once.
 
 ## The record
 
