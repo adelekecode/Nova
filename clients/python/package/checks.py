@@ -8,7 +8,7 @@ import time
 
 import redis
 
-from nova_timeseries import Backup, NewPoint, NotStored, Nova, Point, Retention, series_name
+from nova_timeseries import Backup, MissingFeature, NewPoint, NotStored, Nova, Point, Retention, series_name
 from nova_timeseries._answers import parse_series
 
 port, protocol = int(sys.argv[1]), int(sys.argv[2])
@@ -29,6 +29,9 @@ def check(name, test):
     try:
         test()
         print(f"ok {name}", flush=True)
+    except MissingFeature as error:
+        # Only accepted from a server that is older than this. See --older-server in check.py.
+        print(f"lacks {name}: {error}", flush=True)
     except Exception as error:
         failed = True
         print(f"FAILED {name}: {type(error).__name__}: {str(error)!r}", flush=True)

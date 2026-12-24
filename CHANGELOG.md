@@ -44,6 +44,9 @@ Nova has not had a release yet.
   where and with which result, and which logins and commands were refused, without passwords or values. Each is a line in
   the log too, and in a file of its own with `audit_file`. [How to use it](docs/OPERATIONS.md#who-did-what),
   [RFC 0027](docs/rfcs/0027-previews-and-record.md)
+- **It is written down what stays the same.** Programs that work with one version of Nova go on working for a promised
+  time, and [the policy](docs/COMPATIBILITY.md) says for how long, what the numbers of versions mean, and how you hear
+  that something goes away. A test compares 109 answers of the protocol, and CI fails if one of them changes.
 - **`HELLO` says what a server can do.** It answers with the version of Nova, the versions of Nova's protocol that the
   server speaks, and the names of its features, such as `backup` and `rollups`, so that a client can ask before it uses
   something. `HELLO 1` also chooses the version, and one that the server doesn't speak is refused with

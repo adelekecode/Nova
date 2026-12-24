@@ -21,6 +21,13 @@ because they are released together. It runs in CI and only needs Python 3.11 or 
 changed or removed since that commit, because [programs rely on them](../docs/COMPATIBILITY.md). Requests can be added. It
 runs in CI and only needs Python 3.9 or newer. That the server gives these answers is a test of `nova-server`.
 
+## Working with the last release
+
+`scripts/last_release.sh DIRECTORY` writes the source of the last release into a new directory and prints its tag, or says
+that there is none yet. `scripts/check_cli.sh NOVA_SERVER NOVA_CLI` checks that a server and a `nova-cli` of different
+versions work together. CI uses both to run the clients of the last release with today's server, and once a week today's
+clients with the last server. `clients/check.py --older-server` accepts what an older server lacks, if our packages say so.
+
 ## Licenses
 
 `python3 scripts/licenses.py` writes `THIRD-PARTY-LICENSES.txt` again, which is part of every release.

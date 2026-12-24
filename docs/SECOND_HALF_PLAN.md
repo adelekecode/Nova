@@ -112,7 +112,7 @@ an RFC and several pull requests.
 | [N-34](#n-34-faster-reads) | Faster reads (**compression-aware scans done**) | 4 | Medium | N-33 |
 | [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
-| [N-37](#n-37-protocol-versions) | Protocol versions | 2 | Medium | N-17, N-27 |
+| [N-37](#n-37-protocol-versions) | Protocol versions (**built**; its jobs in CI wait for the first release) | 2 | Medium | N-17, N-27 |
 | [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises (**built**; the format promises wait for 1.0) | 4 | Medium | N-33, N-37 |
 | [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose | 2 | Large | N-12, N-26, N-38 |
 | [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users | 2 | Medium | N-26, N-38 |
@@ -826,7 +826,8 @@ Two thirds of it create the index. `scripts/restart.py` repeats this.
 
 ### N-37: Protocol versions
 
-**A design is proposed,** as [RFC 0022](rfcs/0022-protocol-versions.md), with two questions for the owner.
+**Built,** as [RFC 0022](rfcs/0022-protocol-versions.md#what-was-built) says. The policy is
+[What stays the same](COMPATIBILITY.md).
 
 **Goal:** Clients can find out what a server supports, and know what won't change. This is about Nova's own text
 protocol first, and RESP second.
@@ -1166,7 +1167,7 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | --- | ---: | --- |
 | The first release | 3 | Everyone who wants to try Nova |
 | A dedicated server, for N-47 | Decided. The owner gets it | Results that don't depend on a shared machine, and whether one writer stays |
-| N-37 protocol versions, N-38 upgrades | The questions of [RFC 0022](rfcs/0022-protocol-versions.md#questions-for-the-owner) and [RFC 0023](rfcs/0023-upgrades.md#questions-for-the-owner) | Parts of them should be in the first release |
+| N-38 upgrades | The questions of [RFC 0023](rfcs/0023-upgrades.md#questions-for-the-owner) | Parts of them should be in the first release |
 | How replication and failover behave, which is built as recommended | 6, and the questions of [RFC 0021](rfcs/0021-replication.md#questions-for-the-owner) and [RFC 0026](rfcs/0026-automatic-failover.md#questions-for-the-owner) | Announcing them as finished |
 
 **Wait for other issues:** N-46 (object storage) and the rest of N-39 wait for N-38.

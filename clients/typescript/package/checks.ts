@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  connect, exists, type Labels, matches, type Measurement, not, NotConnected, NotStored, Nova, oneOf, type Query, ServerError,
+  connect, exists, type Labels, matches, type Measurement, MissingFeature, not, NotConnected, NotStored, Nova, oneOf, type Query, ServerError,
 } from "nova-timeseries";
 // Only to send what the package itself refuses.
 import { labelName, quoted } from "./src/names.ts";
@@ -28,6 +28,8 @@ async function check(name: string, test: () => Promise<unknown>) {
     await test();
     console.log(`ok ${name}`);
   } catch (error) {
+    // Only accepted from a server that is older than this. See --older-server in check.py.
+    if (error instanceof MissingFeature) return console.log(`lacks ${name}: ${error.message}`);
     process.exitCode = 1;
     console.log(`FAILED ${name}: ${JSON.stringify(String(error))}`);
   }

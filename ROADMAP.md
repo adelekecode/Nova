@@ -363,8 +363,9 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 Nova 1.0 is a compatibility and trust milestone, not merely a feature milestone.
 
 - [ ] Stable storage format and published compatibility window
-- [ ] Stable protocol and client compatibility policy
-- [ ] Semantic versioning and deprecation policy
+- [x] Stable protocol and client compatibility policy ([what stays the same](docs/COMPATIBILITY.md))
+- [x] Semantic versioning and deprecation policy
+  ([how long something works that goes away](docs/COMPATIBILITY.md#when-something-goes-away))
 - [ ] At least one production-proven deployment profile
 - [ ] Published performance results and honest comparison methodology
 - [ ] Security review of exposed and persistent-format surfaces

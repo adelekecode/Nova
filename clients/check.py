@@ -117,8 +117,8 @@ def expected_checks(language):
     return (own if own.exists() else HERE / "checks.txt").read_text().splitlines()
 
 
-def run_checks(language, protocol, server):
-    """Runs the checks, and returns what is wrong."""
+def run_checks(language, protocol, server, can_lack=False):
+    """Runs the checks, and returns what is wrong. An older server can lack what some of them need."""
     process = subprocess.Popen(
         [*command(language, LANGUAGES[language]["checks"]), str(server.port), str(protocol)],
         cwd=HERE / language,
@@ -140,6 +140,8 @@ def run_checks(language, protocol, server):
         print(f"  {line}", flush=True)
         if line.startswith("ok "):
             passed.append(line.removeprefix("ok "))
+        elif can_lack and line.startswith("lacks "):
+            passed.append(line.removeprefix("lacks ").split(":")[0])
         elif line.startswith("FAILED "):
             problems.append(line)
     if process.wait() != 0 and not problems:
@@ -177,7 +179,7 @@ def run_guide(language, server):
     return []
 
 
-def check(language, program):
+def check(language, program, can_lack=False):
     file = HERE / language / LANGUAGES[language]["guide"]
     # Before the server starts, which a README without a guide would leave running.
     text = guide(language)[0]
@@ -190,7 +192,7 @@ def check(language, program):
         problems = []
         for protocol in LANGUAGES[language].get("protocols", [2, 3]):
             print(f"{language}, version {protocol} of the protocol", flush=True)
-            problems += run_checks(language, protocol, server)
+            problems += run_checks(language, protocol, server, can_lack)
         print(f"{language}, guide", flush=True)
         server.empty()
         return problems + run_guide(language, server)
@@ -203,13 +205,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("languages", nargs="+", choices=LANGUAGES)
     parser.add_argument("--server", default=str(HERE.parent / "target" / "debug" / "nova-server"))
+    parser.add_argument("--older-server", action="store_true", help="accept that the server lacks features, if our packages say so")
     options = parser.parse_args()
     if not os.access(options.server, os.X_OK):
         sys.exit(f"{options.server} is missing. Build it with `cargo build -p nova-server`.")
 
     problems = []
     for language in options.languages:
-        found = check(language, str(pathlib.Path(options.server).resolve()))
+        found = check(language, str(pathlib.Path(options.server).resolve()), options.older_server)
         problems += [f"{language}: {problem}" for problem in found]
     for problem in problems:
         print(problem, file=sys.stderr)

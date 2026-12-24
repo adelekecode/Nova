@@ -1,6 +1,7 @@
 # RFC 0022: Protocol versions
 
-- Status: proposed. The [questions for the owner](#questions-for-the-owner) are at the end
+- Status: accepted on 24 December 2026, with the owner's [answers](#questions-for-the-owner) at the end. Built: see
+  [What was built](#what-was-built)
 - Roadmap: Milestones 9 and 13 (issue N-37)
 
 ## Problem
@@ -84,8 +85,8 @@ command without deciding this.
 
 ## What may change within a version
 
-This is the part that people rely on. Once the [questions](#questions-for-the-owner) are answered, it also goes into a
-policy about what stays the same.
+This is the part that people rely on. [What stays the same](../COMPATIBILITY.md) is the policy, which can get more than
+this.
 
 | May be added at any time | Needs a new version |
 | --- | --- |
@@ -156,6 +157,25 @@ small, and otherwise every client has to handle servers that can't be asked.
 Nothing changes for clients that don't use it. Redis clients ignore the two additional entries, which are tested with
 the four client libraries in CI.
 
+## What was built
+
+All of the above, with these differences:
+
+- **More features than in the table:** `rollups`, `backup`, `replication`, and `http` exist now, and `timeseries` stands
+  for the commands of Redis, such as `TS.ADD`, which belonged to nothing. A witness of automatic failover only names
+  `replication`. `http` and `replication` say what the server can do, also if its settings turn it off.
+- **Queries by the name of a rollup** will need a feature of their own, because an older server finds no series for them
+  and says nothing.
+- **Who asks when:** `nova-client` sends `HELLO` when it connects. `nova-cli` and the packages for Python and Node.js ask
+  when a server doesn't know a command, since their connections belong to a Redis library or to a person. What they say is
+  the same.
+- **Nothing is refused beforehand.** The clients send a command even if the server doesn't name the feature, and only
+  explain the refusal. So a witness still answers that it is one.
+- **The file** has 109 requests. Of an error, only the code is fixed, and of `INFO` and the like, only which names there are.
+- **The jobs for the last release** use the programs for Python and Node.js, our packages, and `nova-cli`. Those for Go and
+  Java contain nothing of ours that differs from release to release. The jobs do nothing until there is a release.
+- **Translating answers and the warning in the log** are left for the time when there is a version 2.
+
 ## Alternatives
 
 - **Only the version of Nova.** It is in `INFO` already. But clients would need a table of versions, and a build without
@@ -168,6 +188,8 @@ the four client libraries in CI.
 
 ## Questions for the owner
 
+The owner answered both on 24 December 2026, with yes to each recommendation.
+
 **1. How long should an old program keep working after Nova changes its language?**
 
 Say someone wrote a program for a weather station in 2027. In 2029, Nova changes how a command is answered.
@@ -179,7 +201,11 @@ Say someone wrote a program for a weather station in 2027. In 2029, Nova changes
 
 Longer promises are nice for users, but each old language has to be kept and tested.
 
+**Answer:** the version before until 1.0. From then on at least two years, and the whole of 1.x.
+
 **2. Should `HELLO` be in the first release?**
 
 I recommend yes. It's small. Without it, programs could never be sure whether an old server is just old or something is
 wrong.
+
+**Answer:** yes.

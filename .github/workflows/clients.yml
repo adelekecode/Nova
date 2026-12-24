@@ -88,3 +88,49 @@ jobs:
           mvn --batch-mode --no-transfer-progress -f clients/java \
             org.apache.maven.plugins:maven-dependency-plugin:3.11.0:build-classpath
           python clients/check.py java
+
+  # Programs that work with the last release have to work with this server too. docs/COMPATIBILITY.md has the promise.
+  last-release:
+    name: Clients of the last release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          # With all tags.
+          fetch-depth: 0
+      # Until there is a release, all other steps do nothing.
+      - id: last
+        run: scripts/last_release.sh "$RUNNER_TEMP/last" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@1.90.0
+        if: steps.last.outputs.tag != ''
+      - uses: Swatinem/rust-cache@v2.9.3
+        if: steps.last.outputs.tag != ''
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Build today's server and the last nova-cli
+        if: steps.last.outputs.tag != ''
+        run: |
+          cargo build --locked -p nova-server
+          cargo build --locked --manifest-path "$RUNNER_TEMP/last/Cargo.toml" --target-dir "$RUNNER_TEMP/last-target" -p nova-cli
+      - uses: actions/setup-python@v7.1.0
+        if: steps.last.outputs.tag != ''
+        with:
+          python-version: 3.14.11
+      - uses: actions/setup-node@v7.2.0
+        if: steps.last.outputs.tag != ''
+        with:
+          node-version: 24.24.0
+      # Go and Java use nothing of ours, so the job above says as much about them.
+      - name: The last packages and checks for Python and Node.js
+        if: steps.last.outputs.tag != ''
+        run: |
+          server="$PWD/target/debug/nova-server"
+          cd "$RUNNER_TEMP/last"
+          pip install -r clients/python/requirements.txt
+          npm ci --ignore-scripts --prefix clients/typescript
+          npm ci --ignore-scripts --prefix clients/typescript/package
+          python clients/check.py python python/package typescript typescript/package --server "$server"
+      - name: The last nova-cli
+        if: ${{ !cancelled() && steps.last.outputs.tag != '' }}
+        run: scripts/check_cli.sh target/debug/nova-server "$RUNNER_TEMP/last-target/debug/nova-cli"
