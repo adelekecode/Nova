@@ -949,8 +949,8 @@ memory. From that it chooses a level, and uses less at each one:
 | Level | Starts when | What Nova does | What clients see |
 | --- | --- | --- | --- |
 | 0 | | Uses the limits from the start | Nothing |
-| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory | A large answer can wait longer for room, and fail with `MEMORY_LIMIT` |
-| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `SERIES_MEMORY_LIMIT`, and a longer request `REQUEST_TOO_LARGE` |
+| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory, and so do [requests over HTTP](HTTP.md#memory-for-requests) | A large answer or a request over HTTP can wait longer for room, and fail with `MEMORY_LIMIT` |
+| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers and requests over HTTP get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused, except over HTTP | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `SERIES_MEMORY_LIMIT`, and a longer request `REQUEST_TOO_LARGE` |
 | 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once, if writing them fits in `max_memory_bytes`. Every 5 seconds, stops the query that holds the most memory, if it holds more than a quarter of `max_query_memory_bytes`. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
 
 Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when
@@ -1012,9 +1012,10 @@ threads, and memory that was freed but is kept for later. So plan for about twic
 
 **What gets refused first**, as memory gets short, always with a code and the connection kept open:
 
-1. Large answers wait longer for room, and can get `MEMORY_LIMIT` (level 1).
+1. Large answers and requests over HTTP wait longer for room, and can get `MEMORY_LIMIT` (level 1). Over HTTP, it comes
+   with the status 503, after which Prometheus sends the same again.
 2. Queries over many points get `MEMORY_LIMIT`, writes that would create a series get `SERIES_MEMORY_LIMIT`, and
-   requests longer than 64 KiB get `REQUEST_TOO_LARGE` (level 2).
+   requests longer than 64 KiB get `REQUEST_TOO_LARGE`, except over HTTP (level 2).
 3. A query or read that needs more than a quarter of `max_query_memory_bytes`, 8 MiB with 1 GiB or about 200,000
    points of one series, gets `MEMORY_LIMIT`. One that started earlier and holds more than that is stopped with
    `MEMORY_LIMIT`, the largest every 5 seconds (level 3). Only a client that takes none of its answers for 5 seconds

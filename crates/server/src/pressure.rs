@@ -16,7 +16,10 @@ use std::{
 };
 
 use nova_query::Limits;
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::{
+    sync::{Notify, futures::Notified},
+    time::{MissedTickBehavior, interval},
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -40,12 +43,33 @@ pub const CRITICAL: u8 = 3;
 #[derive(Debug, Default)]
 pub struct Pressure {
     level: AtomicU8,
+    /// Wakes requests that wait for memory, which can be more now.
+    changed: Notify,
 }
 
 impl Pressure {
     /// 0 if memory isn't short, up to [`CRITICAL`].
     pub fn level(&self) -> u8 {
         self.level.load(Relaxed)
+    }
+
+    /// Changes the level, and returns the one before.
+    pub fn set_level(&self, level: u8) -> u8 {
+        let before = self.level.swap(level, Relaxed);
+        if level != before {
+            self.changed.notify_waiters();
+        }
+        before
+    }
+
+    /// Waits until the level changes, also if that happens before somebody waits for what this returns.
+    pub fn changed(&self) -> Notified<'_> {
+        self.changed.notified()
+    }
+
+    /// How much of some memory that clients share they can use now: half at level 1, and a quarter from level 2 on.
+    pub fn shared_bytes(&self, bytes: usize) -> usize {
+        bytes >> shared_steps(self.level())
     }
 
     /// What one query may use: half at level 2, and a quarter at level 3. Queries give up memory first.
@@ -273,7 +297,7 @@ pub async fn watch(parts: Parts) {
         let reading = signals.read();
         let now = Instant::now();
         let level = levels.next(&reading, now);
-        let before = parts.monitor.pressure.level.swap(level, Relaxed);
+        let before = parts.monitor.pressure.set_level(level);
         if level != before {
             apply(&parts, level);
             if level > before {
@@ -302,11 +326,16 @@ const fn query_steps(level: u8) -> u8 {
     }
 }
 
+/// How many times the memory is halved that clients share for their answers, and for their requests over HTTP.
+const fn shared_steps(level: u8) -> u8 {
+    if level < 2 { level } else { 2 }
+}
+
 /// Changes the limits for a level. Those of the start are those of level 0. Queries give up memory first, and writes
 /// keep their share: points move to disk as usual.
 fn apply(parts: &Parts, level: u8) {
     parts.engine.refuse_new_series(level >= 2);
-    parts.unsent.set_share(level.min(2));
+    parts.unsent.set_share(shared_steps(level));
     parts.queries.set_concurrency(query_steps(level));
 }
 
@@ -375,16 +404,15 @@ mod tests {
         let pressure = Pressure::default();
         let limits = Limits::default();
         let at = |level| {
-            pressure
-                .level
-                .store(level, std::sync::atomic::Ordering::Relaxed);
+            pressure.set_level(level);
             let memory = pressure.query_limits(limits).max_memory_bytes;
-            (memory >> 20, pressure.max_request_bytes(256 << 10) >> 10)
+            let request = pressure.max_request_bytes(256 << 10);
+            (memory >> 20, request >> 10, pressure.shared_bytes(128))
         };
-        assert_eq!(at(0), (256, 256));
-        assert_eq!(at(1), (256, 256));
-        assert_eq!(at(2), (128, 64));
-        assert_eq!(at(3), (64, 64));
+        assert_eq!(at(0), (256, 256, 128));
+        assert_eq!(at(1), (256, 256, 64));
+        assert_eq!(at(2), (128, 64, 32));
+        assert_eq!(at(3), (64, 64, 32));
     }
 
     fn write(root: &Path, path: &str, text: &str) {

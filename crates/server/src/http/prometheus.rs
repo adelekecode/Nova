@@ -24,7 +24,7 @@ use tokio::task;
 
 use super::{
     Failure, MAX_BYTES_AT_ONCE, Session, TEXT,
-    body::{Answer, RequestBody, split_off, too_large},
+    body::{Answer, RequestBody, too_large},
     refuse_parameters,
     store::{Outcome, Piece, Source, Writer},
 };
@@ -73,10 +73,11 @@ impl Session<'_> {
         // Both at once. Otherwise, many clients could have half of what they need, and wait for each other.
         let memory = &self.http.memory.bodies;
         let in_use = &self.services.monitor.metrics.http_body_bytes;
+        let pressure = &self.services.monitor.pressure;
         let mut for_both = memory
-            .reserve(compressed_size + expanded_size, wait)
+            .reserve(compressed_size + expanded_size, wait, pressure)
             .await?;
-        let for_compressed = split_off(&mut for_both, expanded_size);
+        let for_compressed = for_both.split_off(expanded_size);
         let _counted = in_use.enter_many(expanded_size as u64);
         let counted_compressed = in_use.enter_many(compressed_size as u64);
         let too_long = || {
@@ -372,7 +373,7 @@ fn piece(start: Place<'_>, records: Vec<(SeriesKey, Point)>) -> Piece<Part<'_>> 
 
 #[cfg(test)]
 #[path = "../../../prometheus/tests/reading/write.rs"]
-mod write;
+pub mod write;
 
 #[cfg(test)]
 mod tests {

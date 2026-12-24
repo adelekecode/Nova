@@ -198,6 +198,11 @@ several times as much memory as their text.
 If there is no room, the request waits for up to `query_timeout_ms`. Then it gets the status 503 with the code
 `MEMORY_LIMIT`, and nothing of it was stored.
 
+While [memory is short on the machine](OPERATIONS.md#when-memory-gets-short), bodies and points have less: half at level 1,
+and a quarter from level 2 on. More requests wait then, but none is refused for its size. One that needs more than there
+is waits until it is the only one. Requests that have their place already keep it, and so do the series that recent
+requests named.
+
 If a program closes its side of the connection before it has the answer, as `nc -N` does, Nova takes that for leaving
 and stops the query.
 

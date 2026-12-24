@@ -241,6 +241,9 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Requests over HTTP take less memory while memory is short on the machine**: half at level 1, and a quarter from level 2
+  on, as answers do. More of them wait for room then, and get the status 503 with `MEMORY_LIMIT` after
+  `query_timeout_ms`, so Prometheus sends them again. [Memory for requests](docs/HTTP.md#memory-for-requests)
 - **With `failover = "on"`, an old primary follows the new one by itself.** Once the voters name the new primary, it
   does what `REPLICA OF` does: with nothing of its own, it goes on where it was; otherwise it writes its own changes to
   a file in `replaced/` and gets a full copy, which is usual after a crash or a cut network, and needs room for a second

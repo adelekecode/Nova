@@ -85,7 +85,7 @@ pub struct Http {
 
 impl Http {
     /// Bodies take up to a third of `waiting_bytes` together, series that recent requests named a sixteenth, and
-    /// points of requests the rest.
+    /// points of requests the rest. While memory is short on the machine, bodies and points can take less.
     pub fn new(max_body_bytes: usize, allow_any_host: bool, waiting_bytes: usize) -> Self {
         let known = waiting_bytes / 16;
         Self {
@@ -817,8 +817,10 @@ impl<'a> Session<'a> {
         }
         let wait = self.limits.query.timeout;
         let memory = &self.http.memory.bodies;
+        let pressure = &self.services.monitor.pressure;
         let reserved = &self.services.monitor.metrics.http_body_bytes;
-        let mut received = body.read(max_bytes, memory, wait, reserved).await?;
+        let received = body.read(max_bytes, memory, wait, pressure, reserved);
+        let mut received = received.await?;
         let text = String::from_utf8(std::mem::take(&mut received.bytes))
             .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
         Ok((text, received))
@@ -843,7 +845,9 @@ impl<'a> Session<'a> {
         };
         let bytes = memory_for(&text, is_json);
         let memory = &self.http.memory.points;
-        let memory = memory.reserve(bytes, self.limits.query.timeout).await?;
+        let pressure = &self.services.monitor.pressure;
+        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure);
+        let memory = memory.await?;
         let metrics = &self.services.monitor.metrics;
         let _counted = metrics.http_body_bytes.enter_many(bytes as u64);
         // This goes on if the client leaves, and then still needs the memory.
@@ -950,7 +954,12 @@ mod tests {
         time::{Instant, sleep, timeout},
     };
 
-    use super::{Reader, STATUSES, body::MAX_BODIES_BYTES, status};
+    use super::{
+        Reader, STATUSES,
+        body::MAX_BODIES_BYTES,
+        prometheus::write::{Message, series},
+        status,
+    };
     use crate::{
         Access, Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, Users, serve,
     };
@@ -994,6 +1003,11 @@ mod tests {
 
     impl Server {
         async fn start() -> Self {
+            Self::start_with(ServerLimits::default()).await
+        }
+
+        /// All bodies together can take 8 MiB.
+        async fn start_with(limits: ServerLimits) -> Self {
             let directory = tempdir().unwrap();
             let engine = Arc::new(Engine::open(directory.path()).unwrap());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1006,7 +1020,7 @@ mod tests {
             };
             let limits = ServerLimits {
                 max_waiting_bytes: 3 * MAX_BODIES_BYTES,
-                ..ServerLimits::default()
+                ..limits
             };
             let monitor = Arc::new(Monitor::default());
             let addresses = Addresses {
@@ -1142,5 +1156,89 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         }
         assert_eq!(reserved.get(), 0);
+    }
+
+    /// A request of Prometheus with one sample for each of 2,000 series, as it sends them by default.
+    fn full_request(sender: usize) -> Vec<u8> {
+        let (sender, text) = (sender.to_string(), "x".repeat(250));
+        let names: Vec<_> = (0..2_000).map(|number| number.to_string()).collect();
+        let all = names.iter().map(|name| {
+            let labels = [("n", name.as_str()), ("sender", &sender), ("text", &text)];
+            series("full", &labels, vec![(1, 1.0)])
+        });
+        let message = Message(all.collect()).encode();
+        // The size, seven bits at a time, and then pieces that aren't compressed.
+        let mut body = Vec::new();
+        let mut size = message.len();
+        while size >= 0x80 {
+            body.push(size.to_le_bytes()[0] | 0x80);
+            size >>= 7;
+        }
+        body.push(size.to_le_bytes()[0]);
+        for piece in message.chunks(1 << 16) {
+            body.push(61 << 2);
+            body.extend(u16::try_from(piece.len() - 1).unwrap().to_le_bytes());
+            body.extend_from_slice(piece);
+        }
+        let head = format!(
+            "POST /prometheus/api/v1/write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        [head.as_bytes(), &body].concat()
+    }
+
+    /// Prometheus would lose data for good if they were refused as too large.
+    #[tokio::test]
+    async fn full_requests_wait_while_memory_is_short() {
+        const SENDERS: usize = 8;
+        let server = Server::start().await;
+        server.monitor.pressure.set_level(2);
+        let started = Instant::now();
+        let mut streams = Vec::new();
+        for sender in 0..SENDERS {
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            let request = full_request(sender);
+            assert!(request.len() > 512 * 1024, "{}", request.len());
+            streams.push(tokio::spawn(async move {
+                stream.write_all(&request).await.unwrap();
+                rest(&mut stream, started).await.0
+            }));
+        }
+        let reserved = &server.monitor.metrics.http_body_bytes;
+        let mut most = 0;
+        while !streams.iter().all(tokio::task::JoinHandle::is_finished) {
+            most = most.max(reserved.get());
+            sleep(Duration::from_millis(1)).await;
+        }
+        for stream in streams {
+            let answer = stream.await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 204 "), "{answer}");
+        }
+        assert_eq!(server.engine.series_count(), SENDERS * 2_000);
+        // A quarter of all.
+        assert!((1..=2 * 1024 * 1024).contains(&most), "{most}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_too_long_can_come_again() {
+        let mut limits = ServerLimits::default();
+        limits.query.timeout = Duration::from_millis(300);
+        let server = Server::start_with(limits).await;
+        server.monitor.pressure.set_level(2);
+        // More than there is now, so nothing else has room until this is too slow.
+        let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
+        let mut slow = TcpStream::connect(server.address).await.unwrap();
+        slow.write_all(head.as_bytes()).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let (answer, time) = server.write("a", 1).await;
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(answer.contains("retry-after: 1\r\n"), "{answer}");
+        assert!(answer.contains("\"code\":\"MEMORY_LIMIT\""), "{answer}");
+        assert!((290..800).contains(&time.as_millis()), "{time:?}");
+        let (answer, _) = rest(&mut slow, Instant::now()).await;
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+        let (answer, _) = server.write("a", 1).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
     }
 }
