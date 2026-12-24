@@ -8,6 +8,10 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`/status` says when `replica_of` names another server than the stored role.** After a takeover or `REPLICA
+  PROMOTE`, the settings of the new primary still name the old one, which is right: `replica_of` counts only for an empty
+  data directory. `replica_of_setting` says what the server does instead, and that `REPLICA OF` would make it follow the
+  named server. It is information, not a problem.
 - **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
   whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
   rules into another series. They are counted from the times alone, without reading points.

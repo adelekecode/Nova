@@ -47,7 +47,9 @@ voters = ["127.0.0.1:7422", "127.0.0.1:7432", "127.0.0.1:7442"]
 
 - `replication = true` makes db-1 the first primary.
 - `replica_of` makes db-2 a replica of it. It counts only for an empty data directory: after the first start, each
-  server keeps the role that it has, which changes with every takeover.
+  server keeps the role that it has, which changes with every takeover. `/status` shows `replica_of_setting` then, which
+  says what the server does instead and how `REPLICA OF` would make it follow the named server. That's information, not
+  a problem.
 - `replica_name` is how a primary lists its replica. Both servers have one, since both can be either.
 - The witness has no data, but needs a data directory of its own, for its votes.
 

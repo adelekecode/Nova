@@ -5626,6 +5626,26 @@ async fn a_former_primary_of_other_data_never_mixes_it_with_another_primary() {
     assert_eq!(other.hub.as_ref().unwrap().role(), Role::Primary);
     let shown = ask(other.address, &["REPLICA"]).await;
     assert!(shown[0].starts_with("REPLICA role=primary "), "{shown:?}");
+    // The status says so, as information, with the command that would make it follow.
+    let report = other.hub.as_ref().unwrap().report();
+    let differs = report
+        .replica_of
+        .clone()
+        .expect("the status says that replica_of differs");
+    let named = primary.address.to_string();
+    assert!(
+        differs.contains(&format!(
+            "replica_of names {named}, but this server is a primary"
+        )) && differs.ends_with(&format!("REPLICA OF {named} makes it follow that server")),
+        "{differs}"
+    );
+    assert!(
+        report
+            .describe()
+            .iter()
+            .any(|(name, _)| name == "replica_of_setting")
+    );
+    assert_eq!(primary.hub.as_ref().unwrap().report().replica_of, None);
     assert_eq!(all_points(&other), expected_points(&[100..=105]));
     assert_eq!(all_points(&primary), expected_points(&[1..=7]));
     other.stop().await;

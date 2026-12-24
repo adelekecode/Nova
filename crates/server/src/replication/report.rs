@@ -54,6 +54,8 @@ pub struct Report {
     /// data again: how many, and their bytes.
     pub set_aside: (u64, u64),
     pub restored: (u64, u64),
+    /// How the primary that the settings name differs from what this server does, which is no problem.
+    pub replica_of: Option<String>,
 }
 
 /// A replica, as its primary sees it.
@@ -266,7 +268,29 @@ impl Hub {
             rejoin_failing: self.rejoin_failing(),
             set_aside,
             restored,
+            replica_of: self.replica_of_differs(role),
         }
+    }
+
+    /// Says how `replica_of` in the settings differs from what this server does, as it does after every takeover. It
+    /// counts only for an empty data directory, so the stored role counts, and this is no problem.
+    fn replica_of_differs(&self, role: Role) -> Option<String> {
+        let named = self.replica_of.as_deref()?;
+        let does = match role {
+            Role::Primary => "this server is a primary".to_owned(),
+            Role::Replica => {
+                let following = self.primary_address();
+                if following == named {
+                    return None;
+                }
+                format!("this replica follows {following}")
+            }
+            _ => return None,
+        };
+        Some(format!(
+            "replica_of names {named}, but {does}, as REPLICATION says: that counts after the first start. REPLICA OF \
+             {named} makes it follow that server"
+        ))
     }
 
     /// Counts the files in `replaced`, and their bytes: those with changes that only this server had, and those whose
@@ -371,6 +395,9 @@ impl Report {
     pub fn describe(&self) -> Vec<(String, String)> {
         let mut lines = vec![("replication_role".to_owned(), self.role.name().to_owned())];
         let mut line = |name: &str, value: String| lines.push((name.to_owned(), value));
+        if let Some(differs) = &self.replica_of {
+            line("replica_of_setting", differs.clone());
+        }
         if let Some(position) = self.position {
             line("replication_position", position.to_string());
         }
