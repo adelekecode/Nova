@@ -42,11 +42,11 @@ server, and count as open.
 | 7 Queries | 13 | 11 | 2 | | 2 | |
 | 8 Retention and compaction | 10 | 8 | 2 | | 2 | |
 | 9 Protocols and integrations | 11 | 9 | 2 | | 2 | |
-| 10 Production operations | 12 | 3 | 9 | | 6 | 3 |
+| 10 Production operations | 12 | 5 | 7 | | 4 | 3 |
 | 11 Replication | 10 | 8 | 2 | | 2 | |
 | 12 Clustering and tiering | 10 | 1 | 9 | | 2 | 7 |
 | 13 Nova 1.0 | 9 | 0 | 9 | | 6 | 3 |
-| **Total** | **163** | **122** | **41** | **1** | **27** | **14** |
+| **Total** | **163** | **124** | **39** | **1** | **25** | **14** |
 
 ### What exists of the open items
 
@@ -113,7 +113,7 @@ an RFC and several pull requests.
 | [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
 | [N-37](#n-37-protocol-versions) | Protocol versions | 2 | Medium | N-17, N-27 |
-| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises | 4 | Medium | N-33, N-37 |
+| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises (**built**; the format promises wait for 1.0) | 4 | Medium | N-33, N-37 |
 | [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose | 2 | Large | N-12, N-26, N-38 |
 | [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users | 2 | Medium | N-26, N-38 |
 | [N-41](#n-41-the-replication-stream) | The replication stream (**done**, no second version to test) | 2 | Large | N-19, N-26 |
@@ -855,7 +855,9 @@ isn't what limits writes. Only a measurement that shows otherwise should change 
 
 ### N-38: Upgrades and format promises
 
-**A design is proposed,** as [RFC 0023](rfcs/0023-upgrades.md), with three questions for the owner.
+**Built,** as [RFC 0023](rfcs/0023-upgrades.md) says, which the owner accepted on 24 December 2026: the note `NEEDS`,
+`nova-server migrate`, the test databases, and [the guide](guides/upgrades.md). The two items of Milestone 13 take
+effect with 1.0, and going back can be tested once there are two releases.
 
 **Goal:** Users know that a new version opens their data, and how to go back.
 

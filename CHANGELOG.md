@@ -8,6 +8,16 @@ Nova has not had a release yet.
 
 ### Added
 
+- **Upgrades have rules, a guide, and a command.** [RFC 0023](docs/rfcs/0023-upgrades.md) is accepted: every version
+  opens the files of every release before it, and before 1.0, going back after an upgrade means restoring the backup
+  from before it. A data directory can have a file `NEEDS` with the lowest version that reads it. A version that is
+  older refuses to open it, or to restore a backup with such a note, with `NEEDS_NEWER_VERSION`, and changes nothing. A
+  missing or damaged note never stops a start, and the builds of today write none. `nova-server migrate` shows what it
+  would do to bring every file to the newest format, and does it with `--apply`: it moves the points of the logs to
+  segments and writes older segments again, one at a time, with the same points. It stops before the limit of free disk
+  space, can be interrupted and run again, and changes nothing if a file is damaged. Nobody has to run it.
+  `tests/databases` holds databases made by earlier versions, which a test opens and compares, and
+  [a guide](docs/guides/upgrades.md) says how to upgrade and go back.
 - **`/status` and `/metrics` show how much merging waits.** `nova_merges_waiting` is the number of merges that would run
   one after the other if no new segments came, and `nova_merge_waiting_bytes` what they would read. Numbers that keep
   rising mean that merging doesn't keep up with the writes.

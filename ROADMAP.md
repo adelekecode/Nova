@@ -293,8 +293,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
   [users with rights](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption)
 - [x] Audit logging for administrative actions: [who did what](docs/OPERATIONS.md#who-did-what)
 - [ ] Per-tenant quotas and resource isolation where multi-tenancy is enabled
-- [ ] Upgrade, downgrade, and rollback procedures
-- [ ] Storage migration tooling
+- [x] Upgrade, downgrade, and rollback procedures ([the guide](docs/guides/upgrades.md))
+- [x] Storage migration tooling ([`nova-server migrate`](docs/guides/upgrades.md#bring-all-files-to-the-newest-format-optional))
 - [ ] Kubernetes manifests, Helm chart, and operator. There are [manifests and a small Helm
   chart](deploy/kubernetes/README.md) that nobody has tried on a cluster yet, and no operator
 - [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has

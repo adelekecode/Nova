@@ -20,7 +20,9 @@ version before yours can always read what yours wrote. Before 1.0, formats still
 back.
 
 Because every version reads the files of all earlier releases, you can go from any release straight to a later one. You
-don't have to install each version in between, but read what the changelog says about each of them.
+don't have to install each version in between, but read what the changelog says about each of them. Servers that
+replicate are different: a replica follows a primary of the same or the previous minor version only, so while you
+upgrade them, they may be at most one minor version apart. See [Upgrade servers with replicas](#3-upgrade-servers-with-replicas).
 
 ## 1. Before you upgrade
 
