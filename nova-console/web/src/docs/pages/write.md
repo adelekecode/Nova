@@ -38,12 +38,14 @@ A request can have up to {{limits.points_per_request}} points and {{limits.reque
 
 | Field | What it is |
 | --- | --- |
-| `metric` | **Required.** What is measured: up to 255 letters, digits, and `_` `-` `.` `:` |
+| `metric` | **Required.** What is measured, in letters, digits, and `_` `-` `.` `:` |
 | `value` | **Required.** A number, not text: `21.5`, not `"21.5"` |
 | `labels` | Names with text, such as `{"room": "kitchen"}`. Without any, the metric alone is the name of the series |
 | `time` | When it was measured. Without it, the time at which the request arrives |
 
-The name of a label has letters, digits, and `_`, and doesn't start with a digit. It can have up to 64 characters. Its value can be any text of up to 255 bytes, but not an empty one. A series can have 32 labels. `__name__` is reserved, so no label can be called that.
+The name of a label and its value can be any text, but not an empty one. A name with only letters, digits, `_`, and `.` that doesn't start with a digit is the easiest to use, because any other needs quotes in a query. `__name__` is reserved, so no label can be called that.
+
+The metric and all labels of a series can have 12,288 bytes together, where each label counts two more. That is about 12,000 letters of English. A series can have 256 labels.
 
 Any other field is refused, so a spelling mistake such as `"lables"` can't go unnoticed.
 
