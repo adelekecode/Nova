@@ -579,7 +579,7 @@ def ask_as_grafana(port, login, until):
     waves = call("query_range", [("query", "test_wave"), ("step", 1), *span], post=True)["result"]
     if not waves or not waves[0]["values"]:
         problems.append("Grafana would show no values of test_wave")
-    rate = 'histogram_quantile(0.9, sum by (le) (rate(test_seconds_bucket[1m])))'
+    rate = 'sum by (le) (rate(test_seconds_bucket[1m]))'
     call("query_range", [("query", rate), ("step", 15), *span], post=True)
     names.discard("")
     if not names <= set(ALLOWED) or not set(ALLOWED) & names:
