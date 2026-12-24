@@ -537,8 +537,13 @@ impl Shared {
         let _same_rules = self.rules.hold();
         let files = self.settled_files()?;
         let store = &files.store;
-        // They keep their place in the database, but the backup can only have what can be read.
-        for unusable in store.unusable() {
+        // They keep their place in the database, but the backup can only have what can be read. One whose file was
+        // deleted to make room has only points that expired.
+        for unusable in store
+            .unusable()
+            .iter()
+            .filter(|segment| !segment.is_released)
+        {
             warn!(
                 path = %unusable.path.display(),
                 error = %unusable.error,

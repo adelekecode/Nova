@@ -204,7 +204,13 @@ impl Hub {
             PrimaryReport {
                 address,
                 connected: following.connected,
-                failure: following.failure.clone(),
+                // Until the replica follows again, the refusal says best what goes on.
+                failure: following
+                    .refused
+                    .as_ref()
+                    .filter(|_| !following.connected || following.failure.is_some())
+                    .map(|refused| refused.describe(super::refused::now_ms()))
+                    .or_else(|| following.failure.clone()),
                 position: heard,
                 behind_changes: heard.map(|heard| heard.get().saturating_sub(own.get())),
                 behind_ms,

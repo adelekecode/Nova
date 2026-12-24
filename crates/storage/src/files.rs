@@ -60,11 +60,19 @@ impl UnpublishedFile {
     /// Makes the file durable under its final name, replacing any file already there.
     ///
     /// If this fails after the rename, the complete file is in place but might not survive a crash.
-    pub fn publish(mut self) -> Result<(), StorageError> {
+    pub fn publish(self) -> Result<(), StorageError> {
+        self.publish_noting(&mut false)
+    }
+
+    /// Does the same, and sets `may_be_in_place` once the new file can be under its final name, which is from the
+    /// moment the rename is tried. Nothing changes it before, also if this fails.
+    pub fn publish_noting(mut self, may_be_in_place: &mut bool) -> Result<(), StorageError> {
         self.output
             .flush()
             .and_then(|()| sync::file(self.output.get_ref()))
-            .and_then(|()| fs::rename(&self.temporary, &self.path))
+            .map_err(|error| StorageError::io(&self.temporary, error))?;
+        *may_be_in_place = true;
+        fs::rename(&self.temporary, &self.path)
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         self.renamed = true;
         sync_parent(&self.path)

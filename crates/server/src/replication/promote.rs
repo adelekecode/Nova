@@ -15,7 +15,7 @@ use nova_replication::{Position, Role, Term, TermId, Terms};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{Hub, Report, fit::Fit, save};
+use super::{CopyingFrom, Hub, Report, fit::Fit, save};
 use crate::commands::Refusal;
 
 /// How long a replica waits for the last changes of its primary before it gives up a planned promotion.
@@ -69,7 +69,21 @@ pub struct Promotion {
     /// The term that the voters of automatic failover chose, with its ID, when they elected this replica. Such a
     /// promotion is forced: the old primary is gone, as far as a majority knows.
     pub elected: Option<(u64, TermId)>,
+    /// A person promotes this replica with its old data, which a copy from the primary that is being received doesn't
+    /// replace: see [`OldData`].
+    pub old_data: bool,
     answer: Answer,
+}
+
+/// Held while a person promotes a replica: a copy from the primary that completes meanwhile isn't put in place, so that
+/// the replica goes on with the data that it has. Once it is the primary, the copy is dropped; otherwise it goes on.
+pub struct OldData(Arc<Hub>);
+
+impl Drop for OldData {
+    fn drop(&mut self) {
+        *self.0.lock_gate() = false;
+        self.0.copy_gate_opened.notify_all();
+    }
 }
 
 /// Where the answer to a promotion goes. If the task that has it ends without answering, the client hears why.
@@ -113,15 +127,15 @@ impl Hub {
             ReplicaCommand::Show => Ok(Reply::Bulk(show(&self.report()))),
             ReplicaCommand::Promote { force } => {
                 let warning = self.promotion_warning();
-                let message = self.promote(force).await?;
+                let (message, lacking) = self.promote(force, None).await?;
                 info!(message, "promoted");
-                Ok(promoted(warning))
+                Ok(promoted(lacking, warning))
             }
             ReplicaCommand::PromoteAlone => {
                 let warning = self.promotion_warning();
-                let message = self.promote_alone().await?;
+                let (message, lacking) = self.promote_alone().await?;
                 warn!(message, "promoted without the voters");
-                Ok(promoted(warning))
+                Ok(promoted(lacking, warning))
             }
             ReplicaCommand::Of(address) => {
                 let (message, set_aside) = self.follow_other(&address).await?;
@@ -133,14 +147,16 @@ impl Hub {
 
     /// Becomes the primary without the voters, and turns failover off on this server for good. A primary that can't
     /// reach a majority only turns failover off, so that it accepts writes again.
-    async fn promote_alone(self: &Arc<Self>) -> Result<String, Refusal> {
+    async fn promote_alone(self: &Arc<Self>) -> Result<(String, Option<String>), Refusal> {
+        let mut held = None;
         match self.role() {
             Role::Primary => {
                 return if self.turn_failover_off().await? {
-                    Ok(
+                    Ok((
                         "failover is off on this server, so it accepts writes without the voters"
                             .to_owned(),
-                    )
+                        None,
+                    ))
                 } else {
                     Err(Refusal::new(
                         "NOT_REPLICA",
@@ -148,10 +164,9 @@ impl Hub {
                     ))
                 };
             }
-            Role::Replica if self.lacks_data() => {
-                return Err(copy_incomplete());
-            }
-            Role::Replica | Role::HandingOver | Role::Replaced => {}
+            // Before failover is turned off, so that a copy that completes meanwhile doesn't leave it off for nothing.
+            Role::Replica => held = Some(self.hold_old_data()?),
+            Role::HandingOver | Role::Replaced => {}
             Role::Off => {
                 return Err(Refusal::new(
                     "NOT_REPLICA",
@@ -172,10 +187,17 @@ impl Hub {
             );
         }
         // Failover is off now, so this is a forced promotion of RFC 0021.
-        self.promote(true).await
+        self.promote(true, held).await
     }
 
-    async fn promote(self: &Arc<Self>, force: bool) -> Result<String, Refusal> {
+    /// Promotes this server for a person, and returns what the log says and what the answer adds to `OK`: for a replica
+    /// that goes on with its old data, what it lacks. A forced promotion of a replica holds its old data until it is
+    /// over, also while a copy is being received.
+    async fn promote(
+        self: &Arc<Self>,
+        force: bool,
+        held: Option<OldData>,
+    ) -> Result<(String, Option<String>), Refusal> {
         let through_voters = self.failover_promotes();
         match self.role() {
             Role::HandingOver | Role::Replaced if through_voters => {
@@ -186,7 +208,9 @@ impl Hub {
                 ));
             }
             Role::Replica => {}
-            Role::HandingOver | Role::Replaced if force => return self.promote_now(None).await,
+            Role::HandingOver | Role::Replaced if force => {
+                return self.promote_now(None).await.map(|message| (message, None));
+            }
             role @ (Role::HandingOver | Role::Replaced) => {
                 return Err(Refusal::new(
                     "NOT_REPLICA",
@@ -211,9 +235,13 @@ impl Hub {
                 ));
             }
         }
-        if self.lacks_data() {
-            return Err(copy_incomplete());
-        }
+        let held = match held {
+            Some(held) => Some(held),
+            None if force => Some(self.hold_old_data()?),
+            None if self.lacks_data() => return Err(self.copy_incomplete_without_force()),
+            None => None,
+        };
+        let old_data = held.is_some();
         if through_voters && !force {
             // The primary would hand over, and then nobody would take over.
             let reason = match self.fit() {
@@ -238,17 +266,32 @@ impl Hub {
         if through_voters && force {
             // The primary is gone, or the person decided not to wait for it: the voters still choose.
             let (term, id) = self.stand(true).await?;
-            let elected = self.elect(term, id).await;
+            let lacking = self.lacking();
+            let elected = self.elect_with(term, id, old_data).await;
             if elected.is_err() {
                 // The voters needn't wait for a lease that this server can't use.
                 self.release_lease();
             }
-            return elected;
+            return elected.map(|message| (message, lacking));
         }
+        let lacking = if old_data { self.lacking() } else { None };
+        let promoted = self.hand_to_follower(force, old_data).await;
+        drop(held);
+        promoted.map(|message| (message, lacking))
+    }
+
+    /// Hands a promotion to the task that follows the primary, which carries it out between two of its messages, and
+    /// waits for the answer. Without that task, a forced promotion happens at once.
+    async fn hand_to_follower(
+        self: &Arc<Self>,
+        force: bool,
+        old_data: bool,
+    ) -> Result<String, Refusal> {
         let (sender, receiver) = oneshot::channel();
         let promotion = Promotion {
             force,
             elected: None,
+            old_data,
             answer: Answer(Some(sender)),
         };
         if let Err(error) = self.promotions.try_send(promotion) {
@@ -271,12 +314,113 @@ impl Hub {
             .unwrap_or_else(|_| Err(Refusal::new("PROMOTE_FAILED", "the server is stopping")))
     }
 
+    /// Holds the old data of this replica for a person's forced promotion: a copy from the primary that completes
+    /// meanwhile isn't put in place.
+    ///
+    /// # Errors
+    ///
+    /// `COPY_INCOMPLETE` if it has no data of the stream yet, or a copy is complete and goes in place now, and
+    /// `PROMOTE_FAILED` if another promotion holds it.
+    pub(super) fn hold_old_data(self: &Arc<Self>) -> Result<OldData, Refusal> {
+        if self.lock_state().stream.is_none() {
+            return Err(copy_incomplete());
+        }
+        let mut closed = self.lock_gate();
+        if self.has_copy() || self.directory().join(super::copy::INCOMING_NAME).exists() {
+            return Err(Refusal::new(
+                "COPY_INCOMPLETE",
+                "the copy from the primary is complete and goes in place of this replica's data now, so it can't be \
+                 promoted with its old data. It can be once the copy is in place",
+            ));
+        }
+        if *closed {
+            return Err(Refusal::new(
+                "PROMOTE_FAILED",
+                "a promotion is under way already",
+            ));
+        }
+        *closed = true;
+        Ok(OldData(Arc::clone(self)))
+    }
+
+    /// Says what this replica lacks if it goes on with its old data, while it gets a copy from its primary or set its
+    /// own changes aside for one. `None` if it does neither.
+    fn lacking(&self) -> Option<String> {
+        let copying_from = self.lock_copying_from().clone();
+        if copying_from.is_none() && !self.wants_copy.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let (own_terms, address) = {
+            let state = self.lock_state();
+            (state.terms.clone(), state.address.clone())
+        };
+        let own = Position::new(self.engine.durable_position().ok()?.unwrap_or(0));
+        let mut text = format!(
+            "this server goes on with its own data, up to position {own} of term {}.",
+            own_terms.last().number
+        );
+        let Some(CopyingFrom {
+            address,
+            terms,
+            copy,
+        }) = copying_from
+        else {
+            write!(
+                text,
+                " It lacks what {address} confirmed after this server's last change, or after their histories split, \
+                 and can't say how much, since no copy from it has begun since this server started"
+            )
+            .ok()?;
+            return Some(text);
+        };
+        // Where this server's history leaves the other's: at its own last change if the other has that, as for a
+        // replica that is only behind.
+        let last = own_terms.last();
+        let end = copy.map_or(Position::new(u64::MAX), |(to, _)| to);
+        let from = if terms.contains(last.number, last.id, own, end) {
+            own
+        } else {
+            own_terms.shared_with(&terms).min(own)
+        };
+        write!(
+            text,
+            " It lacks what {address} confirmed after position {from}, in term {}",
+            terms.last().number
+        )
+        .ok()?;
+        if let Some((to, began)) = copy.filter(|(to, _)| *to > from) {
+            write!(
+                text,
+                ", up to at least position {to}, {}, at {}",
+                super::aside::counted(to.get() - from.get(), "change"),
+                UtcTime::from_millis(began)
+            )
+            .ok()?;
+        }
+        write!(
+            text,
+            ". {address} keeps those changes, and sets them aside when it follows this server"
+        )
+        .ok()?;
+        Some(text)
+    }
+
     /// Becomes the primary because the voters of automatic failover elected this replica in `term`, with this ID.
     ///
     /// # Errors
     ///
     /// Says why it can't.
     pub(super) async fn elect(self: &Arc<Self>, term: u64, id: TermId) -> Result<String, Refusal> {
+        self.elect_with(term, id, false).await
+    }
+
+    /// [`Hub::elect`], also for a person who promotes this replica with its `old_data`.
+    async fn elect_with(
+        self: &Arc<Self>,
+        term: u64,
+        id: TermId,
+        old_data: bool,
+    ) -> Result<String, Refusal> {
         if self.role() == Role::HandingOver {
             // Nothing follows a primary then. It takes over only in the term right after its history's, in which it
             // lacks nothing that another primary confirmed.
@@ -305,6 +449,7 @@ impl Hub {
         let promotion = Promotion {
             force: true,
             elected: Some((term, id)),
+            old_data,
             answer: Answer(Some(sender)),
         };
         match self.promotions.try_send(promotion) {
@@ -379,7 +524,17 @@ impl Hub {
         {
             anyhow::bail!("a test makes the promotion fail");
         }
+        // A copy isn't renamed meanwhile, and a replica whose copy was renamed puts it in place instead.
+        let gate = self.lock_gate();
         let mut state = self.lock_state();
+        let was = state.role;
+        ensure!(
+            was != Role::Replica
+                || !self.has_copy() && !self.directory().join(super::copy::INCOMING_NAME).exists(),
+            "the copy from the primary is complete and goes in place of this replica's data now"
+        );
+        #[cfg(test)]
+        self.crash_at(1)?;
         let at = Position::new(self.engine.durable_position()?.unwrap_or(0));
         let mut promoted = state.clone();
         let term = if let Some((number, id)) = elected {
@@ -399,6 +554,46 @@ impl Hub {
         save(&self.path, &promoted)?;
         *state = promoted;
         drop(state);
+        drop(gate);
+        if was == Role::Replica {
+            // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data. A
+            // crash leaves what the next start finishes.
+            let mark = self
+                .copy_mark
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let forgotten = super::rejoin::forget_copy(self.directory(), &mut |step| {
+                #[cfg(test)]
+                self.crash_at(step + 2)?;
+                #[cfg(not(test))]
+                let _ = step;
+                Ok(())
+            });
+            #[cfg(test)]
+            if let Err(error) = &forgotten
+                && error.to_string().contains(CRASH)
+            {
+                anyhow::bail!(CRASH);
+            }
+            if let Err(error) = forgotten {
+                warn!(
+                    error = format!("{error:#}"),
+                    "can't delete what a copy from the old primary left. The next start does"
+                );
+            }
+            drop(mark);
+            self.wants_copy
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            *self.lock_copying_from() = None;
+            // A change that it refused belongs to the old primary.
+            match super::refused::Refused::remove(self.directory()) {
+                Ok(()) => self.note_following(|following| following.refused = None),
+                Err(error) => warn!(
+                    error = format!("{error:#}"),
+                    "can't delete the note of a change that this server refused. It tries again"
+                ),
+            }
+        }
         let start = self.engine.start_term(term.number, term.id.to_bytes())?;
         ensure!(
             start == at.get(),
@@ -637,6 +832,41 @@ pub fn show(report: &Report) -> String {
     text
 }
 
+/// What a promotion that tests crash fails with.
+#[cfg(test)]
+pub(super) const CRASH: &str = "a test crashes the promotion here";
+
+impl Hub {
+    /// Ends a promotion at `point` as if the server crashed there, when tests ask for that: 1 before the role is
+    /// stored, 2 after, 3 once changes that were set aside are marked restored, and 4 once what a copy left is deleted.
+    #[cfg(test)]
+    fn crash_at(&self, point: u8) -> anyhow::Result<()> {
+        let crashes = self
+            .promotion_crashes_after
+            .load(std::sync::atomic::Ordering::Relaxed);
+        anyhow::ensure!(crashes != point, CRASH);
+        Ok(())
+    }
+}
+
+impl Hub {
+    /// What a promotion without `FORCE` answers a replica that lacks data: that `FORCE` goes on with its old data, if
+    /// it has data of the stream and no complete copy.
+    fn copy_incomplete_without_force(&self) -> Refusal {
+        let has_old_data = !self.lock_state().stream.is_none()
+            && !self.has_copy()
+            && !self.directory().join(super::copy::INCOMING_NAME).exists();
+        if !has_old_data {
+            return copy_incomplete();
+        }
+        Refusal::new(
+            "COPY_INCOMPLETE",
+            "this replica doesn't have the data of its primary yet, so it can't be promoted. REPLICA PROMOTE FORCE \
+             promotes it with the data that it has, and says what it lacks",
+        )
+    }
+}
+
 fn copy_incomplete() -> Refusal {
     Refusal::new(
         "COPY_INCOMPLETE",
@@ -660,15 +890,21 @@ impl Hub {
     }
 }
 
-/// Answers a promotion that succeeded, with its warning.
-fn promoted(warning: Option<String>) -> Reply {
+/// Answers a promotion that succeeded, with what the server lacks if it went on with its old data, and its warning.
+fn promoted(lacking: Option<String>, warning: Option<String>) -> Reply {
+    if let Some(text) = &lacking {
+        warn!(lacking = text.as_str(), "promoted with the old data");
+    }
     if let Some(text) = &warning {
         warn!(
             warning = text.as_str(),
             "promoted with a clock or default limit that may be wrong"
         );
     }
-    with_warning(warning)
+    with_warning(match (lacking, warning) {
+        (Some(lacking), Some(warning)) => Some(format!("{lacking}. Also, {warning}")),
+        (lacking, warning) => lacking.or(warning),
+    })
 }
 
 pub fn promoted_message(term: &Term) -> String {

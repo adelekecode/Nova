@@ -641,11 +641,13 @@ fn writes_wait_for_the_log_of_a_new_term() {
             .write(key("cpu"), &Point::new(timestamp, 1.0))
             .unwrap();
     }
-    failures.store(1, Ordering::SeqCst);
+    // Storing fails until the engine is gone, so that the thread that synchronizes can't carry the deletion out first.
+    failures.store(usize::MAX, Ordering::SeqCst);
     assert_eq!(
         engine.delete_series(key("cpu"), 1, 1).unwrap_err().code(),
         "IO"
     );
+    assert!(engine.shared.lock_log().unfinished.is_some());
     drop(engine);
 
     // The start fails to store the deletion. Carrying it out later works, but then the new log fails once.
@@ -713,6 +715,53 @@ fn a_new_log_replaces_one_that_an_attempt_left() {
     let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
     assert_eq!(timestamps(&engine, "cpu"), [1, 2]);
     assert_eq!(engine.replication_position(), position);
+}
+
+/// A copy for a replica can have a change already that comes after its position, such as a rule or a rollup that was
+/// removed while the copy was made. Carrying it out again changes nothing, but the replica's log needs it all the same,
+/// or its position and the primary's differ from then on.
+#[test]
+fn a_replica_logs_a_change_that_its_copy_has_already() {
+    let primary_directory = tempdir().unwrap();
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    let years = Retention::from_millis(10 * 365 * 24 * 60 * 60 * 1000);
+    primary.set_retention(selector("disk"), years).unwrap();
+    let rollup = Rollup {
+        name: Rollup::default_name(&selector("cpu").metric, 60_000),
+        selector: selector("cpu"),
+        width_ms: 60_000,
+        functions: RollupFunctions::ALL,
+        retention: Retention::FOREVER,
+    };
+    let name = rollup.name.clone();
+    primary.set_rollup(rollup).unwrap();
+    let copied = primary.replication_position().unwrap();
+    // The copy is made from here on, and has neither of them anymore.
+    assert!(primary.remove_retention(selector("disk")).unwrap());
+    primary.remove_rollup(&name).unwrap();
+    primary.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    let position = primary.replication_position().unwrap();
+
+    let directory = tempdir().unwrap();
+    let mut from_copy = options(1 << 30);
+    from_copy.replication.as_mut().unwrap().start = copied;
+    let replica = Engine::open_with_options(directory.path(), from_copy).unwrap();
+    assert_eq!(replica.replication_position(), Some(copied));
+    assert_eq!(
+        replica
+            .apply_changes(&changes_after(&primary, copied))
+            .unwrap(),
+        position
+    );
+    assert_eq!(replica.replication_position(), Some(position));
+    assert_eq!(
+        changes_after(&replica, copied),
+        changes_after(&primary, copied)
+    );
+    drop(replica);
+    let replica = Engine::open_with_options(directory.path(), from_copy).unwrap();
+    assert_eq!(replica.replication_position(), Some(position));
+    assert_eq!(timestamps(&replica, "cpu"), [1]);
 }
 
 /// A deletion stays listed while its log is the last one, so that a start knows that it was stored.

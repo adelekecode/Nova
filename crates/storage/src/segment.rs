@@ -60,6 +60,10 @@ pub struct SegmentFile {
     path: PathBuf,
     bytes: u64,
     is_replaced: AtomicBool,
+    /// Whether the file goes once nothing uses it, but its copy of the index stays. See [`SegmentStore::release`].
+    ///
+    /// [`SegmentStore::release`]: crate::SegmentStore::release
+    is_released: AtomicBool,
 }
 
 impl SegmentFile {
@@ -99,6 +103,9 @@ impl Drop for SegmentFile {
             // If this fails, the file is an orphan that the next start removes.
             let _ = fs::remove_file(&self.path);
             index_copy::remove(&self.path);
+        } else if *self.is_released.get_mut() {
+            // If this fails, the space stays used until the segment is removed from the manifest.
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -133,6 +140,7 @@ impl Segment {
             path,
             bytes: index.file_bytes,
             is_replaced: AtomicBool::new(false),
+            is_released: AtomicBool::new(false),
         };
         Self::new(Arc::new(file), index, uses_copy)
     }
@@ -250,6 +258,11 @@ impl Segment {
     /// can finish.
     pub(crate) fn remove_when_unused(&self) {
         self.file.is_replaced.store(true, Ordering::Relaxed);
+    }
+
+    /// Deletes the file once nothing uses it anymore, but not the copy of its index.
+    pub(crate) fn release_when_unused(&self) {
+        self.file.is_released.store(true, Ordering::Relaxed);
     }
 
     /// Returns the whole index.

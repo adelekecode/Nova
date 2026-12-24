@@ -351,7 +351,8 @@ fn giving_up_writes_the_manifest_again_if_it_is_uncertain() {
     let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
     let merged = Arc::new(merge(&mut store, &segments).unwrap());
     let before = manifest();
-    let blocker = directory.path().join("MANIFEST.tmp");
+    // The first copy is the new one then, and the second fails.
+    let blocker = directory.path().join("MANIFEST.2.tmp");
     fs::create_dir(&blocker).unwrap();
     assert!(store.replace(&segments, &merged).is_err());
     assert!(store.abandon(Some(&merged)).is_err());
@@ -370,6 +371,91 @@ fn giving_up_writes_the_manifest_again_if_it_is_uncertain() {
     let before = manifest();
     store.abandon(None).unwrap();
     assert_eq!(manifest(), before);
+}
+
+/// Nothing new can be in place if no copy of the manifest could be written, so the merged segment just goes.
+#[test]
+fn giving_up_writes_nothing_if_no_copy_of_the_manifest_was_replaced() {
+    let directory = tempdir().unwrap();
+    let manifest = || fs::read(directory.path().join("MANIFEST")).unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let merged = Arc::new(merge(&mut store, &segments).unwrap());
+    let (before, generation) = (manifest(), store.generation());
+    let blocker = directory.path().join("MANIFEST.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(store.replace(&segments, &merged).is_err());
+    // As if the disk were still full.
+    store.abandon(Some(&merged)).unwrap();
+    assert_eq!(manifest(), before);
+    assert_eq!(store.generation(), generation);
+    let path = merged.path().to_owned();
+    drop(merged);
+    assert!(!path.exists());
+    fs::remove_dir(&blocker).unwrap();
+    drop((store, segments));
+    assert_eq!(
+        SegmentStore::open(directory.path())
+            .unwrap()
+            .segments()
+            .len(),
+        2
+    );
+}
+
+/// A rename that fails may still have happened, as far as anyone can tell.
+#[test]
+fn a_manifest_whose_rename_failed_is_uncertain() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("MANIFEST");
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let merged = Arc::new(merge(&mut store, &segments).unwrap());
+    let kept = fs::read(&path).unwrap();
+    // Nothing can be renamed to a directory that isn't empty.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("in the way"), []).unwrap();
+    assert!(store.replace(&segments, &merged).is_err());
+    assert!(store.abandon(Some(&merged)).is_err());
+    assert!(merged.path().exists());
+    fs::remove_dir_all(&path).unwrap();
+    fs::write(&path, kept).unwrap();
+    let generation = store.generation();
+    store.abandon(Some(&merged)).unwrap();
+    assert_eq!(store.generation(), generation + 1);
+    drop((store, segments, merged));
+    assert_eq!(
+        SegmentStore::open(directory.path())
+            .unwrap()
+            .segments()
+            .len(),
+        2
+    );
+}
+
+/// A later failure that replaced nothing doesn't make up for one that may have.
+#[test]
+fn a_manifest_stays_uncertain_after_a_failure_that_replaced_nothing() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0].map(|value| commit(&mut store, &one("cpu", &[(7, value)])));
+    let merged = Arc::new(merge(&mut store, &segments).unwrap());
+    let second = directory.path().join("MANIFEST.2.tmp");
+    fs::create_dir(&second).unwrap();
+    assert!(store.replace(&segments, &merged).is_err());
+    fs::remove_dir(&second).unwrap();
+    let first = directory.path().join("MANIFEST.tmp");
+    fs::create_dir(&first).unwrap();
+    assert!(store.abandon(None).is_err());
+    fs::remove_dir(&first).unwrap();
+    // Still uncertain, so this writes the manifest.
+    let generation = store.generation();
+    store.abandon(None).unwrap();
+    assert_eq!(store.generation(), generation + 1);
+    // And now it isn't.
+    store.abandon(None).unwrap();
+    assert_eq!(store.generation(), generation + 1);
 }
 
 #[test]

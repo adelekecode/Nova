@@ -168,9 +168,7 @@ struct Shared {
     disk_limits: DiskLimits,
     backups: Backups,
     reserve: Reserve,
-    /// The newest timestamp of writes that the disk had no space for. See
-    /// [`Shared::newest`].
-    newest_refused: AtomicI64,
+    refused: Refused,
     metrics: EngineMetrics,
     /// Points on disk that can't be read.
     gaps: GapBook,
@@ -423,6 +421,23 @@ pub struct PreparedWrite {
     frame: WalFrame,
     /// Where the series of some records were found before, by the position of the record, in order.
     hints: Vec<(usize, Arc<SeriesHint>)>,
+}
+
+/// Writes that the disk had no space for.
+struct Refused {
+    /// Their newest timestamp. See [`Shared::newest`].
+    newest: AtomicI64,
+    /// How many times writes were refused.
+    count: AtomicU64,
+}
+
+impl Default for Refused {
+    fn default() -> Self {
+        Self {
+            newest: AtomicI64::new(i64::MIN),
+            count: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Where a series was found in memory the last time it was written, so that it can usually be found again without
@@ -819,6 +834,35 @@ impl EngineError {
         }
     }
 
+    /// Returns whether a replica refused a change of its primary, so that it can't follow any further with what it has,
+    /// but a new copy, which has the change, helps.
+    ///
+    /// These depend on the version, or on what this server has and has removed, and trying again doesn't change them:
+    /// a rule, rollup, or deletion that isn't valid; the limits on rules and rollups, which are the same for every
+    /// server of a version; a rollup that exists already or doesn't exist; the name of a rollup that series here use
+    /// already; a change to the values of a rollup; and a deletion of values of a rollup whose points are gone here.
+    ///
+    /// Everything else stays as it is, and the replica tries again: a disk or memory that is short or fails, the limits
+    /// that this server's settings set, deletions that wait for their points to be removed, and a change that this
+    /// version can't read, which a copy from the same primary can't help with either.
+    #[must_use]
+    pub const fn needs_copy(&self) -> bool {
+        matches!(
+            self,
+            Self::RuleLimit
+                | Self::InvalidRule(_)
+                | Self::InvalidRollup(_)
+                | Self::RollupExists(_)
+                | Self::UnknownRollup(_)
+                | Self::RollupName(_)
+                | Self::RollupOutput(_)
+                | Self::RollupFrozen { .. }
+                | Self::InvalidRange
+                | Self::InvalidDeletion
+                | Self::Index(IndexError::InvalidRegex { .. })
+        )
+    }
+
     /// Returns whether storing something failed, so that it can work if it is tried again.
     fn is_storage_failure(&self) -> bool {
         matches!(self.code(), "IO" | "DISK_FULL")
@@ -961,7 +1005,7 @@ impl Engine {
             disk_limits,
             backups: Backups::default(),
             reserve: Reserve::new(directory),
-            newest_refused: AtomicI64::new(i64::MIN),
+            refused: Refused::default(),
             metrics: EngineMetrics::default(),
             gaps,
             failures: Mutex::default(),
@@ -2288,14 +2332,20 @@ impl Shared {
     /// that were refused, nothing would expire anymore on a full disk, and it would stay full.
     fn newest(&self) -> Option<i64> {
         let stored = self.read_memory().newest()?;
-        Some(stored.max(self.newest_refused.load(Relaxed)))
+        Some(stored.max(self.refused.newest.load(Relaxed)))
     }
 
     /// Remembers the timestamps of writes that the disk had no space for. See [`Shared::newest`].
     fn note_refused(&self, timestamps: impl Iterator<Item = i64>) {
+        self.refused.count.fetch_add(1, Relaxed);
         if let Some(newest) = timestamps.max() {
-            self.newest_refused.fetch_max(newest, Relaxed);
+            self.refused.newest.fetch_max(newest, Relaxed);
         }
+    }
+
+    /// Returns how many times writes were refused so far because the disk had no space for them.
+    fn refusals(&self) -> u64 {
+        self.refused.count.load(Relaxed)
     }
 
     /// Returns how many bytes the disk has left if they are too few for writes.

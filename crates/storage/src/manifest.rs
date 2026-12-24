@@ -118,11 +118,20 @@ impl Manifest {
     /// Atomically and durably replaces the manifest of a directory, in both copies. Files that only the earlier
     /// version names may be deleted once this returns.
     pub fn store(&self, directory: &Path) -> Result<(), StorageError> {
+        self.store_noting(directory, &mut false)
+    }
+
+    /// Does the same, and sets `may_be_in_place` once a copy of this version can be in place, even if this fails then.
+    pub fn store_noting(
+        &self,
+        directory: &Path,
+        may_be_in_place: &mut bool,
+    ) -> Result<(), StorageError> {
         if self.segments.len() > MAX_SEGMENTS {
             return Err(StorageError::InvalidInput("too many live segments"));
         }
         self.check_rollups().map_err(StorageError::InvalidInput)?;
-        copies::publish(&path(directory), &self.encode())
+        copies::publish_noting(&path(directory), &self.encode(), may_be_in_place)
     }
 
     /// Returns what is wrong with the list of rollups.

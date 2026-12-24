@@ -93,7 +93,7 @@ The code is `DISK_FULL`: "the disk is almost full, with only N bytes left; nothi
 | Moving points from memory to disk | yes | yes | one at a time, from the reserve |
 | `RETENTION SET` and `REMOVE` | yes | yes | yes, from the reserve |
 | `DELETE`, after which the points are hidden | yes | yes | yes, from the reserve |
-| Deleting segments without any points left | yes | yes | yes, from the reserve |
+| Deleting segments without any points left | yes | yes | yes, from the reserve, or [file first](#without-the-reserve) |
 | Rewriting segments without expired or deleted points | if there is room | if there is room | no |
 | Merging | if there is room | no | no |
 | Starting | yes | yes | yes |
@@ -109,6 +109,11 @@ after the other, and rewriting goes first because it leaves more space than befo
 up the half, rewriting waits until whole segments have been deleted, which needs no space.
 
 Waiting for room isn't a failure. `/status` mentions it, and Nova looks again every minute.
+
+If deleting whole segments fails because the disk is full, Nova tries again after a second, and waits twice as long
+after each further failure, up to an hour. While writes are refused, it tries again every second instead: writes wait
+for it, and it writes no more than a manifest. Merges keep waiting longer after each failure, and so does moving points
+from memory to disk. Once a deletion made room, both go on at once.
 
 Expired points are looked for every minute as usual, and the delay after changes of the clock or the rules still
 applies. A full disk is no reason to delete data by mistake. One rule needs help, though: points are only deleted if
@@ -134,6 +139,8 @@ much space has no such file, and neither has one without the second limit.
 A failed write from a client never uses it. Neither do descriptions of series, because creating a series is a write as
 well. 64 MiB is enough for thousands of manifests, and for most checkpoints: a million points took about 4 MiB in
 RFC 0004. Another program can take the space between steps 1 and 2. The step then fails as before, and is tried again.
+The reserve can also be gone while the server doesn't run. [Without the reserve](#without-the-reserve) says what Nova
+does then.
 
 **Why it depends on the disk.** APFS reports free space that can't be used. Once the disk is full, not even an empty
 file fits until more than this is free again, so a smaller reserve would free space without any effect:
@@ -150,6 +157,41 @@ file fits until more than this is free again, so a smaller reserve would free sp
 These are single measurements on macOS 26. HFS+ doesn't do this, and other systems were not measured.
 
 This doesn't help where deleting frees nothing at once, such as with snapshots.
+
+### Without the reserve
+
+When the reserve is gone, not even a new manifest may fit. But a segment can only be deleted once the manifest no longer
+lists it, so the space it takes can't make room for that manifest, and the disk stays full. So in this case, and only in
+this one, Nova deletes the file of a segment first:
+
+1. Deleting whole segments failed because the manifest can't be written for lack of space, and there is no `RESERVE`.
+2. Nova picks one segment in which every point has expired, and none was deleted. It decides this right before, with
+   the same clock and limits as the deletion, while no rule can change. The delay after changes of the clock and the
+   rules applies, and so does the newest point, as for every deletion.
+3. The segment leaves what reads see. Its file goes once no read, backup or copy for a replica uses it anymore. The copy
+   of its index stays.
+4. Nova writes the manifest without the segments again. If that still fails, it goes on with the next segment.
+
+Until the manifest no longer lists it, the segment counts as one that can't be read, also after a restart. The copy of
+its index then says what it had. If that copy is intact and shows that every point has expired, the next deletion
+removes the segment from the manifest, with the others, and deletes the copy. If the copy is damaged or missing, or it
+shows points that haven't expired, nothing more is deleted, as for any segment that can't be read.
+
+A merged segment can take the last space before the manifest that lists it is written. Then that manifest never fits,
+and Nova tries it before anything else, so nothing would be deleted. In this case, and again only without `RESERVE`,
+Nova gives up the merged segment and deletes its file, if no copy of a new manifest can be in place yet. The segments
+it was merged from stay as they are. If a copy can be in place, the manifest has to be written again first, as before.
+That attempt then only deletes, as above, and merging waits as after any failure, so that it doesn't fill the disk
+again at once.
+
+A replica decides on its own, as for every deletion: by its own files, and never later than the primary's clock allows.
+Nothing about it goes to other servers. On a full disk of its own, it takes the same steps.
+
+**The limit can grow in between.** Between steps 3 and 4 is usually a moment. It lasts longer if a read still uses the
+file, the manifest still doesn't fit, or the server stops before step 4. If the limit for these points is made longer
+in that time, the points are gone although the new limit would keep them. Nothing that had not expired by then is lost.
+The segment counts as one that can't be read until the new limit lets its points expire too, and nothing else is deleted
+until then. Setting the limit back ends that at once.
 
 ## Background work (planned)
 
@@ -205,6 +247,7 @@ should stay off by default.
 - **The disk has less space than a limit when the server starts.** The server starts, with a warning. Below the second
   limit, it refuses writes from the beginning.
 - **`segments` is on another disk.** The reserve is in the data directory, so it doesn't help if only that disk is full.
+  Deleting the files of expired segments first still does.
 
 ## Compatibility
 
@@ -236,12 +279,18 @@ None of this contains names or values from clients. The status address shows how
 - The random test of expiry also gets random free space, and steps that fail because the disk is full. Nothing
   acknowledged may be missing, and refused writes must leave nothing.
 - Every step that can use the reserve fails once, and must succeed then.
+- Without the reserve: the files of expired segments make room for the manifest. The process ends after a file went and
+  after the manifest changed, and the next start removes the rest. A missing or damaged copy of the index, or a point
+  that hasn't expired, stops this. A replica does it by its primary's clock, and a backup keeps the files it copies.
+  While writes are refused, Nova tries again within a second, but moving points to disk keeps its own pace. The power
+  is lost before and after the file goes, and before and after the manifest: every start removes the rest by itself.
 - The power is lost after the disk was full, from each synchronization on that the engine does, with and without a
   reserve. What could not be synchronized counts as lost, even if a later attempt succeeds. Everything confirmed must
   still be there.
 - A server on a really full disk: fill it, read, start the server again with a shorter limit, and wait until it accepts
   writes. This needs a small disk of its own, which `NOVA_TEST_DISK` names. CI creates one in memory. On macOS,
-  the test creates an image of 64 MB with APFS.
+  the test creates an image of 64 MB with APFS. The disk fills up while the server writes, until a write is refused,
+  and also while the server is stopped, with and without `RESERVE`.
 
 ## Decisions
 

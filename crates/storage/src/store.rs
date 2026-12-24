@@ -118,6 +118,7 @@ impl SegmentStore {
                         path,
                         error,
                         index,
+                        is_released: false,
                     });
                 }
                 Err(error) => return Err(error),
@@ -213,6 +214,62 @@ impl SegmentStore {
         &self.unusable
     }
 
+    /// Returns all live segments, oldest first, with the copies of their indexes for those that can't be read. Returns
+    /// `None` if the copy of one of those can't be read either, since nothing is known about it then.
+    #[must_use]
+    pub fn listed(&self) -> Option<Vec<Arc<Segment>>> {
+        let mut usable = self.segments.iter();
+        let listed = self.manifest.segments.iter().map(|number| {
+            match self
+                .unusable
+                .iter()
+                .find(|segment| segment.number == *number)
+            {
+                Some(unusable) => unusable.index.clone(),
+                None => usable.next().cloned(),
+            }
+        });
+        listed.collect()
+    }
+
+    /// Makes room on a disk that is too full for a new manifest, without writing anything: the file of a live segment
+    /// is deleted once nothing uses it anymore, before the manifest stops listing the segment. Only for a segment whose
+    /// points have all expired, so that nothing needs them anymore.
+    ///
+    /// The copy of its index stays. Until [`SegmentStore::remove`] removes the segment, it is one that can't be read,
+    /// also after a restart, and what the copy says it had tells whether its points have expired.
+    ///
+    /// Returns false, and changes nothing, if the copy of its index can't be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if the segment is not one that can be read.
+    pub fn release(&mut self, segment: &Arc<Segment>) -> Result<bool, StorageError> {
+        let number = self.number_of(segment)?;
+        let position = self
+            .segments
+            .iter()
+            .position(|live| Arc::ptr_eq(live, segment));
+        let position = position.ok_or(StorageError::InvalidInput("the segment can't be read"))?;
+        let path = segment.path().to_owned();
+        let Ok(index) = Segment::open_index_copy(path.clone(), Arc::new) else {
+            return Ok(false);
+        };
+        let segment = self.segments.remove(position);
+        segment.release_when_unused();
+        self.unusable.push(UnusableSegment {
+            number,
+            error: StorageError::MissingSegment(path.clone()),
+            path,
+            index: Some(Arc::new(index)),
+            is_released: true,
+        });
+        let order = &self.manifest.segments;
+        self.unusable
+            .sort_by_key(|segment| order.iter().position(|number| *number == segment.number));
+        Ok(true)
+    }
+
     /// Tries again to open the live segments that couldn't be read. Returns those that can be read now. They take
     /// their places among [`SegmentStore::segments`], and keep what [`Segment::uses_index_copy`] says.
     pub fn retry_unusable(
@@ -232,6 +289,11 @@ impl SegmentStore {
                 continue;
             };
             let mut segment = self.unusable.swap_remove(index);
+            // Its file may still be there for those that use it, but goes when they are done.
+            if segment.is_released {
+                unusable.push(segment);
+                continue;
+            }
             match open_live(segment.path.clone(), &mut share) {
                 Ok(live) => {
                     self.segments.insert(position, Arc::clone(&live));
@@ -436,9 +498,11 @@ impl SegmentStore {
         Ok(())
     }
 
-    /// Removes live segments with all of their points, in one step.
+    /// Removes live segments with all of their points, in one step. Those that can't be read are given as the copies of
+    /// their indexes, as [`SegmentStore::listed`] returns them.
     ///
-    /// Their files are deleted as with [`SegmentStore::replace`].
+    /// Their files are deleted as with [`SegmentStore::replace`]. Of a segment that can't be read, the copy of its index
+    /// is deleted at once, and its file as well unless [`SegmentStore::release`] already takes care of it.
     ///
     /// # Errors
     ///
@@ -466,6 +530,16 @@ impl SegmentStore {
             .extract_if(.., |segment| paths.contains(segment.path()))
         {
             segment.remove_when_unused();
+        }
+        for segment in self
+            .unusable
+            .extract_if(.., |segment| numbers.contains(&segment.number))
+        {
+            // If this fails, they are orphans that the next start removes.
+            if !segment.is_released {
+                let _ = fs::remove_file(&segment.path);
+            }
+            index_copy::remove(&segment.path);
         }
         Ok(())
     }
@@ -656,8 +730,12 @@ impl SegmentStore {
             required: self.manifest.required.with(self.required_next),
             rollups,
         };
-        self.is_uncertain = true;
-        manifest.store(&self.directory)?;
+        // The manifest on disk stays the one here as long as no copy of the new one can be in place. If one can, or
+        // could after an earlier attempt, only a manifest that was written in full says which is.
+        let mut may_be_in_place = false;
+        let stored = manifest.store_noting(&self.directory, &mut may_be_in_place);
+        self.is_uncertain |= may_be_in_place;
+        stored?;
         self.is_uncertain = false;
         self.rollups.clone_from(&manifest.rollups);
         self.manifest = manifest;
@@ -745,6 +823,8 @@ pub struct UnusableSegment {
     pub error: StorageError,
     /// What the copy of its index says it has, if that can be read. Only its index can be used, not its points.
     pub index: Option<Arc<Segment>>,
+    /// Whether its file was deleted on purpose, or will be once nothing uses it anymore. See [`SegmentStore::release`].
+    pub is_released: bool,
 }
 
 struct ListedFile {

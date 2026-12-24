@@ -290,6 +290,12 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A replica that refused a change of its primary never followed again** until a person gave it a new copy. Such a
+  change, for example a rollup whose name the replica's own series use already, can never be stored where it was
+  refused. The replica now gets a new copy by itself, which has the change. If that happens again right after the copy,
+  it waits before the next one, from a minute up to an hour, and meanwhile answers reads with the data it has.
+  `REPLICA` and `/status` say which change was refused, why, and when the next copy comes.
+  [Replication](docs/COMMANDS.md#replication)
 - **nova-cli left the terminal without echo when it was ended with `kill`** or its terminal closed, during a live
   view, at the prompt or while it asked for a password. It now puts the terminal back first, and ends with 128 and
   the number of the signal. A Linux CI job checks this in a pseudo-terminal.

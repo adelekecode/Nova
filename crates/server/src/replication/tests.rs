@@ -433,6 +433,338 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
     primary.stop().await;
 }
 
+/// What a replica noted about a change of its primary that it refused.
+fn refused_of(directory: &Path) -> Option<super::refused::Refused> {
+    super::refused::Refused::read(directory).unwrap()
+}
+
+fn primary_failure(server: &Server) -> Option<String> {
+    let report = server.hub.as_ref().unwrap().report();
+    report.primary.and_then(|primary| primary.failure)
+}
+
+/// Starts a primary with points 1 and 2, and a replica that has them.
+async fn primary_and_replica(
+    primary_directory: &Path,
+    replica_directory: &Path,
+) -> (Server, Server) {
+    let primary = Server::start(primary_directory, &primary_settings()).await;
+    write(primary.address, "cpu", 1..=2).await;
+    let replica = Server::start(replica_directory, &replica_settings(&primary)).await;
+    wait_until("the replica follows", || {
+        replica.timestamps("cpu") == [1, 2]
+    })
+    .await;
+    (primary, replica)
+}
+
+/// Lets a replica refuse the next change of `primary`, and waits until it received a copy for that. Starts it again,
+/// as the server does then.
+async fn refuse_until_copied(
+    primary: &Server,
+    replica: Server,
+    directory: &Path,
+    timestamp: i64,
+) -> Server {
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.store_fails.store(1, Ordering::Relaxed);
+    write(primary.address, "cpu", timestamp..=timestamp).await;
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    Server::start_again(directory, &replica_settings(primary), monitor).await
+}
+
+/// A replica that refuses a change of its primary can't store anything after it. It asks for a new copy, which has
+/// the change, and follows after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_refuses_a_change_gets_a_new_copy() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let after = replica.engine.replication_position().unwrap();
+    let replica = refuse_until_copied(&primary, replica, replica_directory.path(), 3).await;
+    let refused = refused_of(replica_directory.path()).unwrap();
+    assert_eq!(
+        (
+            refused.after,
+            refused.code.as_str(),
+            refused.copies,
+            refused.asked
+        ),
+        (after, "RULE_LIMIT", 1, true)
+    );
+    wait_until("the replica has the copy", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+
+    // Once it stored a change after the one it refused, the next refusal is the first one again.
+    write(primary.address, "cpu", 4..=4).await;
+    wait_until("the replica forgot the refusal", || {
+        refused_of(replica_directory.path()).is_none()
+    })
+    .await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
+    assert_eq!(primary_failure(&replica), None);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A refusal that comes back after the copy waits longer before each copy, and goes on by itself. The count outlives
+/// the copy and a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_comes_back_after_a_copy_waits_before_the_next_one() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let replica = refuse_until_copied(&primary, replica, replica_directory.path(), 3).await;
+    wait_until("the replica has the copy", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+
+    // The next change is refused too, before the replica stored any after the first one.
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.store_fails.store(1, Ordering::Relaxed);
+    write(primary.address, "cpu", 4..=4).await;
+    wait_until("the replica counted the second copy", || {
+        refused_of(replica_directory.path()).is_some_and(|refused| refused.copies == 2)
+            && primary_failure(&replica).is_some_and(|failure| failure.contains("number 2"))
+    })
+    .await;
+    let refused = refused_of(replica_directory.path()).unwrap();
+    assert!(!refused.asked);
+    assert!(!hub.has_copy());
+    let due = refused.due_ms;
+    let failure = primary_failure(&replica).unwrap();
+    assert!(
+        failure.contains("refused the primary's change after position"),
+        "{failure}"
+    );
+    assert!(failure.contains("with RULE_LIMIT"), "{failure}");
+    assert!(failure.contains("asks for a new copy in"), "{failure}");
+    // It keeps its data meanwhile.
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3]);
+
+    // A restart in between keeps the count and the time that the copy is due, and then it asks for that copy.
+    drop(hub);
+    replica.stop().await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received the second copy", || hub.has_copy()).await;
+    let refused = refused_of(replica_directory.path()).unwrap();
+    assert_eq!(
+        (refused.copies, refused.asked, refused.due_ms),
+        (2, true, due)
+    );
+    assert!(
+        super::refused::now_ms() >= due,
+        "the copy came before it was due"
+    );
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    wait_until("the replica has the second copy", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4]
+    })
+    .await;
+    write(primary.address, "cpu", 5..=5).await;
+    wait_until("the replica forgot the refusal", || {
+        refused_of(replica_directory.path()).is_none()
+    })
+    .await;
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica that fails to store a change tries it again: that can work, and a copy wouldn't help.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_fails_to_store_a_change_asks_for_no_copy() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.store_fails.store(2, Ordering::Relaxed);
+    write(primary.address, "cpu", 3..=3).await;
+    wait_until("the replica failed to store it", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("almost full"))
+    })
+    .await;
+    assert_eq!(refused_of(replica_directory.path()), None);
+    assert!(
+        !replica_directory
+            .path()
+            .join(super::rejoin::COPY_WANTED_NAME)
+            .exists()
+    );
+    hub.store_fails.store(0, Ordering::Relaxed);
+    wait_until("the replica stored it after all", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    assert!(!hub.has_copy());
+    drop(hub);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A note of a refused change, as a replica writes it, with the next copy due in ten years.
+fn refused_years_ahead(primary: String, after: u64, copies: u32) -> super::refused::Refused {
+    super::refused::Refused {
+        primary,
+        after,
+        code: "RULE_LIMIT".to_owned(),
+        text: "too many rules".to_owned(),
+        copies,
+        due_ms: super::refused::now_ms() + 10 * 365 * 24 * 60 * 60 * 1000,
+        asked: false,
+    }
+}
+
+/// The time that the next copy is due comes from the clock. If that was far ahead when it was written, and is right
+/// again after a restart, the replica still waits no longer than the wait for its count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_that_was_ahead_holds_back_no_copy() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let after = replica.engine.replication_position().unwrap();
+    let address = replica.hub.as_ref().unwrap().primary_address();
+    replica.stop().await;
+    refused_years_ahead(address, after, 3)
+        .write(replica_directory.path())
+        .unwrap();
+
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica received the copy", || hub.has_copy()).await;
+    let refused = refused_of(replica_directory.path()).unwrap();
+    assert_eq!((refused.copies, refused.asked), (3, true));
+    assert!(refused.due_ms <= super::refused::now_ms());
+    drop(hub);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A refusal belongs to the primary that sent the change. Another one may not have it, so the replica joins that one at
+/// once, without a copy, and keeps the count. A server that is not a replica forgets the refusal, after a promotion as
+/// well as at a start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_of_another_primary_holds_back_nothing_and_ends_with_a_promotion() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    replica.stop().await;
+    // Its count waits 8 seconds, and it is never past the position.
+    refused_years_ahead("198.51.100.1:7379".to_owned(), u64::MAX / 2, 9)
+        .write(replica_directory.path())
+        .unwrap();
+
+    let started = Instant::now();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 3..=3).await;
+    wait_until("the replica follows", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "the replica waited for the copy of another primary"
+    );
+    assert!(!replica.hub.as_ref().unwrap().has_copy());
+    assert!(
+        !replica_directory
+            .path()
+            .join(super::rejoin::COPY_WANTED_NAME)
+            .exists()
+    );
+    assert_eq!(
+        refused_of(replica_directory.path()).map(|refused| refused.copies),
+        Some(9)
+    );
+
+    let started = Instant::now();
+    while !ask(replica.address, &["REPLICA"]).await[0].contains(" connected=true ") {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for: the replica is connected"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
+    wait_until("the new primary forgot the refusal", || {
+        refused_of(replica_directory.path()).is_none()
+    })
+    .await;
+    replica.stop().await;
+    primary.stop().await;
+
+    // A start as the primary forgets it as well.
+    let directory = data_directory();
+    refused_years_ahead("198.51.100.1:7379".to_owned(), 0, 2)
+        .write(directory.path())
+        .unwrap();
+    let server = Server::start(directory.path(), &primary_settings()).await;
+    wait_until("the primary forgot the refusal", || {
+        refused_of(directory.path()).is_none()
+    })
+    .await;
+    server.stop().await;
+}
+
+/// A replica that refused a change and asked for a copy can still be promoted with its old data while its primary is
+/// gone. The refusal and the copy that it asked for go with the old primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_asked_for_a_copy_after_a_refusal_forgets_both_when_forced_to_be_the_primary()
+ {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let after = replica.engine.replication_position().unwrap();
+    let address = replica.hub.as_ref().unwrap().primary_address();
+    let settings = replica_settings(&primary);
+    replica.stop().await;
+    primary.stop().await;
+    let refused = super::refused::Refused {
+        asked: true,
+        ..refused_years_ahead(address, after, 3)
+    };
+    refused.write(replica_directory.path()).unwrap();
+    let wanted = replica_directory
+        .path()
+        .join(super::rejoin::COPY_WANTED_NAME);
+    std::fs::write(&wanted, b"").unwrap();
+
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica read the note", || {
+        hub.following().refused.is_some()
+    })
+    .await;
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(
+        answer.starts_with("OK this server goes on with its own data"),
+        "{answer}"
+    );
+    assert_eq!(hub.role(), Role::Primary);
+    assert_eq!(refused_of(replica_directory.path()), None);
+    assert!(hub.following().refused.is_none());
+    assert!(!wanted.exists());
+    assert_eq!(replica.timestamps("cpu"), [1, 2]);
+    write(replica.address, "cpu", 3..=3).await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3]);
+    drop(hub);
+    replica.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_promoted_after_a_copy_is_ready_as_the_primary() {
     let primary_directory = data_directory();
@@ -2692,4 +3024,632 @@ async fn an_up_to_date_replica_takes_over_with_the_smallest_limit() {
         replica.stop().await;
         witness.stop().await;
     }
+}
+
+// A person promotes a replica that gets a new copy, with the data that it has: RFC 0021, "An old primary comes back".
+
+/// An old primary that confirmed writes 3 to 6 while a replica with only 1 and 2 was promoted and wrote 10, and that
+/// follows the new primary with `REPLICA OF`: it set its four changes aside, and gets a copy of the new primary's data.
+struct Rejoining {
+    old_directory: TempDir,
+    _new_directory: TempDir,
+    old: Server,
+    new: Server,
+}
+
+/// Starts [`Rejoining`]. Its copy is held at `hold_at` (see [`Hub::copy_held_at`]), or doesn't begin if `cut`.
+async fn rejoining(hold_at: u8, cut: bool) -> Rejoining {
+    let (old_directory, new_directory) = (data_directory(), data_directory());
+    let old = Server::start(old_directory.path(), &primary_settings()).await;
+    write(old.address, "cpu", 1..=2).await;
+    let new = Server::start(new_directory.path(), &replica_settings(&old)).await;
+    wait_until("the replica is up to date", || {
+        new.timestamps("cpu").len() == 2
+    })
+    .await;
+    let settings = replica_settings(&old);
+    new.stop().await;
+    write(old.address, "cpu", 3..=6).await;
+    old.stop().await;
+    let new = Server::start(new_directory.path(), &settings).await;
+    let answer = &ask(new.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(answer.starts_with("OK"), "{answer}");
+    write(new.address, "cpu", 10..=10).await;
+
+    let old = Server::start(old_directory.path(), &primary_settings()).await;
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    hub.copy_held_at.store(hold_at, Ordering::Relaxed);
+    hub.cut_from_primary.store(cut, Ordering::Relaxed);
+    let answer = &ask(old.address, &[&format!("REPLICA OF {}", new.address)]).await[0];
+    assert!(
+        answer.starts_with("OK this server had 4 changes with 4 points from "),
+        "{answer}"
+    );
+    assert!(hub.lacks_data());
+    if hold_at != 0 {
+        wait_until("the copy is where it is held", || {
+            hub.copy_reached.load(Ordering::Relaxed) == hold_at
+        })
+        .await;
+    }
+    Rejoining {
+        old_directory,
+        _new_directory: new_directory,
+        old,
+        new,
+    }
+}
+
+/// The names of the files in `replaced`, in order.
+fn set_aside_files(directory: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(directory.join(super::aside::REPLACED_DIRECTORY))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Checks that the old primary of [`Rejoining`] goes on as the primary with all of its own data, and that the copy and
+/// the file that asked for it are gone. Its changes that were set aside are marked restored.
+async fn check_goes_on_with_old_data(directory: &Path, old: &Server) {
+    assert_eq!(old.hub.as_ref().unwrap().role(), Role::Primary);
+    wait_until("what the copy left is deleted", || {
+        !directory.join(super::copy::PARTIAL_NAME).exists()
+            && !directory.join(super::copy::INCOMING_NAME).exists()
+    })
+    .await;
+    assert!(!directory.join(super::rejoin::COPY_WANTED_NAME).exists());
+    let files = set_aside_files(directory);
+    assert!(
+        files.len() == 1 && files[0].ends_with(".restored"),
+        "{files:?}"
+    );
+    assert!(!old.hub.as_ref().unwrap().lacks_data());
+    assert_eq!(old.timestamps("cpu"), [1, 2, 3, 4, 5, 6]);
+}
+
+/// `REPLICA PROMOTE FORCE` while the copy is received, and just before it is complete: the old primary goes on with
+/// its own data, also after a restart, and the answer says what it lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_forced_while_it_receives_a_copy_goes_on_with_its_old_data() {
+    // At the copy's first part, and once every part is written, before the copy is renamed.
+    for hold_at in [3, 1] {
+        let Rejoining {
+            old_directory,
+            _new_directory,
+            old,
+            new,
+        } = rejoining(hold_at, false).await;
+        let answer = &ask(old.address, &["REPLICA PROMOTE FORCE"]).await[0];
+        let expected = format!(
+            "OK this server goes on with its own data, up to position 6 of term 1. It lacks what {} confirmed after \
+             position 2, in term 2, up to at least position 3, 1 change, at ",
+            new.address
+        );
+        assert!(answer.starts_with(&expected), "{answer}");
+        assert!(
+            answer.contains(&format!(
+                ". {} keeps those changes, and sets them aside when it follows this server",
+                new.address
+            )),
+            "{answer}"
+        );
+        // The copy goes on until it sees that the server is the primary.
+        let hub = Arc::clone(old.hub.as_ref().unwrap());
+        hub.copy_held_at.store(0, Ordering::Relaxed);
+        check_goes_on_with_old_data(old_directory.path(), &old).await;
+        assert!(!hub.has_copy());
+        drop(hub);
+        write(old.address, "cpu", 7..=7).await;
+        old.stop().await;
+        let old = Server::start(old_directory.path(), &primary_settings()).await;
+        assert_eq!(old.hub.as_ref().unwrap().role(), Role::Primary);
+        assert_eq!(old.timestamps("cpu"), [1, 2, 3, 4, 5, 6, 7]);
+        old.stop().await;
+        new.stop().await;
+    }
+}
+
+/// A promotion that holds the old data keeps a complete copy from being renamed, and the copy goes on once it ends
+/// without a promotion. A copy that was renamed goes in place: the replica can't be promoted with its old data then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_complete_copy_goes_in_place_unless_a_promotion_holds_the_old_data() {
+    let Rejoining {
+        old_directory,
+        _new_directory,
+        old,
+        new,
+    } = rejoining(1, false).await;
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    let held = hub.hold_old_data().unwrap();
+    // A second promotion waits for none.
+    let refused = &ask(old.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(
+        refused.starts_with("ERR PROMOTE_FAILED a promotion is under way already"),
+        "{refused}"
+    );
+    hub.copy_held_at.store(2, Ordering::Relaxed);
+    sleep(Duration::from_millis(300)).await;
+    let incoming = old_directory.path().join(super::copy::INCOMING_NAME);
+    assert!(!incoming.exists());
+    assert_eq!(hub.copy_reached.load(Ordering::Relaxed), 1);
+    // The promotion didn't happen.
+    drop(held);
+    wait_until("the copy is renamed", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 2
+    })
+    .await;
+    assert!(incoming.exists());
+    for promotion in ["REPLICA PROMOTE FORCE", "REPLICA PROMOTE ALONE"] {
+        let refused = &ask(old.address, &[promotion]).await[0];
+        assert!(
+            refused.starts_with("ERR COPY_INCOMPLETE the copy from the primary is complete"),
+            "{refused}"
+        );
+    }
+    assert_eq!(hub.role(), Role::Replica);
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    wait_until("the copy is ready", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&old.monitor);
+    old.stop().await;
+    let old = Server::start_again(old_directory.path(), &primary_settings(), monitor).await;
+    assert_eq!(old.hub.as_ref().unwrap().role(), Role::Replica);
+    assert_eq!(old.timestamps("cpu"), [1, 2, 10]);
+    let files = set_aside_files(old_directory.path());
+    assert!(
+        files.len() == 1 && files[0].ends_with(".changes"),
+        "{files:?}"
+    );
+    old.stop().await;
+    new.stop().await;
+}
+
+/// A server that crashes at any step of a promotion with its old data is, at its next start, either a replica that
+/// waits for a copy, with its changes still set aside, or the primary with its old data and nothing of a copy left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_during_a_promotion_with_the_old_data_leaves_one_of_two_states() {
+    for point in 1..=4 {
+        let Rejoining {
+            old_directory,
+            _new_directory,
+            old,
+            new,
+        } = rejoining(0, true).await;
+        let directory = old_directory.path();
+        // What a copy that a crash interrupted left.
+        let partial = directory.join(super::copy::PARTIAL_NAME).join("copy");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("part"), b"part").unwrap();
+        let hub = Arc::clone(old.hub.as_ref().unwrap());
+        hub.promotion_crashes_after.store(point, Ordering::Relaxed);
+        let answer = &ask(old.address, &["REPLICA PROMOTE FORCE"]).await[0];
+        assert!(
+            answer.starts_with("ERR PROMOTE_FAILED ") && answer.contains(super::promote::CRASH),
+            "{point}: {answer}"
+        );
+        drop(hub);
+        old.stop().await;
+        let old = Server::start(directory, &primary_settings()).await;
+        if point == 1 {
+            // Nothing changed: it gets its copy as before.
+            assert_eq!(old.hub.as_ref().unwrap().role(), Role::Replica);
+            assert!(directory.join(super::rejoin::COPY_WANTED_NAME).exists());
+            let files = set_aside_files(directory);
+            assert!(
+                files.len() == 1 && files[0].ends_with(".changes"),
+                "{files:?}"
+            );
+        } else {
+            check_goes_on_with_old_data(directory, &old).await;
+            write(old.address, "cpu", 7..=7).await;
+        }
+        old.stop().await;
+        new.stop().await;
+    }
+}
+
+/// With failover on, a replica that waits for a copy doesn't stand by itself. A person's `REPLICA PROMOTE FORCE` has
+/// the voters elect it with its old data, and the primary that it was copying from comes back, sets its own changes
+/// aside, and follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_voters_elect_a_forced_replica_with_its_old_data_and_the_other_follows_it() {
+    let mode = super::FailoverMode::On;
+    let Voters {
+        servers: [first, second, witness],
+        addresses,
+        directories,
+    } = start_voters_in(mode, true).await;
+    wait_for_write(first.address, "cpu", 1).await;
+    write(first.address, "cpu", 2..=3).await;
+    wait_until("the replica has every write", || {
+        second.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    // The second server stops receiving changes, and the first confirms three that it lacks.
+    second
+        .hub
+        .as_ref()
+        .unwrap()
+        .cut_from_primary
+        .store(true, Ordering::Relaxed);
+    sleep(Duration::from_millis(1_500)).await;
+    write(first.address, "cpu", 4..=6).await;
+    first.stop().await;
+    wait_until("the second server takes over", || {
+        second.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    wait_for_write(second.address, "cpu", 7).await;
+    assert_eq!(second.timestamps("cpu"), [1, 2, 3, 7]);
+
+    // The first comes back, steps aside, and follows the second: it sets 4 to 6 aside and gets a copy, held midway.
+    let first_settings = voters_settings(mode, true, &addresses, 0);
+    let first = Server::start_on(
+        bind_again(addresses[0]).await,
+        directories[0].path(),
+        &first_settings,
+        EngineOptions::default(),
+    );
+    let hub = Arc::clone(first.hub.as_ref().unwrap());
+    wait_until("the first steps aside", || hub.role() == Role::Replaced).await;
+    hub.copy_held_at.store(3, Ordering::Relaxed);
+    let answer = &ask(first.address, &[&format!("REPLICA OF {}", addresses[1])]).await[0];
+    assert!(
+        answer.starts_with("OK this server had 3 changes with 3 points from "),
+        "{answer}"
+    );
+    wait_until("the copy has begun", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 3
+    })
+    .await;
+
+    // The second is gone. The first doesn't stand by itself while it waits for its copy.
+    second.stop().await;
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(hub.role(), Role::Replica);
+    let answer = &ask(first.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    let expected = format!(
+        "OK this server goes on with its own data, up to position 6 of term 1. It lacks what {} confirmed after \
+         position 3, in term 2, up to at least position 4, 1 change, at ",
+        addresses[1]
+    );
+    assert!(answer.starts_with(&expected), "{answer}");
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    let term = failover_of(&first).term;
+    assert!(term >= 3, "{term}");
+    drop(hub);
+    check_goes_on_with_old_data(directories[0].path(), &first).await;
+    wait_for_write(first.address, "cpu", 8).await;
+
+    // The second comes back in its older term, steps aside, and follows the first: it sets 7 aside and gets a copy.
+    let second_settings = voters_settings(mode, true, &addresses, 1);
+    let second = Server::start_on(
+        bind_again(addresses[1]).await,
+        directories[1].path(),
+        &second_settings,
+        EngineOptions::default(),
+    );
+    let hub = Arc::clone(second.hub.as_ref().unwrap());
+    wait_until("the second steps aside", || hub.role() == Role::Replaced).await;
+    let answer = &ask(second.address, &[&format!("REPLICA OF {}", addresses[0])]).await[0];
+    assert!(
+        answer.starts_with("OK this server had 1 change with 1 point from "),
+        "{answer}"
+    );
+    assert!(answer.contains(" after position 3 "), "{answer}");
+    wait_until("the second received a copy", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&second.monitor);
+    second.stop().await;
+    let listener = bind_again(addresses[1]).await;
+    let second = Server::start_watched(
+        listener,
+        directories[1].path(),
+        &second_settings,
+        EngineOptions::default(),
+        monitor,
+    );
+    assert_eq!(second.hub.as_ref().unwrap().role(), Role::Replica);
+    wait_until("the second has the first's data", || {
+        second.timestamps("cpu") == [1, 2, 3, 4, 5, 6, 8]
+    })
+    .await;
+    second.stop().await;
+    first.stop().await;
+    witness.stop().await;
+}
+
+/// The file that asks for a copy keeps every name that it has, and names only files of changes in `replaced`. A file
+/// that is marked restored never replaces another.
+#[tokio::test]
+async fn copy_wanted_keeps_its_names_and_renames_only_files_of_changes() {
+    let directory = data_directory();
+    let (_engine, hub) = idle_replica(directory.path());
+    let directory = directory.path();
+    let (first, second) = ("1-20261216T104500Z.changes", "1-20261216T104500Z-2.changes");
+    hub.ask_for_copy(&[first]).unwrap();
+    hub.ask_for_copy(&[]).unwrap();
+    hub.ask_for_copy(&[second]).unwrap();
+    assert!(hub.lacks_data());
+    let wanted = directory.join(super::rejoin::COPY_WANTED_NAME);
+    assert_eq!(
+        std::fs::read_to_string(&wanted).unwrap(),
+        format!("{first}\n{second}\n")
+    );
+    // Lines that aren't such a name are ignored, also one that a crash tore.
+    let mut names = std::fs::read_to_string(&wanted).unwrap();
+    names.push_str("../VOTES\nreplaced/x.changes\n1-20261216T1045");
+    std::fs::write(&wanted, names).unwrap();
+    let replaced = directory.join(super::aside::REPLACED_DIRECTORY);
+    std::fs::create_dir_all(&replaced).unwrap();
+    for (name, content) in [
+        (first, "first"),
+        (second, "second"),
+        ("1-20261216T104500Z.restored", "restored before"),
+    ] {
+        std::fs::write(replaced.join(name), content).unwrap();
+    }
+    std::fs::write(directory.join("VOTES"), "votes").unwrap();
+
+    super::rejoin::forget_copy(directory, &mut |_| Ok(())).unwrap();
+    assert!(!wanted.exists());
+    assert!(directory.join("VOTES").exists());
+    let read = |name: &str| std::fs::read_to_string(replaced.join(name)).unwrap();
+    assert_eq!(
+        set_aside_files(directory),
+        [
+            "1-20261216T104500Z-2-2.restored",
+            "1-20261216T104500Z-2.restored",
+            "1-20261216T104500Z.restored",
+        ]
+    );
+    assert_eq!(read("1-20261216T104500Z.restored"), "restored before");
+    assert_eq!(read("1-20261216T104500Z-2.restored"), "first");
+    assert_eq!(read("1-20261216T104500Z-2-2.restored"), "second");
+}
+
+/// A replica that is only behind, and gets a copy for that, goes on with its old data when a person forces it, and the
+/// answer says how many changes it lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_is_only_behind_goes_on_with_its_old_data() {
+    let primary_directory = data_directory();
+    let settings = ReplicationSettings {
+        log_bytes: Some(0),
+        ..primary_settings()
+    };
+    let small_segments = || {
+        let mut options = EngineOptions::default();
+        options.limits.memory.segment_points = 2;
+        options
+    };
+    let primary = Server::start_with(primary_directory.path(), &settings, small_segments()).await;
+    // The replica follows from the first change, since the primary keeps no logs for a replica that isn't there.
+    let replica_directory = data_directory();
+    let following = replica_settings(&primary);
+    let replica = Server::start(replica_directory.path(), &following).await;
+    wait_until("the replica is connected", || {
+        replica.hub.as_ref().unwrap().following().connected
+    })
+    .await;
+    write(primary.address, "cpu", 1..=2).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 2
+    })
+    .await;
+    replica.stop().await;
+    write(primary.address, "cpu", 3..=9).await;
+    wait_until(
+        "the changes that the replica lacks are gone from the logs",
+        || primary.engine.find_change(2).unwrap().is_none(),
+    )
+    .await;
+    // The primary is away while the replica starts, so that the copy is held from its beginning.
+    let address = primary.address;
+    primary.stop().await;
+    let replica = Server::start(replica_directory.path(), &following).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.copy_held_at.store(3, Ordering::Relaxed);
+    let primary = Server::start_on(
+        bind_again(address).await,
+        primary_directory.path(),
+        &settings,
+        small_segments(),
+    );
+    wait_until("the copy has begun", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 3
+    })
+    .await;
+    assert!(!hub.lacks_data());
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    let expected = format!(
+        "OK this server goes on with its own data, up to position 2 of term 1. It lacks what {address} confirmed after \
+         position 2, in term 1, up to at least position 9, 7 changes, at "
+    );
+    assert!(answer.starts_with(&expected), "{answer}");
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    assert_eq!(hub.role(), Role::Primary);
+    drop(hub);
+    wait_until("the copy is deleted", || {
+        !replica_directory
+            .path()
+            .join(super::copy::PARTIAL_NAME)
+            .exists()
+    })
+    .await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2]);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica that asks for a copy with nothing set aside, as one that can't store a change does, goes on with its old
+/// data when a person forces it, and can't say how much it lacks before the copy begins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_asks_for_a_copy_with_nothing_set_aside_goes_on_with_its_old_data() {
+    let primary_directory = data_directory();
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let address = primary.address;
+    write(address, "cpu", 1..=3).await;
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 3
+    })
+    .await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.cut_from_primary.store(true, Ordering::Relaxed);
+    hub.ask_for_copy(&[]).unwrap();
+    assert!(hub.lacks_data());
+    let answer = &ask(replica.address, &["REPLICA PROMOTE"]).await[0];
+    assert!(answer.starts_with("ERR COPY_INCOMPLETE "), "{answer}");
+    let answer = &ask(replica.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    let expected = format!(
+        "OK this server goes on with its own data, up to position 3 of term 1. It lacks what {address} confirmed after \
+         this server's last change, or after their histories split, and can't say how much"
+    );
+    assert!(answer.starts_with(&expected), "{answer}");
+    assert_eq!(hub.role(), Role::Primary);
+    assert!(
+        !replica_directory
+            .path()
+            .join(super::rejoin::COPY_WANTED_NAME)
+            .exists()
+    );
+    drop(hub);
+    write(replica.address, "cpu", 4..=4).await;
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A complete copy that waited while a person's promotion with the old data failed goes in place by itself, also
+/// though the promotion ended the receiving of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_completes_after_a_promotion_failed_goes_in_place_by_itself() {
+    let Rejoining {
+        old_directory,
+        _new_directory,
+        old,
+        new,
+    } = rejoining(1, false).await;
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    hub.promotion_fails.store(true, Ordering::Relaxed);
+    let answer = &ask(old.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(
+        answer.contains("a test makes the promotion fail"),
+        "{answer}"
+    );
+    hub.promotion_fails.store(false, Ordering::Relaxed);
+    assert_eq!(hub.role(), Role::Replica);
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    wait_until("the copy is ready", || hub.has_copy()).await;
+    assert!(
+        old_directory
+            .path()
+            .join(super::copy::INCOMING_NAME)
+            .exists()
+    );
+    drop(hub);
+    let monitor = Arc::clone(&old.monitor);
+    old.stop().await;
+    let old = Server::start_again(old_directory.path(), &primary_settings(), monitor).await;
+    assert_eq!(old.timestamps("cpu"), [1, 2, 10]);
+    old.stop().await;
+    new.stop().await;
+}
+
+/// A copy that fails for lack of room leaves nothing behind, and a person can then promote the replica with its old
+/// data. A promotion without `FORCE` says that this exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_fails_for_lack_of_room_leaves_nothing_behind() {
+    let Rejoining {
+        old_directory,
+        _new_directory,
+        old,
+        new,
+    } = rejoining(3, false).await;
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    hub.copy_disk_full.store(true, Ordering::Relaxed);
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    let partial = old_directory.path().join(super::copy::PARTIAL_NAME);
+    wait_until("the copy failed, and left nothing", || {
+        hub.following()
+            .failure
+            .is_some_and(|failure| failure.contains("failed to write"))
+            && !partial.exists()
+    })
+    .await;
+    assert_eq!(hub.role(), Role::Replica);
+    let refused = &ask(old.address, &["REPLICA PROMOTE"]).await[0];
+    assert!(
+        refused.starts_with(
+            "ERR COPY_INCOMPLETE this replica doesn't have the data of its primary yet, so it can't be promoted. \
+             REPLICA PROMOTE FORCE promotes it with the data that it has, and says what it lacks"
+        ),
+        "{refused}"
+    );
+    let answer = &ask(old.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(
+        answer.starts_with("OK this server goes on with its own data"),
+        "{answer}"
+    );
+    hub.copy_disk_full.store(false, Ordering::Relaxed);
+    drop(hub);
+    check_goes_on_with_old_data(old_directory.path(), &old).await;
+    old.stop().await;
+    new.stop().await;
+}
+
+/// A line of the file asking for a copy that isn't text is ignored like any other that names no file of changes, and
+/// files of changes that can't be renamed don't keep a server from starting: the file stays, for the next start.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_copy_left_that_cant_be_read_or_renamed_doesnt_stop_a_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = data_directory();
+    let (_engine, hub) = idle_replica(directory.path());
+    let directory = directory.path();
+    let wanted = directory.join(super::rejoin::COPY_WANTED_NAME);
+    let replaced = directory.join(super::aside::REPLACED_DIRECTORY);
+    std::fs::create_dir_all(&replaced).unwrap();
+    let (first, second) = ("1-20261216T104500Z.changes", "1-20261216T104500Z-2.changes");
+    for name in [first, second] {
+        std::fs::write(replaced.join(name), name).unwrap();
+    }
+    // A damaged file still takes names.
+    std::fs::write(&wanted, [0xff, 0xfe, b'\n', 0xc3]).unwrap();
+    hub.ask_for_copy(&[first]).unwrap();
+    assert!(!super::rejoin::wants_copy(directory, Role::Primary).unwrap());
+    assert!(!wanted.exists());
+    assert_eq!(
+        set_aside_files(directory),
+        [
+            "1-20261216T104500Z-2.changes",
+            "1-20261216T104500Z.restored"
+        ]
+    );
+
+    hub.ask_for_copy(&[second]).unwrap();
+    std::fs::set_permissions(&replaced, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Someone who may write every directory can't test this.
+    let can_rename = std::fs::write(replaced.join("test"), "").is_ok();
+    let started = super::rejoin::wants_copy(directory, Role::Primary);
+    std::fs::set_permissions(&replaced, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!started.unwrap());
+    if !can_rename {
+        assert!(wanted.exists());
+        assert!(
+            set_aside_files(directory).contains(&second.to_owned()),
+            "{:?}",
+            set_aside_files(directory)
+        );
+        // The next start renames it.
+        assert!(!super::rejoin::wants_copy(directory, Role::Primary).unwrap());
+    }
+    assert!(!wanted.exists());
+    assert!(
+        !set_aside_files(directory).contains(&second.to_owned()),
+        "{:?}",
+        set_aside_files(directory)
+    );
 }

@@ -1,6 +1,7 @@
 # RFC 0026: Automatic failover
 
-- Status: built, and off by default. The weekly test that cuts the network between real processes is missing. It builds on
+- Status: built, and off by default, but **not ready to be relied on yet**: the weekly test that cuts the network
+  between real processes has passed once, and an old primary doesn't follow the new one by itself. It builds on
   [RFC 0021](0021-replication.md). The owner hasn't answered the [questions](#questions-for-the-owner) at the end yet, and
   the code follows their recommendations
 - Roadmap: Milestone 11, "Automated failover design and failure model" and "Split-brain prevention", and Milestone 12,
@@ -77,7 +78,7 @@ Every algorithm for this assumes something. This one assumes:
 
 If the first assumption fails, for example in a virtual machine that is frozen and moved without its clock noticing,
 two servers can accept writes for a short time. The terms of RFC 0021 still make sure that nothing is dropped silently:
-the old primary's last writes end up in its `replaced-<term>-<time>.changes` file.
+the old primary's last writes end up in its `replaced/<term>-<time>.changes` file.
 
 ## Setting it up
 
@@ -96,7 +97,7 @@ answers no queries, and refuses every command but logging in, `VOTE`, `REPLICA`,
 | `failover` | `off` by default. `observe` votes and logs what it would do, but never promotes. `on` promotes |
 | `voters` | The address of every voter, this one included. All of them need the same list |
 | `failover_lease_ms` | How long a primary's lease lasts. 4,000 by default. Voters wait 1,000 more |
-| `max_failover_lag_ms` | A replica whose data may be older than this never [takes over by itself](#who-takes-over): it was further behind at its last contact with the primary, or the other voters heard from the primary for longer after it. 10,000 by default |
+| `max_failover_lag_ms` | A replica whose data may be older than this never [takes over by itself](#who-takes-over): it was further behind at its last contact with the primary, or the other voters heard from the primary for longer after it. 10,000 by default. With `fast`, a primary sends replicas only what it synchronized, every `max_unsynced_ms` / 2, so a replica that keeps up is up to about that plus one synchronization behind: keep the limit well above that, or a busy primary has no replica that may take over |
 | `failover_stall_ms` | How long writes may wait for a [hung disk](#a-hung-disk) before the primary stops asking for a lease. 30,000 by default |
 | `witness` | This server only votes |
 
@@ -298,8 +299,17 @@ The same as an [unplanned promotion](0021-replication.md#what-can-be-lost), and 
 | `always`, `group` | What the primary confirmed and the replica didn't have yet: usually below a second, at most `max_failover_lag_ms` |
 | `fast`, the default | The same, and up to `max_unsynced_ms` more |
 
+**After the network cuts the primary off, more is lost.** It goes on confirming writes alone until its lease runs out,
+up to `failover_lease_ms` (4 seconds by default), and no replica gets them. In the weekly network test that passed on 22
+December 2026, these were 600 to 760 writes per takeover, about 5.5 in 100 of all the writes that were confirmed. After
+a crash it is far less: after `kill -9`, the server's own tests lose the last 30 to 40 milliseconds of writes.
+
 **If the old primary comes back with its disk,** it learns of the new term from the first voter that it reaches, and
-keeps those changes in its `replaced-<term>-<time>.changes` file. `nova-server changes` lists them, as in RFC 0021.
+keeps those changes in its `replaced/<term>-<time>.changes` file. `nova-server changes` lists them, as in RFC 0021.
+Nothing disappears, but a client that reads from the new primary doesn't see them until a person sends them again.
+
+**Failover isn't ready to be relied on yet.** The network test has passed once, and an old primary that comes back
+doesn't follow the new one by itself: a person sends it `REPLICA OF`.
 
 What `failover` adds is that this happens without a person. So the documentation says plainly: a primary that dies can
 lose its last second of writes, and nobody is asked first. Who can't accept that keeps `failover` off, or waits for
@@ -428,7 +438,8 @@ It starts after step 6 of RFC 0021, since it needs promotion and terms. Step 1 c
 
 ## Changes while building it
 
-Steps 1 to 3 of the rollout are built, and step 4 except for its weekly test with a cut network:
+Steps 1 to 4 of the rollout are built. The weekly test with a cut network passed on 22 December 2026, with a witness
+and with three data servers ([run 51200619779](https://github.com/adelekecode/Nova/actions/runs/51200619779)):
 `crates/replication/src/failover` holds the votes and leases without a network, and a simulation checks them, and the
 server votes with them in `failover = "observe"` or `"on"`. These came up, and the code follows them:
 
@@ -448,7 +459,7 @@ server votes with them in `failover = "observe"` or `"on"`. These came up, and t
 | The other replicas follow the new primary as in RFC 0021 | RFC 0021 doesn't have that yet, so failover does it: a replica that learns of a new primary from the voters stores its address in `REPLICATION` and follows it, with the settings for a primary (`primary_user`, `primary_password_file`, `primary_tls`). With `on`, these have to fit every voter, which the server checks at its start |
 | The old primary learns of the new term from the first voter that it reaches | It stops confirming writes at once, and once the voters name the new primary, it becomes `replaced` with its address, as after a planned promotion. What it had confirmed after the new term began is set aside with `REPLICA OF` of RFC 0021, in `replaced/<term>-<time>.changes` |
 | `BEAT` comes from the thread that confirms writes, and stops after `failover_stall_ms` | The engine notes, in an atomic number, since when the oldest store or synchronization of its log that hasn't ended began, in every durability mode. The voter task reads it on every tick, without a lock. Once it reaches `failover_stall_ms`, the primary **stops asking for a lease**, and stops standing: it sends no rounds, so the lease ends as if the primary were paused, and a replica takes over. `BEAT` keeps going, though not as the primary's, since the other voters still need to know whom it reaches. It doesn't send `RELEASE`, so that it can ask again once the disk answers: a `RELEASE` that arrived late could make a voter vote while the lease that it gave again still lasts. A replica takes over after the lease and the extra second, which matters little after `failover_stall_ms`. A full disk refuses writes at once, so it doesn't count |
-| Real processes in the weekly job: `kill -9`, `SIGSTOP`, `iptables`, a hung disk | `crates/server/tests/failover.rs` runs `kill -9` and `SIGSTOP` with every build, with writes in a loop to both servers. Every confirmed write is on the new primary or in the old one's log, and the old primary confirms no write that was sent after the new one confirmed its first. The network cut needs root, so it stays for the weekly job; the hung disk is tested in the server's own tests |
+| Real processes in the weekly job: `kill -9`, `SIGSTOP`, `iptables`, a hung disk | `crates/server/tests/failover.rs` runs `kill -9` and `SIGSTOP` with every build, with writes in a loop to both servers. Every confirmed write is on the new primary or in the old one's log, and the old primary confirms no write that was sent after the new one confirmed its first. The network cut needs root, so it runs in the weekly job, where it first passed on 22 December 2026: a primary cut off from the others, or whose messages didn't arrive, was replaced in 4.6 to 5.3 seconds. `scripts/partition.py` puts each server in a network namespace of its own, and cuts the links between them, in both directions or in one, makes them lossy, or changes them at random, while clients write. It checks that no server confirms a write while another one may still hold a lease, that every confirmed write is on the last primary or in `replaced/`, and that a primary cut off from the others is replaced within 7 seconds; the hung disk is tested in the server's own tests |
 | To measure: the time until a write is confirmed again, below 7 seconds | With the default lease of 4 seconds, **about 4.7 seconds** after `kill -9` and **about 5.2** after `SIGSTOP`, on the machine that built it; with a lease of 1 second, about 1.7 and 2.2. The writes that only the old primary's log had were the last 30 to 40 milliseconds before it stopped, since writes don't wait for replicas. A witness uses **about 11.5 MB** of memory |
 | `REPLICA PROMOTE ALONE` | Built. It writes the file **`FAILOVER_OFF`** next to `VOTES` before anything else, then stops the voter task, so a primary needs no lease from then on and nobody can reach this server with `VOTE`. At a start, the file keeps failover off, and the log says to delete it once the others follow this server again. Sent to a primary that lost its majority, it only turns failover off, so that it writes again. A replica asked to stand that no majority elects hears that `ALONE` exists. The others are added again with `REPLICA OF` of RFC 0021 |
 | A replica that gets a new copy keeps `VOTES` | Putting a copy in place deleted everything in the data directory but the state of replication, so a voter forgot its vote and could have voted twice in one term. It now **keeps `VOTES`**, `FAILOVER_OFF`, and the directory `replaced` |

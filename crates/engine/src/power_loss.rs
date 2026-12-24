@@ -37,7 +37,10 @@ use tempfile::{TempDir, tempdir};
 
 use crate::{
     Description, DiskLimits, Durability, Engine, EngineError, EngineOptions, Hook,
-    checkpoint::tests::{is_long, keeps, limits},
+    checkpoint::{
+        Stage,
+        tests::{is_long, keeps, limits},
+    },
     retention::Moment,
 };
 
@@ -400,6 +403,10 @@ struct Inner {
     space: Space,
     /// How often a log was synchronized while images were collected.
     log_syncs: usize,
+    /// The files of segments when the disk became [`Space::FullUntilFreed`].
+    segments_when_full: Vec<PathBuf>,
+    /// How often deleting one of those made room.
+    freed: usize,
 }
 
 /// Whether the disk still has space.
@@ -412,6 +419,10 @@ enum Space {
     Full {
         has_reserve: bool,
     },
+    /// Nothing more fits after synchronizing this many times, until the file of a segment is deleted.
+    UntilSyncedThenFreed(usize),
+    /// Deleting the file of one of the segments that existed then makes room. Nothing else does.
+    FullUntilFreed,
 }
 
 #[derive(Default)]
@@ -437,6 +448,8 @@ impl Disk {
                 images: collect.then(Images::default),
                 space,
                 log_syncs: 0,
+                segments_when_full: Vec::new(),
+                freed: 0,
             }),
         });
         let watched = Arc::clone(&disk);
@@ -482,7 +495,7 @@ impl Disk {
         inner.use_space(&self.database().join(RESERVE));
         inner.collect(&event);
         // What changed since is not covered.
-        let is_full = matches!(inner.space, Space::Full { .. });
+        let is_full = matches!(inner.space, Space::Full { .. } | Space::FullUntilFreed);
         let state = &mut inner.state;
         match synced {
             Synced::Directory(path) => {
@@ -535,7 +548,7 @@ impl Disk {
     /// Returns whether there was none.
     fn make_room(&self) -> bool {
         let before = mem::replace(&mut self.lock().space, Space::Plenty);
-        matches!(before, Space::Full { .. })
+        matches!(before, Space::Full { .. } | Space::FullUntilFreed)
     }
 
     fn collect(&self, event: &str) {
@@ -552,6 +565,20 @@ impl Inner {
             Space::UntilSynced(0) => Space::Full { has_reserve },
             Space::UntilSynced(times) => Space::UntilSynced(times - 1),
             Space::Full { has_reserve: true } if !has_reserve => Space::Plenty,
+            Space::UntilSyncedThenFreed(0) => {
+                let segments = reserve.with_file_name("segments");
+                let entries = fs::read_dir(segments).into_iter().flatten();
+                let paths = entries.map(|entry| entry.unwrap().path());
+                let is_segment =
+                    |path: &PathBuf| path.extension().is_some_and(|extension| extension == "seg");
+                self.segments_when_full = paths.filter(is_segment).collect();
+                Space::FullUntilFreed
+            }
+            Space::UntilSyncedThenFreed(times) => Space::UntilSyncedThenFreed(times - 1),
+            Space::FullUntilFreed if self.segments_when_full.iter().any(|path| !path.exists()) => {
+                self.freed += 1;
+                Space::Plenty
+            }
             other => other,
         };
     }
@@ -589,7 +616,10 @@ impl Inner {
     }
 
     fn collect(&mut self, event: &str) {
-        let is_early = matches!(self.space, Space::UntilSynced(_));
+        let is_early = matches!(
+            self.space,
+            Space::UntilSynced(_) | Space::UntilSyncedThenFreed(_)
+        );
         let Some(images) = self.images.as_mut().filter(|_| !is_early) else {
             return;
         };
@@ -681,6 +711,8 @@ enum Step {
     Describe(&'static str, &'static str),
     /// Sets a limit for a series. Its length is never reached.
     Keep(&'static str, u64),
+    /// Sets a limit for a series, after which its points before the newest point of all have expired.
+    Expire(&'static str, u64),
     /// Deletes a range from exactly one series.
     Delete(&'static str, i64, i64),
     /// Deletes everything of some series.
@@ -780,7 +812,7 @@ impl Step {
                 let created = engine.create_many_series(vec![(series(name), description)]);
                 created.into_iter().collect()
             }
-            Self::Keep(name, years) => {
+            Self::Keep(name, years) | Self::Expire(name, years) => {
                 let retention = Retention::from_millis(years * YEAR);
                 let set = engine.set_retention(name.parse().unwrap(), retention);
                 set.map(drop)
@@ -807,6 +839,20 @@ impl Step {
             Self::Keep(name, years) => {
                 let retention = Retention::from_millis(years * YEAR);
                 seen.limits.insert((*name).to_owned(), retention);
+            }
+            Self::Expire(name, years) => {
+                let retention = Retention::from_millis(years * YEAR);
+                seen.limits.insert((*name).to_owned(), retention);
+                let newest = seen
+                    .points
+                    .values()
+                    .filter_map(|points| points.keys().last())
+                    .max();
+                let cutoff =
+                    newest.copied().unwrap_or(i64::MIN) - i64::try_from(years * YEAR).unwrap();
+                let points = seen.points.entry((*name).to_owned()).or_default();
+                points.retain(|&time, _| time >= cutoff);
+                seen.points.retain(|_, points| !points.is_empty());
             }
             Self::Delete(name, start, end) => {
                 let points = seen.points.entry((*name).to_owned()).or_default();
@@ -877,6 +923,10 @@ struct Test {
     steps: Vec<Step>,
     /// What can be seen after each number of steps.
     expected: Vec<Seen>,
+    /// Whether every segment must be readable once a start has gone on, since what can't be read has expired.
+    leaves_all_readable: bool,
+    /// How often a merged segment was given up for room.
+    given_up: Arc<AtomicUsize>,
 }
 
 impl Test {
@@ -896,6 +946,8 @@ impl Test {
             },
             steps,
             expected,
+            leaves_all_readable: false,
+            given_up: Arc::default(),
         }
     }
 
@@ -905,7 +957,14 @@ impl Test {
             wall: 1_700_000_000_000,
             steady: Duration::ZERO,
         };
+        let given_up = Arc::clone(&self.given_up);
         let hook = Hook {
+            call: Some(Box::new(move |stage| {
+                if stage == Stage::MergeGivenUp {
+                    given_up.fetch_add(1, SeqCst);
+                }
+                Ok(())
+            })),
             clock: Some(Box::new(move || now)),
             ..Hook::default()
         };
@@ -964,6 +1023,15 @@ impl Test {
                 if look(&engine) != self.expected[found + 1] {
                     return Err("the next step is not visible".to_owned());
                 }
+            }
+            // The background thread already looks for expired points while the log is replayed, and only knows the
+            // newest point afterwards. Then it looks again soon.
+            let started = Instant::now();
+            while self.leaves_all_readable && engine.status().unusable_segments > 0 {
+                if started.elapsed() > Duration::from_secs(10) {
+                    return Err("segments that can't be read are left".to_owned());
+                }
+                thread::sleep(Duration::from_millis(1));
             }
             Ok(())
         });
@@ -1206,6 +1274,116 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
     );
     let (problems, _) = test.recover_all(&of_each_kind(images), false);
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Two segments whose points expire, while the disk can be full, and a point that stays.
+fn expiry_steps() -> Vec<Step> {
+    let later = i64::try_from(2 * YEAR).unwrap();
+    let four = |start: i64| {
+        (start..start + 4)
+            .map(|time| ("mem.used", time, 1.0))
+            .collect()
+    };
+    vec![
+        Step::Write(four(1)),
+        Step::Write(four(5)),
+        Step::Write(vec![("cpu", later, 2.0)]),
+        Step::Expire("mem.used", 1),
+        Step::Write(vec![("cpu", later + 1, 3.0)]),
+    ]
+}
+
+/// Runs all steps on a disk without the space that Nova keeps, which is full from some moment on until the file of a
+/// segment is deleted. Returns the images from then on, or `None` if the disk was never full, and adds how often
+/// deleting a file made room.
+fn fill_up_until_freed(test: &Test, synced: usize, freed: &mut usize) -> Option<Vec<Image>> {
+    let space = Space::UntilSyncedThenFreed(synced);
+    let (disk, watch) = Disk::new(State::default(), Progress::default(), true, space);
+    let engine = test.open(&disk).or_else(|_| {
+        assert!(disk.make_room());
+        test.open(&disk)
+    });
+    let engine = engine.unwrap();
+    for number in 0..test.steps.len() {
+        test.step(&engine, &disk, number);
+        wait_until_idle(&engine);
+        disk.collect("the next step");
+    }
+    let was_full = !matches!(disk.lock().space, Space::UntilSyncedThenFreed(_));
+    *freed += disk.lock().freed;
+    disk.make_room();
+    let started = Instant::now();
+    loop {
+        let status = engine.status();
+        if status.checkpoint_failure.is_none()
+            && status.merge_failure.is_none()
+            && status.unusable_segments == 0
+        {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{status:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(look(&engine), test.expected[test.steps.len()]);
+    drop(engine);
+    drop(watch);
+    let images = disk.lock().images.take().unwrap();
+    was_full.then_some(images.after_losing_power)
+}
+
+/// The same, with a third segment, so that the three are merged. Once the merged segment is written, the manifest may
+/// not fit anymore.
+fn merged_expiry_steps() -> Vec<Step> {
+    let mut steps = expiry_steps();
+    let later = i64::try_from(2 * YEAR).unwrap();
+    let points = (1..4).map(|index| ("cpu", later - index, 1.0));
+    steps.insert(2, Step::Write(points.collect()));
+    steps
+}
+
+/// Without the space that Nova keeps, the files of segments whose points have all expired make room for the manifest
+/// that no longer lists them. Losing power before or after it must leave a database that starts, removes what is left
+/// by itself, and keeps everything else.
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room() {
+    room_is_made_with_the_power(expiry_steps());
+}
+
+/// A merged segment that the manifest can't list takes the room that it needs. Giving it up makes room again, also when
+/// power is lost before, after, or between the two copies of the manifest.
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up() {
+    let given_up = room_is_made_with_the_power(merged_expiry_steps());
+    assert!(given_up > 0);
+}
+
+/// Returns how often a merged segment was given up.
+fn room_is_made_with_the_power(steps: Vec<Step>) -> usize {
+    let mut test = Test::new(steps);
+    test.options.expiry_delay = Duration::ZERO;
+    test.leaves_all_readable = true;
+    let (mut images, mut seen) = (Vec::new(), HashSet::new());
+    let mut freed = 0;
+    for synced in 0.. {
+        let Some(found) = fill_up_until_freed(&test, synced, &mut freed) else {
+            // Otherwise, this would not test everything.
+            assert!(synced > 10, "only {synced}");
+            break;
+        };
+        images.extend(found.into_iter().filter(|image| {
+            let tree = image.state.tree(&HashSet::new(), &Fates::new());
+            seen.insert((tree, image.progress))
+        }));
+    }
+    let given_up = test.given_up.load(SeqCst);
+    println!(
+        "{} images, made room {freed} times, gave up {given_up} merged segments",
+        images.len()
+    );
+    assert!(freed > 0);
+    let (problems, _) = test.recover_all(&images, false);
+    assert!(problems.is_empty(), "{problems:#?}");
+    given_up
 }
 
 /// Writes that are larger than a page, so that what wasn't synchronized can be in several of them.

@@ -9,6 +9,7 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Write},
     net::{SocketAddr, TcpStream},
     path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -65,6 +66,17 @@ fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
     }
 }
 
+/// Returns the size of all segment files.
+fn segment_bytes(directory: &Path) -> u64 {
+    let entries = fs::read_dir(directory.join("segments")).unwrap();
+    let paths = entries.map(|entry| entry.unwrap().path());
+    paths
+        .filter(|path| path.extension().is_some_and(|found| found == "seg"))
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
 fn files(directory: &Path, extension: &str) -> usize {
     let entries = fs::read_dir(directory).unwrap();
     let paths = entries.map(|entry| entry.unwrap().path());
@@ -88,28 +100,105 @@ fn fill_disk(path: &Path) {
     }
 }
 
+/// When the disk fills up.
+#[derive(Clone, Copy, PartialEq)]
+enum Filled {
+    /// While the server runs and writes, which can use the space that it keeps.
+    Running,
+    /// While the server is stopped.
+    Stopped,
+    /// While the server is stopped, after another program used the space that it kept.
+    StoppedWithoutReserve,
+}
+
+/// Tests on `NOVA_TEST_DISK` take turns, since one fills the disk.
+static TEST_DISK: Mutex<()> = Mutex::new(());
+
 /// `NOVA_TEST_DISK` is a directory on a disk that this test can fill up. About 64 MiB are enough.
-#[test]
-fn a_full_disk_recovers_once_data_expires() {
+fn test_disk() -> Option<(std::ffi::OsString, MutexGuard<'static, ()>)> {
     let Some(disk) = env::var_os("NOVA_TEST_DISK") else {
         println!("skipped, since NOVA_TEST_DISK isn't set");
-        return;
+        return None;
     };
-    recovers_once_data_expires(Path::new(&disk));
+    Some((
+        disk,
+        TEST_DISK.lock().unwrap_or_else(PoisonError::into_inner),
+    ))
+}
+
+#[test]
+fn a_full_disk_recovers_once_data_expires() {
+    if let Some((disk, _turn)) = test_disk() {
+        recovers_once_data_expires(Path::new(&disk), Filled::Running);
+    }
+}
+
+#[test]
+fn a_disk_that_fills_up_while_stopped_recovers() {
+    if let Some((disk, _turn)) = test_disk() {
+        recovers_once_data_expires(Path::new(&disk), Filled::Stopped);
+    }
+}
+
+#[test]
+fn a_full_disk_recovers_without_the_space_that_was_kept() {
+    if let Some((disk, _turn)) = test_disk() {
+        recovers_once_data_expires(Path::new(&disk), Filled::StoppedWithoutReserve);
+    }
 }
 
 /// APFS reports free space that can't be used, so this shows whether enough is kept.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_full_disk_recovers_on_a_mac() {
+    on_a_mac(Filled::Running);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_disk_that_fills_up_while_stopped_recovers_on_a_mac() {
+    on_a_mac(Filled::Stopped);
+}
+
+/// Not even an empty file fits then, while APFS still reports some free space.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_full_disk_recovers_on_a_mac_without_the_space_that_was_kept() {
+    on_a_mac(Filled::StoppedWithoutReserve);
+}
+
+#[cfg(target_os = "macos")]
+fn on_a_mac(filled: Filled) {
     if let Some(image) = image::Image::attach() {
-        recovers_once_data_expires(&image.mounted);
+        recovers_once_data_expires(&image.mounted, filled);
     } else {
         println!("skipped, since there is no hdiutil");
     }
 }
 
-fn recovers_once_data_expires(disk: &Path) {
+/// Writes recent points in batches until one is refused. Returns how many were confirmed.
+fn write_until_refused(client: &mut Client, mut timestamp: u128) -> usize {
+    let mut confirmed = 0;
+    // More than the whole disk holds, so this ends.
+    let mut bytes = 0;
+    loop {
+        let mut command = "BATCH".to_owned();
+        for _ in 0..BATCH_POINTS {
+            write!(command, " cpu {timestamp} 1").unwrap();
+            timestamp += 1;
+        }
+        bytes += command.len();
+        assert!(bytes < 64 << 20, "writes were never refused");
+        let answer = client.send(&command);
+        if answer != "OK" {
+            assert!(answer.starts_with("ERR DISK_FULL "), "{answer}");
+            return confirmed;
+        }
+        confirmed += BATCH_POINTS;
+    }
+}
+
+fn recovers_once_data_expires(disk: &Path, filled: Filled) {
     let disk = tempfile::tempdir_in(disk).unwrap();
     let directory = disk.path().join("data");
     let (mut server, mut client) = start(&directory, "--retention=forever");
@@ -134,36 +223,58 @@ fn recovers_once_data_expires(disk: &Path) {
     wait_until("the space for later", || directory.join("RESERVE").exists());
     // The first log stays as a note for earlier versions.
     wait_until("an almost empty log", || files(&directory, "wal") <= 2);
-
-    fill_disk(&disk.path().join("filler"));
-    let mut recent = 2;
-    let refused = loop {
-        // The last block of the log can still have room.
-        let answer = client.send(&format!("WRITE cpu {} 1", now() + 1));
-        if answer != "OK" {
-            break answer;
-        }
-        recent += 1;
-        assert!(recent < 100_000);
-        thread::sleep(Duration::from_millis(2));
-    };
-    assert!(refused.starts_with("ERR DISK_FULL "), "{refused}");
     let count = format!("QUERY cpu 0 {} COUNT", i64::MAX);
+    // The two recent points so far.
+    let mut recent = 2;
+    if filled == Filled::Running {
+        fill_disk(&disk.path().join("filler"));
+        // The last block of the log, or the space that the server gave up, can still have room.
+        recent += write_until_refused(&mut client, now() + 2);
+    }
     let all = client.send(&count);
-    let expected = format!(" {}", POINTS - 1 + recent);
-    assert!(all.ends_with(&expected), "{all}");
+    assert!(all.ends_with(&format!(" {}", POINTS - 1 + recent)), "{all}");
+    server.kill();
+    // Another program fills the disk while the server is stopped. A running server could use the space it keeps before
+    // the disk is full, and then not have it at the start.
+    if filled == Filled::StoppedWithoutReserve {
+        fs::remove_file(directory.join("RESERVE")).unwrap();
+    }
+    if filled != Filled::Running {
+        fill_disk(&disk.path().join("filler"));
+    }
+    let stored = segment_bytes(&directory);
 
     // It can start like this. Deleting what has expired then makes room.
-    server.kill();
     let (mut server, mut client) = start(&directory, "--retention=1d");
-    wait_until("writes", || {
-        client.send(&format!("WRITE other {} 1", now())) == "OK"
-    });
+    let started = Instant::now();
+    loop {
+        let answer = client.send(&format!("WRITE other {} 1", now()));
+        if answer == "OK" {
+            break;
+        }
+        if started.elapsed() >= PATIENCE {
+            server.kill();
+            let (_, output) = server.wait_for_exit();
+            panic!(
+                "waited for writes, the last answer was: {answer}\nwhat the server wrote:\n{output}"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Only the recent points are left.
     let left = client.send(&count);
     assert!(left.ends_with(&format!(" {recent}")), "{left}");
-    wait_until("the last segment", || {
-        files(&directory.join("segments"), "seg") == 1
-    });
+    if filled == Filled::Running {
+        // The files of the expired points are gone. The recent points can be in several small segments, since writes
+        // went on until the disk was full.
+        wait_until("the space of expired points", || {
+            segment_bytes(&directory) < stored / 10
+        });
+    } else {
+        wait_until("the last segment", || {
+            files(&directory.join("segments"), "seg") == 1
+        });
+    }
     server.kill();
 }
 

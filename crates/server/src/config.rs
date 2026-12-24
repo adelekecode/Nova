@@ -446,7 +446,8 @@ fn settings() -> Vec<Setting> {
             "How old a replica's data may be, in milliseconds, and the replica still take over by itself: how far \
              behind its primary it was at its last contact, and how long the primary went on after that, by what the \
              other voters heard, less the second in which a replica hears from its primary. Set on the replica; the \
-             voters use the value that it sends",
+             voters use the value that it sends. With the fast durability, a replica that keeps up is up to about \
+             half of max_unsynced_ms behind, plus one synchronization, so keep it well above that",
             |config| &mut config.replication.failover.max_lag_ms,
         )
         .at_least(1),
