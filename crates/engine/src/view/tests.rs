@@ -725,6 +725,58 @@ fn damage_leaves_out_only_the_damaged_block_where_it_is_needed() {
     assert_eq!(run(&engine, &last)[0].points.len(), 200);
 }
 
+/// Blocks stored as runs give the answers that the same points give in memory, where they are read one by one, to the
+/// last bit.
+#[test]
+fn blocks_of_runs_give_the_answers_of_their_points() {
+    let points = || {
+        // Values that change every 300 points, at a regular interval, with sums that round.
+        (0..20_000_i32).map(|time| {
+            (
+                key("cpu"),
+                Point::new(i64::from(time) * 10, f64::from(time / 300) * 0.1),
+            )
+        })
+    };
+    let (on_disk, in_memory) = (tempdir().unwrap(), tempdir().unwrap());
+    let disk = Engine::open_with_limits(on_disk.path(), limits(20_000)).unwrap();
+    let memory = Engine::open_with_limits(in_memory.path(), limits(1_000_000)).unwrap();
+    for engine in [&disk, &memory] {
+        let points: Vec<_> = points().collect();
+        for batch in points.chunks(500) {
+            engine.write_batch(batch.iter().cloned()).unwrap();
+        }
+    }
+    wait_until_idle(&disk);
+    assert_eq!(
+        (disk.disk_segment_count(), memory.disk_segment_count()),
+        (1, 0)
+    );
+
+    let functions = [
+        Function::Min,
+        Function::Max,
+        Function::Sum,
+        Function::Count,
+        Function::Avg,
+        Function::Rate,
+    ];
+    // No block lies within one bucket, so none is answered from its statistics.
+    for (function, width) in functions
+        .into_iter()
+        .flat_map(|function| [(function, 70), (function, 9_990)])
+    {
+        let query = query(
+            "cpu",
+            (15, 150_000),
+            aggregation(function, Some(width), &[]),
+        );
+        let [from_disk, from_memory] =
+            [&disk, &memory].map(|engine| format!("{:?}", run(engine, &query)));
+        assert_eq!(from_disk, from_memory, "{function:?} by {width}");
+    }
+}
+
 /// Copies a store whose only segment has version 1, and returns where that is.
 fn copy_first_version(directory: &Path) -> PathBuf {
     let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/../storage/tests/golden/v1");

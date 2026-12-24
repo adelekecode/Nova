@@ -415,18 +415,23 @@ impl<'a> Source for Reader<'a> {
         Ok(Columns { timestamps, values })
     }
 
-    /// Reads a block on disk as runs where both its columns store them so. A view that knows of lost points reads
-    /// columns, as [`Source::read`] does.
+    /// Reads a block on disk as runs where both its columns store them so, and everything else as [`Source::read`]
+    /// does.
     fn read_runs(&self, chunk: &Chunk<'a>) -> Result<Contents<'_>, SourceError> {
         let Chunk::Disk(block, _) = chunk else {
             return self.read(chunk).map(Contents::Columns);
         };
-        if self.gaps.is_some() {
-            return self.read(chunk).map(Contents::Columns);
-        }
         self.blocks_read.increment();
         let files = &mut self.files.borrow_mut();
-        Ok(match block.read_points(files).map_err(storage_error)? {
+        let points = match &self.gaps {
+            Some(lost) => {
+                gaps::read_points(lost.book, lost.repeated, files, block, lost.noticed_ms)
+                    .map_err(storage_error)?
+                    .ok_or_else(|| SourceError::lost("CORRUPT", "a block can't be read"))?
+            }
+            None => block.read_points(files).map_err(storage_error)?,
+        };
+        Ok(match points {
             BlockPoints::Columns((timestamps, values)) => Contents::Columns(Columns {
                 timestamps: Cow::Owned(timestamps),
                 values: Cow::Owned(values),
