@@ -1071,8 +1071,9 @@ impl Checkpointer {
         match nova_storage::on_disk(|| recovery::remove_oldest_kept(&self.shared.directory)) {
             Ok(Some(note)) => {
                 self.kept_removed_at = Some(Instant::now());
-                // At once, so that the status no longer shows it.
+                // At once and before it counts, so that the status never shows files that count as deleted.
                 self.damaged_logs_at = Instant::now();
+                self.read_damaged_logs();
                 self.shared.metrics.damaged_logs_removed.increment();
                 warn!(
                     log = note.log,

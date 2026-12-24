@@ -8,6 +8,10 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
+  whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
+  rules into another series. They are counted from the times alone, without reading points.
+  [Commands](docs/COMMANDS.md#seeing-what-a-command-would-remove)
 - **`nova-server restore --allow-damage` restores what is left of a backup that was damaged since it was made.** It
   copies damaged segments as they are for `repair`, leaves out those that can't be opened with notes that queries
   report, and with `--without RULES` or `--without DESCRIPTIONS` restores without a damaged file of limits, keeping
@@ -409,6 +413,12 @@ Nova has not had a release yet.
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
   for searches without a metric. A database that was restored from a backup with such gaps lists the series that the
   backup names. `/status` shows a [problem](docs/guides/problems/segments-missing.md) while a segment can't be read.
+- **`/metrics` names the takeovers `nova_failovers_total`** and the messages between voters that were dropped
+  `nova_failover_messages_dropped_total`, as the documentation says. Both names ended in `_total` twice, so an alert
+  for a takeover never fired. Change a dashboard or an alert that uses the name with `_total_total`.
+  [Alerts for a pair](docs/guides/pairs.md#on-three-machines)
+- **Only a primary shows `nova_replicas`.** A witness and a server that was replaced showed 0, which looked like a
+  primary that has no copy of its writes.
 - **A backup warns of a segment with a damaged index only if its points would be lost.** Nova keeps a copy of each index
   and uses it at the next start, but the warning said that the database couldn't be opened again. It now appears only if
   the copy is damaged too, and says that the points in these segments can't be read anymore after a stop.
@@ -450,6 +460,10 @@ Nova has not had a release yet.
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
   the server was killed could be lost in the same way.
+- **Losing power after a write had failed on a full or failing disk could lose later writes, also with `group` and
+  `always`.** The failed write could cost the log a note of how far it was synchronized. The next start then cut the log
+  at that place, with everything after it. Nova now starts a new log after such a failure, and refuses writes until it
+  has one.
 - Writes could be refused with `MEMORY_LIMIT` although merging segments would have made room for them. This could
   happen with nearly full memory, if points moved to disk at that very moment. Such a write now waits for the merge.
 - After a full disk, writes could be refused with `MEMORY_LIMIT` for up to a minute longer than necessary. This could

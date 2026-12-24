@@ -66,6 +66,8 @@ For work on the website or the server, `node nova-console/server/test/local.mjs`
 | `ASSISTANT_QUESTIONS_PER_DAY` | Questions that all people together can ask the assistant in a day. Once they are used up, only people with Pro can ask more. Default: 300. |
 | `BACKUP_URL`, `BACKUP_BUCKET`, `BACKUP_ACCESS_KEY_ID`, `BACKUP_SECRET_ACCESS_KEY`, `BACKUP_KEY` | Where the encrypted backups of each night go: Cloudflare R2, or any storage that speaks S3. All five are needed. Without `BACKUP_URL`, there are no backups. [`deploy/README.md`](deploy/README.md#backups) explains them. |
 | `BACKUP_HOUR` | The hour in UTC at which the backups start. Default: 3. |
+| `ADMIN_GITHUB_IDS` | Who can use the [admin site](#admin-site-cloudflare-pages): the numbers of their GitHub accounts, with commas between them. `https://api.github.com/users/<name>` has the number of a name as `id`. Without it and the next one, there is no admin site. |
+| `ADMIN_URL` | Address of the admin site, which is another one than `WEB_URL`. Needs HTTPS unless it is this machine. |
 | `PORT` | Listens on this port of all addresses. Railway sets it. |
 | `LISTEN` | Address and port if there is no `PORT`. Default: `127.0.0.1:4401`. |
 | `NOVA_SERVER` | The program `nova-server`. Set in the image. |
@@ -85,7 +87,7 @@ Use **another GitHub app** than the one for your machine, because an app has one
 
 ### Server: Railway
 
-This is how the hosted console runs. Railway keeps no files between deploys unless the service has a volume at `/data`, so without one, every deploy empties every database.
+This is how the hosted console runs. Railway keeps no files between deploys unless the service has a volume at `/data`, so without one, every deploy empties every database. The server looks for that when it starts, and its log then has an error with `THE DATABASES ARE LIKELY TO BE LOST`.
 
 Everything happens in Railway's dashboard. [`server/.env.railway.example`](server/.env.railway.example) holds the variables.
 
@@ -98,6 +100,8 @@ Everything happens in Railway's dashboard. [`server/.env.railway.example`](serve
 7. **Deploy**, and open `/health` at that address. The server only answers once it has reached Postgres and started. Later, it doesn't ask Postgres again for this.
 
 Railway deploys again for every push to the branch. **Settings > Watch Paths** can keep it to `/nova-console/server/**`, `/crates/**`, `/Cargo.toml` and `/Cargo.lock`. A deployment takes the databases away for a moment, because only one server can use the volume at a time. Run exactly one replica.
+
+**Before an update of a server that people use,** read [how it goes and how to go back](docs/updating.md): what to check first, what the log says when it worked, and when the older version can't open a database anymore.
 
 ### Server: a VPS
 
@@ -119,6 +123,24 @@ Use the address of the website as `WEB_URL` of the server, and for the GitHub ap
 
 The free plan includes 100,000 function requests a day. An open console makes about 1,000 an hour while it is visible.
 
+### Admin site: Cloudflare Pages
+
+A second site from the same code, for the people who run the server. It shows what needs attention, everybody with an account, every database with the reason if it isn't running, what people do in the console, and the state of the server and its backups. It changes nothing, and has no points and no names of metrics.
+
+Create another Pages project for the same repository, with the same fields as the website but for these two:
+
+| Field | Value |
+|---|---|
+| Build command | `npm run build:admin` |
+| Build output directory | `dist-admin` |
+
+Then set `ADMIN_URL` to the address of this project and `ADMIN_GITHUB_IDS` to your GitHub number at the server, and deploy the server. The GitHub app stays as it is, because GitHub sends admins back to the website, which passes them on.
+
+- The server checks the list at every request. Whoever is taken off it is out as soon as the server has started with the new list.
+- The admin site has a session of its own, for 7 days. So one GitHub account can be signed in to the console and to the admin site at once, signing out of one leaves the other as it is, and neither session works at the other site.
+
+On this machine, `npm run dev:admin` shows it at <http://localhost:4410>, beside `npm run dev`. With `local.mjs`, ada is an admin and bola isn't. With a GitHub app, put `ADMIN_URL=http://localhost:4410` and your number into `server/.env`.
+
 ## Limits and safety
 
 - What each database can use is in [`server/src/limits.rs`](server/src/limits.rs). The website shows these numbers, so they only have to change there.
@@ -129,13 +151,18 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 - Imported files are read in the browser. Only their points reach the server, with the same checks as those of programs.
 - The Data page gets new points over a WebSocket from this server, so it only shows live what is written through this server.
 - Alerts go to the Discord or Slack channels and the webhooks that somebody adds, with the names of series and their values. A webhook has to be on the public internet, and each message to it is signed.
-- **Backups need the `BACKUP_` settings.** Without them, the volume holds the only copy of all databases.
+- What people do with a database in the console is recorded for the page Activity: who did what, and when. Entries are kept for 90 days, at most 5,000 for each database, and go with their database or account. They have no addresses, no secrets of keys and no values of points.
+- **Backups need the `BACKUP_` settings.** Without them, the volume holds the only copy of all databases. A database whose files are missing when the server starts comes back from its last backup by itself, as [`deploy/README.md`](deploy/README.md#what-comes-back-by-itself) says.
 
 ## Test
 
 ```bash
 node --test nova-console/server/test/console.test.mjs
 node --test nova-console/server/test/ending.test.mjs
+node --test nova-console/server/test/restore.test.mjs
+node --test nova-console/server/test/failing.test.mjs
+node --test nova-console/server/test/activity.test.mjs
+node --test nova-console/server/test/admin.test.mjs
 ```
 
 This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`.
@@ -145,5 +172,5 @@ cd nova-console/server && cargo test
 ```
 
 ```bash
-cd nova-console/web && npm run check && node --test src/import/import.test.mjs src/lib/*.test.mjs
+cd nova-console/web && npm run check && node --test src/import/import.test.mjs src/lib/*.test.mjs src/admin/*.test.mjs
 ```

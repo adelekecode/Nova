@@ -103,7 +103,7 @@ export function Strip({ points, from, to, period, label, onChange }: Props) {
           </svg>
           <div {...part("window", "The part that the chart shows", start)} className="absolute top-0 cursor-grab rounded-md border-[1.5px] border-accent active:cursor-grabbing" style={{ left: x(start), width: Math.max(x(end) - x(start), 8), height: HEIGHT - BOTTOM, background: "color-mix(in oklab, var(--accent) 16%, transparent)" }} />
           {([["start", "Where it begins", start], ["end", "Where it ends", end]] as const).map(([name, text, time]) => (
-            <div key={name} {...part(name, text, time)} className="absolute top-0 grid w-4 -translate-x-1/2 cursor-ew-resize place-items-center" style={{ left: name === "start" ? x(start) - apart : x(end) + apart, height: HEIGHT - BOTTOM }}>
+            <div key={name} {...part(name, text, time)} className="absolute top-0 grid w-6 -translate-x-1/2 cursor-ew-resize place-items-center" style={{ left: name === "start" ? x(start) - apart : x(end) + apart, height: HEIGHT - BOTTOM }}>
               <span className="h-4 w-1.5 rounded-full bg-accent shadow-[0_0_0_2px_var(--surface)]" />
             </div>
           ))}

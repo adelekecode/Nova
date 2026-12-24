@@ -1346,6 +1346,7 @@ mod tests {
         let is_shown = |is_full: u8| {
             let metrics = monitor.exposition();
             assert!(metrics.contains("\nnova_memory_short 0\n"), "{metrics}");
+            assert!(!metrics.contains("_total_total"), "{metrics}");
             metrics.contains(&format!("\nnova_series_nearly_full {is_full}\n"))
         };
         assert!(is_shown(0) && !monitor.describe().contains("problem"));

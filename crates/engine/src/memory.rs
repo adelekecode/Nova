@@ -906,6 +906,18 @@ impl Memory {
         on_disk.map(|(_, last)| last).chain(in_memory).max()
     }
 
+    /// Returns the earliest and the latest timestamp of any point, also of those that are deleted or have expired but
+    /// are still in a segment.
+    pub fn span(&self) -> Option<(i64, i64)> {
+        let on_disk = self.disk.iter().filter_map(|segment| segment.span());
+        let in_memory = self
+            .segments()
+            .filter_map(|segment| Some((segment.oldest?, segment.newest?)));
+        on_disk
+            .chain(in_memory)
+            .reduce(|(oldest, newest), (first, last)| (oldest.min(first), newest.max(last)))
+    }
+
     /// Returns the number of points in all segments, including those on disk.
     pub fn points(&self) -> usize {
         self.disk_points + self.segments().map(|segment| segment.points).sum::<usize>()
@@ -990,6 +1002,8 @@ pub struct Segment {
     buffer_bytes: usize,
     /// The latest timestamp of any point.
     newest: Option<i64>,
+    /// The earliest timestamp of any point.
+    oldest: Option<i64>,
     /// The number of the log that all points are from.
     log: u64,
     /// When the first point arrived.
@@ -1041,6 +1055,10 @@ impl Segment {
         }
         self.buffer_bytes += buffer.bytes() - bytes_before;
         self.newest = self.newest.max(Some(point.timestamp));
+        self.oldest = Some(
+            self.oldest
+                .map_or(point.timestamp, |oldest| oldest.min(point.timestamp)),
+        );
     }
 
     pub fn is_empty(&self) -> bool {

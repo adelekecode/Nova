@@ -11,6 +11,7 @@ import { periodOf, SeriesResult } from "../explore/result.tsx";
 import { call, get, messageOf, type Answer, type Metric, type SavedQuery } from "../lib/api.ts";
 import { count, duration, plural } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
+import { say } from "../lib/say.ts";
 import { useSession } from "../lib/session.tsx";
 import { Button, IconButton, Problem, Segments } from "../ui/basics.tsx";
 import { Command } from "../ui/code.tsx";
@@ -118,6 +119,7 @@ function Workbench() {
     try { entry.answer = await call<Answer>("POST", `/databases/${database.id}/command`, { command }); } catch (error) { entry.error = messageOf(error); }
     change(id, { entry });
     setBusy(false);
+    if (entry.answer) say(spoken(entry.answer));
     if (entry.answer && /^(write|batch)\b/i.test(command)) metrics.reload();
   };
   const fill = (command: string) => {
@@ -141,13 +143,13 @@ function Workbench() {
     <div className="flex min-w-0 flex-col lg:h-svh">
       <h1 className="sr-only">Query</h1>
       <div className="flex h-12 shrink-0 items-stretch border-b border-line bg-surface">
-        <div role="tablist" aria-label="Queries" className="scroll-x flex min-w-0 flex-1 [scrollbar-width:none]">
+        <div role="group" aria-label="Queries" className="scroll-x flex min-w-0 flex-1 [scrollbar-width:none]">
           {tabs.map((one) => (
             <div key={one.id} className={`group relative flex max-w-60 min-w-28 shrink-0 items-center border-r border-line pr-1 ${one === tab ? "bg-ground shadow-[inset_0_-2px_0_var(--accent)]" : "hover:bg-sunken"}`}>
-              <button type="button" role="tab" aria-selected={one === tab} title={one.text || undefined} onClick={() => setState((state) => ({ ...state, current: one.id }))} className="flex h-full min-w-0 flex-1 items-center pl-4 text-left text-[13px] focus-visible:-outline-offset-2">
+              <button type="button" aria-current={one === tab || undefined} title={one.text || undefined} onClick={() => setState((state) => ({ ...state, current: one.id }))} className="flex h-full min-w-0 flex-1 items-center pl-4 text-left text-[13px] focus-visible:-outline-offset-2">
                 <span className={`truncate ${one.text ? "font-mono" : "text-muted"}`}>{one.text.replace(/^query\s+/i, "") || "New query"}</span>
               </button>
-              <button type="button" aria-label="Close this query" onClick={() => close(one.id)} className={`grid size-7 shrink-0 place-items-center rounded-md text-faint hover:bg-line hover:text-ink ${one === tab ? "" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"}`}><Icon name="close" size={14} /></button>
+              <button type="button" aria-label={`Close ${one.text || "the new query"}`} onClick={() => (close(one.id), input.current?.focus())} className={`grid size-7 shrink-0 place-items-center rounded-md text-faint hover:bg-line hover:text-ink ${one === tab ? "" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"}`}><Icon name="close" size={14} /></button>
             </div>
           ))}
           <IconButton icon="plus" label="New query" onClick={() => open()} className="m-2 shrink-0" />
@@ -172,6 +174,12 @@ function Workbench() {
   );
 }
 
+/** What came back, in a few words. */
+const spoken = (answer: Answer): string =>
+  answer.kind === "series" ? `Answer: ${count(answer.series.length)} series, ${plural(answer.series.reduce((sum, series) => sum + series.points.length, 0), "point")}`
+    : answer.kind === "text" ? answer.text.slice(0, 200)
+    : `Answer: ${plural((answer.kind === "names" ? answer.names : answer.kind === "counts" ? answer.rows : answer.facts).length, "row")}`;
+
 /** What can be done with an empty tab. */
 function Start({ databaseId, examples, history, onFill, onRun }: { databaseId: string; examples: ReturnType<typeof examplesFor>; history: string[]; onFill: (command: string) => void; onRun: (command: string) => void }) {
   const row = "grid w-full gap-x-6 gap-y-0.5 px-4 py-2.5 text-left transition-colors hover:bg-sunken focus-visible:-outline-offset-2";
@@ -179,7 +187,7 @@ function Start({ databaseId, examples, history, onFill, onRun }: { databaseId: s
   const [problem, setProblem] = useState<string>();
   const forget = async (id: string) => {
     setProblem(undefined);
-    try { await call("DELETE", `/databases/${databaseId}/saved/${id}`); } catch (error) { setProblem(messageOf(error)); }
+    try { await call("DELETE", `/databases/${databaseId}/saved/${id}`); say("Removed"); } catch (error) { setProblem(messageOf(error)); }
     saved.reload();
   };
   return (

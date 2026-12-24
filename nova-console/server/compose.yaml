@@ -23,6 +23,8 @@ services:
       BACHS_PRO_MONTHLY: ${BACHS_PRO_MONTHLY:-}
       BACHS_PRO_YEARLY: ${BACHS_PRO_YEARLY:-}
       DISCORD_BILLING_WEBHOOK: ${DISCORD_BILLING_WEBHOOK:-}
+      ADMIN_GITHUB_IDS: ${ADMIN_GITHUB_IDS:-}
+      ADMIN_URL: ${ADMIN_URL:-}
     ports:
       # Only for this machine. Without the address, everybody in the same network could reach it.
       - "127.0.0.1:4401:4401"

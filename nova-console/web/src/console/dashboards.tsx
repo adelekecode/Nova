@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Link,
   Navigate,
@@ -19,6 +19,7 @@ import {
   type Dashboard,
 } from "../lib/api.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
+import { say } from "../lib/say.ts";
 import { useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -274,6 +275,7 @@ function Board({
     [answers.data],
   );
   const close = () => setEditing(undefined);
+  const board = useRef<HTMLDivElement>(null);
 
   const show = (next: Partial<Dashboard>) =>
     dashboards.show(
@@ -281,18 +283,19 @@ function Board({
         one.id === dashboard.id ? { ...one, ...next } : one,
       ),
     );
-  const change = async (next: Partial<Dashboard>) => {
+  const change = async (next: Partial<Dashboard>, said = "Saved") => {
     const { name, charts } = { ...dashboard, ...next };
     await call("PUT", path, { name, charts });
     show({ name, charts });
+    say(said);
     dashboards.reload();
   };
   /** For changes that have no form which could show a problem. */
-  const changeNow = async (charts: Chart[]) => {
+  const changeNow = async (charts: Chart[], said?: string) => {
     setError(undefined);
     show({ charts });
     try {
-      await change({ charts });
+      await change({ charts }, said);
     } catch (error) {
       (setError(error), show(dashboard));
     }
@@ -301,12 +304,22 @@ function Board({
     const next = [...charts];
     const [chart] = next.splice(index, 1);
     next.splice(index + by, 0, chart!);
-    void changeNow(next);
+    void changeNow(
+      next,
+      `${chart!.title} is chart ${index + by + 1} of ${next.length} now`,
+    );
+    // Its menu moves with it, and so does whoever uses it.
+    setTimeout(() =>
+      board.current
+        ?.querySelectorAll<HTMLElement>(":scope > section summary")
+        [index + by]?.focus(),
+    );
   };
   const replace = (index: number, chart: Chart) =>
     charts.map((old, at) => (at === index ? chart : old));
   const remove = async () => {
     await call("DELETE", path);
+    say(`${dashboard.name} is deleted`);
     dashboards.show(dashboards.list.filter((one) => one.id !== dashboard.id));
     navigate(`/app/${database.id}/dashboards`, { replace: true });
     dashboards.reload();
@@ -437,6 +450,7 @@ function Board({
 
           {charts.length ? (
             <div
+              ref={board}
               data-tour="charts"
               className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"
             >
@@ -457,7 +471,10 @@ function Board({
                     )
                   }
                   onRemove={() =>
-                    changeNow(charts.filter((_, at) => at !== index))
+                    changeNow(
+                      charts.filter((_, at) => at !== index),
+                      `${chart.title} is removed`,
+                    )
                   }
                 />
               ))}

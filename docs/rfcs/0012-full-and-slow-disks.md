@@ -263,6 +263,97 @@ Merges take longer in parts: 9% at 125 MB/s, for the same number of bytes, and a
 A limit on merges would be worth it if it brought C clearly closer to B. With files synced in parts, 99% of writes wait
 hardly longer with merges on the slowest disk. What is left is that a few writes wait for some tenths of a second.
 
+### Giving way to the log
+
+This was built and measured, and left out. After each part, a merge waited until the log's writes and syncs that were
+under way had ended, unless merges fell behind or memory or the disk ran short. It counted the time in
+`nova_merge_paused_seconds_total`.
+
+With `fast`, merges almost never met log work at the end of a part: they waited at most 0.13 seconds in a run with
+about 200 seconds of merging, at 20 MB/s and without a limit. The waits of writes were the same as without it, within
+what differs between machines. The middle of three runs in milliseconds, from two pairs of runs on 2026-12-24:
+
+| Disk | Pair | 99% without | 99% with | Longest without | Longest with | Merging without | Merging with |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 MB/s, 200 operations/s | 1 | 0.52 | 1.77 | 238 | 246 | 187 s | 199 s |
+| | 2 | 0.88 | 14.98 | 198 | 263 | 185 s | 208 s |
+| 125 MB/s, 3,000 operations/s | 1 and 2 | 0.63 | 0.48 | 20 | 19 | 92 s | 96 s |
+| No limit | 1 | 18.04 | 0.76 | 244 | 159 | 128 s | 90 s |
+| | 2 | 0.71 | 0.78 | 30 | 17 | 83 s | 90 s |
+
+The machines were the cause where a column stands out. The one at 20 MB/s with the change in the second pair was slow
+without merges too, with 2 to 3 ms for 99% of writes, and so was the one without a limit and without the change in the
+first pair. At 125 MB/s, each pair had one machine whose disk was slower than the limit, so these two runs are from
+different pairs.
+
+It wasn't measured with `always` or `group`, where every write waits for a sync and could meet a merge's part more
+often.
+
+### Parts that follow the disk
+
+At 20 MB/s, the longest waits of writes were 200 to 250 ms, about ten times in five minutes, and the 99th percentile
+stayed below 2 ms. Each came when a full segment in memory was sealed and a new log started. That syncs three times
+while writes wait: the end of the old log, and the new file with its directory. If a part of a merge is on its way to
+the disk at that moment, these syncs wait for it: 4 MiB at 20 MB/s take 210 ms. Giving way can't help, since it acts
+only between parts.
+
+Redis syncs every 4 MiB, a fixed size, when it writes its log again or saves a snapshot (`REDIS_AUTOSYNC_BYTES`, and
+`aof-rewrite-incremental-fsync` and `rdb-save-incremental-fsync`, both on by default). On Linux, it starts writing each
+4 MiB with `sync_file_range` and then waits for the 4 MiB before, so up to 8 MiB can be on their way. Redis does this
+for a few large files now and then, and starts a new log only for a rewrite. Nova merges much more often, and
+starts a new log with every segment, so the time of one part counts for writes more often.
+
+**Tried and left out:** parts whose size followed from how long the last one took on the same disk, aiming at 50 ms,
+between 256 KiB and 4 MiB, halving at most after a slow part and growing back by an eighth after a fast one. It had to
+make the longest waits at 20 MB/s clearly shorter, with merges at most about 10% longer, and change nothing on fast
+disks. Measured on 2026-12-24 against the same script without it, the middle of three runs and one with `always`:
+
+| Disk | | 99% of writes, without and with | Longest write, without and with | Seconds with a wait over 100 ms | Merging |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 20 MB/s | `fast`, with merges | 0.38 and 7.05 ms | 233 and 248 ms | 12–19 and 7–18 | 267 and 167–184 s |
+| | `always`, without merges | 0.81 and 938 ms | 16 and 1,378 ms | 0 and 179 | |
+| 125 MB/s | `fast`, with merges | 0.17 and 0.15 ms | 18 and 27 ms | 0 and 0 | 121 and 140 s |
+| | `always`, with merges | 1.43 and 13.17 ms | 18 and 54 ms | 0 and 0 | |
+
+The longest wait at 20 MB/s didn't get shorter, and fast disks got slower. The runs with `always` show why: the time of a
+sync includes the time it waits behind other syncs, such as those of the log for every write. So a busy log made the
+parts small, small parts need more syncs for the same bytes, and a disk with a limit on operations per second, as most
+disks in the cloud have, then had even less time for the log. The two machines differed too, so the numbers are not
+exact, but none of them meets the condition. Parts stay at a fixed 4 MiB, as in Redis.
+
+### Next step: a new log without waiting
+
+A new log could be created and synced before it is needed, outside the lock that writes need. Only the sync of the old
+log's end would remain while writes wait. This changes what a start may find in the directory, an empty log that
+nothing refers to yet, so it belongs with the start and the log's format, and isn't built.
+
+### Reads, and syncs for every write
+
+Since 2026-12-24, `scripts/slow_disk.sh` also has a client that reads the latest points of one series after another
+during every run, and runs each server once more with `always`, at 100 requests per second. The reader takes a core, so
+merges took longer than in the runs above. In milliseconds, the middle of three runs, and one run for `always`:
+
+| Disk | | 99% of writes | Longest write | 99% of reads | Longest read |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 20 MB/s, 200 operations/s | `fast`, without merges | 0.17 | 16 | 0.25 | 16 |
+| | `fast`, with merges | 0.38 | 233 | 0.19 | 21 |
+| | `always`, without merges | 0.81 | 16 | 0.19 | 15 |
+| | `always`, with merges | **54** | 264 | 0.15 | 15 |
+| 125 MB/s, 3,000 operations/s | `fast`, without merges | 0.17 | 22 | 0.35 | 21 |
+| | `fast`, with merges | 0.17 | 18 | 0.23 | 19 |
+| | `always`, without merges | 1.36 | 19 | 0.24 | 15 |
+| | `always`, with merges | 1.43 | 18 | 0.18 | 17 |
+
+**Reads of recent points don't wait for merges.** They come from memory. One read in one run waited 121 ms.
+
+**Reads of older points from the disk** are measured since a later change: another client reads about 100 points of a
+random prepared series at a random time, in every run. Their columns follow here with the next runs.
+
+**With `always`, merges cost writes on a slow disk.** Every write waits for a sync, and every sync can wait for a part
+of a merge, so 99% of writes waited up to 54 ms at 20 MB/s, against 0.81 without merges. At 125 MB/s there was no
+difference. Without a limit, the machine was too uneven to say anything: with `always` and without merges, 99% of
+writes waited 296 ms.
+
 ## Failure modes
 
 - **Free space can't be found out.** The last numbers stay, `/status` names the reason, and the log has one

@@ -239,14 +239,14 @@ That one reads `/etc/nova/witness.toml`, which says `data_dir = "/var/lib/nova-w
 
 **Watch them.** A load balancer sends writes to the server whose `/ready?role=primary` answers, and reads to any whose
 `/ready` does; set [`max_replica_lag_ms`](../OPERATIONS.md#replicas-and-load-balancers) to 1000 or more for that. Alert
-on these metrics:
+on these metrics. [`alerts.yml`](../../deploy/grafana/README.md#alerts) has the same as rules for Prometheus:
 
-| Metric | Alert when |
-| --- | --- |
-| `nova_failover_voters_reachable` | It is below 3 for a minute: one more failure, and nobody takes over |
-| `nova_replicas` | It is 0 on the primary: there is no copy of new writes |
-| `nova_replica_lag_seconds` | It is above a few seconds on a replica: it would take over with old data, or not at all |
-| `nova_failovers_total` | It grows: a takeover happened, and the old primary may have set writes aside |
+| Metric | Alert when | Rule |
+| --- | --- | --- |
+| `nova_replicas` | It is 0 for a minute: there is no copy of new writes. Only a primary has it | `NovaPrimaryWithoutReplica` |
+| `nova_replica_lag_seconds` | It is above 10 for a minute on a replica: with the usual `max_failover_lag_ms`, it would not take over by itself | `NovaReplicaBehind` |
+| `nova_failover_voters_reachable` | It is below 3 for a minute: one more failure, and nobody takes over | `NovaVoterUnreachable` |
+| `nova_failovers_total` | It grows: a takeover happened, and the old primary may have set writes aside. `REPLICA PROMOTE` counts too | `NovaTookOver` |
 
 [What a client sees on a replica](../COMMANDS.md#what-a-client-sees-on-a-replica) says which writes a client can read
 where, and [Promoting a replica](../COMMANDS.md#promoting-a-replica) what to do when two of the three are lost for good.

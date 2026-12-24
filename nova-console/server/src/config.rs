@@ -27,6 +27,15 @@ pub struct Config {
     /// `None` without `BACKUP_URL`.
     pub backups: Option<crate::backup::Backups>,
     pub billing: Option<Billing>,
+    /// `None` without `ADMIN_GITHUB_IDS`. Then there is no admin site.
+    pub admins: Option<Admins>,
+}
+
+/// Who can use the admin site, and where it is.
+pub struct Admins {
+    pub url: Url,
+    /// GitHub's numbers for their accounts. A login can be given up, and somebody else can take it then.
+    pub github_ids: Vec<i64>,
 }
 
 pub struct GithubKeys {
@@ -89,6 +98,49 @@ impl Billing {
     }
 }
 
+impl Admins {
+    /// Needs both settings or neither, so that a site without admins isn't found out about later.
+    fn load(
+        setting: impl Fn(&str) -> Option<String>,
+        web_url: &Url,
+    ) -> anyhow::Result<Option<Self>> {
+        let (ids, url) = match (setting("ADMIN_GITHUB_IDS"), setting("ADMIN_URL")) {
+            (Some(ids), Some(url)) => (ids, url),
+            (None, None) => return Ok(None),
+            _ => bail!("set both ADMIN_GITHUB_IDS and ADMIN_URL, or neither"),
+        };
+        let github_ids = ids
+            .split(',')
+            .map(|id| id.trim().parse::<i64>().ok().filter(|id| *id > 0))
+            .collect::<Option<Vec<_>>>()
+            .context(
+                "ADMIN_GITHUB_IDS has the numbers of GitHub accounts, with commas between them. \
+                 https://api.github.com/users/<name> says the number of a name as id",
+            )?;
+        let url: Url = url.trim().parse().context("ADMIN_URL is not an address")?;
+        if url.scheme() != "https" && !is_local(&url) {
+            bail!("ADMIN_URL needs https, because people sign in there");
+        }
+        if url.origin() == web_url.origin() {
+            bail!("ADMIN_URL is the address of the admin site, which is another one than WEB_URL");
+        }
+        // Whether cookies need https depends on WEB_URL alone.
+        if url.scheme() != web_url.scheme() {
+            bail!("ADMIN_URL and WEB_URL both need https, or neither");
+        }
+        Ok(Some(Self { url, github_ids }))
+    }
+
+    /// The address without a slash at the end, as browsers send it in `Origin`.
+    pub fn origin(&self) -> String {
+        self.url.origin().ascii_serialization()
+    }
+}
+
+fn is_local(url: &Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+}
+
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
         let github = match (setting("GITHUB_CLIENT_ID"), setting("GITHUB_CLIENT_SECRET")) {
@@ -107,8 +159,7 @@ impl Config {
         let web_url: Url = or("WEB_URL", "http://localhost:4400")
             .parse()
             .context("WEB_URL is not an address")?;
-        let is_local = matches!(web_url.host_str(), Some("localhost" | "127.0.0.1"));
-        if web_url.scheme() != "https" && !is_local {
+        if web_url.scheme() != "https" && !is_local(&web_url) {
             bail!("WEB_URL needs https, because people sign in there");
         }
         let claude = match setting("ANTHROPIC_API_KEY") {
@@ -121,7 +172,9 @@ impl Config {
             }),
             None => None,
         };
+        let admins = Admins::load(setting, &web_url)?;
         Ok(Self {
+            admins,
             listen: listen.parse().context("LISTEN or PORT is not valid")?,
             web_url,
             database_url: setting("DATABASE_URL").context("DATABASE_URL is not set")?,
@@ -149,8 +202,12 @@ impl Config {
     /// Refuses what another website asks for with somebody's cookie. Browsers always say where such a request
     /// comes from.
     pub fn check_origin(&self, headers: &HeaderMap) -> ApiResult<()> {
+        self.check_origin_is(headers, &self.web_origin())
+    }
+
+    pub fn check_origin_is(&self, headers: &HeaderMap, website: &str) -> ApiResult<()> {
         let origin = headers.get(header::ORIGIN);
-        if origin.is_some_and(|origin| origin.as_bytes() == self.web_origin().as_bytes()) {
+        if origin.is_some_and(|origin| origin.as_bytes() == website.as_bytes()) {
             return Ok(());
         }
         let message = "This can only be done on the website. Programs use /v1 with an API key.";
@@ -169,4 +226,44 @@ fn setting(name: &str) -> Option<String> {
 
 fn or(name: &str, default: &str) -> String {
     setting(name).unwrap_or_else(|| default.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admins(ids: Option<&str>, url: Option<&str>, web: &str) -> anyhow::Result<Option<Admins>> {
+        let setting = |name: &str| match name {
+            "ADMIN_GITHUB_IDS" => ids.map(str::to_owned),
+            _ => url.map(str::to_owned),
+        };
+        Admins::load(setting, &web.parse().unwrap())
+    }
+
+    #[test]
+    fn admins_need_numbers_and_an_address_of_their_own() {
+        const WEB: &str = "https://nova.example";
+        let some = |ids, url| admins(Some(ids), Some(url), WEB);
+        assert!(admins(None, None, WEB).unwrap().is_none());
+        let found = some("7, 62", "https://admin.nova.example/")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.github_ids, [7, 62]);
+        assert_eq!(found.origin(), "https://admin.nova.example");
+        // A name instead of a number, nobody at all, no https, and the website itself.
+        for (ids, url) in [
+            ("ada", "https://admin.nova.example"),
+            ("7,", "https://admin.nova.example"),
+            ("0", "https://admin.nova.example"),
+            ("7", "http://admin.nova.example"),
+            ("7", "http://localhost:4410"),
+            ("7", "https://nova.example/admin"),
+        ] {
+            assert!(some(ids, url).is_err(), "{ids} {url}");
+        }
+        assert!(admins(Some("7"), None, WEB).is_err());
+        assert!(admins(None, Some("https://admin.nova.example"), WEB).is_err());
+        let local = "http://localhost:4410";
+        assert!(admins(Some("7"), Some(local), "http://localhost:4400").is_ok());
+    }
 }

@@ -1860,7 +1860,8 @@ mod tests {
         .unwrap();
         let answers = String::from_utf8(answers).unwrap();
         let answers: Vec<_> = answers.lines().collect();
-        let rest = "segments=0 bytes=0 returning_points=0 rollups=0 blocks_lost=0";
+        let rest = "segments=0 bytes=0 returning_points=0 rollups=0 blocks_lost=0 periods_removed=0 \
+                    periods_recalculated=0";
         assert_eq!(answers[1], format!("EXPLAIN series=1 points=1 {rest}"));
         assert_eq!(answers[2], format!("EXPLAIN series=1 points=2 {rest}"));
         assert!(answers[3].starts_with("ERR INVALID_RANGE "));
