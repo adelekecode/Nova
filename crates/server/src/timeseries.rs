@@ -797,7 +797,7 @@ mod tests {
     use nova_query::{Cancellation, TimeRange};
     use tempfile::tempdir;
 
-    use super::{Prepared, Read, Wanted, name, read, show_labels};
+    use super::{Prepared, Read, Wanted, function_name, read, show_labels};
     use crate::{
         Monitor,
         queries::{
