@@ -588,6 +588,8 @@ impl QueryRunner {
             bytes,
             returning_points,
             rollups,
+            periods_removed,
+            periods_recalculated,
             blocks_lost,
         } = match command {
             PreviewCommand::Delete(DeleteCommand { target, start, end }) => match target {
@@ -620,7 +622,8 @@ impl QueryRunner {
         }?;
         Ok(format!(
             "EXPLAIN series={series} points={points} segments={segments} bytes={bytes} \
-             returning_points={returning_points} rollups={rollups} blocks_lost={blocks_lost}"
+             returning_points={returning_points} rollups={rollups} blocks_lost={blocks_lost} \
+             periods_removed={periods_removed} periods_recalculated={periods_recalculated}"
         ))
     }
 
