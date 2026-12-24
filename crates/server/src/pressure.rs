@@ -81,10 +81,6 @@ impl Pressure {
     }
 
     /// Waits until the level changes, also if that happens before somebody waits for what this returns.
-    #[cfg_attr(
-        not(feature = "http"),
-        expect(dead_code, reason = "only requests over HTTP share memory")
-    )]
     pub fn changed(&self) -> Notified<'_> {
         self.changed.notified()
     }

@@ -758,7 +758,9 @@ if their bytes are, so `a.b` and `a_b` are two labels. Names of metrics have let
 Other limits: WAL frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
 allows up to 10,000 active TCP connections, and clients are closed if they don't accept any of a pending
 response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
-all connections are in use and another client needs one.
+all connections are in use and another client needs one. While requests of more than 8 KiB wait for
+[memory](OPERATIONS.md#queries-at-once) that others hold, so is a client that began such a request and doesn't send the
+rest for 60 seconds.
 
 By default the server accepts 1,000,000 series, 100,000 of them for one metric, and 100,000 distinct
 values for one label name. All series together can also take at most three quarters of the memory below, where each
@@ -860,6 +862,7 @@ identifier that a client can match on without parsing the human-readable message
 | `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
 | `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
 | `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
+| `MEMORY_LIMIT` | The rest of a long request didn't arrive for as long as [`client_idle_timeout_ms`](OPERATIONS.md#configuration-file), while others needed its memory. It was not carried out, and the connection is closed |
 | `INVALID_TEXT` | The request isn't valid UTF-8 |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |

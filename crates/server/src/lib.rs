@@ -15,6 +15,7 @@ mod http;
 #[cfg(not(feature = "http"))]
 #[path = "without_http.rs"]
 mod http;
+mod incoming;
 mod logins;
 mod monitor;
 mod open_files;
@@ -28,6 +29,8 @@ mod replication;
 mod rollups;
 mod slots;
 mod status;
+#[cfg(test)]
+mod testing;
 mod timeseries;
 #[cfg(feature = "tls")]
 mod tls;
@@ -46,6 +49,7 @@ pub use backups::check_backup_directory;
 pub use concurrency::{ConcurrentQueries, start_runtime};
 pub use config::{OFF, ServerConfig, add_options, load_config};
 use connection::Unsent;
+use incoming::Incoming;
 pub use logins::Access;
 use logins::Logins;
 pub use monitor::Monitor;
@@ -465,6 +469,7 @@ fn client_limits(
 ) -> ClientLimits {
     ClientLimits {
         answers: Arc::clone(&services.unsent),
+        incoming: Arc::clone(&services.incoming),
         slots: Arc::clone(slots),
         #[cfg(feature = "http")]
         requests: http.map(|http| http.memory().clone()),
@@ -575,6 +580,8 @@ struct Services {
     monitor: Arc<Monitor>,
     /// Answers that wait for clients.
     unsent: Arc<Unsent>,
+    /// Requests that have only partly arrived.
+    incoming: Arc<Incoming>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
     /// Set if replication is on.
@@ -637,6 +644,7 @@ impl Services {
             monitor: Arc::clone(monitor),
             _pressure: Arc::new(Stopped(watch)),
             unsent,
+            incoming: Arc::new(Incoming::new(limits.max_waiting_bytes)),
             logins,
             replication,
         };
