@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 
 use nova_query::{Aggregation, Function, Incomplete, Operation, SeriesResult, TimeRange};
 use nova_types::{
-    LabelMatcher, LabelSet, Listed, MAX_METRIC_NAME_BYTES, MatchKind, MetricName, NameKind, Point,
+    LabelMatcher, LabelSet, Listed, MatchKind, MetricName, NameKind, Point,
     Retention, Selector, SeriesKey, quote,
 };
 use proptest::{
@@ -28,7 +28,8 @@ fn metric() -> impl Strategy<Value = MetricName> {
         .chain('0'..='9')
         .chain("_-.:".chars())
         .collect::<Vec<_>>();
-    vec(select(characters), 1..=MAX_METRIC_NAME_BYTES)
+    // Up to the length that metrics had before RFC 0016, which keeps cases fast. Longer ones have tests of their own.
+    vec(select(characters), 1..=255)
         .prop_map(|name| MetricName::new(name.into_iter().collect::<String>()).unwrap())
 }
 

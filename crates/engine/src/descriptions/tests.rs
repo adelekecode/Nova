@@ -3,8 +3,7 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 use nova_query::{Cancellation, Limits, Operation, Query, Selection, TimeRange};
 use nova_storage::{DescriptionFile, StoredDescription};
 use nova_types::{
-    LabelFilter, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_METRIC_NAME_BYTES,
-    Point, Retention, SeriesKey,
+    LabelFilter, MAX_WRITTEN_SERIES_BYTES, Point, Retention, STORED_LABEL_BYTES, SeriesKey,
 };
 use proptest::{collection::vec, option, prelude::*, sample::Index, sample::select};
 use tempfile::tempdir;
@@ -384,6 +383,13 @@ fn many_series_are_found_in_parts_and_up_to_a_limit() {
     assert_eq!(found.len(), 2 * SERIES_PER_LOCK);
 }
 
+/// The longest series by the limits before RFC 0016 has a metric of 255 bytes, and 32 labels whose names have 64 and
+/// whose values have 255. It has to stay valid.
+const OLD_METRIC_BYTES: usize = 255;
+const OLD_LABELS: usize = 32;
+const OLD_NAME_BYTES: usize = 64;
+const OLD_VALUE_BYTES: usize = 255;
+
 /// Names that are short, or as long as they may be, in one byte or several.
 fn name(max_bytes: usize) -> impl Strategy<Value = String> {
     let long = |text: &str| text.repeat(max_bytes / text.len());
@@ -409,23 +415,26 @@ fn series() -> impl Strategy<Value = SeriesKey> {
     ]
     .map(key)
     .to_vec();
-    all.push(key(&"m".repeat(MAX_METRIC_NAME_BYTES)));
-    let labels = (0..MAX_LABELS).map(|index| {
-        let name = format!("{index:x>MAX_LABEL_NAME_BYTES$}");
-        format!("{name}=\"{}\"", "v".repeat(MAX_LABEL_VALUE_BYTES))
+    all.push(key(&"m".repeat(OLD_METRIC_BYTES)));
+    let labels = (0..OLD_LABELS).map(|index| {
+        let name = format!("{index:x>OLD_NAME_BYTES$}");
+        format!("{name}=\"{}\"", "v".repeat(OLD_VALUE_BYTES))
     });
     let labels: Vec<_> = labels.collect();
     all.push(key(&format!(
         "{}{{{}}}",
-        "n".repeat(MAX_METRIC_NAME_BYTES),
+        "n".repeat(OLD_METRIC_BYTES),
         labels.join(",")
     )));
+    // The longest by the rule of RFC 0016: one value with all of the room.
+    let value = "v".repeat(MAX_WRITTEN_SERIES_BYTES - 1 - 1 - STORED_LABEL_BYTES);
+    all.push(key(&format!("l{{a=\"{value}\"}}")));
     select(all)
 }
 
 fn description() -> impl Strategy<Value = Description> {
     let labels = vec(
-        (name(MAX_LABEL_NAME_BYTES), name(MAX_LABEL_VALUE_BYTES)),
+        (name(OLD_NAME_BYTES), name(OLD_VALUE_BYTES)),
         0..4,
     );
     let millis = prop_oneof![Just(0), Just(u64::MAX), any::<u64>()];

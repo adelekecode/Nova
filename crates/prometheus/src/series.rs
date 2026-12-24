@@ -1,8 +1,8 @@
 //! One series with its samples.
 
 use nova_types::{
-    InvalidLabels, LabelSet, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS,
-    MAX_METRIC_NAME_BYTES, MetricName, Point, RESERVED_LABEL, SeriesKey,
+    InvalidLabels, LabelSet, MAX_LABELS, MAX_WRITTEN_SERIES_BYTES, MetricName, Point,
+    RESERVED_LABEL, STORED_LABEL_BYTES, SeriesKey,
 };
 
 use crate::{
@@ -90,11 +90,10 @@ impl<'a> Series<'a> {
             return Err(Reason::Labels);
         }
         let metric = self.metric().ok_or(Reason::MetricName)?;
-        if metric.len() > MAX_METRIC_NAME_BYTES
-            || others.clone().any(|(name, value)| {
-                name.len() > MAX_LABEL_NAME_BYTES || value.len() > MAX_LABEL_VALUE_BYTES
-            })
-        {
+        let sizes = others
+            .clone()
+            .map(|(name, value)| name.len() + value.len() + STORED_LABEL_BYTES);
+        if metric.len() + sizes.sum::<usize>() > MAX_WRITTEN_SERIES_BYTES {
             return Err(Reason::TooLong);
         }
         if self.labels().count() > others.clone().count() + 1 {
@@ -107,6 +106,7 @@ impl<'a> Series<'a> {
             InvalidLabels::Value => Reason::LabelValue,
             InvalidLabels::Duplicate => Reason::Malformed,
             InvalidLabels::TooMany => Reason::Labels,
+            InvalidLabels::TooLong { .. } => Reason::TooLong,
         })?;
         Ok(SeriesKey::new(metric, labels))
     }
