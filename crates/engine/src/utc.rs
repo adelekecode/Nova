@@ -133,16 +133,32 @@ mod parse_tests {
 
     #[test]
     fn times_are_parsed_as_they_are_shown() {
-        for millis in [0, 951_782_400_000, 1_765_678_503_000, -1000, 4_107_542_400_000] {
+        for millis in [
+            0,
+            951_782_400_000,
+            1_765_678_503_000,
+            -1000,
+            4_107_542_400_000,
+        ] {
             let time = UtcTime::from_millis(millis);
             assert_eq!(time.to_millis(), millis);
             assert_eq!(UtcTime::parse(&time.to_string()), Some(time));
         }
         let expected = UtcTime::from_millis(1_765_720_740_000);
-        for text in ["2025-12-14T13:59:00Z", "2025-12-14 13:59", "2025-12-14T13:59:00 UTC"] {
+        for text in [
+            "2025-12-14T13:59:00Z",
+            "2025-12-14 13:59",
+            "2025-12-14T13:59:00 UTC",
+        ] {
             assert_eq!(UtcTime::parse(text), Some(expected), "{text}");
         }
-        for text in ["2025-02-29T00:00Z", "2025-12-14", "2025-12-14T24:00Z", "x", "2025-1-14T13:59Z"] {
+        for text in [
+            "2025-02-29T00:00Z",
+            "2025-12-14",
+            "2025-12-14T24:00Z",
+            "x",
+            "2025-1-14T13:59Z",
+        ] {
             assert_eq!(UtcTime::parse(text), None, "{text}");
         }
     }

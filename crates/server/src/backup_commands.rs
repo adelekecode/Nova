@@ -158,7 +158,10 @@ fn print_stopped(stopped: &Stopped) {
             UtcTime::from_millis(after),
             after - before
         ),
-        (None, Some(after)) => println!("Before          the first mark, at {}", UtcTime::from_millis(after)),
+        (None, Some(after)) => println!(
+            "Before          the first mark, at {}",
+            UtcTime::from_millis(after)
+        ),
         _ => {}
     }
     for (before, after) in &stopped.jumps {
@@ -235,7 +238,9 @@ fn print_damage(report: &RestoreReport) {
                  (TS.CREATERULE) are lost. The values that they calculated stay as series, but nothing calculates\n\
                  them anymore, and the default limit applies to them"
             }
-            LimitFile::Descriptions => "the limits and labels that series were created with are lost",
+            LimitFile::Descriptions => {
+                "the limits and labels that series were created with are lost"
+            }
         };
         println!(
             "WARNING: {file} was missing or damaged, so the database has an empty one, and {lost}.\n\

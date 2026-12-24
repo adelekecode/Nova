@@ -89,7 +89,9 @@ impl Places {
 }
 
 fn try_restore(setup: &Setup, backup: &Path, to: &Path) -> Result<RestoreReport, EngineError> {
-    restore_at(setup.clock.now().wall, backup, to, LEAVE_OUT, None, |_| Ok(()))
+    restore_at(setup.clock.now().wall, backup, to, LEAVE_OUT, None, |_| {
+        Ok(())
+    })
 }
 
 /// Opens a database as if its setting for the limit had this value.
@@ -692,12 +694,23 @@ fn with_damage_allowed_what_is_left_is_restored() {
     let damaged_bytes = fs::read(damaged).unwrap();
     fs::write(unusable, b"not a segment").unwrap();
     let now = setup.clock.now().wall;
-    let error = restore_at(now, &backup, &places.restored(), LEAVE_OUT, None, |_| Ok(())).unwrap_err();
+    let error = restore_at(
+        now,
+        &backup,
+        &places.restored(),
+        LEAVE_OUT,
+        None,
+        |_| Ok(()),
+    )
+    .unwrap_err();
     assert_eq!(error.code(), "DAMAGED_BACKUP");
     assert!(error.to_string().contains("--allow-damage"), "{error}");
     assert!(!places.restored().exists());
 
-    let report = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| Ok(())).unwrap();
+    let report = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| {
+        Ok(())
+    })
+    .unwrap();
     let copied = places
         .restored()
         .join("segments")
@@ -741,7 +754,10 @@ fn a_lost_file_with_limits_has_to_be_named_and_then_no_point_expires() {
     drop(engine);
     flip_byte(&backup.join("RULES"), 20);
     let now = setup.clock.now().wall;
-    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| Ok(())).unwrap_err();
+    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| {
+        Ok(())
+    })
+    .unwrap_err();
     assert_eq!(error.code(), "RESTORE_REFUSED");
     assert!(error.to_string().contains("--without RULES"), "{error}");
     assert!(!places.restored().exists());
@@ -774,7 +790,10 @@ fn damaged_deletions_are_refused_even_with_damage_allowed() {
     drop(engine);
     flip_byte(&backup.join("DELETIONS"), 20);
     let now = setup.clock.now().wall;
-    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| Ok(())).unwrap_err();
+    let error = restore_at(now, &backup, &places.restored(), ALLOW_DAMAGE, None, |_| {
+        Ok(())
+    })
+    .unwrap_err();
     assert_eq!(error.code(), "RESTORE_REFUSED");
     assert!(
         error

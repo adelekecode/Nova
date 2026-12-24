@@ -351,9 +351,7 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         let moment = system_time();
         thread::sleep(Duration::from_millis(20));
-        engine
-            .delete_series("cpu".parse().unwrap(), 1, 5)
-            .unwrap();
+        engine.delete_series("cpu".parse().unwrap(), 1, 5).unwrap();
         write(&engine, 6..=7);
         moment
     }

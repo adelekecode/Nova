@@ -192,7 +192,14 @@ pub fn restore_with_logs(
     options: RestoreOptions,
     logs: &RestoreLogs,
 ) -> Result<RestoreReport, EngineError> {
-    restore_at(system_time(), backup, directory, options, Some(logs), |_| Ok(()))
+    restore_at(
+        system_time(),
+        backup,
+        directory,
+        options,
+        Some(logs),
+        |_| Ok(()),
+    )
 }
 
 fn restore_at(
@@ -232,18 +239,20 @@ fn restore_at(
                      can't be replayed. Restore it without --logs"
                 )));
             }
-            let (stopped, parts) =
-                until::plan(backup, first_log, checked.backup.timestamp, now, logs_options)?;
+            let (stopped, parts) = until::plan(
+                backup,
+                first_log,
+                checked.backup.timestamp,
+                now,
+                logs_options,
+            )?;
             Some((stopped, parts))
         }
         None => None,
     };
-    let log_bytes = planned.as_ref().map_or(0, |(_, parts)| {
-        parts
-            .iter()
-            .map(|part| part.cut)
-            .sum()
-    });
+    let log_bytes = planned
+        .as_ref()
+        .map_or(0, |(_, parts)| parts.iter().map(|part| part.cut).sum());
     check_room(checked.backup.bytes() + log_bytes, directory, options.disk)?;
 
     sync::create_directory(directory, MARKER_FILE_NAME).map_err(|error| at(directory, error))?;

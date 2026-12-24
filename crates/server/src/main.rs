@@ -164,7 +164,12 @@ enum Command {
         logs: Option<PathBuf>,
         /// Stop in front of the first mark in the logs that is later than this time in UTC, such as
         /// 2026-12-14T13:59:00Z. Marks are usually a second apart.
-        #[arg(long, value_name = "TIME", requires = "logs", conflicts_with = "until_position")]
+        #[arg(
+            long,
+            value_name = "TIME",
+            requires = "logs",
+            conflicts_with = "until_position"
+        )]
         until: Option<String>,
         /// Stop at a place that a restore printed, as LOG:BYTE.
         #[arg(long, value_name = "LOG:BYTE", requires = "logs")]
@@ -308,7 +313,9 @@ fn restore_until(until: Option<&str>, position: Option<&str>) -> anyhow::Result<
             .split_once(':')
             .and_then(|(log, byte)| Some((log.parse().ok()?, byte.parse().ok()?)));
         let Some((log, byte)) = place else {
-            bail!("--until-position must be LOG:BYTE as a restore printed it, such as 12:81234, not {text}");
+            bail!(
+                "--until-position must be LOG:BYTE as a restore printed it, such as 12:81234, not {text}"
+            );
         };
         return Ok(Until::Position { log, byte });
     }
@@ -383,7 +390,14 @@ async fn execute(
                 }
                 None => None,
             };
-            return restore(&config, &path, keep_expired, allow_damage, &without, logs.as_ref());
+            return restore(
+                &config,
+                &path,
+                keep_expired,
+                allow_damage,
+                &without,
+                logs.as_ref(),
+            );
         }
         Some(Command::CheckConfig) => {
             for warning in warnings {

@@ -160,7 +160,8 @@ impl BackupWriter {
     ///
     /// Returns an error if it can't be written.
     pub fn add_position(&mut self, start: &position::LogStart) -> Result<(), StorageError> {
-        position::write(&self.partial, start).map_err(|error| StorageError::io(&self.partial, error))
+        position::write(&self.partial, start)
+            .map_err(|error| StorageError::io(&self.partial, error))
     }
 
     /// Stores the limits that operators have set. A database that requires its file of limits needs this even if there

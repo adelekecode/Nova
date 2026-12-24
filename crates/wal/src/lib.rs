@@ -1,9 +1,9 @@
 //! Nova's checksummed, append-only write-ahead log.
 
 mod changes;
-mod moments;
 mod format;
 mod frames;
+mod moments;
 mod payload;
 mod repair;
 pub mod sync;
@@ -36,9 +36,9 @@ use nova_types::{Point, SeriesKey};
 use thiserror::Error;
 
 pub use changes::{Change, read_changes};
-pub use moments::{Moment, MomentsEnd, read_moments};
 use format::{Format, START_BYTES, Start, recognize};
 use frames::{Frame, FrameReader, parse};
+pub use moments::{Moment, MomentsEnd, read_moments};
 pub use repair::{
     DamagedRange, IntactWrite, LogRepair, LogReport, LogStart, RepairOptions, UnclearStart,
     UnknownRecords, inspect, read_for_start, repair,

@@ -693,7 +693,9 @@ fn a_backup_notes_where_the_logs_after_it_begin() {
         )
         .unwrap();
         for timestamp in 1..=3 {
-            engine.write(key("cpu"), &Point::new(timestamp, 1.0)).unwrap();
+            engine
+                .write(key("cpu"), &Point::new(timestamp, 1.0))
+                .unwrap();
         }
         let report = engine.back_up(backups.path(), Some("a")).unwrap();
         engine.write(key("cpu"), &Point::new(4, 1.0)).unwrap();

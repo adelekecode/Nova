@@ -335,9 +335,7 @@ impl State {
     fn room_needed(&self) -> Option<u64> {
         let last = self.lock();
         let status = last.status.filter(|_| last.failure.is_none())?;
-        let free = status
-            .free_bytes
-            .saturating_sub(self.written.load(Relaxed));
+        let free = status.free_bytes.saturating_sub(self.written.load(Relaxed));
         if status.minimum.bytes == 0 || free >= status.warning.bytes.max(status.minimum.ends_at()) {
             return None;
         }

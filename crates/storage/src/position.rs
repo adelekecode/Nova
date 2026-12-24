@@ -100,7 +100,9 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<LogStart, &'static str> {
         .ok_or("the file is too short")?;
     // A later version that this build can't read counts as damaged too: the position can't be trusted.
     format::check_header(path, *header, MAGIC, &[VERSION]).map_err(|_| "the header is wrong")?;
-    let (body, checksum) = rest.split_last_chunk::<4>().ok_or("the file is too short")?;
+    let (body, checksum) = rest
+        .split_last_chunk::<4>()
+        .ok_or("the file is too short")?;
     if crc32fast::hash(body) != u32::from_le_bytes(*checksum) {
         return Err("checksum mismatch");
     }

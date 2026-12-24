@@ -264,7 +264,11 @@ async fn a_replica_of_a_server_with_an_archive_gets_every_point() {
     let cases = [
         ("data before the archive", [&plain, &archive], true),
         ("the archive was off for a while", [&archive, &plain], true),
-        ("the archive from the beginning", [&archive, &archive], false),
+        (
+            "the archive from the beginning",
+            [&archive, &archive],
+            false,
+        ),
     ];
     for (case, [first, second], needs_copy) in cases {
         let directory = data_directory();
@@ -301,7 +305,11 @@ async fn a_replica_of_a_server_with_an_archive_gets_every_point() {
         assert_eq!(was_copied, needs_copy, "{case}");
         write(primary.address, "cpu", 13..=13).await;
         wait_until(case, || replica.timestamps("cpu").len() == 13).await;
-        assert_eq!(primary.timestamps("cpu"), replica.timestamps("cpu"), "{case}");
+        assert_eq!(
+            primary.timestamps("cpu"),
+            replica.timestamps("cpu"),
+            "{case}"
+        );
         replica.stop().await;
         primary.stop().await;
     }

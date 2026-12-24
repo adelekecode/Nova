@@ -129,7 +129,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(!marks.is_empty() && marks.iter().all(|time| *time > 0), "{seen:?}");
+        assert!(
+            !marks.is_empty() && marks.iter().all(|time| *time > 0),
+            "{seen:?}"
+        );
         assert!(seen.windows(2).all(|pair| pair[0].0 < pair[1].0));
 
         // It stops early where `each` says, in front of that frame.
@@ -146,11 +149,17 @@ mod tests {
         file.set_len(length - 3).unwrap();
         drop(file);
         let last = seen.last().unwrap().0;
-        assert_eq!(moments(&path), (seen[..seen.len() - 1].to_vec(), MomentsEnd::Intact(last)));
+        assert_eq!(
+            moments(&path),
+            (seen[..seen.len() - 1].to_vec(), MomentsEnd::Intact(last))
+        );
         let mut bytes = fs::read(&path).unwrap();
         bytes[usize::try_from(seen[1].0).unwrap() + 9] ^= 1;
         fs::write(&path, bytes).unwrap();
-        assert_eq!(moments(&path), (seen[..1].to_vec(), MomentsEnd::Damaged(seen[1].0)));
+        assert_eq!(
+            moments(&path),
+            (seen[..1].to_vec(), MomentsEnd::Damaged(seen[1].0))
+        );
     }
 
     #[test]
@@ -161,7 +170,10 @@ mod tests {
         wal.append_frames([&write(1)]).unwrap();
         drop(wal);
         let (seen, _) = moments(&path);
-        assert!(seen.iter().all(|(_, moment)| !matches!(moment, Moment::Position(_))));
+        assert!(
+            seen.iter()
+                .all(|(_, moment)| !matches!(moment, Moment::Position(_)))
+        );
         assert!(read_moments(directory.path().join("none"), |_, _| true).is_err());
 
         // A plain log has no positions, and a frame of a newer version stops it without damage.

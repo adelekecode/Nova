@@ -513,7 +513,11 @@ fn a_shortage_that_half_of_the_kept_logs_solve_leaves_the_newer_half() {
     std::thread::sleep(Duration::from_millis(50));
     let after = kept_logs(directory.path());
     assert!(!after.is_empty(), "every kept log went");
-    assert_eq!(after, before[before.len() - after.len()..], "the oldest go first");
+    assert_eq!(
+        after,
+        before[before.len() - after.len()..],
+        "the oldest go first"
+    );
     commit(&engine, 10, 1.0);
 }
 

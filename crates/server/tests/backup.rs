@@ -298,7 +298,8 @@ fn allow_damage_restores_what_is_left() {
     assert!(output.contains(name), "{output}");
     assert!(output.contains("RULES was missing or damaged"), "{output}");
     assert!(
-        output.contains("--allow-damage --without RULES: lacks 1 segment copied with damage, RULES"),
+        output
+            .contains("--allow-damage --without RULES: lacks 1 segment copied with damage, RULES"),
         "{output}"
     );
     let (code, output) = run(&["repair", "--data-dir", restored.to_str().unwrap()]);
@@ -322,7 +323,12 @@ fn a_restore_with_logs_goes_to_the_moment_before_a_mistake() {
     let archive = ["--log-archive-max-bytes", "1GiB"];
     let backups = places.backups();
     let arguments = [
-        &["--backup-dir", backups.to_str().unwrap(), "--min-free-disk-bytes", "0"][..],
+        &[
+            "--backup-dir",
+            backups.to_str().unwrap(),
+            "--min-free-disk-bytes",
+            "0",
+        ][..],
         &archive,
     ]
     .concat();
@@ -335,7 +341,9 @@ fn a_restore_with_logs_goes_to_the_moment_before_a_mistake() {
     assert_eq!(client.send("WRITE cpu 4 4"), "OK");
     // A whole second after the last write that is to stay, and a mark more than that before the mistake.
     let moment = (now_ms() / 1000 + 2) * 1000;
-    thread::sleep(Duration::from_millis(u64::try_from(moment + 1200 - now_ms()).unwrap()));
+    thread::sleep(Duration::from_millis(
+        u64::try_from(moment + 1200 - now_ms()).unwrap(),
+    ));
     for command in ["DELETE cpu ALL", "WRITE cpu 5 5"] {
         assert_eq!(client.send(command), "OK");
     }
@@ -347,10 +355,17 @@ fn a_restore_with_logs_goes_to_the_moment_before_a_mistake() {
     let restored = places.0.path().join("restored");
     let (code, output) = restore(&backup, &restored, &["--logs", logs, "--until", &until]);
     assert_eq!(code, Some(0), "{output}");
-    for expected in ["Carried out     1 change ", "Stopped at      ", "Between marks   "] {
+    for expected in [
+        "Carried out     1 change ",
+        "Stopped at      ",
+        "Between marks   ",
+    ] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
-    assert!(output.contains(&format!("--logs {logs} --until {until}")), "{output}");
+    assert!(
+        output.contains(&format!("--logs {logs} --until {until}")),
+        "{output}"
+    );
     {
         let (_server, mut client) = places.serve(&restored);
         assert_eq!(client.send("RANGE cpu 0 10"), "POINTS 4 1 1;2 2;3 3;4 4");

@@ -640,7 +640,14 @@ fn describe_series(redis: &mut Redis) {
         &["TS.CREATE", DOOR, "LABELS", "room", "hall", "é", "ü"],
         &["TS.CREATE", WIND, "LABELS", "site", "roof"],
         &["TS.CREATE", WIND_AVG, "LABELS", "site", "roof"],
-        &["TS.CREATERULE", WIND, WIND_AVG, "AGGREGATION", "avg", "60000"],
+        &[
+            "TS.CREATERULE",
+            WIND,
+            WIND_AVG,
+            "AGGREGATION",
+            "avg",
+            "60000",
+        ],
     ] {
         assert_eq!(redis.send(words), "+OK\r\n", "{words:?}");
     }
