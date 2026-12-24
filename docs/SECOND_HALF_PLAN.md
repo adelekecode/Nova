@@ -1,6 +1,6 @@
 # Plan for the second half
 
-Written on 2026-12-13 against commit `c972c6a`, and last brought up to date on 2026-12-22. This plan
+Written on 2026-12-13 against commit `c972c6a`, and last brought up to date on 2026-12-24. This plan
 covers every item that was open in [`ROADMAP.md`](../ROADMAP.md) then, and divides the work so that several agents can
 build it.
 
@@ -10,15 +10,15 @@ keeps its number when the order changes.
 
 **In short**
 
-- **121 of 162 items are finished, and 41 are open.** 27 of these are in issues, and the other 14 have to wait for real
+- **133 of 163 items are finished, and 30 are open.** 16 of these are in issues, and the other 14 have to wait for real
   users, long tests, special hardware, or money.
-- **Most issues are done.** Since the last update, these were added: encryption and users with rights (N-18), rollups
-  (N-22), complete backups (N-26), data from Prometheus (N-28), PromQL (N-29), segment format 2 (N-33), and replication
-  with automatic failover (N-41 to N-45). [Section 2](#2-issues) says what is missing in each.
-- **What holds up the first release** is its version and date (decision 3). Longer names
-  ([RFC 0016](rfcs/0016-longer-names-and-labels.md)), which change the files, are built.
-- **The owner has answered almost everything that held up work.** [Section 4](#4-decisions-for-the-owner) says what is
-  still open, and [section 3](#3-what-comes-next) what comes next.
+- **What is left in most issues is a measurement, or a run on GitHub,** and not code. [The table
+  below](#what-exists-of-the-open-items) says what is missing in each.
+- **The largest pieces of code that are left** are restoring to a chosen moment (N-26) and object storage (N-46).
+- **Replicas and failover are built, but not finished.** Their designs still wait for the owner's answers, and failover
+  isn't [ready to be relied on](rfcs/0026-automatic-failover.md).
+- **What holds up the first release** is its version and date (decision 3), and what [section
+  6](#6-the-first-version-to-try) lists before the tag.
 
 Contents: [1. What is open](#1-what-is-open) · [2. Issues](#2-issues) · [3. What comes next](#3-what-comes-next) ·
 [4. Decisions for the owner](#4-decisions-for-the-owner) · [5. Not yet](#5-not-yet) ·
@@ -27,43 +27,56 @@ Contents: [1. What is open](#1-what-is-open) · [2. Issues](#2-issues) · [3. Wh
 
 ## 1. What is open
 
-The three lines of the status legend are not counted. Items marked `[~]` are built as a library but not used by the
-server, and count as open.
+The three lines of the status legend are not counted. No item is marked `[~]` anymore.
 
-| Milestone | Items | Done | Open | Of these `[~]` | In issues | Not yet |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 Foundation | 15 | 14 | 1 | | 1 | |
-| 1 Durable single node | 19 | 19 | 0 | | | |
-| 2 Benchmarks and observability | 10 | 9 | 1 | | | 1 |
-| 3 Memory segments | 11 | 10 | 1 | | 1 | |
-| 4 Segment storage | 11 | 10 | 1 | | 1 | |
-| 5 Compression | 11 | 10 | 1 | 1 | 1 | |
-| 6 Labels and index | 11 | 10 | 1 | | 1 | |
-| 7 Queries | 13 | 11 | 2 | | 2 | |
-| 8 Retention and compaction | 10 | 8 | 2 | | 2 | |
-| 9 Protocols and integrations | 11 | 9 | 2 | | 2 | |
-| 10 Production operations | 12 | 5 | 7 | | 4 | 3 |
-| 11 Replication | 10 | 8 | 2 | | 2 | |
-| 12 Clustering and tiering | 10 | 1 | 9 | | 2 | 7 |
-| 13 Nova 1.0 | 9 | 0 | 9 | | 6 | 3 |
-| **Total** | **163** | **124** | **39** | **1** | **25** | **14** |
+| Milestone | Items | Done | Open | In issues | Not yet |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 Foundation | 15 | 14 | 1 | 1 | |
+| 1 Durable single node | 19 | 19 | 0 | | |
+| 2 Benchmarks and observability | 10 | 9 | 1 | | 1 |
+| 3 Memory segments | 11 | 10 | 1 | 1 | |
+| 4 Segment storage | 11 | 10 | 1 | 1 | |
+| 5 Compression | 11 | 11 | 0 | | |
+| 6 Labels and index | 11 | 10 | 1 | 1 | |
+| 7 Queries | 13 | 12 | 1 | 1 | |
+| 8 Retention and compaction | 10 | 9 | 1 | 1 | |
+| 9 Protocols and integrations | 11 | 11 | 0 | | |
+| 10 Production operations | 12 | 6 | 6 | 3 | 3 |
+| 11 Replication | 10 | 9 | 1 | 1 | |
+| 12 Clustering and tiering | 10 | 1 | 9 | 2 | 7 |
+| 13 Nova 1.0 | 9 | 2 | 7 | 4 | 3 |
+| **Total** | **163** | **133** | **30** | **16** | **14** |
 
 ### What exists of the open items
 
-The code was read to find out what really exists. Several open items are partly done, and a few facts change how the
-work should be planned.
+The code of 2026-12-24 was read to find out what really exists. These are the 16 open items that are in issues. [Section
+5](#5-not-yet) has the other 14.
 
-**Partly done, although marked as open**
+| Milestone | Item | Issue | What exists | What is missing |
+| ---: | --- | --- | --- | --- |
+| 0 | Sanitizer and Miri | N-32 | A weekly job for each | A run that passes. Both failed on 2026-12-21, because of tests with short limits. These tests were changed, and neither job has run since |
+| 3 | Background work | N-25 | A thread of its own. It waits for room on a full disk, and syncs large files in parts | A new log makes writes wait while it is synced. [Creating it before it is needed](rfcs/0012-full-and-slow-disks.md) is the next step |
+| 4 | Memory-mapped or buffered reads | N-34 | Buffered reads | A comparison of both, and a decision record |
+| 6 | Label explosions | N-20 | Limits on series, labels, and memory, and a benchmark (`nova-bench --flood`) | Published results of the benchmark |
+| 7 | SIMD where it is justified | N-34 | Nothing | Measurements of loops that the compiler can make wide |
+| 8 | Throttling of merges | N-25 | Metrics for the work that waits, and `EXPLAIN MERGE` | A decision about `always` on slow disks. At 20 MB/s, 99% of writes took up to 54 ms during merges, and 0.8 ms without |
+| 10 | Point-in-time recovery | N-26 | The time in the log, at least once a second | The archive of logs, and a restore that stops at a moment |
+| 10 | Capacity and runbooks | N-40 | [The guide](guides/capacity.md), and a page for each problem | The guide's numbers that are marked as to be measured. Most pages weren't followed with a real problem |
+| 10 | Failure injection | N-39 | Tests for crashes, power loss, full and slow disks, memory, clocks, and network faults | The first run of the weekly job for clocks and networks |
+| 11 | Replication between versions | N-41 | Servers agree on a version, and refuse with a clear message. Tests pretend to be the next version | A second version, and a test with both |
+| 12 | Object storage, two items | N-46 | Nothing | All of it |
+| 13 | Stable storage format | N-38 | [The promise](COMPATIBILITY.md), `migrate`, and test databases | It takes effect with 1.0 |
+| 13 | Published results | N-47 | Comparisons on shared machines | A dedicated server |
+| 13 | Complete documentation | N-40 | Guides, which CI follows, and references for commands and settings | What N-40 lists as missing |
+| 13 | Test suites that pass all the time | N-39 | Weekly jobs, and issues that open by themselves if one fails | Several weekly runs in a row that pass |
 
-| Item | What exists | What is missing |
-| --- | --- | --- |
-| Fuzz targets | For both protocols, PromQL, replication, and every file format of a database. They run each week | On 2026-12-21, the target `manifest` failed. It expects Nova to refuse a database whose segment is missing, and Nova opens it now and reports the segment |
-| Sanitizer and Miri | A weekly job for each | A complete run on GitHub. On 2026-12-21, one test with a limit of 2 seconds took 2.7 under the sanitizer, and one Miri job reached its limit of 90 minutes. Both were changed on 2026-12-22, and three later tests whose limits depended on the machine's speed on 2026-12-24. Neither job has run since |
-| Label explosions | Limits on series, labels, and memory | A benchmark that shows the effect |
-| Background work | It has a thread of its own, checkpoints go before merges, it waits for room on a full disk, and it syncs large files in parts, so that writes don't wait for long on a slow one | Nothing that [the measurements](rfcs/0012-full-and-slow-disks.md#measuring-a-slow-disk) show |
-| Reading from replicas | Replicas answer queries, refuse writes, and show how far they are behind | Documentation of what a client can see after its own write, with a test for each statement |
-| Replication between versions | Servers agree on a version when they connect | A second version, and a test with both |
-| Grafana | Its Prometheus data source works with Nova | A ready dashboard |
+**Built, but outside of what the items ask for:**
+
+- **Failover** has a weekly test with real processes and a failing network. It passed on 2026-12-22 and 2026-12-24,
+  when it also checked that a replaced primary follows the new one by itself.
+- **Replication** lacks what [RFC 0021](rfcs/0021-replication.md#changes-while-building-it) lists as not built yet.
+- **Notes about lost points** can last for good in some cases. [RFC
+  0020](rfcs/0020-backup-and-restore.md#open-questions) has the question.
 
 **Facts that matter for the plan**
 
@@ -96,32 +109,32 @@ an RFC and several pull requests.
 | [N-17](#n-17-use-nova-from-python-typescript-go-and-java) | Use Nova from Python, TypeScript, Go, and Java (**done**) | 1 | Medium | N-15 |
 | [N-18](#n-18-passwords-and-encryption) | Passwords and encryption (**done**) | 1 | Large | N-15 |
 | [N-19](#n-19-delete-points-and-series) | Delete points and series (**done**) | 1 | Large | N-14, N-15 |
-| [N-20](#n-20-see-and-limit-what-is-stored) | See and limit what is stored (**benchmark missing**) | 3 | Medium | N-15 |
+| [N-20](#n-20-see-and-limit-what-is-stored) | See and limit what is stored (**results of the benchmark missing**) | 3 | Medium | N-15 |
 | [N-21](#n-21-a-rust-client) | A Rust client (**done**) | 1 | Medium | N-15 |
 | [N-22](#n-22-rollups) | Rollups (**done**) | 2 | Large | N-14 |
 | [N-24](#n-24-settings-that-are-checked) | Settings that are checked (**done**) | 1 | Medium | N-18 |
-| [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow (**full disk done**) | 3 | Medium | N-14 |
+| [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow (**built**; `always` on slow disks is open) | 3 | Medium | N-14 |
 | [N-26](#n-26-back-up-and-restore) | Back up and restore (**complete backups done**) | 2 | Large | N-25 |
 | [N-27](#n-27-write-and-query-over-http) | Write and query over HTTP (**done**) | 1 | Medium | N-18, N-24 |
 | [N-28](#n-28-receive-data-from-prometheus) | Receive data from Prometheus (**done**) | 1 | Medium | N-27 |
 | [N-29](#n-29-answer-promql-queries) | Answer PromQL queries (**done**) | 1 | Large | N-20, N-27 |
-| [N-30](#n-30-show-nova-in-grafana) | Show Nova in Grafana (**ready dashboard missing**) | 1 | Small | N-29 |
+| [N-30](#n-30-show-nova-in-grafana) | Show Nova in Grafana (**done**) | 1 | Small | N-29 |
 | [N-31](#n-31-check-and-repair-segments) | Check and repair segments (**done**) | 1 | Medium | |
-| [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**partly done**) | 5 | Medium | |
+| [N-32](#n-32-close-the-gaps-in-testing) | Close the gaps in testing (**a weekly run that passes is missing**) | 5 | Medium | |
 | [N-33](#n-33-segment-format-version-2) | Segment format, version 2 (**done**) | 3 | Large | N-14, N-31 |
-| [N-34](#n-34-faster-reads) | Faster reads (**compression-aware scans done**) | 4 | Medium | N-33 |
+| [N-34](#n-34-faster-reads) | Faster reads (**two of four done**) | 4 | Medium | N-33 |
 | [N-35](#n-35-store-the-index) | Store the index (**measured, and not worth it**) | 2 | Large | N-19 |
-| [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands | 2 | Medium | N-18, N-19, N-25, N-26 |
-| [N-37](#n-37-protocol-versions) | Protocol versions (**built**; its jobs in CI wait for the first release) | 2 | Medium | N-17, N-27 |
-| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises (**built**; the format promises wait for 1.0) | 4 | Medium | N-33, N-37 |
-| [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose | 2 | Large | N-12, N-26, N-38 |
-| [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users | 2 | Medium | N-26, N-38 |
+| [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands (**done**) | 2 | Medium | N-18, N-19, N-25, N-26 |
+| [N-37](#n-37-protocol-versions) | Protocol versions (**done**; its jobs in CI wait for the first release) | 2 | Medium | N-17, N-27 |
+| [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises (**built**; the format promise waits for 1.0) | 4 | Medium | N-33, N-37 |
+| [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose (**tests built**, the weekly run is missing) | 2 | Large | N-12, N-26, N-38 |
+| [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users (**most guides done**) | 2 | Medium | N-26, N-38 |
 | [N-41](#n-41-the-replication-stream) | The replication stream (**done**, no second version to test) | 2 | Large | N-19, N-26 |
 | [N-42](#n-42-copy-a-database-to-a-replica) | Copy a database to a replica (**done**) | 3 | Large | N-18, N-41 |
-| [N-43](#n-43-read-from-replicas) | Read from replicas (**documentation missing**) | 2 | Medium | N-42 |
+| [N-43](#n-43-read-from-replicas) | Read from replicas (**done**) | 2 | Medium | N-42 |
 | [N-44](#n-44-promote-a-replica) | Promote a replica (**done**) | 2 | Large | N-43 |
-| [N-45](#n-45-decide-how-failover-should-work) | Decide how failover should work (**done, and built**) | 2 | Small | N-41 |
-| [N-46](#n-46-move-old-data-to-object-storage) | Move old data to object storage | 2 | Large | N-33, N-38 |
+| [N-45](#n-45-decide-how-failover-should-work) | Decide how failover should work (**built**, not ready to be relied on) | 2 | Small | N-41 |
+| [N-46](#n-46-move-old-data-to-object-storage) | Move old data to object storage (**not begun**) | 2 | Large | N-33, N-38 |
 | [N-47](#n-47-compare-nova-on-a-dedicated-server) | Compare Nova on a dedicated server (**measured on shared machines**) | 1 | Large | A server |
 
 N-12, the crash matrix, is in the [internal roadmap](INTERNAL_ROADMAP.md) and is done. It closes no open item, so it
@@ -307,10 +320,8 @@ Run these tests while N-15 is still being reviewed, since fixing the protocol is
 
 ### N-18: Passwords and encryption
 
-**The first pull request is done.** [RFC 0010](rfcs/0010-passwords-and-encryption.md) describes both. **Missing** is
-most of the second one: users with different rights, encrypted connections, and a password for the status address. The
-server is ready for connections that are something else than plain TCP. The owner has accepted the libraries that
-encryption needs.
+**Done.** [RFC 0010](rfcs/0010-passwords-and-encryption.md) describes passwords, users with rights, and encrypted
+connections. [OPERATIONS.md](OPERATIONS.md#passwords) says how to use them. The status address asks for a login too.
 
 **Goal:** Nova can be reached over a network without letting everyone in.
 
@@ -373,10 +384,10 @@ segments and logs tells which is which.
 
 ### N-20: See and limit what is stored
 
-**Built, except for the benchmark.** [RFC 0011](rfcs/0011-listing-names.md) describes the lists, with measurements for
-1,000,000 series. Nova doesn't limit how fast series are created, only how many there are (`max_series`) and the
-memory that they take, of which some is always kept for points. **Missing** is the
-benchmark that shows how writes to existing series go on meanwhile.
+**Built.** [RFC 0011](rfcs/0011-listing-names.md) describes the lists, with measurements for 1,000,000 series. Nova
+doesn't limit how fast series are created, only how many there are (`max_series`) and the memory that they take, of
+which some is always kept for points. [`nova-bench --flood`](../benchmarks/README.md) measures how writes to existing
+series go on meanwhile. **Missing** are published results of it.
 
 **Goal:** A user can find out which metrics and labels exist and what uses memory, and one client can't fill the
 index.
@@ -432,8 +443,9 @@ since that is the main one, and Rust programs that prefer RESP can use a Redis c
 
 ### N-22: Rollups
 
-**The design is accepted,** as [RFC 0019](rfcs/0019-rollups.md). Only its arithmetic is built. Nova's own commands come
-first, then rollups of rollups, and `TS.CREATERULE` as the third part.
+**Done.** [RFC 0019](rfcs/0019-rollups.md) describes it, and [COMMANDS.md](COMMANDS.md#rollups) how to use it. All
+three parts are built: Nova's own commands, reading by the name of a rollup, and `TS.CREATERULE`, which was compared
+with Redis.
 
 **Goal:** Nova keeps summaries, such as one value per minute, for longer than the raw points, by itself.
 
@@ -489,7 +501,11 @@ rollups have to match it.
 [OPERATIONS.md](OPERATIONS.md#disk-space) the limits.
 
 **A slow disk was measured.** Merges made writes wait for up to 51 seconds at 20 MB/s. Since large files are synced in
-parts, it is some tenths of a second, so [a limit on merging](rfcs/0012-full-and-slow-disks.md#limiting-merges) isn't built.
+parts, it is some tenths of a second. Metrics show the merges that wait. A limit on merging isn't built, because the
+measurements with the default durability show no need. Two ways to make waits shorter were tried and left out.
+
+**Missing:** with `always`, merges make 99% of writes take up to 54 ms on a disk with 20 MB/s. And a new log is synced
+while writes wait.
 
 **Goal:** A disk that fills up leads to early warnings and refused writes, and background work doesn't slow down
 clients.
@@ -519,8 +535,10 @@ space needs a dependency, because Nova's own code doesn't use `unsafe`.
 
 ### N-26: Back up and restore
 
-**The design is accepted,** as [RFC 0020](rfcs/0020-backup-and-restore.md). Complete backups come first, then faster
-ones that only copy what is new. Restoring to any moment comes last, once people use the first part.
+**Complete backups are done,** with a check, a restore, and `--allow-damage` for backups that lack something. [RFC
+0020](rfcs/0020-backup-and-restore.md) describes them, and [a guide](guides/backups.md) how to use them. CI backs up
+and restores for every change. **Missing** are faster backups that only copy what is new, and restoring to a chosen
+moment.
 
 **Goal:** A running database can be copied, and the copy is known to work.
 
@@ -572,8 +590,8 @@ moves onto the same base or stays separate. **RFC**.
 
 ### N-28: Receive data from Prometheus
 
-**The design is accepted,** as [RFC 0017](rfcs/0017-receive-data-from-prometheus.md). The longer names of
-[RFC 0016](rfcs/0016-longer-names-and-labels.md) that it needs are built.
+**Done.** [RFC 0017](rfcs/0017-receive-data-from-prometheus.md) has the design, and [PROMETHEUS.md](PROMETHEUS.md) is
+the guide. In CI, a real Prometheus sends its data to Nova.
 
 **Goal:** A Prometheus server can use Nova as its long-term storage.
 
@@ -598,8 +616,8 @@ A request larger than 16 KiB in the log is stored in parts, which is only safe b
 
 ### N-29: Answer PromQL queries
 
-**Begun.** [RFC 0018](rfcs/0018-promql.md) is accepted. Nova can read and check queries, and [PROMQL.md](PROMQL.md)
-lists what is supported. It doesn't compute answers yet, and the server doesn't use it.
+**Done.** [RFC 0018](rfcs/0018-promql.md) has the design, and [PROMQL.md](PROMQL.md) lists what is supported. CI asks
+Nova and a real Prometheus the same random queries for every change, and more of them each week.
 
 **Goal:** Dashboards made for Prometheus work with Nova, as far as a documented list says.
 
@@ -623,6 +641,9 @@ lists what is supported. It doesn't compute answers yet, and the server doesn't 
 two need separate functions.
 
 ### N-30: Show Nova in Grafana
+
+**Done.** [deploy/grafana](../deploy/grafana/README.md) starts Nova with Grafana and Prometheus, and has two
+dashboards: one for a server's data, and one for Nova's own metrics. CI checks that every panel shows data.
 
 **Goal:** A user sees a chart of Nova's data in Grafana within minutes.
 
@@ -671,12 +692,11 @@ must not change.
 
 ### N-32: Close the gaps in testing
 
-**Partly done.** The coverage limits, the random tests, and the jobs exist. The first ten fuzz targets ran on GitHub
-and found nothing. **Missing:**
+**Partly done.** The coverage limits, the random tests, and the jobs exist. **Missing:**
 
-- A complete weekly run on GitHub. On 2026-12-21, the sanitizer ran every test and reported no data race, but one test
-  took longer than its limit. That test, the slow Miri job, and three newer tests whose limits depended on the
-  machine's speed have been changed since, and neither job has run again. Four fuzz targets were added after that run
+- A complete weekly run on GitHub. On 2026-12-21, the fuzz target `manifest`, one test under the sanitizer, one Miri
+  job, and the comparison of PromQL with Prometheus failed. All four were repaired, and the weekly run hasn't been
+  repeated since
 - A flame graph. The script needs the program `samply`, which wasn't installed on the test machine
 
 **Goal:** Every parser and file format is tested with random and damaged input, automatically.
@@ -710,8 +730,8 @@ weekly run. On the shared 16 GB machine, only run single test files, and leave t
 
 ### N-33: Segment format, version 2
 
-**Begun.** Decimal numbers are already stored in less space, without a new version. The owner has accepted that earlier
-builds can't read the new files.
+**Done.** [RFC 0014](rfcs/0014-segment-format-2.md) describes the format. Names, labels, and the index of a segment are
+compressed, and `SUM`, `AVG`, and `LAST 1` use stored values. Files of version 1 can still be read.
 
 **Goal:** Files are smaller, and sums and averages don't have to read every point.
 
@@ -739,6 +759,10 @@ Every reason to change the format should be collected first, because version 1 h
 those of a full read.
 
 ### N-34: Faster reads
+
+**Partly done.** Runs of equal values are added up without being unpacked, and reads decode into memory that they use
+again. **Missing** are a comparison of ways to read files, with a decision record, and loops that the compiler can make
+wide.
 
 **Goal:** Reading history uses less memory and time, and measurements show which methods are worth it.
 
@@ -887,11 +911,13 @@ ready before, and take effect with 1.0.
 
 ### N-39: Cause failures on purpose
 
-**Begun:** A server's clock jumps forward and back in [`clock.rs`](../crates/server/tests/clock.rs), set with
-libfaketime for that process alone, and a proxy makes links between a client and a server or between a primary and its
-replica slow, stall, or break in the middle of a message in [`network.rs`](../crates/server/tests/network.rs). Both run
-in the weekly workflow, which hasn't run them yet. The Milestone 10 item is done once it has passed. Containers in
-`tests/faults` and an issue for a failed run are missing.
+**The tests are built.** A server's clock jumps forward and back in [`clock.rs`](../crates/server/tests/clock.rs), set
+with libfaketime for that process alone. In [`network.rs`](../crates/server/tests/network.rs), a proxy makes links
+slow, stall, or break in the middle of a message, between a client and a server or between a primary and its replica. A
+failed weekly run opens an issue by itself.
+
+**Missing** is the first weekly run of these two. The Milestone 10 item is done once it has passed. There are no
+containers in `tests/faults`, since the tests need none.
 
 **Goal:** Nova's behavior under failure is tested all the time, and not only described.
 
@@ -916,15 +942,14 @@ workflow.
 
 ### N-40: Guides for operators and users
 
-**Begun:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Nine
-[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, backups, capacity, two servers that
-take over from each other, and Redis clients, and CI follows all but the first. Of installing, CI runs the steps for Docker that copy the data and go back to it. Each problem that
-`/status` can show names [its page](guides/problems/README.md), and a test fails if one has none. **Missing:**
+**Most is done:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Ten
+[guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, backups, capacity, upgrades, two
+servers that take over from each other, and Redis clients, and CI follows all but the first. Of installing, CI runs the
+steps for Docker that copy the data and go back to it. Each problem that `/status` can show names [its
+page](guides/problems/README.md), and a test fails if one has none. **Missing:**
 
-- A guide about upgrades, once they are built
 - Measurements for the [guide to capacity](guides/capacity.md), where it marks a number as to be measured: the memory of
   a million series and of the segments' indexes, the log's bytes for each point, and slow disks with `group`
-- Running Nova as a service with systemd, which has to be tried on Linux
 - Following the pages about problems. Only those about a full disk were tried with a real one
 
 **Goal:** Someone can plan, run, and repair Nova with the documentation alone.
@@ -978,6 +1003,9 @@ needs them for longer, which uses disk space and needs a limit.
 
 ### N-42: Copy a database to a replica
 
+**Done.** A short interruption only transfers what was missed, and a long one starts a new copy by itself. The space
+for kept logs has a limit (`replication_log_bytes`).
+
 **Goal:** A second server gets a full copy of the first and then follows it, also after interruptions.
 
 **Closes:**
@@ -1002,6 +1030,9 @@ the same answers.
 
 ### N-43: Read from replicas
 
+**Done.** [What a client sees on a replica](COMMANDS.md#what-a-client-sees-on-a-replica) says what to expect after a
+write, and each statement has a test. `/ready` answers 503 while a replica is further behind than `max_replica_lag_ms`.
+
 **Goal:** Queries can be spread over replicas, and everyone can see how current they are.
 
 **Closes:**
@@ -1023,6 +1054,9 @@ the same answers.
 **Size:** Medium. **Main risk:** Promising more than a delayed copy can give.
 
 ### N-44: Promote a replica
+
+**Done.** [COMMANDS.md](COMMANDS.md#promoting-a-replica) describes how to promote a replica, and [RFC
+0021](rfcs/0021-replication.md#what-can-be-lost) what can be lost.
 
 **Goal:** An operator can turn a replica into the main server without two of them accepting writes.
 
@@ -1049,7 +1083,8 @@ documentation has to say so, and how an operator makes sure.
 ### N-45: Decide how failover should work
 
 **Built,** beyond the goal below, as [RFC 0026](rfcs/0026-automatic-failover.md) describes: votes and leases among the
-servers, with a witness as the third voter. It is off by default. The weekly test with a cut network is missing.
+servers, with a witness as the third voter. It is off by default. The weekly test with a cut network passed on
+2026-12-22 and 2026-12-24. **It isn't ready to be relied on yet:** it needs more such runs, and the owner's answers.
 
 **Goal:** There is a reviewed design for automatic failover before anyone builds it.
 
@@ -1071,6 +1106,8 @@ servers, with a witness as the third voter. It is off by default. The weekly tes
 **Size:** Small. **Main risk:** Designing for a cluster that nobody has asked for.
 
 ### N-46: Move old data to object storage
+
+**Not begun.**
 
 **Goal:** Old segments can live in cheap storage such as S3, and stay readable.
 
@@ -1151,14 +1188,12 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 
 | What | Issue | Lane |
 | --- | --- | --- |
-| The failures of the weekly run, listed in [section 1](#what-exists-of-the-open-items) | N-32 | Separate |
-| What a client sees on a replica, documented and tested | N-43 | Server |
-| The weekly failover test with a cut network | N-39, N-45 | Separate |
-| A ready dashboard for Grafana | N-30 | Separate |
-| Preview and record administrative commands | N-36 | Server |
-| The benchmark for new series | N-20 | Separate |
-| Measuring a slow disk | N-25 | Separate |
-| The guide to capacity | N-40 | Separate |
+| A complete weekly run, and what it finds | N-32, N-39 | Separate |
+| Publishing what new series cost others, with `nova-bench --flood` | N-20 | Separate |
+| The numbers in the guide to capacity that are still to be measured | N-40 | Separate |
+| Creating a new log before it is needed | N-25 | Engine |
+| Restoring to a chosen moment | N-26 | Engine |
+| Ways to read files, and loops that the compiler can make wide | N-34 | Engine |
 
 **Wait for the owner:**
 
@@ -1166,10 +1201,10 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | --- | ---: | --- |
 | The first release | 3 | Everyone who wants to try Nova |
 | A dedicated server, for N-47 | Decided. The owner gets it | Results that don't depend on a shared machine, and whether one writer stays |
-| N-38 upgrades | The questions of [RFC 0023](rfcs/0023-upgrades.md#questions-for-the-owner) | Parts of them should be in the first release |
 | How replication and failover behave, which is built as recommended | 6, and the questions of [RFC 0021](rfcs/0021-replication.md#questions-for-the-owner) and [RFC 0026](rfcs/0026-automatic-failover.md#questions-for-the-owner) | Announcing them as finished |
 
-**Wait for other issues:** N-46 (object storage) and the rest of N-39 wait for N-38.
+**Waits for the first release:** the jobs that test today's programs with the server of the last release, and going
+back by one version (N-37, N-38).
 
 **File formats must change in this order,** so that each version is released and tested before the next:
 
@@ -1178,8 +1213,8 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | 1 | N-14, N-15 (done) | Stored retention rules, and what `TS.CREATE` stores |
 | 2 | N-19 (done) | Stored deletions, and which files must exist, in the manifest |
 | 3 | N-33, and longer names (**done**) | Segments, version 2, and how long names can be |
-| 4 | N-26 | Nothing for complete backups. The time in log records comes with restoring to a moment |
-| 5 | N-22 | Stored rollup rules |
+| 4 | N-26 (complete backups **done**) | Restoring to a moment needs an archive of logs |
+| 5 | N-22 (**done**) | Stored rollup rules |
 | 6 | N-46 | The location of segments in the manifest |
 
 **On the shared machine,** every build and test waits for the same lock. GitHub runs the full checks. Nobody leaves
@@ -1287,7 +1322,8 @@ Reading, expiry, and deleting go on. This is on by default, and the limits are s
 
 Recommendation: a limit that is on by default, is so high that ordinary programs never notice it, and can be changed.
 
-**Decided:** yes, and built.
+**Decided:** first yes. Later, the owner chose to limit only the number of series and their memory, and not how fast
+they are created.
 
 **13. How should rollups and backups work?** (N-22, N-26)
 
@@ -1302,9 +1338,9 @@ These 14 items can't be finished by writing code now. Each has a reason, and wha
 
 | Item | Milestone | Why not yet | When |
 | --- | ---: | --- | --- |
-| "Soak tests lasting hours and days" | 2 | The program is written (`scripts/soak.py`) and runs for five hours every Saturday. Days need a machine that runs without other work | With a rented or donated server, or the owner's Linux server |
+| "Soak tests lasting hours and days" | 2 | A run of five hours passed on 2026-12-24 (`scripts/soak.py`). Days need a machine that runs without other work | With a rented or donated server, or the owner's Linux server |
 | "Per-tenant quotas and resource isolation where multi-tenancy is enabled" | 10 | Nova has no tenants, and nobody has asked for them | When a user wants to share one server between customers |
-| "Kubernetes manifests, Helm chart, and operator only after process semantics stabilize" | 10 | The item itself says to wait. An operator also needs failover | After N-44, when users run Nova on Kubernetes |
+| "Kubernetes manifests, Helm chart, and operator" | 10 | [Manifests and a small chart](../deploy/kubernetes/README.md) exist, and CI follows them on a small cluster. An operator is missing | When users run Nova on Kubernetes |
 | "Release candidates and long-running upgrade tests" | 10 | Needs several releases and days of running | From the second release on |
 | "Deterministic series-based partitioning" | 12 | One machine is enough for now. On a laptop, splitting the log made synchronized writes about three times slower, which N-47 measures again | When a user outgrows one machine |
 | "Cluster metadata and membership model" | 12 | Same, and it follows N-45 | With partitioning |
@@ -1315,7 +1351,7 @@ These 14 items can't be finished by writing code now. Each has a reason, and wha
 | "Multi-region architecture only with explicit latency and consistency tradeoffs" | 12 | Needs several regions, and users who can say what they would give up | After 1.0 |
 | "At least one production-proven deployment profile" | 13 | Only a real user can provide this | When someone has run Nova for months |
 | "Security review of exposed and persistent-format surfaces" | 13 | Needs an independent expert, which costs money or goodwill | After N-18 and N-27, before 1.0 |
-| "Governance and maintainer succession documented" | 13 | There is nobody yet who could take over | With a second maintainer |
+| "Governance and maintainer succession documented" | 13 | [Governance](../GOVERNANCE.md) says who decides today. Nobody has been named as a successor | With a second maintainer |
 
 ## 6. The first version to try
 
@@ -1346,6 +1382,11 @@ checklist](policies/releases.md#checklist), a complete weekly run on GitHub, and
 preview.
 
 ## 7. How this was checked
+
+**On 2026-12-24,** each open item, and each issue that wasn't marked as done, was compared with the code, the tests,
+the RFCs, and the runs on GitHub. A script counted the items again: 163, of which 133 are done. Decoding into memory
+that is used again, and the versions of the protocol, were done and still marked as open. Nothing was measured for this
+update.
 
 **Later on 2026-12-14,** against `196c8d3`, the issues that changed since were compared with the code, the changelog,
 the RFCs, and the pull requests. The script counted everything again. A new item, the codec for decimal numbers, makes
