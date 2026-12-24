@@ -32,6 +32,8 @@ const CREATE_SERIES: u8 = 7;
 /// destination, each as its metric, the number of labels, and the name and value of each, and then the rest of that of
 /// [`SET_ROLLUP`] after the selector. As text, two of the longest keys could take more than a record can hold.
 const SET_SERIES_ROLLUP: u8 = 8;
+/// The newest kind of command in logs. See `nova_storage::WRITTEN_FORMATS`, which says what a new one asks for.
+pub const NEWEST_COMMAND: u8 = SET_SERIES_ROLLUP;
 /// The functions of a rollup, by the bit that stands for each in a record. Only a rollup into one series has the
 /// last.
 const FUNCTIONS: [RollupFunctions; 5] = [

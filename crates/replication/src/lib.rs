@@ -19,6 +19,22 @@ pub use stream::{
 pub use terms::{Decision, MAX_TERM_JUMP, Term, Terms, decide_join};
 pub use wire::Damaged;
 
+/// The files that replication keeps in a data directory, with the newest version of their format. See
+/// `nova_storage::WRITTEN_FORMATS`, which says what a change of one of them asks for.
+pub const WRITTEN_FORMATS: [(&str, u32); 2] = [
+    (STATE_FILE_NAME, state::VERSION),
+    (failover::VOTES_FILE_NAME, failover::votes::VERSION),
+];
+
+#[cfg(test)]
+mod written_formats {
+    /// If this fails, a format changed: see `nova_storage::WRITTEN_FORMATS`, and then change this copy.
+    #[test]
+    fn the_formats_that_replication_writes() {
+        assert_eq!(super::WRITTEN_FORMATS, [("REPLICATION", 1), ("VOTES", 1)]);
+    }
+}
+
 /// Number of changes since a stream began. The first change has position 1, and position 0 is before all of them.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Position(u64);

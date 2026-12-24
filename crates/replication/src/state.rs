@@ -13,7 +13,7 @@ use crate::{
 pub const STATE_FILE_NAME: &str = "REPLICATION";
 
 const MAGIC: [u8; 4] = *b"NVRP";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 12;
 
 /// What a server is in its stream.

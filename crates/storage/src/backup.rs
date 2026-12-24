@@ -25,6 +25,8 @@ const MAGIC: [u8; 4] = *b"NVBK";
 /// existed. Every other backup stays in this version, so that earlier builds can still restore it.
 const VERSION: u32 = 1;
 const VERSION_WITH_GAPS: u32 = 2;
+/// The newest version that this build writes. See [`crate::WRITTEN_FORMATS`].
+pub(crate) const NEWEST_VERSION: u32 = VERSION_WITH_GAPS;
 /// Longest file that is read, which bounds the memory that this can use. It is enough for as many segments as a
 /// manifest can have.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;

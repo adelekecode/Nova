@@ -68,6 +68,7 @@ pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
 use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
+pub use commands::NEWEST_COMMAND;
 pub use files::Bytes;
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};

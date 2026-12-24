@@ -32,6 +32,24 @@ mod segment_writer;
 mod store;
 mod watch;
 
+/// Every file that this build writes into a data directory or a backup, with the newest version of its format.
+///
+/// A change of a format has to change this list, and a test compares it with a copy. Whoever does so decides whether
+/// [`needs::WRITTEN`] rises, which is the first release that reads everything that this build writes, and says so in
+/// `docs/COMPATIBILITY.md`. Before the first release, nothing has to rise, since that release reads its own formats.
+/// The formats of logs are in `nova_wal::WRITTEN_FORMATS`, the kinds of commands in logs in the engine, and the files of
+/// replication in its crate.
+pub const WRITTEN_FORMATS: [(&str, u32); 8] = [
+    ("segment", segment::NEWEST_VERSION),
+    ("copy of the index of a segment", index_copy::VERSION),
+    ("MANIFEST", manifest::NEWEST_VERSION),
+    ("RULES", rules::NEWEST_VERSION),
+    ("DELETIONS", deletions::NEWEST_VERSION),
+    ("DESCRIPTIONS", descriptions::VERSION),
+    ("GAPS", gaps::VERSION),
+    ("BACKUP", backup::NEWEST_VERSION),
+];
+
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
 pub use backup_writer::{BackupState, BackupWriter, is_backup_name};

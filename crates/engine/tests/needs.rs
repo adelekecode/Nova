@@ -119,3 +119,34 @@ fn a_backup_that_needs_a_later_version_is_not_restored() {
     );
     assert!(!target.exists());
 }
+
+/// Every format that this build writes, with its newest version, and the release that reads them all.
+///
+/// If this fails, a format changed. Then decide whether `needs::WRITTEN` rises: it is the first release that reads
+/// everything that this build writes. Before the first release, it stays, since that release reads its own formats.
+/// After it, a format that the last release can't read raises it to the next one. Say what changed in
+/// `docs/COMPATIBILITY.md`, and then change this copy. The files of replication have their own copy in that crate.
+#[test]
+fn the_formats_that_this_build_writes() {
+    let storage = nova_storage::WRITTEN_FORMATS.to_vec();
+    let logs = nova_wal::WRITTEN_FORMATS.to_vec();
+    let commands = ("kind of command in logs", u32::from(nova_engine::NEWEST_COMMAND));
+    let found: Vec<_> = storage.into_iter().chain(logs).chain([commands]).collect();
+    let expected = [
+        ("segment", 2),
+        ("copy of the index of a segment", 1),
+        ("MANIFEST", 3),
+        ("RULES", 2),
+        ("DELETIONS", 2),
+        ("DESCRIPTIONS", 1),
+        ("GAPS", 1),
+        ("BACKUP", 2),
+        ("log", 2),
+        ("marker of the newest kind of record", 0xF8),
+        ("command record", 1),
+        ("position record", 1),
+        ("kind of command in logs", 7),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(needs::WRITTEN, needs::FIRST_RELEASE);
+}

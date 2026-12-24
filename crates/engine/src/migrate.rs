@@ -27,6 +27,9 @@ pub struct MigrationPlan {
     pub segments: Vec<SegmentFormat>,
     /// The logs whose points aren't in segments yet, and their size.
     pub logs: (usize, u64),
+    /// Whether the database replicates, as a primary or a replica, or did. Its logs then stay as they are, with their
+    /// positions in the stream and the logs that it keeps for replicas, and only segments are written again.
+    pub replicates: bool,
     /// The version of Nova that is needed afterwards, at least.
     pub needs: needs::Version,
     /// Bytes that are free on the disk, as far as the limit lets them be used, if the system says.
@@ -61,7 +64,13 @@ impl MigrationPlan {
     /// Whether there is anything to do.
     #[must_use]
     pub fn is_done(&self) -> bool {
-        self.old_segments().next().is_none() && self.logs.0 == 0
+        self.old_segments().next().is_none() && !self.moves_logs()
+    }
+
+    /// Whether the points of logs move to segments.
+    #[must_use]
+    pub const fn moves_logs(&self) -> bool {
+        self.logs.0 > 0 && !self.replicates
     }
 
     /// The most free space that it needs at one time: one segment is written again at a time, and the old one is
@@ -69,7 +78,8 @@ impl MigrationPlan {
     #[must_use]
     pub fn most_bytes(&self) -> u64 {
         let largest = self.old_segments().map(|segment| segment.bytes).max();
-        largest.unwrap_or(0).max(self.logs.1)
+        let logs = if self.moves_logs() { self.logs.1 } else { 0 };
+        largest.unwrap_or(0).max(logs)
     }
 }
 
@@ -93,6 +103,10 @@ pub enum MigrationStep {
 
 /// Looks at every file of a closed database and says what [`migrate`] would do, without changing anything.
 ///
+/// If one of `replication_files` exists, or a log has a position in a stream of replication, or logs are kept for
+/// replicas, the database replicates, and its logs stay as they are. Moving their points would start a log without a
+/// position, and give up the logs that replicas need to catch up, so that they would need a new copy.
+///
 /// # Errors
 ///
 /// Returns [`EngineError::NotMigrated`] if a file is damaged, which a repair has to deal with first, and another error
@@ -101,6 +115,7 @@ pub fn plan_migration(
     directory: &Path,
     retention: Option<Retention>,
     min_free_bytes: impl Fn(u64) -> u64,
+    replication_files: &[&str],
 ) -> Result<MigrationPlan, EngineError> {
     let inspection = inspect_segments(directory, retention).map_err(refuse_damage)?;
     let mut segments = Vec::new();
@@ -130,7 +145,12 @@ pub fn plan_migration(
     let first_log = SegmentStore::read_first_log(&directory.join(SEGMENTS_DIRECTORY_NAME))?;
     let (live, _) = logs::live(directory, first_log)?;
     let mut logs = (0, 0);
+    let mut replicates = replication_files
+        .iter()
+        .any(|name| directory.join(name).exists())
+        || directory.join(logs::KEPT_DIRECTORY_NAME).exists();
     for log in live {
+        replicates = replicates || Wal::read_position(&log.path)?.is_some();
         if Wal::has_frames(&log.path)? {
             logs.0 += 1;
             logs.1 += std::fs::metadata(&log.path)
@@ -146,6 +166,7 @@ pub fn plan_migration(
     Ok(MigrationPlan {
         segments,
         logs,
+        replicates,
         needs: needs::needed(directory),
         usable_bytes,
     })
@@ -153,7 +174,7 @@ pub fn plan_migration(
 
 /// Brings every file of a closed database to the formats that this build writes: it notes the version that is needed
 /// afterwards, moves the points of the logs to segments, and writes each old segment again, one at a time. Each step
-/// is reported as it ends.
+/// is reported as it ends. The logs of a database that replicates stay as they are, see [`plan_migration`].
 ///
 /// The points don't change. Deleted ones are left out, as always when a segment is written again, and the number of
 /// the others is compared for each segment. Before each segment, it stops if the disk would have less free space than
@@ -167,14 +188,15 @@ pub fn plan_migration(
 pub fn migrate(
     directory: &Path,
     options: EngineOptions,
+    replication_files: &[&str],
     mut on_step: impl FnMut(MigrationStep),
 ) -> Result<MigrationPlan, EngineError> {
     let min_free = |size| options.disk.min_free(size);
-    let plan = plan_migration(directory, options.retention, min_free)?;
+    let plan = plan_migration(directory, options.retention, min_free, replication_files)?;
     if needs::note(directory, plan.needs).map_err(|error| at(directory, error))? {
         on_step(MigrationStep::Noted(plan.needs));
     }
-    if plan.logs.0 > 0 {
+    if plan.moves_logs() {
         check_room(directory, plan.logs.1, &min_free)?;
         let engine = Engine::open_with_options(directory, options)?;
         engine.move_logs_to_segments()?;
@@ -182,7 +204,7 @@ pub fn migrate(
         on_step(MigrationStep::LogsMoved);
     }
     // The logs can have gone to segments of the newest format, so they are looked at again.
-    let now = plan_migration(directory, options.retention, min_free)?;
+    let now = plan_migration(directory, options.retention, min_free, replication_files)?;
     for segment in now.old_segments() {
         check_room(directory, segment.bytes, &min_free)?;
         let (_, _lock) = lock_existing(directory)?;

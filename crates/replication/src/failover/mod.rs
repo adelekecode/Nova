@@ -6,7 +6,7 @@
 //! voters, and lets their clocks run at different speeds.
 
 mod messages;
-mod votes;
+pub(crate) mod votes;
 
 use std::collections::VecDeque;
 

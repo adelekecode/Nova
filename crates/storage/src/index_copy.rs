@@ -27,7 +27,7 @@ use std::{
 use crate::{StorageError, files::UnpublishedFile};
 
 const MAGIC: [u8; 4] = *b"NVIX";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 32;
 /// The extension that a copy has instead of the segment's.
 pub const EXTENSION: &str = "index";

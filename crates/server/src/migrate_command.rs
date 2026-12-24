@@ -3,15 +3,18 @@
 use std::process::ExitCode;
 
 use nova_engine::{Bytes, MigrationPlan, MigrationStep, migrate, plan_migration};
+use nova_replication::{STATE_FILE_NAME, failover::VOTES_FILE_NAME};
 use nova_server::ServerConfig;
+
+/// The files whose presence means that a database replicates, or did.
+const REPLICATION_FILES: [&str; 2] = [STATE_FILE_NAME, VOTES_FILE_NAME];
 
 /// Says what would be done to bring every file of a stopped server to the newest formats, and with `apply` does it.
 pub fn run(config: &ServerConfig, apply: bool) -> anyhow::Result<ExitCode> {
     let directory = &config.data_dir;
     let options = config.engine;
-    let plan = plan_migration(directory, options.retention, |size| {
-        options.disk.min_free(size)
-    })?;
+    let min_free = |size| options.disk.min_free(size);
+    let plan = plan_migration(directory, options.retention, min_free, &REPLICATION_FILES)?;
     print_plan(&plan);
     if plan.is_done() {
         println!("Every file has the newest format already. Nothing was changed.");
@@ -22,7 +25,7 @@ pub fn run(config: &ServerConfig, apply: bool) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     println!();
-    migrate(directory, options, |step| match step {
+    migrate(directory, options, &REPLICATION_FILES, |step| match step {
         MigrationStep::Noted(version) => {
             println!("Noted in NEEDS that Nova {version} or later is needed.");
         }
@@ -76,7 +79,14 @@ fn print_plan(plan: &MigrationPlan) {
         );
     }
     let (logs, bytes) = plan.logs;
-    if logs > 0 {
+    if logs > 0 && plan.replicates {
+        println!(
+            "{:<10}{:<9}{logs:>7}{:>12}   keep, because this database replicates",
+            "logs",
+            "-",
+            Bytes(bytes).to_string()
+        );
+    } else if logs > 0 {
         println!(
             "{:<10}{:<9}{logs:>7}{:>12}   move to segments",
             "logs",

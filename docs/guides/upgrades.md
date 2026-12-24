@@ -47,13 +47,13 @@ Before 1.0, this backup is the only way back. Give it a name that says what it i
 
 ```text
 $ nova-cli BACKUP START before-0.3.0
-BACKUP before-0.3.0 86400000 135266304 0 0
+BACKUP before-0.3.0 86400000 135266304 0 0 0
 $ nova-server check-backup /backups/nova/before-0.3.0
 ```
 
 This needs a [directory for backups](../OPERATIONS.md#backups), set with `backup_dir`. `BACKUP START` answers once the
 backup is complete, which can take hours for a large database. Writes and queries go on meanwhile. **Go on only if the
-last two numbers of the answer are 0:** they count damaged blocks and damaged files. `check-backup` reads every byte,
+last three numbers of the answer are 0:** they count damaged blocks, damaged files, and segments that the backup lacks. `check-backup` reads every byte,
 and shows when the backup was made and what it has.
 
 Without a directory for backups, stop the server and copy the whole data directory, such as with
@@ -233,6 +233,10 @@ This shows each kind of file, its format, and what it would do, how much free sp
 needed afterwards. It changes nothing. To do it, stop the server, and add `--apply`. It works only on a database that no
 server has open.
 
+- **On a server that replicates, the logs stay as they are,** as a primary or a replica, and also once it did. Moving
+  their points would give up their positions in the stream and the logs kept for replicas, so that replicas would need
+  a whole new copy. Only segments are written again, and the table says `keep` for the logs. They get the new format
+  as the server writes new ones.
 - **It checks all files first.** If one is damaged, it changes nothing, and says to run `nova-server repair`.
 - **It can be interrupted at any step,** and run again. It goes on with the rest.
 - **It stops below `min_free_disk_bytes`.** The database can still be opened then.

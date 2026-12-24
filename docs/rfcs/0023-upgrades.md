@@ -178,7 +178,12 @@ byte.
   segment is replaced in one change of the manifest; the points of the new one plus the deleted ones that were left out
   must equal those of the old one, or nothing is changed. Before each step, it stops if the disk would have less free
   space than `min_free_disk_bytes` allows. Expired points stay: `migrate` changes formats, not data. The small files
-  need nothing yet: every version of them that is read is still written.
+  need nothing yet: every version of them that is read is still written. A database that replicates, or did, keeps
+  its logs: the files of replication, a position in a log, or logs kept for replicas say so. Moving their points
+  would start a log without a position and give up the kept logs, so that replicas would need a new copy.
+- **A list of every format that this build writes,** with its newest version, is `WRITTEN_FORMATS` in the crates of
+  storage, logs and replication, and a test compares it with a copy. Whoever changes a format has to change the copy,
+  and its comment says to decide about `WRITTEN` and `docs/COMPATIBILITY.md` then.
 - **Test databases** in `tests/databases/<version>`, made by the ignored test `make_a_test_database` in
   `crates/server/tests/databases.rs`, and the test `every_earlier_database_opens_with_the_same_answers`, which opens a
   copy of each, compares every answer, writes, restarts, runs `migrate --apply`, and compares again. There is no

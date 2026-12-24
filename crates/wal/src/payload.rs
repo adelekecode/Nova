@@ -26,12 +26,14 @@ pub const POSITION_MARKER: [u8; 2] = [0xF9, MARKER];
 /// Only in salted logs: a command, such as a deletion, that replication sends in order with the writes. What follows
 /// the version is up to the engine.
 pub const COMMAND_MARKER: [u8; 2] = [0xF8, MARKER];
+/// The marker of the newest kind of record. A new kind gets the next lower first byte.
+pub(crate) const NEWEST_MARKER: [u8; 2] = COMMAND_MARKER;
 /// Later versions are from a newer Nova.
-const COMMAND_VERSION: u8 = 1;
+pub(crate) const COMMAND_VERSION: u8 = 1;
 /// The marker, the version, the stream, the number and ID of the term, and the position.
 pub const POSITION_BYTES: usize = 2 + 1 + 16 + 8 + 16 + 8;
 /// Later versions are from a newer Nova.
-const POSITION_VERSION: u8 = 1;
+pub(crate) const POSITION_VERSION: u8 = 1;
 /// Kinds of marks. Later ones are from a newer version.
 const MORE_CAN_FOLLOW: u8 = 1;
 const LOG_IS_COMPLETE: u8 = 2;

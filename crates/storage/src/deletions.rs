@@ -28,6 +28,8 @@ const MAGIC: [u8; 4] = *b"NVDL";
 const VERSION: u32 = 1;
 /// Builds that only know the first version would show deleted values, so they must not open it.
 const VERSION_WITH_ROLLUPS: u32 = 2;
+/// The newest version that this build writes. See [`crate::WRITTEN_FORMATS`].
+pub(crate) const NEWEST_VERSION: u32 = VERSION_WITH_ROLLUPS;
 /// Longest file that is read, which bounds the memory that this can use.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 

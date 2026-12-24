@@ -20,6 +20,8 @@ pub const FILE_NAME: &str = "RULES";
 const MAGIC: [u8; 4] = *b"NVRL";
 const VERSION: u32 = 1;
 const VERSION_WITH_KINDS: u32 = 2;
+/// The newest version that this build writes. See [`crate::WRITTEN_FORMATS`].
+pub(crate) const NEWEST_VERSION: u32 = VERSION_WITH_KINDS;
 const LIMIT: u8 = 1;
 const ROLLUP: u8 = 2;
 const DEFAULT_LIMIT: u8 = 3;

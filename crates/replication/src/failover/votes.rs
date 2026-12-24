@@ -15,7 +15,7 @@ use crate::{
 pub const VOTES_FILE_NAME: &str = "VOTES";
 
 const MAGIC: [u8; 4] = *b"NVVT";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 12;
 
 /// The SHA-256 of the addresses of the voters, in order. Voters with different lists never vote for each other.
