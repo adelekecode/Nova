@@ -35,6 +35,7 @@ mod tls;
 #[path = "without_tls.rs"]
 mod tls;
 mod users;
+mod waiting;
 mod writer;
 
 use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};

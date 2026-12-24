@@ -26,6 +26,7 @@ use crate::{
     replication::{Hub, Report},
     rollups,
     slots::Slots,
+    waiting::WaitingReads,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -52,8 +53,10 @@ pub struct Monitor {
     pub(crate) audit: Arc<Audit>,
     /// How short memory is.
     pub(crate) pressure: Pressure,
+    /// The memory of reads that wait for their turn.
+    pub(crate) waiting_reads: WaitingReads,
     /// The turns of queries, so that tests can take them.
-    #[cfg(all(test, feature = "http"))]
+    #[cfg(test)]
     pub(crate) turns: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
@@ -159,7 +162,8 @@ impl Default for Monitor {
             metrics: ServerMetrics::default(),
             audit: Arc::default(),
             pressure: Pressure::default(),
-            #[cfg(all(test, feature = "http"))]
+            waiting_reads: WaitingReads::default(),
+            #[cfg(test)]
             turns: OnceLock::new(),
         }
     }
@@ -631,6 +635,9 @@ impl Monitor {
         self.metrics.write(&mut text);
         if let Some(serving) = self.serving() {
             write_query_limits(serving.limits, &self.pressure, &mut text);
+            let limit = WaitingReads::share(serving.limits.max_waiting_bytes);
+            self.waiting_reads
+                .write_metrics(self.pressure.shared_bytes(limit), &mut text);
         }
         if let Some(clients) = self.clients() {
             clients.write(&self.pressure, &mut text);

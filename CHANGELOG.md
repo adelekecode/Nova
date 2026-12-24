@@ -442,6 +442,14 @@ Nova has not had a release yet.
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
   is there.
+  queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). Nova only takes the query
+  apart then, since that can need many times as much memory as the text. A mistake in it is still answered at once. A
+  request without `Content-Length` now gives back what it didn't need as soon as its body is there.
+- **Queries of all other clients count as memory while they wait for others.** What the client asked for, and the text of
+  it, share a third of `max_waiting_bytes`, less while memory is short. One that doesn't fit is refused at once with
+  `MEMORY_LIMIT` and can come again later. One alone always fits, and one that doesn't have to wait isn't counted.
+  `nova_waiting_query_bytes`, its limit, and `nova_waiting_queries_refused_total` show it.
+  [Memory](docs/OPERATIONS.md#queries-at-once)
 - **Notes about lost points end.** A database that was restored from a backup without some segments kept its notes about
   them for good, even after their points would have expired. Now a note ends then, or once `DELETE` covers all of its
   time, and the log says so. [When notes end](docs/rfcs/0020-backup-and-restore.md#when-notes-end)

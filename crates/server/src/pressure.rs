@@ -70,7 +70,7 @@ impl Pressure {
     }
 
     /// Changes the level for good, also on a server that watches the memory of the machine.
-    #[cfg(all(test, feature = "http"))]
+    #[cfg(test)]
     pub fn fix_level(&self, level: u8) {
         self.set_level(level);
         self.is_fixed.store(true, Relaxed);
@@ -90,10 +90,6 @@ impl Pressure {
     }
 
     /// How much of some memory that clients share they can use now: half at level 1, and a quarter from level 2 on.
-    #[cfg_attr(
-        not(any(feature = "http", test)),
-        expect(dead_code, reason = "only requests over HTTP share memory")
-    )]
     pub fn shared_bytes(&self, bytes: usize) -> usize {
         bytes >> shared_steps(self.level())
     }
