@@ -2533,6 +2533,11 @@ async fn a_replica_that_cant_take_over_gives_up_its_lease() {
         let hub = Arc::clone(replica.hub.as_ref().unwrap());
         hub.promotion_fails.store(true, Ordering::Relaxed);
         let primary = if force {
+            // Without its primary, a replica only has what it got before. A planned promotion fetches the rest itself.
+            wait_until("the replica has every write", || {
+                replica.timestamps("cpu") == [1, 2, 3]
+            })
+            .await;
             primary.stop().await;
             None
         } else {
