@@ -826,6 +826,32 @@ async fn a_user_that_a_reload_adds_has_its_metrics_from_the_first_login() {
     assert!(seen > 0);
 }
 
+/// A user that two readings of the users file remove and add again, before its connection sends anything, is
+/// another user then: the connection uses its metrics and is counted for it.
+#[tokio::test]
+async fn a_user_that_comes_back_has_its_new_metrics_and_limits() {
+    let (server, _admin) = start_with_team().await;
+    let mut client = server.log_in("team").await;
+    assert_eq!(
+        client.ask("LIST METRICS").await,
+        "LIST 2 END team_cpu team_mem"
+    );
+    let team: &[(&str, &[Right])] = &[("team", &[Right::Read, Right::Write])];
+    let settings = "metrics = [\"other_*\"]\nmax_connections = 1\n";
+    let back = with_users(
+        with_limited_users(Users::new(None), team, settings),
+        &[("admin", &ALL)],
+    );
+    server.access.replace(&users_without_team()).unwrap();
+    server.access.replace(&back).unwrap();
+    assert_eq!(client.ask("LIST METRICS").await, "LIST 1 END other_cpu");
+    let mut other = server.connect().await;
+    let answer = other
+        .ask(&format!("AUTH team {}", password_of("team")))
+        .await;
+    assert!(answer.contains("has 1 connections already"), "{answer}");
+}
+
 /// Only `admin`, as in [`start_with_team`].
 fn users_without_team() -> Users {
     with_users(Users::new(None), &[("admin", &ALL)])

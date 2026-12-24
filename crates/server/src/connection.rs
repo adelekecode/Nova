@@ -1513,21 +1513,40 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     }
 
     /// Looks again at what the client may do, because the users have changed. Returns false if the connection has to
-    /// end, because its user or the password is gone.
+    /// end, because its user or the password is gone, or because a user of the same name that came back has as many
+    /// connections as it may.
     fn update_rights(&mut self) -> bool {
         let (Some(logins), Some((fingerprint, changes))) = (&self.services.logins, &mut self.known)
         else {
             return true;
         };
         changes.mark_unchanged();
-        if let Some(entry) = logins.entry(*fingerprint) {
-            self.rights = entry.rights;
-            return true;
-        }
-        let refusal = Refusal::new(
-            "NOAUTH",
-            "your user or its password was removed; log in again",
-        );
+        let refusal = match logins.entry(*fingerprint) {
+            Some(Entry { rights, account }) => {
+                self.rights = rights;
+                // A user that was removed and added again has another account, with the metrics and limits of now.
+                let is_counted = self
+                    .seat
+                    .as_ref()
+                    .is_some_and(|seat| Arc::ptr_eq(seat.account(), &account));
+                if is_counted {
+                    return true;
+                }
+                match account.take_seat() {
+                    Ok(seat) => {
+                        self.reservation
+                            .set_user(Some(Arc::clone(seat.account().waiting())));
+                        self.seat = Some(seat);
+                        return true;
+                    }
+                    Err(max) => user_connection_limit(&account, max),
+                }
+            }
+            None => Refusal::new(
+                "NOAUTH",
+                "your user or its password was removed; log in again",
+            ),
+        };
         let metrics = &self.services.monitor.metrics;
         metrics.count_connection_error(refusal.code);
         // A client of Redis would take this for the answer to its next request.
