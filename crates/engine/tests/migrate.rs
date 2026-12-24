@@ -70,7 +70,7 @@ fn old_segments_are_written_again_with_the_same_points() {
     assert_eq!(before.most_bytes(), before.segments[0].bytes);
     let mut steps = Vec::new();
     migrate(directory, EngineOptions::default(), &[], |step| {
-        steps.push(step)
+        steps.push(step);
     })
     .unwrap();
     assert!(
@@ -94,7 +94,7 @@ fn old_segments_are_written_again_with_the_same_points() {
     // Again, there is nothing to do.
     let mut steps = Vec::new();
     migrate(directory, EngineOptions::default(), &[], |step| {
-        steps.push(step)
+        steps.push(step);
     })
     .unwrap();
     assert!(steps.is_empty(), "{steps:?}");
@@ -113,7 +113,7 @@ fn points_in_logs_move_to_segments() {
     assert_eq!(before.logs.0, 1);
     let mut steps = Vec::new();
     migrate(directory, EngineOptions::default(), &[], |step| {
-        steps.push(step)
+        steps.push(step);
     })
     .unwrap();
     assert_eq!(steps, [MigrationStep::LogsMoved]);
@@ -206,7 +206,7 @@ fn the_logs_of_a_database_that_replicates_stay_as_they_are() {
     let mut steps = Vec::new();
     let options = EngineOptions::default();
     migrate(directory, options, &["REPLICATION", "VOTES"], |step| {
-        steps.push(step)
+        steps.push(step);
     })
     .unwrap();
     assert!(
@@ -247,7 +247,7 @@ fn a_log_with_a_position_or_kept_logs_keep_the_logs() {
     assert!(plan(directory).replicates);
     let mut steps = Vec::new();
     migrate(directory, EngineOptions::default(), &[], |step| {
-        steps.push(step)
+        steps.push(step);
     })
     .unwrap();
     assert!(steps.is_empty(), "{steps:?}");

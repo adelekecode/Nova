@@ -130,7 +130,10 @@ fn a_backup_that_needs_a_later_version_is_not_restored() {
 fn the_formats_that_this_build_writes() {
     let storage = nova_storage::WRITTEN_FORMATS.to_vec();
     let logs = nova_wal::WRITTEN_FORMATS.to_vec();
-    let commands = ("kind of command in logs", u32::from(nova_engine::NEWEST_COMMAND));
+    let commands = (
+        "kind of command in logs",
+        u32::from(nova_engine::NEWEST_COMMAND),
+    );
     let found: Vec<_> = storage.into_iter().chain(logs).chain([commands]).collect();
     let expected = [
         ("segment", 2),

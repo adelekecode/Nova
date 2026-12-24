@@ -53,6 +53,7 @@ pub use backup::{
     BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
 };
 use checkpoint::{Checkpointer, Signals, Stage};
+pub use commands::NEWEST_COMMAND;
 use commands::{Command, Record};
 pub use copies::{
     COPIES_DIRECTORY_NAME, CopyFile, INSTALLING_DIRECTORY_NAME,
@@ -68,7 +69,6 @@ pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
 use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
-pub use commands::NEWEST_COMMAND;
 pub use files::Bytes;
 use gaps::GapBook;
 pub use latest::{Latest, LatestRead};
