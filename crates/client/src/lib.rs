@@ -598,7 +598,7 @@ fn words_of(operation: &Operation) -> String {
         Some([]) => " COMBINED".to_owned(),
         Some(labels) => format!(
             " BY {}",
-            nova_types::write_label_names(labels.iter().map(|label| label.as_ref()))
+            nova_types::write_label_names(labels.iter().map(AsRef::as_ref))
         ),
     };
     format!(" {function}{period}{groups}")

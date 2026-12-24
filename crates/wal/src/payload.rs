@@ -437,9 +437,8 @@ fn take_array<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], WalError> {
 #[cfg(test)]
 mod tests {
     use nova_types::{
-        LabelSet, MAX_LABEL_NAME_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_METRIC_NAME_BYTES,
-        MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, MetricName, Point, STORED_LABEL_BYTES,
-        SeriesKey,
+        LabelSet, MAX_LABELS, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES,
+        MAX_WRITTEN_SERIES_BYTES, MetricName, Point, STORED_LABEL_BYTES, SeriesKey,
     };
 
     use super::{check_point, decode, decode_plain, encode_batch, encode_point, record_size};
@@ -570,7 +569,8 @@ mod tests {
         let series = &decode(&payload).unwrap()[0].series;
         assert_eq!(series.labels.get("a.b"), Some("a\nb"));
 
-        let metric = "m".repeat(MAX_METRIC_NAME_BYTES + 1);
+        // Earlier builds took metrics of up to 255 bytes.
+        let metric = "m".repeat(256);
         let len = u16::try_from(metric.len()).unwrap().to_le_bytes();
         let payload = [&len[..], metric.as_bytes(), &point].concat();
         let error = decode_plain(&payload, false).unwrap_err();
@@ -593,18 +593,31 @@ mod tests {
 
     #[test]
     fn the_largest_valid_series_fits_in_one_frame() {
-        let labels = LabelSet::new((0..MAX_LABELS).map(|index| {
-            (
-                format!("l{index:0width$}", width = MAX_LABEL_NAME_BYTES - 1),
-                "v".repeat(MAX_LABEL_VALUE_BYTES),
-            )
-        }))
-        .unwrap();
-        let metric = MetricName::new("m".repeat(MAX_METRIC_NAME_BYTES)).unwrap();
-        let series = SeriesKey::new(metric, labels);
-        let payload = encode_point(&series, &Point::new(1, 1.0)).unwrap();
-        assert!(payload.len() <= MAX_PAYLOAD_BYTES as usize);
-        assert_eq!(decode(&payload).unwrap()[0].series, series);
+        // The largest by the earlier limits: 32 labels, names of 64 bytes, values and the metric of 255.
+        let earlier = SeriesKey::new(
+            MetricName::new("m".repeat(255)).unwrap(),
+            LabelSet::new((0..32).map(|index| (format!("l{index:063}"), "v".repeat(255)))).unwrap(),
+        );
+        // The largest that a client may write now: 12,288 bytes with 256 labels, and 12,288 bytes in one label.
+        let names: Vec<_> = (0..MAX_LABELS).map(|n| format!("{n:03}")).collect();
+        let (short, long) = ("v".repeat(42), "v".repeat(297));
+        let mut labels: Vec<_> = names.iter().map(|name| (name.as_str(), short.as_str())).collect();
+        labels[0].1 = &long;
+        let many = SeriesKey::new(MetricName::new("m").unwrap(), LabelSet::new(labels).unwrap());
+        let one = SeriesKey::new(
+            MetricName::new("m").unwrap(),
+            LabelSet::new([("l", "v".repeat(MAX_WRITTEN_SERIES_BYTES - 4))]).unwrap(),
+        );
+        for series in [&many, &one] {
+            assert_eq!(series.stored_bytes(), MAX_WRITTEN_SERIES_BYTES);
+            series.check_written().unwrap();
+        }
+        assert_eq!(many.labels.len(), 256);
+        for series in [earlier, many, one] {
+            let payload = encode_point(&series, &Point::new(1, 1.0)).unwrap();
+            assert!(payload.len() <= MAX_PAYLOAD_BYTES as usize);
+            assert_eq!(decode(&payload).unwrap()[0].series, series);
+        }
     }
 
     #[test]
