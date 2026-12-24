@@ -577,7 +577,9 @@ opens the directory. Deleting it and starting again gives the complete restore.
 - **With `--until`, it stops in front of the first mark that is later than the moment.** It never cuts a write or a
   batch. Writes between the last mark before the moment and the first one after it may be from after the moment: the
   precision is the distance of marks, usually a second while writes come. The restore prints the place in front of the
-  last mark before the moment, for `--until-position`, which has nothing from after the moment.
+  last mark before the moment, for `--until-position`, which has nothing from after the moment. The first change in
+  a new log has no mark in front of it yet, so its side of a moment is known only from the next mark; a mark at the
+  beginning of each log will close this.
 - **A moment after the last mark is the end of the logs,** if the live log of the old data directory is there and its
   end is intact: nothing was written between the last write and the moment. A server that got its last write at
   10:00 and is restored to 13:00 is restored to the end, and the restore says "the last write is from about 10:00".
