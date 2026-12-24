@@ -32,6 +32,10 @@ smaller machine, see [running a server](../OPERATIONS.md#when-memory-gets-short)
 The bytes for each series come from the index's own estimate, which counts every name once, however many series share
 it. Longer labels take more. `/status` shows what Nova counts as `memory_bytes`.
 
+**Set `max_memory_bytes` to at least 2.7 times what the series take.** Series can use three quarters of it, and each counts
+twice there, because files need an index of them too. Beyond that, a write that would create a series is refused with
+`SERIES_MEMORY_LIMIT`. With 64 MiB, that was after 42,000 series with 3 labels, or 19,000 with 8.
+
 **The process takes more than it counts:** the program, its threads, and memory that was freed but not yet given
 back. In a container with 1 GiB, Nova took about twice what `memory_bytes` said. So plan for twice `memory_bytes`. With
 a million series the part that is the same for every size is smaller, so the factor may be lower **(to be measured)**.
@@ -103,7 +107,7 @@ every write **(to be measured with merges)**.
 **100,000 series with 3 labels, every 10 seconds, kept for 30 days:**
 
 - Memory: 100,000 × 600 bytes for the series, 32 MiB for points, and 40 MB while a merge runs, so about 130 MB that Nova
-  counts. Twice that is 260 MB, and the default limits fit. 1 GiB is enough, with room for queries.
+  counts. Twice that is 260 MB, and the default limits fit: 2.7 times the 60 MB of the series is 162 MB. 1 GiB is enough, with room for queries.
 - Disk: 10,000 points per second × 31 days × 2 to 4 bytes is 54 to 107 GB. With the room to work, at least 120 GB.
 - Processors: 10,000 points per second take a few percent of one core. Two cores leave the rest to queries.
 
@@ -111,9 +115,9 @@ every write **(to be measured with merges)**.
 
 - Series: raise `max_series`, which is 1,000,000, and `max_series_per_metric` and `max_values_per_label`, which are
   100,000, if one metric or one label has more.
-- Memory: 1,000,000 × 1,350 bytes is 1.35 GB for the series, and a merge of all of them takes 400 MB more. That is
-  nearly the default 2 GiB of `max_memory_bytes`, so set it to 3 GiB. Twice that suggests 6 GiB, and with queries 8 GiB
-  **(to be measured)**.
+- Memory: 1,000,000 × 1,350 bytes is 1.35 GB for the series, and a merge of all of them takes 400 MB more. 2.7 times the
+  series is 3.6 GB, so set `max_memory_bytes` to 4 GiB. With the default of 2 GiB, Nova would refuse new series after
+  about 600,000. Twice what Nova counts is 3.6 GB, and with queries and room to spare, 8 GiB **(to be measured)**.
 - Disk: 66,667 points per second × 16 days × 2 to 4 bytes is 184 to 369 GB, so a disk of at least 400 GB.
 - Processors: about a quarter of one core for writing. Four cores or more, for queries.
 
@@ -122,7 +126,8 @@ every write **(to be measured with merges)**.
 Start with the estimate, then watch the server under its real load for a few days. `/status` and `/metrics` on the
 [status address](../OPERATIONS.md#monitoring) show:
 
-- `memory_bytes` against `max_memory_bytes`, and `memory_level`, which stays 0 while memory is plentiful;
+- `memory_bytes` against `max_memory_bytes`, and `memory_level`, which says `no` while memory isn't short, or
+  `nova_memory_level`, which is 0 then;
 - `series` against `max_series`;
 - `nova_disk_free_bytes`, and how fast it falls;
 - [problems](problems/README.md), such as one that says the disk is filling up or that merging waits for room.
