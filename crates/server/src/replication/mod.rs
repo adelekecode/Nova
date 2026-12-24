@@ -55,13 +55,16 @@ pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
 pub use report::{Report, measure, redis_info, redis_role};
 
-/// The versions of the protocol that this server speaks.
+/// The lowest and the highest version of the protocol that this server speaks. The two sides send messages in the
+/// highest version that both speak.
+const LOWEST_VERSION: u32 = 1;
 const VERSION: u32 = 1;
 /// A primary sends to at most this many replicas at once.
 const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
 const DEFAULT_LOG_BYTES: u64 = 4 << 30;
-/// The newest kind of record in a log that this version can store.
+/// The newest kind of record in a log that this version can store. A primary may send all kinds up to its own, so it
+/// refuses a replica that knows fewer: replicas are upgraded first, then the primary.
 const NEWEST_RECORD: u8 = 1;
 /// A connection ends if the primary sends nothing for this long.
 const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
@@ -490,6 +493,12 @@ pub struct Hub {
     /// Whether tests keep this replica from reaching its primary, as a broken link.
     #[cfg(test)]
     pub(super) cut_from_primary: AtomicBool,
+    /// The versions of the protocol and the newest kind of record that tests make this server speak, as another build.
+    #[cfg(test)]
+    pub(super) speaks: Mutex<Option<Speaks>>,
+    /// The version in which this replica last joined its primary, for tests.
+    #[cfg(test)]
+    pub(super) joined_version: std::sync::atomic::AtomicU32,
     /// Whether tests make promotions fail.
     #[cfg(test)]
     pub(super) promotion_fails: AtomicBool,
@@ -571,6 +580,10 @@ impl Hub {
             store_delay_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             cut_from_primary: AtomicBool::new(false),
+            #[cfg(test)]
+            speaks: Mutex::new(None),
+            #[cfg(test)]
+            joined_version: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             promotion_fails: AtomicBool::new(false),
             #[cfg(test)]
@@ -874,15 +887,19 @@ impl Hub {
     ///
     /// # Errors
     ///
-    /// Says why it can't: the versions differ, this server isn't the primary, or all places are taken.
-    pub fn admit(&self, lowest: u32, highest: u32) -> Result<OwnedSemaphorePermit, Refusal> {
-        if !(lowest..=highest).contains(&VERSION) {
+    /// Says why it can't: the versions differ, this server isn't the primary, or all places are taken. Otherwise returns
+    /// the place and the version in which both sides send.
+    pub fn admit(&self, lowest: u32, highest: u32) -> Result<(OwnedSemaphorePermit, u32), Refusal> {
+        let (own_lowest, own_highest) = self.versions();
+        let version = highest.min(own_highest);
+        if version < lowest.max(own_lowest) {
             return Err(Refusal::new(
                 "REPLICATION_VERSION",
                 format!(
-                    "the replica speaks versions {lowest} to {highest} of replication, and this primary only {VERSION}. \
-                     Upgrade the {}",
-                    if highest < VERSION {
+                    "the replica speaks {} of replication, and this primary {}. Upgrade the {}",
+                    versions_text(lowest, highest),
+                    versions_text(own_lowest, own_highest),
+                    if highest < own_lowest {
                         "replica"
                     } else {
                         "primary"
@@ -904,12 +921,39 @@ impl Hub {
             return Err(Refusal::new("NOT_PRIMARY", message));
         }
         drop(state);
-        Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
+        let place = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
             Refusal::new(
                 "TOO_MANY_REPLICAS",
                 format!("{MAX_REPLICAS} replicas are connected already"),
             )
-        })
+        })?;
+        Ok((place, version))
+    }
+
+    /// The lowest and the highest version of the protocol that this server speaks.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests make a server speak others")
+    )]
+    fn versions(&self) -> (u32, u32) {
+        #[cfg(test)]
+        if let Some(speaks) = *self.speaks.lock().unwrap_or_else(PoisonError::into_inner) {
+            return (speaks.lowest, speaks.highest);
+        }
+        (LOWEST_VERSION, VERSION)
+    }
+
+    /// The newest kind of record in a log that this server can store.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests make a server speak others")
+    )]
+    fn newest_record(&self) -> u8 {
+        #[cfg(test)]
+        if let Some(speaks) = *self.speaks.lock().unwrap_or_else(PoisonError::into_inner) {
+            return speaks.newest_record;
+        }
+        NEWEST_RECORD
     }
 
     /// Decides how a replica that joins goes on. Reads logs, so it runs on a thread for blocking work.
@@ -1016,7 +1060,7 @@ impl Hub {
             name: self.name.clone(),
             stream,
             last,
-            newest_record: NEWEST_RECORD,
+            newest_record: self.newest_record(),
             wants_copy: self.wants_copy.load(Ordering::Relaxed),
         })
     }
@@ -1117,7 +1161,25 @@ pub fn parse_replicate(line: &str) -> Option<Result<(u32, u32), Refusal>> {
     })
 }
 
-/// The answer that switches a connection to replication.
-pub fn accepted() -> String {
-    format!("OK {VERSION} {}", env!("CARGO_PKG_VERSION"))
+/// The answer that switches a connection to replication, in `version`.
+pub fn accepted(version: u32) -> String {
+    format!("OK {version} {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Names one version, or a range of them.
+fn versions_text(lowest: u32, highest: u32) -> String {
+    if lowest == highest {
+        format!("only version {lowest}")
+    } else {
+        format!("versions {lowest} to {highest}")
+    }
+}
+
+/// What tests make a server speak, as a build of another version.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Speaks {
+    pub lowest: u32,
+    pub highest: u32,
+    pub newest_record: u8,
 }

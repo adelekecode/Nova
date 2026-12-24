@@ -233,6 +233,16 @@ async fn welcome<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         Err(_) => bail!("a replica sent no JOIN"),
     };
     let (server, name) = (join.server, join.name.clone());
+    // It may send any kind of record up to its own newest, and the replica could store none that it doesn't know.
+    let newest = hub.newest_record();
+    if join.newest_record < newest {
+        let text = format!(
+            "the replica stores kinds of records up to {}, and this primary may send kind {newest}. Upgrade the \
+             replicas first, then the primary",
+            join.newest_record
+        );
+        return refuse(writer, Refusal::TooOld, &text).await.map(|()| None);
+    }
     match hub.decide(join).await? {
         Answer::Continue {
             stream,

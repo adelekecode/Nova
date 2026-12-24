@@ -335,9 +335,16 @@ Times are in milliseconds since 1970. `nova-cli` shows them as dates.
 ## Replication
 
 A replica connects to its primary like any client, logs in as a user with the right `replicate`, and sends
-`REPLICATE 1 1`. If the primary has the setting `replication`, it answers `OK 1 <version of Nova>`, and from then on
-both send binary messages on that connection, as [RFC 0021](rfcs/0021-replication.md#the-protocol) describes. No other
-client needs this command.
+`REPLICATE <lowest> <highest>`, the versions of replication that it speaks, which are `1 1` for now. If the primary has
+the setting `replication`, it answers `OK <version> <version of Nova>` with the highest version that both speak, and
+from then on both send binary messages in it on that connection, as [RFC 0021](rfcs/0021-replication.md#the-protocol)
+describes. No other client needs this command.
+
+**Upgrade the replicas first, then the primary.** A replica tells its primary the newest kind of record that it can
+store, and a primary that may send a newer one refuses it at once with `REPLICATION_VERSION`, rather than when the first
+such record comes. The replica keeps its data and answers reads, `REPLICA` shows why it can't follow, and it tries again
+now and then, so it follows once it is upgraded too. A change that only a newer version can read stops a replica where
+it is, with `UNSUPPORTED_RECORD`: nothing after it is stored, so nothing is skipped or misread.
 
 A replica answers reads as usual, but refuses everything that changes data with `READ_ONLY`, and names the address of
 its primary in the message. Over Redis, the code is `READONLY`, as Redis clients expect.

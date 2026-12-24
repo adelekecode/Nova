@@ -55,7 +55,25 @@ impl Server {
         options: EngineOptions,
     ) -> Self {
         let monitor = Arc::new(Monitor::default());
-        Self::start_watched(listener, directory, settings, options, monitor)
+        Self::start_watched(listener, directory, settings, options, monitor, None)
+    }
+
+    /// Starts a server that speaks other versions of replication, as another build would.
+    fn start_speaking(
+        listener: TcpListener,
+        directory: &Path,
+        settings: &ReplicationSettings,
+        speaks: super::Speaks,
+    ) -> Self {
+        let monitor = Arc::new(Monitor::default());
+        Self::start_watched(
+            listener,
+            directory,
+            settings,
+            EngineOptions::default(),
+            monitor,
+            Some(speaks),
+        )
     }
 
     /// Starts a server again in the same process, as a replica does once it received a copy: the monitor stays.
@@ -71,6 +89,7 @@ impl Server {
             settings,
             EngineOptions::default(),
             monitor,
+            None,
         )
     }
 
@@ -80,6 +99,7 @@ impl Server {
         settings: &ReplicationSettings,
         options: EngineOptions,
         monitor: Arc<Monitor>,
+        speaks: Option<super::Speaks>,
     ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
@@ -88,6 +108,10 @@ impl Server {
         };
         let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
         let hub = prepared.map(|prepared| Hub::start(prepared, &engine));
+        // Before the replica joins, which the task below begins.
+        if let (Some(hub), Some(speaks)) = (&hub, speaks) {
+            *hub.speaks.lock().unwrap() = Some(speaks);
+        }
         let address = listener.local_addr().unwrap();
         let access = Access::new(&Users::new(None)).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -139,6 +163,16 @@ impl Server {
         let key: SeriesKey = series.parse().unwrap();
         let points = self.engine.range(&key, i64::MIN, i64::MAX).unwrap();
         points.iter().map(|point| point.timestamp).collect()
+    }
+
+    /// The timestamps and values of a series.
+    fn points(&self, series: &str) -> Vec<(i64, f64)> {
+        let key: SeriesKey = series.parse().unwrap();
+        let points = self.engine.range(&key, i64::MIN, i64::MAX).unwrap();
+        points
+            .iter()
+            .map(|point| (point.timestamp, point.value))
+            .collect()
     }
 }
 
@@ -223,6 +257,134 @@ async fn bind_again(address: SocketAddr) -> TcpListener {
     }
 }
 
+/// What a build of the next version would speak: one more version of the protocol, and `newest_record`.
+const fn next_version(newest_record: u8) -> super::Speaks {
+    super::Speaks {
+        lowest: 1,
+        highest: 2,
+        newest_record,
+    }
+}
+
+async fn local_listener() -> TcpListener {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+}
+
+/// A replica of the next version follows a primary of this one, with a copy first and then its changes, in the version
+/// that both speak, and has every point with its value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_replica_follows_an_older_primary() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=3).await;
+    let replica = Server::start_speaking(
+        local_listener().await,
+        replica_directory.path(),
+        &replica_settings(&primary),
+        next_version(2),
+    );
+    write(primary.address, "cpu", 4..=6).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4, 5, 6]
+    })
+    .await;
+    assert_eq!(replica.points("cpu"), primary.points("cpu"));
+    let hub = replica.hub.as_ref().unwrap();
+    assert_eq!(hub.joined_version.load(Ordering::Relaxed), 1);
+    assert_eq!(primary_failure(&replica), None);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica of this version follows a primary of the next one, which speaks this version too and sends no kind of
+/// record that the replica doesn't know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_replica_follows_a_newer_primary_with_the_same_records() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start_speaking(
+        local_listener().await,
+        primary_directory.path(),
+        &primary_settings(),
+        next_version(1),
+    );
+    write(primary.address, "cpu", 1..=3).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(primary.address, "cpu", 4..=6).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4, 5, 6]
+    })
+    .await;
+    assert_eq!(replica.points("cpu"), primary.points("cpu"));
+    let hub = replica.hub.as_ref().unwrap();
+    assert_eq!(hub.joined_version.load(Ordering::Relaxed), 1);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Once its primary is upgraded to a version that may send a kind of record that it doesn't know, a replica is refused
+/// at once, and says why: the replicas are upgraded first. It keeps what it has, and stores nothing that it could
+/// misread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_replica_is_told_to_upgrade_by_a_primary_with_newer_records() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let address = primary.address;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    write(address, "cpu", 1..=2).await;
+    wait_until("the replica has the first points", || {
+        replica.timestamps("cpu") == [1, 2]
+    })
+    .await;
+    primary.stop().await;
+    let primary = Server::start_speaking(
+        bind_again(address).await,
+        primary_directory.path(),
+        &primary_settings(),
+        next_version(2),
+    );
+    write(address, "cpu", 3..=4).await;
+    wait_until("the replica says why it can't follow", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("REPLICATION_VERSION"))
+    })
+    .await;
+    let failure = primary_failure(&replica).unwrap();
+    assert!(
+        failure.contains("Upgrade the replicas first, then the primary"),
+        "{failure}"
+    );
+    assert_eq!(replica.timestamps("cpu"), [1, 2]);
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Servers without a version in common don't replicate, and the replica says which one to upgrade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_without_a_common_version_say_which_to_upgrade() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start_speaking(
+        local_listener().await,
+        primary_directory.path(),
+        &primary_settings(),
+        super::Speaks {
+            lowest: 2,
+            highest: 2,
+            newest_record: 1,
+        },
+    );
+    write(primary.address, "cpu", 1..=1).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica says why it can't follow", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("REPLICATION_VERSION"))
+    })
+    .await;
+    let failure = primary_failure(&replica).unwrap();
+    assert!(failure.contains("Upgrade the replica"), "{failure}");
+    assert!(replica.timestamps("cpu").is_empty());
+    replica.stop().await;
+    primary.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_follows_its_primary_and_refuses_writes() {
     let primary_directory = data_directory();
@@ -298,6 +460,14 @@ async fn replication_is_refused_where_it_cannot_work() {
         "{}",
         answers[0]
     );
+    assert!(
+        answers[0].ends_with("Upgrade the primary"),
+        "{}",
+        answers[0]
+    );
+    // A replica that speaks more versions gets the highest that both speak.
+    let answers = ask(primary.address, &["REPLICATE 1 5"]).await;
+    assert!(answers[0].starts_with("OK 1 "), "{}", answers[0]);
 
     // A replica doesn't send to others, and says where its primary is.
     let replica_directory = data_directory();
@@ -3504,6 +3674,7 @@ async fn the_voters_elect_a_forced_replica_with_its_old_data_and_the_other_follo
         &second_settings,
         EngineOptions::default(),
         monitor,
+        None,
     );
     assert_eq!(second.hub.as_ref().unwrap().role(), Role::Replica);
     wait_until("the second has the first's data", || {

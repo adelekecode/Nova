@@ -637,7 +637,11 @@ Most of it runs without a network: `crates/replication` only gets messages and a
   number that is far too high. The primary must go on accepting writes.
 - **Promotion** with connections between three servers that break at every step. At no time do two servers accept writes
   if they can reach each other, and every confirmed change is on the new primary or in a file.
-- **Two versions:** CI runs the last release as primary and the new build as replica.
+- **Two versions:** CI runs the last release as primary and the new build as replica. Until there is a release, a
+  server in a test can speak other versions and kinds of records, as the next version would: a newer replica follows an
+  older primary, an older one follows a newer primary that sends nothing new, and one that knows fewer kinds of records
+  is refused at once and says so, with every point in place. A change that only a newer version can read stops a replica
+  before it.
 - **A slow replica,** one that reads nothing for a minute: writes on the primary take as long as without one.
 - A fuzz target for the messages, and one for `REPLICATION`.
 - Planted mistakes: sending before the synchronization, counting a batch twice, using the own clock for deleting,

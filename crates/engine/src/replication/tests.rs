@@ -345,6 +345,34 @@ fn deletions_and_rules_reach_a_replica_in_their_place_among_the_points() {
     assert_eq!(replica.retention_rules().len(), 1);
 }
 
+/// A change that only a newer version can read, a command of a kind or a format that this one doesn't know, stops the
+/// replica where it is: what came before is stored, nothing after it, and trying again can't change that.
+#[test]
+fn a_change_that_only_a_newer_version_can_read_stops_the_replica_before_it() {
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    let replica = Engine::open_with_options(replica_directory.path(), options(1 << 30)).unwrap();
+    primary.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    primary.delete_series(key("cpu"), 5, 6).unwrap();
+    primary.write(key("cpu"), &Point::new(2, 1.0)).unwrap();
+    let changes = changes_after(&primary, 0);
+    assert_eq!(commands_in(&changes), 1);
+    assert_eq!(replica.apply_changes(&changes[..1]).unwrap(), 1);
+    // The marker takes two bytes, then come the version of the format of commands and the kind of the command.
+    for (byte, newer) in [(3, 200), (2, 2)] {
+        let mut changes = changes[1..].to_vec();
+        changes[0][byte] = newer;
+        let error = replica.apply_changes(&changes).unwrap_err();
+        assert_eq!(error.code(), "UNSUPPORTED_RECORD", "{error}");
+        assert!(!error.needs_copy());
+        assert_eq!(replica.replication_position(), Some(1));
+        assert_eq!(timestamps(&replica, "cpu"), [1]);
+    }
+    // The change as it was written goes on.
+    assert_eq!(replica.apply_changes(&changes[1..]).unwrap(), 3);
+    assert_eq!(timestamps(&replica, "cpu"), [1, 2]);
+}
+
 #[test]
 fn without_replication_the_log_gets_no_commands() {
     let directory = tempdir().unwrap();
