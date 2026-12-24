@@ -45,6 +45,17 @@ impl Postings {
     pub const fn allocated_bytes(&self) -> usize {
         self.ids.capacity() * size_of::<SeriesId>()
     }
+
+    /// Returns how many bytes are allocated for the list once this many series are added, one at a time.
+    pub fn allocated_bytes_after(&self, added: usize) -> usize {
+        let needed = self.ids.len() + added;
+        let mut capacity = self.ids.capacity();
+        // As a vector grows: twice what it had, and at least four entries.
+        while capacity < needed {
+            capacity = (capacity * 2).max(4);
+        }
+        capacity * size_of::<SeriesId>()
+    }
 }
 
 /// Returns the identifiers in both lists.

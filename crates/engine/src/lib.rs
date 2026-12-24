@@ -1681,9 +1681,14 @@ impl Shared {
             is_known
         };
         // Compacting needs the index to itself, so only a refusal waits for that.
-        let has_room = |bytes| match self.read_memory().check_room_with(bytes) {
-            Err(EngineError::SeriesMemoryLimit { .. }) => self.write_memory().make_room_with(bytes),
-            checked => checked,
+        let has_room = |bytes| {
+            let checked = self.read_memory().check_room_with(bytes);
+            match checked {
+                Err(EngineError::SeriesMemoryLimit { .. }) => {
+                    self.write_memory().make_room_with(bytes)
+                }
+                checked => checked,
+            }
         };
         let limited = series.iter().map(|(series, description)| {
             let limit = description.retention;
