@@ -333,33 +333,67 @@ hands the sync and close of the old file to its background thread. With `appendf
 runs in that thread. A write waits only when a sync is still running and is more than 2 seconds late, and then it is
 written anyway and counted in `aof_delayed_fsync`. With `always`, it syncs before answering, while all clients wait.
 
-**What has to hold after a crash.** A start reads the logs in order, and only a log that nothing but empty logs follow
-may lack its end. So:
-
-1. A new log has its name only once its start is durable, as now.
-2. Nothing in log N+1 is durable before log N is durable up to its end. Otherwise a crash could keep later writes and
-   lose earlier ones, which a start would see as a log damaged in the middle.
-3. A write in log N+1 is confirmed with `always` or `group`, and sent to replicas, only once rule 2 holds for it.
-4. Where log N+1 begins in the stream of replication is durable before any write in it.
-
 **The change.**
 
 - The background thread creates log N+1 ahead of time, with its start, the sync of the file and of the directory, as
   soon as log N takes writes. That's two of the three syncs out of the lock. A start already treats an empty log at the
-  end as part of the open one, so it finds nothing new.
-- Under the lock, the switch writes the end of log N and the position as the first frame of log N+1. Neither is synced
-  then.
-- The thread that syncs the log syncs log N's end first, and log N+1 only after that, so rule 2 holds. Log N+1 counts as
-  synced only then. Writes with `always` and `group` wait for that as they wait for any sync, but writes with `fast` no
-  longer wait at all, and they are the ones whose longest waits of 200 to 250 ms come from the switch.
+  end as part of the open one.
+- Under the lock, the switch writes the end of log N and the position at the front of log N+1, without a sync.
+- The thread that syncs the log syncs log N through its end, then adds the mark below to log N+1. Writes with `fast`
+  no longer wait for the switch, and they are the ones whose longest waits of 200 to 250 ms come from it. Writes with
+  `always` and `group` wait for the mark as they wait for any sync.
 
-**What could be lost.** With the order kept, nothing more than now: with `fast`, the writes since the last sync, as
-always. If a sync left the lock without the order, a crash could keep writes of log N+1 and lose the end of log N. That
-would leave a hole in the middle, and a replica could get changes whose predecessors the primary no longer has. Rule 3
-is there for this.
+**What a crash can leave.** The order of the syncs doesn't decide the order on the disk: once a write is in the
+system's memory, the system may write it whenever it likes. So after a power loss, log N can end short or torn while log
+N+1 has whole writes. A start has to tell that from damage, and never confuse the two.
 
-It changes no format. It only changes when a log is created and synced, so it is measured as above: the longest wait
-at 20 MB/s has to get clearly shorter, and fast disks must not get slower.
+**The mark.** As soon as log N is durable through its end, a frame is added to log N+1 that names log N, its salt and
+its length. Writes before the mark may have come before log N was durable. Writes after it came later.
+
+- A write in log N+1 counts as synced, for `always` and `group` and for replicas, only once log N+1 is synced through
+  the mark. Until then, log N+1 has nothing that anybody was told is safe.
+- A start that finds the mark expects log N whole through the length that it names. If log N is shorter or damaged
+  there, it was damaged after it was durable, and the rules for [damaged logs](../OPERATIONS.md#a-damaged-log) apply as today.
+- A start that finds no whole mark treats log N as the last log is treated today: it ends at its last whole write. If
+  that is its end, nothing is missing, and log N+1 is read too. Otherwise log N+1 is removed with all its writes. None
+  of them was confirmed with `always` or `group`, and with `fast` they are within what may be lost: writes wait once
+  the oldest unsynced one is `max_unsynced_ms` old, and the switch doesn't change that clock.
+
+A start never drops log N+1 when log N rotted, since log N+1 then has the mark: writes in it were confirmed only after
+the mark was durable.
+
+**What a start removes has gone nowhere else.**
+
+- Replicas: they are sent what is synced, and log N, which is no longer the log that takes writes, counts as synced only
+  as far as it is. Today every log but the newest is sent whole, which would no longer hold. Log N+1 is sent only
+  through the mark.
+- Segments: the points of log N are sealed at the switch, and the background thread writes them to a segment only once
+  log N is durable. Points of log N+1 are sealed only at the next switch, which waits for the mark.
+- Rollups: they read points in memory too, but their values are written to the log after those points, and the
+  manifest records a round only after `sync_log`. That now means synced through the mark, so a round's values never
+  outlive the points that they came from.
+
+**Positions.** The end of log N and the position at the front of log N+1 are both written unsynced, so a start can find
+one without the other. Log N counts: its own position and its changes say where it ends. If log N+1 is kept, its
+position has to be the same, or it is damage. If it is removed, its position goes with it, and nothing after it reached
+a replica.
+
+**Earlier versions.** The mark is a kind of frame that they don't know. In the middle of a log, they take it for
+damage: they would keep log N+1 after a torn log N and call it a damaged log. So before the first mark, `NEEDS` names
+the version that writes it, as [RFC 0023](0023-upgrades.md) requires, and earlier versions refuse to open the database.
+Replicas don't get the mark, which isn't a change.
+
+**A full disk.** Log N+1 is created ahead with the reserve, as a new log is today, so a full disk never stops a
+switch. There is at most one log ahead: the switch to log N+2 waits for the mark in log N+1. If log N takes minutes to
+sync, log N+1 takes writes until then, beyond its usual size, and memory decides when writes wait, as today.
+
+**The first test.** `power_loss.rs` loses any part of what isn't synchronized, in each file on its own: everything, half
+of what was added, zeros, or a mix of pages, in every combination for up to three files. So log N short with log N+1
+whole is among its states. Before any speed is measured, it has to find two mistakes made on purpose: a switch
+without the mark, and writes confirmed before the mark is synced.
+
+Then it is measured as above: the longest wait at 20 MB/s has to get clearly shorter, and fast disks must not get
+slower. It is built on its own branch, and nothing of it is used until both hold.
 
 ### Reads, and syncs for every write
 
