@@ -272,20 +272,23 @@ pub fn archive_options(
     let path = directory.join(STATE_FILE_NAME);
     if settings.archive_bytes == 0 {
         // Logs written from now on have no positions. If the archive came back with the same stream, its logs would
-        // seem to reach back across that gap, so the stream ends here, and with it the archive.
+        // seem to reach back across that gap, so the stream ends here. The archived logs stay: a setting can be lost
+        // by accident, and they carry the ID of their stream, so they are never taken for a later one. They go when
+        // space runs short, or when a new archive reaches its limit.
         if let Ok(bytes) = fs::read(&path)
             && ReplicationState::decode(&bytes).is_ok_and(|state| state.role == Role::Off)
         {
-            let kept = directory.join(nova_engine::KEPT_DIRECTORY_NAME);
-            match fs::remove_dir_all(&kept) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(error).context(format!("failed to delete {}", kept.display()));
-                }
-                _ => {}
-            }
             fs::remove_file(&path)
                 .with_context(|| format!("failed to delete {}", path.display()))?;
-            info!("log_archive_max_bytes is 0, so the logs of this server no longer reach back");
+            info!("log_archive_max_bytes is 0, so logs written from now on aren't archived");
+        }
+        let kept = nova_engine::kept_log_bytes(directory);
+        if kept > 0 {
+            info!(
+                bytes = kept,
+                "kept-logs has logs of an earlier archive, for restores with a backup of that time. They go when space \
+                 runs short, or when a new archive reaches log_archive_max_bytes"
+            );
         }
         return Ok(None);
     }

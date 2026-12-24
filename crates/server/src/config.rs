@@ -399,8 +399,8 @@ fn settings() -> Vec<Setting> {
         setting(
             "log_archive_max_bytes",
             "How many bytes of logs to keep for restores to a chosen moment, once their points are in segments, in \
-             kept-logs in the data directory. The oldest go first, and all of them before writes are refused on a full \
-             disk. 0, the default, keeps none",
+             kept-logs in the data directory. When space runs short, the oldest go first, before writes are refused. \
+             0, the default, archives none, and leaves those of an earlier archive until space runs short",
             |config| &mut config.replication.archive_bytes,
         )
         .in_bytes(),

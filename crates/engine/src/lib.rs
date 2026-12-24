@@ -15,7 +15,7 @@ mod files;
 mod gaps;
 mod latest;
 mod logs;
-pub use logs::KEPT_DIRECTORY_NAME;
+pub use logs::{KEPT_DIRECTORY_NAME, kept_bytes as kept_log_bytes};
 mod memory;
 mod merge_policy;
 mod metrics;
@@ -1003,8 +1003,12 @@ impl Engine {
         #[cfg(test)]
         let look = hook.disk.take().unwrap_or(look);
         let woken = Arc::clone(&signals);
-        let disk =
-            DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
+        let room = {
+            let directory = directory.to_owned();
+            move |needed| make_room(&directory, needed)
+        };
+        let disk = DiskWatch::start(disk_limits, look, move || woken.request(), room)
+            .map_err(WalError::from)?;
 
         let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
         let replicating = Replication::lock_for(replication, &active);
@@ -2183,7 +2187,7 @@ impl Shared {
             let records = writes.iter().flat_map(|write| &write.records);
             self.note_refused(records.map(|record| record.point.timestamp));
         };
-        if let Some(free) = self.disk_shortage() {
+        if let Some(free) = self.disk_shortage_for_writes() {
             note_refused();
             return Err(EngineError::DiskFull(free));
         }
@@ -2448,22 +2452,21 @@ impl Shared {
 
     /// Returns how many bytes the disk has left if they are too few for writes.
     fn disk_shortage(&self) -> Option<u64> {
+        self.disk.as_ref()?.shortage()
+    }
+
+    /// Returns how many bytes the disk has left if they are too few for writes, after deleting the oldest kept logs to
+    /// make room, at most once for each look at the disk. The thread that looks at the disk does that early, so this is
+    /// only the last step before a write is refused.
+    fn disk_shortage_for_writes(&self) -> Option<u64> {
         let disk = self.disk.as_ref()?;
-        disk.shortage()?;
-        // Kept logs go before any write is refused: those for restores to a moment, and those for replicas.
-        match logs::trim_kept(&self.directory, 0) {
-            Ok(0) => {}
-            Ok(freed) => {
-                warn!(
-                    bytes = freed,
-                    "deleted every kept log to make room on the disk: restores to a moment and replicas that were \
-                     away can't use them anymore"
-                );
-                disk.add_freed(freed);
-            }
-            Err(error) => warn!(%error, "failed to delete the kept logs to make room on the disk"),
+        let free = disk.shortage()?;
+        if disk.take_room_attempt() {
+            let freed = make_room(&self.directory, disk.room_needed().unwrap_or(1));
+            disk.add_freed(freed);
+            return disk.shortage();
         }
-        disk.shortage()
+        Some(free)
     }
 
     /// Does the same for the values of rollups.
@@ -3533,5 +3536,26 @@ mod tests {
             }
         });
         assert_eq!(engine.point_count(), 3_000);
+    }
+}
+
+/// Deletes the oldest kept logs, for restores to a moment and for replicas, until `needed` bytes are free. The oldest
+/// go first: replicas that are behind need the newest. A replica that is reading one of them gets a copy instead.
+fn make_room(directory: &Path, needed: u64) -> u64 {
+    match logs::delete_oldest_kept(directory, needed) {
+        Ok((0, _)) => 0,
+        Ok((freed, logs)) => {
+            warn!(
+                bytes = freed,
+                logs,
+                "deleted the oldest kept logs to make room on the disk: restores to a moment can't reach back as far, \
+                 and replicas that are that far behind need a copy"
+            );
+            freed
+        }
+        Err(error) => {
+            warn!(%error, "failed to delete kept logs to make room on the disk");
+            0
+        }
     }
 }

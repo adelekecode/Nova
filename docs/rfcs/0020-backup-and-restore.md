@@ -413,8 +413,11 @@ backups.
 1. **The limit in bytes wins** over every other wish, also over the logs that the oldest backup needs. Otherwise one
    forgotten backup fills the disk. When a log goes that the newest backup still needs, the server says so once in its
    log and in `/status` (`archive_reaches_backup=false`): from then on, no backup reaches the present, until the next
-   one. **When space runs short, the archive goes first:** before any write is refused with `DISK_FULL`, archived logs
-   are deleted, oldest first, and the warning above follows.
+   one. **When space runs short, kept logs go first,** oldest first, and only as many as make room: once the disk is
+   below the limit for warnings, the thread that looks at the disk deletes them until there is some distance above the
+   limit for writes, halfway to the warning. So a write normally never waits for it. A write that would be refused
+   with `DISK_FULL` tries it once more for each look at the disk, as the last step. Replicas that are behind need the
+   newest logs, so the oldest going first spares them longest. A replica that was reading a log that goes gets a copy.
 2. Backups don't contain the archive. `/status` and `nova-cli` show the oldest and the newest moment that it reaches.
 
 ### Time in the logs
@@ -472,8 +475,12 @@ Positions of replication fit this: every archived log begins with the ID of its 
   change, which no log has, as a new primary with data does: its first position is 1, not 0. So the logs never seem to
   reach back to the beginning. Only a backup made after that fits the archive, and a restore from an older one says
   so. A new replica of such a server gets a copy, and never follows from a position whose earlier data it lacks.
-- **Turning the archive off ends its stream.** Logs written without it have no positions, so the archive and the file
-  `REPLICATION` with the role `off` are deleted. Turned on again, the archive begins with a new stream, at position 1.
+- **Turning the archive off ends its stream.** Logs written without it have no positions, so the file `REPLICATION`
+  with the role `off` is deleted, and the archive begins with a new stream, at position 1, when it is turned on again.
+  The archived logs stay, since a setting can be lost by accident. They carry the ID of their stream, so they are never
+  taken for a later one, and `restore --logs` can still use them with a backup of their time. They go when space runs
+  short, or when a new archive reaches its limit. The start and `/status` (`kept_log_file_bytes`) say how much they
+  take.
 - **A backup notes where its logs begin:** an unlisted file `POSITION`, like `NEEDS`, with the stream, the term and the
   position of its first log, and a checksum of its own. Earlier builds ignore it. A damaged one counts as missing: the
   backup alone can still be restored, and with `--logs` it is refused. A restore with `--logs` also refuses logs of

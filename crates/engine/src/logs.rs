@@ -81,13 +81,12 @@ pub fn retire(directory: &Path, number: u64, keep: Option<u64>) -> Result<(), Wa
     Ok(())
 }
 
-/// Deletes the oldest logs that are kept for replicas and restores until the rest take at most `keep` bytes. Returns
-/// how many bytes were deleted.
-pub fn trim_kept(directory: &Path, keep: u64) -> Result<u64, WalError> {
+/// Deletes the oldest logs that are kept for replicas and restores until the rest take at most `keep` bytes.
+pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
     let kept = directory.join(KEPT_DIRECTORY_NAME);
     let numbers = match on_disk(|| list(&kept)) {
         Ok(numbers) => numbers,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     let mut sizes = Vec::with_capacity(numbers.len());
@@ -97,20 +96,43 @@ pub fn trim_kept(directory: &Path, keep: u64) -> Result<u64, WalError> {
         sizes.push((number, len));
     }
     let mut total: u64 = sizes.iter().map(|(_, len)| len).sum();
-    let mut deleted = 0;
     for (number, len) in sizes {
         if total <= keep {
             break;
         }
         match on_disk(|| fs::remove_file(kept_path(directory, number))) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => total -= len,
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the oldest logs that are kept for replicas and restores until `needed` bytes are free, or none are left.
+/// Returns how many bytes and logs were deleted.
+pub fn delete_oldest_kept(directory: &Path, needed: u64) -> Result<(u64, usize), WalError> {
+    let kept = directory.join(KEPT_DIRECTORY_NAME);
+    let numbers = match on_disk(|| list(&kept)) {
+        Ok(numbers) => numbers,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error.into()),
+    };
+    let (mut freed, mut count) = (0, 0);
+    for number in numbers {
+        if freed >= needed {
+            break;
+        }
+        let path = kept_path(directory, number);
+        let len = on_disk(|| fs::metadata(&path)).map_or(0, |metadata| metadata.len());
+        match on_disk(|| fs::remove_file(&path)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
             _ => {
-                total -= len;
-                deleted += len;
+                freed += len;
+                count += 1;
             }
         }
     }
-    Ok(deleted)
+    Ok((freed, count))
 }
 
 /// Returns how many bytes the logs that are kept for replicas take.

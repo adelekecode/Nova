@@ -397,6 +397,9 @@ impl Monitor {
         }
         if let Some(disk) = &status.disk {
             line("log_file_bytes", &disk.log_bytes);
+            if disk.kept_log_bytes > 0 {
+                line("kept_log_file_bytes", &disk.kept_log_bytes);
+            }
             line(
                 "disk_free_bytes",
                 &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
