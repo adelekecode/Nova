@@ -367,7 +367,8 @@ Nova 1.0 is a compatibility and trust milestone, not merely a feature milestone.
 - [ ] Security review of exposed and persistent-format surfaces
 - [ ] Complete operator, architecture, client, and contributor documentation
 - [ ] Recovery, backup, upgrade, and fault-injection suites passing continuously
-- [ ] Governance and maintainer succession documented
+- [ ] Governance and maintainer succession documented. [Governance](GOVERNANCE.md) says how it is today, and nobody has
+  been named as a successor yet
 
 **Exit criteria**
 
