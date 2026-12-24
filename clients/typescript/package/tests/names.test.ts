@@ -2,7 +2,7 @@ import { deepStrictEqual, ok, strictEqual, throws } from "node:assert";
 import { test } from "node:test";
 import { splitWords } from "../src/answers.ts";
 import { exists, matches, not, oneOf } from "../src/index.ts";
-import { checkDuration, checkLabels, checkTime, numberText, readSeries, seriesText, utf8Bytes } from "../src/names.ts";
+import { checkDuration, checkLabels, checkSeriesSize, checkTime, numberText, readSeries, seriesText, utf8Bytes } from "../src/names.ts";
 import { type Conditions, selectorText } from "../src/query.ts";
 import type { Labels } from "../src/types.ts";
 import { NASTY } from "./nasty.ts";
@@ -34,14 +34,14 @@ test("a label can be called like something in JavaScript", () => {
 });
 
 test("what Nova would refuse is refused here", () => {
-  for (const metric of ["", "a b", "a/b", "cpu\n", "cpu{", 'cpu{a="1"}', "a".repeat(256), "cpu 1 2 mem", "é", "cpu;"]) {
+  for (const metric of ["", "a b", "a/b", "cpu\n", "cpu{", 'cpu{a="1"}', "cpu 1 2 mem", "é", "cpu;"]) {
     throws(() => selectorText(metric), RangeError, metric);
   }
-  for (const label of ["", "a b", "1a", "a-b", 'a="1",b', "a}", "!a", "a=~", "é", "a".repeat(65), "a\n"]) {
+  for (const label of ["", "\ud800", "a\udc00"]) {
     throws(() => name({ [label]: "1" }), RangeError, label);
     throws(() => selectorText("cpu", { [label]: "1" }), RangeError, label);
   }
-  for (const value of ["", "a\nb", "a\rb", "a\0", "\x7f", "\x85", "\ud800", "a\udc00b", "x".repeat(256), "é".repeat(128)]) {
+  for (const value of ["", "\ud800", "a\udc00b"]) {
     throws(() => name({ a: value }), RangeError, JSON.stringify(value));
     throws(() => selectorText("cpu", { a: value }), RangeError, JSON.stringify(value));
     throws(() => selectorText("cpu", { a: oneOf("b", value) }), RangeError, JSON.stringify(value));
@@ -49,8 +49,22 @@ test("what Nova would refuse is refused here", () => {
   name({ a: "é".repeat(127) });
   throws(() => name({ __name__: "cpu" }), /stands for the name of the metric/);
   strictEqual(selectorText("cpu", { __name__: "cpu" }), 'cpu{__name__="cpu"}');
-  throws(() => name(Object.fromEntries(Array.from({ length: 33 }, (_, index) => [`a${index}`, 1]))), RangeError);
+  throws(() => name(Object.fromEntries(Array.from({ length: 257 }, (_, index) => [`a${index}`, 1]))), RangeError);
+  name(Object.fromEntries(Array.from({ length: 256 }, (_, index) => [`a${index}`, 1])));
   throws(() => matches("a\nb"), RangeError);
+});
+
+test("names and values of labels can have any text", () => {
+  // Names that aren't plain are in quotes, and escapes keep everything in one line.
+  const labels = { "http route": "a\nb", "service.name": "\x1b", "a,b": "\u2028", "é": "x".repeat(256) };
+  const text = name(labels);
+  strictEqual(text, `cpu{"a,b"="\\u{2028}","http route"="a\\nb",service.name="\\u{1b}","é"="${"x".repeat(256)}"}`);
+  deepStrictEqual(readSeries(text), { metric: "cpu", labels });
+  strictEqual(selectorText("cpu", { "http route": not("a"), "x y": exists }), 'cpu{"http route"!="a","x y"}');
+  strictEqual(readSeries('cpu{a="\\q"}'), undefined);
+  // 12,288 bytes of names and labels at most, where each label counts two more.
+  throws(() => checkSeriesSize("m", [["a", "x".repeat(12_285)]]), /12,289 bytes of names and labels, and at most 12,288/);
+  checkSeriesSize("m", [["a", "x".repeat(12_284)]]);
 });
 
 test("what comes as JSON from somewhere else is never a condition", () => {

@@ -2,7 +2,7 @@
 
 import { type Answer, type Command, isLoginRefused, isTemporary, LOGIN_PAUSE, mayBeStored } from "./connection.ts";
 import { type NovaError, ServerError } from "./errors.ts";
-import { checkLabels, checkMetric, checkTime, numberText, seriesText, utf8Bytes } from "./names.ts";
+import { checkLabels, checkMetric, checkSeriesSize, checkTime, numberText, seriesText, utf8Bytes } from "./names.ts";
 import { unexpected } from "./answers.ts";
 import type { Measurement, NewMeasurement } from "./types.ts";
 
@@ -254,7 +254,8 @@ export class Packer {
 
   pack({ metric, labels, value, timestamp }: NewMeasurement, owner: Owner): Parcel {
     const pairs = checkLabels(labels ?? {});
-    const series = seriesText(checkMetric(metric), pairs);
+    checkSeriesSize(checkMetric(metric), pairs);
+    const series = seriesText(metric, pairs);
     const valueText = numberText(value);
     const time = timestamp === undefined ? this.#timeFor(series) : checkTime(timestamp);
     const words: Parcel["words"] = [series, String(time), valueText];
@@ -265,7 +266,7 @@ export class Packer {
       series,
       words,
       requestBytes,
-      logBytes: pairs.reduce((bytes, [name, text]) => bytes + 2 + name.length + utf8Bytes(text), 19 + metric.length),
+      logBytes: pairs.reduce((bytes, [name, text]) => bytes + 2 + utf8Bytes(name) + utf8Bytes(text), 19 + metric.length),
       owner,
       isAlone: false,
       isOver: false,

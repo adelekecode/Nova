@@ -91,64 +91,92 @@ class Backup(NamedTuple):
     """Files of the database so damaged that it couldn't be opened again. Only a backup finds them while Nova runs."""
 
 
-_METRIC = re.compile(r"[A-Za-z0-9_.:-]{1,255}")
-_LABEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
-_QUOTED = r'"(?:[^"\\]|\\["\\])*"'
-_LABEL = re.compile(rf"[ \t]*([A-Za-z0-9_]+)[ \t]*=[ \t]*({_QUOTED})[ \t]*(,|\}}\Z)")
-_ESCAPE = re.compile(r'\\(["\\])')
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_METRIC = re.compile(r"[A-Za-z0-9_.:-]+")
+_PLAIN_LABEL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+_QUOTED = r'"(?:[^"\\]|\\(?:["\\nrt]|u\{[0-9A-Fa-f]{1,6}\}))*"'
+_LABEL = re.compile(rf"[ \t]*([A-Za-z0-9_.]+|{_QUOTED})[ \t]*=[ \t]*({_QUOTED})[ \t]*(,|\}}\Z)")
+_ESCAPE = re.compile(r'\\(["\\nrt]|u\{([0-9A-Fa-f]{1,6})\})')
+# Written as escapes, so that a name stays on one line and doesn't change a terminal.
+_NEEDS_ESCAPE = re.compile('["\\\\\x00-\x1f\x7f-\x9f\u2028\u2029]')
+_ESCAPES = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 # A space between braces, or between the quotes around a word, doesn't end the word.
 _WORD = re.compile(rf'{_QUOTED}|[^ {{"][^ {{]*(?:\{{(?:[^"}}]|{_QUOTED})*\}})?')
 
-_MAX_VALUE_BYTES = 255
-_MAX_LABELS = 32
+# Names and labels of a series together, where each label counts two more.
+_MAX_SERIES_BYTES = 12_288
+_MAX_LABELS = 256
 
 
 def series_name(metric: str, /, **labels: str) -> str:
     """Returns the name of a series, such as ``temperature{room="kitchen"}``.
 
-    Values can have any characters except control characters. Raises ValueError if this can't be the name of a series.
+    Names and values of labels can have any text that isn't empty, as in ``**{"http route": "/cart"}``. Raises
+    ValueError if this can't be the name of a series.
     """
     name = metric
     if labels:
-        name += "{" + ",".join(f"{label}={quoted(value)}" for label, value in sorted(labels.items())) + "}"
+        name += "{" + ",".join(f"{label_name(label)}={quoted(value)}" for label, value in sorted(labels.items())) + "}"
     parse_series(name)
     return name
 
 
+def label_name(name: str) -> str:
+    """Returns the name of a label as it is written: in quotes unless it is a letter or _ followed by letters, digits,
+    _, or dots."""
+    return name if _PLAIN_LABEL_NAME.fullmatch(name) else quoted(name)
+
+
 def quoted(text: str) -> str:
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return '"' + _NEEDS_ESCAPE.sub(_escape, text) + '"'
+
+
+def _escape(found: re.Match[str]) -> str:
+    character = found[0]
+    return _ESCAPES.get(character) or f"\\u{{{ord(character):x}}}"
 
 
 def unquoted(text: str) -> str:
-    return _ESCAPE.sub(r"\1", text[1:-1])
+    return _ESCAPE.sub(_unescape, text[1:-1])
+
+
+def _unescape(found: re.Match[str]) -> str:
+    if found[2] is None:
+        return {"n": "\n", "r": "\r", "t": "\t"}.get(found[1], found[1])
+    code = int(found[2], 16)
+    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+        raise ValueError(f"\\u{{{found[2]}}} is not a character")
+    return chr(code)
 
 
 def parse_series(name: str) -> tuple[str, dict[str, str]]:
     """Returns the metric and the labels. Raises ValueError for what the server would refuse."""
     metric, brace, rest = name.partition("{")
     if not _METRIC.fullmatch(metric):
-        raise ValueError(f"{metric[:100]!r} is not the name of a metric: 1 to 255 letters, digits, or any of _-.:")
+        raise ValueError(f"{metric[:100]!r} is not the name of a metric: letters, digits, or any of _-.:")
     labels: dict[str, str] = {}
-    if not brace or rest == "}":
-        return metric, labels
-    position, separator = 0, ","
+    position, separator = 0, "," if brace and rest != "}" else ""
     while separator == ",":
         found = _LABEL.match(rest, position)
         if not found:
             raise ValueError(f'the labels of {name[:100]!r} are not written as {{name="value",...}}')
-        label, text, separator = found.groups()
+        written, text, separator = found.groups()
+        label = unquoted(written) if written.startswith('"') else written
         value = unquoted(text)
-        if not _LABEL_NAME.fullmatch(label):
-            raise ValueError(f"{label[:100]!r} is not the name of a label")
+        if not label or (written == label and not _PLAIN_LABEL_NAME.fullmatch(label)):
+            raise ValueError(f"{written[:100]!r} is not the name of a label")
         if label in labels:
-            raise ValueError(f"the label {label!r} is there twice")
-        if not 1 <= len(value.encode()) <= _MAX_VALUE_BYTES or _CONTROL.search(value):
-            raise ValueError(f"the label {label!r} needs a value of 1 to 255 bytes without control characters")
+            raise ValueError(f"the label {label[:100]!r} is there twice")
+        if not value:
+            raise ValueError(f"the label {label[:100]!r} needs a value")
         labels[label] = value
         position = found.end()
     if len(labels) > _MAX_LABELS:
         raise ValueError(f"a series has at most {_MAX_LABELS} labels")
+    size = len(metric.encode()) + sum(len(label.encode()) + len(value.encode()) + 2 for label, value in labels.items())
+    if size > _MAX_SERIES_BYTES:
+        raise ValueError(
+            f"the series has {size:,} bytes of names and labels, and at most {_MAX_SERIES_BYTES:,} are allowed"
+        )
     return metric, labels
 
 

@@ -12,7 +12,7 @@ import {
 } from "./answers.ts";
 import { type Address, type Command, Connections, isLoginRefused, type Open } from "./connection.ts";
 import { type NovaError, NotStored, type ServerError } from "./errors.ts";
-import { checkCount, checkDuration, checkText, quoted, shown } from "./names.ts";
+import { checkCount, checkDuration, checkLabelName, checkText, quoted, shown } from "./names.ts";
 import { Outbox, type Owner, Packer, type Parcel } from "./outbox.ts";
 import { type Conditions, Query, selectorText } from "./query.ts";
 import { openConnection } from "./redis.ts";
@@ -240,7 +240,7 @@ export class Nova {
   async values(label: string, metric?: string, conditions?: Conditions): Promise<string[]> {
     if (typeof label !== "string" || label === "") throw new TypeError("the name of a label is a text, and not empty");
     // Series from a Redis client can have names of labels that this package wouldn't write.
-    return this.#list(["VALUES", quoted(checkText(label, "the name of a label")), ...optionalSelector(metric, conditions)], readName);
+    return this.#list(["VALUES", quoted(checkLabelName(label)), ...optionalSelector(metric, conditions)], readName);
   }
 
   /** The series of a metric. */

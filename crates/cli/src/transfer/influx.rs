@@ -214,12 +214,13 @@ mod tests {
 
     #[test]
     fn mistakes_are_explained() {
+        let too_long = format!("cpu,host={} value=1", "x".repeat(12_800));
         for (line, expected) in [
             ("cpu", "no fields"),
             ("cpu ", "no fields"),
             ("cpu,host value=1", "tag \"host\""),
             ("cpu,host= value=1", "label value"),
-            ("cpu,my-host=a value=1", "label name"),
+            (&too_long, "at most 12,288 are allowed"),
             ("cpu usage", "field \"usage\""),
             ("cpu usage=", "\"\" is not a number"),
             ("cpu usage=one", "\"one\" is not a number"),

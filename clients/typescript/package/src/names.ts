@@ -2,12 +2,17 @@
 
 import type { Duration, Labels, SeriesName, Time } from "./types.ts";
 
-const METRIC = /^[A-Za-z0-9_.:-]{1,255}$/;
-const LABEL_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const METRIC = /^[A-Za-z0-9_.:-]+$/;
+/** Names of labels that are written without quotes. All others are in quotes. */
+const PLAIN_LABEL_NAME = /^[A-Za-z_][A-Za-z0-9_.]*$/;
 const RESERVED_LABEL = "__name__";
 const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
-const MAX_VALUE_BYTES = 255;
-const MAX_LABELS = 32;
+/** Written as escapes, so that a name stays in one line and doesn't change a terminal. */
+const NEEDS_ESCAPE = /["\\\x00-\x1f\x7f-\x9f\u2028\u2029]/g;
+const ESCAPES: { readonly [character: string]: string } = { '"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t" };
+/** The name of the metric and the labels of a series together, where each label counts two more. */
+const MAX_SERIES_BYTES = 12_288;
+const MAX_LABELS = 256;
 /** The earliest and the latest time that a `Date` can have. */
 export const MAX_TIME = 8.64e15;
 
@@ -26,16 +31,15 @@ function kind(value: unknown): string {
 export function checkMetric(metric: string): string {
   if (typeof metric !== "string") throw new TypeError(`the name of a metric is a text, not ${kind(metric)}`);
   if (!METRIC.test(metric)) {
-    throw new RangeError(`${shown(metric)} can't be the name of a metric: 1 to 255 letters, digits, or any of _-.:`);
+    throw new RangeError(`${shown(metric)} can't be the name of a metric: letters, digits, or any of _-.:`);
   }
   return metric;
 }
 
 export function checkLabelName(name: string): string {
   if (typeof name !== "string") throw new TypeError(`the name of a label is a text, not ${kind(name)}`);
-  if (!LABEL_NAME.test(name)) {
-    throw new RangeError(`${shown(name)} can't be the name of a label: up to 64 letters, digits, or _, without a digit first`);
-  }
+  if (name === "") throw new RangeError("the name of a label can't be empty");
+  if (!name.isWellFormed()) throw new RangeError(`the name of a label has half of a character: ${shown(name)}`);
   return name;
 }
 
@@ -52,9 +56,19 @@ export function checkLabelValue(name: string, value: string | number): string {
   if (typeof value !== "string") {
     throw new TypeError(`the label ${name} needs a text or a number, not ${typeof value === "number" ? value : kind(value)}`);
   }
-  if (value === "") throw new RangeError(`the label ${name} is empty. Leave it out instead`);
-  if (utf8Bytes(value) > MAX_VALUE_BYTES) throw new RangeError(`the label ${name} is longer than ${MAX_VALUE_BYTES} bytes`);
-  return checkText(value, `the label ${name}`);
+  if (value === "") throw new RangeError(`the label ${shown(name)} is empty. Leave it out instead`);
+  // Half of a character would be replaced on its way.
+  if (!value.isWellFormed()) throw new RangeError(`the label ${shown(name)} has half of a character: ${shown(value)}`);
+  return value;
+}
+
+/** Refuses a series that is longer than Nova accepts. */
+export function checkSeriesSize(metric: string, labels: [name: string, value: string][]): void {
+  const bytes = labels.reduce((sum, [name, value]) => sum + utf8Bytes(name) + utf8Bytes(value) + 2, utf8Bytes(metric));
+  if (bytes > MAX_SERIES_BYTES) {
+    const [found, limit] = [bytes, MAX_SERIES_BYTES].map((number) => number.toLocaleString("en-US"));
+    throw new RangeError(`the series has ${found} bytes of names and labels, and at most ${limit} are allowed`);
+  }
 }
 
 /** The labels of a series to write as text, sorted by name as Nova does. */
@@ -65,7 +79,13 @@ export function checkLabels(labels: Labels): [name: string, value: string][] {
     throw new RangeError(`a label can't be called ${RESERVED_LABEL}, because that stands for the name of the metric in Prometheus`);
   }
   if (pairs.length > MAX_LABELS) throw new RangeError(`there can be at most ${MAX_LABELS} labels`);
-  return pairs.sort(([first], [second]) => (first < second ? -1 : 1));
+  // Nova sorts by the bytes of UTF-8, which is the order of code points, not of UTF-16.
+  const order = (name: string) => Array.from(name, (character) => character.codePointAt(0)!);
+  return pairs.sort(([first], [second]) => {
+    const [a, b] = [order(first), order(second)];
+    for (let index = 0; index < Math.min(a.length, b.length); index++) if (a[index] !== b[index]) return a[index]! - b[index]!;
+    return a.length - b.length;
+  });
 }
 
 export function entries<Value>(labels: { readonly [name: string]: Value }): [string, Value][] {
@@ -78,18 +98,37 @@ export function entries<Value>(labels: { readonly [name: string]: Value }): [str
 /** Writes the name of a series, such as `temperature{room="kitchen"}`. */
 export function seriesText(metric: string, labels: [name: string, value: string][]): string {
   if (labels.length === 0) return metric;
-  return `${metric}{${labels.map(([name, value]) => `${name}=${quoted(value)}`).join(",")}}`;
+  return `${metric}{${labels.map(([name, value]) => `${labelName(name)}=${quoted(value)}`).join(",")}}`;
+}
+
+/** Writes the name of a label: as it is if it is a letter or _ followed by letters, digits, _, or dots, and otherwise in quotes. */
+export function labelName(name: string): string {
+  return PLAIN_LABEL_NAME.test(name) ? name : quoted(name);
 }
 
 export function quoted(text: string): string {
-  return `"${text.replace(/["\\]/g, "\\$&")}"`;
+  const escaped = text.replace(NEEDS_ESCAPE, (character) => ESCAPES[character] ?? `\\u{${character.codePointAt(0)!.toString(16)}}`);
+  return `"${escaped}"`;
 }
 
-export function unquoted(text: string): string {
-  return text.slice(1, -1).replace(/\\(["\\])/g, "$1");
+/** Reads text in quotes as Nova writes it. Returns nothing for an escape that Nova doesn't write. */
+export function unquoted(text: string): string | undefined {
+  let wrong = false;
+  const read = text.slice(1, -1).replace(/\\(["\\nrt]|u\{([0-9A-Fa-f]{1,6})\}|.?)/gs, (_, escaped: string, code?: string) => {
+    if (code !== undefined) {
+      const number = parseInt(code, 16);
+      if (number <= 0x10ffff && (number < 0xd800 || number > 0xdfff)) return String.fromCodePoint(number);
+    } else if (escaped !== undefined && escaped.length === 1 && '"\\nrt'.includes(escaped)) {
+      return { n: "\n", r: "\r", t: "\t" }[escaped] ?? escaped;
+    }
+    wrong = true;
+    return "";
+  });
+  return wrong ? undefined : read;
 }
 
-const LABEL = /([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\["\\])*")(,|}$)/y;
+const QUOTED = String.raw`"(?:[^"\\]|\\(?:["\\nrt]|u\{[0-9A-Fa-f]{1,6}\}))*"`;
+const LABEL = new RegExp(String.raw`([A-Za-z_][A-Za-z0-9_.]*|${QUOTED})=(${QUOTED})(,|}$)`, "y");
 
 /** Reads the name of a series as Nova writes it. Returns nothing if it isn't one. */
 export function readSeries(text: string): SeriesName | undefined {
@@ -101,7 +140,10 @@ export function readSeries(text: string): SeriesName | undefined {
   for (let separator = brace < 0 ? "}" : ","; separator === ","; ) {
     const found = LABEL.exec(text);
     if (!found) return undefined;
-    labels.push([found[1]!, unquoted(found[2]!)]);
+    const name = found[1]!.startsWith('"') ? unquoted(found[1]!) : found[1]!;
+    const value = unquoted(found[2]!);
+    if (name === undefined || value === undefined) return undefined;
+    labels.push([name, value]);
     separator = found[3]!;
   }
   // In this way, a label called __proto__ is one like any other.

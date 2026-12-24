@@ -1,7 +1,7 @@
 import { readQuery } from "./answers.ts";
 import type { Command } from "./connection.ts";
 import {
-  checkCount, checkDuration, checkLabelName, checkLabelValue, checkMetric, checkText, checkTime, entries, MAX_TIME, quoted, shown,
+  checkCount, checkDuration, checkLabelName, checkLabelValue, checkMetric, checkText, checkTime, entries, labelName, MAX_TIME, quoted, shown,
 } from "./names.ts";
 import type { Duration, Point, QueryAnswer, Time } from "./types.ts";
 
@@ -63,8 +63,7 @@ export const exists: Condition = new Condition((label, isNegated) => [isNegated 
 /** Writes a selector, such as `temperature{room="kitchen"}`. */
 export function selectorText(metric: string, conditions: Conditions = {}): string {
   const texts = entries(conditions).flatMap(([label, condition]) => {
-    checkLabelName(label);
-    return (condition instanceof Condition ? condition : oneOf(condition)).text(label);
+    return (condition instanceof Condition ? condition : oneOf(condition)).text(labelName(checkLabelName(label)));
   });
   return texts.length === 0 ? checkMetric(metric) : `${checkMetric(metric)}{${texts.join(",")}}`;
 }
@@ -209,7 +208,7 @@ export class Query implements PromiseLike<QueryAnswer> {
       throw new RangeError(`${method}() needs to know what to compute: average(), sum(), min(), max(), count(), or rate()`);
     }
     if (every !== undefined) command.push("EVERY", String(every));
-    if (groups !== undefined) command.push(...(groups.length === 0 ? ["COMBINED"] : ["BY", groups.join(",")]));
+    if (groups !== undefined) command.push(...(groups.length === 0 ? ["COMBINED"] : ["BY", groups.map(labelName).join(",")]));
     return command;
   }
 
