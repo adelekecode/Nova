@@ -641,16 +641,8 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
         primary.engine.replication_position()
     );
     // The primary deleted the copy once it was sent.
-    let copies = primary_directory
-        .path()
-        .join(nova_engine::COPIES_DIRECTORY_NAME);
     wait_until("the primary deleted the copy", || {
-        let names = std::fs::read_dir(&copies)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name());
-        !names
-            .into_iter()
-            .any(|name| name.to_string_lossy().starts_with("copy-"))
+        !has_copies(primary_directory.path())
     })
     .await;
 
@@ -665,6 +657,15 @@ async fn a_replica_gets_a_copy_once_the_logs_it_needs_are_gone() {
 
     replica.stop().await;
     primary.stop().await;
+}
+
+/// Returns whether a primary keeps copies for replicas.
+fn has_copies(directory: &Path) -> bool {
+    let copies = directory.join(nova_engine::COPIES_DIRECTORY_NAME);
+    let mut names = std::fs::read_dir(copies)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name());
+    names.any(|name| name.to_string_lossy().starts_with("copy-"))
 }
 
 /// Returns the oldest segment in a directory of segments, if there is one.
