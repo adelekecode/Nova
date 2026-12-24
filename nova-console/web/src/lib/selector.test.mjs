@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { complete } from "../console/complete.ts";
 import { commandOf, readView, writeView } from "../explore/view.ts";
-import { joinSelector, labelText, splitSelector } from "./selector.ts";
+import { asOffered, joinSelector, labelText, splitSelector } from "./selector.ts";
 
 const ODD = [
   "service.name",
@@ -92,4 +92,12 @@ test("such names can be completed", () => {
   assert.deepEqual(offered('QUERY cpu{"http route"='), ['"/cart"']);
   assert.deepEqual(offered("QUERY cpu{service.name="), ['"shop"']);
   assert.deepEqual(offered("QUERY cpu -1h now AVG BY ht"), ['"http route"']);
+});
+
+test("a value with a line break stays itself in a field of one line", () => {
+  const offered = ["two\nlines", "short"];
+  assert.equal(asOffered("twolines", offered), "two\nlines");
+  assert.equal(asOffered("short", offered), "short");
+  assert.equal(asOffered("typed", offered), "typed");
+  assert.equal(asOffered("twolines", [...offered, "twolines"]), "twolines");
 });

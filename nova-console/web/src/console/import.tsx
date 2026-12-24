@@ -579,7 +579,7 @@ function Preview({
                   <th
                     key={index}
                     scope="col"
-                    className={`min-w-44 border-r border-b border-line p-3 text-left font-normal last:border-r-0 ${tint[column.role]}`}
+                    className={`max-w-80 min-w-44 border-r border-b border-line p-3 text-left font-normal last:border-r-0 ${tint[column.role]}`}
                   >
                     <div className="truncate font-semibold" title={head}>
                       {head}

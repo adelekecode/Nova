@@ -22,7 +22,12 @@ import {
 } from "../lib/api.ts";
 import { ago, plural, value as number } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
-import { joinSelector, splitSelector, type Filter } from "../lib/selector.ts";
+import {
+  asOffered,
+  joinSelector,
+  splitSelector,
+  type Filter,
+} from "../lib/selector.ts";
 import { useSession } from "../lib/session.tsx";
 import {
   Button,
@@ -166,7 +171,7 @@ export function AlertsPage() {
       {list!.length === 0 ? (
         <Empty onPick={open} />
       ) : (
-        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,330px)]">
+        <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,330px)]">
           <div className="min-w-0">
             <Summary
               counts={counts}
@@ -332,7 +337,7 @@ function AlertCard({
             <h3 className="title mt-1 truncate text-[17px]">
               {alert.rule.name}
             </h3>
-            <p className="mt-1 text-sm text-muted">
+            <p className="mt-1 text-sm break-words text-muted">
               When {alert.sentence}
               {alert.rule.for_ms > 0 && alert.rule.condition !== "missing" && (
                 <>
@@ -398,7 +403,9 @@ function AlertCard({
                 <span
                   className={`size-1.5 shrink-0 rounded-full ${state.is_firing ? "bg-danger" : "bg-warning"}`}
                 />
-                <code className="min-w-0 flex-1 truncate">{state.series}</code>
+                <code className="min-w-0 flex-1 truncate" title={state.series}>
+                  {state.series}
+                </code>
                 <span className="figures font-semibold">
                   {shown(alert.rule.condition, state.value)}
                 </span>
@@ -797,7 +804,9 @@ function RuleForm({
                       aria-label="Value"
                       list={`alert-values-${index}`}
                       value={filter.value}
-                      onChange={(event) => set({ value: event.target.value })}
+                      onChange={(event) =>
+                        set({ value: asOffered(event.target.value, values) })
+                      }
                       placeholder="value"
                       className="h-9 min-w-0 flex-1 rounded-md border border-line-strong bg-surface px-2.5 font-mono text-[13px] placeholder:text-faint"
                     />

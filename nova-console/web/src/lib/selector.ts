@@ -76,3 +76,9 @@ export function joinSelector(metric: string, filters: Filter[]): string {
     .map(({ name, value }) => `${labelText(name)}=${quoted(value)}`);
   return metric.trim() + (written.length ? `{${written.join(",")}}` : "");
 }
+
+/** The offered value that somebody chose. A field of one line drops the line breaks of a value, and it would match nothing. */
+export const asOffered = (text: string, offered: string[]) =>
+  offered.includes(text)
+    ? text
+    : (offered.find((value) => value.replace(/[\r\n]/g, "") === text) ?? text);
