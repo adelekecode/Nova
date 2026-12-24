@@ -296,6 +296,11 @@ Nova has not had a release yet.
   it waits before the next one, from a minute up to an hour, and meanwhile answers reads with the data it has.
   `REPLICA` and `/status` say which change was refused, why, and when the next copy comes.
   [Replication](docs/COMMANDS.md#replication)
+- **A server whose last change had left its logs could lose its own changes when it followed another primary.** It
+  said nothing of where it was, so the primary took it for an empty replica: `REPLICA OF` then either left it unable
+  to follow, or put a copy in place of changes that only it had, without setting them aside or answering
+  `CHANGES_LOST`. Logs go when they are larger than `log_bytes`, or when the disk is almost full. It now always says
+  where it is, and the primary compares the terms.
 - **nova-cli left the terminal without echo when it was ended with `kill`** or its terminal closed, during a live
   view, at the prompt or while it asked for a password. It now puts the terminal back first, and ends with 128 and
   the number of the signal. A Linux CI job checks this in a pseudo-terminal.

@@ -984,25 +984,29 @@ impl Hub {
         let last = match self.engine.durable_position()? {
             Some(position) if !stream.is_none() => {
                 let checksum = if position == 0 {
-                    Some(0)
+                    0
                 } else {
-                    // The last change of a copy is in no log of this replica.
-                    self.engine.change_checksum(position)?.or_else(|| {
-                        self.copied
-                            .as_ref()
-                            .filter(|copied| copied.position.get() == position)
-                            .map(|copied| copied.checksum)
-                    })
+                    // The last change of a copy is in no log of this replica, and logs can be deleted. Without the
+                    // change it sends 0, and the primary compares only the terms. It still says where it is: without
+                    // that, the primary would take it for an empty replica, and send a copy in place of changes
+                    // that only this server has.
+                    self.engine
+                        .change_checksum(position)?
+                        .or_else(|| {
+                            self.copied
+                                .as_ref()
+                                .filter(|copied| copied.position.get() == position)
+                                .map(|copied| copied.checksum)
+                        })
+                        .unwrap_or(0)
                 };
-                checksum.map(|checksum| {
-                    let position = Position::new(position);
-                    let term = terms.term_of(position);
-                    nova_replication::LastChange {
-                        term: term.number,
-                        term_id: term.id,
-                        position,
-                        checksum,
-                    }
+                let position = Position::new(position);
+                let term = terms.term_of(position);
+                Some(nova_replication::LastChange {
+                    term: term.number,
+                    term_id: term.id,
+                    position,
+                    checksum,
                 })
             }
             _ => None,

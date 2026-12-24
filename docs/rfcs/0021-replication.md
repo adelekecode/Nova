@@ -266,7 +266,12 @@ After `JOIN`, the primary decides:
 | There is none, because the replica is new | `COPY` |
 | Lies past the end of its term | `REFUSED` with `DIVERGED`. [What happens then](#an-old-primary-comes-back) |
 | Has the right position, but another checksum | `REFUSED` with `DIVERGED`. This can only happen if someone copied a data directory or changed one by hand |
+| Has the checksum 0 | As above, without comparing checksums |
 | Belongs to another stream | `REFUSED` with `OTHER_STREAM` |
+
+A replica whose last change is in none of its logs, such as the last change of a copy, or of a server whose logs were
+deleted, sends 0 as its checksum. It still sends the term and position: without them, the primary would take it for a
+new replica, and its own changes would go without being set aside.
 
 The primary sends nothing for 10 seconds, or the replica confirms nothing for 30: the connection is closed. The replica
 tries again after one second, and after at most 10.
