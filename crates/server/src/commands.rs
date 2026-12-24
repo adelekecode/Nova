@@ -220,7 +220,7 @@ pub async fn execute(
 }
 
 /// Returns what is known about the server and its database.
-pub fn info(engine: &Engine) -> [(&'static str, String); 12] {
+pub fn info(engine: &Engine) -> [(&'static str, String); 16] {
     let status = engine.status();
     [
         ("version", VERSION.to_owned()),
@@ -238,6 +238,11 @@ pub fn info(engine: &Engine) -> [(&'static str, String); 12] {
         ("memory_bytes", status.memory_bytes.to_string()),
         ("segments", status.disk_segments.to_string()),
         ("points", status.points.to_string()),
+        // What is missing, under the names that `/status` has. All are 0 while the database is whole.
+        ("segments_unusable", status.unusable_segments.to_string()),
+        ("gaps", status.gaps.to_string()),
+        ("points_missing", status.missing_points.to_string()),
+        ("damaged_logs", status.damaged_logs.len().to_string()),
     ]
 }
 

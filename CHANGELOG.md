@@ -8,6 +8,9 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`INFO` tells whether something is missing.** `segments_unusable`, `gaps`, `points_missing`, and `damaged_logs` have
+  the same names as on `/status`, and are 0 while the database is whole. A program that is connected anyway no longer
+  needs the HTTP address for that. [What they mean](docs/COMMANDS.md#what-is-missing-in-info)
 - **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
   whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
   rules into another series. They are counted from the times alone, without reading points.

@@ -13,6 +13,7 @@ mod channels;
 mod claude;
 mod command;
 mod config;
+mod damage;
 mod dashboards;
 mod databases;
 mod db;
@@ -162,7 +163,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(cache::keep(Arc::clone(&app)));
     tokio::spawn(backup::keep(Arc::clone(&app)));
     tokio::spawn(alerts::keep(Arc::clone(&app)));
-    tokio::spawn(usage::record(Arc::clone(&instances)));
+    tokio::spawn(usage::record(Arc::clone(&app)));
 
     let listener = tokio::net::TcpListener::bind(app.config.listen)
         .await
