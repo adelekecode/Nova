@@ -866,6 +866,8 @@ impl Checkpointer {
             }
         }
         memory.set_unusable(&files.store);
+        let places = Shared::rollup_places(&files, memory.disk_segments());
+        memory.set_rollups(places);
         #[cfg(test)]
         {
             // Memory also has segments that aren't in the manifest yet, but the others are in the same order.
@@ -1508,6 +1510,8 @@ impl Checkpointer {
             let mut memory = shared.write_memory();
             memory.replace_disk_segments(std::slice::from_ref(segment), None);
             memory.set_unusable(&files.store);
+            let places = Shared::rollup_places(&files, memory.disk_segments());
+            memory.set_rollups(places);
             drop(memory);
             drop(files);
             self.unusable_at
@@ -1808,6 +1812,8 @@ impl Checkpointer {
         memory.replace_disk_segments(&merged.inputs, merged.segment.clone());
         // Some of them may have been segments that couldn't be read.
         memory.set_unusable(&files.store);
+        let places = Shared::rollup_places(&files, memory.disk_segments());
+        memory.set_rollups(places);
         let has_unusable = !files.store.unusable().is_empty();
         drop(memory);
         drop(files);

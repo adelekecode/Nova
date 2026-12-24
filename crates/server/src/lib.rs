@@ -35,6 +35,7 @@ mod tls;
 #[path = "without_tls.rs"]
 mod tls;
 mod users;
+mod waiting;
 mod writer;
 
 use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -341,10 +342,7 @@ pub async fn serve_replicated(
         &monitor,
         replication.clone(),
     );
-    monitor.watch_clients(ClientLimits {
-        answers: Arc::clone(&services.unsent),
-        slots: Arc::clone(&slots),
-    });
+    monitor.watch_clients(client_limits(&services, &slots, shared.as_ref()));
     monitor.start(&engine, limits, logins, replication.as_ref());
     let _replication_tasks = replication
         .clone()
@@ -455,6 +453,21 @@ fn fixed(limits: ServerLimits) -> ServerLimits {
         max_concurrent_queries: Some(limits.concurrent_queries().number),
         max_connections: open_files::make_room(limits.max_connections),
         ..limits
+    }
+}
+
+/// Returns the limits that all clients share, for the monitor.
+#[cfg_attr(not(feature = "http"), allow(unused_variables))]
+fn client_limits(
+    services: &Services,
+    slots: &Arc<Slots>,
+    http: Option<&http::Http>,
+) -> ClientLimits {
+    ClientLimits {
+        answers: Arc::clone(&services.unsent),
+        slots: Arc::clone(slots),
+        #[cfg(feature = "http")]
+        requests: http.map(|http| http.memory().clone()),
     }
 }
 

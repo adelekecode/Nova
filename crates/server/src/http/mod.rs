@@ -22,7 +22,8 @@ use std::{
     },
 };
 
-use body::{Answer, Received, RequestBody, RequestMemory, too_large};
+pub use body::RequestMemory;
+use body::{Answer, Received, RequestBody, too_large};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::Incoming,
@@ -56,7 +57,7 @@ use crate::{
     hosts::is_fixed_host,
     logins::{Fingerprint, LoginError, Logins, Seat},
     monitor::RequestKind,
-    queries::{Answered, JSON_POINT_BYTES, NO_ROOM},
+    queries::{Answered, JSON_POINT_BYTES, NO_ROOM, validate},
     slots::Slot,
     users::{Right, Rights, right_needed},
 };
@@ -94,6 +95,11 @@ impl Http {
             memory: RequestMemory::new(waiting_bytes, known),
             known: Arc::new(KnownSeries::new(known)),
         }
+    }
+
+    /// The memory that all requests share.
+    pub const fn memory(&self) -> &RequestMemory {
+        &self.memory
     }
 }
 
@@ -864,8 +870,7 @@ impl<'a> Session<'a> {
         let wait = self.limits.query.timeout;
         let memory = &self.http.memory.bodies;
         let pressure = &self.services.monitor.pressure;
-        let reserved = &self.services.monitor.metrics.http_body_bytes;
-        let received = body.read(max_bytes, memory, wait, pressure, reserved);
+        let received = body.read(max_bytes, memory, wait, pressure);
         let mut received = received.await?;
         let text = String::from_utf8(std::mem::take(&mut received.bytes))
             .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
@@ -892,8 +897,7 @@ impl<'a> Session<'a> {
         let bytes = memory_for(&text, is_json);
         let memory = &self.http.memory.points;
         let pressure = &self.services.monitor.pressure;
-        let reserved = &self.services.monitor.metrics.http_body_bytes;
-        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure, reserved);
+        let memory = memory.reserve(bytes, self.limits.query.timeout, pressure);
         let memory = memory.await?;
         // This goes on if the client leaves, and then still needs the memory.
         let parse = move || (parse(&text), memory);
@@ -931,25 +935,38 @@ impl<'a> Session<'a> {
         body: &mut RequestBody,
     ) -> Result<Response<Answer>, Failure> {
         let max_bytes = self.limits.max_request_bytes;
-        let text = if head.method == Method::GET {
-            read_query(head.uri.query().unwrap_or_default())?
+        let (text, received) = if head.method == Method::GET {
+            (read_query(head.uri.query().unwrap_or_default())?, None)
         } else {
             refuse_parameters(head)?;
-            self.read(head, body, max_bytes).await?.0
+            let (text, received) = self.read(head, body, max_bytes).await?;
+            (text, Some(received))
         };
-        let text = text.trim_ascii();
-        if text.len() > max_bytes {
+        if text.trim_ascii().len() > max_bytes {
             return Err(too_large(max_bytes));
         }
-        if text.contains(['\n', '\r']) {
+        if text.trim_ascii().contains(['\n', '\r']) {
             let message = "a query has to be on one line";
             return Err(Refusal::new("INVALID_ARGUMENT", message).into());
         }
-        let command = parse_query(text, now()).map_err(Refusal::from)?;
+        let now = now();
+        let read = move |text: &str| {
+            let command = parse_query(text.trim_ascii(), now).map_err(Refusal::from)?;
+            validate(command)
+        };
+        // What is wrong is said at once, but only the text is kept until it is this query's turn.
+        read(&text)?;
+        let read = move || {
+            let query = read(&text);
+            // Once the text is gone, its memory is free for others.
+            drop(text);
+            drop(received);
+            query
+        };
         let user = self.user_waiting();
         let queries = self.services.queries.for_user(user.as_ref());
         let answered = queries
-            .answer_with(command, JSON_POINT_BYTES, |result, _| {
+            .answer_later(read, JSON_POINT_BYTES, |result, _| {
                 json::write_result(&result.series, &result.incomplete)
             })
             .await;
@@ -1178,6 +1195,13 @@ mod tests {
         }
     }
 
+    /// What requests hold now, for their bodies and points.
+    fn reserved(server: &Server) -> usize {
+        let clients = server.monitor.clients();
+        let requests = clients.and_then(|clients| clients.requests);
+        requests.map_or(0, |all| all.bodies.used() + all.points.used())
+    }
+
     /// In tests, all bodies together can take 8 MiB.
     #[tokio::test]
     async fn bodies_wait_for_memory() {
@@ -1191,8 +1215,7 @@ mod tests {
             slow.push(stream);
         }
         sleep(Duration::from_millis(300)).await;
-        let reserved = &server.monitor.metrics.http_body_bytes;
-        assert_eq!(reserved.get(), 8 * 1024 * 1024);
+        assert_eq!(reserved(&server), 8 * 1024 * 1024);
         // This waits until one of the others is too slow.
         let (answer, _) = server.write("a", 10).await;
         assert!(answer.ends_with("{\"points\":10}\n"), "{answer}");
@@ -1201,7 +1224,19 @@ mod tests {
             let (answer, _) = rest(&mut stream, started).await;
             assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         }
-        assert_eq!(reserved.get(), 0);
+        assert_eq!(reserved(&server), 0);
+        let metrics = server.monitor.exposition();
+        for line in [
+            "nova_http_body_limit_bytes{part=\"bodies\"} 8388608",
+            "nova_http_bodies_without_room_total{part=\"bodies\"} 1",
+            "nova_http_bodies_without_room_total{part=\"points\"} 0",
+            "nova_http_bodies_refused_total{part=\"bodies\"} 0",
+        ] {
+            assert!(
+                metrics.contains(&format!("\n{line}\n")),
+                "{line}: {metrics}"
+            );
+        }
     }
 
     /// A request of Prometheus with one sample for each of 2,000 series, as it sends them by default.
@@ -1251,10 +1286,9 @@ mod tests {
                 rest(&mut stream, started).await.0
             }));
         }
-        let reserved = &server.monitor.metrics.http_body_bytes;
         let mut most = 0;
         while !streams.iter().all(tokio::task::JoinHandle::is_finished) {
-            most = most.max(reserved.get());
+            most = most.max(reserved(&server));
             sleep(Duration::from_millis(1)).await;
         }
         for stream in streams {
@@ -1264,6 +1298,132 @@ mod tests {
         assert_eq!(server.engine.series_count(), SENDERS * 2_000);
         // A quarter of all.
         assert!((1..=2 * 1024 * 1024).contains(&most), "{most}");
+    }
+
+    /// Queries that wait for their turn hold their text, and nothing that isn't counted.
+    #[tokio::test]
+    async fn the_text_of_a_query_counts_until_it_is_its_turn() {
+        const QUERIES: usize = 20;
+        let limits = ServerLimits {
+            max_concurrent_queries: Some(1),
+            ..ServerLimits::default()
+        };
+        let server = Server::start_with(limits).await;
+        server.write("cpu", 1).await;
+        let turns = Arc::clone(server.monitor.turns.get().unwrap());
+        let turn = turns.acquire().await.unwrap();
+
+        let started = Instant::now();
+        let mut streams = Vec::new();
+        let mut sent = 0;
+        for number in 0..QUERIES {
+            let text = format!("cpu{{{}n}} 0 10", "n,".repeat(1_000 * (number + 1)));
+            sent += text.len();
+            let head = "POST /v1/query HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
+            // Also those that don't say how long they are.
+            let request = if number % 2 == 0 {
+                format!("{head}Content-Length: {}\r\n\r\n{text}", text.len())
+            } else {
+                let length = text.len();
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n{length:x}\r\n{text}\r\n0\r\n\r\n")
+            };
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            streams.push(stream);
+        }
+        let held = || reserved(&server);
+        let is_counted = async {
+            while held() != sent {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let is_counted = timeout(Duration::from_secs(20), is_counted).await;
+        assert!(is_counted.is_ok(), "{} of {sent}", held());
+        // It stays like that for as long as they wait.
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(held(), sent);
+
+        // A mistake is answered without a turn.
+        let mut wrong = TcpStream::connect(server.address).await.unwrap();
+        let request = "POST /v1/query HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                       Content-Length: 8\r\n\r\ncpu 10 0";
+        wrong.write_all(request.as_bytes()).await.unwrap();
+        let (answer, _) = rest(&mut wrong, started).await;
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+
+        drop(turn);
+        for mut stream in streams {
+            let (answer, _) = rest(&mut stream, started).await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            assert!(answer.contains("[1,1"), "{answer}");
+        }
+        assert_eq!(held(), 0);
+    }
+
+    /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are.
+    #[tokio::test]
+    async fn parameters_for_prometheus_count_until_it_is_their_turn() {
+        let limits = ServerLimits {
+            max_concurrent_queries: Some(1),
+            ..ServerLimits::default()
+        };
+        let server = Server::start_with(limits).await;
+        server.write("cpu", 1).await;
+        let turns = Arc::clone(server.monitor.turns.get().unwrap());
+        let turn = turns.acquire().await.unwrap();
+        let started = Instant::now();
+        let ask = async |path: &str, form: &str| {
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            let request = format!(
+                "POST /prometheus/api/v1/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}",
+                form.len()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream
+        };
+        let nested = |depth: usize| {
+            let (open, close) = ("(".repeat(depth), ")".repeat(depth));
+            format!("time=1&query={open}cpu{close}")
+        };
+        let forms = [
+            ("labels", "match[]=cpu&".repeat(5_000), "200"),
+            (
+                "query",
+                format!("time=1&query=cpu{}", "%2Bcpu".repeat(20)),
+                "200",
+            ),
+            ("query", nested(64), "200"),
+            ("query", nested(65), "400"),
+        ];
+        let mut streams = Vec::new();
+        for (path, form, _) in &forms {
+            streams.push(ask(path, form).await);
+        }
+        let sent: usize = forms.iter().map(|(_, form, _)| form.len()).sum();
+        let held = || reserved(&server);
+        let is_counted = async {
+            while held() != sent {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let is_counted = timeout(Duration::from_secs(20), is_counted).await;
+        assert!(is_counted.is_ok(), "{} of {sent}", held());
+
+        // A mistake in the parameters is answered without a turn.
+        let mut wrong = ask("query", "time=never&query=cpu").await;
+        let (answer, _) = rest(&mut wrong, started).await;
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+
+        drop(turn);
+        for (mut stream, (_, _, status)) in streams.into_iter().zip(&forms) {
+            let (answer, _) = rest(&mut stream, started).await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{answer}"
+            );
+        }
+        assert_eq!(held(), 0);
     }
 
     #[tokio::test]
@@ -1282,6 +1442,9 @@ mod tests {
         assert!(answer.contains("retry-after: 1\r\n"), "{answer}");
         assert!(answer.contains("\"code\":\"MEMORY_LIMIT\""), "{answer}");
         assert!((290..800).contains(&time.as_millis()), "{time:?}");
+        let text = server.monitor.describe();
+        let line = "\nhttp_bodies: 4194304 bytes of 2097152 for bodies, 1 found no room, 1 given up, 0 bytes of ";
+        assert!(text.contains(line), "{text}");
         let (answer, _) = rest(&mut slow, Instant::now()).await;
         assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
         let (answer, _) = server.write("a", 1).await;

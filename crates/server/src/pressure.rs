@@ -70,7 +70,7 @@ impl Pressure {
     }
 
     /// Changes the level for good, also on a server that watches the memory of the machine.
-    #[cfg(all(test, feature = "http"))]
+    #[cfg(test)]
     pub fn fix_level(&self, level: u8) {
         self.set_level(level);
         self.is_fixed.store(true, Relaxed);
@@ -90,10 +90,6 @@ impl Pressure {
     }
 
     /// How much of some memory that clients share they can use now: half at level 1, and a quarter from level 2 on.
-    #[cfg_attr(
-        not(any(feature = "http", test)),
-        expect(dead_code, reason = "only requests over HTTP share memory")
-    )]
     pub fn shared_bytes(&self, bytes: usize) -> usize {
         bytes >> shared_steps(self.level())
     }
@@ -105,6 +101,11 @@ impl Pressure {
             max_memory_bytes: (limits.max_memory_bytes >> shift).max(1),
             ..limits
         }
+    }
+
+    /// How many of so many queries run at once: half at level 2, and a quarter at level 3, but always one.
+    pub fn concurrent_queries(&self, number: usize) -> usize {
+        (number >> query_steps(self.level())).max(1)
     }
 
     /// The longest request, which is at most 64 KiB from level 2 on.
@@ -439,6 +440,14 @@ mod tests {
         assert_eq!(at(1), (256, 256, 64));
         assert_eq!(at(2), (128, 64, 32));
         assert_eq!(at(3), (64, 64, 32));
+        let at_once = |level| {
+            pressure.set_level(level);
+            [10, 1].map(|number| pressure.concurrent_queries(number))
+        };
+        assert_eq!(
+            [0, 1, 2, 3].map(at_once),
+            [[10, 1], [10, 1], [5, 1], [2, 1]]
+        );
     }
 
     fn write(root: &Path, path: &str, text: &str) {

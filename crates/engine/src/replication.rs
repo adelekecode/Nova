@@ -241,6 +241,7 @@ impl Shared {
             return;
         };
         for rule in self.rules.get().rollups().active() {
+            rule.times.set_followed(true);
             rule.times.show_until(rule.period(newest).saturating_sub(1));
         }
     }
