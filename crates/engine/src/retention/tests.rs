@@ -1449,7 +1449,7 @@ proptest! {
                     return disk.allocate(&reserve);
                 }
                 // An engine can't be opened while its log can't be synchronized.
-                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::Describe) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::Describe | Stage::LogCreating) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
             })
         };
