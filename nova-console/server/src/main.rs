@@ -1,6 +1,7 @@
 //! The server behind Nova Console: accounts, databases, and the public API. The website is in `../web`.
 
 mod account;
+mod activity;
 mod alerts;
 mod assistant;
 mod auth;
@@ -72,6 +73,7 @@ pub struct App {
     demo: demo::Demo,
     http: reqwest::Client,
     jobs: jobs::Jobs,
+    activity: activity::Activity,
 }
 
 #[tokio::main]
@@ -102,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         .user_agent("nova-console")
         .timeout(Duration::from_secs(15))
         .build()?;
+    let (activity, told) = activity::Activity::new();
     let app = Arc::new(App {
         config,
         postgres,
@@ -111,7 +114,9 @@ async fn main() -> anyhow::Result<()> {
         demo: demo::Demo::default(),
         http,
         jobs: jobs::Jobs::default(),
+        activity,
     });
+    tokio::spawn(activity::keep(Arc::clone(&app), told));
     // From now on, a database starts with the limits of its owner's plan.
     let plans = Arc::downgrade(&app);
     instances.find_plans_with(move |database| {
@@ -165,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(stopped)
         .await?;
     info!("stopping all databases");
+    app.activity.finish().await;
     let _ = usage::store(&instances).await;
     let _ = app.cache.store(&app.postgres).await;
     instances.stop_all().await;
@@ -246,6 +252,7 @@ fn router(app: Arc<App>) -> Router {
             get(dashboards::answers),
         )
         .route("/databases/{id}/overview", get(overview::show))
+        .route("/databases/{id}/activity", get(activity::show))
         .route("/account/deletion", post(account::ask))
         .route("/channels", get(channels::list).post(channels::create))
         .route("/channels/{channel}", delete(channels::delete))

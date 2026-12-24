@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     App,
+    activity::Event,
     backup::{self, Backups, Stored, Trouble, blocking, read_stamp, remove, stamp},
     db,
     time::{self, MINUTE},
@@ -221,6 +222,7 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
     };
     let Some(backups) = &app.config.backups else {
         if settle_empty(app, id).await? {
+            app.activity.tell(id, None, Event::StartedEmpty);
             error!(database = %id, "a database was lost, and starts empty: there are no backups, as BACKUP_URL is not set{next}");
         }
         return Ok(());
@@ -231,6 +233,7 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
         Ok(Some(stored)) => {
             let settled = settle_restored(app, id, &stored, &staging.unpacked).await;
             if matches!(settled, Ok(true)) {
+                app.activity.tell(id, None, Event::Restored);
                 let from = &stored.stamp;
                 if is_kept {
                     warn!(database = %id, %from, "a database was lost, and restored from its backup");
@@ -243,6 +246,7 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
         Ok(None) => {
             let settled = settle_empty(app, id).await.map_err(Problem::from);
             if matches!(settled, Ok(true)) {
+                app.activity.tell(id, None, Event::StartedEmpty);
                 error!(database = %id, "a database was lost, and starts empty: the storage has no backup of it{next}");
             }
             settled

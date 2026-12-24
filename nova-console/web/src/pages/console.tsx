@@ -1,3 +1,4 @@
+import { ActivityPage } from "../console/activity.tsx";
 import { AlertsPage } from "../console/alerts.tsx";
 import { Navigate, Route, Routes } from "react-router";
 import { Databases } from "../console/databases.tsx";
@@ -36,6 +37,7 @@ export default function Console() {
           <Route path="query" element={<QueryPage />} />
           <Route path="import" element={<ImportPage />} />
           <Route path="connect" element={<Connect />} />
+          <Route path="activity" element={<ActivityPage />} />
           <Route path="settings" element={<SettingsPage />} />
         </Route>
         <Route path="*" element={<NotFound home="/app" name="console" />} />

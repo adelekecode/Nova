@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     App,
+    activity::Event,
     auth::User,
     cache,
     command::{self, Access, Answer, Question},
@@ -196,6 +197,7 @@ pub async fn create(
         can_write: true,
     };
     app.cache.add_key(secret::hash(&key), first);
+    app.activity.tell(id, Some(&user), Event::Created);
     let instance = app.instances.start(id).await?;
     if new.with_sample {
         app.samples.start(id, instance);
@@ -230,12 +232,16 @@ pub async fn rename(
     check_owner(&app, &user, id).await?;
     let name = check_name(&new.name)?;
     let client = app.postgres.get().await?;
-    client
+    let changed = client
         .execute(
-            "UPDATE databases SET name = $2 WHERE id = $1",
+            "UPDATE databases SET name = $2 WHERE id = $1 AND name <> $2",
             &[&id, &name],
         )
         .await?;
+    if changed > 0 {
+        let event = Event::Renamed(name.to_owned());
+        app.activity.tell(id, Some(&user), event);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -250,10 +256,14 @@ pub async fn start(
             "The database is being restored from its backup, and starts by itself afterwards.",
         ));
     }
+    let was_running = app.instances.get(id).is_some();
     app.instances
         .start(id)
         .await
         .map_err(|_| ApiError::unavailable("The database didn't start."))?;
+    if !was_running {
+        app.activity.tell(id, Some(&user), Event::Started);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -268,7 +278,9 @@ pub async fn start_empty(
         let message = "The database isn't waiting for a backup that can't be had.";
         return Err(ApiError::new(StatusCode::CONFLICT, "NOT_WAITING", message));
     }
-    restore::settle_empty(&app, id).await?;
+    if restore::settle_empty(&app, id).await? {
+        app.activity.tell(id, Some(&user), Event::StartedEmpty);
+    }
     set_running(&app, &user, id, true).await?;
     app.instances
         .start(id)
@@ -297,7 +309,11 @@ pub async fn stop(
 ) -> ApiResult<StatusCode> {
     set_running(&app, &user, id, false).await?;
     app.samples.stop(id);
+    let was_stopped = app.instances.state(id) == Running::Stopped;
     app.instances.stop(id).await;
+    if !was_stopped {
+        app.activity.tell(id, Some(&user), Event::Stopped);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -338,6 +354,7 @@ pub async fn add_sample(
 ) -> ApiResult<StatusCode> {
     let instance = find_running(&app, &user, id).await?;
     app.samples.start(id, instance);
+    app.activity.tell(id, Some(&user), Event::SampleAdded);
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -489,6 +506,9 @@ pub async fn import(
     let instance = find_running(&app, &user, id).await?;
     instance.writes.check()?;
     let written = command::write(&instance, body.read(instance.limits)?).await?;
+    if written > 0 {
+        app.activity.tell(id, Some(&user), Event::Imported(written));
+    }
     Ok(Json(json!({ "written": written })))
 }
 
@@ -588,6 +608,8 @@ pub async fn create_key(
         can_write: new.can_write,
     };
     app.cache.add_key(secret::hash(&key), added);
+    let event = Event::KeyCreated(name.to_owned());
+    app.activity.tell(id, Some(&user), event);
     Ok((StatusCode::CREATED, Json(json!({ "key": key }))))
 }
 
@@ -598,11 +620,13 @@ pub async fn delete_key(
 ) -> ApiResult<StatusCode> {
     check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
-    let query = "DELETE FROM api_keys WHERE id = $1 AND database_id = $2";
-    match client.execute(query, &[&key, &id]).await? {
-        0 => Err(ApiError::not_found()),
-        _ => {
+    let query = "DELETE FROM api_keys WHERE id = $1 AND database_id = $2 RETURNING name";
+    match client.query_opt(query, &[&key, &id]).await? {
+        None => Err(ApiError::not_found()),
+        Some(row) => {
             app.cache.remove_key(key);
+            let event = Event::KeyDeleted(row.get(0));
+            app.activity.tell(id, Some(&user), event);
             Ok(StatusCode::NO_CONTENT)
         }
     }

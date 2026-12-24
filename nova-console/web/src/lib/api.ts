@@ -189,6 +189,9 @@ export type AlertState = { series: string; is_firing: boolean; since: number; va
 export type Alert = { id: string; rule: AlertRule; sentence: string; states: AlertState[] };
 export type AlertEvent = { alert: string; name: string; series: string; is_firing: boolean; value: number | null; at: number };
 export type Alerts = { alerts: Alert[]; events: AlertEvent[] };
+/** `by` is nobody for what the console did by itself. */
+export type ActivityEntry = { id: number; kind: string; name: string | null; points: number | null; at: number; by: string | null };
+export type Activity = { entries: ActivityEntry[]; has_more: boolean; kept_days: number };
 export type AlertPreview = {
   series: number;
   breached: number;

@@ -129,6 +129,7 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 - Imported files are read in the browser. Only their points reach the server, with the same checks as those of programs.
 - The Data page gets new points over a WebSocket from this server, so it only shows live what is written through this server.
 - Alerts go to the Discord or Slack channels and the webhooks that somebody adds, with the names of series and their values. A webhook has to be on the public internet, and each message to it is signed.
+- What people do with a database in the console is recorded for the page Activity: who did what, and when. Entries are kept for 90 days, at most 5,000 for each database, and go with their database or account. They have no addresses, no secrets of keys and no values of points.
 - **Backups need the `BACKUP_` settings.** Without them, the volume holds the only copy of all databases. A database whose files are missing when the server starts comes back from its last backup by itself, as [`deploy/README.md`](deploy/README.md#what-comes-back-by-itself) says.
 
 ## Test
@@ -137,6 +138,7 @@ The free plan includes 100,000 function requests a day. An open console makes ab
 node --test nova-console/server/test/console.test.mjs
 node --test nova-console/server/test/ending.test.mjs
 node --test nova-console/server/test/restore.test.mjs
+node --test nova-console/server/test/activity.test.mjs
 ```
 
 This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`.

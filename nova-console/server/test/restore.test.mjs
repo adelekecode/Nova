@@ -271,9 +271,16 @@ test("without any backup it starts empty and says so, and a stopped one stays st
   await until("the end", async () => (await about(second)).state === "stopped");
   assert.equal((await ask("POST", `/databases/${second.id}/start`)).status, 204);
   assert.deepEqual(await valuesIn(second), [1]);
+  // The page Activity says so too, and that nobody did it by hand.
+  const activityOf = async (database) => (await ask("GET", `/databases/${database.id}/activity`)).body.entries.map(({ kind, by }) => [kind, by !== null]);
+  assert.deepEqual(await until("the start", async () => {
+    const entries = await activityOf(second);
+    return entries.length === 4 && entries;
+  }), [["started", true], ["restored", false], ["stopped", true], ["created", true]]);
   cookie = first.cookie;
   await running(first);
   assert.deepEqual(await valuesIn(first), []);
+  assert.deepEqual(await activityOf(first), [["started_empty", false], ["created", true]]);
   assert.equal((await about(first)).loss.restored_from, null);
   assert.match(log, /the storage has no backup of it/);
   await stopConsole();

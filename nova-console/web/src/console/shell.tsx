@@ -43,6 +43,7 @@ export const PAGES: [path: string, name: string, icon: IconName][] = [
   ["data", "Data", "data"],
   ["query", "Query", "query"],
   ["connect", "Connect", "connect"],
+  ["activity", "Activity", "clock"],
   ["settings", "Settings", "settings"],
 ];
 
