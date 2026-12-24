@@ -493,6 +493,50 @@ fn the_newest_backup_is_still_known_after_a_restart() {
     );
 }
 
+/// The longest series that a client may write, with names of labels in quotes and every kind of escape, is the same after
+/// a restart, and in a backup and the server restored from it. One byte more is refused.
+#[test]
+fn the_longest_names_survive_a_restart_and_a_backup() {
+    // 12,288 bytes: the metric, and each name and value with two more.
+    let odd = r#""http route"="a\nb\r\t\"\\\u{1b}\u{85}\u{2028}é""#;
+    let odd_bytes = "http route".len() + "a\nb\r\t\"\\\u{1b}\u{85}\u{2028}é".len() + 2;
+    let fill = 12_288 - 1 - odd_bytes - 3 - 2;
+    let series = format!("m{{{odd},v.1=\"{}\"}}", "x".repeat(fill));
+    let too_long = format!("m{{{odd},v.1=\"{}\"}}", "x".repeat(fill + 1));
+    let questions = [
+        "LIST SERIES m".to_owned(),
+        format!("RANGE {series} 0 10"),
+        r#"QUERY m 0 10 SUM BY "http route",v.1"#.to_owned(),
+    ];
+
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    assert_eq!(client.send(&format!("WRITE {series} 1 2.5")), "OK");
+    let refused = client.send(&format!("WRITE {too_long} 1 2.5"));
+    assert!(refused.starts_with("ERR INVALID_LABELS "), "{refused}");
+    assert!(
+        refused.contains("12,289 bytes of names and labels, and at most 12,288 are allowed"),
+        "{refused}"
+    );
+    let before = questions.clone().map(|question| client.send(&question));
+    assert_eq!(before[0], format!("LIST 1 END {series}"));
+    assert_eq!(before[1], "POINTS 1 1 2.5");
+    assert!(before[2].starts_with(r#"SERIES 1 m{"http route"="a\nb"#), "{}", before[2]);
+
+    server.kill();
+    let (mut server, mut client) = places.serve(&places.data());
+    assert_eq!(questions.clone().map(|question| client.send(&question)), before);
+    let answer = client.send("BACKUP START long");
+    assert!(answer.starts_with("BACKUP long 1 "), "{answer}");
+    server.kill();
+
+    let restored = places.0.path().join("restored");
+    let (code, output) = restore(&places.backups().join("long"), &restored, &[]);
+    assert_eq!(code, Some(0), "{output}");
+    let (_server, mut client) = places.serve(&restored);
+    assert_eq!(questions.map(|question| client.send(&question)), before);
+}
+
 fn get(address: SocketAddr, path: &str) -> String {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
