@@ -157,7 +157,7 @@ fn a_restored_server_gives_the_same_answers() {
     let answer = client.send("BACKUP START nightly");
     let words: Vec<_> = answer.split(' ').collect();
     assert!(
-        matches!(words[..], ["BACKUP", "nightly", _, _, "0", "0"]),
+        matches!(words[..], ["BACKUP", "nightly", _, _, "0", "0", "0"]),
         "{answer}"
     );
     let refused = client.send("BACKUP START nightly");
