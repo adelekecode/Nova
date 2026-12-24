@@ -249,11 +249,15 @@ fn warning_about_backup(answer: &str) -> Option<String> {
         ));
     }
     if backup.unusable_segments > 0 {
+        let segments = if backup.unusable_segments == 1 {
+            "1 segment"
+        } else {
+            &format!("{} segments", backup.unusable_segments)
+        };
         warnings.push(format!(
-            "WARNING: the database is damaged so that it can't be opened again once the server stops, in {} of its \
-             files. This backup has them intact. Check it with `nova-server check-backup` before you stop the \
-             server, and then restore it.",
-            backup.unusable_segments
+            "WARNING: the points in {segments} of the database can't be read anymore once the server stops, because \
+             the disk damaged their indexes. This backup has them. Check it with `nova-server check-backup` before \
+             you stop the server, and then restore it."
         ));
     }
     if backup.left_out_segments > 0 {

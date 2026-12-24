@@ -1,15 +1,19 @@
-# The database can't be opened again after a stop
+# Points can't be read anymore after a stop
 
 ```text
-problem: 1 files of the database are so damaged that it can't be opened again once this server stops. The last backup has them intact, so restore it; see docs/guides/problems/segments-unusable.md
+problem: the points in 1 segment of the database can't be read anymore once this server stops, because the disk damaged their indexes. The last backup has them, so restore it; see docs/guides/problems/segments-unusable.md
 ```
 
-A backup found that the index of a file is damaged on the disk. The server still works, because it has the index in
-memory, and the backup has an intact copy of it. But once the server stops, it can't open the database again.
+Points are in compressed files, the segments. Each has an index that says where its points are, and a copy of that index
+in a small file next to it. A backup found that both are damaged on the disk. The server still works, because it has the
+index in memory, and the backup has it from there.
+
+If only one of the two is damaged, this line doesn't appear, because Nova uses the other.
 
 ## Is data at risk?
 
-**Yes, once the server stops.** As long as it runs, nothing is lost.
+**Yes, once the server stops.** As long as it runs, nothing is lost. Nova starts again after a stop, but without the points
+in these segments, and answers don't always say so.
 
 ## What to do
 
@@ -23,5 +27,5 @@ memory, and the backup has an intact copy of it. But once the server stops, it c
 
 ## When it is over
 
-The line stays until the server stops, since the files stay damaged. A server started from the restored backup
+The line stays until the server stops or a later backup finds the files intact. A server started from the restored backup
 doesn't have it.

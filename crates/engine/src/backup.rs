@@ -50,8 +50,8 @@ pub struct BackupReport {
     pub path: PathBuf,
     /// What is in it.
     pub contents: Backup,
-    /// Segments of the database whose index or length the disk has damaged. The backup has them intact, but the
-    /// database can't be opened again.
+    /// Segments of the database that the disk has damaged so that they can't be opened again, not even with the copy of
+    /// their index. The backup has the index, but the database will lack their points after a restart.
     pub unusable: Vec<PathBuf>,
     /// For how long it ran.
     pub took: Duration,
@@ -123,7 +123,7 @@ pub struct EndedBackup {
     pub ended: i64,
     /// For how long it ran.
     pub took: Duration,
-    /// How many segments of the database are so damaged that it can't be opened again, see
+    /// How many segments of the database are so damaged that they can't be opened again, see
     /// [`BackupReport::unusable`].
     pub unusable: usize,
     /// Why there is no backup. Nothing if it is complete.
@@ -487,8 +487,8 @@ impl Shared {
                 let path = segment.path();
                 warn!(
                     path = %path.display(),
-                    "a segment is damaged so that the database can't be opened again. Don't stop this server before \
-                     the backup is complete"
+                    "a segment and the copy of its index are damaged, so its points can't be read anymore after this \
+                     server stops. Don't stop it before the backup is complete"
                 );
                 unusable.push(path.to_owned());
             }

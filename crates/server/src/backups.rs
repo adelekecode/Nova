@@ -126,9 +126,9 @@ pub fn problems(status: &BackupStatus) -> Vec<(Problem, String)> {
         }
         if last.unusable > 0 {
             let text = format!(
-                "{} files of the database are so damaged that it can't be opened again once this server stops. The \
-                 last backup has them intact, so restore it",
-                last.unusable
+                "the points in {} of the database can't be read anymore once this server stops, because the disk \
+                 damaged their indexes. The last backup has them, so restore it",
+                segments(last.unusable as u64)
             );
             problems.push((Problem::SegmentsUnusable, text));
         }
@@ -146,17 +146,22 @@ pub fn problems(status: &BackupStatus) -> Vec<(Problem, String)> {
     if let Some(newest) = &status.newest
         && newest.left_out_segments > 0
     {
-        let segments = match newest.left_out_segments {
-            1 => "1 segment".to_owned(),
-            segments => format!("{segments} segments"),
-        };
         let text = format!(
-            "the newest backup lacks the points of {segments} of the database, which couldn't be read. Keep older \
-             backups, which may have them"
+            "the newest backup lacks the points of {} of the database, which couldn't be read. Keep older backups, \
+             which may have them",
+            segments(newest.left_out_segments)
         );
         problems.push((Problem::BackupDamaged, text));
     }
     problems
+}
+
+/// Writes a number of segments, with the word for them.
+fn segments(number: u64) -> String {
+    match number {
+        1 => "1 segment".to_owned(),
+        number => format!("{number} segments"),
+    }
 }
 
 /// Adds the metrics that depend on single backups.

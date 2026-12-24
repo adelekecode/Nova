@@ -27,7 +27,7 @@ curl -s http://127.0.0.1:7423/status
 | [The disk doesn't answer](disk-not-answering.md) | Not yet | Check the disk, and wait |
 | **Backups** | | |
 | [The last backup failed](backup-failed.md) | No | Read the reason, which mostly is space |
-| [The database can't be opened again after a stop](segments-unusable.md) | **Yes** | **Don't stop the server.** Restore the newest backup |
+| [Points can't be read anymore after a stop](segments-unusable.md) | **Yes** | **Don't stop the server.** Restore the newest backup |
 | [The newest backup has damaged blocks or lacks segments](backup-damaged.md) | **Yes** | Keep older backups |
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
