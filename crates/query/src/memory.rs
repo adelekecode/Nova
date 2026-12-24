@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use nova_types::{Point, SeriesKey};
 
-use crate::{ChunkInfo, Columns, Selection, Source, SourceError, TimeRange};
+use crate::{ChunkInfo, Columns, Contents, Selection, Source, SourceError, TimeRange};
 
 /// Another source, and points of one series that come after the points that it shows of it. Those are read as usual,
 /// chunk by chunk, so a query needs no more memory than without the added points. Points of the other source after
@@ -165,6 +165,18 @@ impl<S: Source> Source for WithPoints<'_, S> {
                 values: Cow::Borrowed(&self.values),
             }),
         }
+    }
+
+    fn read_runs(&self, chunk: &Self::Chunk) -> Result<Contents<'_>, SourceError> {
+        match chunk {
+            WithChunk::Inner(chunk, _) => self.inner.read_runs(chunk),
+            WithChunk::Added => self.read(chunk).map(Contents::Columns),
+        }
+    }
+
+    fn recycle(&self, columns: Columns<'_>) {
+        // The added points are borrowed, and the other source has no use for them.
+        self.inner.recycle(columns);
     }
 }
 
