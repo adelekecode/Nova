@@ -49,7 +49,7 @@ pub(crate) fn parse(arguments: &str) -> Result<DeleteCommand, ParseError> {
     };
     Ok(DeleteCommand {
         target: if is_matching {
-            DeleteTarget::Matching(target.parse()?)
+            DeleteTarget::Matching(Selector::from_client(target)?)
         } else {
             DeleteTarget::Series(target.parse()?)
         },
