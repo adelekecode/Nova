@@ -292,7 +292,8 @@ max_waiting_bytes = "16 MiB"
   until their clients have read answers, and queries of the user wait for room, as they do when the memory of all
   clients is full. One answer of the user at a time goes on without room, so that the user's clients can't wait for
   each other, but only where all clients have room too: however many users wait, at most one answer is over the limit
-  of all clients.
+  of all clients, and at most one is over the limit of each user. A connection that logs in as another user while it
+  waits counts for that user from then on, and keeps nothing of the one before.
   Redis has a limit of this kind for each client (`client-output-buffer-limit`), and closes the connection past it.
 - Neither limits how many requests or points a user sends: a busy program is as fast as before.
 - A refused login is counted in `/metrics`, and is in the [record](#who-did-what) with `LOGIN`. A
