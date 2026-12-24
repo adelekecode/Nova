@@ -8,6 +8,9 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`INFO` tells whether something is missing.** `segments_unusable`, `gaps`, `points_missing`, and `damaged_logs` have
+  the same names as on `/status`, and are 0 while the database is whole. A program that is connected anyway no longer
+  needs the HTTP address for that. [What they mean](docs/COMMANDS.md#what-is-missing-in-info)
 - **`nova-server restore --allow-damage` restores what is left of a backup that was damaged since it was made.** It
   copies damaged segments as they are for `repair`, leaves out those that can't be opened with notes that queries
   report, and with `--without RULES` or `--without DESCRIPTIONS` restores without a damaged file of limits, keeping
