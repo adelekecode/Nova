@@ -188,6 +188,18 @@ impl UserChanges {
 struct User {
     rights: Rights,
     passwords: Vec<PasswordHash>,
+    limits: UserLimits,
+}
+
+/// What a user may hold at once. Nothing is limited unless it is set. Nova never limits how many requests or points a
+/// user sends per second, only memory and connections.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UserLimits {
+    /// How many connections may be logged in as the user at the same time.
+    pub max_connections: Option<usize>,
+    /// How many bytes of answers may wait for the user's clients together, counted as for `max_waiting_bytes` of the
+    /// server.
+    pub max_waiting_bytes: Option<usize>,
 }
 
 impl fmt::Debug for User {
@@ -195,6 +207,7 @@ impl fmt::Debug for User {
         formatter
             .debug_struct("User")
             .field("rights", &self.rights)
+            .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
 }
@@ -207,6 +220,7 @@ impl Users {
             let user = User {
                 rights: Rights::ALL,
                 passwords: vec![hash(password.reveal())],
+                limits: UserLimits::default(),
             };
             (DEFAULT_USER.to_owned(), user)
         });
@@ -307,6 +321,13 @@ impl Users {
         }
     }
 
+    /// Returns each user with the limits that it has.
+    pub fn limits(&self) -> impl Iterator<Item = (&str, UserLimits)> {
+        self.0
+            .iter()
+            .map(|(name, user)| (name.as_str(), user.limits))
+    }
+
     /// Returns each password with its user, and what that one may do.
     pub fn passwords(&self) -> impl Iterator<Item = (&str, &PasswordHash, Rights)> {
         self.0.iter().flat_map(|(name, user)| {
@@ -366,6 +387,7 @@ fn read_user(user: &Spanned<DeValue<'_>>, line: impl Fn(usize) -> usize) -> anyh
     };
     let mut rights = None;
     let mut passwords = None;
+    let mut limits = UserLimits::default();
     for (name, value) in fields {
         let line = line(name.span().start);
         match &**name.get_ref() {
@@ -385,13 +407,49 @@ fn read_user(user: &Spanned<DeValue<'_>>, line: impl Fn(usize) -> usize) -> anyh
                     .with_context(|| format!("`password_sha256` in line {line} {error}"))?;
                 passwords = Some(found);
             }
-            _ => bail!("line {line} has another name than `rights` and `password_sha256`"),
+            "max_connections" => {
+                let found = count(value).filter(|&count| count > 0);
+                let error = "must be a whole number of at least 1";
+                limits.max_connections = Some(
+                    found.with_context(|| format!("`max_connections` in line {line} {error}"))?,
+                );
+            }
+            "max_waiting_bytes" => {
+                let found = count(value)
+                    .or_else(|| size(value))
+                    .filter(|&bytes| bytes > 0);
+                let error = "must be a number of bytes of at least 1, also as a text with a unit, such as \"64 MiB\"";
+                limits.max_waiting_bytes = Some(
+                    found.with_context(|| format!("`max_waiting_bytes` in line {line} {error}"))?,
+                );
+            }
+            _ => bail!(
+                "line {line} has another name than `rights`, `password_sha256`, `max_connections`, and \
+                 `max_waiting_bytes`"
+            ),
         }
     }
     match (rights, passwords) {
-        (Some(rights), Some(passwords)) => Ok(User { rights, passwords }),
+        (Some(rights), Some(passwords)) => Ok(User {
+            rights,
+            passwords,
+            limits,
+        }),
         _ => bail!(FORM),
     }
+}
+
+/// Reads a whole number that isn't negative.
+fn count(value: &Spanned<DeValue<'_>>) -> Option<usize> {
+    let integer = value.get_ref().as_integer()?;
+    let count = u64::from_str_radix(integer.as_str(), integer.radix()).ok()?;
+    usize::try_from(count).ok()
+}
+
+/// Reads a number of bytes with a unit, such as `64 MiB`.
+fn size(value: &Spanned<DeValue<'_>>) -> Option<usize> {
+    let text = value.get_ref().as_str()?;
+    crate::config::without_unit(text)?.parse().ok()
 }
 
 /// Reads a list of texts. Returns `None` if it is something else, or if one of them can't be read.
@@ -534,6 +592,26 @@ mod tests {
                 format!("[users.a]\n{rights}\n{hashes}\n[users.a]\n{rights}"),
                 "is not valid TOML",
             ),
+            (
+                format!("[users.a]\n{rights}\n{hashes}\nmax_connections = 0"),
+                "`max_connections` in line 4 must be a whole number of at least 1",
+            ),
+            (
+                format!("[users.a]\n{rights}\n{hashes}\nmax_connections = \"hunter2\""),
+                "`max_connections` in line 4 must be",
+            ),
+            (
+                format!("[users.a]\n{rights}\n{hashes}\nmax_connections = -1"),
+                "`max_connections` in line 4 must be",
+            ),
+            (
+                format!("[users.a]\n{rights}\n{hashes}\nmax_waiting_bytes = \"7 hunter2\""),
+                "`max_waiting_bytes` in line 4 must be a number of bytes",
+            ),
+            (
+                format!("[users.a]\n{rights}\n{hashes}\nmax_waiting_bytes = 0"),
+                "`max_waiting_bytes` in line 4 must be",
+            ),
         ] {
             let error = read(&text).unwrap_err();
             assert!(error.contains(expected), "{text}: {error}");
@@ -544,6 +622,30 @@ mod tests {
         let error = users.add(&format!("[users.default]\n{rights}\n{hashes}"));
         let error = error.unwrap_err().to_string();
         assert!(error.contains("NOVA_PASSWORD already"), "{error}");
+    }
+
+    #[test]
+    fn limits_are_off_unless_they_are_set() {
+        let hashes = format!("password_sha256 = [\"{HASH}\"]");
+        let text = format!(
+            "[users.a]\nrights = [\"read\"]\n{hashes}\nmax_connections = 20\nmax_waiting_bytes = \"64 MiB\"\n\
+             [users.b]\nrights = [\"read\"]\n{hashes}\nmax_waiting_bytes = 1000\n\
+             [users.c]\nrights = [\"read\"]\n{hashes}\n"
+        );
+        let users = read(&text).unwrap();
+        let limits: Vec<_> = users.limits().collect();
+        let limited = |max_connections, max_waiting_bytes| UserLimits {
+            max_connections,
+            max_waiting_bytes,
+        };
+        assert_eq!(
+            limits,
+            [
+                ("a", limited(Some(20), Some(64 << 20))),
+                ("b", limited(None, Some(1000))),
+                ("c", UserLimits::default()),
+            ]
+        );
     }
 
     #[test]

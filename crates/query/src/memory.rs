@@ -236,6 +236,14 @@ mod tests {
                 values: Cow::Borrowed(&self.values),
             })
         }
+
+        fn read_runs(&self, (): &()) -> Result<Contents<'_>, SourceError> {
+            self.read(&()).map(Contents::Columns)
+        }
+
+        fn recycle(&self, columns: Columns<'_>) {
+            drop(columns);
+        }
     }
 
     fn run(source: &impl Source, key: &SeriesKey, operation: Operation) -> Vec<(i64, f64)> {

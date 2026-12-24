@@ -110,8 +110,19 @@ times per second:
 | 20 MB/s, 200 operations per second | 0.8 and 54 ms | 16 and 264 ms |
 | 125 MB/s, 3,000 operations per second | 1.4 and 1.4 ms | 19 and 18 ms |
 
-So on a disk as slow as the first, merges make `always` much slower, and `fast` is the better choice. `group` is
-**(to be measured)**.
+So on a disk as slow as the first, merges make `always` much slower, and `fast` is the better choice.
+
+With `group` and 64 clients writing 500 times per second, each write waits for a synchronization that several share:
+
+| Disk | Slowest of 100 writes, without and with merges | Slowest write, without and with merges |
+| --- | --- | --- |
+| 20 MB/s, 200 operations per second | 253 and 288 ms | 459 and 751 ms |
+| 125 MB/s, 3,000 operations per second | 3.9 and 3.8 ms | 23 and 22 ms |
+
+Reads of older points from the disk share its operations with the synchronizations. In the same runs, one client read
+about 100 older points at a time, one request after another. On the slow disk, `always` then fell behind: the slowest
+of 100 writes waited 1.3 to 1.5 seconds. The reads themselves stayed fast, 0.35 ms for 99 of 100, and up to 194 ms
+while a merge wrote. On a disk as slow as the first, use `fast`, and leave room for what reads from it.
 
 ## Two examples
 
