@@ -6,7 +6,8 @@ the log and the backups, and only the way to start another version differs.
 
 ## In short
 
-- **Without a volume at `/data`, don't deploy.** Every deployment then removes every database, and so does going back.
+- **Without a volume at `/data`, every deployment removes every database**, and so does going back. Before you add the
+  volume, read [which version should start on it first](#the-first-start-on-a-new-volume).
 - **Going back works**, with every point that was written in between, as long as no database has a rule made with
   `TS.CREATERULE`. The console offers no way to make one, so this only concerns a rule that somebody made in the files
   themselves.
@@ -17,9 +18,8 @@ the log and the backups, and only the way to start another version differs.
 ## Before
 
 1. **Look for the volume.** In Railway, the service has one with the mount path `/data`. The log of a running server says
-   it too, right after its start: with `THE DATABASES ARE LIKELY TO BE LOST`, stop here and add the volume first. What is
-   in the container then goes with the next deployment, also with the one that adds the volume. Only the last nightly
-   backup stays.
+   it too, right after its start, if it is new enough: with `THE DATABASES ARE LIKELY TO BE LOST`, stop here and read
+   [the first start on a new volume](#the-first-start-on-a-new-volume).
 2. **Have a backup of last night.** The log has `the backups of tonight are finished` with `failed=0`. Points that were
    written after it aren't in it.
 3. **Check one that matters**, as [below](#checking-a-backup). `nova-server check-backup` can't do that: it reads what
@@ -30,6 +30,39 @@ the log and the backups, and only the way to start another version differs.
 6. **Know the way back.** In **Deployments**, find the one that runs now. Railway keeps its image for a limited time after
    it was replaced, between a day and a few days depending on the plan. After that, **Redeploy** builds the same version
    again, which can take 15 minutes.
+
+## The first start on a new volume
+
+A new volume is empty, and what was in the container is gone with the deployment that adds the volume. So all databases
+lose their files once more, and never again after that. Accounts, keys, dashboards and alerts are in Postgres and stay.
+
+**Which version starts first on the empty volume decides what comes back:**
+
+| First on the volume | With the `BACKUP_` settings | Without |
+| --- | --- | --- |
+| A version that restores by itself | Each database comes back from its last nightly backup, and its owner sees from when it is | Each starts empty, and its owner is told |
+| An older one, such as `279edfcc` | Each starts empty, and neither the log nor its owner is told | The same |
+
+An older one also spoils it for later: it makes the empty folders, so a newer version finds them and restores nothing.
+If the backup of last night holds something to keep, deploy the newer version first, and then add the volume. Both
+deployments go back to that backup, so points written since then are lost.
+
+1. Add the volume with the mount path `/data`, and set `RAILWAY_RUN_UID=0`, since Railway's volumes belong to root, and
+   `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=60`, so that the databases can write everything to disk before they stop.
+2. Deploy, and look at the log. A newer version says one of these about the place:
+
+   | What it says | Meaning |
+   | --- | --- |
+   | `the databases are backed up every night` with `place=Volume` | All is well |
+   | `nothing is backed up, as BACKUP_URL is not set` with `place=Volume` | The volume works, but holds the only copy |
+   | `THE DATABASES ARE LIKELY TO BE LOST` | The volume isn't there, or not at `/data` |
+
+   Then, only this once, it says `databases are without their files, and are restored now`, and for each database
+   `a database was lost, and restored from its backup` or `a database was lost, and starts empty`.
+3. Write a point to a database of your own, deploy once more, and read the point again. This is the only proof that the
+   volume holds, and the only one that an older version gives at all. The lines of step 2 must not come again.
+
+Only the log says where the databases are. The console shows it to nobody.
 
 ## The update
 
@@ -94,9 +127,9 @@ nova-server repair --data-dir <database id>/data
 ```
 
 The first command has to end with `Restored`: it refuses a backup that was changed or that another key encrypted. The
-second changes nothing without `--apply`, and has to say `nothing` after `Damaged`. With `uses unsupported format version`, this
-version can't open the backup, although the first command unpacked it. Delete the folder afterwards, since it holds
-somebody's data in plain form.
+second changes nothing without `--apply`, and has to say `nothing` after `Damaged`. With `uses unsupported format
+version`, this version can't open the backup, although the first command unpacked it. Delete the folder afterwards,
+since it holds somebody's data in plain form.
 
 ## What was tried, and what wasn't
 
@@ -109,14 +142,17 @@ the same Postgres and the same folders:
   the same to the last byte, another database ran beside it, `/health` said `ok`, and the new version opened it again.
 - Backups of both versions, unpacked by both. The older `nova-server` opens those without a rule and refuses the one
   with it. The same goes for backups made with `BACKUP START`.
-- A folder that was missing: the older server started the database empty, the new one restored it.
+- A folder for all databases that was empty, as a new volume is: with the older and with the newer version first, and
+  with and without backups, as the table above says. A second start restored nothing again.
 
 **Not tried:**
 
 - **Linux and release builds**, which is what runs at Railway. These were debug builds on macOS.
 - **The hosted data itself**, and databases of its size. The largest here had 48,000 points.
-- **Everything about Railway on this page**: rolling back, its backups of volumes, and what it does with the old
-  deployment if the new one doesn't start. This is what its documentation says, and it doesn't say that the volume stays
-  the same when you roll back.
+- **A real volume in a container.** On a Mac the log says `place=Unknown`. How `place=Volume` is recognized is only
+  tested with examples of what Linux says.
+- **Everything about Railway on this page**: adding a volume, rolling back, its backups of volumes, and what it
+  does with the old deployment if the new one doesn't start. This is what its documentation says, and it doesn't say
+  that the volume stays the same when you roll back.
 - **The real storage.** A stand-in on the same machine took the backups.
 - A deployment that ends while databases are being written to.
