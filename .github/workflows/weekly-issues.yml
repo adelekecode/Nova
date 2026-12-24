@@ -1,0 +1,50 @@
+# Opens an issue for each job of the weekly scheduled checks that fails, so that a failure is seen without anyone
+# looking at the runs. A job that fails again in a later week gets a comment on its open issue rather than a new one.
+# Manual starts open nothing, since whoever started them watches them.
+name: Issues for failed weekly checks
+
+on:
+  workflow_run:
+    workflows: [Scheduled checks]
+    types: [completed]
+
+# The token of the run, and nothing else: it reads the jobs of the run, and writes issues.
+permissions:
+  actions: read
+  issues: write
+
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'failure'
+    name: Open an issue for each failed job
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+    steps:
+      # A job that ran out of time ends as cancelled. Names of matrix jobs whose values are empty end in spaces, which
+      # are left out. Names only come from the workflow file, and are read from a file rather than put into the script.
+      - shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '
+            .jobs[]
+            | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")
+            | [(.name | gsub(" +"; " ") | sub(" $"; "")), .html_url, .conclusion]
+            | @tsv' > failed.tsv
+          gh issue list --state open --limit 500 --search 'in:title "Weekly check failed"' --json number,title > open.json
+          while IFS=$'\t' read -r name url conclusion; do
+            title="Weekly check failed: $name"
+            number=$(jq -r --arg title "$title" 'map(select(.title == $title)) | first | .number // empty' open.json)
+            text="The job **$name** of the scheduled checks ended with \`$conclusion\` in [this run]($RUN_URL). [Its log]($url) says why."
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body "It failed again. $text"
+            else
+              gh issue create --title "$title" --body "$text
+
+          A later weekly run in which this job fails again adds a comment here. The issue stays open until someone closes it."
+            fi
+          done < failed.tsv
