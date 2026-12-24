@@ -1195,7 +1195,6 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | The numbers in the guide to capacity that are still to be measured | N-40 | Separate |
 | Creating a new log before it is needed | N-25 | Engine |
 | Restoring to a chosen moment | N-26 | Engine |
-| Ways to read files, and loops that the compiler can make wide | N-34 | Engine |
 
 **Wait for the owner:**
 
