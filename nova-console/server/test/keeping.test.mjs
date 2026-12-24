@@ -172,15 +172,15 @@ test("backups of a healthy database go as always, and so do all of a deleted one
 });
 
 test("their owners are told since when, and which backup is kept", async () => {
-  const { state, damage, kept_backup } = await about(damaged);
+  const { state, damage, kept_backup } = await inState(damaged, "running");
   assert.equal(state, "running");
   assert.ok(Math.abs(damage.since - damagedAt) < 60_000);
   assert.equal(kept_backup, timeOf(lastGood.get(damaged)));
-  assert.equal((await about(damaged)).damage.since, damage.since);
-  const failed = await about(broken);
+  assert.equal((await inState(damaged, "running")).damage.since, damage.since);
+  const failed = await inState(broken, "failed");
   assert.equal(failed.damage, null);
   assert.equal(failed.kept_backup, timeOf(lastGood.get(broken)));
-  assert.deepEqual([(await about(healthy)).damage, (await about(healthy)).kept_backup], [null, null]);
+  assert.deepEqual([(await inState(healthy, "running")).damage, (await inState(healthy, "running")).kept_backup], [null, null]);
 });
 
 test("restoring the last good backup brings everything back", async () => {
