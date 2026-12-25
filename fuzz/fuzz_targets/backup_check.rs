@@ -41,6 +41,8 @@ enum Listed {
 
 fuzz_target!(|input: &[u8]| {
     let mut input = Input(input);
+    // First, so that even short inputs list a file wrongly: which one, and how. Most list them all rightly.
+    let wrong = input.byte();
     let directory = fresh_directory();
     let mut files = Vec::new();
 
@@ -85,11 +87,13 @@ fuzz_target!(|input: &[u8]| {
 
     let mut entries = Vec::new();
     let mut listed = BTreeMap::new();
-    for &(file, ref contents) in &files {
-        let how = match input.byte() {
-            250 => Listed::Missing,
-            251..=252 => Listed::Length,
-            253..=255 => Listed::Checksum,
+    let wrong_file = usize::from(wrong >> 2) % files.len();
+    for (position, &(file, ref contents)) in files.iter().enumerate() {
+        let how = match wrong & 3 {
+            _ if position != wrong_file => Listed::Right,
+            1 => Listed::Missing,
+            2 => Listed::Length,
+            3 => Listed::Checksum,
             _ => Listed::Right,
         };
         let path = file.path(directory);
