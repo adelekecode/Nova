@@ -63,7 +63,7 @@ pub use queries::IncompleteAnswers;
 use queries::Queries;
 pub use reload::Files;
 pub use replication::{
-    FailoverMode, FailoverSettings, Hub, Prepared, ReplicationSettings, Voters,
+    FailoverMode, FailoverSettings, Hub, Prepared, ReplicationSettings, Voters, archive_options,
     aside::print_changes, prepare as prepare_replication, primary_of,
 };
 use slots::{Slot, Slots};
@@ -593,6 +593,8 @@ struct Services {
     replication: Option<Arc<replication::Hub>>,
     /// Watches memory as long as there are services.
     _pressure: Arc<Stopped>,
+    /// Makes the views of users that may only use some metrics again when the rules or the users change.
+    _views: Option<Arc<Stopped>>,
 }
 
 /// Stops a task once it is dropped.
@@ -642,12 +644,17 @@ impl Services {
             unsent: Arc::clone(&unsent),
             monitor: Arc::clone(monitor),
         }));
+        let views = logins.as_ref().map(|logins| {
+            let watch = Arc::clone(logins).watch_views(Arc::clone(engine));
+            Arc::new(Stopped(task::spawn(watch)))
+        });
         let services = Self {
             engine: Arc::clone(engine),
             queue,
             queries,
             monitor: Arc::clone(monitor),
             _pressure: Arc::new(Stopped(watch)),
+            _views: views,
             unsent,
             incoming: Arc::new(Incoming::new(limits.max_waiting_bytes)),
             changes: Arc::new(Changes::new(limits.max_waiting_bytes)),

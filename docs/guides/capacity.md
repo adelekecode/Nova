@@ -110,7 +110,9 @@ times per second:
 | 20 MB/s, 200 operations per second | 0.8 and 54 ms | 16 and 264 ms |
 | 125 MB/s, 3,000 operations per second | 1.4 and 1.4 ms | 19 and 18 ms |
 
-So on a disk as slow as the first, merges make `always` much slower, and `fast` is the better choice.
+So on a disk as slow as the first, merges make `always` much slower, and `fast` is the better choice. Where nothing may
+be lost, use `group`: it makes the same promise as `always`, and writes share their syncs instead of each waiting for
+one of its own.
 
 With `group` and 64 clients writing 500 times per second, each write waits for a synchronization that several share:
 

@@ -90,6 +90,12 @@ how many at most, or `-` if that isn't known. It lists at most 100 of them:
 SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 60000 120000 -
 ```
 
+Nova learns that a block is damaged when something reads it. Until then, answers that come from the totals Nova keeps of
+each block, without reading it, as `COUNT`, `MIN`, `MAX`, and `SUM` over whole blocks do, still count its points. From
+then on, every answer says that they are missing, whichever command, function, or periods ask for them. Nova reads
+the block again after one and after ten seconds, and only then stores a note that survives a restart: a block found
+damaged just before a stop counts again after the start, until a read finds it once more.
+
 **A metric without labels there can stand for series that Nova doesn't know.** If a segment is damaged so badly that
 nothing says which series it had, any answer about a metric may lack some of them. Usually nothing says when its points
 were either, so every query of points says so, whatever its range, until the segment can be read again. After a backup
@@ -302,7 +308,9 @@ should have at least about 30 points, or a rollup saves little.
 
 `ROLLUP` answers with the number of rollups and, for each, its name, selector, width, functions, limit, the time
 before which every point is in it, the time before which its values can't change anymore, and how many segments
-still have points that may not be in it. A time that isn't set is `-`, and a limit of years is written in days:
+still have points that may not be in it. A time that isn't set is `-`, and a limit of years is written in days. The
+segments are `-` for a [user that may only use some metrics](OPERATIONS.md#users), since they
+have the points of all series:
 
 ```text
 ROLLUPS 1 cpu:1m cpu 1m MIN,MAX,SUM,COUNT 365d 1765800000000 - 0

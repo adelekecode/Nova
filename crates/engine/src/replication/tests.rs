@@ -709,7 +709,9 @@ fn a_start_with_a_new_term_waits_with_its_log_for_an_unfinished_command() {
             .write(key("cpu"), &Point::new(timestamp, 1.0))
             .unwrap();
     }
-    is_armed.store(1, Ordering::SeqCst);
+    // Every attempt fails, also those of the thread that synchronizes: one of its own could otherwise carry out the
+    // command before the engine closes, on a slow machine.
+    is_armed.store(usize::MAX, Ordering::SeqCst);
     assert_eq!(
         engine.delete_series(key("cpu"), 1, 1).unwrap_err().code(),
         "IO"

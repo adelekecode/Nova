@@ -181,6 +181,8 @@ pub struct Setup {
     pub retention: &'static str,
     pub delay: Duration,
     pub segment_points: usize,
+    /// Replaces how long a merge that found no room waits, unless room returns before.
+    pub room_period: Option<Duration>,
 }
 
 impl Default for Setup {
@@ -191,6 +193,7 @@ impl Default for Setup {
             retention: "1d",
             delay: Duration::ZERO,
             segment_points: 4,
+            room_period: None,
         }
     }
 }
@@ -246,6 +249,7 @@ impl Setup {
         let hook = Hook {
             clock: Some(Box::new(move || clock.now())),
             disk: Some(self.disk.look()),
+            room_period: self.room_period,
             ..hook(call)
         };
         Engine::open_with_hook(directory, options, hook).unwrap()
@@ -272,11 +276,13 @@ pub fn read(engine: &Engine, series: &str) -> Vec<i64> {
     points.iter().map(|point| point.timestamp).collect()
 }
 
+/// Waits until something has happened. The limit only stops a test that hangs: on a busy machine, the background thread
+/// can need far more than 20 seconds for work that takes a second on an idle one.
 pub fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_done() {
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < Duration::from_secs(120),
             "waited for: {what}"
         );
         thread::sleep(Duration::from_millis(1));

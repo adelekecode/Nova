@@ -8,6 +8,13 @@ Nova has not had a release yet.
 
 ### Added
 
+- **Restore to a moment: `nova-server restore <backup> --logs <old data directory> --until <time>`.** With
+  `log_archive_max_bytes`, the server keeps its logs in `kept-logs/` after their points are in segments, up to that many
+  bytes. A restore then carries out every change after the backup, as a replica would, up to the moment, a place that a
+  restore printed (`--until-position`), or the end of the logs. It refuses, and writes nothing, if a log is missing,
+  damaged or of another history, and names the last moment that it can reach. It says between which marks it stopped,
+  and the place in front of the last mark before the moment, which has nothing from after it. The restored database
+  begins a history of its own. [Restoring to a chosen moment](docs/OPERATIONS.md#restoring-to-a-chosen-moment)
 - **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
   stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
   closed to make room for another, and how often an answer found no room or was given up, for all clients and for
@@ -26,6 +33,11 @@ Nova has not had a release yet.
 - **`INFO` tells whether something is missing.** `segments_unusable`, `gaps`, `points_missing`, and `damaged_logs` have
   the same names as on `/status`, and are 0 while the database is whole. A program that is connected anyway no longer
   needs the HTTP address for that. [What they mean](docs/COMMANDS.md#what-is-missing-in-info)
+- **`/status` says when `replica_of` names another server than the stored role.** After a takeover or `REPLICA
+  PROMOTE`, the settings of the new primary still name the old one, which is right: `replica_of` counts only for an empty
+  data directory. `replica_of_setting` says what the server does instead. On a primary, nothing has to be done; a replica
+  that follows another server is told how `REPLICA OF` would make it follow the named one. It is information, not a
+  problem.
 - **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
   whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
   rules into another series. They are counted from the times alone, without reading points.
@@ -39,6 +51,12 @@ Nova has not had a release yet.
   A login past `max_connections` is refused with `USER_CONNECTION_LIMIT`, counted, and on record, and the connections
   that are there go on. `/status` and `/metrics` show both for each user that has one.
   [Users](docs/OPERATIONS.md#users)
+- **Users for some metrics only.** A user with `metrics = ["team_a_*"]` in `users_file` may only use those metrics, in
+  every protocol. Another name is refused with `NOPERM`, which says the same whether the metric exists. Lists, counts,
+  `TS.MGET`, `TS.MRANGE`, and PromQL find only series of those metrics, as if there were no others, and `INFO`,
+  `RETENTION`, `ROLLUP`, and `TS.INFO` leave out the rest. Rollups made of others' points are as if they weren't
+  there. Such users can't have `admin` or `replicate`. [Users](docs/OPERATIONS.md#users), and
+  [a guide](docs/guides/teams.md) for sharing a server between teams.
 - **Upgrades have rules, a guide, and a command.** [RFC 0023](docs/rfcs/0023-upgrades.md) is accepted: every version
   opens the files of every release before it, and before 1.0, going back after an upgrade means restoring the backup
   from before it. A data directory can have a file `NEEDS` with the lowest version that reads it. A version that is
@@ -310,6 +328,16 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Kept logs go before the disk reaches the limit for writes.** Once free space is below halfway from
+  `warn_free_disk_bytes` to `min_free_disk_bytes`, the server deletes the oldest logs in `kept-logs/` until it is back
+  there, also those kept for replicas on a server without an archive. Before, they went only when writes were about to
+  be refused. A replica that was away for long may then need a new copy sooner.
+- **On Linux, merges start writing each 512 KiB of a merged file to the disk as soon as it is written.** Before, each
+  4 MiB reached the disk at once when it was synchronized, and a synchronization of the log right after it waited for
+  all of it. In a model of such a disk, that was up to 34 ms at 125 MB/s and 210 ms at 20 MB/s, for every write with
+  `always` or `group` in that moment. What a real Linux disk gains is not measured yet. Nova asks the system with
+  `posix_fadvise`, which doesn't wait, and synchronizes every 4 MiB as before. Other systems are unchanged. The guides now also say that `group` makes the same promise as `always` and is the better choice on a
+  slow disk.
 - **A write that would create a series while the machine is short of memory gets `MEMORY_SHORT`**, and over HTTP the
   status 503 instead of 422, because the same write works once there is memory again. Before, it got
   `SERIES_MEMORY_LIMIT`, which now only says that the series there are fill `max_memory_bytes`. Points of existing series
@@ -443,6 +471,9 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
+  attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
+  returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
 - **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
@@ -452,6 +483,10 @@ Nova has not had a release yet.
   `MEMORY_LIMIT` and can come again later. One alone always fits, and one that doesn't have to wait isn't counted.
   `nova_waiting_query_bytes`, its limit, and `nova_waiting_queries_refused_total` show it.
   [Memory](docs/OPERATIONS.md#queries-at-once)
+- **Rollups get their points on a busy server.** Points that a rollup needs move to disk after 10 minutes in memory, but
+  that time only started once a write wasn't holding the log at the moment the background thread looked. A server that
+  took writes all the time could keep those points in memory, and the rollup without them, for much longer. Now the
+  time counts from when the points were first seen in memory.
 - **Notes about lost points end.** A database that was restored from a backup without some segments kept its notes about
   them for good, even after their points would have expired. Now a note ends then, or once `DELETE` covers all of its
   time, and the log says so. [When notes end](docs/rfcs/0020-backup-and-restore.md#when-notes-end)
@@ -472,6 +507,10 @@ Nova has not had a release yet.
   period from before could be missing from queries by the name of a rollup and from the destination of
   `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the
   time, and is now shown before its points are removed.
+- **Answers from the totals of a damaged block say that its points are missing.** `COUNT`, `MIN`, `MAX`, `SUM`, and
+  `AVG` over whole blocks come from totals that a segment keeps of each block, without reading it. Once a read had found
+  a block damaged, `RANGE` and a query of all points said that its points were missing, but these answers still counted
+  them. Now every command, with and without periods, `TS.INFO`, and PromQL say so, or refuse with `INCOMPLETE`.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also

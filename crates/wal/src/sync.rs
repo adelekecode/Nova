@@ -27,6 +27,26 @@ pub fn file(file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
+/// Starts writing a range of a file to the disk, without waiting for it. It makes nothing durable.
+///
+/// A large file that is written this way, piece by piece, doesn't keep much of itself in the system's memory until
+/// it is synchronized, so a synchronization of another file, such as the log, doesn't queue behind all of it on the
+/// disk. Only Linux does something: it is asked to drop the range from its cache, which starts writing back what is
+/// dirty there and keeps the pages that are still being written. Asking can fail without harm, since the next
+/// synchronization of the file writes whatever this didn't, so failures are ignored.
+pub fn start_write_back(file: &File, offset: u64, len: u64) {
+    #[cfg(feature = "watch-sync")]
+    if watch::ask_write_back(file, offset, len) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(len) = std::num::NonZeroU64::new(len) {
+        let _ = rustix::fs::fadvise(file, offset, Some(len), rustix::fs::Advice::DontNeed);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
 /// Makes the names in a directory durable, including that some are gone.
 ///
 /// # Errors
@@ -151,6 +171,49 @@ pub mod watch {
             let mut watchers = WATCHERS.write().unwrap_or_else(PoisonError::into_inner);
             watchers.retain(|watcher| !Arc::ptr_eq(watcher, &self.0));
         }
+    }
+
+    /// Takes the place of [`super::start_write_back`]: a file, the first byte, and how many bytes.
+    type WriteBackWatcher = dyn Fn(&File, u64, u64) + Send + Sync;
+
+    static WRITE_BACK_WATCHERS: RwLock<Vec<Arc<WriteBackWatcher>>> = RwLock::new(Vec::new());
+
+    /// Calls a function in place of starting a write-back, until the returned value is dropped. The system isn't
+    /// asked then.
+    pub fn watch_write_back(
+        watcher: impl Fn(&File, u64, u64) + Send + Sync + 'static,
+    ) -> WriteBackWatch {
+        let watcher: Arc<WriteBackWatcher> = Arc::new(watcher);
+        let mut watchers = WRITE_BACK_WATCHERS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        watchers.push(Arc::clone(&watcher));
+        WriteBackWatch(watcher)
+    }
+
+    /// Ends what [`watch_write_back`] started when it is dropped.
+    #[must_use]
+    pub struct WriteBackWatch(Arc<WriteBackWatcher>);
+
+    impl Drop for WriteBackWatch {
+        fn drop(&mut self) {
+            let mut watchers = WRITE_BACK_WATCHERS
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            watchers.retain(|watcher| !Arc::ptr_eq(watcher, &self.0));
+        }
+    }
+
+    /// Returns whether a watcher took the place of the system.
+    pub(super) fn ask_write_back(file: &File, offset: u64, len: u64) -> bool {
+        let watchers = WRITE_BACK_WATCHERS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for watcher in &watchers {
+            watcher(file, offset, len);
+        }
+        !watchers.is_empty()
     }
 
     pub(super) fn ask(synced: Synced<'_>) -> Option<io::Result<()>> {

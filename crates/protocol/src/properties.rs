@@ -705,7 +705,7 @@ proptest! {
     #[test]
     fn rollup_lists_round_trip(
         rollups in vec(
-            (rollup_command(), "[a-z][a-z0-9:_]{0,20}", option::of(any::<i64>()), option::of(any::<i64>()), any::<u64>()),
+            (rollup_command(), "[a-z][a-z0-9:_]{0,20}", option::of(any::<i64>()), option::of(any::<i64>()), option::of(any::<u64>())),
             0..4,
         ),
     ) {

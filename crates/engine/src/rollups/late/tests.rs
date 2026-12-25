@@ -21,6 +21,7 @@ use crate::{
     retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, wait_until, write},
     rollups::{
         RollupFunctions,
+        destination::boundary,
         tests::{MINUTE, forever, roll, rollup, settle, write_values},
     },
 };
@@ -33,6 +34,14 @@ fn create(engine: &Engine, series: &str) {
         labels: Vec::new(),
     };
     engine.create_series(key(series), description).unwrap();
+}
+
+/// Returns whether a read of a rule looks for old points in all of its source.
+fn looks_for_old_points(engine: &Engine, series: &str) -> bool {
+    let rules = engine.shared.rules.get();
+    let rule = rules.rollups().output_of(&key(series)).unwrap();
+    assert!(rule.times.last_visible() > i64::MIN);
+    engine.shared.may_have_late(rule, boundary(rule))
 }
 
 /// Reads the destination of a rule as `TS.RANGE` does.
@@ -923,4 +932,140 @@ fn many_separate_old_points_in_memory_share_the_limits_of_a_query() {
 #[test]
 fn many_separate_old_points_on_disk_share_the_limits_of_a_query() {
     many_separate_old_points_share_the_limits(true);
+}
+
+/// The values of a round are older than the time up to which they are complete, and stay in memory for a while. Neither
+/// they nor the old points of other series make a read of a rule go through all of its source.
+#[test]
+fn a_rule_looks_only_for_old_points_of_its_source() {
+    let directory = tempdir().unwrap();
+    let mut setup = forever();
+    setup.segment_points = 1_000;
+    let engine = setup.open(directory.path());
+    for series in ["a", "b"] {
+        create(&engine, series);
+    }
+    engine
+        .create_rule(&key("a"), &key("b"), RollupFunctions::SUM, MINUTE)
+        .unwrap();
+    let mut model = Model::default();
+    let points = (0..20).map(|index| (START + i64::from(index) * 30_000, f64::from(index)));
+    model.write(&engine, "a", &points.collect::<Vec<_>>());
+    write(&engine, "other", [START + 10 * MINUTE]);
+    settle(&setup, &engine);
+
+    // Something must be there that would mislead a read that looks at whole segments.
+    let has_values = |engine: &Engine| {
+        let rules = engine.shared.rules.get();
+        let rule = rules.rollups().output_of(&key("b")).unwrap();
+        let memory = engine.shared.read_memory();
+        memory.has_late_points(rule.number, boundary(rule), None)
+    };
+    assert!(has_values(&engine));
+    assert!(!looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "after a round");
+
+    write(&engine, "other", [START]);
+    assert!(!looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "with an old point of another series");
+
+    model.write(&engine, "a", &[(START + 1, 100.0)]);
+    assert!(looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "with an old point");
+}
+
+/// Points that come after many newer ones are kept apart from the others of their series.
+#[test]
+fn a_rule_finds_an_old_point_after_many_newer_ones_in_memory() {
+    let directory = tempdir().unwrap();
+    let mut setup = forever();
+    setup.segment_points = 1_000;
+    let engine = setup.open(directory.path());
+    for series in ["a", "b"] {
+        create(&engine, series);
+    }
+    engine
+        .create_rule(&key("a"), &key("b"), RollupFunctions::SUM, MINUTE)
+        .unwrap();
+    let mut model = Model::default();
+    model.write(&engine, "a", &[(START, 1.0), (START + MINUTE, 2.0)]);
+    write(&engine, "other", [START + 10 * MINUTE]);
+    settle(&setup, &engine);
+
+    let newer = (0..100).map(|index| (START + 11 * MINUTE + index, 1.0));
+    model.write(&engine, "a", &newer.collect::<Vec<_>>());
+    assert!(!looks_for_old_points(&engine, "b"));
+    model.write(&engine, "a", &[(START + 1, 100.0)]);
+    {
+        let memory = engine.shared.read_memory();
+        let id = memory.index.id(&key("a")).unwrap();
+        let (in_order, _) = memory.active().in_order(id, i64::MIN, i64::MAX);
+        assert_eq!(in_order.len(), 100);
+        assert_eq!(memory.active().late(id, i64::MIN, i64::MAX).count(), 1);
+    }
+    assert!(looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "with one old point");
+}
+
+#[test]
+fn a_rule_finds_an_old_point_that_is_only_on_disk() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let (is_held, has_stopped) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let hold = {
+        let (is_held, has_stopped) = (Arc::clone(&is_held), Arc::clone(&has_stopped));
+        move |stage| {
+            while stage == Stage::RollupWritten && is_held.load(Ordering::SeqCst) {
+                has_stopped.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), hold);
+    for (source, destination) in [("a", "b"), ("c", "d")] {
+        create(&engine, source);
+        create(&engine, destination);
+        engine
+            .create_rule(
+                &key(source),
+                &key(destination),
+                RollupFunctions::SUM,
+                MINUTE,
+            )
+            .unwrap();
+    }
+    let mut model = Model::default();
+    let points = (0..8).map(|index| (START + i64::from(index) * MINUTE, f64::from(index)));
+    model.write(&engine, "a", &points.collect::<Vec<_>>());
+    write(&engine, "other", [START + 10 * MINUTE]);
+    settle(&setup, &engine);
+
+    // The thread stops with the values of the other rule, so this one doesn't get the old points.
+    let _held = Held(Arc::clone(&is_held));
+    is_held.store(true, Ordering::SeqCst);
+    setup.clock.advance(2 * MINUTE);
+    let others = START + 12 * MINUTE;
+    write(&engine, "c", others..others + 4);
+    wait_until("a round of the other rule", || {
+        has_stopped.load(Ordering::SeqCst)
+    });
+    assert!(!looks_for_old_points(&engine, "b"));
+    let old = [1, 2, 3, 4].map(|index| (START + index, 100.0));
+    model.write(&engine, "a", &old);
+    wait_until("the old points on disk", || {
+        let memory = engine.shared.read_memory();
+        let id = memory.index.id(&key("a")).unwrap();
+        let is_in = |segment: &crate::memory::Segment| {
+            let mut points = Vec::new();
+            segment.read(id, i64::MIN, i64::MAX, &mut points);
+            !points.is_empty()
+        };
+        !is_in(memory.active()) && !memory.sealed().iter().any(|segment| is_in(segment))
+    });
+    assert!(looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "with old points on disk");
 }

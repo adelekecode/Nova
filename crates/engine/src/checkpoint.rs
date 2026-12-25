@@ -25,9 +25,9 @@ use tracing::{debug, info, warn};
 use crate::{
     EngineError, Shared,
     deletions::{Deletions, Hidden},
-    disk::DiskWatch,
+    disk::{DiskWatch, Room},
     durability::{BackgroundWatch, Waiter},
-    gaps::{self, Left, Suspect},
+    gaps::{self, Suspect},
     logs,
     memory::{self, Sealed},
     merge_policy::{Divided, FINISHED_BYTES, next_merge, next_relief},
@@ -564,6 +564,8 @@ pub struct Checkpointer {
     merge_at: Option<Instant>,
     /// Whether something wasn't merged or written again, because the disk has too little space for that.
     is_waiting_for_room: bool,
+    /// What didn't fit in this attempt to merge, before it started to write.
+    room: Room,
     /// Whether segments were deleted since the last attempt to move points to disk.
     has_made_room: bool,
     /// Whether memory was short when the last decision about merging was made.
@@ -638,6 +640,7 @@ impl Checkpointer {
             merge_retry: Retry::up_to(MAX_MERGE_RETRY),
             merge_at: None,
             is_waiting_for_room: false,
+            room: Room::default(),
             has_made_room: false,
             was_short: false,
             expiry_at: Instant::now(),
@@ -674,7 +677,10 @@ impl Checkpointer {
         let _stopped = ReportStopped(&shared.signals);
         while shared.signals.wait_for_work(self.next_wait()) {
             let is_early = shared.signals.take_merge_early();
-            let is_merge_due = is_early || self.merge_at.is_none_or(|time| time <= Instant::now());
+            // Only after an attempt that found no room, and once for each time that room returns.
+            let is_room_back = shared.take_room_returned();
+            let is_merge_due =
+                is_early || is_room_back || self.merge_at.is_none_or(|time| time <= Instant::now());
             let is_removal_due = self.removal_at.is_some_and(|time| time <= Instant::now());
             // A removal can be due before it, and has to find room first.
             if self.checkpoint_at.is_none_or(|time| time <= Instant::now()) {
@@ -814,26 +820,13 @@ impl Checkpointer {
         // Whoever makes a limit longer now waits for this, and no note ends after that whose points it keeps.
         let _unchanged = shared.rules.hold();
         let cutoffs = cutoffs.filter(|cutoffs| self.is_current(Some(cutoffs)));
-        let notes = shared.gaps.wide();
-        let (mut left, mut ended) = (Vec::with_capacity(notes.len()), Vec::new());
-        for note in &notes {
-            match gaps::left_of(note, cutoffs, deletions) {
-                Left::Some(note) => left.push(note),
-                Left::Expired => ended.push((note, "expired")),
-                Left::Deleted => ended.push((note, "deleted")),
+        let ended = match shared.end_notes(cutoffs, deletions) {
+            Ok(ended) => ended,
+            Err(error) => {
+                warn!(%error, "failed to store that points which couldn't be read aren't missed anymore");
+                return false;
             }
-        }
-        if left == notes {
-            return true;
-        }
-        let generation = shared.gaps.next_generation();
-        let stored = shared.gaps.notes_with(&left);
-        let stored =
-            shared.with_reserve(|| Ok(store_gaps(&shared.directory, generation, &stored)?));
-        if let Err(error) = stored {
-            warn!(%error, "failed to store that points which couldn't be read aren't missed anymore");
-            return false;
-        }
+        };
         for (note, reason) in &ended {
             info!(
                 series = note.series.as_ref().map(ToString::to_string),
@@ -844,8 +837,6 @@ impl Checkpointer {
                 "points that couldn't be read aren't missed anymore, so answers no longer mention them"
             );
         }
-        shared.gaps.set_wide(left.clone());
-        shared.write_memory().set_left_out(left);
         let mut series: Vec<_> = ended
             .iter()
             .filter_map(|(note, _)| note.series.as_ref())
@@ -985,6 +976,9 @@ impl Checkpointer {
     /// writes. While points can't be moved to disk, this only deletes whole segments.
     fn try_merge(&mut self) {
         self.is_waiting_for_room = false;
+        self.room = Room::default();
+        // Only an attempt that ends waiting for room asks again.
+        self.shared.wait_for_disk_room(Room::default());
         self.gave_up_for_room = None;
         let started = Instant::now();
         let given_up = self.given_up;
@@ -1016,7 +1010,15 @@ impl Checkpointer {
             self.shared.lock_failures().merge.clone_from(&self.damage);
             self.merge_retry.delay = None;
             let is_waiting = self.is_waiting_for_room;
-            self.merge_at = is_waiting.then(|| Instant::now() + ROOM_PERIOD);
+            #[cfg(not(test))]
+            let room_period = ROOM_PERIOD;
+            #[cfg(test)]
+            let room_period = self.shared.hook.room_period.unwrap_or(ROOM_PERIOD);
+            self.merge_at = is_waiting.then(|| Instant::now() + room_period);
+            if is_waiting {
+                // Then it doesn't wait for long once there is room again.
+                self.shared.wait_for_disk_room(mem::take(&mut self.room));
+            }
         }
         self.shared.lock_failures().is_waiting_for_room = self.is_waiting_for_room;
         self.shared
@@ -1141,6 +1143,18 @@ impl Checkpointer {
         let bytes = bytes + copies;
         let has_room = self.shared.has_room_for_file(bytes, frees_space);
         self.is_waiting_for_room |= !has_room;
+        if !has_room {
+            self.room.add(bytes, frees_space);
+        }
+        has_room
+    }
+
+    /// Does the same while a merge writes, but without remembering what didn't fit. A merge that stops then gives
+    /// back the space it took, and would otherwise start again at once, only to stop again.
+    fn has_room_left(&mut self, inputs: &[Arc<DiskSegment>]) -> bool {
+        let room = self.room;
+        let has_room = self.has_room_for(inputs, 0);
+        self.room = room;
         has_room
     }
 
@@ -1580,35 +1594,41 @@ impl Checkpointer {
             && (self.is_failing() || !signals.take_request() || self.try_checkpoint())
     }
 
-    /// Moves points to disk that have been in memory for long.
+    /// Moves points to disk that have been in memory for long. Their age counts from when this thread first saw them,
+    /// also if a write held the log's lock then.
     fn seal_old_points(&mut self) {
+        let now = self.shared.now().steady;
+        let number = {
+            let memory = self.shared.read_memory();
+            if memory.active().is_empty() {
+                self.memory_since = None;
+                return;
+            }
+            memory.active().log()
+        };
+        let since = match self.memory_since {
+            Some((seen, since)) if seen == number => since,
+            _ => {
+                self.memory_since = Some((number, now));
+                return;
+            }
+        };
+        let age = now.saturating_sub(since);
+        let rules = self.shared.rules.get();
+        let is_old = age >= MAX_MEMORY_AGE && rules.can_expire();
+        let mut rollups = rules.rollups().active();
+        let is_wanted =
+            age >= MAX_ROLLUP_DELAY && rollups.any(|rule| self.shared.has_points_in_memory(rule));
+        if !is_old && !is_wanted {
+            return;
+        }
         // A write that holds the lock may be waiting for this thread. The next attempt is soon enough.
         let Some(mut log) = self.shared.try_lock_log() else {
             return;
         };
         // Carrying out a command can wait for this thread. The next write does it, or the thread that synchronizes.
-        if log.unfinished.is_some() {
-            return;
-        }
-        if self.shared.read_memory().active().is_empty() {
-            self.memory_since = None;
-            return;
-        }
-        let now = self.shared.now().steady;
-        match self.memory_since {
-            Some((number, since)) if number == log.number => {
-                let age = now.saturating_sub(since);
-                let rules = self.shared.rules.get();
-                let is_old = age >= MAX_MEMORY_AGE && rules.can_expire();
-                let mut rollups = rules.rollups().active();
-                if is_old
-                    || (age >= MAX_ROLLUP_DELAY
-                        && rollups.any(|rule| self.shared.has_points_in_memory(rule)))
-                {
-                    self.shared.replace_log(&mut log);
-                }
-            }
-            _ => self.memory_since = Some((log.number, now)),
+        if log.unfinished.is_none() && log.number == number {
+            self.shared.replace_log(&mut log);
         }
     }
 
@@ -1770,7 +1790,7 @@ impl Checkpointer {
         while merge.step(|key| keep.points(key, &inputs, &deletions))? {
             self.shared.reach(Stage::Merging)?;
             // The new segments follow all inputs, so the merge can go on afterwards.
-            if !self.let_checkpoint_run() || !self.has_room_for(&inputs, 0) {
+            if !self.let_checkpoint_run() || !self.has_room_left(&inputs) {
                 return Ok(None);
             }
         }

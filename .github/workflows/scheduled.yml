@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [protocol, resp, arguments, timeseries, promql, wal_replay, wal_repair, segment, manifest, rules, backup, descriptions, deletions, values, http, remote_write, remote_write_body, replication]
+        target: [protocol, resp, arguments, timeseries, promql, wal_replay, wal_repair, segment, manifest, rules, backup, descriptions, deletions, values, http, remote_write, remote_write_body, replication, position]
     env:
       TARGET: ${{ matrix.target }}
     steps:

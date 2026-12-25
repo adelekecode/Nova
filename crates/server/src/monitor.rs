@@ -118,6 +118,32 @@ struct Serving {
     replication: Option<Weak<Hub>>,
 }
 
+/// Writes how many users there are, what those with limits hold, and which names each one can learn exist, although
+/// it may not read them.
+fn describe_users(
+    logins: &Logins,
+    engine: &nova_engine::Engine,
+    line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+) {
+    line("users", &logins.users());
+    // Only those with a limit, so that a file with many users doesn't make this long.
+    for account in logins
+        .accounts()
+        .iter()
+        .filter(|account| account.is_limited())
+    {
+        line(
+            &format!("user_{}", account.name()),
+            &describe_account(account),
+        );
+    }
+    for account in logins.accounts() {
+        if let Some(hidden) = account.view(engine).as_deref().and_then(describe_hidden) {
+            line(&format!("user_{}_hidden", account.name()), &hidden);
+        }
+    }
+}
+
 /// Describes for people how clients reach the server.
 fn describe_addresses(
     addresses: &ShownAddresses,
@@ -354,18 +380,7 @@ impl Monitor {
             let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
             if let Some(logins) = &serving.logins {
-                line("users", &logins.users());
-                // Only those with a limit, so that a file with many users doesn't make this long.
-                for account in logins
-                    .accounts()
-                    .iter()
-                    .filter(|account| account.is_limited())
-                {
-                    line(
-                        &format!("user_{}", account.name()),
-                        &describe_account(account),
-                    );
-                }
+                describe_users(logins, &engine, &mut line);
             }
             if let Some(addresses) = self.addresses.get() {
                 describe_addresses(addresses, &mut line);
@@ -457,6 +472,9 @@ impl Monitor {
         }
         if let Some(disk) = &status.disk {
             line("log_file_bytes", &disk.log_bytes);
+            if disk.kept_log_bytes > 0 {
+                line("kept_log_file_bytes", &disk.kept_log_bytes);
+            }
             line(
                 "disk_free_bytes",
                 &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
@@ -1136,6 +1154,18 @@ fn describe_account(account: &Account) -> String {
         account.waiting().without_room(),
         account.waiting().refused(),
     )
+}
+
+/// Says which names fit the metrics of a user but are calculated from others, at most ten of them, or nothing if there
+/// are none.
+fn describe_hidden(view: &crate::users::View) -> Option<String> {
+    let (count, text) = crate::logins::some_names(view.hidden().iter());
+    if count == 0 {
+        return None;
+    }
+    Some(format!(
+        "{text}: fit its metrics, but are calculated from others, so it is refused them and can learn only that they exist"
+    ))
 }
 
 /// Writes what the users with limits hold. Users without any are left out, so that many of them don't make it long.

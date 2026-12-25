@@ -24,7 +24,7 @@ use tokio::{
     time::sleep,
 };
 
-use super::{Hub, NEWEST_RECORD, ReplicationSettings, fit::Fit, prepare};
+use super::{Hub, NEWEST_RECORD, ReplicationSettings, archive_options, fit::Fit, prepare};
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
 struct Server {
@@ -121,7 +121,10 @@ impl Server {
     ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let options = EngineOptions {
-            replication: prepared.as_ref().and_then(super::Prepared::engine_options),
+            replication: match &prepared {
+                Some(prepared) => prepared.engine_options(),
+                None => archive_options(directory, settings).unwrap(),
+            },
             ..options
         };
         let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
@@ -249,6 +252,125 @@ async fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
 
 fn data_directory() -> TempDir {
     tempdir().unwrap()
+}
+
+/// A new, empty replica of a server that archived logs before replication started gets every point: it gets a copy
+/// if the logs don't reach back to the beginning, because the server had data before the archive, or because the
+/// archive was off for a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_of_a_server_with_an_archive_gets_every_point() {
+    let archive = ReplicationSettings {
+        archive_bytes: 1 << 30,
+        ..ReplicationSettings::default()
+    };
+    let plain = ReplicationSettings::default();
+    let cases = [
+        ("data before the archive", [&plain, &archive], true),
+        ("the archive was off for a while", [&archive, &plain], true),
+        (
+            "the archive from the beginning",
+            [&archive, &archive],
+            false,
+        ),
+    ];
+    for (case, [first, second], needs_copy) in cases {
+        let directory = data_directory();
+        for (settings, timestamps) in [(first, 1..=3), (second, 4..=6), (&archive, 7..=9)] {
+            let server = Server::start(directory.path(), settings).await;
+            write(server.address, "cpu", timestamps).await;
+            server.engine.move_logs_to_segments().unwrap();
+            server.stop().await;
+        }
+        let settings = ReplicationSettings {
+            enabled: true,
+            ..archive.clone()
+        };
+        let primary = Server::start(directory.path(), &settings).await;
+        write(primary.address, "cpu", 10..=12).await;
+        let replica_directory = data_directory();
+        let mut replica =
+            Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+        let all: Vec<i64> = (1..=12).collect();
+        let started = Instant::now();
+        let mut was_copied = false;
+        while replica.timestamps("cpu") != all && started.elapsed() < Duration::from_secs(20) {
+            if !was_copied && replica.hub.as_ref().unwrap().has_copy() {
+                // As the server does then.
+                was_copied = true;
+                let monitor = Arc::clone(&replica.monitor);
+                replica.stop().await;
+                let settings = replica_settings(&primary);
+                replica = Server::start_again(replica_directory.path(), &settings, monitor).await;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(replica.timestamps("cpu"), all, "{case}");
+        assert_eq!(was_copied, needs_copy, "{case}");
+        write(primary.address, "cpu", 13..=13).await;
+        wait_until(case, || replica.timestamps("cpu").len() == 13).await;
+        assert_eq!(
+            primary.timestamps("cpu"),
+            replica.timestamps("cpu"),
+            "{case}"
+        );
+        replica.stop().await;
+        primary.stop().await;
+    }
+}
+
+/// A server without replication that archives logs gets a stream for their positions, and nothing else of
+/// replication. If replication starts later, the stream goes on, so that the archive still fits.
+#[test]
+fn an_archive_gives_logs_positions_without_replication() {
+    let directory = data_directory();
+    let directory = directory.path();
+    let state = directory.join(nova_replication::STATE_FILE_NAME);
+    assert_eq!(
+        archive_options(directory, &ReplicationSettings::default()).unwrap(),
+        None
+    );
+    assert!(!state.exists());
+
+    let settings = ReplicationSettings {
+        archive_bytes: 1 << 20,
+        ..ReplicationSettings::default()
+    };
+    assert!(prepare(directory, &settings).unwrap().is_none());
+    let options = archive_options(directory, &settings).unwrap().unwrap();
+    assert_eq!(options.keep_log_bytes, 1 << 20);
+    // The file is data from before at the next start, but the logs say where they are then.
+    let again = archive_options(directory, &settings).unwrap().unwrap();
+    assert_eq!((again.stream, again.term), (options.stream, options.term));
+    assert!(prepare(directory, &settings).unwrap().is_none());
+
+    let engine = Engine::open_with_options(
+        directory,
+        EngineOptions {
+            replication: Some(options),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    engine
+        .write("cpu".parse().unwrap(), &nova_types::Point::new(1, 2.0))
+        .unwrap();
+    engine.move_logs_to_segments().unwrap();
+    drop(engine);
+    let kept: Vec<_> = std::fs::read_dir(directory.join("kept-logs"))
+        .unwrap()
+        .collect();
+    assert_eq!(kept.len(), 1);
+
+    let settings = ReplicationSettings {
+        enabled: true,
+        ..settings
+    };
+    let prepared = prepare(directory, &settings).unwrap().unwrap();
+    assert_eq!(prepared.role(), Role::Primary);
+    let replicated = prepared.engine_options().unwrap();
+    assert_eq!(replicated.stream, options.stream);
+    assert_eq!(replicated.term, options.term);
+    assert!(replicated.keep_log_bytes >= 1 << 20);
 }
 
 /// Binds a port for a voter on IPv6's loopback address, which has ports of its own. Most other tests bind 127.0.0.1,
@@ -3714,12 +3836,31 @@ async fn cut_off_replica(voters: &Voters) -> (Vec<i64>, i64) {
     let cut = Instant::now();
     let mut timestamp = 2;
     while cut.elapsed() < Duration::from_secs(4) {
-        write(primary.address, "cpu", timestamp..=timestamp).await;
+        write_confirmed(primary.address, "cpu", timestamp).await;
         timestamp += 1;
         sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(replica.timestamps("cpu"), had);
     (had, timestamp - 1)
+}
+
+/// Writes a point at `timestamp` until the primary confirms it. A primary whose disk keeps writes waiting for
+/// `failover_stall_ms`, 1 s in these tests, lets its lease run out and refuses with `NO_MAJORITY` until the disk answers
+/// again, which on a busy machine happens. Writing the same point again changes nothing.
+async fn write_confirmed(address: SocketAddr, series: &str, timestamp: i64) {
+    let request = format!("WRITE {series} {timestamp} 1.5");
+    let started = Instant::now();
+    loop {
+        let answer = ask(address, &[&request]).await.remove(0);
+        if answer == "OK" {
+            return;
+        }
+        assert!(
+            answer.starts_with("ERR NO_MAJORITY") && started.elapsed() < Duration::from_secs(60),
+            "{answer}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// A replica cut off from the primary on both links doesn't take over by itself once the primary is gone, if the
@@ -5747,6 +5888,28 @@ async fn a_former_primary_of_other_data_never_mixes_it_with_another_primary() {
     assert_eq!(other.hub.as_ref().unwrap().role(), Role::Primary);
     let shown = ask(other.address, &["REPLICA"]).await;
     assert!(shown[0].starts_with("REPLICA role=primary "), "{shown:?}");
+    // The status says so, as information, and that nothing has to be done, without a command that would turn the pair
+    // around.
+    let report = other.hub.as_ref().unwrap().report();
+    let differs = report
+        .replica_of
+        .clone()
+        .expect("the status says that replica_of differs");
+    let named = primary.address.to_string();
+    assert!(
+        differs.contains(&format!(
+            "replica_of names {named}, but this server is a primary"
+        )) && differs.ends_with("nothing has to be done")
+            && !differs.contains("REPLICA OF"),
+        "{differs}"
+    );
+    assert!(
+        report
+            .describe()
+            .iter()
+            .any(|(name, _)| name == "replica_of_setting")
+    );
+    assert_eq!(primary.hub.as_ref().unwrap().report().replica_of, None);
     assert_eq!(all_points(&other), expected_points(&[100..=105]));
     assert_eq!(all_points(&primary), expected_points(&[1..=7]));
     other.stop().await;

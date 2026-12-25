@@ -170,6 +170,28 @@ fn a_period_is_hidden_until_it_is_complete() {
     assert_eq!(minutes(&engine, "").len(), 2);
 }
 
+/// The background thread moves a rollup's points to disk once they have been in memory for long, counted from when it
+/// first saw them. That holds also if a write held the log's lock then, which on a busy machine it can at every look.
+#[test]
+fn points_move_to_disk_for_a_rollup_although_the_log_was_busy_when_they_arrived() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write_values(&engine, "cpu", [(START, 1.0), (START + MINUTE, 1.0)]);
+    let log = engine.shared.lock_log();
+    let_it_run(&engine);
+    setup.clock.advance(10 * MINUTE);
+    drop(log);
+    roll(&engine);
+    assert_ne!(
+        engine.disk_segment_count(),
+        0,
+        "the points stayed in memory"
+    );
+    assert_eq!(minutes(&engine, "").len(), 1);
+}
+
 #[test]
 fn a_late_or_replaced_point_corrects_its_period() {
     let directory = tempdir().unwrap();
