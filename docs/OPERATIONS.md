@@ -90,7 +90,9 @@ The modes differ in what happens when the machine loses power:
 
 With `fast`, confirmed writes that can be lost were all made within one second, or the period that
 `--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. If only Nova ends, nothing is lost. Use
-`group` for data where even the last second matters. `unsafe`, the old name of `fast`, still works, with a warning in
+`group` for data where even the last second matters. It makes the same promise as `always`, but writes that wait at the
+same time share one sync, while with `always` each waits for a sync of its own, one after another. So `group` is the
+better choice on a slow disk. `unsafe`, the old name of `fast`, still works, with a warning in
 the log.
 
 In every mode, the server starts by itself after losing power, and also with a [damaged log](#a-damaged-log).

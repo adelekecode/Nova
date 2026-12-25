@@ -31,6 +31,8 @@ mod rules;
 mod segment;
 mod segment_copy;
 mod segment_writer;
+#[cfg(all(test, unix))]
+mod slow_disk_model;
 mod store;
 mod times;
 mod watch;
