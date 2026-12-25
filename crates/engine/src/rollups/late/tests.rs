@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    io,
     path::Path,
     sync::{
         Arc,
@@ -541,27 +542,61 @@ fn let_points_go(engine: &Engine, expected: &[(i64, f64)]) {
     }
 }
 
+/// A disk that is full until the file of a segment is gone.
+#[derive(Default)]
+struct FullDisk {
+    is_full: AtomicBool,
+    /// How many files went before the manifest changed, to make room for it.
+    released: AtomicUsize,
+    /// Keeps the manifest from changing after that, so that a test can look.
+    is_held: Arc<AtomicBool>,
+    /// Whether it is kept from that now.
+    is_waiting: AtomicBool,
+}
+
+impl FullDisk {
+    fn call(&self, stage: Stage) -> io::Result<()> {
+        if stage == Stage::FileReleased {
+            self.is_full.store(false, Ordering::SeqCst);
+            self.released.fetch_add(1, Ordering::SeqCst);
+        }
+        if stage == Stage::SpaceNeeded {
+            if self.is_full.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            while self.is_held.load(Ordering::SeqCst) {
+                self.is_waiting.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Starts the engine again after a while without writes, for longer than points are kept, and writes a point. So the old
-/// ones can go at once, while the rollups are held up and show no more values.
+/// ones can go at once, while the rollups are held up and show no more values. The disk is full by then if `fills_up`.
 fn go_on_after_a_while(
     setup: &Setup,
     directory: &Path,
     engine: Engine,
     expected: &[(i64, f64)],
+    fills_up: bool,
 ) -> (Engine, Vec<(i64, f64)>) {
     drop(engine);
+    let disk = Arc::new(FullDisk::default());
     let (is_held, has_stopped) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
     let hold = {
         let (is_held, has_stopped) = (Arc::clone(&is_held), Arc::clone(&has_stopped));
+        let disk = Arc::clone(&disk);
         move |stage| {
             while stage == Stage::RollupWritten && is_held.load(Ordering::SeqCst) {
                 has_stopped.store(true, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(1));
             }
-            Ok(())
+            disk.call(stage)
         }
     };
     let engine = setup.open_with(directory, hold);
@@ -577,16 +612,41 @@ fn go_on_after_a_while(
     wait_until("a round of the other rule", || {
         has_stopped.load(Ordering::SeqCst)
     });
+    // Without the space that is kept for this, only deleting a file makes room.
+    assert!(!directory.join("RESERVE").exists());
+    let _held = Held(Arc::clone(&disk.is_held));
+    // In this order, so that nothing waits before a file is gone.
+    disk.is_full.store(fills_up, Ordering::SeqCst);
+    disk.is_held.store(fills_up, Ordering::SeqCst);
     let batch = ["a", "cpu"].map(|series| (key(series), Point::new(NEWER.0, NEWER.1)));
     engine.write_batch(batch.to_vec()).unwrap();
     let mut expected = expected.to_vec();
     expected.push(NEWER);
+    if fills_up {
+        engine.shared.signals.request();
+        wait_until("only the file to be gone", || {
+            disk.is_waiting.load(Ordering::SeqCst)
+        });
+        check_last_period(&engine, &expected, "with only the file gone");
+        disk.is_held.store(false, Ordering::SeqCst);
+    }
     let_points_go(&engine, &expected);
+    assert_eq!(disk.released.load(Ordering::SeqCst), usize::from(fills_up));
     (engine, expected)
 }
 
 #[test]
 fn the_last_period_stays_if_its_points_expire_while_nothing_is_written() {
+    the_last_period_stays(false);
+}
+
+/// On a disk without room for the manifest, the file of the points goes first.
+#[test]
+fn the_last_period_stays_if_the_file_of_its_points_makes_room_on_a_full_disk() {
+    the_last_period_stays(true);
+}
+
+fn the_last_period_stays(on_a_full_disk: bool) {
     let directory = tempdir().unwrap();
     let setup = with_short_retention();
     let engine = setup.open(directory.path());
@@ -596,7 +656,8 @@ fn the_last_period_stays_if_its_points_expire_while_nothing_is_written() {
     setup.clock.advance(HOUR);
     settle(&setup, &engine);
     check_last_period(&engine, &all, "stored");
-    let (mut engine, expected) = go_on_after_a_while(&setup, directory.path(), engine, &all);
+    let (mut engine, expected) =
+        go_on_after_a_while(&setup, directory.path(), engine, &all, on_a_full_disk);
     assert_eq!(destination(&engine, "b", false), all);
     for _ in 0..2 {
         drop(engine);
@@ -641,7 +702,8 @@ fn deletions_of_the_last_points_count_after_the_others_have_expired() {
             settle(&setup, &engine);
             check_last_period(&engine, &expected, "calculated again");
         }
-        let (engine, expected) = go_on_after_a_while(&setup, directory.path(), engine, &expected);
+        let (engine, expected) =
+            go_on_after_a_while(&setup, directory.path(), engine, &expected, false);
         settle(&setup, &engine);
         check_last_period(&engine, &expected, "after the next round");
         drop(engine);
