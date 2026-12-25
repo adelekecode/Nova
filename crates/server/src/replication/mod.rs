@@ -121,6 +121,8 @@ pub struct Prepared {
     failover: Option<failover::Plan>,
     connect: Connect,
     wants_copy: bool,
+    /// The primary that the settings name, which counts only for an empty data directory.
+    replica_of: Option<String>,
 }
 
 /// Makes the settings for following the primary at an address, from the settings of this server.
@@ -244,11 +246,9 @@ pub fn prepare(
     }
     let wants_copy = rejoin::wants_copy(directory, state.role)?;
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
-    let follow = if state.role == Role::Replica {
-        Some(client_options(&state.address, settings)?)
-    } else {
-        None
-    };
+    let follow = (state.role == Role::Replica)
+        .then(|| client_options(&state.address, settings))
+        .transpose()?;
     let connect: Connect = {
         let settings = settings.clone();
         Arc::new(move |address: &str| client_options(address, &settings))
@@ -268,6 +268,7 @@ pub fn prepare(
         had_data,
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
+        replica_of: settings.replica_of.clone(),
     }))
 }
 
@@ -619,6 +620,8 @@ impl Drop for StateGuard<'_> {
 
 /// What every connection and task of replication shares.
 pub struct Hub {
+    /// The primary that the settings name. After the first start, the stored role counts.
+    replica_of: Option<String>,
     engine: SharedEngine,
     path: PathBuf,
     state: StateCell,
@@ -749,6 +752,7 @@ impl Hub {
             failover,
             connect,
             wants_copy,
+            replica_of,
         } = prepared;
         let (durable, _) = watch::channel(());
         // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
@@ -777,6 +781,7 @@ impl Hub {
             voting: failover.map(failover::Voting::new),
             connect,
             wants_copy: AtomicBool::new(wants_copy),
+            replica_of,
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
             copying_from: Mutex::default(),
@@ -830,13 +835,11 @@ impl Hub {
                 hub.durable.send_replace(());
             }
         }));
-        let state = hub.lock_state();
         info!(
-            role = state.role.name(),
+            role = hub.role().name(),
             position = engine.replication_position(),
             "replication is on"
         );
-        drop(state);
         hub
     }
 

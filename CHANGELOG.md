@@ -33,6 +33,11 @@ Nova has not had a release yet.
 - **`INFO` tells whether something is missing.** `segments_unusable`, `gaps`, `points_missing`, and `damaged_logs` have
   the same names as on `/status`, and are 0 while the database is whole. A program that is connected anyway no longer
   needs the HTTP address for that. [What they mean](docs/COMMANDS.md#what-is-missing-in-info)
+- **`/status` says when `replica_of` names another server than the stored role.** After a takeover or `REPLICA
+  PROMOTE`, the settings of the new primary still name the old one, which is right: `replica_of` counts only for an empty
+  data directory. `replica_of_setting` says what the server does instead. On a primary, nothing has to be done; a replica
+  that follows another server is told how `REPLICA OF` would make it follow the named one. It is information, not a
+  problem.
 - **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
   whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
   rules into another series. They are counted from the times alone, without reading points.
