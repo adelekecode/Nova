@@ -122,12 +122,10 @@ impl<S: Source> Source for WithPoints<'_, S> {
             let visible_end = self.inner.visible_range(inner, range).end();
             for chunk in self.inner.chunks(inner, range)? {
                 let mut left_out = Vec::new();
-                if series.is_changed {
-                    let replaced = self.replaced.iter();
-                    left_out.extend(replaced.filter(|range| {
-                        range.start() <= chunk.last_timestamp
-                            && chunk.first_timestamp <= range.end()
-                    }));
+                if series.is_changed
+                    && let Ok(span) = TimeRange::new(chunk.first_timestamp, chunk.last_timestamp)
+                {
+                    left_out.extend_from_slice(touching(&self.replaced, span));
                 }
                 // Since the visible range is wider now, what came after it has to be left out in another way.
                 if series.added && chunk.last_timestamp > visible_end {
@@ -193,8 +191,15 @@ impl<S: Source> Source for WithPoints<'_, S> {
     }
 }
 
+/// Returns those ranges that share a timestamp with another one. They are in order and don't overlap.
+pub fn touching(ranges: &[TimeRange], other: TimeRange) -> &[TimeRange] {
+    let first = ranges.partition_point(|range| range.end() < other.start());
+    let ranges = &ranges[first..];
+    &ranges[..ranges.partition_point(|range| range.start() <= other.end())]
+}
+
 /// Returns the same ranges in order and without overlaps.
-fn joined(mut ranges: Vec<TimeRange>) -> Vec<TimeRange> {
+pub fn joined(mut ranges: Vec<TimeRange>) -> Vec<TimeRange> {
     ranges.sort_unstable_by_key(|range| range.start());
     let mut joined: Vec<TimeRange> = Vec::with_capacity(ranges.len());
     for range in ranges {

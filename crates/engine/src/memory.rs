@@ -1150,29 +1150,30 @@ impl Segment {
     }
 
     /// Calls `found` with the start of each period between `start` and `end` in which a series has points, in order.
-    /// `period` returns the first and the last timestamp of a period.
-    pub fn periods(
+    /// `period` returns the first and the last timestamp of a period. Stops at the first error.
+    pub fn periods<E>(
         &self,
         id: SeriesId,
         (start, end): (i64, i64),
         period: impl Fn(i64) -> (i64, i64),
-        mut found: impl FnMut(i64),
-    ) {
+        mut found: impl FnMut(i64) -> Result<(), E>,
+    ) -> Result<(), E> {
         let (mut in_order, _) = self.in_order(id, start, end);
         let mut from = start;
         while from <= end {
             let late = self.late(id, from, end).next().map(|(&time, _)| time);
             let Some(next) = in_order.first().copied().into_iter().chain(late).min() else {
-                return;
+                return Ok(());
             };
             let (first, last) = period(next);
-            found(first);
+            found(first)?;
             in_order = &in_order[in_order.partition_point(|&time| time <= last)..];
             let Some(after) = last.checked_add(1) else {
-                return;
+                return Ok(());
             };
             from = after;
         }
+        Ok(())
     }
 
     /// Copies the points of one series from `start` to `end` out of another segment. Only the `last`

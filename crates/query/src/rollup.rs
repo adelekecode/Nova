@@ -14,7 +14,8 @@ use crate::{
     Source, TimeRange,
     aggregate::{Needs, Summary},
     budget::Budget,
-    execute::{Parts, ROW_BYTES, add_series_with, find, group_key, key_bytes},
+    execute::{Parts, ROW_BYTES, add_series_with, find, group_key, key_bytes, ranges_bytes},
+    within::{Within, without},
 };
 
 /// The functions that a rollup can keep, with their names.
@@ -197,7 +198,7 @@ pub fn read_rollup<S: Source>(
             let own = reading.calculate(&points, &mut late, read.width, &mut budget)?;
             merge(rows, own, &mut budget)?;
         }
-        let ranges = without(stored, late.clone());
+        let ranges = without(&[stored], late.clone());
         // An average needs the sum and the count of the same periods. If those of one can't all be read, the
         // others of the same time are left out too: the answer says that it lacks them, but its number is right.
         let mut own = BTreeMap::new();
@@ -211,7 +212,7 @@ pub fn read_rollup<S: Source>(
                 .map(|gap| gap.range)
                 .chain(late)
                 .collect();
-            let ranges = without(stored, gaps);
+            let ranges = without(&[stored], gaps);
             forget(&mut own, &mut budget);
             let said = budget.incomplete.len();
             for &(part, position) in &values {
@@ -300,10 +301,8 @@ impl<S: Source> Reading<'_, S> {
             let end = period(gap.range.end()).saturating_add(width - 1);
             TimeRange::new(period(gap.range.start()), end).ok()
         });
-        let gaps: Vec<_> = gaps.collect();
-        let runs = late.iter();
-        let runs = runs.flat_map(|&run| without(run, gaps.clone()));
-        *late = runs
+        *late = without(&whole(late), gaps.collect())
+            .into_iter()
             .filter_map(|run| TimeRange::new(run.start(), period(run.end())).ok())
             .collect();
         forget(&mut rows, budget);
@@ -336,24 +335,29 @@ impl<S: Source> Reading<'_, S> {
             bucket_width: self.aggregation.bucket_width,
             group_by: None,
         };
-        for &range in ranges {
-            let operation = Operation::Aggregate(aggregation.clone());
-            let part_query = Query::new(Selection::Series(Vec::new()), range, operation)?;
-            let parts = Parts {
-                start: Some(self.query.range().start()),
-                convert,
-            };
-            add_series_with(
-                &part_query,
-                &aggregation,
-                Needs::of(function),
-                parts,
-                self.source,
-                &self.found[position],
-                rows,
-                budget,
-            )?;
-        }
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+            return Ok(());
+        };
+        let range = TimeRange::new(first.start(), last.end())?;
+        let operation = Operation::Aggregate(aggregation.clone());
+        let part_query = Query::new(Selection::Series(Vec::new()), range, operation)?;
+        let parts = Parts {
+            start: Some(self.query.range().start()),
+            convert,
+        };
+        let bytes = ranges_bytes(ranges);
+        budget.hold_memory(bytes)?;
+        add_series_with(
+            &part_query,
+            &aggregation,
+            Needs::of(function),
+            parts,
+            &Within::new(self.source, ranges),
+            &self.found[position],
+            rows,
+            budget,
+        )?;
+        budget.release_memory(bytes);
         Ok(())
     }
 }
@@ -393,26 +397,6 @@ fn within(ranges: Vec<TimeRange>, range: TimeRange) -> Vec<TimeRange> {
         TimeRange::new(part.start().max(range.start()), part.end().min(range.end())).ok()
     });
     parts.collect()
-}
-
-/// Returns what is left of a range without some others.
-fn without(range: TimeRange, mut gaps: Vec<TimeRange>) -> Vec<TimeRange> {
-    gaps.sort_by_key(|gap| gap.start());
-    let mut left = Vec::new();
-    let mut start = Some(range.start());
-    for gap in gaps {
-        let Some(from) = start else {
-            break;
-        };
-        if gap.start() > from {
-            left.extend(TimeRange::new(from, (gap.start() - 1).min(range.end())).ok());
-        }
-        start = gap.end().checked_add(1).map(|after| from.max(after));
-    }
-    if let Some(from) = start.filter(|from| *from <= range.end()) {
-        left.extend(TimeRange::new(from, range.end()).ok());
-    }
-    left
 }
 
 /// What stored minimums add to a row. They don't say how many points there were.
@@ -509,7 +493,7 @@ mod tests {
     fn gaps_are_cut_out_of_a_range() {
         let cut = |gaps: &[(i64, i64)]| {
             let gaps = gaps.iter().map(|&(start, end)| range(start, end)).collect();
-            let left = without(range(0, 100), gaps);
+            let left = without(&[range(0, 100)], gaps);
             left.iter()
                 .map(|range| (range.start(), range.end()))
                 .collect::<Vec<_>>()

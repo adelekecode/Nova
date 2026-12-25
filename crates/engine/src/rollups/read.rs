@@ -85,13 +85,7 @@ impl Engine {
                 )?;
             }
         }
-        // Only if a segment has points from before the boundary that the rollup may lack, which is rare.
-        let late = stored.filter(|_| {
-            let memory = self.shared.read_memory();
-            !rule.times.is_followed()
-                && (memory.has_late_points(rule.number, read.boundary)
-                    || memory.deletions().waiting().next().is_some())
-        });
+        let late = stored.filter(|_| self.shared.may_have_late(rule, read.boundary));
         let points = match (late, calculated) {
             (Some(late), calculated) => {
                 let end = calculated.map_or_else(|| rule.period_end(late.end()), TimeRange::end);
@@ -121,11 +115,10 @@ impl Engine {
                 .filter(|series| is_points(series.key()))
             {
                 execution.check()?;
-                let periods = late.of(series)?;
+                let periods = late.of(series, &mut execution)?;
                 if !periods.is_empty() {
                     let labels = &series.key().labels;
-                    let bytes = size_of_val(&*periods) + series.key().to_string().len();
-                    execution.hold_memory(bytes as u64)?;
+                    execution.hold_memory(series.key().to_string().len() as u64)?;
                     read.late.insert(labels.clone(), periods);
                 }
             }
