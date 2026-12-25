@@ -232,7 +232,10 @@ scripts/slow_disk.sh /mnt/data 20M 200
 
 The databases are created in the given directory, and are deleted again. They need up to 6 GB. Results are saved in
 `target/slow-disk`: latencies, the longest wait of every second, the server's metrics, and its log with the time of every
-segment. The last lines of `results.txt` have the middle one of the runs for each server.
+segment. A `.disk` file per run has, for every second, the size of the folder of segments and how much the disk read
+and wrote. The last lines of `results.txt` have the middle one of the runs for each server. A second table there
+compares the longest write right after a merge removed its inputs, and in the seconds in which the disk read more than
+it wrote, with the longest in the other seconds. The reads come from `/proc/diskstats`, so only Linux has them.
 
 With a speed, the script first checks that the limit works. It stops with an error if it doesn't, or if the machine is
 so slow that writing takes more than twice as long as the limit allows. `README.txt` next to the results says so.
