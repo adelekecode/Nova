@@ -94,9 +94,10 @@ use nova_query::{
 };
 pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
-    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, Gap,
-    LiveSegment, LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions,
-    RepairedSegment, SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup, needs,
+    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues,
+    GAPS_FILE_NAME, Gap, LiveSegment, LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock,
+    RepairOptions, RepairedSegment, SegmentCheck, StorageError, UnclearStart, UnknownRecords,
+    check_backup, needs,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
@@ -2144,6 +2145,21 @@ impl Engine {
     /// a new copy from there brings the points back. Tries still count.
     pub fn hold_give_up(&self, is_held: bool) {
         self.shared.waits().is_held = is_held;
+    }
+
+    /// Returns when the first try that counted was, in Unix milliseconds, for the live segment that has failed for the
+    /// longest of those whose tries count: whose points can't be intact, by what the tries found. `None` if there is no
+    /// such segment. A replica asks its primary for a new copy once one has failed for long enough.
+    #[must_use]
+    pub fn lost_since_ms(&self) -> Option<i64> {
+        let waits = self.shared.waits();
+        let memory = self.shared.read_memory();
+        waits
+            .segments
+            .iter()
+            .filter(|wait| wait.not_counted.is_none() && memory.is_unusable(wait.number))
+            .filter_map(|wait| wait.since_ms)
+            .min()
     }
 
     /// Returns the segments that were given up since the last call, so that each can be recorded once.

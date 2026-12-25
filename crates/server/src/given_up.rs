@@ -1,7 +1,10 @@
-//! Records in the audit the segments that the engine gave up, because their files stayed missing or damaged, and keeps
-//! a replica from giving any up.
+//! Records in the audit the segments that the engine gave up, because their files stayed missing or damaged, keeps a
+//! replica from giving any up, and has a replica ask its primary for a new copy once a segment has failed for an hour.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use nova_engine::GivenUpSegment;
 use tokio::time::{MissedTickBehavior, interval};
@@ -25,6 +28,18 @@ pub async fn record(engine: SharedEngine, monitor: Arc<Monitor>, replication: Op
             .as_ref()
             .is_some_and(|hub| hub.role() == nova_replication::Role::Replica);
         engine.hold_give_up(is_replica);
+        if is_replica && let (Some(hub), Some(since)) = (&replication, engine.lost_since_ms()) {
+            let hub = Arc::clone(hub);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                });
+            let looked = tokio::task::spawn_blocking(move || hub.look_at_lost(Some(since), now));
+            if let Err(error) = looked.await {
+                tracing::warn!(%error, "can't look at whether this replica asks for a new copy");
+            }
+        }
         for segment in engine.take_given_up() {
             monitor
                 .audit

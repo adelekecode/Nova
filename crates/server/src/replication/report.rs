@@ -93,6 +93,8 @@ pub struct PrimaryReport {
     pub room: Option<super::copy::NoRoom>,
     /// For how many milliseconds the replica hasn't followed its primary, if it doesn't now.
     pub not_following_ms: Option<u64>,
+    /// While a copy from the primary comes: how many of its bytes are written, and how many it has in all.
+    pub copy: Option<(u64, u64)>,
 }
 
 /// Returns for how many milliseconds a replica hasn't followed its primary, if it doesn't now: with a failure, or
@@ -240,6 +242,7 @@ impl Hub {
             let heard_ms_ago = following.heard_at.map(super::clock::since_ms);
             let since = heard_ms_ago.unwrap_or(0);
             let behind_ms = heard.map(|_| following.lag.behind_ms(own, since));
+            let copy = self.copy_progress.get();
             PrimaryReport {
                 address,
                 connected: following.connected,
@@ -251,13 +254,17 @@ impl Hub {
                     .map(|refused| refused.describe(super::refused::now_ms()))
                     .or_else(|| following.failure.clone()),
                 position: heard,
-                behind_changes: heard.map(|heard| heard.get().saturating_sub(own.get())),
+                // A copy that comes takes the place of the data, so the changes before it say nothing.
+                behind_changes: heard
+                    .filter(|_| copy.is_none())
+                    .map(|heard| heard.get().saturating_sub(own.get())),
                 behind_ms,
                 heard_ms_ago,
                 clock_off_ms: comparison.map(|comparison| comparison.clock_off_ms),
                 unfit,
                 room: following.room.clone(),
                 not_following_ms: not_following_ms(&following, heard_ms_ago),
+                copy,
             }
         });
         let (set_aside, restored) = self.replaced_files();
@@ -417,9 +424,17 @@ impl Report {
             if let Some(position) = primary.position {
                 line("primary_position", position.to_string());
             }
-            if let (Some(changes), Some(ms)) = (primary.behind_changes, primary.behind_ms) {
-                line("behind_changes", changes.to_string());
+            if let Some(ms) = primary.behind_ms {
+                if let Some(changes) = primary.behind_changes {
+                    line("behind_changes", changes.to_string());
+                }
                 line("behind_ms", ms.to_string());
+            }
+            if let Some((written, all)) = primary.copy {
+                line(
+                    "copy_receiving",
+                    format!("{written} of {all} bytes of a copy from the primary"),
+                );
             }
             if let Some(off) = primary.clock_off_ms {
                 line("clock_off_ms", off.to_string());
@@ -524,23 +539,8 @@ impl Report {
         }
     }
 
-    /// Writes the metrics of replication.
-    pub fn write_metrics(&self, text: &mut Exposition) {
-        let roles = ROLES.map(|role| {
-            let name = if role == Role::HandingOver {
-                "handing_over"
-            } else {
-                role.name()
-            };
-            ([("role", name)], u8::from(role == self.role))
-        });
-        text.gauges(
-            "nova_replication_role",
-            "1 for the role that this server has in replication.",
-            roles
-                .iter()
-                .map(|(labels, value)| (labels as Labels, value)),
-        );
+    /// Writes the metrics of the changes that this server has, and of the logs that it keeps for replicas.
+    fn write_log_metrics(&self, text: &mut Exposition) {
         if let Some(position) = self.position {
             text.gauge(
                 "nova_replication_position",
@@ -565,6 +565,26 @@ impl Report {
                 Duration::from_millis(max).as_secs_f64(),
             );
         }
+    }
+
+    /// Writes the metrics of replication.
+    pub fn write_metrics(&self, text: &mut Exposition) {
+        let roles = ROLES.map(|role| {
+            let name = if role == Role::HandingOver {
+                "handing_over"
+            } else {
+                role.name()
+            };
+            ([("role", name)], u8::from(role == self.role))
+        });
+        text.gauges(
+            "nova_replication_role",
+            "1 for the role that this server has in replication.",
+            roles
+                .iter()
+                .map(|(labels, value)| (labels as Labels, value)),
+        );
+        self.write_log_metrics(text);
         let (changes, millis): (Vec<_>, Vec<_>) = if let Some(primary) = &self.primary {
             text.counter(
                 "nova_replication_copies",
@@ -572,9 +592,32 @@ impl Report {
                  the primary.",
                 self.copies,
             );
-            let both = primary.behind_changes.zip(primary.behind_ms);
-            both.map(|(changes, ms)| (vec![(Vec::new(), changes)], vec![(Vec::new(), ms)]))
-                .unwrap_or_default()
+            if let Some((written, all)) = primary.copy {
+                text.gauge(
+                    "nova_replication_copy_received_bytes",
+                    "Bytes of the copy from the primary that this replica has received, while one comes.",
+                    written,
+                );
+                text.gauge(
+                    "nova_replication_copy_bytes",
+                    "Bytes of the copy from the primary that comes now, in all.",
+                    all,
+                );
+            }
+            let changes = primary
+                .behind_changes
+                .filter(|_| primary.behind_ms.is_some());
+            (
+                changes
+                    .map(|changes| (Vec::new(), changes))
+                    .into_iter()
+                    .collect(),
+                primary
+                    .behind_ms
+                    .map(|ms| (Vec::new(), ms))
+                    .into_iter()
+                    .collect(),
+            )
         } else {
             // A witness has no replicas, and neither has a server that was replaced. A 0 would look like a problem.
             if matches!(self.role, Role::Primary | Role::HandingOver) {
@@ -679,6 +722,7 @@ mod tests {
             unfit: None,
             room: None,
             not_following_ms: None,
+            copy: None,
         }
     }
 

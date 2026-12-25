@@ -14,6 +14,7 @@ mod failover;
 mod fit;
 mod frames;
 mod lag;
+mod lost;
 mod primary;
 mod promote;
 mod refused;
@@ -123,6 +124,7 @@ pub struct Prepared {
     wants_copy: bool,
     /// The primary that the settings name, which counts only for an empty data directory.
     replica_of: Option<String>,
+    lost_copy: lost::LostCopy,
 }
 
 /// Makes the settings for following the primary at an address, from the settings of this server.
@@ -239,12 +241,17 @@ pub fn prepare(
     // Also true if an earlier start ended before the first log with positions, as its files are there.
     let had_data = state.role == Role::Primary && has_data(directory)?;
     save_in(directory, &path, &state)?;
-    if state.role == Role::Replica {
-        copy::install(directory, &path, &mut state)?;
-    } else if state.role != Role::Witness {
-        nova_engine::remove_copies(directory).context("failed to delete copies for replicas")?;
-    }
+    let installed = if state.role == Role::Replica {
+        copy::install(directory, &path, &mut state)?.is_some()
+    } else {
+        if state.role != Role::Witness {
+            nova_engine::remove_copies(directory)
+                .context("failed to delete copies for replicas")?;
+        }
+        false
+    };
     let wants_copy = rejoin::wants_copy(directory, state.role)?;
+    let lost_copy = lost::at_start(directory, state.role, installed)?;
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
     let follow = (state.role == Role::Replica)
         .then(|| client_options(&state.address, settings))
@@ -256,6 +263,7 @@ pub fn prepare(
     Ok(Some(Prepared {
         connect,
         wants_copy,
+        lost_copy,
         keep_log_bytes: settings
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory))
@@ -684,6 +692,10 @@ pub struct Hub {
     connect: Connect,
     /// Set once this replica's own changes were set aside, until it has a new copy.
     wants_copy: AtomicBool,
+    /// Whether this replica asks for a copy because a segment can't be read, and when it may ask again.
+    lost_copy: Mutex<lost::LostCopy>,
+    /// How far a copy from the primary that comes now is.
+    copy_progress: copy::Progress,
     /// Closed while a person promotes this replica with its old data: a copy from the primary that completes meanwhile
     /// isn't put in place. Whoever renames the copy or makes the server the primary holds it.
     copy_gate: Mutex<bool>,
@@ -779,8 +791,8 @@ impl Hub {
             connect,
             wants_copy,
             replica_of,
+            lost_copy,
         } = prepared;
-        let (durable, _) = watch::channel(());
         let (promotions, promotion_requests) = mpsc::channel(1);
         let hub = Arc::new(Self {
             engine: Arc::clone(engine),
@@ -788,7 +800,7 @@ impl Hub {
             read_only: AtomicBool::new(!state.role.accepts_writes()),
             state: StateCell::new(state),
             keep_log_bytes,
-            durable,
+            durable: watch::channel(()).0,
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
             replicas: Mutex::default(),
             following: Mutex::default(),
@@ -806,6 +818,8 @@ impl Hub {
             connect,
             wants_copy: AtomicBool::new(wants_copy),
             replica_of,
+            lost_copy: Mutex::new(lost_copy),
+            copy_progress: copy::Progress::default(),
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
             copying_from: Mutex::default(),
@@ -853,18 +867,23 @@ impl Hub {
             #[cfg(test)]
             replicas_words: AtomicU64::new(0),
         });
-        let notified = Arc::downgrade(&hub);
-        engine.on_durable_changes(Box::new(move || {
-            if let Some(hub) = notified.upgrade() {
-                hub.durable.send_replace(());
-            }
-        }));
+        hub.hear_of_durable_changes();
         info!(
             role = hub.role().name(),
             position = engine.replication_position(),
             "replication is on"
         );
         hub
+    }
+
+    /// Has the engine tell the tasks of replicas when more changes may be durable.
+    fn hear_of_durable_changes(self: &Arc<Self>) {
+        let notified = Arc::downgrade(self);
+        self.engine.on_durable_changes(Box::new(move || {
+            if let Some(hub) = notified.upgrade() {
+                hub.durable.send_replace(());
+            }
+        }));
     }
 
     fn lock_state(&self) -> StateGuard<'_> {
@@ -1351,7 +1370,7 @@ impl Hub {
             stream,
             last,
             newest_record: self.newest_record(),
-            wants_copy: self.wants_copy.load(Ordering::Relaxed),
+            wants_copy: self.wants_copy.load(Ordering::Relaxed) || self.asks_for_lost(),
         })
     }
 
