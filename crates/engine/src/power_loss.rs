@@ -10,7 +10,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io, mem,
+    io::{self, Write as _},
+    mem,
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -282,8 +283,9 @@ impl State {
             match node {
                 Node::Directory => fs::create_dir(path).unwrap(),
                 Node::File(file) => {
-                    fs::write(&path, &self.files[*file].now).unwrap();
-                    let opened = File::open(path).unwrap();
+                    // Opened once, since creating files is most of what a test of an image does.
+                    let mut opened = File::create_new(path).unwrap();
+                    opened.write_all(&self.files[*file].now).unwrap();
                     numbers.insert(opened.metadata().unwrap().ino(), *file);
                     open.push(opened);
                 }
@@ -1364,31 +1366,114 @@ fn merged_expiry_steps() -> Vec<Step> {
 /// Without the space that Nova keeps, the files of segments whose points have all expired make room for the manifest
 /// that no longer lists them. Losing power before or after it must leave a database that starts, removes what is left
 /// by itself, and keeps everything else.
-#[test]
-fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room() {
+///
+/// Each of four tests runs every fourth number of synchronizations after which the disk becomes full, and recovers the
+/// images of its runs, so that they run side by side and none takes long. Different runs hardly ever leave the same
+/// image.
+fn expired_segments_make_room(part: Option<usize>) -> Runs {
     // The log gets its marks at once, and not only if the test happens to be slow. A mark isn't synchronized by itself. If
     // the disk is full for the write after it, the system can drop the mark too, and what is confirmed later must not
     // end up behind the hole.
-    room_is_made_with_the_power(expiry_steps(), Some(Duration::from_millis(1)));
+    room_is_made_with_the_power(&expiry_steps(), Some(Duration::from_millis(1)), part)
+}
+
+/// Checks what no part sees on its own: deleting files makes room in some of the runs.
+#[test]
+fn files_of_expired_segments_make_room_in_some_runs() {
+    assert!(expired_segments_make_room(None).freed > 0);
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_1() {
+    expired_segments_make_room(Some(0));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_2() {
+    expired_segments_make_room(Some(1));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_3() {
+    expired_segments_make_room(Some(2));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_4() {
+    expired_segments_make_room(Some(3));
 }
 
 /// A merged segment that the manifest can't list takes the room that it needs. Giving it up makes room again, also when
-/// power is lost before, after, or between the two copies of the manifest.
-#[test]
-fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up() {
-    let given_up = room_is_made_with_the_power(merged_expiry_steps(), None);
-    assert!(given_up > 0);
+/// power is lost before, after, or between the two copies of the manifest. Split as above.
+fn merged_segment_is_given_up(part: Option<usize>) -> Runs {
+    room_is_made_with_the_power(&merged_expiry_steps(), None, part)
 }
 
-/// Returns how often a merged segment was given up.
-fn room_is_made_with_the_power(steps: Vec<Step>, mark_period: Option<Duration>) -> usize {
-    let mut test = Test::new(steps);
-    test.mark_period = mark_period;
-    test.options.expiry_delay = Duration::ZERO;
-    test.leaves_all_readable = true;
+/// Checks what no part sees on its own: some of the runs give up a merged segment, and deleting files makes room.
+#[test]
+fn a_merged_segment_is_given_up_in_some_runs() {
+    let runs = merged_segment_is_given_up(None);
+    assert!(runs.given_up > 0 && runs.freed > 0, "{runs:?}");
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_1() {
+    merged_segment_is_given_up(Some(0));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_2() {
+    merged_segment_is_given_up(Some(1));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_3() {
+    merged_segment_is_given_up(Some(2));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_4() {
+    merged_segment_is_given_up(Some(3));
+}
+
+/// How many tests share the runs of a test that makes room.
+const ROOM_PARTS: usize = 4;
+
+/// What the runs of a test that makes room did.
+#[derive(Debug)]
+struct Runs {
+    /// How often deleting a file made room.
+    freed: usize,
+    /// How often a merged segment was given up.
+    given_up: usize,
+}
+
+/// How many runs the test that checks what all of them did has going at the same time. Each mostly waits for the
+/// disk.
+const RUNS_AT_ONCE: usize = 8;
+
+/// Runs the steps once for each number of synchronizations after which the disk becomes full, until it never does.
+/// With a part, only the numbers that leave it when divided by [`ROOM_PARTS`], and then recovers every image that
+/// differs from the others. Without one, all of them, several at once and without recovering.
+fn room_is_made_with_the_power(
+    steps: &[Step],
+    mark_period: Option<Duration>,
+    part: Option<usize>,
+) -> Runs {
+    let new_test = || {
+        let mut test = Test::new(steps.to_vec());
+        test.mark_period = mark_period;
+        test.options.expiry_delay = Duration::ZERO;
+        test.leaves_all_readable = true;
+        test
+    };
+    let Some(part) = part else {
+        return all_runs(&new_test);
+    };
+    let test = new_test();
     let (mut images, mut seen) = (Vec::new(), HashSet::new());
     let mut freed = 0;
-    for synced in 0.. {
+    for synced in (part..).step_by(ROOM_PARTS) {
         let Some(found) = fill_up_until_freed(&test, synced, &mut freed) else {
             // Otherwise, this would not test everything.
             assert!(synced > 10, "only {synced}");
@@ -1404,10 +1489,44 @@ fn room_is_made_with_the_power(steps: Vec<Step>, mark_period: Option<Duration>) 
         "{} images, made room {freed} times, gave up {given_up} merged segments",
         images.len()
     );
-    assert!(freed > 0);
     let (problems, _) = test.recover_all(&images, false);
     assert!(problems.is_empty(), "{problems:#?}");
-    given_up
+    Runs { freed, given_up }
+}
+
+/// Counts what all runs did, up to the first that never fills the disk. Each run has a test of its own, so that runs
+/// after that one, which only ran because they were started at the same time, count for nothing.
+fn all_runs(new_test: &(dyn Fn() -> Test + Sync)) -> Runs {
+    let mut runs = Runs {
+        freed: 0,
+        given_up: 0,
+    };
+    for first in (0..).step_by(RUNS_AT_ONCE) {
+        let batch: Vec<_> = thread::scope(|scope| {
+            let started: Vec<_> = (first..first + RUNS_AT_ONCE)
+                .map(|synced| {
+                    scope.spawn(move || {
+                        let test = new_test();
+                        let mut freed = 0;
+                        let filled = fill_up_until_freed(&test, synced, &mut freed).is_some();
+                        (synced, filled, freed, test.given_up.load(SeqCst))
+                    })
+                })
+                .collect();
+            started.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        for (synced, filled, freed, given_up) in batch {
+            if !filled {
+                // Otherwise, this would not test everything.
+                assert!(synced > 10, "only {synced}");
+                println!("{runs:?}");
+                return runs;
+            }
+            runs.freed += freed;
+            runs.given_up += given_up;
+        }
+    }
+    unreachable!("the runs end once one never fills the disk")
 }
 
 /// Writes that are larger than a page, so that what wasn't synchronized can be in several of them.
@@ -1473,13 +1592,14 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
 }
 
 #[test]
-fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept() {
-    let mut problems = BTreeMap::new();
-    for durability in [Durability::Group, Durability::Fast] {
-        for (problem, count) in lose_pages(durability) {
-            problems.insert(format!("{durability}: {problem}"), count);
-        }
-    }
+fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept_in_group_mode() {
+    let problems = lose_pages(Durability::Group);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept_in_fast_mode() {
+    let problems = lose_pages(Durability::Fast);
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
