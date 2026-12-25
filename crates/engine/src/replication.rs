@@ -180,10 +180,10 @@ pub struct Following {
     terms_begun: AtomicU64,
 }
 
-impl Default for Following {
-    fn default() -> Self {
+impl Following {
+    pub const fn new(is_on: bool) -> Self {
         Self {
-            is_on: AtomicBool::new(false),
+            is_on: AtomicBool::new(is_on),
             primary_time: AtomicI64::new(i64::MIN),
             last_limit_change: AtomicU64::new(0),
             terms_begun: AtomicU64::new(0),
@@ -598,8 +598,15 @@ impl Engine {
     /// Sets whether a primary sends this engine its changes. While it does, rollups aren't calculated, because their
     /// values come from the primary as writes, and points expire only as far as the primary's clock has come. A
     /// replica that becomes the primary calculates the values that are missing.
+    ///
+    /// An engine that follows a primary from its start has to know that before: see
+    /// [`EngineOptions::is_following`](crate::EngineOptions::is_following).
     pub fn set_following(&self, is_following: bool) {
+        // A round looks at this with the log locked, right before it stores values. So one that still goes on stores
+        // none after this, whenever it began.
+        let log = self.shared.lock_log();
         self.shared.following.is_on.store(is_following, Relaxed);
+        drop(log);
         self.shared.rollup_signals.request();
         self.shared.signals.request();
     }

@@ -472,6 +472,12 @@ Nova has not had a release yet.
   period from before could be missing from queries by the name of a rollup and from the destination of
   `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the
   time, and is now shown before its points are removed.
+- **A replica with rollups could stop following after a restart.** Right after its start, it could take itself for a
+  primary for a moment, and calculate values of a rollup or a rule of `TS.CREATERULE` itself. Its primary then refused
+  it from the next connection on. Now a server knows that it is a replica before it opens its data, and stores no values
+  of its own while it is one. A replica that was refused before stays refused, and needs a new copy: `REPLICA` on it
+  shows `DIVERGED` as `failure=`. Stop it, rename its data directory, and start it with an empty one and with
+  `replica_of`, and it gets a copy by itself. Delete the old directory once it follows again.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also

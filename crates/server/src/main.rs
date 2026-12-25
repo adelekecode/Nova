@@ -628,9 +628,9 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     loop {
         let replication = prepare_replication(&config.data_dir, &replication_settings)?;
         let mut engine_options = config.engine;
-        engine_options.replication = replication
-            .as_ref()
-            .and_then(nova_server::Prepared::engine_options);
+        if let Some(prepared) = &replication {
+            prepared.set_options(&mut engine_options);
+        }
         let engine = open_engine(&config.data_dir, engine_options)?;
         let engine = Arc::new(engine);
         let replication = replication.map(|prepared| Hub::start(prepared, &engine));

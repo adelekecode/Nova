@@ -195,6 +195,13 @@ impl Default for Setup {
     }
 }
 
+const REPLICATION: crate::ReplicationOptions = crate::ReplicationOptions {
+    stream: [7; 16],
+    term: (1, [1; 16]),
+    start: 0,
+    keep_log_bytes: 1 << 30,
+};
+
 impl Setup {
     pub fn open(&self, directory: &Path) -> Engine {
         self.open_with(directory, |_| Ok(()))
@@ -205,7 +212,7 @@ impl Setup {
         directory: &Path,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
-        self.open_with_options(directory, None, call)
+        self.open_with_options(directory, None, false, call)
     }
 
     /// Opens an engine that gives its changes positions in one stream.
@@ -219,19 +226,19 @@ impl Setup {
         directory: &Path,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
-        let replication = crate::ReplicationOptions {
-            stream: [7; 16],
-            term: (1, [1; 16]),
-            start: 0,
-            keep_log_bytes: 1 << 30,
-        };
-        self.open_with_options(directory, Some(replication), call)
+        self.open_with_options(directory, Some(REPLICATION), false, call)
+    }
+
+    /// Opens an engine that follows a primary from the start.
+    pub fn open_following(&self, directory: &Path) -> Engine {
+        self.open_with_options(directory, Some(REPLICATION), true, |_| Ok(()))
     }
 
     fn open_with_options(
         &self,
         directory: &Path,
         replication: Option<crate::ReplicationOptions>,
+        is_following: bool,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
         let options = EngineOptions {
@@ -240,6 +247,7 @@ impl Setup {
             expiry_delay: self.delay,
             disk: LIMITS,
             replication,
+            is_following,
             ..EngineOptions::default()
         };
         let clock = self.clock.clone();
