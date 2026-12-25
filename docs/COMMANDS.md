@@ -270,8 +270,11 @@ return, except for these:
 - Each stored sum was rounded once, so the last bits of a sum or an average can differ, by at most 3 × 2⁻⁵² times the
   sum of the absolute values. A sum that passes about 1.8 × 10³⁰⁸ can be infinite in one answer and finite in the other.
 - The periods that the rollup doesn't have yet are calculated from the points, so nothing is missing or late. That
-  includes points that have expired, but are still kept because the rollup doesn't have them yet. A late
-  point that corrects an earlier period appears with the next round, within a period and a few minutes.
+  includes points that have expired, but are still kept because the rollup doesn't have them yet. A point that
+  comes late, or that is older than the newest ones of other series, counts at once too. The values of each function,
+  such as `cpu:1m:max`, get it with the next round, within a period and a few minutes. If points of its period are
+  gone already, the value stays as it is. A replica has such values, and those of the periods before that of its newest
+  point, only once the primary has calculated and sent them. The same holds for the destination of `TS.CREATERULE`.
 - The values stay after their points have expired.
 - If a stored sum or count can't be read, an average leaves out the periods of both, and says what it lacks.
 

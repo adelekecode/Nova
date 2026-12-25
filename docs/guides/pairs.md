@@ -87,7 +87,7 @@ OK
 db-1 confirms the write before db-2 has it, as Redis does, and db-2 gets it within about a second:
 
 ```bash
-sleep 2
+sleep 5
 ```
 
 ```text
@@ -130,7 +130,7 @@ OK
 db-1 follows db-2 by itself now:
 
 ```bash
-sleep 2
+sleep 5
 ```
 
 ```text
@@ -160,11 +160,11 @@ $ nova-cli WRITE cpu 4000 4
 OK
 ```
 
-Start db-2 again. It finds out that db-1 took over, and follows it:
+Start db-2 again. It finds out that db-1 took over, and follows it, which takes about 3 seconds:
 
 ```bash
 nova-server --config db-2.toml
-sleep 2
+sleep 5
 ```
 
 ```text
