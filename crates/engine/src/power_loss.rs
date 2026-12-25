@@ -397,6 +397,116 @@ fn a_lone_mark_for_the_log_before_is_told_from_other_marks() {
     assert!(!is_lone_previous_mark(&marked[after.len()..]));
 }
 
+#[test]
+fn the_writes_of_a_log_end_before_the_marks_that_end_it() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("nova.wal");
+    let mut wal = nova_storage::Wal::create(&path).unwrap();
+    let series: SeriesKey = "cpu".parse().unwrap();
+    wal.append(&series, &Point::new(1, 1.0)).unwrap();
+    wal.syncer().sync().unwrap();
+    wal.mark().unwrap();
+    wal.append(&series, &Point::new(2, 1.0)).unwrap();
+    let written = fs::read(&path).unwrap();
+    assert_eq!(writes_end(&path, &written), written.len());
+    wal.syncer().sync().unwrap();
+    wal.mark().unwrap();
+    wal.end().unwrap();
+    let ended = fs::read(&path).unwrap();
+    assert!(ended.len() > written.len());
+    assert_eq!(writes_end(&path, &ended), written.len());
+}
+
+/// A write in a new log is durable only once that log and the one before it are, in whichever order they are
+/// synchronized: a start removes the new log if the end of the one before is torn, and a synchronization of the log
+/// before doesn't cover the newer one.
+#[test]
+fn a_step_is_durable_once_its_log_and_the_one_before_are_whatever_the_order() {
+    let logs = [
+        "nova-00000000000000000001.wal",
+        "nova-00000000000000000002.wal",
+    ]
+    .map(PathBuf::from);
+    let state = State {
+        files: vec![
+            Contents {
+                now: vec![1; 100],
+                durable: vec![1; 60],
+                dropped: None,
+            },
+            Contents {
+                now: vec![2; 50],
+                durable: vec![2; 10],
+                dropped: None,
+            },
+        ],
+        now: logs
+            .iter()
+            .cloned()
+            .zip([Node::File(0), Node::File(1)])
+            .collect(),
+        durable: logs
+            .iter()
+            .cloned()
+            .zip([Node::File(0), Node::File(1)])
+            .collect(),
+        mixes: 0,
+    };
+    for new_first in [true, false] {
+        let (disk, _watch) = Disk::new(state.clone(), Progress::default(), false, Space::Plenty);
+        let mut inner = disk.lock();
+        // The write of the step ends at 40 in the new log, and the log before ends at 100.
+        inner
+            .step_logs
+            .insert(0, vec![(logs[0].clone(), 0, 100), (logs[1].clone(), 1, 40)]);
+        let order = if new_first { [1, 0] } else { [0, 1] };
+        inner.advance_durable();
+        assert_eq!(inner.progress.durable, 0);
+        inner.state.files[order[0]].sync();
+        inner.advance_durable();
+        assert_eq!(
+            inner.progress.durable,
+            0,
+            "only log {} is durable",
+            order[0] + 1
+        );
+        inner.state.files[order[1]].sync();
+        inner.advance_durable();
+        assert_eq!(inner.progress.durable, 1);
+    }
+
+    // A log whose name isn't durable is lost with its writes, and one that is gone had them moved to segments.
+    let (disk, _watch) = Disk::new(state, Progress::default(), false, Space::Plenty);
+    let mut inner = disk.lock();
+    inner
+        .step_logs
+        .insert(0, vec![(logs[0].clone(), 0, 100), (logs[1].clone(), 1, 40)]);
+    inner.state.files[1].sync();
+    inner.state.durable.remove(&logs[1]);
+    inner.state.now.remove(&logs[0]);
+    inner.advance_durable();
+    assert_eq!(inner.progress.durable, 0);
+    inner.state.durable.insert(logs[1].clone(), Node::File(1));
+    inner.advance_durable();
+    assert_eq!(inner.progress.durable, 1);
+}
+
+/// Returns where the last frame of a salted log ends that isn't a mark: before the marks that end it.
+fn writes_end(path: &Path, bytes: &[u8]) -> usize {
+    let report = inspect(path, LogEnd::Open, UnclearStart::Refuse).unwrap();
+    let mut end = usize::try_from(report.len).unwrap();
+    for &(offset, _) in report.marks.iter().rev() {
+        let offset = usize::try_from(offset).unwrap();
+        // A salted frame begins with the length of its payload, after which a header of 12 bytes comes.
+        let payload = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        if offset + 12 + usize::try_from(payload).unwrap() != end {
+            break;
+        }
+        end = offset;
+    }
+    end
+}
+
 /// Returns whether bytes are one mark that names the log before as durable, and nothing else: a frame header of 12
 /// bytes, then the mark of 39 bytes, which begins with its marker and kind 3. See `nova_wal::Mark`.
 fn is_lone_previous_mark(bytes: &[u8]) -> bool {
@@ -453,8 +563,9 @@ struct Inner {
     /// Whether to collect images.
     images: Option<Images>,
     space: Space,
-    /// How often a log was synchronized while images were collected.
-    log_syncs: usize,
+    /// For each step that was confirmed on this disk, the logs that must be durable for it, with their files and how
+    /// much of each. See [`Disk::confirm`].
+    step_logs: BTreeMap<usize, Vec<(PathBuf, usize, usize)>>,
     /// The files of segments when the disk became [`Space::FullUntilFreed`].
     segments_when_full: Vec<PathBuf>,
     /// How often deleting one of those made room.
@@ -499,7 +610,7 @@ impl Disk {
                 progress,
                 images: collect.then(Images::default),
                 space,
-                log_syncs: 0,
+                step_logs: BTreeMap::new(),
                 segments_when_full: Vec::new(),
                 freed: 0,
             }),
@@ -572,19 +683,47 @@ impl Disk {
                         return Some(Err(io::ErrorKind::StorageFull.into()));
                     }
                     contents.sync();
-                    let is_log = inner.state.now.iter().any(|(path, node)| {
-                        *node == Node::File(file)
-                            && path.extension().is_some_and(|extension| extension == "wal")
-                    });
-                    if is_log {
-                        // Every confirmed step was in the file when it was read above.
-                        inner.progress.durable = inner.progress.confirmed;
-                        inner.log_syncs += 1;
-                    }
                 }
             }
         }
+        inner.advance_durable();
         Some(Ok(()))
+    }
+
+    /// Notes that a step was confirmed, and what must be durable for it with [`Durability::Fast`]: its write is in the
+    /// newest log that has a frame besides marks, and is durable once that log is durable through its last such frame,
+    /// and every log before it through its end. A start removes a log whose log before is torn, and a synchronization
+    /// of the log before doesn't cover a write in the newer one. Marks are no writes, so the end mark of the step's own
+    /// log, or a newer log that a switch began after the write, doesn't matter: a start removes such a log if that end is
+    /// torn, and it holds nothing of this step.
+    fn confirm(&self, number: usize) {
+        let mut inner = self.lock();
+        inner.update(self.directory.path());
+        inner.progress.confirmed = number + 1;
+        let state = &inner.state;
+        let mut logs: Vec<_> = state
+            .now
+            .iter()
+            .filter_map(|(path, node)| {
+                let Node::File(file) = *node else { return None };
+                let name = path.file_name()?.to_str()?;
+                let is_log = name.starts_with("nova-") && name.ends_with(".wal");
+                is_log.then(|| (path.clone(), file, state.files[file].now.len()))
+            })
+            .collect();
+        let on_disk = |path: &Path| self.directory.path().join(path);
+        let own = logs.iter().rposition(|(path, ..)| {
+            nova_storage::Wal::has_frames_besides_marks(on_disk(path)).unwrap()
+        });
+        if let Some(own) = own {
+            logs.truncate(own + 1);
+            let (path, file, len) = &mut logs[own];
+            *len = writes_end(&on_disk(path), &state.files[*file].now);
+        } else {
+            logs.clear();
+        }
+        inner.step_logs.insert(number, logs);
+        inner.advance_durable();
     }
 
     /// Returns whether a file is in the directory. Every synchronization of every test asks this, so it doesn't look at
@@ -611,6 +750,50 @@ impl Disk {
 }
 
 impl Inner {
+    /// Counts the steps that a loss of power can't take anymore, with [`Durability::Fast`]: those whose logs, as
+    /// [`Disk::confirm`] noted them, are durable as far as needed under names that are durable too, or are gone. A log
+    /// is deleted only once its points are in segments.
+    fn advance_durable(&mut self) {
+        let state = &self.state;
+        let is_durable = |(path, file, len): &(PathBuf, usize, usize)| {
+            let contents = &state.files[*file];
+            let is_gone = state.now.get(path) != Some(&Node::File(*file));
+            let is_named = state.durable.get(path) == Some(&Node::File(*file));
+            is_gone || is_named && contents.durable.get(..*len) == contents.now.get(..*len)
+        };
+        while let Some(logs) = self.step_logs.get(&self.progress.durable) {
+            if !logs.iter().all(is_durable) {
+                break;
+            }
+            self.progress.durable += 1;
+        }
+    }
+
+    /// Says which logs keep the first step that isn't durable from being so.
+    fn not_durable(&self) -> String {
+        let step = self.progress.durable;
+        let Some(logs) = self.step_logs.get(&step) else {
+            return format!("step {step} wasn't confirmed on this disk");
+        };
+        let state = &self.state;
+        let described: Vec<_> = logs
+            .iter()
+            .map(|(path, file, len)| {
+                let contents = &state.files[*file];
+                format!(
+                    "{}: now {:?}, named {}, durable {} of {} needed, now {}",
+                    path.display(),
+                    state.now.get(path),
+                    state.durable.get(path) == Some(&Node::File(*file)),
+                    contents.durable.len(),
+                    len,
+                    contents.now.len()
+                )
+            })
+            .collect();
+        format!("step {step}: {described:#?}")
+    }
+
     fn use_space(&mut self, reserve: &Path) {
         let has_reserve = reserve.exists();
         self.space = match self.space {
@@ -1066,9 +1249,11 @@ impl Test {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        let mut disk = disk.lock();
-        disk.progress.confirmed = number + 1;
-        if self.options.durability != Durability::Fast {
+        if self.options.durability == Durability::Fast {
+            disk.confirm(number);
+        } else {
+            let mut disk = disk.lock();
+            disk.progress.confirmed = number + 1;
             disk.progress.durable = number + 1;
         }
     }
@@ -1776,20 +1961,20 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     let (disk, watch) = Disk::new(state, Progress::default(), true, Space::Plenty);
     let engine = test.open(&disk).unwrap();
     for number in 0..test.steps.len() {
-        let synced = disk.lock().log_syncs;
         test.step(&engine, &disk, number);
-        // Only a synchronization of the log makes a write durable. Without one, losing power could take everything, and
-        // this would test nothing. It comes within max_unsynced, which is short, so the long limit doesn't depend on
+        // Only synchronizations of the logs make a write durable. Without them, losing power could take everything, and
+        // this would test nothing. They come within max_unsynced, which is short, so the long limit doesn't depend on
         // the speed of the machine.
         let started = Instant::now();
         while matches!(
             test.steps[number],
             Step::Write(_) | Step::SwitchThenWrite(_)
-        ) && disk.lock().log_syncs == synced
+        ) && disk.lock().progress.durable <= number
         {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
-                "the log was never synchronized"
+                "the logs never became durable: {}",
+                disk.lock().not_durable()
             );
             thread::sleep(Duration::from_millis(1));
         }
