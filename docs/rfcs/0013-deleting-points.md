@@ -123,7 +123,9 @@ this. A segment is
 The thread looks for such segments once a minute, and at once when half of a limit is reached or a deletion is refused.
 If a look for room frees less than a tenth of every limit, for example because a segment is damaged, the next one waits
 for its minute, or for as long as the last one took if that is more. Otherwise a client that goes on deleting would keep
-the disk busy with the same segments. There is one look at a time, and writes go on beside it.
+the disk busy with the same segments. There is one look at a time, and writes go on beside it. While it writes segments
+to make room, it takes finished deletions off the list each time that they are a tenth of a limit, since every time
+writes the whole list.
 
 Merges leave deleted points out as well. A deletion is **finished**, and leaves the list and the file, when the log that
 was active before it is no longer needed, and no segment that it applies to has a block of its series in its range.

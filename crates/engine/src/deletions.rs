@@ -473,6 +473,15 @@ impl Deletions {
         Ok(Self::new(list, self.last_id))
     }
 
+    /// Returns how much room some of them take. Those that aren't on the list anymore take none.
+    pub fn size_of(&self, ids: &HashSet<u64>) -> Size {
+        let some = self
+            .list
+            .iter()
+            .filter(|deletion| ids.contains(&deletion.id));
+        some.map(|deletion| Size::of(deletion)).sum()
+    }
+
     fn without(&self, ids: &HashSet<u64>) -> Self {
         let mut list = self.list.clone();
         list.retain(|deletion| !ids.contains(&deletion.id));

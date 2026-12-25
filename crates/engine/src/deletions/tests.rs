@@ -758,6 +758,67 @@ fn deletions_get_room_at_once_while_writes_go_on() {
     assert_eq!(read(&engine, "cpu"), AROUND);
 }
 
+/// The list also gets shorter while files are still being written. A crash at any step of that loses no deletion.
+#[test]
+fn room_is_made_before_all_files_are_written() {
+    const NAMES: [&str; 2] = ["cpu", "mem"];
+    let directory = tempdir().unwrap();
+    let images = Arc::new(Mutex::new(Vec::new()));
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let engine = {
+        let (images, armed) = (Arc::clone(&images), Arc::clone(&is_armed));
+        let path = directory.path().to_owned();
+        open_that_waits(directory.path(), move |stage| {
+            // The rest is before the deletions are in effect, or a copy of what was there before.
+            if armed.load(Ordering::SeqCst) && !matches!(stage, Stage::Append | Stage::SpaceNeeded)
+            {
+                let image = copy_at_one_moment(&path);
+                images.lock().unwrap().push((stage, image));
+            }
+            Ok(())
+        })
+    };
+    for name in NAMES {
+        write(&engine, name, [AROUND[0], 1, 2, AROUND[1]]);
+    }
+    wait_until("the segments", || {
+        engine.disk_segment_count() == 2 && engine.status().sealed_segments == 0
+    });
+    // Those that find points come before the images.
+    let first = [("*cpu", (1, 2)), ("*mem", (1, 2))];
+    assert_eq!(codes(&delete_many(&engine, &first)), ["OK"; 2]);
+    let signals = &engine.shared.signals;
+    wait_until("the first look", || {
+        signals.sweeps() == 1 && signals.is_waiting()
+    });
+    is_armed.store(true, Ordering::SeqCst);
+    let others: Vec<_> = (3..252)
+        .flat_map(|time| ["*cpu", "*mem"].map(|target| (target, (time, time))))
+        .collect();
+    assert!(delete_many(&engine, &others).iter().all(Result::is_ok));
+    wait_until_erased(&engine);
+    drop(engine);
+
+    let images = std::mem::take(&mut *images.lock().unwrap());
+    let stages: Vec<_> = images.iter().map(|(stage, _)| *stage).collect();
+    let is_step = |stage: &&Stage| matches!(stage, Stage::MergeCommitted | Stage::DeletionsRetired);
+    let steps: Vec<_> = stages.iter().filter(is_step).collect();
+    let expected = [Stage::MergeCommitted, Stage::DeletionsRetired].repeat(2);
+    assert!(steps.into_iter().eq(&expected), "{stages:?}");
+    for (stage, image) in images {
+        let setup = setup();
+        let engine = setup.open(image.path());
+        for name in NAMES {
+            assert_eq!(read(&engine, name), AROUND, "{stage:?}");
+        }
+        setup.clock.advance(DUE_AFTER_MS);
+        wait_until_erased(&engine);
+        for name in NAMES {
+            assert_eq!(read(&engine, name), AROUND, "{stage:?}");
+        }
+    }
+}
+
 /// Otherwise a client that goes on deleting would keep the disk busy.
 #[test]
 fn a_look_that_makes_no_room_is_not_repeated_at_once() {

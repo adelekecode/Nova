@@ -103,7 +103,8 @@ const EXPIRY_PERIOD: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(60)
 };
-/// A look that made room for deletions was worth its writing if it freed this part of a limit on them, a tenth.
+/// A look that made room for deletions was worth its writing if it freed this part of a limit on them, a tenth. While
+/// it goes on, the list is written each time that so much is finished.
 const USEFUL_PART: usize = 10;
 /// The least and the most that a client is told to wait for room for its deletion. The estimate can be wrong, for
 /// example because a file turns out to be damaged or is removed as a whole.
@@ -1551,14 +1552,8 @@ impl Checkpointer {
                 // None of them is in the way, which is how this one was chosen.
                 (position, &[][..])
             } else {
-                let mut files = self.shared.lock_files();
-                // Others can have become part of the database while the checkpoint ran. They belong to the first log
-                // as it is now, and a deletion that applies to one of them isn't finished.
-                let segments = files.store.listed();
-                let finished = plan.finished_deletions(&segments, files.store.first_log());
-                if is_noted && !finished.is_empty() {
-                    let freed = self.shared.retire_deletions(&mut files, &finished)?;
-                    self.room.freed = self.room.freed + freed;
+                if is_noted {
+                    self.retire_finished(&plan, false)?;
                 }
                 break;
             };
@@ -1580,6 +1575,10 @@ impl Checkpointer {
                     if let Some(replacement) = replacement {
                         plan.note_rewritten(&input, &replacement);
                     }
+                    // Those that need room don't have to wait until all others are written.
+                    if is_noted && self.room.since.is_some() {
+                        self.retire_finished(&plan, true)?;
+                    }
                 }
                 Ok(Attempt::Stopped) => {
                     self.expiry_at = Instant::now();
@@ -1594,6 +1593,23 @@ impl Checkpointer {
             }
         }
         first_error.map_or(Ok(Look::Over), Err)
+    }
+
+    /// Takes the deletions off the list whose points are gone from all files. Each time writes the whole list, so
+    /// `is_early` leaves that for later unless it makes much room.
+    fn retire_finished(&mut self, plan: &Plan, is_early: bool) -> Result<(), EngineError> {
+        let mut files = self.shared.lock_files();
+        // Others can have become part of the database while the checkpoint ran. They belong to the first log as it is
+        // now, and a deletion that applies to one of them isn't finished.
+        let segments = files.store.listed();
+        let finished = plan.finished_deletions(&segments, files.store.first_log());
+        let size = self.shared.deletions().size_of(&finished);
+        if size == Size::default() || (is_early && !size.is_part(USEFUL_PART)) {
+            return Ok(());
+        }
+        let freed = self.shared.retire_deletions(&mut files, &finished)?;
+        self.room.freed = self.room.freed + freed;
+        Ok(())
     }
 
     /// Returns all live segments, after telling the plan which ones have to stay as they are now.
