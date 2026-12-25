@@ -169,6 +169,9 @@ pub enum Stage {
     /// A merged segment that the manifest couldn't list for lack of space was given up. Only counted.
     #[cfg(test)]
     MergeGivenUp,
+    /// A read of a rollup knows which values it can use, and is about to keep the points for the others.
+    #[cfg(test)]
+    RollupRead,
 }
 
 /// What writers and the background thread tell each other.
@@ -1522,6 +1525,8 @@ impl Checkpointer {
             }
             #[cfg(test)]
             let _ = shared.reach(Stage::FileReleased);
+            // The attempt to remove it has noted which values are final now.
+            shared.show_frozen_values(files.store.rollups());
             let mut memory = shared.write_memory();
             memory.replace_disk_segments(std::slice::from_ref(segment), None);
             memory.set_unusable(&files.store);
@@ -1946,6 +1951,8 @@ impl Checkpointer {
         files
             .notes
             .replace(&merged.inputs, merged.segment.as_deref());
+        // Before reads miss the points that are gone.
+        self.shared.show_frozen_values(files.store.rollups());
         Ok(true)
     }
 

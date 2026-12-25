@@ -18,6 +18,7 @@ use nova_types::{MetricName, Point, SeriesKey};
 use super::{
     RollupFunctions, RollupRule,
     late::{Late, Run, joined},
+    read::lacks_points,
 };
 use crate::Engine;
 
@@ -182,29 +183,38 @@ impl Engine {
         let source = rule.source().expect("a rule into one series").clone();
         let destination = rule.destination().expect("a rule into one series");
         let width = rule.rollup.width_ms;
-        let read = self.latest(&source, limits, cancellation)?;
-        let boundary = boundary(rule);
-        let first = rule.first_whole_period(range.start());
-        let first = first.max(rule.first_series_period());
-        let stored =
-            TimeRange::new(range.start(), range.end().min(boundary.saturating_sub(1))).ok();
-        let first_new = first.max(boundary);
-        let late = stored.filter(|_| self.shared.may_have_late(rule, boundary));
-        // Without a point that has not expired, some can still wait for the rollup, and the newest of them is needed.
-        let (start, end) = match (&read.latest, late) {
-            (None, _) => (first, i64::MAX),
-            (Some(_), Some(_)) => (first, range.end()),
-            (Some(_), None) => (first_new, range.end()),
+        // Each attempt counts towards the limits from its start, as in [`Engine::query_rollup`].
+        let (read, first_new, late, view, mut execution) = loop {
+            let read = self.latest(&source, limits, cancellation)?;
+            let last_visible = rule.times.last_visible();
+            let boundary = boundary(rule);
+            let first = rule.first_whole_period(range.start());
+            let first = first.max(rule.first_series_period());
+            let stored =
+                TimeRange::new(range.start(), range.end().min(boundary.saturating_sub(1))).ok();
+            let first_new = first.max(boundary);
+            let late = stored.filter(|_| self.shared.may_have_late(rule, boundary));
+            // Without a point that has not expired, some can still wait for the rollup, and the newest of them is needed.
+            let (start, end) = match (&read.latest, late) {
+                (None, _) => (first, i64::MAX),
+                (Some(_), Some(_)) => (first, range.end()),
+                (Some(_), None) => (first_new, range.end()),
+            };
+            let mut wanted = Vec::new();
+            if let Some(range) = stored {
+                wanted.push((Arc::new(destination.clone()), range));
+            }
+            if let Ok(range) = TimeRange::new(start, rule.period_end(end)) {
+                wanted.push((Arc::new(source.clone()), range));
+            }
+            let mut execution = Execution::new(limits, &SystemClock, cancellation);
+            let view =
+                self.capture_for_rollup(rule, wanted, |key| *key == source, &mut execution)?;
+            // Otherwise, points were removed in the meantime that this would have needed.
+            if !lacks_points(&view, rule, last_visible) {
+                break (read, first_new, late, view, execution);
+            }
         };
-        let mut wanted = Vec::new();
-        if let Some(range) = stored {
-            wanted.push((Arc::new(destination.clone()), range));
-        }
-        if let Ok(range) = TimeRange::new(start, rule.period_end(end)) {
-            wanted.push((Arc::new(source.clone()), range));
-        }
-        let mut execution = Execution::new(limits, &SystemClock, cancellation);
-        let view = self.capture_for_rollup(rule, wanted, |key| *key == source, &mut execution)?;
         let rules = self.shared.rules.get();
         let now = self.shared.now().wall;
         self.read_view(&view, |reader| {

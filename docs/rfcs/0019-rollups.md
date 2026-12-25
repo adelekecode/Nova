@@ -191,7 +191,8 @@ Each rule has a **complete time**: every point that arrived before it is in the 
 
 Reads never take it as later than the newest timestamp in the database, in case the clock is ahead. In part 1, they
 hide periods that end after it. So a value appears once its period is over, up to 15 minutes later, and not half
-finished. If nothing is written to the database anymore, its last period stays hidden. A late point corrects its
+finished. If nothing is written to the database anymore, its last period stays hidden. Before points of a period are
+removed, its value is shown in any case, since it can't be calculated from then on. A late point corrects its
 period in the next round, so within the width of one period and 15 minutes.
 
 In part 2, `QUERY cpu:1m` calculates the periods after the complete time from the points. Earlier periods that got

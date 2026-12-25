@@ -8,7 +8,7 @@ use std::{
 };
 
 use nova_query::Cancellation;
-use nova_storage::{Segment, WalError};
+use nova_storage::{RollupProgress, Segment, WalError};
 use nova_types::{Selector, SeriesKey};
 use tracing::{debug, warn};
 
@@ -453,6 +453,7 @@ impl Shared {
     /// rollup is only once all points that it lacks are on disk, which can take until the next segment is written.
     /// Until then, values whose points have expired would be missing, since they can't be calculated.
     fn show_stored_values(&self) {
+        self.show_frozen_values(self.lock_files().store.rollups());
         if self.is_following() {
             self.show_followed_values();
             return;
@@ -466,6 +467,25 @@ impl Shared {
             if complete > i64::MIN {
                 rule.show_complete(complete, newest);
             }
+        }
+    }
+
+    /// Shows the values that can't change anymore because points of their periods are gone. The last of these periods
+    /// can still be hidden if nothing was written until its points had expired: the first new point lets them go, and
+    /// the next round may only come minutes later.
+    pub fn show_frozen_values(&self, rollups: &[RollupProgress]) {
+        let newest = self.newest().unwrap_or(i64::MIN);
+        let rules = self.rules.get();
+        for progress in rollups {
+            let (Some(rule), Some(last)) = (
+                rules.rollups().get(progress.number),
+                progress.frozen.checked_sub(1),
+            ) else {
+                continue;
+            };
+            // A replica removes points without its rollups, also of a period that hasn't ended.
+            let ended = rule.period(progress.complete.max(newest)).saturating_sub(1);
+            rule.times.show_until(rule.period_end(last).min(ended));
         }
     }
 

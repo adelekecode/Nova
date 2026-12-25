@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,7 +18,7 @@ use tempfile::tempdir;
 use crate::{
     Description, Engine,
     checkpoint::Stage,
-    retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, write},
+    retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, wait_until, write},
     rollups::{
         RollupFunctions,
         tests::{MINUTE, forever, roll, rollup, settle, write_values},
@@ -467,6 +468,286 @@ fn stored_values_stay_after_their_points_expired_and_old_ones_came() {
     is_there(&engine, "opened again");
     settle(&setup, &engine);
     is_there(&engine, "settled");
+}
+
+/// Points stay for three hours, and values forever.
+fn with_short_retention() -> Setup {
+    Setup {
+        retention: "3h",
+        ..Setup::default()
+    }
+}
+
+/// Adds the rollup `cpu:1h`, and a rule from `a` into `b`, with points in two periods for both. That of the newest point
+/// is hidden among the stored values, because it may not have ended. Another rule from `c` into `d` has no points yet.
+fn with_a_last_period(setup: &Setup, engine: &Engine) {
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    for (source, destination) in [("a", "b"), ("c", "d")] {
+        create(engine, source);
+        let description = Description {
+            retention: Some(Retention::FOREVER),
+            labels: Vec::new(),
+        };
+        engine.create_series(key(destination), description).unwrap();
+        engine
+            .create_rule(&key(source), &key(destination), RollupFunctions::SUM, HOUR)
+            .unwrap();
+    }
+    setup.clock.advance(3 * MINUTE);
+    let points = [(START - HOUR, 1.0), (START + 1, 2.0), (START + MINUTE, 4.0)];
+    write_values(engine, "a", points);
+    write_values(engine, "cpu", points);
+    write(engine, "other", [START + 2 * MINUTE]);
+}
+
+fn check_last_period(engine: &Engine, expected: &[(i64, f64)], when: &str) {
+    let points = expected
+        .iter()
+        .map(|&(start, sum)| Point::new(start, sum))
+        .collect::<Vec<_>>();
+    let labels = key("cpu").labels;
+    assert_eq!(
+        aggregate(engine, "cpu:1h", Function::Sum, HOUR),
+        [format!("{labels:?} {points:?}")],
+        "{when}"
+    );
+    assert_eq!(destination(engine, "b", true), expected, "{when}");
+    assert_eq!(
+        newest(engine, "b", true),
+        expected.last().copied(),
+        "{when}"
+    );
+}
+
+/// The first point after a while without any.
+const NEWER: (i64, f64) = (START + 7 * HOUR, 8.0);
+
+/// Reads all the time until points from before `NEWER` are gone.
+fn let_points_go(engine: &Engine, expected: &[(i64, f64)]) {
+    engine.shared.signals.request();
+    wait_until("the points to be removed", || {
+        let rollups = engine.rollups();
+        let mut rollups = rollups.iter().filter(|rollup| rollup.rollup.name != "d");
+        let has_removed =
+            rollups.all(|rollup| rollup.frozen.is_some_and(|frozen| frozen > START - HOUR));
+        check_last_period(engine, expected, "while points are removed");
+        has_removed
+    });
+    let_it_run(engine);
+    check_last_period(engine, expected, "without the points");
+    for series in ["a", "cpu"] {
+        let left = engine.range(&key(series), i64::MIN, i64::MAX).unwrap();
+        assert_eq!(left.len(), 1, "{series}");
+    }
+}
+
+/// Starts the engine again after a while without writes, for longer than points are kept, and writes a point. So the old
+/// ones can go at once, while the rollups are held up and show no more values.
+fn go_on_after_a_while(
+    setup: &Setup,
+    directory: &Path,
+    engine: Engine,
+    expected: &[(i64, f64)],
+) -> (Engine, Vec<(i64, f64)>) {
+    drop(engine);
+    let (is_held, has_stopped) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let hold = {
+        let (is_held, has_stopped) = (Arc::clone(&is_held), Arc::clone(&has_stopped));
+        move |stage| {
+            while stage == Stage::RollupWritten && is_held.load(Ordering::SeqCst) {
+                has_stopped.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory, hold);
+    setup.clock.advance(6 * HOUR);
+    roll(&engine);
+    check_last_period(&engine, expected, "after a while");
+
+    // The thread stops with the values of the third one.
+    let _held = Held(Arc::clone(&is_held));
+    is_held.store(true, Ordering::SeqCst);
+    setup.clock.advance(HOUR);
+    write(&engine, "c", START - HOUR..START - HOUR + 4);
+    wait_until("a round of the other rule", || {
+        has_stopped.load(Ordering::SeqCst)
+    });
+    let batch = ["a", "cpu"].map(|series| (key(series), Point::new(NEWER.0, NEWER.1)));
+    engine.write_batch(batch.to_vec()).unwrap();
+    let mut expected = expected.to_vec();
+    expected.push(NEWER);
+    let_points_go(&engine, &expected);
+    (engine, expected)
+}
+
+#[test]
+fn the_last_period_stays_if_its_points_expire_while_nothing_is_written() {
+    let directory = tempdir().unwrap();
+    let setup = with_short_retention();
+    let engine = setup.open(directory.path());
+    with_a_last_period(&setup, &engine);
+    let all = [(START - HOUR, 1.0), (START, 6.0)];
+    check_last_period(&engine, &all, "written");
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    check_last_period(&engine, &all, "stored");
+    let (mut engine, expected) = go_on_after_a_while(&setup, directory.path(), engine, &all);
+    assert_eq!(destination(&engine, "b", false), all);
+    for _ in 0..2 {
+        drop(engine);
+        engine = setup.open(directory.path());
+        check_last_period(&engine, &expected, "opened again");
+    }
+
+    // One that comes for this period now can't change its value, neither at once nor in the next round.
+    for series in ["a", "cpu"] {
+        write_values(&engine, series, [(START + 2, 100.0)]);
+    }
+    check_last_period(&engine, &expected, "with a late point");
+    settle(&setup, &engine);
+    check_last_period(&engine, &expected, "after its round");
+    drop(engine);
+    engine = setup.open(directory.path());
+    check_last_period(&engine, &expected, "opened with a late point");
+}
+
+#[test]
+fn deletions_of_the_last_points_count_after_the_others_have_expired() {
+    // All points of the last period, one of them, and one right before nothing is written anymore.
+    for (range, settles, last) in [
+        ((START, START + HOUR - 1), true, None),
+        ((START + MINUTE, START + MINUTE), true, Some(2.0)),
+        ((START, START + 1), false, Some(4.0)),
+    ] {
+        let directory = tempdir().unwrap();
+        let setup = with_short_retention();
+        let engine = setup.open(directory.path());
+        with_a_last_period(&setup, &engine);
+        setup.clock.advance(HOUR);
+        settle(&setup, &engine);
+        for series in ["a", "cpu"] {
+            engine.delete_series(key(series), range.0, range.1).unwrap();
+        }
+        let mut expected = vec![(START - HOUR, 1.0)];
+        expected.extend(last.map(|last| (START, last)));
+        check_last_period(&engine, &expected, "deleted");
+        if settles {
+            setup.clock.advance(HOUR);
+            settle(&setup, &engine);
+            check_last_period(&engine, &expected, "calculated again");
+        }
+        let (engine, expected) = go_on_after_a_while(&setup, directory.path(), engine, &expected);
+        settle(&setup, &engine);
+        check_last_period(&engine, &expected, "after the next round");
+        drop(engine);
+        let engine = setup.open(directory.path());
+        check_last_period(&engine, &expected, "opened again");
+    }
+}
+
+/// The values that a read may use are known before it keeps the points for all others. If these go in between, it has to
+/// start again.
+#[test]
+fn a_read_starts_again_if_points_go_before_it_has_them() {
+    let by_name: fn(&Engine) -> bool = |engine| {
+        let found = aggregate(engine, "cpu:1h", Function::Sum, HOUR);
+        found.len() == 1 && found[0].contains("value: 6.0")
+    };
+    let of_rule: fn(&Engine) -> bool =
+        |engine| destination(engine, "b", true).contains(&(START, 6.0));
+    for (read, name) in [(by_name, "cpu:1h"), (of_rule, "b")] {
+        let directory = tempdir().unwrap();
+        let setup = with_short_retention();
+        let is_held = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let hold = {
+            let (is_held, attempts) = (Arc::clone(&is_held), Arc::clone(&attempts));
+            move |stage| {
+                if stage == Stage::RollupRead {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    while is_held.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Ok(())
+            }
+        };
+        let engine = setup.open_with(directory.path(), hold);
+        with_a_last_period(&setup, &engine);
+        setup.clock.advance(HOUR);
+        settle(&setup, &engine);
+        setup.clock.advance(6 * HOUR);
+        roll(&engine);
+        assert!(read(&engine), "{name} before");
+
+        attempts.store(0, Ordering::SeqCst);
+        is_held.store(true, Ordering::SeqCst);
+        thread::scope(|scope| {
+            let _held = Held(Arc::clone(&is_held));
+            let reader = scope.spawn(|| read(&engine));
+            wait_until("the read", || attempts.load(Ordering::SeqCst) == 1);
+            let batch = ["a", "cpu"].map(|series| (key(series), Point::new(NEWER.0, NEWER.1)));
+            engine.write_batch(batch.to_vec()).unwrap();
+            engine.shared.signals.request();
+            wait_until("the points to be removed", || {
+                let left = |series| {
+                    engine
+                        .range(&key(series), i64::MIN, i64::MAX)
+                        .unwrap()
+                        .len()
+                };
+                let rollups = engine.rollups();
+                let mut rollups = rollups.iter().filter(|rollup| rollup.rollup.name != "d");
+                left("a") == 1
+                    && left("cpu") == 1
+                    && rollups.all(|rollup| rollup.frozen.is_some_and(|frozen| frozen > START))
+            });
+            let_it_run(&engine);
+            is_held.store(false, Ordering::SeqCst);
+            assert!(reader.join().unwrap(), "{name} lacks a period");
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "{name}");
+    }
+}
+
+/// A replica removes points by itself, so it has to show their values by itself too.
+#[test]
+fn the_last_period_stays_on_a_replica_whose_points_expire() {
+    use crate::replication::tests::changes_after;
+
+    let directories = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = with_short_retention();
+    let primary = setup.open_replicated(directories.0.path());
+    let mut replica = setup.open_replicated(directories.1.path());
+    replica.set_following(true);
+    with_a_last_period(&setup, &primary);
+    setup.clock.advance(HOUR);
+    settle(&setup, &primary);
+    replica.apply_changes(&changes_after(&primary, 0)).unwrap();
+    settle(&setup, &replica);
+    let mut expected = vec![(START - HOUR, 1.0), (START, 6.0)];
+    check_last_period(&replica, &expected, "stored");
+
+    setup.clock.advance(6 * HOUR);
+    let before = primary.replication_position().unwrap();
+    for series in ["a", "cpu"] {
+        write_values(&primary, series, [NEWER]);
+    }
+    replica
+        .apply_changes(&changes_after(&primary, before))
+        .unwrap();
+    replica.note_primary_time(setup.clock.now().wall);
+    expected.push(NEWER);
+    let_points_go(&replica, &expected);
+    drop(replica);
+    replica = setup.open_replicated(directories.1.path());
+    replica.set_following(true);
+    check_last_period(&replica, &expected, "opened again");
 }
 
 #[test]

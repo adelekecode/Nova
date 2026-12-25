@@ -468,6 +468,10 @@ Nova has not had a release yet.
   got points since the last round are calculated from the points, also when a point comes late, and only the points of
   the source decide which period has ended, as in Redis. A replica still has old points in a rollup only once the
   primary has sent the values.
+- **A rollup no longer lacks a period after a break.** If nothing was written for longer than points are kept, the last
+  period from before could be missing from queries by the name of a rollup and from the destination of
+  `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the
+  time, and is now shown before its points are removed.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also

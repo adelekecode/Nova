@@ -37,6 +37,26 @@ impl Engine {
         limits: &Limits,
         cancellation: &Cancellation,
     ) -> Result<QueryResult, QueryError> {
+        // An attempt counts towards the limits from its start, so that a query isn't refused for another one. There is
+        // hardly ever a second one, since values have to become visible during the first.
+        loop {
+            if let Some(result) =
+                self.try_query_rollup(rule, selector, query, limits, cancellation)?
+            {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// Returns `None` if points were removed in the meantime that this would have needed.
+    fn try_query_rollup(
+        &self,
+        rule: &RollupRule,
+        selector: &Selector,
+        query: &Query,
+        limits: &Limits,
+        cancellation: &Cancellation,
+    ) -> Result<Option<QueryResult>, QueryError> {
         let width = rule.rollup.width_ms;
         let kept = KEPT
             .iter()
@@ -104,6 +124,9 @@ impl Engine {
         }
         let is_points = |key: &SeriesKey| key.metric == read.points;
         let mut view = self.capture_for_rollup(rule, wanted, is_points, &mut execution)?;
+        if lacks_points(&view, rule, last_visible) {
+            return Ok(None);
+        }
         // The rollup keeps its values for another time than the points, so this doesn't look at what has expired.
         view.note_unknown_series(&read.name, query.range(), None);
         if late.is_some() {
@@ -123,9 +146,10 @@ impl Engine {
                 }
             }
         }
-        self.read_view(&view, |reader| {
+        let result = self.read_view(&view, |reader| {
             execution.read_rollup(query, &read, limits.max_series, reader)
-        })
+        });
+        result.map(Some)
     }
 
     /// Captures a view of series, each with the timestamps to read. Those of points also have the points that have
@@ -137,6 +161,8 @@ impl Engine {
         is_points: impl Fn(&SeriesKey) -> bool,
         execution: &mut Execution,
     ) -> Result<View, QueryError> {
+        #[cfg(test)]
+        let _ = self.shared.reach(crate::checkpoint::Stage::RollupRead);
         let cutoffs = self.shared.visible();
         let deletions = self.shared.deletions();
         let rules = self.shared.rules.get();
@@ -213,6 +239,13 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// Returns whether a view lacks points of periods after the last one whose values could be seen shortly before. The
+/// values of these periods can be seen now, since they are shown before the points go.
+pub(super) fn lacks_points(view: &View, rule: &RollupRule, last_visible: i64) -> bool {
+    view.place(rule.number).frozen > last_visible.saturating_add(1)
+        && rule.times.last_visible() > last_visible
 }
 
 /// Returns the first timestamp of the points that a rollup calculates values from, also if they have expired since:
