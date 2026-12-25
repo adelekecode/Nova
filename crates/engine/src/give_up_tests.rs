@@ -33,15 +33,30 @@ fn setup() -> Setup {
 }
 
 /// Creates a database with `count` segments of 4 points each. The first has points of `cpu` and is the only one with
-/// `mem{host="a"}`, at 12 and 13. Returns the paths of the segments.
+/// `mem{host="a"}`, at 12 and 13. Returns the paths of the segments, as the closed database lists them.
 pub(crate) fn create(setup: &Setup, count: usize) -> (TempDir, Vec<PathBuf>) {
     let directory = tempdir().unwrap();
-    let paths = fill(&setup.open(directory.path()), count);
+    fill(&setup.open(directory.path()), count);
+    let paths = readable_segments(directory.path());
+    assert_eq!(
+        paths.len(),
+        count,
+        "segments were merged before the engine closed"
+    );
     (directory, paths)
 }
 
+/// The segments that a closed database lists and can open, oldest first. A path taken from a running engine can be
+/// replaced by a merge before the engine closes, so a test that loses a file takes it from here.
+fn readable_segments(directory: &Path) -> Vec<PathBuf> {
+    let live = crate::list_segments(directory).unwrap().into_iter();
+    live.filter(|live| live.segment.is_ok())
+        .map(|live| live.path)
+        .collect()
+}
+
 /// Writes what [`create`] describes.
-fn fill(engine: &Engine, count: usize) -> Vec<PathBuf> {
+fn fill(engine: &Engine, count: usize) {
     let points = [("cpu", 10), ("cpu", 11), (LOST, 12), (LOST, 13)];
     let points = points.map(|(series, time)| (key(series), nova_types::Point::new(time, 1.0)));
     engine.write_batch(points).unwrap();
@@ -54,9 +69,6 @@ fn fill(engine: &Engine, count: usize) -> Vec<PathBuf> {
     for segment in disk.iter() {
         wait_until("the copies of their indexes", || segment.has_index_copy());
     }
-    disk.iter()
-        .map(|segment| segment.path().to_owned())
-        .collect()
 }
 
 /// How a segment is lost.
@@ -468,10 +480,11 @@ fn two_segments_lost_at_different_times_are_given_up_in_turn() {
     lose(&paths[0], Loss::File);
     let engine = setup.open(directory.path());
     try_for(&engine, &setup.clock, 2);
-    // Segments may have been merged meanwhile.
-    let path = engine.shared.read_memory().disk()[0].path().to_owned();
     let before = read(&engine, "cpu");
     drop(engine);
+    // Segments may have been merged meanwhile, also after a look at the engine's list: the closed database says which
+    // it still needs.
+    let path = readable_segments(directory.path()).remove(0);
     let second = number(&path);
     lose(&path, Loss::Both);
     let engine = setup.open(directory.path());
