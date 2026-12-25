@@ -1,5 +1,6 @@
 //! A check of a backup reads every file that its list names, and names each one that isn't as listed or can't be
-//! used, without changing anything. It never takes a damaged backup for an intact one.
+//! used, without changing anything. It never takes a damaged backup for an intact one. A segment whose start is
+//! damaged can have the copy of its index next to it, which the list doesn't name, with any lengths in it.
 
 #![no_main]
 
@@ -12,7 +13,7 @@ use std::{
 
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{
-    Input, check_message,
+    Input, check_message, claim_segment_len, index_copy,
     layout::{self, PLAIN, VERSIONS},
 };
 use nova_storage::{Backup, BackupEntry, BackupFile, FaultReason, check_backup};
@@ -48,10 +49,24 @@ fuzz_target!(|input: &[u8]| {
 
     let count = input.byte() % 4;
     let mut is_segment_edited = false;
+    let mut copies = Vec::new();
     let numbers: Vec<u64> = (1..=u64::from(count)).collect();
     for &number in &numbers {
         let version = VERSIONS[usize::from(input.byte()) % VERSIONS.len()];
         let mut segment = layout::segment(version, &layout::sample(), &PLAIN);
+        let choice = input.byte();
+        if choice % 4 == 0 {
+            // The copy of its index as it was written, maybe with another length, and then its start is damaged.
+            let blocks = layout::blocks_range(&segment);
+            let len = segment.len() as u64;
+            let mut copy = index_copy(len, &segment[..blocks.start], &segment[blocks.end..]);
+            if choice & 4 != 0 {
+                claim_segment_len(version, &mut copy, input.number());
+            }
+            segment[1] ^= 1;
+            is_segment_edited = true;
+            copies.push((BackupFile::Segment(number), copy));
+        }
         // The target `segment` finds out more about damage in segments, also behind correct checksums.
         is_segment_edited |= input.edits().apply(&mut segment);
         files.push((BackupFile::Segment(number), segment));
@@ -116,6 +131,15 @@ fuzz_target!(|input: &[u8]| {
         });
         listed.insert(path, how);
     }
+    // Copies of indexes aren't listed, and are there whatever the list says of their segments.
+    let mut copy_paths = Vec::new();
+    for (file, copy) in &copies {
+        let path = file.path(directory).with_extension("index");
+        fs::create_dir_all(path.parent().expect("a file has a directory"))
+            .expect("create a directory");
+        fs::write(&path, copy).expect("write a copy");
+        copy_paths.push(path);
+    }
     let has_gaps = files.iter().any(|(file, _)| *file == BackupFile::Gaps);
     let backup = Backup {
         timestamp: input.number().cast_signed(),
@@ -135,7 +159,10 @@ fuzz_target!(|input: &[u8]| {
     for fault in &checked.faults {
         check_message(fault);
         let how = listed.get(&fault.path);
-        assert!(how.is_some() || fault.path == list, "{fault}");
+        assert!(
+            how.is_some() || fault.path == list || copy_paths.contains(&fault.path),
+            "{fault}"
+        );
         match (&fault.reason, how) {
             (FaultReason::Missing, Some(Listed::Missing))
             | (FaultReason::Checksum, Some(Listed::Checksum)) => {}

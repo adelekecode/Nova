@@ -1,5 +1,6 @@
 //! A segment whose start or index is damaged opens from the copy of its index with exactly its points, or not at all.
-//! A copy that is damaged as well, or that belongs to another segment, is never taken for the right one.
+//! A copy that is damaged as well, or that belongs to another segment, is never taken for the right one. Without its
+//! segment, a store opens anyway and says that the segment is missing, whatever length the copy claims for it.
 
 #![no_main]
 
@@ -7,11 +8,11 @@ use std::fs;
 
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{
-    Input,
+    Input, claim_segment_len,
     layout::{self, PLAIN, VERSIONS},
     write_file,
 };
-use nova_storage::{Segment, StorageError};
+use nova_storage::{Segment, SegmentStore, StorageError};
 
 /// The header of a copy, before its checksum.
 const FIELDS: usize = 28;
@@ -29,7 +30,7 @@ fuzz_target!(|input: &[u8]| {
 
     // Damage only ever touches the start or what follows the blocks, so the blocks stay readable.
     let at = |input: &mut Input, len: usize| usize::try_from(input.number()).unwrap_or(0) % len;
-    let damage = input.byte() % 4;
+    let damage = input.byte() % 5;
     match damage {
         0 => {
             let position = at(&mut input, blocks.start);
@@ -48,11 +49,34 @@ fuzz_target!(|input: &[u8]| {
     let is_damaged = damage != 3;
 
     let kind = input.byte();
-    let (copy, is_pristine) = if kind == 255 {
+    let (mut copy, mut is_pristine) = if kind == 255 {
         (input.0.to_vec(), false)
     } else {
         copy(&mut input, kind, segment_len, &head, &tail)
     };
+    if kind != 255 && kind & 128 != 0 {
+        // Any length, believed: every checksum is right, also that of the segment's own header in the copy.
+        claim_segment_len(version, &mut copy, input.number());
+        is_pristine = false;
+    }
+    if damage == 4 {
+        let path = write_file("00000000000000000001.index", &copy);
+        let directory = path.parent().expect("a file has a directory");
+        fs::write(directory.join("MANIFEST"), layout::manifest(1, 0, &[1]))
+            .expect("write the manifest");
+        let store = SegmentStore::open(directory).expect("a store opens without a segment");
+        let [unusable] = store.unusable() else {
+            panic!("{:?}", store.unusable());
+        };
+        assert!(
+            matches!(&unusable.error, StorageError::MissingSegment(_)),
+            "{}",
+            unusable.error
+        );
+        // A copy as it was written still tells what the segment held.
+        assert!(!is_pristine || unusable.index.is_some());
+        return;
+    }
     let path = write_file("00000000000000000001.seg", &segment);
     fs::write(path.with_extension("index"), &copy).expect("write the copy");
 

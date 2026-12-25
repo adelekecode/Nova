@@ -205,3 +205,59 @@ pub fn comparable(records: &[WalRecord]) -> Vec<(&SeriesKey, i64, u64)> {
         })
         .collect()
 }
+
+/// The header of the copy of a segment's index, with its checksum.
+const COPY_HEADER: usize = 32;
+/// The header of a segment of version 2 and later, which ends with its own checksum.
+const SEGMENT_HEADER: usize = 88;
+
+/// Returns the copy of a segment's index as Nova writes it next to the segment: a header with the length of the segment
+/// and of the parts it keeps, its checksum, the start and the end of the segment, and their checksum.
+#[must_use]
+pub fn index_copy(segment_len: u64, head: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut copy = b"NVIX".to_vec();
+    copy.extend(1_u32.to_le_bytes());
+    copy.extend(segment_len.to_le_bytes());
+    copy.extend(
+        u32::try_from(head.len())
+            .expect("a short start")
+            .to_le_bytes(),
+    );
+    copy.extend((tail.len() as u64).to_le_bytes());
+    copy.extend(crc32fast::hash(&copy).to_le_bytes());
+    let parts = [head, tail].concat();
+    copy.extend(crc32fast::hash(&parts).to_le_bytes());
+    [&copy[..COPY_HEADER], &parts, &copy[COPY_HEADER..]].concat()
+}
+
+/// Makes a copy of a segment's index say that the segment has `len` bytes: in the copy's header, and in the header of
+/// the segment inside it if that is of version 2 or later. Then the checksums of both headers and of the parts are made
+/// right again, so that a reader believes the length.
+pub fn claim_segment_len(version: u32, copy: &mut [u8], len: u64) {
+    if copy.len() < COPY_HEADER + 4 {
+        return;
+    }
+    copy[8..16].copy_from_slice(&len.to_le_bytes());
+    if version != 1 && copy.len() >= COPY_HEADER + SEGMENT_HEADER + 4 {
+        copy[COPY_HEADER + 12..COPY_HEADER + 20].copy_from_slice(&len.to_le_bytes());
+    }
+    reseal_index_copy(version, copy);
+}
+
+/// Makes every checksum in a copy of a segment's index right again after changes: that of the copy's header, that of the
+/// segment's header inside it if that is of version 2 or later, and that of the parts.
+pub fn reseal_index_copy(version: u32, copy: &mut [u8]) {
+    if copy.len() < COPY_HEADER + 4 {
+        return;
+    }
+    let checksum = crc32fast::hash(&copy[..COPY_HEADER - 4]);
+    copy[COPY_HEADER - 4..COPY_HEADER].copy_from_slice(&checksum.to_le_bytes());
+    if version != 1 && copy.len() >= COPY_HEADER + SEGMENT_HEADER + 4 {
+        let header = COPY_HEADER..COPY_HEADER + SEGMENT_HEADER - 4;
+        let checksum = crc32fast::hash(&copy[header.clone()]);
+        copy[header.end..header.end + 4].copy_from_slice(&checksum.to_le_bytes());
+    }
+    let end = copy.len() - 4;
+    let checksum = crc32fast::hash(&copy[COPY_HEADER..end]);
+    copy[end..].copy_from_slice(&checksum.to_le_bytes());
+}
