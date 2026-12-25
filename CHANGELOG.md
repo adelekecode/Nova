@@ -11,7 +11,17 @@ Nova has not had a release yet.
 - **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
   stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
   closed to make room for another, and how often an answer found no room or was given up, for all clients and for
-  each user with a limit. The alert for too many connections follows the limit by itself now.
+  each user with a limit. The memory for requests over HTTP has the same, and `nova_http_body_bytes` now tells bodies
+  and points apart by `part`. The alert for too many connections follows the limit by itself now.
+- **Requests that have only partly arrived share a limit for their memory**, a forty-eighth of the memory and at most
+  42 MiB. Beyond it, connections with a request of more than 8 KiB wait for their turn, and `nova_request_buffer_bytes`
+  shows how much is in use.
+- **Two deletions run at once, and two changes of rules for retention and rollups.** Others wait for their turn, so many
+  of them no longer hold up queries, and deletions that wait for the disk don't hold up a shorter retention.
+- **Metrics show the limits next to what they limit**, as they are now: how many queries may run and what each may use,
+  which are less while memory is short, how much of the log is kept for replicas, also if Nova chose it, how many series
+  there may be, and how far behind a synchronization, a replica, and one that takes over may be. The alert for a replica
+  that is behind follows `max_failover_lag_ms` by itself now.
   [What each one tells](docs/OPERATIONS.md#clients-held-up-by-a-limit)
 - **`INFO` tells whether something is missing.** `segments_unusable`, `gaps`, `points_missing`, and `damaged_logs` have
   the same names as on `/status`, and are 0 while the database is whole. A program that is connected anyway no longer
@@ -430,6 +440,15 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
+  queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). Nova only takes the query
+  apart then, since that can need many times as much memory as the text. A mistake in it is still answered at once. A
+  request without `Content-Length` now gives back what it didn't need as soon as its body is there.
+- **Queries of all other clients count as memory while they wait for others.** What the client asked for, and the text of
+  it, share a third of `max_waiting_bytes`, less while memory is short. One that doesn't fit is refused at once with
+  `MEMORY_LIMIT` and can come again later. One alone always fits, and one that doesn't have to wait isn't counted.
+  `nova_waiting_query_bytes`, its limit, and `nova_waiting_queries_refused_total` show it.
+  [Memory](docs/OPERATIONS.md#queries-at-once)
 - **Notes about lost points end.** A database that was restored from a backup without some segments kept its notes about
   them for good, even after their points would have expired. Now a note ends then, or once `DELETE` covers all of its
   time, and the log says so. [When notes end](docs/rfcs/0020-backup-and-restore.md#when-notes-end)

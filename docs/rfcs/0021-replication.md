@@ -476,7 +476,9 @@ the clock of the primary is compared with itself, so a wrong clock on the replic
 | `nova_replication_position` | Both | The last change that is on the disk |
 | `nova_replicas` | Primary | Replicas that are connected |
 | `nova_replica_lag_changes`, `nova_replica_lag_seconds` | Both | The distance. On the primary, with the label `replica`, of which there are at most 8 |
+| `nova_max_replica_lag_seconds` | Both | The distance up to which a replica is ready, from `max_replica_lag_ms`. Missing if nothing is set |
 | `nova_replication_log_bytes` | Both | Logs that are only kept for replicas |
+| `nova_replication_log_limit_bytes` | Both | How much of them is kept at most, also if Nova chose it. A replica that needs older ones gets a full copy |
 | `nova_replication_copies_total` | Replica | Full copies. If it rises often, `replication_log_bytes` is too small |
 | `nova_failing{task="replication"}` | Replica | Not connected, or can't go on. `/status` says why |
 
