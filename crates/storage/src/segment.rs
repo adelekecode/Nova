@@ -23,7 +23,7 @@ use crate::{
     BlockFault, BlockStats, DamagedBlock, StorageError, damaged, files,
     format::{self, HEADER_BYTES},
     index::{self, BlockEntry, Checksums, MAX_BLOCK_POINTS, SeriesEntry},
-    index_copy::{self, Image},
+    index_copy::{self, CopyFault, Image},
     index_v2::{self, Header},
     repair::is_unreadable,
 };
@@ -216,6 +216,25 @@ impl Segment {
     #[must_use]
     pub fn has_index_copy(&self) -> bool {
         index_copy::copy_path(self.path()).exists()
+    }
+
+    /// Compares the copy of the index with the file, and returns what is wrong with the copy, if anything is. If the
+    /// index in the file is damaged, the copy is all there is, and nothing can be said about it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, or if it isn't clear whether the copy can.
+    pub fn index_copy_fault(&self) -> Result<Option<CopyFault>, StorageError> {
+        if self.uses_copy {
+            return Ok(None);
+        }
+        let path = self.path();
+        let file = open_file(path)?;
+        let (start, blocks_end) = self.index_parts;
+        index_copy::find_fault(path, (self.file_bytes(), start, blocks_end), |bytes, at| {
+            let read = Positioned::read_at(&file, bytes, at);
+            read.map_err(|error| StorageError::io(path, error))
+        })
     }
 
     /// Writes the copy of the index again from the file, after reading it back as a check. The copy can be missing

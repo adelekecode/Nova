@@ -104,7 +104,8 @@ Nova has not had a release yet.
 - **A segment whose start or index is damaged can still be read.** Each segment has a copy of its index in a small file
   next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
   damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
-  says when a segment's copy was read, and `--apply` writes the segment again with an intact index.
+  says when a segment's copy was read, and `--apply` writes the segment again with an intact index. After each start,
+  Nova looks in the background whether each copy is still right, and writes a damaged one again from its segment.
 - **PromQL says where the values of a rollup are.** A query with the name of a rollup, such as `cpu:1m`, finds nothing,
   because only `QUERY` reads rollups so. The answer now has a warning with the names that exist, such as `cpu:1m:max`.
 - **The server starts even if a segment is missing or can't be read.** Reads that may need its points go on without

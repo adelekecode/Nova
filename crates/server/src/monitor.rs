@@ -1098,6 +1098,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         metrics.damaged_logs_removed.get(),
     );
     text.counter(
+        "nova_index_copies_repaired",
+        "Copies of the indexes of segments that were damaged, or of other segments, and were written again from the segments.",
+        metrics.index_copies_repaired.get(),
+    );
+    text.counter(
         "nova_memory_wait_seconds",
         "Time that writes waited for points to move from memory to disk.",
         metrics.memory_wait.total().as_secs_f64(),

@@ -732,8 +732,10 @@ but the original is kept in any case.
 **Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
 `<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,
 Nova reads the index from the copy and goes on. The log says so. Only blocks that are damaged themselves are lost then.
-The copy is removed together with its segment. Segments written by earlier versions get theirs in the background after
-the start.
+The copy is removed together with its segment. After each start, Nova compares every copy with its segment in the
+background. One that is missing, as with segments of earlier versions, damaged, or of another segment is written again;
+the log names the damaged ones, and `nova_index_copies_repaired_total` counts them. If the index in the segment itself is
+damaged, nothing touches the copy.
 
 **A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
 place, and the log names it. Reads that may need its points go on without them: if the copy of its index can still be

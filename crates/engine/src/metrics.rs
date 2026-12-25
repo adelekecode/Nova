@@ -30,6 +30,8 @@ pub struct EngineMetrics {
     pub log_bytes_cut: Counter,
     /// Damaged logs whose kept files were deleted, the oldest first, because the disk was full.
     pub damaged_logs_removed: Counter,
+    /// Copies of the indexes of segments that were damaged, or of other segments, and were written again.
+    pub index_copies_repaired: Counter,
     /// Time that writes waited for points to move from memory to disk.
     pub memory_wait: Stopwatch,
     /// Time that each segment in memory waited until writing it to disk started. If that failed, the time

@@ -70,6 +70,7 @@ pub use gaps::{
     store_gaps,
 };
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
+pub use index_copy::CopyFault;
 pub use lost::{FoundUnusable, find_unusable_segments, keep_lost_files, remove_lost_segments};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};

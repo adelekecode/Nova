@@ -17,14 +17,17 @@
 //!
 //! A copy is published before its segment, and removed after it. So a crash can leave one without a segment,
 //! which the next start removes, but a live segment can only miss its copy if it was written by an older version
-//! or the copy was lost. Then it is written again from the segment.
+//! or the copy was lost. Then it is written again from the segment, and so is one that isn't exactly what the segment
+//! says, which the engine looks for after a start.
 
 use std::{
-    fs, io,
+    fmt,
+    fs::{self, File},
+    io::{self, BufReader, ErrorKind, Read},
     path::{Path, PathBuf},
 };
 
-use crate::{StorageError, files::UnpublishedFile};
+use crate::{StorageError, files::UnpublishedFile, repair::is_unreadable};
 
 const MAGIC: [u8; 4] = *b"NVIX";
 pub(crate) const VERSION: u32 = 1;
@@ -99,16 +102,7 @@ pub const fn copy_bytes(head: u64, tail: u64) -> u64 {
 /// Returns an error if the file can't be written.
 pub fn write(segment: &Path, image: &Image) -> Result<(), StorageError> {
     let path = copy_path(segment);
-    let head_len = u32::try_from(image.head.len())
-        .map_err(|_| StorageError::InvalidInput("the start of a segment is too long"))?;
-    let mut header = [0; HEADER_BYTES];
-    header[..4].copy_from_slice(&MAGIC);
-    header[4..8].copy_from_slice(&VERSION.to_le_bytes());
-    header[8..16].copy_from_slice(&image.len.to_le_bytes());
-    header[16..20].copy_from_slice(&head_len.to_le_bytes());
-    header[20..28].copy_from_slice(&(image.tail.len() as u64).to_le_bytes());
-    let checksum = crc32fast::hash(&header[..28]);
-    header[28..].copy_from_slice(&checksum.to_le_bytes());
+    let header = header(image.len, image.head.len() as u64, image.tail.len() as u64)?;
     let mut contents = crc32fast::Hasher::new();
     contents.update(&image.head);
     contents.update(&image.tail);
@@ -119,6 +113,105 @@ pub fn write(segment: &Path, image: &Image) -> Result<(), StorageError> {
     file.write(&image.tail)?;
     file.write(&contents.finalize().to_le_bytes())?;
     file.publish()
+}
+
+/// Returns the header of a copy, from the lengths of the segment and of the parts that the copy keeps.
+fn header(len: u64, head: u64, tail: u64) -> Result<[u8; HEADER_BYTES], StorageError> {
+    let head = u32::try_from(head)
+        .map_err(|_| StorageError::InvalidInput("the start of a segment is too long"))?;
+    let mut header = [0; HEADER_BYTES];
+    header[..4].copy_from_slice(&MAGIC);
+    header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&len.to_le_bytes());
+    header[16..20].copy_from_slice(&head.to_le_bytes());
+    header[20..28].copy_from_slice(&tail.to_le_bytes());
+    let checksum = crc32fast::hash(&header[..28]);
+    header[28..].copy_from_slice(&checksum.to_le_bytes());
+    Ok(header)
+}
+
+/// Why the copy of a segment's index would be of no use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyFault {
+    /// An older version wrote none, or it was lost.
+    Missing,
+    /// It isn't exactly what the segment says: it is damaged, or of another segment.
+    Different,
+}
+
+impl fmt::Display for CopyFault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Missing => "it is missing",
+            Self::Different => "it is damaged, or of another segment",
+        })
+    }
+}
+
+/// How much of a copy is compared at once.
+const PART_BYTES: usize = 64 * 1024;
+
+/// Compares the copy of a segment's index with the segment, which has `len` bytes. Its start up to `head` and what
+/// follows from `tail` on are what the copy has to hold. `read` reads the segment. Takes little memory, however long
+/// the index is.
+///
+/// A copy that a later version wrote is left alone, since this build can't tell what it holds.
+///
+/// # Errors
+///
+/// Returns an error if the segment can't be read, or if it isn't clear whether the copy can.
+pub fn find_fault(
+    segment: &Path,
+    (len, head, tail): (u64, u64, u64),
+    mut read: impl FnMut(&mut [u8], u64) -> Result<(), StorageError>,
+) -> Result<Option<CopyFault>, StorageError> {
+    let path = copy_path(segment);
+    // Errors such as too many open files say nothing about the copy.
+    let fault_of = |error: io::Error| match error.kind() {
+        ErrorKind::NotFound => Ok(Some(CopyFault::Missing)),
+        ErrorKind::UnexpectedEof => Ok(Some(CopyFault::Different)),
+        _ if is_unreadable(&error) => Ok(Some(CopyFault::Different)),
+        _ => Err(StorageError::io(&path, error)),
+    };
+    let copy = match crate::watch::on_disk(|| File::open(&path)) {
+        Ok(copy) => copy,
+        Err(error) => return fault_of(error),
+    };
+    let mut copy = BufReader::with_capacity(PART_BYTES, copy);
+    let mut found = [0; HEADER_BYTES];
+    if let Err(error) = copy.read_exact(&mut found) {
+        return fault_of(error);
+    }
+    if found != header(len, head, len - tail)? {
+        let is_later = found[..4] == MAGIC
+            && found[28..] == crc32fast::hash(&found[..28]).to_le_bytes()
+            && found[4..8] != VERSION.to_le_bytes();
+        return Ok((!is_later).then_some(CopyFault::Different));
+    }
+    let mut contents = crc32fast::Hasher::new();
+    let (mut expected, mut found) = (vec![0; PART_BYTES], vec![0; PART_BYTES]);
+    for (start, end) in [(0, head), (tail, len)] {
+        let mut at = start;
+        while at < end {
+            let bytes = usize::try_from(end - at).map_or(PART_BYTES, |left| left.min(PART_BYTES));
+            read(&mut expected[..bytes], at)?;
+            if let Err(error) = copy.read_exact(&mut found[..bytes]) {
+                return fault_of(error);
+            }
+            if expected[..bytes] != found[..bytes] {
+                return Ok(Some(CopyFault::Different));
+            }
+            contents.update(&found[..bytes]);
+            at += bytes as u64;
+        }
+    }
+    // The checksum, and nothing after it.
+    let mut rest = Vec::new();
+    if let Err(error) = copy.take(5).read_to_end(&mut rest) {
+        return fault_of(error);
+    }
+    let is_exact = rest == contents.finalize().to_le_bytes();
+    Ok((!is_exact).then_some(CopyFault::Different))
 }
 
 /// Reads the copy of a segment's index.

@@ -85,6 +85,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_damaged_log_file_bytes` | gauge | Size of the files that are kept for them |
 | `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
 | `nova_copies_healed_total` | counter | Copies of small files, such as the manifest, that were missing, damaged, or older at the start, and were written again from the other copy |
+| `nova_index_copies_repaired_total` | counter | Copies of the indexes of segments that were damaged, or of other segments, and were written again from the segments |
 | `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |
 | `nova_checkpoint_wait_seconds` | histogram | Time that a segment in memory waited until writing it to disk started |
 | `nova_checkpoint_duration_seconds` | histogram | Time to write a segment from memory to disk |

@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path, sync::Arc};
 
-use nova_storage::{BlockFault, OpenFiles, Segment, SegmentStore, StorageError};
+use nova_storage::{BlockFault, CopyFault, OpenFiles, Segment, SegmentStore, StorageError};
 use tempfile::tempdir;
 
 use crate::layout::{
@@ -215,4 +215,85 @@ fn stores_write_copies_and_remove_them_with_their_segments() {
     assert!(copies[1].exists());
     let next = write_segment(&mut store, &series);
     assert!(next.path().ends_with("00000000000000000010.seg"));
+}
+
+/// Whatever is wrong with a copy is found, and it is written again as it was. The segment itself stays as it is.
+#[test]
+fn a_copy_that_differs_from_its_segment_is_found_and_written_again() {
+    for version in VERSIONS {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        let intact = with_copy(&path, version);
+        let segment = Segment::open(&path).unwrap();
+        assert_eq!(segment.index_copy_fault().unwrap(), None);
+        let copy = fs::read(copy_of(&path)).unwrap();
+
+        let mut wrong = Vec::new();
+        for position in 0..copy.len() {
+            let mut damaged = copy.clone();
+            damaged[position] ^= 0x01;
+            wrong.push(damaged);
+            wrong.push(copy[..position].to_vec());
+        }
+        wrong.push([&copy[..], &[0]].concat());
+        // The copy of another segment is whole, but says other things.
+        let other = directory.path().join("00000000000000000002.seg");
+        fs::write(&other, layout::segment(version, &sample()[..1], &SMALLEST)).unwrap();
+        Segment::open(&other).unwrap().write_index_copy().unwrap();
+        wrong.push(fs::read(copy_of(&other)).unwrap());
+        for bytes in wrong {
+            fs::write(copy_of(&path), &bytes).unwrap();
+            let fault = segment.index_copy_fault().unwrap();
+            assert_eq!(fault, Some(CopyFault::Different), "{version}");
+        }
+        segment.write_index_copy().unwrap();
+        assert_eq!(segment.index_copy_fault().unwrap(), None);
+        assert_eq!(fs::read(copy_of(&path)).unwrap(), copy);
+        fs::remove_file(copy_of(&path)).unwrap();
+        let fault = segment.index_copy_fault().unwrap();
+        assert_eq!(fault, Some(CopyFault::Missing));
+        assert_eq!(fs::read(&path).unwrap(), intact);
+    }
+}
+
+/// If the start or the index of the segment is damaged, before it was opened or since, its copy is all there is.
+#[test]
+fn the_copy_of_a_damaged_index_is_never_touched() {
+    for version in VERSIONS {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        let intact = with_copy(&path, version);
+        let copy = fs::read(copy_of(&path)).unwrap();
+        let opened_before = Segment::open(&path).unwrap();
+        let header_bytes = if version == 1 { 12 } else { 88 };
+        for position in (0..header_bytes).chain(index_range(&intact).start..intact.len()) {
+            let mut bytes = intact.clone();
+            bytes[position] ^= 0x01;
+            fs::write(&path, &bytes).unwrap();
+            let segment = Segment::open(&path).unwrap();
+            assert_eq!(segment.index_copy_fault().unwrap(), None);
+            assert!(segment.write_index_copy().is_err());
+            // This one differs from the copy, but it can't be written from what is there now.
+            let fault = opened_before.index_copy_fault().unwrap();
+            assert_eq!(fault, Some(CopyFault::Different));
+            let error = opened_before.write_index_copy().unwrap_err();
+            assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
+            assert_eq!(fs::read(copy_of(&path)).unwrap(), copy);
+        }
+    }
+}
+
+/// This build can't tell what a copy in a newer format holds.
+#[test]
+fn the_copy_of_a_later_version_is_left_alone() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("00000000000000000001.seg");
+    with_copy(&path, 2);
+    let mut copy = fs::read(copy_of(&path)).unwrap();
+    copy[4..8].copy_from_slice(&9_u32.to_le_bytes());
+    let checksum = crc32fast::hash(&copy[..28]);
+    copy[28..32].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(copy_of(&path), &copy).unwrap();
+    let segment = Segment::open(&path).unwrap();
+    assert_eq!(segment.index_copy_fault().unwrap(), None);
 }
