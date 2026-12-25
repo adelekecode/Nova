@@ -50,6 +50,15 @@ voters = ["127.0.0.1:7422", "127.0.0.1:7432", "127.0.0.1:7442"]
   server keeps the role that it has, which changes with every takeover. `/status` shows `replica_of_setting` then, which
   says what the server does instead. On a primary that took over, that is normal and nothing has to be done. Only a
   replica that follows another server is told how `REPLICA OF` would make it follow the named one.
+- If a primary should be a replica after all, for example because `replica_of` was added to a server that already had
+  data: when the named server follows this one, [hand over](#hand-over-on-purpose) with `REPLICA PROMOTE` sent to the
+  named server, and nothing is lost. Otherwise send this one `REPLICA OF <address>`; with automatic failover on, the
+  answer is `FAILOVER_ON` instead. What only this server has isn't dropped silently: it writes those changes to a file
+  in the directory `replaced` of its data directory, says how many and over which time in its answer and in the log,
+  and gets a copy of the other server's data, which goes in place at its next restart. `nova-server changes <file>`
+  shows them, so you can send again what still matters. If its logs don't have all of them anymore, the answer is
+  `CHANGES_LOST` and nothing changes. [Following another primary](../COMMANDS.md#following-another-primary) has the
+  details.
 - `replica_name` is how a primary lists its replica. Both servers have one, since both can be either.
 - The witness has no data, but needs a data directory of its own, for its votes.
 

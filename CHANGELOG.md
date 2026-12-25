@@ -35,9 +35,9 @@ Nova has not had a release yet.
   needs the HTTP address for that. [What they mean](docs/COMMANDS.md#what-is-missing-in-info)
 - **`/status` says when `replica_of` names another server than the stored role.** After a takeover or `REPLICA
   PROMOTE`, the settings of the new primary still name the old one, which is right: `replica_of` counts only for an empty
-  data directory. `replica_of_setting` says what the server does instead. On a primary, nothing has to be done; a replica
-  that follows another server is told how `REPLICA OF` would make it follow the named one. It is information, not a
-  problem.
+  data directory. `replica_of_setting` says what the server does instead. On a primary, nothing has to be done after a
+  takeover, and the guide to pairs says what to do if it should be a replica; a replica that follows another server is
+  told how `REPLICA OF` would make it follow the named one. It is information, not a problem.
 - **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
   whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
   rules into another series. They are counted from the times alone, without reading points.

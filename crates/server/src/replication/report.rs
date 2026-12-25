@@ -294,7 +294,8 @@ impl Hub {
         match role {
             Role::Primary => Some(format!(
                 "replica_of names {named}, but this server is a primary, as REPLICATION says. That is normal after a \
-                 takeover: replica_of counts only for an empty data directory, so nothing has to be done"
+                 takeover, and nothing has to be done then: replica_of counts only for an empty data directory. If \
+                 this server should be a replica, see docs/guides/pairs.md"
             )),
             Role::Replica => {
                 let following = self.primary_address();
