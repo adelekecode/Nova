@@ -2498,7 +2498,8 @@ mod tests {
         assert!(answers[5].starts_with("ERR UNKNOWN_RULE "));
         assert_eq!(answers[6], "RETENTION forever 0");
         assert_eq!(answers[7], "OK");
-        assert_eq!(answers[8], format!("EXPLAIN series=1 points=1 {rest}"));
+        // The deletion before moves the points to a segment, which may be done by now.
+        assert!(answers[8].starts_with("EXPLAIN series=1 points=1 segments="));
         let entries = nova_protocol::parse_audit(answers[9]).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].command, "DELETE cpu 2 9");
