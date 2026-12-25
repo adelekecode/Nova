@@ -1326,6 +1326,62 @@ fn a_start_keeps_a_newer_log_without_marks_after_a_log_without_an_end() {
     assert_eq!(timestamps(&engine), [0, 1]);
 }
 
+/// With `fast`, writes don't wait for the log before. When the thread that synchronizes fails at it, the log that takes
+/// writes becomes suspect, and writes are refused from then on until the points of the log before are in a segment: a
+/// start could drop what they add, since the log before may be torn. Nothing confirmed is lost.
+#[test]
+fn fast_writes_are_refused_after_a_failed_synchronization_of_the_log_before() {
+    let directory = tempdir().unwrap();
+    let is_held = Arc::new(AtomicBool::new(true));
+    let held = Arc::clone(&is_held);
+    let fail = hook(move |stage| match stage {
+        Stage::PreviousLogSync | Stage::SegmentBegins if held.load(SeqCst) => {
+            Err(Error::other("injected failure"))
+        }
+        _ => Ok(()),
+    });
+    // No write makes room or starts a log. The thread that synchronizes runs every 10 ms.
+    let options = options(Durability::Fast, 1_000_000, Duration::from_millis(20));
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    engine.flush().unwrap();
+    engine
+        .shared
+        .try_replace_log(&mut engine.shared.lock_log())
+        .unwrap();
+    let mut confirmed = vec![0];
+    let mut timestamp = 1;
+    wait_until("a write was refused", || {
+        let result = write(&engine, timestamp);
+        if result.is_ok() {
+            confirmed.push(timestamp);
+        }
+        timestamp += 1;
+        result.is_err()
+    });
+    assert!(engine.shared.has_failed_previous());
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(5));
+        assert_eq!(write(&engine, timestamp).unwrap_err().code(), "IO");
+    }
+
+    is_held.store(false, SeqCst);
+    engine.shared.signals.request();
+    wait_until("the points of the log before were not stored", || {
+        engine.shared.lock_previous().is_none()
+    });
+    wait_until("writes were not taken again", || {
+        write(&engine, timestamp).is_ok()
+    });
+    confirmed.push(timestamp);
+    engine.flush().unwrap();
+    let copy = copy_at_one_moment(directory.path());
+    drop(engine);
+
+    let engine = Engine::open_with_limits(copy.path(), limits(100)).unwrap();
+    assert_eq!(timestamps(&engine), confirmed);
+}
+
 /// A synchronization of the log before can fail once and then report success, while the system dropped some of its
 /// pages. Nothing is confirmed on top of it then: its points go to a segment first, and only then are writes confirmed
 /// again. A loss of power afterwards keeps every confirmed write.

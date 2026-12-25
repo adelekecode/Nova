@@ -206,6 +206,16 @@ fn encode_record(
 pub fn encode_mark(mark: Mark) -> Vec<u8> {
     let mut payload = Vec::with_capacity(PREVIOUS_MARK_BYTES);
     payload.extend_from_slice(&MARK_MARKER);
+    // The mark at the start of a log names the one it follows, a later one the log before once it is durable, and the
+    // mark that ends a log names none.
+    debug_assert!(
+        mark.previous.is_none() || mark.follows.is_none(),
+        "a mark names one log"
+    );
+    debug_assert!(
+        !mark.is_last || (mark.previous.is_none() && mark.follows.is_none()),
+        "the mark that ends a log names none"
+    );
     let named = mark.previous.or(mark.follows);
     payload.push(match (mark.is_last, mark.previous, mark.follows) {
         (true, ..) => LOG_IS_COMPLETE,

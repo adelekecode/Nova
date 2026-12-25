@@ -367,10 +367,10 @@ impl Shared {
 
     /// Does the same as [`Shared::sync_log`], but relies on the system's word after a failure.
     pub fn sync_contents(&self, log: &mut ActiveLog) -> Result<(), WalError> {
-        let started = Instant::now();
         if let Err(error) = self.finish_previous(log) {
             let result = Err(error);
-            self.finish_sync(log, started, &result);
+            // Only the time of a success counts.
+            self.finish_sync(log, Instant::now(), &result);
             return result;
         }
         // A mark for the log before is no write, but the writes after it count only once it is durable.
@@ -434,8 +434,7 @@ impl Shared {
             return Ok(None);
         };
         if previous.syncer.has_failed() {
-            previous.failed = true;
-            previous.failed_full |= previous.syncer.has_failed_for_space();
+            previous.note_failure(previous.syncer.has_failed_for_space());
         }
         if previous.failed {
             return Err(previous_failed(previous.failed_full));
@@ -462,8 +461,7 @@ impl Shared {
                 .as_mut()
                 .filter(|previous| previous.number == number)
         {
-            previous.failed = true;
-            previous.failed_full |= error.code() == "DISK_FULL";
+            previous.note_failure(error.code() == "DISK_FULL");
         }
         result
     }

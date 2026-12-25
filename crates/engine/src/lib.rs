@@ -243,11 +243,17 @@ struct PendingLog {
     /// Whether a synchronization of it failed. A later success proves nothing, so it never gets the mark: its points
     /// go to a segment instead, and it is let go once the manifest no longer needs it.
     failed: bool,
-    /// Whether that was for lack of space, so that writes are refused as on a full disk until then.
+    /// Whether every such failure was for lack of space, so that writes are refused as on a full disk until then.
     failed_full: bool,
 }
 
 impl PendingLog {
+    /// Notes a failed synchronization. A client hears of a full disk only if freeing space is all that is needed.
+    fn note_failure(&mut self, is_full: bool) {
+        self.failed_full = (!self.failed || self.failed_full) && is_full;
+        self.failed = true;
+    }
+
     /// Returns what readers of replication need of a log before.
     fn of(previous: Option<&Self>) -> Option<(u64, nova_storage::LogSync)> {
         previous.map(|previous| (previous.number, previous.syncer.clone()))
@@ -255,14 +261,22 @@ impl PendingLog {
 
     /// Returns the log before the one that takes writes, if a start found it whole but without the mark that says so
     /// in the newer one. The start makes it durable, and adds the mark, before it confirms anything.
+    ///
+    /// The start can also open a later log, after a log whose start is damaged, after a deletion that needs a newer
+    /// log, or when a later log is empty. The process may have ended before the whole log was on the disk, so it is
+    /// made durable now, and needs no mark.
     fn unmarked(
         directory: &Path,
         unmarked: Option<nova_storage::Previous>,
         active: u64,
     ) -> Result<Option<Self>, EngineError> {
-        let Some(previous) = unmarked.filter(|previous| previous.number + 1 == active) else {
+        let Some(previous) = unmarked else {
             return Ok(None);
         };
+        if previous.number + 1 != active {
+            Wal::make_durable(logs::path(directory, previous.number))?;
+            return Ok(None);
+        }
         Ok(Some(Self {
             number: previous.number,
             syncer: Wal::open(logs::path(directory, previous.number))?.syncer(),

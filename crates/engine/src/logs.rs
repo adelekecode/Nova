@@ -236,15 +236,27 @@ pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Settled, Engine
             })
         }
         recovery::Decision::Keep { .. } => Ok(Settled::default()),
-        recovery::Decision::Intact | recovery::Decision::Cut { .. } => {
+        decision @ (recovery::Decision::Intact | recovery::Decision::Cut { .. }) => {
+            // Where the log before ends. Without its end mark, it ends with its last intact write.
+            let torn_at = match decision {
+                recovery::Decision::Cut { at } => at,
+                _ => report.len,
+            };
+            let before_bytes = fs::metadata(&before_path).map_or(0, |metadata| metadata.len());
             for &number in numbers.iter().filter(|&&number| number > before) {
+                let removed = path(directory, number);
+                let bytes = fs::metadata(&removed).map_or(0, |metadata| metadata.len());
                 warn!(
-                    log = %path(directory, number).display(),
+                    log = %removed.display(),
+                    bytes,
                     before = %before_path.display(),
-                    "removing a log whose writes came after a part of the log before that the power loss took; none \
-                     of them was confirmed as durable"
+                    before_torn_at = torn_at,
+                    before_bytes,
+                    "removing a log that took writes before the log before was durable through its end: the power loss \
+                     took the end of the log before, so none of the removed writes was confirmed with `always` or \
+                     `group`, and with `fast` they are within what may be lost"
                 );
-                fs::remove_file(path(directory, number)).map_err(WalError::from)?;
+                fs::remove_file(&removed).map_err(WalError::from)?;
             }
             sync::directory(directory).map_err(WalError::from)?;
             Ok(Settled {

@@ -72,8 +72,9 @@ struct Synced {
     len: AtomicU64,
     /// Whether a write or a sync failed. Then it's unclear what is durable, so no marks follow anymore.
     has_failed: AtomicBool,
-    /// Whether such a failure was for lack of space.
+    /// Whether such a failure was for lack of space, and whether one was for another reason.
     has_failed_for_space: AtomicBool,
+    has_failed_otherwise: AtomicBool,
 }
 
 impl Synced {
@@ -85,13 +86,24 @@ impl Synced {
             }
             Err(error) => {
                 // Before the failure itself, so that whoever sees it also sees why.
-                if error.is_for_space() {
-                    self.has_failed_for_space.store(true, Ordering::Relaxed);
-                }
+                let reason = if error.is_for_space() {
+                    &self.has_failed_for_space
+                } else {
+                    &self.has_failed_otherwise
+                };
+                reason.store(true, Ordering::Relaxed);
                 self.has_failed.store(true, Ordering::Release);
             }
         }
         result
+    }
+}
+
+impl Synced {
+    /// Whether a write or a sync failed, and every time for lack of space.
+    fn has_failed_only_for_space(&self) -> bool {
+        self.has_failed_for_space.load(Ordering::Relaxed)
+            && !self.has_failed_otherwise.load(Ordering::Relaxed)
     }
 }
 
@@ -194,10 +206,10 @@ impl LogSync {
         self.synced.has_failed.load(Ordering::Acquire)
     }
 
-    /// Returns whether such a failure was for lack of space.
+    /// Returns whether every such failure was for lack of space.
     #[must_use]
     pub fn has_failed_for_space(&self) -> bool {
-        self.synced.has_failed_for_space.load(Ordering::Relaxed)
+        self.synced.has_failed_only_for_space()
     }
 }
 
@@ -481,6 +493,7 @@ impl Wal {
                 len: AtomicU64::new(synced),
                 has_failed: AtomicBool::new(false),
                 has_failed_for_space: AtomicBool::new(false),
+                has_failed_otherwise: AtomicBool::new(false),
             }),
             marked: synced,
             is_kept: false,
@@ -959,7 +972,10 @@ impl Wal {
     fn encode_mark(&self, mark: Mark) -> Vec<u8> {
         let payload = payload::encode_mark(mark);
         let checksum = crc32fast::hash(&payload);
-        #[expect(clippy::cast_possible_truncation, reason = "a mark has 19 bytes")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a mark has at most 39 bytes"
+        )]
         let header = self.format.header(payload.len() as u32, checksum);
         [&header[..], &payload].concat()
     }
@@ -1444,6 +1460,23 @@ mod tests {
 
         log.append(&frame(400), true).unwrap();
         assert_eq!(replayed_timestamps(&path), vec![100, 400]);
+    }
+
+    #[test]
+    fn a_log_tells_whether_it_failed_only_for_lack_of_space() {
+        let failure = |kind: io::ErrorKind| Err::<(), _>(io::Error::from(kind));
+        let synced = super::Synced::default();
+        assert!(!synced.has_failed_only_for_space());
+        synced
+            .update(failure(io::ErrorKind::StorageFull), 0)
+            .unwrap_err();
+        assert!(synced.has_failed_only_for_space());
+        synced.update(Ok::<(), io::Error>(()), 10).unwrap();
+        assert!(synced.has_failed_only_for_space());
+        // Freeing space wouldn't be enough anymore.
+        synced.update(failure(io::ErrorKind::Other), 0).unwrap_err();
+        assert!(!synced.has_failed_only_for_space());
+        assert!(synced.has_failed.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

@@ -100,12 +100,6 @@ fn the_bytes_of_a_mark_are_fixed() {
         ]
     );
     assert_eq!(decode_mark(&payload).unwrap(), after);
-    // The end of a log never names the one before.
-    let ending = Mark {
-        is_last: true,
-        ..after
-    };
-    assert_eq!(encode_mark(ending), encode_mark(last));
     // The same log named in the start of a new one, before it is durable.
     let follows = Mark {
         previous: None,
