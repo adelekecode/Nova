@@ -17,6 +17,7 @@ use crate::{
     rollup::{RollupRead, read_rollup},
     runs::Segment,
     summarize::{summarize, whole_periods},
+    within::Within,
 };
 
 /// Bytes a result point of an aggregation takes while it is computed and returned.
@@ -149,6 +150,33 @@ impl<'a> Execution<'a> {
         run(query, source, self.limits, self.budget)
     }
 
+    /// Runs a query over some ranges of a source whose answer this one needs first, such as for values that are calculated
+    /// for it. The ranges are in order and don't overlap, and the range of the query goes from the start of the first to
+    /// the end of the last one. Each chunk is read once, however many ranges there are.
+    ///
+    /// Both queries share the limits. Memory for the answer stays counted, but its points aren't returned. Returns the
+    /// answer with what it lacks, which the answer of this query doesn't say.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`execute`].
+    pub fn run_first<S: Source>(
+        &mut self,
+        query: &Query,
+        ranges: &[TimeRange],
+        source: &S,
+    ) -> Result<(Vec<SeriesResult>, Vec<Incomplete>), QueryError> {
+        let returned = self.budget.explain.points_returned;
+        let said = self.budget.incomplete.len();
+        let bytes = ranges_bytes(ranges);
+        self.budget.hold_memory(bytes)?;
+        let within = Within::new(source, ranges);
+        let series = answer(query, &within, self.limits, &mut self.budget)?;
+        self.budget.release_memory(bytes);
+        self.budget.explain.points_returned = returned;
+        Ok((series, self.budget.incomplete.split_off(said)))
+    }
+
     /// Runs a query by the name of a rollup. Its selection lists the series of the points and of the values that it
     /// needs, and its operation is one that [`RollupRead::needs`] accepted. At most `max_series` series of the source
     /// may have either.
@@ -209,20 +237,33 @@ fn run<S: Source>(
     limits: &Limits,
     mut budget: Budget,
 ) -> Result<QueryResult, QueryError> {
-    let found = find(query, source, limits, &mut budget)?;
-    let series = match query.operation() {
-        Operation::Points | Operation::First(_) | Operation::Last(_) => {
-            select(query, source, &found, &mut budget)?
-        }
-        Operation::Aggregate(aggregation) => {
-            aggregate(query, aggregation, source, &found, &mut budget)?
-        }
-    };
+    let series = answer(query, source, limits, &mut budget)?;
     Ok(QueryResult {
         series,
         explain: budget.explain,
         incomplete: budget.incomplete,
     })
+}
+
+fn answer<S: Source>(
+    query: &Query,
+    source: &S,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<Vec<SeriesResult>, QueryError> {
+    let found = find(query, source, limits, budget)?;
+    match query.operation() {
+        Operation::Points | Operation::First(_) | Operation::Last(_) => {
+            select(query, source, &found, budget)
+        }
+        Operation::Aggregate(aggregation) => aggregate(query, aggregation, source, &found, budget),
+    }
+}
+
+/// Returns what it takes to read only some ranges: a list of them, one of what is between them, and what each chunk
+/// leaves out, while they are put in order.
+pub const fn ranges_bytes(ranges: &[TimeRange]) -> u64 {
+    4 * size_of_val(ranges) as u64
 }
 
 /// Finds the series to read, in ascending order of their keys.

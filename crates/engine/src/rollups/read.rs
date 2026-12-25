@@ -1,9 +1,9 @@
 //! Queries by the name of a rollup, such as `QUERY cpu:1m … AVG EVERY 3600000`.
 //!
-//! The periods that the rollup has are read from its values, and the later ones are calculated from the points, so
-//! that nothing is missing or late. All of it is read from one view.
+//! The periods that the rollup has are read from its values. The later ones are calculated from the points, and so are
+//! those that got points since, so that nothing is missing or late. All of it is read from one view.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use nova_index::Patterns;
 use nova_query::{
@@ -12,7 +12,7 @@ use nova_query::{
 };
 use nova_types::{Selector, SeriesKey};
 
-use super::{RollupFunctions, RollupRule, SERIES_PER_LOCK};
+use super::{RollupFunctions, RollupRule, SERIES_PER_LOCK, late::Late};
 use crate::{
     Engine,
     retention::Rules,
@@ -37,6 +37,26 @@ impl Engine {
         limits: &Limits,
         cancellation: &Cancellation,
     ) -> Result<QueryResult, QueryError> {
+        // An attempt counts towards the limits from its start, so that a query isn't refused for another one. There is
+        // hardly ever a second one, since values have to become visible during the first.
+        loop {
+            if let Some(result) =
+                self.try_query_rollup(rule, selector, query, limits, cancellation)?
+            {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// Returns `None` if points were removed in the meantime that this would have needed.
+    fn try_query_rollup(
+        &self,
+        rule: &RollupRule,
+        selector: &Selector,
+        query: &Query,
+        limits: &Limits,
+        cancellation: &Cancellation,
+    ) -> Result<Option<QueryResult>, QueryError> {
         let width = rule.rollup.width_ms;
         let kept = KEPT
             .iter()
@@ -49,7 +69,7 @@ impl Engine {
         let values =
             values.filter_map(|(function, kept)| Some((*function, rule.output(*kept)?.clone())));
         let last_visible = rule.times.last_visible();
-        let read = RollupRead {
+        let mut read = RollupRead {
             name: selector.metric.clone(),
             width,
             // Nothing can be seen before a new rollup has caught up.
@@ -58,6 +78,7 @@ impl Engine {
             } else {
                 last_visible.saturating_add(1)
             },
+            late: BTreeMap::new(),
             points: rule.rollup.selector.metric.clone(),
             values: values.collect(),
         };
@@ -84,7 +105,15 @@ impl Engine {
                 )?;
             }
         }
-        if let Some(range) = calculated {
+        let late = stored.filter(|_| self.shared.may_have_late(rule, read.boundary));
+        let points = match (late, calculated) {
+            (Some(late), calculated) => {
+                let end = calculated.map_or_else(|| rule.period_end(late.end()), TimeRange::end);
+                Some(TimeRange::new(late.start(), end)?)
+            }
+            (None, calculated) => calculated,
+        };
+        if let Some(range) = points {
             let mut matchers = rule.rollup.selector.matchers.clone();
             matchers.extend(selector.matchers.iter().cloned());
             let points = Selector {
@@ -95,11 +124,32 @@ impl Engine {
         }
         let is_points = |key: &SeriesKey| key.metric == read.points;
         let mut view = self.capture_for_rollup(rule, wanted, is_points, &mut execution)?;
+        if lacks_points(&view, rule, last_visible) {
+            return Ok(None);
+        }
         // The rollup keeps its values for another time than the points, so this doesn't look at what has expired.
         view.note_unknown_series(&read.name, query.range(), None);
-        self.read_view(&view, |reader| {
+        if late.is_some() {
+            let rules = self.shared.rules.get();
+            let late = Late::new(&view, rule, &rules, late, self.shared.now().wall);
+            for series in view
+                .series()
+                .iter()
+                .filter(|series| is_points(series.key()))
+            {
+                execution.check()?;
+                let periods = late.of(series, &mut execution)?;
+                if !periods.is_empty() {
+                    let labels = &series.key().labels;
+                    execution.hold_memory(series.key().to_string().len() as u64)?;
+                    read.late.insert(labels.clone(), periods);
+                }
+            }
+        }
+        let result = self.read_view(&view, |reader| {
             execution.read_rollup(query, &read, limits.max_series, reader)
-        })
+        });
+        result.map(Some)
     }
 
     /// Captures a view of series, each with the timestamps to read. Those of points also have the points that have
@@ -111,6 +161,8 @@ impl Engine {
         is_points: impl Fn(&SeriesKey) -> bool,
         execution: &mut Execution,
     ) -> Result<View, QueryError> {
+        #[cfg(test)]
+        let _ = self.shared.reach(crate::checkpoint::Stage::RollupRead);
         let cutoffs = self.shared.visible();
         let deletions = self.shared.deletions();
         let rules = self.shared.rules.get();
@@ -189,10 +241,17 @@ impl Engine {
     }
 }
 
+/// Returns whether a view lacks points of periods after the last one whose values could be seen shortly before. The
+/// values of these periods can be seen now, since they are shown before the points go.
+pub(super) fn lacks_points(view: &View, rule: &RollupRule, last_visible: i64) -> bool {
+    view.place(rule.number).frozen > last_visible.saturating_add(1)
+        && rule.times.last_visible() > last_visible
+}
+
 /// Returns the first timestamp of the points that a rollup calculates values from, also if they have expired since:
 /// they are kept on disk until it has stored those values. So a period after the stored ones has all its points,
 /// as when the rollup calculates it.
-fn kept_for(rule: &RollupRule, rules: &Rules, key: &SeriesKey) -> i64 {
+pub(super) fn kept_for(rule: &RollupRule, rules: &Rules, key: &SeriesKey) -> i64 {
     rule.first_whole_period(rules.of(key).cutoff(rule.created))
 }
 

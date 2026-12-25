@@ -72,10 +72,9 @@ impl Session<'_> {
         };
         // Both at once. Otherwise, many clients could have half of what they need, and wait for each other.
         let memory = &self.http.memory.bodies;
-        let reserved = &self.services.monitor.metrics.http_body_bytes;
         let pressure = &self.services.monitor.pressure;
         let mut for_both = memory
-            .reserve(compressed_size + expanded_size, wait, pressure, reserved)
+            .reserve(compressed_size + expanded_size, wait, pressure)
             .await?;
         let for_compressed = for_both.split_off(expanded_size);
         let too_long = || {

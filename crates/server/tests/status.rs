@@ -280,6 +280,40 @@ async fn metrics_count_what_clients_do() {
 }
 
 #[tokio::test]
+async fn refused_connections_are_counted() {
+    let limits = ServerLimits {
+        max_connections: 1,
+        ..ServerLimits::default()
+    };
+    let server = Server::start(limits).await;
+    let mut client = server.connect().await;
+    assert_eq!(client.send("PING").await, "PONG");
+    let mut answer = String::new();
+    let mut refused = server.connect().await.0;
+    refused.read_line(&mut answer).await.unwrap();
+    assert_eq!(answer, "-ERR max number of clients reached\r\n");
+    for (name, expected) in [
+        ("nova_connections", 1.0),
+        ("nova_max_connections", 1.0),
+        ("nova_connections_refused_total", 1.0),
+        (
+            r#"nova_connections_evicted_total{limit="max_connections"}"#,
+            0.0,
+        ),
+        (
+            r#"nova_connections_evicted_total{limit="before_login"}"#,
+            0.0,
+        ),
+    ] {
+        assert_number(metric(server.status, name).await, expected);
+    }
+    let (_, summary) = get(server.status, "/status").await;
+    let line =
+        "\nconnections_over_limit: 1 refused, 0 closed to make room, 0 closed before login\n";
+    assert!(summary.contains(line), "{summary}");
+}
+
+#[tokio::test]
 async fn idle_clients_are_counted() {
     let limits = ServerLimits {
         client_idle_timeout: Duration::from_millis(20),
@@ -295,6 +329,66 @@ async fn idle_clients_are_counted() {
     assert!(answer.starts_with("ERR IDLE_TIMEOUT"));
     let errors = r#"nova_errors_total{command="none",code="IDLE_TIMEOUT"}"#;
     assert_number(metric(server.status, errors).await, 1.0);
+    let evicted = r#"nova_connections_evicted_total{limit="max_connections"}"#;
+    assert_number(metric(server.status, evicted).await, 1.0);
+    let refused = metric(server.status, "nova_connections_refused_total").await;
+    assert_number(refused, 0.0);
+}
+
+/// They are shown as they are now, but the tests run where memory may be short.
+#[tokio::test]
+async fn limits_are_shown_next_to_what_they_limit() {
+    let mut limits = ServerLimits {
+        max_concurrent_queries: Some(1),
+        ..ServerLimits::default()
+    };
+    limits.query.max_memory_bytes = 8 << 20;
+    let server = Server::start(limits).await;
+    let of = async |name| metric(server.status, name).await;
+    assert_number(of("nova_max_concurrent_queries").await, 1.0);
+    let memory = of("nova_max_query_memory_bytes").await;
+    assert!((2_097_152.0..=8_388_608.0).contains(&memory), "{memory}");
+    assert_number(of("nova_max_series").await, 1_000_000.0);
+    let (_, metrics) = get(server.status, "/metrics").await;
+    // This server synchronizes before it answers, and has no replicas.
+    for name in ["nova_max_unsynced_seconds", "nova_max_replica_lag_seconds"] {
+        assert!(!metrics.contains(name), "{name}: {metrics}");
+    }
+}
+
+/// Only one client is there, so its answer goes on without room.
+#[tokio::test]
+async fn answers_without_room_are_counted() {
+    let limits = ServerLimits {
+        max_waiting_bytes: 1000,
+        ..ServerLimits::default()
+    };
+    let server = Server::start(limits).await;
+    let mut client = server.connect().await;
+    for batch in 0..10 {
+        let points = (0..1000).map(|number| {
+            let time = 1_700_000_000_000_u64 + batch * 1000 + number;
+            format!(" cpu {time} {number}.5")
+        });
+        let command = format!("BATCH{}", points.collect::<String>());
+        assert_eq!(client.send(&command).await, "OK");
+    }
+    let without_room = "nova_answers_without_room_total";
+    assert_number(metric(server.status, without_room).await, 0.0);
+    let answer = client.send("RANGE cpu 0 9999999999999").await;
+    assert!(answer.starts_with("POINTS 10000 "));
+    assert!(answer.len() > 100_000, "{}", answer.len());
+    assert_number(metric(server.status, without_room).await, 1.0);
+    for (name, expected) in [
+        ("nova_max_waiting_bytes", 1000.0),
+        ("nova_answers_refused_total", 0.0),
+    ] {
+        assert_number(metric(server.status, name).await, expected);
+    }
+    wait_for_metric(server.status, "nova_waiting_bytes", |bytes| bytes < 0.5).await;
+    let (_, summary) = get(server.status, "/status").await;
+    let line = "\nanswers_waiting: 0 bytes of 1000, 1 found no room, 0 given up\n";
+    assert!(summary.contains(line), "{summary}");
 }
 
 /// Checks the rules of the `OpenMetrics` format that Nova's metrics could break.
@@ -414,6 +508,7 @@ async fn fast_durability_is_visible_everywhere() {
 
     assert_eq!(client.send("WRITE cpu 1 1").await, "OK");
     assert!(metric(status, "nova_unsynced_seconds").await > 0.0);
+    assert_number(metric(status, "nova_max_unsynced_seconds").await, 600.0);
     let syncs = "nova_log_sync_duration_seconds_count";
     assert_number(metric(status, syncs).await, 0.0);
     assert_number(metric(status, "nova_log_sync_failures_total").await, 0.0);

@@ -85,7 +85,7 @@ export function concernsOf({ databases, server, plans, faults, now }: Pick<Overv
       text: `The databases aren't on a volume. ${backups ? "Only last night's backups would be left." : "There are no backups either."} Add a volume at DATA_DIR.`,
     });
   if (failed)
-    concerns.push({ level: "danger", title: failed === 1 ? "A database isn't running" : `${failed} databases aren't running`, text: failed === 1 ? "The server keeps trying to start it. The reason is beside its name." : "The server keeps trying to start them. The reasons are beside their names.", to: "/databases?state=failed" });
+    concerns.push({ level: "danger", title: failed === 1 ? "A database isn't running" : `${failed} databases aren't running`, text: failed === 1 ? "The server keeps trying to start it. The reason is below its name." : "The server keeps trying to start them. The reasons are below their names.", to: "/databases?state=failed" });
   if (faults.damaged)
     concerns.push({
       level: "danger", title: faults.damaged === 1 ? "A database is damaged" : `${faults.damaged} databases are damaged`, to: FAULTY,

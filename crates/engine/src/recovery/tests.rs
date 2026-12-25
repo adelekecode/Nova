@@ -282,10 +282,11 @@ fn a_start_keeps_a_log_whose_synchronized_part_is_damaged() {
     );
     engine.write(series(), &Point::new(4, 1.0)).unwrap();
     engine.flush().unwrap();
-    assert_eq!(fs::read(&path).unwrap(), original);
 
-    // Once its points are in a segment, it is renamed instead of deleted.
+    // Once its points are in a segment, which can be the case already, it is renamed instead of deleted.
     let kept = directory.path().join("nova.wal.damaged-1");
+    let now = fs::read(&path).or_else(|_| fs::read(&kept)).unwrap();
+    assert_eq!(now, original);
     let started = Instant::now();
     while !kept.exists() {
         assert!(started.elapsed() < Duration::from_secs(10), "never renamed");

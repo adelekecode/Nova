@@ -1,5 +1,7 @@
 //! Queries by the name of a rollup, which read stored values of some periods and points of the others.
 
+use std::collections::BTreeMap;
+
 use nova_query::{
     Cancellation, Execution, Function, Limits, Query, RollupRead, Selection, TimeRange,
 };
@@ -33,10 +35,22 @@ fn source() -> TestSource {
 }
 
 fn average(source: &TestSource, every: Option<i64>) -> nova_query::QueryResult {
+    average_with(source, every, &[])
+}
+
+/// With the starts of the first and the last period of each run that got points after its values were stored.
+fn average_with(
+    source: &TestSource,
+    every: Option<i64>,
+    late: &[(i64, i64)],
+) -> nova_query::QueryResult {
+    let late = late.iter();
+    let late = late.map(|&(first, last)| TimeRange::new(first, last).unwrap());
     let read = RollupRead {
         name: metric("cpu:1m"),
         width: 60,
         boundary: 180,
+        late: BTreeMap::from([(LabelSet::default(), late.collect())]),
         points: metric("cpu"),
         values: vec![
             (Function::Sum, metric("cpu:1m:sum")),
@@ -84,6 +98,53 @@ fn an_average_only_uses_periods_whose_sum_and_count_were_both_read() {
     }
 }
 
+#[test]
+fn periods_with_late_points_are_calculated_from_the_points() {
+    let mut source = TestSource::new(vec![
+        (
+            key("cpu"),
+            // Those of the first two minutes that were there before, and one more for each.
+            vec![
+                TestChunk::new(&[(0, 4.0), (1, 6.0)]),
+                TestChunk::new(&[(60, 20.0)]),
+                TestChunk::new(&[(2, 2.0), (61, 40.0)]),
+                TestChunk::new(&[(180, 1.0), (190, 3.0)]),
+            ],
+        ),
+        values("cpu:1m:sum", &[(0, 10.0), (60, 20.0), (120, 30.0)]),
+        values("cpu:1m:count", &[(0, 2.0), (60, 1.0), (120, 6.0)]),
+    ]);
+    source.finds_all = true;
+    let late = [(0, 60)];
+    let stored = [(0, 5.0), (60, 20.0), (120, 5.0), (180, 2.0)];
+    assert_eq!(only_points(average(&source, Some(60))), stored);
+    let whole = average_with(&source, Some(60), &late);
+    assert!(whole.incomplete.is_empty());
+    let calculated = [(0, 4.0), (60, 30.0), (120, 5.0), (180, 2.0)];
+    assert_eq!(only_points(whole), calculated);
+    assert_eq!(
+        only_points(average_with(&source, None, &late)),
+        [(0, 106.0 / 13.0)]
+    );
+    // Parts of the range that no value is stored for are nothing else than without them.
+    let beyond = average_with(&source, Some(60), &[(-120, -60), (0, 60), (180, 600)]);
+    assert_eq!(only_points(beyond), calculated);
+
+    // If a point of the second minute can't be read, its stored value is better than what is left.
+    source.lost = vec![(0, 1)];
+    let result = average_with(&source, Some(60), &late);
+    assert_eq!(result.incomplete.len(), 1);
+    assert_eq!(
+        only_points(result),
+        [(0, 4.0), (60, 20.0), (120, 5.0), (180, 2.0)]
+    );
+    // The same for the first one, when the values of the second one can't be read either.
+    source.lost = vec![(0, 0), (1, 1)];
+    let result = average_with(&source, Some(60), &[(0, 0)]);
+    assert_eq!(result.incomplete.len(), 2);
+    assert_eq!(only_points(result), [(0, 5.0), (120, 5.0), (180, 2.0)]);
+}
+
 /// A rollup read adds up chunks stored as runs to the same bits as their points, in what it reads of the stored
 /// values and of the points.
 #[test]
@@ -125,6 +186,7 @@ fn rollups_give_the_same_results_from_runs() {
         name: metric("cpu:1m"),
         width: 60,
         boundary: 180,
+        late: BTreeMap::new(),
         points: metric("cpu"),
         values: [Function::Sum, Function::Count, Function::Min, Function::Max]
             .map(|function| {

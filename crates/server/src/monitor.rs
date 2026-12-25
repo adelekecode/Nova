@@ -19,11 +19,15 @@ use crate::{
     admin::{Audit, AuditSettings},
     backups,
     commands::one_line,
+    connection::Unsent,
+    incoming::Incoming,
     logins::{Account, Logins},
     pressure::Pressure,
     problems::Problem,
     replication::{Hub, Report},
     rollups,
+    slots::Slots,
+    waiting::WaitingReads,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -36,6 +40,8 @@ pub struct Monitor {
     phase: Mutex<Phase>,
     /// What the server serves now. A replica serves another engine once it put a copy in place.
     serving: Mutex<Option<Arc<Serving>>>,
+    /// What all clients share. Nothing until the server serves them.
+    clients: Mutex<Option<ClientLimits>>,
     /// Whether the task that stores writes has ended. Each start of serving has its own, so that the end of an earlier
     /// one, as when a replica starts again with a copy, doesn't count.
     writer: Mutex<WriterEnd>,
@@ -48,6 +54,11 @@ pub struct Monitor {
     pub(crate) audit: Arc<Audit>,
     /// How short memory is.
     pub(crate) pressure: Pressure,
+    /// The memory of reads that wait for their turn.
+    pub(crate) waiting_reads: WaitingReads,
+    /// The turns of queries, so that tests can take them.
+    #[cfg(test)]
+    pub(crate) turns: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Set once the task that stores writes has ended, also when a panic ended it.
@@ -62,6 +73,20 @@ impl WriterEnd {
     fn has_happened(&self) -> bool {
         self.0.load(Relaxed)
     }
+}
+
+/// The limits that all clients share, with what counts how often they took effect.
+#[derive(Clone, Debug)]
+pub(crate) struct ClientLimits {
+    /// The memory for answers that wait for clients.
+    pub answers: Arc<Unsent>,
+    /// The memory for requests that have only partly arrived.
+    pub incoming: Arc<Incoming>,
+    /// The places for connections.
+    pub slots: Arc<Slots>,
+    /// The memory for requests over HTTP, if there is an address for them.
+    #[cfg(feature = "http")]
+    pub requests: Option<crate::http::RequestMemory>,
 }
 
 /// Which addresses there are, and whether connections to them are encrypted.
@@ -133,12 +158,16 @@ impl Default for Monitor {
             started_at: SystemTime::now(),
             phase: Mutex::new(Phase::Starting),
             serving: Mutex::default(),
+            clients: Mutex::default(),
             writer: Mutex::default(),
             reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
             metrics: ServerMetrics::default(),
             audit: Arc::default(),
             pressure: Pressure::default(),
+            waiting_reads: WaitingReads::default(),
+            #[cfg(test)]
+            turns: OnceLock::new(),
         }
     }
 }
@@ -183,6 +212,19 @@ impl Monitor {
 
     fn replication(&self) -> Option<Arc<Hub>> {
         self.serving()?.replication.as_ref()?.upgrade()
+    }
+
+    /// Shows the limits that all clients share from now on.
+    pub(crate) fn watch_clients(&self, clients: ClientLimits) {
+        *self.lock_clients() = Some(clients);
+    }
+
+    fn lock_clients(&self) -> MutexGuard<'_, Option<ClientLimits>> {
+        self.clients.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn clients(&self) -> Option<ClientLimits> {
+        self.lock_clients().clone()
     }
 
     pub(crate) fn show_addresses(&self, addresses: ShownAddresses) {
@@ -306,6 +348,9 @@ impl Monitor {
                 "connections_before_login",
                 &metrics.connections_before_login.get(),
             );
+            if let Some(clients) = self.clients() {
+                clients.describe(&self.pressure, &mut line);
+            }
             let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
             if let Some(logins) = &serving.logins {
@@ -336,7 +381,11 @@ impl Monitor {
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
-                &format_args!("{queries} of {}", limits.concurrent_queries().number),
+                &format_args!(
+                    "{queries} of {}",
+                    self.pressure
+                        .concurrent_queries(limits.concurrent_queries().number)
+                ),
             );
             line("memory_level", &memory_level(self.pressure.level()));
             let engine_limits = engine.limits();
@@ -587,6 +636,15 @@ impl Monitor {
             );
         }
         self.metrics.write(&mut text);
+        if let Some(serving) = self.serving() {
+            write_query_limits(serving.limits, &self.pressure, &mut text);
+            let limit = WaitingReads::share(serving.limits.max_waiting_bytes);
+            self.waiting_reads
+                .write_metrics(self.pressure.shared_bytes(limit), &mut text);
+        }
+        if let Some(clients) = self.clients() {
+            clients.write(&self.pressure, &mut text);
+        }
         if let Some(logins) = self.serving().and_then(|serving| serving.logins.clone()) {
             write_user_metrics(&logins.accounts(), &mut text);
         }
@@ -831,8 +889,6 @@ pub struct ServerMetrics {
     pub connections_before_login: Gauge,
     /// Those that use HTTP. They are connections too.
     pub http_connections: Gauge,
-    /// Memory that is reserved for the bodies of their requests.
-    pub http_body_bytes: Arc<Gauge>,
     #[cfg(feature = "http")]
     pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
@@ -912,11 +968,6 @@ impl ServerMetrics {
             "Open client connections that use HTTP.",
             self.http_connections.get(),
         );
-        text.gauge(
-            "nova_http_body_bytes",
-            "Memory that is reserved for the bodies of HTTP requests, and for their points.",
-            self.http_body_bytes.get(),
-        );
         #[cfg(feature = "http")]
         self.prometheus.write(text);
         text.counter(
@@ -991,16 +1042,99 @@ impl ServerMetrics {
     }
 }
 
+impl ClientLimits {
+    /// Says how close clients are to the limits, and how often these took effect.
+    fn describe(&self, pressure: &Pressure, line: &mut impl FnMut(&str, &dyn std::fmt::Display)) {
+        let Self { answers, slots, .. } = self;
+        line(
+            "connections_over_limit",
+            &format_args!(
+                "{} refused, {} closed to make room, {} closed before login",
+                slots.refused(),
+                slots.evicted(),
+                slots.evicted_guests()
+            ),
+        );
+        line(
+            "answers_waiting",
+            &format_args!(
+                "{} bytes of {}, {} found no room, {} given up",
+                answers.bytes(),
+                answers.limit(),
+                answers.without_room(),
+                answers.refused()
+            ),
+        );
+        line("request_buffers", &self.incoming.describe(pressure));
+        #[cfg(feature = "http")]
+        if let Some(requests) = &self.requests {
+            line("http_bodies", &requests.describe(pressure));
+        }
+    }
+
+    fn write(&self, pressure: &Pressure, text: &mut Exposition) {
+        let Self { answers, slots, .. } = self;
+        text.gauge(
+            "nova_max_connections",
+            "How many client connections can be open at once: max_connections, or fewer if the system allows fewer open \
+             files.",
+            slots.max(),
+        );
+        text.counter(
+            "nova_connections_refused",
+            "Client connections that were refused because there were as many as nova_max_connections, and none was idle.",
+            slots.refused(),
+        );
+        let evicted = [
+            ([("limit", "max_connections")], slots.evicted()),
+            ([("limit", "before_login")], slots.evicted_guests()),
+        ];
+        text.counters(
+            "nova_connections_evicted",
+            "Client connections that were closed to make room for others: idle ones, and ones that hadn't logged in.",
+            evicted.iter().map(|(labels, count)| (labels as Labels, *count)),
+        );
+        text.gauge(
+            "nova_waiting_bytes",
+            "Memory for answers that wait for clients, without the first 64 KiB of each connection.",
+            answers.bytes(),
+        );
+        text.gauge(
+            "nova_max_waiting_bytes",
+            "How much memory answers may take that wait for clients. Less while memory is short on the machine.",
+            answers.limit(),
+        );
+        text.counter(
+            "nova_answers_without_room",
+            "Answers that didn't fit into nova_max_waiting_bytes, and waited for room or for their turn to go on without.",
+            answers.without_room(),
+        );
+        text.counter(
+            "nova_answers_refused",
+            "Answers that didn't fit into nova_max_waiting_bytes in time, so their query was refused or their connection \
+             closed.",
+            answers.refused(),
+        );
+        self.incoming.write(text, pressure);
+        #[cfg(feature = "http")]
+        if let Some(requests) = &self.requests {
+            requests.write(text, pressure);
+        }
+    }
+}
+
 /// Says what the connections of a user hold, and what it may.
 fn describe_account(account: &Account) -> String {
     let limit =
         |max: Option<usize>| max.map_or_else(|| "no limit".to_owned(), |max| format!("of {max}"));
     let (connections, waiting) = (account.connections(), account.waiting().bytes());
     format!(
-        "{connections} connections {}, {} refused, {waiting} bytes waiting {}",
+        "{connections} connections {}, {} refused, {waiting} bytes waiting {}, {} answers found no room, {} given up",
         limit(account.max_connections()),
         account.refused(),
         limit(account.max_waiting_bytes()),
+        account.waiting().without_room(),
+        account.waiting().refused(),
     )
 }
 
@@ -1043,6 +1177,18 @@ fn write_user_metrics(accounts: &[Arc<Account>], text: &mut Exposition) {
         "How much memory answers may take that wait for the clients of a user, its max_waiting_bytes. Users without it \
          are left out.",
         each().filter_map(|(labels, account)| Some((labels, account.max_waiting_bytes()?))),
+    );
+    text.counters(
+        "nova_user_answers_without_room",
+        "Answers that didn't fit into the max_waiting_bytes of their user, and waited for room or for their turn to go \
+         on without.",
+        each().map(|(labels, account)| (labels, account.waiting().without_room())),
+    );
+    text.counters(
+        "nova_user_answers_refused",
+        "Answers that didn't fit into the max_waiting_bytes of their user in time, so their query was refused or their \
+         connection closed.",
+        each().map(|(labels, account)| (labels, account.waiting().refused())),
     );
 }
 
@@ -1208,15 +1354,38 @@ struct Failing {
     failover: Option<bool>,
 }
 
-fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition) {
-    let status = engine.status();
+/// Writes how many queries may run, and what each may use, as it is now.
+fn write_query_limits(limits: ServerLimits, pressure: &Pressure, text: &mut Exposition) {
+    text.gauge(
+        "nova_max_concurrent_queries",
+        "How many queries may run at once. Fewer while memory is short on the machine.",
+        pressure.concurrent_queries(limits.concurrent_queries().number),
+    );
+    text.gauge(
+        "nova_max_query_memory_bytes",
+        "How much memory one query may use. Less while memory is short on the machine.",
+        pressure.query_limits(limits.query).max_memory_bytes,
+    );
+}
+
+fn write_series_status(engine: &Engine, status: &EngineStatus, text: &mut Exposition) {
     text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
     text.gauge("nova_series", "Stored series.", status.series);
+    text.gauge(
+        "nova_max_series",
+        "How many series there may be. max_memory_bytes can allow fewer.",
+        engine.limits().series.series,
+    );
     text.gauge(
         "nova_series_nearly_full",
         "Whether there are nearly as many series as max_series or max_memory_bytes allow.",
         u8::from(status.series_warning.is_some()),
     );
+}
+
+fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition) {
+    let status = engine.status();
+    write_series_status(engine, &status, text);
     text.gauge(
         "nova_points",
         "Stored points. Replaced, expired, and deleted ones count until they are removed.",
@@ -1297,6 +1466,13 @@ fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition)
         "Age of the oldest acknowledged write that losing power would undo.",
         status.unsynced_for.as_secs_f64(),
     );
+    if engine.durability() == Durability::Fast {
+        text.gauge(
+            "nova_max_unsynced_seconds",
+            "How old an acknowledged write may become before it is synchronized.",
+            engine.max_unsynced().as_secs_f64(),
+        );
+    }
     if let Some(disk) = &status.disk {
         write_disk_status(disk, text);
     }
@@ -1609,9 +1785,9 @@ mod tests {
         assert_eq!(
             shown,
             [
-                "1 connections of 3, 0 refused, 0 bytes waiting no limit",
-                "0 connections no limit, 0 refused, 0 bytes waiting of 1000",
-                "0 connections no limit, 0 refused, 0 bytes waiting no limit",
+                "1 connections of 3, 0 refused, 0 bytes waiting no limit, 0 answers found no room, 0 given up",
+                "0 connections no limit, 0 refused, 0 bytes waiting of 1000, 0 answers found no room, 0 given up",
+                "0 connections no limit, 0 refused, 0 bytes waiting no limit, 0 answers found no room, 0 given up",
             ]
         );
         let mut text = nova_metrics::Exposition::default();
@@ -1623,6 +1799,8 @@ mod tests {
             "nova_user_max_connections{user=\"a\"} 3",
             "nova_user_connections_refused_total{user=\"a\"} 0",
             "nova_user_max_waiting_bytes{user=\"b\"} 1000",
+            "nova_user_answers_without_room_total{user=\"b\"} 0",
+            "nova_user_answers_refused_total{user=\"b\"} 0",
         ] {
             assert!(text.contains(&format!("{line}\n")), "{line}: {text}");
         }

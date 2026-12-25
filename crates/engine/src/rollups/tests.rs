@@ -15,7 +15,8 @@ use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    MAX_ROLLUPS, Rollup, RollupFunctions, RollupRule, RollupStatus, roller::SEGMENTS_PER_ROUND,
+    MAX_ROLLUPS, Rollup, RollupFunctions, RollupRule, RollupStatus, late::tests::check_model,
+    roller::SEGMENTS_PER_ROUND,
 };
 use crate::{
     Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, RestoreOptions, Shared,
@@ -1112,6 +1113,15 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     vec(step, 1..40)
 }
 
+/// Notes the end of a thread, also if it fails.
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -1124,10 +1134,20 @@ proptest! {
         let mut engine = setup.open(directory.path());
         let rule = Rollup { name: "r".into(), ..rollup("cpu", width) };
         engine.set_rollup(rule).unwrap();
+        let description = crate::Description {
+            retention: Some(Retention::FOREVER),
+            labels: Vec::new(),
+        };
+        engine.create_series(key(r#"cpu{n="0"}"#), crate::Description::default()).unwrap();
+        engine.create_series(key("d"), description).unwrap();
+        engine
+            .create_rule(&key(r#"cpu{n="0"}"#), &key("d"), RollupFunctions::SUM, width)
+            .unwrap();
         let series = |index: u8| format!(r#"cpu{{n="{index}"}}"#);
         let mut model = vec![BTreeMap::<i64, f64>::new(); 3];
         for step in steps.into_iter().chain([Step::Settle]) {
             let now = setup.clock.now().wall;
+            let done = format!("{step:?}");
             match step {
                 Step::Write(index, points) => {
                     let points = points.iter().map(|&(age, value)| (now - age, f64::from(value)));
@@ -1166,8 +1186,18 @@ proptest! {
                     // So that every earlier period is over.
                     write(&engine, "other", [now]);
                     // A late point corrects its period in the next round, which can be a period later.
-                    setup.clock.advance(width);
-                    settle(&setup, &engine);
+                    // Whoever reads in the meantime finds the same all the time.
+                    let is_settled = AtomicBool::new(false);
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            let _done = Done(&is_settled);
+                            setup.clock.advance(width);
+                            settle(&setup, &engine);
+                        });
+                        while !is_settled.load(Ordering::Acquire) {
+                            check_model(&engine, &model, width, now - 3 * HOUR + width, "during a round");
+                        }
+                    });
                     prop_assert_eq!(engine.status().rollup_failure, None);
                     let last = now - now.rem_euclid(width);
                     for (index, points) in (0_u8..).zip(&model) {
@@ -1186,6 +1216,8 @@ proptest! {
                     }
                 }
             }
+            let now = setup.clock.now().wall;
+            check_model(&engine, &model, width, now - 3 * HOUR, &format!("after {done}"));
         }
     }
 }

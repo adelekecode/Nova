@@ -15,7 +15,10 @@ use nova_storage::{OpenFiles, RollupFunctions, Segment, SegmentBlock, StorageErr
 use nova_types::{Point, STALE_MARKER, SeriesKey};
 use tracing::warn;
 
-use super::RollupRule;
+use super::{
+    RollupRule,
+    late::{Run, add_touched, joined},
+};
 use crate::{
     EngineError, Origin, PreparedWrite, Shared, deletions::Deletions, retention::Cutoffs,
     view::View,
@@ -29,8 +32,6 @@ const VALUES_PER_WRITE: usize = 4096;
 const VALUE_BYTES: usize = 32;
 /// Values to put into one frame. It can be more if the names are long, but a single value always fits.
 const MAX_FRAME_BYTES: usize = 8 * 1024;
-/// If a block has points in more periods than this, its timestamps are read to find out which ones.
-const MAX_GUESSED_PERIODS: u64 = 16;
 /// How often to try again while memory has no room for more points, and how long to wait in between.
 const ATTEMPTS: u32 = 50;
 const ATTEMPT_DELAY: Duration = Duration::from_millis(100);
@@ -64,9 +65,6 @@ impl From<nova_storage::WalError> for Halt {
         EngineError::from(error).into()
     }
 }
-
-/// Periods that follow each other, by the starts of the first and the last one.
-type Run = (i64, i64);
 
 /// Values of one series that aren't stored yet.
 struct Calculated {
@@ -170,16 +168,7 @@ impl<'a> Round<'a> {
                 self.add_touched(&block, &mut files, &mut runs)?;
             }
         }
-        runs.sort_unstable();
-        let width = self.rule.rollup.width_ms;
-        let mut joined: Vec<Run> = Vec::with_capacity(runs.len());
-        for (first, last) in runs {
-            match joined.last_mut() {
-                Some((_, end)) if first <= end.saturating_add(width) => *end = last.max(*end),
-                _ => joined.push((first, last)),
-            }
-        }
-        Ok(joined)
+        Ok(joined(runs, self.rule.rollup.width_ms))
     }
 
     fn add_touched<'b>(
@@ -188,22 +177,8 @@ impl<'a> Round<'a> {
         files: &mut OpenFiles<'b>,
         runs: &mut Vec<Run>,
     ) -> Result<(), Halt> {
-        let stats = block.stats();
-        let run = (self.rule.period(stats.start), self.rule.period(stats.end));
-        if self.count(run) <= MAX_GUESSED_PERIODS.max(u64::from(stats.count)) {
-            runs.push(run);
-            return Ok(());
-        }
-        match block.read_columns(files) {
-            Ok((timestamps, _)) => {
-                let periods = timestamps.iter().map(|&time| self.rule.period(time));
-                for period in periods {
-                    if runs.last().is_none_or(|(_, last)| *last != period) {
-                        runs.push((period, period));
-                    }
-                }
-                Ok(())
-            }
+        match add_touched(self.rule, block, files, runs) {
+            Ok(()) => Ok(()),
             Err(StorageError::DamagedBlock(damage)) => {
                 warn!(
                     rollup = self.rule.rollup.name,

@@ -23,7 +23,7 @@ use crate::{
     deletions::{Deletion, Deletions, Hidden},
     gaps::{self, GapBook},
     is_hidden,
-    memory::{Lost, Memory, Segment},
+    memory::{Lost, Memory, RollupPlace, Segment},
     retention::Cutoffs,
 };
 
@@ -45,6 +45,10 @@ pub struct View {
     lost_series: Vec<Incomplete>,
     /// Oldest first, and later than those on disk.
     memory: Vec<Arc<Segment>>,
+    /// How far each rollup is with the segments on disk.
+    rollups: Arc<Vec<RollupPlace>>,
+    /// What was deleted by then.
+    deletions: Arc<Deletions>,
 }
 
 /// A series with the first timestamp that the query can see.
@@ -56,6 +60,16 @@ pub struct VisibleSeries {
     end: i64,
     /// What was deleted from it.
     deletions: Vec<Arc<Deletion>>,
+}
+
+impl VisibleSeries {
+    pub fn key(&self) -> &SeriesKey {
+        &self.key
+    }
+
+    pub const fn id(&self) -> SeriesId {
+        self.id
+    }
 }
 
 /// Which points of a series a query can see.
@@ -204,6 +218,8 @@ impl View {
             lost: memory.lost().clone(),
             lost_series: Vec::new(),
             memory: segments,
+            rollups: Arc::clone(memory.rollups()),
+            deletions,
         })
     }
 
@@ -271,6 +287,25 @@ impl View {
                     .extend(self.lost.of_series(key, start, end));
             }
         }
+    }
+
+    /// Returns how far a rollup is.
+    pub fn place(&self, rollup: u64) -> RollupPlace {
+        RollupPlace::find(&self.rollups, rollup)
+    }
+
+    /// Returns the segments on disk after the first ones, and those in memory.
+    pub fn segments_after(&self, done: usize) -> (&[Arc<DiskSegment>], &[Arc<Segment>]) {
+        (self.disk.get(done..).unwrap_or_default(), &self.memory)
+    }
+
+    pub fn deletions(&self) -> &Deletions {
+        &self.deletions
+    }
+
+    /// Returns what is known about points that no segment here has, although they may have existed.
+    pub const fn lost(&self) -> &Lost {
+        &self.lost
     }
 
     /// Returns what was noted since the last call.
@@ -416,10 +451,18 @@ impl<'a> Source for Reader<'a> {
     /// Lists the series that the view was opened for, whatever the selection.
     fn find_series(
         &self,
-        _selection: &Selection,
+        selection: &Selection,
         limit: usize,
     ) -> Result<Vec<(SeriesKey, Self::Series)>, SourceError> {
-        let series = self.view.series.iter().take(limit);
+        // The view was opened for a query and has what that selects. For a rule from one series into another, it has
+        // both series, or only one if the other has no points, and each query reads one of them.
+        let only = match selection {
+            Selection::Series(keys) => <&[SeriesKey; 1]>::try_from(&**keys).ok(),
+            Selection::Matching(_) => None,
+        };
+        let series = self.view.series.iter();
+        let series = series.filter(|series| only.is_none_or(|[only]| *series.key == *only));
+        let series = series.take(limit);
         Ok(series
             .map(|series| (SeriesKey::clone(&series.key), series))
             .collect())
@@ -606,7 +649,7 @@ pub fn index_error(error: IndexError) -> SourceError {
     SourceError::new(error.code(), error)
 }
 
-fn storage_error(error: StorageError) -> SourceError {
+pub fn storage_error(error: StorageError) -> SourceError {
     SourceError::new(error.code(), error)
 }
 

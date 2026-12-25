@@ -19,6 +19,15 @@ const MAX_NARROW_BYTES: u64 = MAX_GAPS_BYTES - GAPS_FILE_BYTES - MAX_WIDE_BYTES;
 /// Returns notes that fit into `GAPS` and say at least what these say. Notes of blocks come first and stay as they are
 /// while there is room. Those that don't fit lose their block, and notes without a block are joined until they fit.
 pub fn fit(notes: Vec<Gap>) -> Vec<Gap> {
+    fit_apart(notes, None)
+}
+
+/// Does what [`fit`] does, but never joins notes without a block of one segment with those of others.
+///
+/// A repair notes what it leaves out of a segment before the manifest no longer has the segment, and until then those
+/// notes don't count. Joined with others, they would take their segment's number or give it theirs, so that the others
+/// wouldn't count either, or these would count twice.
+pub fn fit_apart(notes: Vec<Gap>, apart: Option<u64>) -> Vec<Gap> {
     let (mut narrow, mut wide): (Vec<_>, Vec<_>) =
         notes.into_iter().partition(|note| note.block.is_some());
     let mut bytes = 0;
@@ -35,14 +44,14 @@ pub fn fit(notes: Vec<Gap>) -> Vec<Gap> {
         summary: None,
         ..note
     }));
-    narrow.extend(join(wide, MAX_WIDE, MAX_WIDE_BYTES));
+    narrow.extend(join(wide, MAX_WIDE, MAX_WIDE_BYTES, apart));
     narrow
 }
 
 /// Joins notes without a block until there are at most `most`, of at most `most_bytes`: first all notes of the
 /// segments that have the most, each into one for the whole segment, and if that isn't enough, notes of neighboring
-/// segments.
-fn join(notes: Vec<Gap>, most: usize, most_bytes: u64) -> Vec<Gap> {
+/// segments, but not those of `apart`.
+fn join(notes: Vec<Gap>, most: usize, most_bytes: u64, apart: Option<u64>) -> Vec<Gap> {
     let mut count = notes.len();
     let mut bytes: u64 = notes.iter().map(Gap::stored_bytes).sum();
     let fits = |count: usize, bytes: u64| count <= most && bytes <= most_bytes;
@@ -81,8 +90,14 @@ fn join(notes: Vec<Gap>, most: usize, most_bytes: u64) -> Vec<Gap> {
         return notes;
     }
     // Each note is for a whole segment now, and all take the same number of bytes.
-    let per = notes.len().div_ceil(most);
-    notes.chunks(per).map(joined).collect()
+    let (mut alone, notes): (Vec<_>, Vec<_>) = notes
+        .into_iter()
+        .partition(|note| Some(note.segment) == apart);
+    let per = notes
+        .len()
+        .div_ceil(most.saturating_sub(alone.len()).max(1));
+    alone.extend(notes.chunks(per).map(joined));
+    alone
 }
 
 /// Returns one note for every series that these notes are about, in all the time that they cover. Its segment is the
@@ -115,7 +130,7 @@ mod tests {
     use nova_types::{LabelSet, MetricName, SeriesKey};
     use tempfile::tempdir;
 
-    use super::{MAX_WIDE, fit};
+    use super::{MAX_WIDE, fit, fit_apart};
 
     fn note(segment: u64, block: Option<u64>, series: Option<SeriesKey>, start: i64) -> Gap {
         Gap {
@@ -204,6 +219,29 @@ mod tests {
             Some(notes.len() as u64 - 1)
         );
         assert!(fitted.iter().all(|note| note.points == 15));
+        for note in &notes {
+            assert!(covers(&fitted, &key("any"), note.start));
+        }
+        stores(&fitted);
+    }
+
+    /// Notes of the segment that a repair replaces are joined only with each other, so that they keep its number, and
+    /// no other note gets it.
+    #[test]
+    fn notes_of_a_segment_kept_apart_are_joined_only_with_each_other() {
+        let apart = MAX_WIDE as u64;
+        let mut notes: Vec<_> = (0..(3 * MAX_WIDE) as u64)
+            .map(|segment| note(segment, None, None, i64::try_from(segment).unwrap() * 100))
+            .collect();
+        for name in ["a", "b"] {
+            notes.push(note(apart, None, Some(key(name)), 7));
+        }
+        let fitted = fit_apart(notes.clone(), Some(apart));
+        assert!(fitted.len() <= MAX_WIDE);
+        let kept: Vec<_> = fitted.iter().filter(|note| note.segment == apart).collect();
+        assert_eq!(kept.len(), 1);
+        let end = i64::try_from(apart).unwrap() * 100 + 10;
+        assert_eq!((kept[0].start, kept[0].end, kept[0].points), (7, end, 15));
         for note in &notes {
             assert!(covers(&fitted, &key("any"), note.start));
         }

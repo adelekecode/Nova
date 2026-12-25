@@ -174,6 +174,9 @@ pub enum Stage {
     /// A merged segment that the manifest couldn't list for lack of space was given up. Only counted.
     #[cfg(test)]
     MergeGivenUp,
+    /// A read of a rollup knows which values it can use, and is about to keep the points for the others.
+    #[cfg(test)]
+    RollupRead,
 }
 
 /// What writers and the background thread tell each other.
@@ -886,6 +889,8 @@ impl Checkpointer {
             }
         }
         memory.set_unusable(&files.store);
+        let places = Shared::rollup_places(&files, memory.disk_segments());
+        memory.set_rollups(places);
         #[cfg(test)]
         {
             // Memory also has segments that aren't in the manifest yet, but the others are in the same order.
@@ -1538,9 +1543,13 @@ impl Checkpointer {
             }
             #[cfg(test)]
             let _ = shared.reach(Stage::FileReleased);
+            // The attempt to remove it has noted which values are final now.
+            shared.show_frozen_values(files.store.rollups());
             let mut memory = shared.write_memory();
             memory.replace_disk_segments(std::slice::from_ref(segment), None);
             memory.set_unusable(&files.store);
+            let places = Shared::rollup_places(&files, memory.disk_segments());
+            memory.set_rollups(places);
             drop(memory);
             drop(files);
             self.unusable_at
@@ -1841,6 +1850,8 @@ impl Checkpointer {
         memory.replace_disk_segments(&merged.inputs, merged.segment.clone());
         // Some of them may have been segments that couldn't be read.
         memory.set_unusable(&files.store);
+        let places = Shared::rollup_places(&files, memory.disk_segments());
+        memory.set_rollups(places);
         let has_unusable = !files.store.unusable().is_empty();
         drop(memory);
         drop(files);
@@ -1958,6 +1969,8 @@ impl Checkpointer {
         files
             .notes
             .replace(&merged.inputs, merged.segment.as_deref());
+        // Before reads miss the points that are gone.
+        self.shared.show_frozen_values(files.store.rollups());
         Ok(true)
     }
 
@@ -2876,6 +2889,44 @@ pub mod tests {
         wait_until("the note to go", || stored() == (2, Vec::new()));
         assert_eq!(engine.status().gaps, 0);
         check(&engine, &model, "with the block back");
+    }
+
+    /// A read can find a block damaged in a segment that a merge replaces before the block is read again. Then nothing
+    /// is left to note.
+    #[test]
+    fn a_block_of_a_segment_that_was_merged_since_gets_no_note() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        let mut model = Model::new();
+        let mut operations = operations().into_iter().cycle();
+        let mut write_until = |is_done: &dyn Fn() -> bool| {
+            for operation in operations.by_ref().take(1000) {
+                apply(&engine, &mut model, &operation);
+                wait_until_idle(&engine);
+                if is_done() {
+                    return;
+                }
+            }
+            panic!("too few segments");
+        };
+        write_until(&|| engine.disk_segment_count() == 1);
+        // Opened apart from the engine, which would keep the file for as long as a view has its own.
+        let path = engine.shared.read_memory().disk()[0].path().to_owned();
+        let first = DiskSegment::open(&path).unwrap();
+        write_until(&|| {
+            let disk = engine.shared.read_memory().disk();
+            disk.iter().all(|segment| segment.path() != path)
+        });
+
+        let series = first.series().next().unwrap();
+        let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
+        let gaps = &engine.shared.gaps;
+        assert!(gaps.suspect(&block, nova_storage::GapFault::Damaged, 0));
+        engine.shared.signals.request();
+        wait_until("the block to be forgotten", || !gaps.has_any());
+        assert!(gaps.notes().is_empty());
+        assert!(!directory.path().join("GAPS").exists());
+        check(&engine, &model, "without a note");
     }
 
     /// Writes operations until there is one segment on disk, and returns it.

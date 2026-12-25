@@ -191,11 +191,21 @@ Each rule has a **complete time**: every point that arrived before it is in the 
 
 Reads never take it as later than the newest timestamp in the database, in case the clock is ahead. In part 1, they
 hide periods that end after it. So a value appears once its period is over, up to 15 minutes later, and not half
-finished. If nothing is written to the database anymore, its last period stays hidden. A late point corrects its
+finished. If nothing is written to the database anymore, its last period stays hidden. Before points of a period are
+removed, its value is shown in any case, since it can't be calculated from then on. A late point corrects its
 period in the next round, so within the width of one period and 15 minutes.
 
-In part 2, `QUERY cpu:1m` calculates the periods after the complete time from the points. Then nothing is missing
-or late, except for corrections of earlier periods, which still wait for the next round.
+In part 2, `QUERY cpu:1m` calculates the periods after the complete time from the points. Earlier periods that got
+points since are calculated from the points too, or old points of one series would be missing until the next round
+once another series has newer ones. Which periods these are isn't kept for each series: the points that a rollup
+lacks are in memory, or in the segments that it isn't done with, so a read finds the periods there. It looks for them
+only if one of these has a point from before the complete time. Memory keeps the frozen time and the number of done
+segments of each rollup next to the list of segments, so that a read sees all three as they belong together. Periods
+before the frozen time keep their stored values. However many of these periods there are, and however far apart, a read
+goes through each block once for all of them, and what it calculates for them counts toward the limits of the query.
+
+A replica isn't told which points the values that it gets were calculated from. So it reads the stored values of all
+periods before that of its newest point, and those that haven't arrived from the primary yet are missing there.
 
 ## Which points can expire
 

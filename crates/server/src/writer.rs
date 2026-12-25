@@ -348,7 +348,7 @@ impl WriteQueue {
             return units.iter().map(|_| Err(CommitError::Stopped)).collect();
         }
         let all = self.units_of_all(units.iter().copied().fold(0, u32::saturating_add));
-        let (writes, mut memory) = match self.reserve(parts, all, || {}).await {
+        let (writes, mut memory) = match self.reserve(parts, all, |_| ()).await {
             Ok(ready) => ready,
             Err(error) => return units.iter().map(|_| Err(error.clone())).collect(),
         };
@@ -385,20 +385,20 @@ impl WriteQueue {
         units.min(self.max_units)
     }
 
-    /// Takes the memory that writes need until they are stored. Before waiting for it, `before_waiting` runs, and the
-    /// writes are packed.
-    async fn reserve(
+    /// Takes the memory that writes need until they are stored. Before waiting for it, the writes are packed, and
+    /// `before_waiting` gets how much they take then. What it returns is kept until they no longer wait.
+    async fn reserve<T>(
         &self,
         parts: Parts,
         all: u32,
-        before_waiting: impl FnOnce(),
+        before_waiting: impl FnOnce(usize) -> T,
     ) -> Result<(Vec<PreparedWrite>, OwnedSemaphorePermit), CommitError> {
         let memory = Arc::clone(&self.memory).try_acquire_many_owned(all);
         let (parts, memory) = if let Ok(memory) = memory {
             (parts, memory)
         } else {
             let parts = parts.pack();
-            before_waiting();
+            let _waits = before_waiting(parts.memory_bytes());
             let memory = Arc::clone(&self.memory).acquire_many_owned(all).await;
             (parts, memory.map_err(|_| CommitError::Stopped)?)
         };
@@ -446,7 +446,18 @@ impl Collector {
     }
 
     /// Adds the writes of a request. What became of each comes from [`Collector::next`], unless it fails at once.
+    #[cfg(test)]
     pub async fn add(&mut self, parts: Parts) -> Vec<Result<Collected, CommitError>> {
+        self.add_counted(parts, |_| ()).await
+    }
+
+    /// Does the same. If the writes have to wait for memory, `before_waiting` gets how much they take meanwhile, and
+    /// what it returns is kept until then.
+    pub async fn add_counted<T>(
+        &mut self,
+        parts: Parts,
+        before_waiting: impl FnOnce(usize) -> T,
+    ) -> Vec<Result<Collected, CommitError>> {
         let count = parts.len();
         if self.queue.is_stopped() {
             return (0..count).map(|_| Err(CommitError::Stopped)).collect();
@@ -457,7 +468,11 @@ impl Collector {
             Err(parts) => {
                 let queue = self.queue.clone();
                 // Those collected so far must not hold memory that this one waits for.
-                queue.reserve(parts, all, || self.hand_over()).await
+                let before_waiting = |bytes| {
+                    self.hand_over();
+                    before_waiting(bytes)
+                };
+                queue.reserve(parts, all, before_waiting).await
             }
         };
         let (writes, memory) = match ready {
@@ -1004,6 +1019,43 @@ mod tests {
         assert!(collector.next().await.is_ok());
         drop((collector, queue));
         assert_eq!(writer.await.unwrap(), [vec![1], vec![2]]);
+    }
+
+    /// Whoever counts them learns how much they take, and can stop once they no longer wait.
+    #[tokio::test]
+    async fn writes_that_wait_for_memory_can_be_counted() {
+        let (queue, receiver) = test_queue(1);
+        let mut collector = Collector::new(&queue);
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = |bytes| {
+            counted.store(bytes, Ordering::SeqCst);
+            let counted = Arc::clone(&counted);
+            Stop(move || counted.store(0, Ordering::SeqCst))
+        };
+        // The first has room, so nothing is counted.
+        let first = Parts::Ready(vec![write(1)]);
+        collector.add_counted(first, |_| panic!("it waits")).await;
+        let second = write(2);
+        let bytes = second.memory_bytes();
+        let mut next = Box::pin(collector.add_counted(Parts::Ready(vec![second]), count));
+        let waits = time::timeout(Duration::from_millis(50), &mut next).await;
+        assert!(waits.is_err());
+        let while_waiting = counted.load(Ordering::SeqCst);
+        assert!((1..=bytes).contains(&while_waiting), "{while_waiting}");
+        let writer = writer(receiver, LIMIT, &[], Arc::clone(&queue.flow));
+        assert!(next.await.iter().all(Result::is_ok));
+        assert_eq!(counted.load(Ordering::SeqCst), 0);
+        drop((collector, queue));
+        assert_eq!(writer.await.unwrap(), [vec![1], vec![2]]);
+    }
+
+    /// Does something once it is dropped.
+    struct Stop<F: Fn()>(F);
+
+    impl<F: Fn()> Drop for Stop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
     }
 
     #[test]

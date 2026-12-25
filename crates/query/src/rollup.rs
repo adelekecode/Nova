@@ -14,7 +14,8 @@ use crate::{
     Source, TimeRange,
     aggregate::{Needs, Summary},
     budget::Budget,
-    execute::{Parts, ROW_BYTES, add_series_with, find, group_key, key_bytes},
+    execute::{Parts, ROW_BYTES, add_series_with, find, group_key, key_bytes, ranges_bytes},
+    within::{Within, without},
 };
 
 /// The functions that a rollup can keep, with their names.
@@ -32,8 +33,13 @@ pub struct RollupRead {
     pub name: MetricName,
     /// The length of a period in milliseconds. Periods are aligned to timestamp zero.
     pub width: i64,
-    /// Periods that start before this are read from the stored values, and all others from the points.
+    /// Periods that start before this are read from the stored values, except for the `late` ones, and all others from
+    /// the points.
     pub boundary: i64,
+    /// Periods before the boundary whose stored values lack some points, for the labels of each series that has any: the
+    /// starts of the first and the last one of each run, in order and without overlaps. They are calculated from the
+    /// points.
+    pub late: BTreeMap<LabelSet, Vec<TimeRange>>,
     /// The metric of the points.
     pub points: MetricName,
     /// The metric of the stored values of each function that the query needs.
@@ -153,29 +159,15 @@ pub fn read_rollup<S: Source>(
         unreachable!("RollupRead::needs refuses everything else")
     };
     let found = find(query, source, limits, &mut budget)?;
-    // The points and the values of each series of the source.
-    let mut sources: BTreeMap<LabelSet, Vec<(Part, usize)>> = BTreeMap::new();
-    for (position, (key, _)) in found.iter().enumerate() {
-        let part = if key.metric == read.points {
-            Part::Points
-        } else {
-            let mut values = read.values.iter();
-            match values.find(|(_, metric)| *metric == key.metric) {
-                Some((function, _)) => Part::Values(*function),
-                None => continue,
-            }
-        };
-        sources
-            .entry(key.labels.clone())
-            .or_default()
-            .push((part, position));
-    }
+    let sources = by_source(found.iter().map(|(key, _)| key), read);
     if sources.len() > max_series {
         return Err(QueryError::SeriesLimit(max_series));
     }
     let (stored, calculated) = read.ranges(query.range());
+    let nothing_late = Vec::new();
     let mut groups: BTreeMap<SeriesKey, BTreeMap<i64, Summary>> = BTreeMap::new();
     for (labels, parts) in sources {
+        let mut late = read.late.get(&labels).unwrap_or(&nothing_late).clone();
         let key = SeriesKey::new(read.name.clone(), labels);
         let rows = match groups.entry(group_key(&key, aggregation.group_by.as_deref())) {
             Entry::Occupied(group) => group.into_mut(),
@@ -194,26 +186,33 @@ pub fn read_rollup<S: Source>(
             .into_iter()
             .partition(|(part, _)| matches!(part, Part::Points));
         if let Some(range) = calculated {
-            for (part, position) in points {
+            for &(part, position) in &points {
                 reading.add(part, position, &[range], rows, &mut budget)?;
             }
         }
         let Some(stored) = stored else {
             continue;
         };
+        late = within(late, stored);
+        if !late.is_empty() {
+            let own = reading.calculate(&points, &mut late, read.width, &mut budget)?;
+            merge(rows, own, &mut budget)?;
+        }
+        let ranges = without(&[stored], late.clone());
         // An average needs the sum and the count of the same periods. If those of one can't all be read, the
         // others of the same time are left out too: the answer says that it lacks them, but its number is right.
         let mut own = BTreeMap::new();
         let reported = budget.incomplete.len();
         for &(part, position) in &values {
-            reading.add(part, position, &[stored], &mut own, &mut budget)?;
+            reading.add(part, position, &ranges, &mut own, &mut budget)?;
         }
         if aggregation.function == Function::Avg && budget.incomplete.len() > reported {
             let gaps: Vec<_> = budget.incomplete[reported..]
                 .iter()
                 .map(|gap| gap.range)
+                .chain(late)
                 .collect();
-            let ranges = without(stored, gaps);
+            let ranges = without(&[stored], gaps);
             forget(&mut own, &mut budget);
             let said = budget.incomplete.len();
             for &(part, position) in &values {
@@ -240,6 +239,30 @@ pub fn read_rollup<S: Source>(
     })
 }
 
+/// Returns the series of the points and of the values, by the labels of the series that they come from.
+fn by_source<'k>(
+    keys: impl Iterator<Item = &'k SeriesKey>,
+    read: &RollupRead,
+) -> BTreeMap<LabelSet, Vec<(Part, usize)>> {
+    let mut sources: BTreeMap<LabelSet, Vec<(Part, usize)>> = BTreeMap::new();
+    for (position, key) in keys.enumerate() {
+        let part = if key.metric == read.points {
+            Part::Points
+        } else {
+            let mut values = read.values.iter();
+            match values.find(|(_, metric)| *metric == key.metric) {
+                Some((function, _)) => Part::Values(*function),
+                None => continue,
+            }
+        };
+        sources
+            .entry(key.labels.clone())
+            .or_default()
+            .push((part, position));
+    }
+    sources
+}
+
 /// What a query by name reads its parts with.
 struct Reading<'a, S: Source> {
     query: &'a Query,
@@ -249,6 +272,48 @@ struct Reading<'a, S: Source> {
 }
 
 impl<S: Source> Reading<'_, S> {
+    /// Calculates periods from the points, by the starts of the first and the last one of each run. Those whose points
+    /// can't all be read are taken out of the runs, since their stored values have more points than what is left.
+    fn calculate(
+        &self,
+        points: &[(Part, usize)],
+        late: &mut Vec<TimeRange>,
+        width: i64,
+        budget: &mut Budget,
+    ) -> Result<BTreeMap<i64, Summary>, QueryError> {
+        let whole = |late: &[TimeRange]| -> Vec<_> {
+            let ends = |run: &TimeRange| run.end().saturating_add(width - 1);
+            let runs = late.iter();
+            runs.filter_map(|run| TimeRange::new(run.start(), ends(run)).ok())
+                .collect()
+        };
+        let mut rows = BTreeMap::new();
+        let reported = budget.incomplete.len();
+        for &(part, position) in points {
+            self.add(part, position, &whole(late), &mut rows, budget)?;
+        }
+        if budget.incomplete.len() == reported {
+            return Ok(rows);
+        }
+        let period = |time: i64| time.saturating_sub(time.rem_euclid(width));
+        let gaps = budget.incomplete[reported..].iter();
+        let gaps = gaps.filter_map(|gap| {
+            let end = period(gap.range.end()).saturating_add(width - 1);
+            TimeRange::new(period(gap.range.start()), end).ok()
+        });
+        *late = without(&whole(late), gaps.collect())
+            .into_iter()
+            .filter_map(|run| TimeRange::new(run.start(), period(run.end())).ok())
+            .collect();
+        forget(&mut rows, budget);
+        let said = budget.incomplete.len();
+        for &(part, position) in points {
+            self.add(part, position, &whole(late), &mut rows, budget)?;
+        }
+        budget.incomplete.truncate(said);
+        Ok(rows)
+    }
+
     /// Adds what one part has in some ranges, which are in ascending order and don't overlap, to rows.
     fn add(
         &self,
@@ -270,24 +335,29 @@ impl<S: Source> Reading<'_, S> {
             bucket_width: self.aggregation.bucket_width,
             group_by: None,
         };
-        for &range in ranges {
-            let operation = Operation::Aggregate(aggregation.clone());
-            let part_query = Query::new(Selection::Series(Vec::new()), range, operation)?;
-            let parts = Parts {
-                start: Some(self.query.range().start()),
-                convert,
-            };
-            add_series_with(
-                &part_query,
-                &aggregation,
-                Needs::of(function),
-                parts,
-                self.source,
-                &self.found[position],
-                rows,
-                budget,
-            )?;
-        }
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+            return Ok(());
+        };
+        let range = TimeRange::new(first.start(), last.end())?;
+        let operation = Operation::Aggregate(aggregation.clone());
+        let part_query = Query::new(Selection::Series(Vec::new()), range, operation)?;
+        let parts = Parts {
+            start: Some(self.query.range().start()),
+            convert,
+        };
+        let bytes = ranges_bytes(ranges);
+        budget.hold_memory(bytes)?;
+        add_series_with(
+            &part_query,
+            &aggregation,
+            Needs::of(function),
+            parts,
+            &Within::new(self.source, ranges),
+            &self.found[position],
+            rows,
+            budget,
+        )?;
+        budget.release_memory(bytes);
         Ok(())
     }
 }
@@ -321,24 +391,12 @@ fn merge(
     Ok(())
 }
 
-/// Returns what is left of a range without some others.
-fn without(range: TimeRange, mut gaps: Vec<TimeRange>) -> Vec<TimeRange> {
-    gaps.sort_by_key(|gap| gap.start());
-    let mut left = Vec::new();
-    let mut start = Some(range.start());
-    for gap in gaps {
-        let Some(from) = start else {
-            break;
-        };
-        if gap.start() > from {
-            left.extend(TimeRange::new(from, (gap.start() - 1).min(range.end())).ok());
-        }
-        start = gap.end().checked_add(1).map(|after| from.max(after));
-    }
-    if let Some(from) = start.filter(|from| *from <= range.end()) {
-        left.extend(TimeRange::new(from, range.end()).ok());
-    }
-    left
+/// Returns the parts of some ranges that lie in another one.
+fn within(ranges: Vec<TimeRange>, range: TimeRange) -> Vec<TimeRange> {
+    let parts = ranges.into_iter().filter_map(|part| {
+        TimeRange::new(part.start().max(range.start()), part.end().min(range.end())).ok()
+    });
+    parts.collect()
 }
 
 /// What stored minimums add to a row. They don't say how many points there were.
@@ -394,6 +452,7 @@ mod tests {
             name: MetricName::new("cpu:1m").unwrap(),
             width: 60,
             boundary,
+            late: BTreeMap::new(),
             points: MetricName::new("cpu").unwrap(),
             values: Vec::new(),
         }
@@ -434,7 +493,7 @@ mod tests {
     fn gaps_are_cut_out_of_a_range() {
         let cut = |gaps: &[(i64, i64)]| {
             let gaps = gaps.iter().map(|&(start, end)| range(start, end)).collect();
-            let left = without(range(0, 100), gaps);
+            let left = without(&[range(0, 100)], gaps);
             left.iter()
                 .map(|range| (range.start(), range.end()))
                 .collect::<Vec<_>>()

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f2a03cabf626cfbb31d22ea06bbf0c7fbf1c9aa2fbcd95109a9087e293f04528 # failed on GitHub, where a round showed the last period only after its points were gone

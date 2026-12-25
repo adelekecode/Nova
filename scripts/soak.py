@@ -88,10 +88,13 @@ METRICS = [
 ]
 
 
-def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def free_ports(count):
+    """Returns ports that nothing uses. All are held until the last is found, so that none comes twice."""
+    listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(count)]
+    ports = [listener.getsockname()[1] for listener in listeners]
+    for listener in listeners:
+        listener.close()
+    return ports
 
 
 def now_ms():
@@ -181,8 +184,9 @@ class Nova:
         self.program, self.work, self.options = program, work, options
         self.data = work / "data"
         self.backups = work / "backups"
-        self.address = ("127.0.0.1", free_port())
-        self.status = f"127.0.0.1:{free_port()}"
+        port, status_port = free_ports(2)
+        self.address = ("127.0.0.1", port)
+        self.status = f"127.0.0.1:{status_port}"
         self.process = None
         self.starts = []
         self.started_at = time.monotonic()
