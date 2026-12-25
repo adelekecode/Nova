@@ -7,18 +7,21 @@
 //! read as they are, and what came later is calculated from the points.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 use nova_storage::{Change, RollupProgress, Segment, WalFrame, read_changes};
 use tracing::{debug, warn};
 
 use super::{RollupRule, round::Halt};
-use crate::{ActiveLog, EngineError, Shared, commands::Command, deletions::Files, logs};
+use crate::{
+    ActiveLog, EngineError, Shared, commands::Command, deletions::Files, logs, retention::Cutoffs,
+};
 
 /// How far a rollup is on the server that calculates it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +50,8 @@ struct Told {
     settled: Option<u64>,
     /// Whether the manifest and the reads know which points the values have.
     is_in_use: bool,
+    /// When the last record came, on the clock that never jumps.
+    at: Duration,
 }
 
 /// What the log said about the rollups, by their numbers.
@@ -82,6 +87,13 @@ impl Rounds {
     /// Returns the end of the log when it got its position, if it has one.
     fn opened_at(&self) -> Option<u64> {
         Some(self.opened_at.load(Relaxed)).filter(|&position| position != UNKNOWN)
+    }
+
+    /// Returns the numbers of the rollups of which records say how far they are.
+    pub fn in_use(&self) -> HashSet<u64> {
+        let told = self.lock();
+        let in_use = told.iter().filter(|(_, told)| told.is_in_use);
+        in_use.map(|(&number, _)| number).collect()
     }
 
     /// Lets reads take the stored values of a rollup as they are, unless a record said which points they have.
@@ -148,10 +160,18 @@ pub struct Unsaid<'a> {
 }
 
 /// While its series are quiet, a rollup gets no new values, but its complete time goes on. Replicas get that at most this
-/// often, or once for each period if that is longer.
+/// often, or once for each period if that is longer, since expired points wait for it there.
 const COMPLETE_EVERY_MS: i64 = 60 * 60 * 1000;
+/// After how long without a record a replica says that its expired points wait, or after two periods if that is longer.
+const OVERDUE_MS: i64 = 24 * 60 * 60 * 1000;
 
 impl Shared {
+    /// Returns the numbers of the rollups of which the primary says how far they are, or `None` if this is no follower.
+    pub fn rollups_told(&self) -> Option<HashSet<u64>> {
+        let is_following = self.is_following();
+        is_following.then(|| self.following.rounds.in_use())
+    }
+
     /// Writes a record of how far each of these rollups is, for replicas, and notes what it said. Those of which nobody
     /// needs one get none. All go into the log at once, so that they take one synchronization together.
     ///
@@ -274,6 +294,7 @@ impl Shared {
             return;
         };
         let settled = round.is_settled.then_some(log);
+        let now = self.now();
         let mut told = self.following.rounds.lock();
         let told = told.entry(rule.number).or_insert(Told {
             covered: 0,
@@ -281,12 +302,55 @@ impl Shared {
             frozen: i64::MIN,
             settled: None,
             is_in_use: false,
+            at: Duration::ZERO,
         });
+        told.at = now.steady;
         told.covered = told.covered.max(round.covered);
         told.complete = told.complete.max(round.complete);
         told.frozen = told.frozen.max(round.frozen);
         told.settled = told.settled.max(settled);
         self.rollup_signals.request();
+    }
+
+    /// Returns why expired points of a follower are still there, if its primary hasn't said for long that a rollup has
+    /// them. The primary says in its own status what keeps it from calculating the values.
+    pub fn overdue_round(&self) -> Option<String> {
+        let rules = self.rules.get();
+        let now = self.now();
+        let told: Vec<(u64, Told)> = {
+            let told = self.following.rounds.lock();
+            let in_use = told.iter().filter(|(_, told)| told.is_in_use);
+            in_use.map(|(&number, &told)| (number, told)).collect()
+        };
+        let time = now.wall.min(self.newest()?).min(self.removal_time()?);
+        let cutoffs = Cutoffs::new(Arc::clone(&rules), time);
+        told.into_iter().find_map(|(number, told)| {
+            let rule = rules.rollups().get(number).filter(|rule| !rule.is_removed)?;
+            let quiet = now.steady.saturating_sub(told.at);
+            // Records can wait for the next points, so it takes longer on a primary that rarely gets any.
+            let every = 2 * rule.rollup.width_ms.max(OVERDUE_MS / 2).unsigned_abs();
+            if quiet <= Duration::from_millis(every) {
+                return None;
+            }
+            let files = self.lock_files();
+            let (progress, _) = covered_by(&files, number)?;
+            let waiting = files.store.readable_after(progress.done_segments).to_vec();
+            drop(files);
+            let mut series = waiting.iter().flat_map(|segment| segment.series());
+            let has_expired = series.any(|series| {
+                let last = cutoffs.of(series.key()).saturating_sub(1);
+                rule.selects(series.key()) && series.blocks(i64::MIN, last).len() > 0
+            });
+            has_expired.then(|| {
+                format!(
+                    "the primary hasn't said for {} minutes that the values of the rollup `{}` have all points, so \
+                     points of its series that have expired are still there. The status of the primary says what keeps \
+                     it from calculating them",
+                    quiet.as_secs() / 60,
+                    rule.rollup.name
+                )
+            })
+        })
     }
 
     /// Finds the records in the logs that a start replays, since what they said is lost otherwise until the next ones.

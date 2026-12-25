@@ -229,6 +229,9 @@ impl Roller {
 
     /// Returns what is wrong if there is no room for some values.
     fn refusal(&self) -> Option<String> {
+        if self.shared.is_following() {
+            return self.shared.overdue_round();
+        }
         if let Some(name) = &self.missing {
             return Some(format!(
                 "a limit on series leaves no room for values of the rollup `{name}` that have to be calculated again \

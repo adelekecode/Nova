@@ -431,11 +431,10 @@ can be wrong without anyone having noticed, because neither counted until then. 
 
 Only the primary calculates them. Their values arrive as ordinary writes.
 
-A replica may not delete points of which a later primary would still need values. The primary sends the [frozen
-time](0019-rollups.md#which-points-can-expire) of each rollup before it deletes anything, and the replica only deletes
-points before it. When it is promoted, it calculates all periods after the frozen time again. This costs one pass over
-these points. It can't go wrong, because a value is always calculated from the whole period and written over the old
-one.
+A replica may not delete points of which a later primary would still need values. After each round, the primary
+[records in the log](0019-rollups.md#on-a-replica) which changes the values of a rollup have, and the replica only
+deletes points that they have. When it is promoted, it calculates what came after the last record. It can't go wrong,
+because a value is always calculated from the whole period and written over the old one.
 
 ## Part 3: Reading from replicas (N-43)
 

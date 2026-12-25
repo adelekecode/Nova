@@ -20,6 +20,9 @@ pub struct Needs {
     waiting: Vec<(Arc<Deletion>, DeletedValues)>,
     /// The last deletion that this knows.
     last_deletion: u64,
+    /// On a follower, the numbers of the rollups of which its primary says how far they are. Nobody would ever say
+    /// that the others don't need a point anymore, so nothing waits for them.
+    told: Option<HashSet<u64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -31,7 +34,13 @@ struct Progress {
 
 impl Needs {
     /// Collects them from the numbers of all segments, oldest first, and how many of these each rollup is done with.
-    pub fn new(segments: &[u64], rollups: &[RollupProgress], deletions: &Deletions) -> Self {
+    /// A follower gives those of which its primary says how far they are.
+    pub fn new(
+        segments: &[u64],
+        rollups: &[RollupProgress],
+        deletions: &Deletions,
+        told: Option<HashSet<u64>>,
+    ) -> Self {
         let progress = |rollup: &RollupProgress| {
             let done = segments.iter().zip(0..rollup.done_segments);
             let progress = Progress {
@@ -48,13 +57,20 @@ impl Needs {
             rollups: rollups.iter().map(progress).collect(),
             waiting: waiting.collect(),
             last_deletion: deletions.last_id(),
+            told,
         }
     }
 
-    /// Returns whether all of this still holds. A rollup never needs more than before, unless points are deleted.
-    pub fn include(&self, deletions: &Deletions) -> bool {
+    /// Returns whether all of this still holds. A rollup never needs more than before, unless points are deleted, or a
+    /// follower was told about it only now or isn't one anymore. `told` is as in [`Needs::new`].
+    pub fn include(&self, deletions: &Deletions, told: Option<&HashSet<u64>>) -> bool {
         let mut waiting = deletions.waiting();
-        !waiting.any(|deletion| deletion.id() > self.last_deletion)
+        let knows_all = match (&self.told, told) {
+            (None, _) => true,
+            (Some(before), Some(now)) => now.is_subset(before),
+            (Some(_), None) => false,
+        };
+        knows_all && !waiting.any(|deletion| deletion.id() > self.last_deletion)
     }
 
     /// Notes that a segment was written again. A rollup that was done with it is done with the new one, which has no
@@ -90,6 +106,10 @@ impl Needs {
         };
         let mut first = i64::MAX;
         for rule in rollups {
+            let is_ignored = |told: &HashSet<u64>| !told.contains(&rule.number);
+            if self.told.as_ref().is_some_and(is_ignored) {
+                continue;
+            }
             let progress = self.rollups.get(&rule.number);
             let Some(progress) = progress.filter(|progress| progress.done.contains(&number)) else {
                 return i64::MIN;

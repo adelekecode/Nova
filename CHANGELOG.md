@@ -515,7 +515,8 @@ Nova has not had a release yet.
   next round. Afterwards, `TS.RANGE` could also show the period that hadn't ended without `LATEST`. Now the periods that
   got points since the last round are calculated from the points, also when a point comes late, and only the points of
   the source decide which period has ended, as in Redis. A replica does the same: after each round, its primary tells
-  it which points the values have. So a replica that becomes the primary doesn't calculate them all again.
+  it which points the values have. So a replica that becomes the primary doesn't calculate them all again, and it keeps
+  expired points until the rollup has them, unless its disk is almost full.
 - **A rollup no longer lacks a period after a break.** If nothing was written for longer than points are kept, the last
   period from before could be missing from queries by the name of a rollup and from the destination of
   `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the

@@ -262,6 +262,18 @@ For **deleting** points of a series that a rollup selects, four conditions are a
 Since segments are done soon after their periods end, points that are a week old practically never wait. They do
 wait if the rollup is still catching up, or can't be written. `/status` says so then.
 
+**On a replica,** the same conditions hold with what the [records](#on-a-replica) of its primary say, so that it has
+the points if it becomes the primary before their values have arrived. There are two exceptions:
+
+- **Before the first record of a rollup**, its points don't wait. An older primary never sends one, and they would stay
+  forever.
+- **If the disk is almost full**, room goes first. A primary calculates the values at once then, but a replica can't make
+  its primary do that.
+
+A record of a quiet rollup waits for the next points of the primary. So if the primary gets none for long, the last points
+that expired can stay on the disk of a replica until then. Reads don't show them. If a replica has such points, and hears
+nothing about their rollup for two periods, and at least a day, its `/status` says so.
+
 **The frozen time.** Once something of a period was deleted, its value can't be calculated again: the result would
 only cover what is left. So each rule has a time before which values never change anymore. It is raised to the time
 before which points are deleted, in the same change of the manifest that deletes them.

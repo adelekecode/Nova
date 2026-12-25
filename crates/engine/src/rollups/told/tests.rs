@@ -380,11 +380,133 @@ fn a_replica_knows_when_a_deletion_is_dealt_with() {
     pair.check("after the values came");
 }
 
+/// Returns a primary and a replica whose points expire after a day, with a rollup that keeps its values.
+fn expiring() -> (Setup, Engine, Engine, (TempDir, TempDir)) {
+    let directories = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = Setup::default();
+    let primary = setup.open_replicated(directories.0.path());
+    let replica = setup.open_following(directories.1.path());
+    primary.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    (setup, primary, replica, directories)
+}
+
 fn send(primary: &Engine, replica: &Engine, until: Option<usize>) {
     let after = replica.replication_position().unwrap();
     let changes = changes_after(primary, after);
     let until = until.unwrap_or(changes.len());
     replica.apply_changes(&changes[..until]).unwrap();
+}
+
+fn count(engine: &Engine, series: &str) -> usize {
+    let segments = engine.shared.read_memory().disk();
+    let points = segments.iter().filter_map(|segment| {
+        let series = segment.get(&key(series))?;
+        Some(
+            series
+                .blocks(i64::MIN, i64::MAX)
+                .map(|block| block.stats().count as usize),
+        )
+    });
+    points.flatten().sum()
+}
+
+/// Expired points stay on a replica until its primary has said that the rollup has them. If the replica takes over, it
+/// calculates their values itself.
+#[test]
+fn a_replica_keeps_expired_points_until_the_rollup_has_them() {
+    let (setup, primary, replica, _directories) = expiring();
+    write_days(&primary, 0..2);
+    settle(&setup, &primary);
+    send(&primary, &replica, None);
+    settle(&setup, &replica);
+    assert!(places(&replica)[0].1);
+
+    // More points, whose values the replica doesn't get.
+    write_values(
+        &primary,
+        "cpu",
+        [(START + 3 * HOUR, 1.0), (START + 3 * HOUR + 1, 2.0)],
+    );
+    write_values(
+        &primary,
+        "other",
+        [(START + 3 * HOUR, 1.0), (START + 3 * HOUR + 1, 2.0)],
+    );
+    let without_values = changes_after(&primary, replica.replication_position().unwrap()).len();
+    send(&primary, &replica, Some(without_values));
+    setup.clock.advance(3 * DAY);
+    write_values(
+        &replica,
+        "now",
+        (0..4).map(|index| (START + 3 * DAY + index, 0.0)),
+    );
+    replica.note_primary_time(setup.clock.now().wall);
+    settle(&setup, &replica);
+    assert_eq!(count(&replica, "other"), 0, "nothing waits for these");
+    assert_eq!(count(&replica, "cpu"), 2);
+    let failure = replica.status().rollup_failure.expect("a reason");
+    assert!(
+        failure.contains("hasn't said for") && failure.contains("`cpu:1m`"),
+        "{failure}"
+    );
+
+    replica.set_following(false);
+    settle(&setup, &replica);
+    settle(&setup, &replica);
+    assert_eq!(count(&replica, "cpu"), 0);
+    let sums = replica.range(&key("cpu:1m:sum"), START + 3 * HOUR, START + 3 * HOUR);
+    assert_eq!(sums.unwrap()[0].value.to_bits(), 3.0_f64.to_bits());
+}
+
+/// Before the first record, nobody would ever say that they can go.
+#[test]
+fn a_replica_of_an_older_primary_removes_expired_points_as_before() {
+    let (setup, primary, replica, _directories) = expiring();
+    write_days(&primary, 0..2);
+    send(&primary, &replica, None);
+    setup.clock.advance(3 * DAY);
+    write_values(
+        &replica,
+        "now",
+        (0..4).map(|index| (START + 3 * DAY + index, 0.0)),
+    );
+    replica.note_primary_time(setup.clock.now().wall);
+    settle(&setup, &replica);
+    assert_eq!(count(&replica, r#"cpu{host="a"}"#), 0);
+    assert_eq!(replica.status().rollup_failure, None);
+}
+
+/// A replica can't make its primary calculate values, so room goes first.
+#[test]
+fn a_replica_with_a_disk_that_is_almost_full_does_not_wait() {
+    let (setup, primary, replica, _directories) = expiring();
+    write_days(&primary, 0..2);
+    settle(&setup, &primary);
+    send(&primary, &replica, None);
+    settle(&setup, &replica);
+    write_values(
+        &primary,
+        "cpu",
+        [(START + 3 * HOUR, 1.0), (START + 3 * HOUR + 1, 2.0)],
+    );
+    write_values(
+        &primary,
+        "cpu",
+        [(START + 3 * HOUR + 2, 1.0), (START + 3 * HOUR + 3, 2.0)],
+    );
+    let changes = changes_after(&primary, replica.replication_position().unwrap()).len();
+    send(&primary, &replica, Some(changes));
+    setup.clock.advance(3 * DAY);
+    write_values(
+        &replica,
+        "now",
+        (0..4).map(|index| (START + 3 * DAY + index, 0.0)),
+    );
+    settle(&setup, &replica);
+    setup.disk.set_free(0);
+    replica.note_primary_time(setup.clock.now().wall);
+    settle(&setup, &replica);
+    assert_eq!(count(&replica, "cpu"), 0);
 }
 
 /// A round can end when its rollup is gone already, and another one has its name.
