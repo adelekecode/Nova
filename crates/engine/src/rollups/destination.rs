@@ -326,7 +326,7 @@ fn missing(destination: &SeriesKey, start: i64, end: i64) -> Result<Incomplete, 
 
 /// Returns the first timestamp after the stored values of a rule. Points of the destination from before the rule are
 /// always there, also while it catches up.
-fn boundary(rule: &RollupRule) -> i64 {
+pub(super) fn boundary(rule: &RollupRule) -> i64 {
     let last_visible = rule.times.last_visible();
     let last_visible = last_visible.max(rule.first_series_period().saturating_sub(1));
     // Nothing can be seen before a new rollup has caught up.
