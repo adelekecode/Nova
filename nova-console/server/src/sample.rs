@@ -21,9 +21,10 @@ const LIVE_STEP: i64 = 2 * time::SECOND;
 pub struct Samples(Mutex<HashMap<Uuid, JoinHandle<()>>>);
 
 impl Samples {
-    pub fn start(&self, id: Uuid, instance: Arc<Instance>) {
+    /// Fills a database as soon as there is an `instance` of it.
+    pub fn start(&self, id: Uuid, instance: impl Future<Output = Arc<Instance>> + Send + 'static) {
         let task = tokio::spawn(async move {
-            if let Err(error) = fill(&instance).await {
+            if let Err(error) = fill(&*instance.await).await {
                 tracing::warn!(database = %id, message = error.message, "sample data stopped");
             }
         });
