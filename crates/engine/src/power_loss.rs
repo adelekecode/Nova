@@ -453,8 +453,9 @@ struct Inner {
     /// Whether to collect images.
     images: Option<Images>,
     space: Space,
-    /// How often a log was synchronized while images were collected.
-    log_syncs: usize,
+    /// For each step that was confirmed on this disk, every log that was in the directory then, with its file and its
+    /// length. See [`Inner::advance_durable`].
+    step_logs: BTreeMap<usize, Vec<(PathBuf, usize, usize)>>,
     /// The files of segments when the disk became [`Space::FullUntilFreed`].
     segments_when_full: Vec<PathBuf>,
     /// How often deleting one of those made room.
@@ -499,7 +500,7 @@ impl Disk {
                 progress,
                 images: collect.then(Images::default),
                 space,
-                log_syncs: 0,
+                step_logs: BTreeMap::new(),
                 segments_when_full: Vec::new(),
                 freed: 0,
             }),
@@ -572,19 +573,27 @@ impl Disk {
                         return Some(Err(io::ErrorKind::StorageFull.into()));
                     }
                     contents.sync();
-                    let is_log = inner.state.now.iter().any(|(path, node)| {
-                        *node == Node::File(file)
-                            && path.extension().is_some_and(|extension| extension == "wal")
-                    });
-                    if is_log {
-                        // Every confirmed step was in the file when it was read above.
-                        inner.progress.durable = inner.progress.confirmed;
-                        inner.log_syncs += 1;
-                    }
                 }
             }
         }
+        inner.advance_durable();
         Some(Ok(()))
+    }
+
+    /// Notes that a step was confirmed, and the logs that were in the directory then.
+    fn confirm(&self, number: usize) {
+        let mut inner = self.lock();
+        inner.update(self.directory.path());
+        inner.progress.confirmed = number + 1;
+        let state = &inner.state;
+        let logs = state.now.iter().filter_map(|(path, node)| {
+            let Node::File(file) = *node else { return None };
+            let is_log = path.extension().is_some_and(|extension| extension == "wal");
+            is_log.then(|| (path.clone(), file, state.files[file].now.len()))
+        });
+        let logs = logs.collect();
+        inner.step_logs.insert(number, logs);
+        inner.advance_durable();
     }
 
     /// Returns whether a file is in the directory. Every synchronization of every test asks this, so it doesn't look at
@@ -611,6 +620,29 @@ impl Disk {
 }
 
 impl Inner {
+    /// Counts the steps that a loss of power can't take anymore, with [`Durability::Fast`]. A step is durable once
+    /// every log that was in the directory when it was confirmed is durable through the length it had then, under a name
+    /// that is durable too, or is gone. So its own log, and every log before it through its end: a start removes a log
+    /// whose log before is torn, and a synchronization of the log before doesn't cover a write in the newer one.
+    ///
+    /// A log that the switch had already begun counts too, if a step's write went to the one before it. That only
+    /// counts a step as durable later than it is.
+    fn advance_durable(&mut self) {
+        let state = &self.state;
+        let is_durable = |(path, file, len): &(PathBuf, usize, usize)| {
+            let contents = &state.files[*file];
+            let is_gone = state.now.get(path) != Some(&Node::File(*file));
+            let is_named = state.durable.get(path) == Some(&Node::File(*file));
+            is_gone || is_named && contents.durable.get(..*len) == contents.now.get(..*len)
+        };
+        while let Some(logs) = self.step_logs.get(&self.progress.durable) {
+            if !logs.iter().all(is_durable) {
+                break;
+            }
+            self.progress.durable += 1;
+        }
+    }
+
     fn use_space(&mut self, reserve: &Path) {
         let has_reserve = reserve.exists();
         self.space = match self.space {
@@ -1066,9 +1098,11 @@ impl Test {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        let mut disk = disk.lock();
-        disk.progress.confirmed = number + 1;
-        if self.options.durability != Durability::Fast {
+        if self.options.durability == Durability::Fast {
+            disk.confirm(number);
+        } else {
+            let mut disk = disk.lock();
+            disk.progress.confirmed = number + 1;
             disk.progress.durable = number + 1;
         }
     }
@@ -1756,16 +1790,15 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     let (disk, watch) = Disk::new(state, Progress::default(), true, Space::Plenty);
     let engine = test.open(&disk).unwrap();
     for number in 0..test.steps.len() {
-        let synced = disk.lock().log_syncs;
         test.step(&engine, &disk, number);
-        // Only a synchronization of the log makes a write durable. Without one, losing power could take everything, and
-        // this would test nothing. It comes within max_unsynced, which is short, so the long limit doesn't depend on
+        // Only synchronizations of the logs make a write durable. Without them, losing power could take everything, and
+        // this would test nothing. They come within max_unsynced, which is short, so the long limit doesn't depend on
         // the speed of the machine.
         let started = Instant::now();
         while matches!(
             test.steps[number],
             Step::Write(_) | Step::SwitchThenWrite(_)
-        ) && disk.lock().log_syncs == synced
+        ) && disk.lock().progress.durable <= number
         {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
