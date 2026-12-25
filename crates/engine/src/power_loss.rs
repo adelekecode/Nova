@@ -1440,6 +1440,7 @@ fn merged_expiry_steps() -> Vec<Step> {
 /// images of its runs, so that they run side by side and none takes long. Different runs hardly ever leave the same
 /// image.
 fn expired_segments_make_room(part: Option<usize>) -> Runs {
+    let part = part.map(|part| (part, 4));
     // The log gets its marks at once, and not only if the test happens to be slow. A mark isn't synchronized by itself. If
     // the disk is full for the write after it, the system can drop the mark too, and what is confirmed later must not
     // end up behind the hole.
@@ -1473,8 +1474,10 @@ fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_
 }
 
 /// A merged segment that the manifest can't list takes the room that it needs. Giving it up makes room again, also when
-/// power is lost before, after, or between the two copies of the manifest. Split as above.
+/// power is lost before, after, or between the two copies of the manifest. Split as above, in eight, since giving up
+/// a segment leaves about twice as many images, most of them in the last runs, which eight parts share.
 fn merged_segment_is_given_up(part: Option<usize>) -> Runs {
+    let part = part.map(|part| (part, 8));
     room_is_made_with_the_power(&merged_expiry_steps(), None, part)
 }
 
@@ -1626,8 +1629,25 @@ fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_4() {
     merged_segment_is_given_up(Some(3));
 }
 
-/// How many tests share the runs of a test that makes room.
-const ROOM_PARTS: usize = 4;
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_5() {
+    merged_segment_is_given_up(Some(4));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_6() {
+    merged_segment_is_given_up(Some(5));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_7() {
+    merged_segment_is_given_up(Some(6));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_8() {
+    merged_segment_is_given_up(Some(7));
+}
 
 /// What the runs of a test that makes room did.
 #[derive(Debug)]
@@ -1643,12 +1663,12 @@ struct Runs {
 const RUNS_AT_ONCE: usize = 8;
 
 /// Runs the steps once for each number of synchronizations after which the disk becomes full, until it never does.
-/// With a part, only the numbers that leave it when divided by [`ROOM_PARTS`], and then recovers every image that
-/// differs from the others. Without one, all of them, several at once and without recovering.
+/// With a part and the number of parts, only the numbers that leave the part when divided by the number of parts, and
+/// then recovers every image that differs from the others. Without one, all of them, several at once and without recovering.
 fn room_is_made_with_the_power(
     steps: &[Step],
     mark_period: Option<Duration>,
-    part: Option<usize>,
+    part: Option<(usize, usize)>,
 ) -> Runs {
     let new_test = || {
         let mut test = Test::new(steps.to_vec());
@@ -1657,13 +1677,13 @@ fn room_is_made_with_the_power(
         test.leaves_all_readable = true;
         test
     };
-    let Some(part) = part else {
+    let Some((part, parts)) = part else {
         return all_runs(&new_test);
     };
     let test = new_test();
     let (mut images, mut seen) = (Vec::new(), HashSet::new());
     let mut freed = 0;
-    for synced in (part..).step_by(ROOM_PARTS) {
+    for synced in (part..).step_by(parts) {
         let Some(found) = fill_up_until_freed(&test, synced, &mut freed) else {
             // Otherwise, this would not test everything.
             assert!(synced > 10, "only {synced}");
