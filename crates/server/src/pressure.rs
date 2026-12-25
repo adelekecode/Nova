@@ -46,7 +46,7 @@ pub struct Pressure {
     /// Wakes requests that wait for memory, which can be more now.
     changed: Notify,
     /// Whether a test chose the level, so that the one of the machine doesn't replace it.
-    #[cfg(all(test, feature = "http"))]
+    #[cfg(test)]
     is_fixed: std::sync::atomic::AtomicBool,
 }
 
@@ -58,7 +58,7 @@ impl Pressure {
 
     /// Changes the level, and returns the one before.
     pub fn set_level(&self, level: u8) -> u8 {
-        #[cfg(all(test, feature = "http"))]
+        #[cfg(test)]
         if self.is_fixed.load(Relaxed) {
             return self.level();
         }
