@@ -35,7 +35,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use nova_engine::ReplicationOptions;
+use nova_engine::{EngineOptions, ReplicationOptions};
 use nova_replication::{
     Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StreamId,
     StreamState, Terms, decide_join,
@@ -265,9 +265,15 @@ fn off(settings: &ReplicationSettings) -> anyhow::Result<Option<Prepared>> {
 }
 
 impl Prepared {
-    /// Returns how the engine gives changes positions, or `None` for a replica that doesn't know its stream yet.
-    #[must_use]
-    pub fn engine_options(&self) -> Option<ReplicationOptions> {
+    /// Sets what an engine has to know before it opens: whether this server follows a primary, and how changes get
+    /// positions, which a replica that doesn't know its stream yet can't say.
+    pub fn set_options(&self, options: &mut EngineOptions) {
+        // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
+        options.is_following = !self.role().accepts_writes();
+        options.replication = self.positions();
+    }
+
+    fn positions(&self) -> Option<ReplicationOptions> {
         if self.state.stream.is_none() {
             return None;
         }
@@ -650,7 +656,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// Starts replication for an engine that was opened with [`Prepared::engine_options`].
+    /// Starts replication for an engine that was opened with [`Prepared::set_options`].
     pub fn start(prepared: Prepared, engine: &SharedEngine) -> Arc<Self> {
         let Prepared {
             path,
@@ -666,8 +672,6 @@ impl Hub {
             wants_copy,
         } = prepared;
         let (durable, _) = watch::channel(());
-        // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
-        engine.set_following(!state.role.accepts_writes());
         let (promotions, promotion_requests) = mpsc::channel(1);
         let hub = Arc::new(Self {
             engine: Arc::clone(engine),

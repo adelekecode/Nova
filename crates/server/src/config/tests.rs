@@ -176,6 +176,7 @@ fn defaults_stay_the_same() {
                 min_free_bytes: None,
             },
             replication: None,
+            is_following: false,
         },
         memory_note: None,
         replication: crate::ReplicationSettings::default(),

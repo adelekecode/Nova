@@ -120,10 +120,10 @@ impl Server {
         speaks: Option<super::Speaks>,
     ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
-        let options = EngineOptions {
-            replication: prepared.as_ref().and_then(super::Prepared::engine_options),
-            ..options
-        };
+        let mut options = options;
+        if let Some(prepared) = &prepared {
+            prepared.set_options(&mut options);
+        }
         let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
         let hub = prepared.map(|prepared| Hub::start(prepared, &engine));
         // Before the replica joins, which the task below begins.
@@ -1207,10 +1207,8 @@ fn idle_replica(directory: &Path) -> (Arc<Engine>, Arc<Hub>) {
         ..ReplicationSettings::default()
     };
     let prepared = prepare(directory, &settings).unwrap().unwrap();
-    let options = EngineOptions {
-        replication: prepared.engine_options(),
-        ..EngineOptions::default()
-    };
+    let mut options = EngineOptions::default();
+    prepared.set_options(&mut options);
     let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
     let hub = Hub::start(prepared, &engine);
     (engine, hub)
@@ -2365,6 +2363,125 @@ async fn a_replica_that_joins_again_stores_nothing_twice() {
         replica.engine.replication_position(),
         primary.engine.replication_position()
     );
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica never calculates the values of a rollup, not even right after its start. They would take the places of its
+/// primary's next changes, and the primary would refuse it from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_with_a_rollup_goes_on_after_each_start() {
+    let primary_directory = data_directory();
+    let primary = Server::start_with(
+        primary_directory.path(),
+        &primary_settings(),
+        small_segments(),
+    )
+    .await;
+    let settings = replica_settings(&primary);
+    let answers = ask(primary.address, &["ROLLUP SET cpu EVERY 1m"]).await;
+    assert!(answers[0].starts_with("OK"), "{answers:?}");
+    let replica_directory = data_directory();
+    let mut replica =
+        Server::start_with(replica_directory.path(), &settings, small_segments()).await;
+    for start in 0..6 {
+        let requests: Vec<_> = (0..10)
+            .map(|minute| format!("WRITE cpu {} 1.5", (start * 10 + minute) * 60_000))
+            .collect();
+        let requests: Vec<_> = requests.iter().map(String::as_str).collect();
+        for answer in ask(primary.address, &requests).await {
+            assert_eq!(answer, "OK");
+        }
+        wait_until("the replica has every change", || {
+            let failure = primary_failure(&replica).unwrap_or_default();
+            assert!(!failure.contains("DIVERGED"), "start {start}: {failure}");
+            replica.engine.replication_position() == primary.engine.replication_position()
+                && replica.timestamps("cpu").len() == primary.timestamps("cpu").len()
+        })
+        .await;
+        assert_eq!(replica.points("cpu"), primary.points("cpu"));
+        replica.stop().await;
+        replica = Server::start_with(replica_directory.path(), &settings, small_segments()).await;
+    }
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Earlier builds could calculate values on a replica right after its start. Its primary refuses it since then, and the
+/// changelog says how it follows again: with an empty data directory in place of the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_with_values_of_its_own_follows_again_with_an_empty_directory() {
+    let (primary_directory, parent) = (data_directory(), data_directory());
+    let primary = Server::start_with(
+        primary_directory.path(),
+        &primary_settings(),
+        small_segments(),
+    )
+    .await;
+    let settings = replica_settings(&primary);
+    let answers = ask(primary.address, &["ROLLUP SET cpu EVERY 1m"]).await;
+    assert!(answers[0].starts_with("OK"), "{answers:?}");
+    let requests: Vec<_> = (0..20)
+        .map(|minute| format!("WRITE cpu {} {minute}", minute * 60_000))
+        .collect();
+    let requests: Vec<_> = requests.iter().map(String::as_str).collect();
+    for answer in ask(primary.address, &requests).await {
+        assert_eq!(answer, "OK");
+    }
+    let directory = parent.path().join("nova");
+    std::fs::create_dir(&directory).unwrap();
+    let replica = Server::start_with(&directory, &settings, small_segments()).await;
+    let has_everything = |replica: &Server| {
+        replica.engine.replication_position() == primary.engine.replication_position()
+            && replica.points("cpu") == primary.points("cpu")
+            && replica.points("cpu:1m:sum") == primary.points("cpu:1m:sum")
+    };
+    wait_until("the replica has every change", || has_everything(&replica)).await;
+    replica.stop().await;
+
+    // As in an earlier build, the engine takes itself for a primary.
+    let prepared = prepare(&directory, &settings).unwrap().unwrap();
+    let mut options = small_segments();
+    prepared.set_options(&mut options);
+    assert!(options.is_following);
+    options.is_following = false;
+    let engine = Engine::open_with_options(&directory, options).unwrap();
+    let own = primary.engine.replication_position();
+    wait_until("values of its own", || engine.replication_position() > own).await;
+    drop((engine, prepared));
+
+    let replica = Server::start_with(&directory, &settings, small_segments()).await;
+    wait_until("the primary refuses it", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("DIVERGED"))
+    })
+    .await;
+    let shown = &ask(replica.address, &["REPLICA"]).await[0];
+    assert!(
+        shown.contains("failure=") && shown.contains("DIVERGED"),
+        "{shown}"
+    );
+    write(primary.address, "cpu", 2_000_000..=2_000_003).await;
+
+    // The steps of the changelog.
+    replica.stop().await;
+    std::fs::rename(&directory, parent.path().join("nova-old")).unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    let mut replica = Server::start_with(&directory, &settings, small_segments()).await;
+    let started = Instant::now();
+    while !has_everything(&replica) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "it doesn't follow again"
+        );
+        // The process starts itself again once it has a copy.
+        if replica.hub.as_ref().unwrap().has_copy() {
+            replica.stop().await;
+            replica = Server::start_with(&directory, &settings, small_segments()).await;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(primary_failure(&replica), None);
+    assert_eq!(replica.timestamps("cpu").len(), 24);
     replica.stop().await;
     primary.stop().await;
 }
