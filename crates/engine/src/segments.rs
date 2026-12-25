@@ -7,7 +7,7 @@ use std::{
 };
 
 use nova_storage::{
-    CheckedSegment, DeletedPoints, LiveSegment, RepairedSegment, Segment, WalError,
+    CheckedSegment, DeletedPoints, LiveSegment, LossNotes, RepairedSegment, Segment, WalError,
 };
 use nova_types::{Retention, SeriesKey};
 
@@ -37,6 +37,8 @@ pub fn list_segments(data_directory: impl AsRef<Path>) -> Result<Vec<LiveSegment
 #[derive(Debug)]
 pub struct SegmentInspection {
     directory: PathBuf,
+    /// The directory of the database, where a repair notes what it leaves out.
+    data_directory: PathBuf,
     segments: Vec<CheckedSegment>,
     deletions: Deletions,
     _lock: File,
@@ -68,6 +70,7 @@ pub fn inspect_segments(
     })?;
     Ok(SegmentInspection {
         directory,
+        data_directory: data_directory.to_owned(),
         segments,
         deletions,
         _lock: lock,
@@ -90,8 +93,19 @@ impl SegmentInspection {
     /// Returns an error without changing anything if a segment cannot be repaired, or another error if a
     /// file cannot be read or written. Every segment is then either as it was or repaired.
     pub fn repair(self, on_repaired: impl FnMut(RepairedSegment)) -> Result<(), EngineError> {
+        let notes = LossNotes {
+            directory: &self.data_directory,
+            noticed_ms: system_time(),
+            fit: |notes, number| crate::gaps::fit_apart(notes, Some(number)),
+        };
         with_deleted_points(&self.deletions, |deleted| {
-            nova_storage::repair_segments(&self.directory, self.segments, deleted, on_repaired)
+            nova_storage::repair_segments(
+                &self.directory,
+                self.segments,
+                deleted,
+                notes,
+                on_repaired,
+            )
         })?;
         Ok(())
     }
@@ -125,14 +139,18 @@ pub fn lock_existing(data_directory: &Path) -> Result<(PathBuf, File), EngineErr
 mod tests {
     use std::{fs, path::Path, sync::Arc};
 
-    use nova_storage::{RepairedSegment, SegmentStore};
+    use nova_storage::{Gap, GapFault, RepairedSegment, SegmentStore};
     use nova_types::{Point, Retention, SeriesKey};
     use tempfile::tempdir;
 
+    use nova_query::{Cancellation, Incomplete, Limits, Operation, Query, Selection, TimeRange};
+
     use super::{SegmentInspection, inspect_segments, list_segments};
     use crate::{
-        Description, Engine, EngineError, SEGMENTS_DIRECTORY_NAME,
-        checkpoint::tests::{damage_block, remove_both, write_both},
+        Description, DiskLimits, Engine, EngineError, RestoreOptions, SEGMENTS_DIRECTORY_NAME,
+        checkpoint::tests::{damage_block, limits, remove_both, write_both},
+        find_losses, restore,
+        retention::tests::wait_until,
         system_time,
     };
 
@@ -178,9 +196,368 @@ mod tests {
         assert_eq!(error.code(), "MISSING_DELETIONS");
     }
 
+    /// The points of a block that a repair left out stay missing: answers say so after every start, and so does the
+    /// status, but the problem of damaged blocks ends, since there is nothing left to repair.
+    #[test]
+    fn answers_still_lack_what_a_repair_left_out() {
+        let directory = tempdir().unwrap();
+        let points: Vec<_> = (0..10_000).map(|time| (time, 1.0)).collect();
+        add_segment(directory.path(), &points);
+        add_segment(directory.path(), &[(20_000, 2.0)]);
+        let path = list_segments(directory.path()).unwrap()[0].path.clone();
+        // The second block, from 4096 to 8191.
+        damage_block(&path, 1);
+        let block = i64::try_from(nova_storage::MAX_BLOCK_POINTS).unwrap();
+        let lost = (block, 2 * block - 1);
+        let points = nova_storage::MAX_BLOCK_POINTS as u64;
+
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(lacked(&engine), [(lost, Some(points))]);
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap().1;
+        wait_until("a note about the block", || stored().len() == 1);
+        assert_eq!(engine.status().damaged_blocks, (1, points));
+        drop(engine);
+
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert_eq!(repair(inspection).len(), 1);
+        // Twice, since a start deletes the files that are no longer in use, and checks the notes again.
+        for _ in 0..2 {
+            let engine = Engine::open(directory.path()).unwrap();
+            wait_until("the notes to be checked", || {
+                engine.shared.signals.is_waiting()
+            });
+            assert_eq!(lacked(&engine), [(lost, Some(points))]);
+            let status = engine.status();
+            assert_eq!(
+                (status.gaps, status.missing_points, status.damaged_blocks),
+                (1, points, (0, 0))
+            );
+            assert_eq!(
+                engine.range(&cpu(), 0, 30_000).unwrap().len(),
+                10_000 - 4096 + 1
+            );
+        }
+
+        // Also once the segment of the repair is merged with newer ones.
+        let repaired = list_segments(directory.path()).unwrap()[0].path.clone();
+        let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
+        let is_merged = || {
+            let memory = engine.shared.read_memory();
+            !memory
+                .disk()
+                .iter()
+                .any(|segment| segment.path() == repaired)
+        };
+        for round in 0..1000 {
+            if is_merged() {
+                break;
+            }
+            let start = 30_000 + round * 100;
+            let records = (start..start + 100).map(|time| (cpu(), Point::new(time, 3.0)));
+            engine.write_batch(records).unwrap();
+            // The kept original is a file more than `wait_until_idle` expects.
+            wait_until("the background thread", || engine.shared.signals.is_idle());
+        }
+        assert!(is_merged());
+        assert_eq!(lacked(&engine), [(lost, Some(points))]);
+        drop(engine);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(lacked(&engine), [(lost, Some(points))]);
+        assert_eq!(engine.status().missing_points, points);
+        drop(engine);
+
+        // A backup has the note, and so does the database restored from it.
+        let engine = Engine::open(directory.path()).unwrap();
+        let places = tempdir().unwrap();
+        let backup = engine.back_up(places.path(), None).unwrap();
+        drop(engine);
+        let restored = places.path().join("restored");
+        let options = RestoreOptions {
+            keep_expired: true,
+            disk: DiskLimits {
+                warn_free_bytes: Some(0),
+                min_free_bytes: Some(0),
+            },
+            allow_damage: None,
+        };
+        restore(&backup.path, &restored, options).unwrap();
+        let engine = Engine::open(&restored).unwrap();
+        assert_eq!(lacked(&engine), [(lost, Some(points))]);
+        assert_eq!(engine.status().missing_points, points);
+    }
+
+    /// A repair notes what it leaves out before the manifest no longer has the segment. If it stops in between, the
+    /// notes of the segment's blocks still count, and the new ones don't, so nothing counts twice, and the loss can't be
+    /// accepted yet. A start forgets the new ones, so that they don't count either when a merge or expiry takes the
+    /// segment away later. A second repair then notes the same once.
+    #[test]
+    fn a_repair_cut_short_counts_nothing_twice() {
+        let directory = tempdir().unwrap();
+        let points: Vec<_> = (0..10_000).map(|time| (time, 1.0)).collect();
+        add_segment(directory.path(), &points);
+        let path = list_segments(directory.path()).unwrap()[0].path.clone();
+        damage_block(&path, 1);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(lacked(&engine).len(), 1);
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap();
+        wait_until("a note about the block", || stored().1.len() == 1);
+        drop(engine);
+        let block = nova_storage::MAX_BLOCK_POINTS as u64;
+        let first = i64::try_from(block).unwrap();
+        let lost = vec![((first, 2 * first - 1), Some(block))];
+
+        // What the repair writes first.
+        let (generation, mut notes) = stored();
+        let mut carried = notes[0].clone();
+        (carried.block, carried.summary) = (None, None);
+        notes.push(carried);
+        nova_storage::store_gaps(directory.path(), generation + 1, &notes).unwrap();
+        let losses = find_losses(directory.path()).unwrap();
+        assert!(losses.all().is_empty());
+        assert!(losses.accept(&[1]).is_err());
+        drop(losses);
+        let counted = |engine: &Engine| {
+            wait_until("the notes to be checked", || {
+                engine.shared.signals.is_waiting()
+            });
+            let status = engine.status();
+            (
+                lacked(engine),
+                status.gaps,
+                status.missing_points,
+                status.damaged_blocks.0,
+            )
+        };
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(counted(&engine), (lost.clone(), 1, block, 1));
+        drop(engine);
+        let notes = stored().1;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].block.is_some());
+
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert_eq!(repair(inspection).len(), 1);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(counted(&engine), (lost, 1, block, 0));
+        drop(engine);
+        let notes = stored().1;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].block, None);
+    }
+
+    /// What a repair left out can be accepted as lost under the number of the damaged segment, once: not before the
+    /// repair, since the segment can be read, and not a second time. A second repair doesn't bring it back.
+    #[test]
+    fn a_loss_that_a_repair_left_can_be_accepted_once() {
+        let directory = tempdir().unwrap();
+        let points: Vec<_> = (0..10_000).map(|time| (time, 1.0)).collect();
+        add_segment(directory.path(), &points);
+        let path = list_segments(directory.path()).unwrap()[0].path.clone();
+        damage_block(&path, 1);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(lacked(&engine).len(), 1);
+        let stored = || nova_storage::load_gaps(directory.path()).unwrap().1;
+        wait_until("a note about the block", || stored().len() == 1);
+        drop(engine);
+        let accept = || {
+            let losses = find_losses(directory.path()).unwrap();
+            let numbers: Vec<_> = losses.all().keys().copied().collect();
+            (numbers, losses.accept(&[1]).is_ok())
+        };
+        assert_eq!(accept(), (vec![], false));
+
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert_eq!(repair(inspection).len(), 1);
+        assert_eq!(accept(), (vec![1], true));
+        assert!(stored().is_empty());
+        assert_eq!(accept(), (vec![], false));
+        let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+        assert!(repair(inspection).is_empty());
+        assert!(stored().is_empty());
+        let engine = Engine::open(directory.path()).unwrap();
+        wait_until("the notes to be checked", || {
+            engine.shared.signals.is_waiting()
+        });
+        assert!(lacked(&engine).is_empty());
+        let status = engine.status();
+        assert_eq!((status.gaps, status.missing_points), (0, 0));
+    }
+
+    /// Notes of lost segments, of the series `gone`, more than fit into `GAPS` without joining them.
+    fn many_notes() -> Vec<Gap> {
+        (1_000..1_000 + crate::gaps::MAX_WIDE as u64 + 100)
+            .map(|segment| {
+                let start = i64::try_from(segment).unwrap() * 100;
+                Gap {
+                    segment,
+                    block: None,
+                    fault: GapFault::Unusable,
+                    series: Some("gone".parse().unwrap()),
+                    start,
+                    end: start + 10,
+                    points: 3,
+                    noticed_ms: 0,
+                    summary: None,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns whether a range of `cpu` is within what a query says it lacks.
+    fn lacks_all(lacked: &[((i64, i64), Option<u64>)], (start, end): (i64, i64)) -> bool {
+        lacked
+            .iter()
+            .any(|&((first, last), _)| first <= start && end <= last)
+    }
+
+    /// A repair of one segment is cut short after it noted what it leaves out, and a second repair replaces both, also
+    /// with more notes than fit into `GAPS`. After each start, and in a database restored from a backup, everything lost
+    /// is still said to be missing, and where there was room, nothing counts twice.
+    #[test]
+    fn losses_stay_through_repairs_cut_short_and_notes_that_are_joined() {
+        let block = i64::try_from(nova_storage::MAX_BLOCK_POINTS).unwrap();
+        let lost = [
+            (block, 2 * block - 1),
+            (20_000 + block, 20_000 + 2 * block - 1),
+        ];
+        for with_many in [false, true] {
+            let directory = tempdir().unwrap();
+            for first in [0, 20_000] {
+                let points: Vec<_> = (first..first + 10_000).map(|time| (time, 1.0)).collect();
+                add_segment(directory.path(), &points);
+            }
+            for segment in list_segments(directory.path()).unwrap() {
+                damage_block(&segment.path, 1);
+            }
+            let engine = Engine::open(directory.path()).unwrap();
+            assert_eq!(lacked(&engine).len(), 2);
+            let stored = || nova_storage::load_gaps(directory.path()).unwrap();
+            wait_until("notes about the blocks", || stored().1.len() == 2);
+            drop(engine);
+            if with_many {
+                let (generation, mut notes) = stored();
+                notes.extend(many_notes());
+                let notes = crate::gaps::fit(notes);
+                nova_storage::store_gaps(directory.path(), generation + 1, &notes).unwrap();
+            }
+
+            let manifest = directory
+                .path()
+                .join(SEGMENTS_DIRECTORY_NAME)
+                .join("MANIFEST.tmp");
+            fs::create_dir(&manifest).unwrap();
+            let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+            assert!(inspection.repair(|_| {}).is_err());
+            fs::remove_dir(&manifest).unwrap();
+            let inspection = inspect_segments(directory.path(), FOREVER).unwrap();
+            assert_eq!(repair(inspection).len(), 2);
+
+            let check = |engine: &Engine| {
+                wait_until("the notes to be checked", || {
+                    engine.shared.signals.is_waiting()
+                });
+                let found = lacked(engine);
+                for range in lost {
+                    assert!(
+                        lacks_all(&found, range),
+                        "{with_many}: {range:?} in {found:?}"
+                    );
+                }
+                let status = engine.status();
+                if with_many {
+                    let wide = engine.shared.gaps.wide();
+                    for note in many_notes() {
+                        assert!(crate::gaps::tests::covered(&wide, &note), "{note:?}");
+                    }
+                } else {
+                    let points = 2 * block.unsigned_abs();
+                    assert_eq!((status.gaps, status.missing_points), (2, points));
+                }
+            };
+            for _ in 0..2 {
+                check(&Engine::open(directory.path()).unwrap());
+            }
+            let engine = Engine::open(directory.path()).unwrap();
+            let places = tempdir().unwrap();
+            let backup = engine.back_up(places.path(), None).unwrap();
+            drop(engine);
+            let restored = places.path().join("restored");
+            let options = RestoreOptions {
+                keep_expired: true,
+                disk: DiskLimits {
+                    warn_free_bytes: Some(0),
+                    min_free_bytes: Some(0),
+                },
+                allow_damage: None,
+            };
+            restore(&backup.path, &restored, options).unwrap();
+            for _ in 0..2 {
+                check(&Engine::open(&restored).unwrap());
+            }
+        }
+    }
+
+    /// A loss that is joined with others, and has the number of a segment that can be read, can be listed and accepted.
+    /// That ends the notes that say what is lost, and nothing of the segment.
+    #[test]
+    fn a_joined_loss_can_be_accepted() {
+        let directory = tempdir().unwrap();
+        let live = 1_000 + crate::gaps::MAX_WIDE as u64 + 1_000;
+        add_segment_from(directory.path(), live, &[(1, 1.0), (2, 2.0)]);
+        let mut notes = many_notes();
+        // What didn't fit of the notes of blocks of the live segment.
+        notes.push(Gap {
+            segment: live,
+            series: Some(cpu()),
+            start: 0,
+            end: 10,
+            ..notes[0].clone()
+        });
+        let notes = crate::gaps::fit(notes);
+        nova_storage::store_gaps(directory.path(), 1, &notes).unwrap();
+        let joined = |notes: &[Gap]| {
+            let joined = notes.iter().filter(|note| note.segment == live);
+            joined.count()
+        };
+        assert_eq!(joined(&notes), 1);
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(joined(&engine.shared.gaps.wide()), 1);
+        drop(engine);
+
+        let losses = find_losses(directory.path()).unwrap();
+        let loss = &losses.all()[&live];
+        assert_eq!(loss.notes.len(), 1);
+        assert_eq!(loss.notes[0].series, None);
+        losses.accept(&[live]).unwrap();
+        drop(losses);
+        let (_, left) = nova_storage::load_gaps(directory.path()).unwrap();
+        assert_eq!((joined(&left), left.len()), (0, notes.len() - 1));
+        let engine = Engine::open(directory.path()).unwrap();
+        assert_eq!(engine.range(&cpu(), 0, 10).unwrap().len(), 2);
+    }
+
+    /// What a query of all points of `cpu` lacks: the times, and at most how many points.
+    fn lacked(engine: &Engine) -> Vec<((i64, i64), Option<u64>)> {
+        let range = TimeRange::new(0, 30_000).unwrap();
+        let query = Query::new(Selection::Series(vec![cpu()]), range, Operation::Points).unwrap();
+        let result = engine.query(&query, &Limits::default(), &Cancellation::new());
+        let incomplete = result.unwrap().incomplete;
+        let times = |missing: &Incomplete| (missing.range.start(), missing.range.end());
+        incomplete
+            .iter()
+            .map(|missing| (times(missing), missing.points))
+            .collect()
+    }
+
     /// Adds a live segment to a closed database, and returns nothing that keeps its file in use.
     fn add_segment(directory: &Path, points: &[(i64, f64)]) {
+        add_segment_from(directory, 0, points);
+    }
+
+    /// Adds a segment with a number of at least `first`.
+    fn add_segment_from(directory: &Path, first: u64, points: &[(i64, f64)]) {
         let mut store = SegmentStore::open(directory.join(SEGMENTS_DIRECTORY_NAME)).unwrap();
+        store.skip_segments_before(first);
         let mut writer = store.create_segment().unwrap();
         let points = points.iter().map(|&(time, value)| Point::new(time, value));
         writer.add_series(&Arc::new(cpu()), points).unwrap();

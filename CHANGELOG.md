@@ -278,7 +278,10 @@ Nova has not had a release yet.
   write and a copy of each original log.
 - `nova-server repair` also checks segments. It names the series and times in damaged blocks, and earlier values that
   can become visible again. With `--apply` it writes new segments without those blocks and keeps the originals. Points
-  that are intact are kept, even if their description in the file is wrong.
+  that are intact are kept, even if their description in the file is wrong. Answers and `points_missing` go on saying
+  what it left out, after restarts, merges and restores, until those points would have expired, were deleted, or
+  the loss is accepted.
+  [Repairing damaged segments](docs/OPERATIONS.md#repairing-damaged-segments)
 - `nova-server segments` lists a stopped server's segments with their sizes, series, points, and times.
 - Writing a timestamp again replaces its value, and points can be written in any order.
 - Stable error codes: errors are sent as `ERR <CODE> <message>`.
@@ -444,9 +447,9 @@ Nova has not had a release yet.
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
 - **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
-  queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). Nova only takes the query
-  apart then, since that can need many times as much memory as the text. A mistake in it is still answered at once. A
-  request without `Content-Length` now gives back what it didn't need as soon as its body is there.
+  queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
+  is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
+  is there.
 - **Queries of all other clients count as memory while they wait for others.** What the client asked for, and the text of
   it, share a third of `max_waiting_bytes`, less while memory is short. One that doesn't fit is refused at once with
   `MEMORY_LIMIT` and can come again later. One alone always fits, and one that doesn't have to wait isn't counted.
@@ -462,6 +465,16 @@ Nova has not had a release yet.
   primary could hand over to it, and a loss of power before their points were in a segment took them from the new
   primary. A replica now starts a new log after such a failure, and confirms the changes only once their points are in
   a segment.
+- **Rollups and rules count old points at once.** If another series had newer points, the periods of points that came
+  after them were missing from the destination of `TS.CREATERULE` and from queries by the name of a rollup, until the
+  next round. Afterwards, `TS.RANGE` could also show the period that hadn't ended without `LATEST`. Now the periods that
+  got points since the last round are calculated from the points, also when a point comes late, and only the points of
+  the source decide which period has ended, as in Redis. A replica still has old points in a rollup only once the
+  primary has sent the values.
+- **A rollup no longer lacks a period after a break.** If nothing was written for longer than points are kept, the last
+  period from before could be missing from queries by the name of a rollup and from the destination of
+  `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the
+  time, and is now shown before its points are removed.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
