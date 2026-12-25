@@ -117,7 +117,7 @@ impl Session<'_> {
             None => queries.into_owned(),
         };
         let max_text_bytes = self.limits.max_request_bytes;
-        let answer = queries.run((), 0, move |runner, ()| {
+        let answer = queries.run((), move |runner, ()| {
             let request = read(&form).map_err(|failure| failure.refusal)?;
             // Once the text is gone, its memory is free for others.
             drop(form);

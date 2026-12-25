@@ -42,6 +42,7 @@ use crate::{
     admin::{self, Client, Description, Running, Written},
     commands::{self, Prepared, Refusal},
     features::features,
+    incoming::{AHEAD_BYTES, BASE_BYTES, Overdue, Room, Taken},
     logins::{Account, Entry, Fingerprint, LoginError, Seat, ViewStamp},
     monitor::RequestKind,
     redis::{self, Connection},
@@ -59,14 +60,13 @@ static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 /// Commands that create series are carried out once they take this many bytes of memory, even if more follow.
 const MAX_CREATION_BYTES: usize = 256 * 1024;
-/// How much is read at once at first. This doubles while a client sends more.
-const MIN_READ_BYTES: usize = 8 * 1024;
-const MAX_READ_BYTES: usize = 64 * 1024;
+/// How much memory for answers a connection keeps once they were sent.
+const KEPT_OUTPUT_BYTES: usize = 64 * 1024;
 /// Answers are sent once there are this many bytes, or no more requests.
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Requests wait once this many bytes of answers were not taken by the client. Many clients send all
 /// requests of a pipeline before they read the first answer, so this decides how long one can be.
-const MAX_UNSENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_UNSENT_BYTES: usize = 16 * 1024 * 1024;
 /// From this length on, an answer takes the place of the empty output instead of being copied into it. Shorter ones
 /// are copied, so that the output keeps its room for the next.
 const LONG_ANSWER_BYTES: usize = 64 * 1024;
@@ -475,20 +475,22 @@ pub async fn serve(
     let mut session = Session::new(reader, writer, services, shutdown, limits, slot);
     session.forget_login(slot.accepted());
     loop {
-        let end = session.answer_all().await?;
-        if !end && !*session.shutdown.borrow() && session.read_on().await? {
+        let end = session.answer_all().await? || *session.shutdown.borrow();
+        if end {
+            session.leave_requests();
+        } else if session.read_on().await? {
             continue;
         }
         session.finish_writes().await;
-        if end || *session.shutdown.borrow() {
+        if end {
             session.send().await?;
             if let (Some(from), Some(hub)) = (session.voting.take(), &services.replication) {
                 let Session {
                     input, shutdown, ..
                 } = session;
-                let rest = input.bytes[input.start..].to_vec();
+                let (reader, rest) = input.into_parts();
                 let hub = Arc::clone(hub);
-                return replication::serve_voter(input.reader, rest, hub, from, shutdown).await;
+                return replication::serve_voter(reader, rest, hub, from, shutdown).await;
             }
             if let (Some(place), Some(hub)) = (session.replicating.take(), &services.replication) {
                 let Session {
@@ -497,17 +499,10 @@ pub async fn serve(
                     shutdown,
                     ..
                 } = session;
-                let rest = input.bytes[input.start..].to_vec();
+                let (reader, rest) = input.into_parts();
                 let hub = Arc::clone(hub);
-                return replication::serve_replica(
-                    input.reader,
-                    writer,
-                    rest,
-                    hub,
-                    place,
-                    shutdown,
-                )
-                .await;
+                return replication::serve_replica(reader, writer, rest, hub, place, shutdown)
+                    .await;
             }
             break;
         }
@@ -517,13 +512,23 @@ pub async fn serve(
         if !is_sending {
             slot.wait();
         }
+        let max_bytes = session.max_request_bytes();
+        let patience = session.patience();
         tokio::select! {
-            read = session.input.fill() => {
+            read = session.input.fill(max_bytes, patience) => match read? {
                 // A request that was cut off isn't carried out, since a part of it may be missing.
-                if read? == 0 {
+                Ok(0) => {
+                    session.leave_requests();
                     return session.send().await;
                 }
-            }
+                Ok(_) => {}
+                Err(Overdue) => {
+                    session.give_up_request(patience);
+                    session.leave_requests();
+                    session.send().await?;
+                    break;
+                }
+            },
             // Some clients only read answers after they have sent everything.
             written = timeout(
                 limits.client_idle_timeout,
@@ -534,11 +539,13 @@ pub async fn serve(
             }
             () = slot.evicted() => {
                 session.say_goodbye();
+                session.leave_requests();
                 session.send().await?;
                 break;
             }
             () = sleep_until(login_until.unwrap_or_else(time::Instant::now)), if login_until.is_some() => {
                 session.say_goodbye();
+                session.leave_requests();
                 session.send().await?;
                 break;
             }
@@ -549,12 +556,14 @@ pub async fn serve(
             }
             () = until_changed(session.known.as_mut()) => {
                 if !session.update_rights() {
+                    session.leave_requests();
                     session.send().await?;
                     break;
                 }
             }
         }
     }
+    session.leave_requests();
     // This can also have something to send.
     timeout(limits.client_idle_timeout, session.writer.shutdown())
         .await
@@ -584,7 +593,7 @@ struct Session<'a, R, W> {
     services: &'a Services,
     slot: &'a Slot,
     limits: ServerLimits,
-    input: Input<R>,
+    input: Input<'a, R>,
     writer: W,
     /// Not set until something arrives.
     protocol: Option<Protocol>,
@@ -598,9 +607,13 @@ struct Session<'a, R, W> {
     creations: Vec<Creation<'a>>,
     /// Estimated memory that these take.
     creation_bytes: usize,
+    /// Counts that memory once it is more than a little.
+    creation_room: Option<Taken<'a>>,
     /// Answers, of which the first `sent` bytes were sent.
     output: Vec<u8>,
     sent: usize,
+    /// How much the client has taken since the time that it has for that began again.
+    taken_bytes: usize,
     /// Whether the writer may still have a part of those.
     needs_flush: bool,
     /// Who has logged in.
@@ -713,15 +726,20 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             slot,
             limits,
             writer,
-            input: Input::new(reader),
+            input: Input::new(
+                reader,
+                Room::new(&services.incoming, &services.monitor.pressure),
+            ),
             protocol: None,
             pending: VecDeque::new(),
             pending_bytes: 0,
             collector: Collector::new(&services.queue),
             creations: Vec::new(),
             creation_bytes: 0,
+            creation_room: None,
             output: Vec::new(),
             sent: 0,
+            taken_bytes: 0,
             needs_flush: false,
             user: None,
             recorded: None,
@@ -773,8 +791,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             if is_last {
                 return Ok(true);
             }
-            if self.pending_bytes >= MAX_PENDING_BYTES || self.creation_bytes >= MAX_CREATION_BYTES
-            {
+            if self.pending_bytes >= MAX_PENDING_BYTES || !self.may_collect() {
                 self.finish_writes().await;
             }
             if self.output.len() >= MAX_OUTPUT_BYTES {
@@ -805,13 +822,17 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             return Ok(false);
         }
         self.collector.hand_over();
-        // Waits for nothing. Nothing is lost if it doesn't read.
-        let read = tokio::select! {
-            biased;
-            read = self.input.fill() => read?,
-            () = std::future::ready(()) => 0,
-        };
-        Ok(read > 0)
+        Ok(self.input.read_on(self.max_request_bytes()).await? > 0)
+    }
+
+    /// Drops the requests that will not be answered anymore, and gives back their room. A connection that ends does this
+    /// before anything else, because its client may be slow to take the last answers.
+    fn leave_requests(&mut self) {
+        // Another server that begins to vote or to replicate can have sent more already.
+        if self.voting.is_none() && self.replicating.is_none() {
+            self.input.forget_all();
+        }
+        self.input.room.give_back();
     }
 
     /// Answers one request, or starts to. Returns whether the connection has to end.
@@ -1001,6 +1022,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     /// Waiting for the client isn't enough. It may only read after it has sent everything, as all others may
     /// that take the room. With the turn, one of them can always finish, and then makes room for the next.
     async fn wait_for_room(&mut self) -> anyhow::Result<()> {
+        self.input.settle();
         let total = self.reservation.total;
         let user = self.reservation.user().cloned();
         let pressure = &self.services.monitor.pressure;
@@ -1030,20 +1052,58 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     self.reservation.count_refused();
                     return Err(stalled(stall_timeout));
                 }
+                Overdue = self.input.room.held_up(self.limits.client_idle_timeout) => {
+                    return Err(self.give_up_answers());
+                }
             }
         }
+    }
+
+    /// The longest request that the client may send now.
+    fn max_request_bytes(&self) -> usize {
+        let bytes = self.limits.max_request_bytes;
+        if self.guest.is_some() {
+            MAX_GUEST_REQUEST_BYTES.min(bytes)
+        } else {
+            self.services.monitor.pressure.max_request_bytes(bytes)
+        }
+    }
+
+    /// How long a long request may take to arrive once others wait for its memory.
+    fn patience(&self) -> Duration {
+        let pressure = &self.services.monitor.pressure;
+        pressure.stall_timeout(self.limits.client_idle_timeout)
+    }
+
+    /// Says that the connection ends because a request took too long to arrive.
+    fn give_up_request(&mut self, patience: Duration) {
+        self.services.incoming.count_closed();
+        let refusal = Refusal::new(
+            "MEMORY_LIMIT",
+            format!(
+                "the request didn't arrive completely within {} ms, and others need its memory",
+                patience.as_millis()
+            ),
+        );
+        let metrics = &self.services.monitor.metrics;
+        metrics.count_connection_error(refusal.code);
+        self.answer(Err(refusal));
+    }
+
+    /// Counts that the connection ends because its client is too slow to take answers.
+    fn give_up_answers(&self) -> anyhow::Error {
+        self.services.incoming.count_closed();
+        anyhow!(
+            "client took less than {MAX_UNSENT_BYTES} bytes of its answers in {} ms, and others need the memory of its requests",
+            self.limits.client_idle_timeout.as_millis()
+        )
     }
 
     /// Reads the next request, or returns `None` if its end hasn't arrived. Fails if nothing after it can
     /// be understood.
     fn next_request(&mut self) -> Result<Option<Request>, Refusal> {
         let is_guest = self.guest.is_some();
-        let max_bytes = if is_guest {
-            MAX_GUEST_REQUEST_BYTES.min(self.limits.max_request_bytes)
-        } else {
-            let pressure = &self.services.monitor.pressure;
-            pressure.max_request_bytes(self.limits.max_request_bytes)
-        };
+        let max_bytes = self.max_request_bytes();
         let too_large = || {
             if is_guest {
                 login_needed()
@@ -1135,13 +1195,15 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 return self.submit(writes, kind, started, running).await;
             }
             Ok(Prepared::Read(command)) => {
+                if !command.is_immediate() {
+                    self.input.settle();
+                }
                 self.finish_writes().await;
                 let queries = self
                     .services
                     .queries
                     .for_user(self.reservation.user(), self.view.as_ref());
-                let answered =
-                    commands::execute(command, self.services, &queries, self.input.held()).await;
+                let answered = commands::execute(command, self.services, &queries).await;
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
             }
@@ -1214,13 +1276,15 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                 return self.submit(writes, kind, started, running).await;
             }
             Ok(timeseries::Prepared::Rule(command)) => {
+                self.input.settle();
                 self.finish_writes().await;
-                let answered = rollups::execute_rule(command, &self.services.engine).await;
+                let answered = rollups::execute_rule(command, self.services).await;
                 let answered = answered.map(|answer| (answer, None));
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
             }
             Ok(timeseries::Prepared::Read(command)) => {
+                self.input.settle();
                 self.finish_writes().await;
                 let version = match self.protocol {
                     Some(Protocol::Resp(version)) => version,
@@ -1230,8 +1294,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     .services
                     .queries
                     .for_user(self.reservation.user(), self.view.as_ref());
-                let answered =
-                    timeseries::read(command, &queries, self.input.held(), version).await;
+                let answered = timeseries::read(command, &queries, version).await;
                 let answered = answered.map(|answered| (answered.answer, Some(answered.room)));
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
@@ -1249,6 +1312,21 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         creation.writes = creation.writes.map(Writes::pack);
         self.creation_bytes += creation_bytes(creation.series.as_ref(), creation.writes.as_ref());
         self.creations.push(creation);
+    }
+
+    /// Whether commands that create series can wait for more of them. All of them together have a limit, and beyond a
+    /// little memory they need room, as requests do. Without it, they are carried out at once.
+    fn may_collect(&mut self) -> bool {
+        if self.creation_bytes > BASE_BYTES && self.creation_room.is_none() {
+            let services: &'a Services = self.services;
+            let (incoming, pressure) = (&services.incoming, &services.monitor.pressure);
+            self.creation_room = incoming.collect(MAX_CREATION_BYTES, pressure);
+            if self.creation_room.is_none() {
+                self.creation_room = Some(incoming.count(self.creation_bytes));
+                return false;
+            }
+        }
+        self.creation_bytes < MAX_CREATION_BYTES
     }
 
     /// Creates all series that wait for it before some writes, and returns those.
@@ -1278,6 +1356,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             series.extend(wanted);
         }
         let results = timeseries::create(&self.services.engine, series).await;
+        self.creation_room = None;
         let mut results = results.into_iter();
         for (creation, is_new) in creations.into_iter().zip(is_new) {
             let result = if is_new { results.next() } else { None };
@@ -1310,7 +1389,16 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     ) {
         let count = writes.parts.len();
         let commits = match writes.parts.unpack() {
-            Ok(parts) => self.collector.add(Parts::Ready(parts)).await,
+            Ok(parts) => {
+                let (input, incoming) = (&mut self.input, &self.services.incoming);
+                // They take the place of the text that they came from.
+                let before_waiting = |bytes| {
+                    input.settle();
+                    incoming.count(bytes)
+                };
+                let parts = Parts::Ready(parts);
+                self.collector.add_counted(parts, before_waiting).await
+            }
             Err(error) => (0..count).map(|_| Err(error.clone())).collect(),
         };
         self.pending_bytes += pending_bytes(&commits);
@@ -1625,6 +1713,9 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
 
     /// Waits until everything is stored that clients sent so far, and answers it.
     async fn finish_writes(&mut self) {
+        if !(self.pending.is_empty() && self.creations.is_empty()) {
+            self.input.make_way();
+        }
         self.create_series().await;
         self.finish_pending().await;
     }
@@ -1704,17 +1795,33 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         }
     }
 
-    /// Sends all answers, however long the client takes.
+    /// Sends all answers. The client can take as long as it likes, unless others need the room of its next requests.
     async fn send(&mut self) -> anyhow::Result<()> {
-        let unsent = &self.output[self.sent..];
+        self.input.settle();
+        let idle_timeout = self.limits.client_idle_timeout;
         let stall_timeout = if self.guest.is_some() {
-            GUEST_STALL_TIMEOUT.min(self.limits.client_idle_timeout)
+            GUEST_STALL_TIMEOUT.min(idle_timeout)
         } else {
-            self.limits.client_idle_timeout
+            idle_timeout
         };
-        write_response(&mut self.writer, unsent, stall_timeout).await?;
-        self.sent = self.output.len();
-        self.needs_flush = false;
+        loop {
+            // After the last one, the writer passes on what it kept.
+            let is_last = self.unsent() == 0;
+            let written = tokio::select! {
+                biased;
+                written = timeout(
+                    stall_timeout,
+                    write_more(&mut self.writer, &self.output[self.sent..]),
+                ) => written.map_err(|_| stalled(stall_timeout))??,
+                Overdue = self.input.room.held_up(idle_timeout) => {
+                    return Err(self.give_up_answers());
+                }
+            };
+            self.note_written(written);
+            if is_last {
+                break;
+            }
+        }
         self.forget_sent();
         self.reservation.resize(0);
         Ok(())
@@ -1750,6 +1857,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     const fn note_written(&mut self, written: usize) {
         self.sent += written;
         self.needs_flush = written > 0;
+        self.taken_bytes += written;
+        if self.taken_bytes >= MAX_UNSENT_BYTES {
+            self.taken_bytes = 0;
+            self.input.room.go_on();
+        }
     }
 
     const fn unsent(&self) -> usize {
@@ -1770,7 +1882,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         self.sent = 0;
         // After a large answer, the memory isn't needed while waiting for the next request.
         self.output
-            .shrink_to(MAX_READ_BYTES.max(self.output.len() * 2));
+            .shrink_to(KEPT_OUTPUT_BYTES.max(self.output.len() * 2));
     }
 }
 
@@ -1815,29 +1927,34 @@ fn too_large(max_bytes: usize) -> Refusal {
 struct TooLong;
 
 /// What has arrived but was not used yet.
-struct Input<R> {
+///
+/// Up to [`BASE_BYTES`] of it aren't counted. To hold more, it needs room among all connections.
+struct Input<'a, R> {
     reader: R,
     bytes: Vec<u8>,
+    room: Room<'a>,
     /// Where the part starts that was not used yet.
     start: usize,
     /// How many bytes of that part were searched for the end of a line, without success.
     searched: usize,
     /// How long that part must be before it can contain a complete request, as far as is known.
     needed: usize,
+    /// How much is read at once if there is room. This doubles while a client sends more.
     read_bytes: usize,
     /// Whether the last read took as much as it could, so that more is likely to wait.
     was_full: bool,
 }
 
-impl<R: AsyncRead + Unpin> Input<R> {
-    const fn new(reader: R) -> Self {
+impl<'a, R: AsyncRead + Unpin> Input<'a, R> {
+    const fn new(reader: R, room: Room<'a>) -> Self {
         Self {
             reader,
             bytes: Vec::new(),
+            room,
             start: 0,
             searched: 0,
             needed: 0,
-            read_bytes: MIN_READ_BYTES,
+            read_bytes: BASE_BYTES,
             was_full: false,
         }
     }
@@ -1846,15 +1963,11 @@ impl<R: AsyncRead + Unpin> Input<R> {
         &self.bytes[self.start..]
     }
 
-    /// How much memory this takes, without what every connection has.
-    const fn held(&self) -> usize {
-        self.bytes.capacity().saturating_sub(MIN_READ_BYTES)
-    }
-
-    fn consume(&mut self, length: usize) {
+    const fn consume(&mut self, length: usize) {
         self.start += length;
         self.searched = 0;
         self.needed = 0;
+        self.room.finish_request();
     }
 
     /// Returns the next line with its end, or `None` if that hasn't arrived. Fails if the line is longer
@@ -1873,23 +1986,173 @@ impl<R: AsyncRead + Unpin> Input<R> {
         Ok(Some(&rest[..length]))
     }
 
-    /// Waits until more arrives, and returns how much. Nothing is lost if this is cancelled.
-    async fn fill(&mut self) -> io::Result<usize> {
+    /// Waits until more arrives, and returns how much, or that the rest of a request took too long although others
+    /// need its room. A request can have `max_bytes`. Nothing is lost if this is cancelled.
+    async fn fill(
+        &mut self,
+        max_bytes: usize,
+        patience: Duration,
+    ) -> io::Result<Result<usize, Overdue>> {
+        self.forget_used();
+        // Everything that arrived completely was answered.
+        self.room.go_on();
+        if self.is_full() {
+            self.room.grow(self.whole(max_bytes)).await;
+        } else {
+            self.adjust_room(max_bytes);
+        }
+        if self.room.bytes() > 0 {
+            // It keeps its room for as long as there is always something to read.
+            if let Some(read) = self.try_read().await? {
+                return Ok(Ok(read));
+            }
+            if self.bytes.len() >= BASE_BYTES {
+                let wanted = self.prepare();
+                let mut limited = (&mut self.reader).take(wanted as u64);
+                let read = tokio::select! {
+                    read = limited.read_buf(&mut self.bytes) => read?,
+                    overdue = self.room.overdue(patience) => return Ok(Err(overdue)),
+                };
+                return Ok(Ok(self.note_read(read, wanted)));
+            }
+            self.give_back();
+        }
+        Ok(Ok(self.read().await?))
+    }
+
+    /// Reads what has arrived already, and returns how much. This never waits, not even for room.
+    async fn read_on(&mut self, max_bytes: usize) -> io::Result<usize> {
+        self.forget_used();
+        if self.is_full() {
+            if !self.room.try_grow(self.whole(max_bytes)) {
+                return Ok(0);
+            }
+        } else {
+            self.adjust_room(max_bytes);
+        }
+        Ok(self.try_read().await?.unwrap_or(0))
+    }
+
+    /// Whether nothing more can be read without more room.
+    fn is_full(&self) -> bool {
+        self.bytes.len() >= BASE_BYTES + self.room.bytes()
+    }
+
+    /// The room that is enough for any request.
+    fn whole(&self, max_bytes: usize) -> usize {
+        max_bytes.max(self.room.bytes() + BASE_BYTES)
+    }
+
+    /// Takes room to read ahead if that is likely to help, or gives back what others need more.
+    fn adjust_room(&mut self, max_bytes: usize) {
+        if self.room.bytes() == 0 {
+            if self.was_full && max_bytes > BASE_BYTES {
+                self.room.read_ahead();
+            }
+        } else if self.bytes.len() < BASE_BYTES && self.room.is_wanted() {
+            self.give_back();
+        }
+    }
+
+    /// Reads as much as there is room for, or returns `None` if nothing has arrived.
+    async fn try_read(&mut self) -> io::Result<Option<usize>> {
+        let read = tokio::select! {
+            biased;
+            read = self.read() => Some(read?),
+            () = std::future::ready(()) => None,
+        };
+        if read.is_none() {
+            // The next one would most likely find nothing either.
+            self.was_full = false;
+        }
+        Ok(read)
+    }
+
+    /// Reads as much as there is room for.
+    async fn read(&mut self) -> io::Result<usize> {
+        let wanted = self.prepare();
+        let mut limited = (&mut self.reader).take(wanted as u64);
+        let read = limited.read_buf(&mut self.bytes).await?;
+        Ok(self.note_read(read, wanted))
+    }
+
+    /// Makes the buffer large enough for the next read, and returns how much that may take.
+    fn prepare(&mut self) -> usize {
+        let most = BASE_BYTES + self.room.bytes();
+        let step = if self.room.bytes() == 0 || self.room.is_extra() {
+            BASE_BYTES
+        } else {
+            self.read_bytes
+        };
+        let length = self.bytes.len();
+        let wanted = step.min(most - length);
+        if self.bytes.capacity() < length + wanted {
+            let capacity = (self.bytes.capacity() * 2).clamp(length + wanted, most);
+            self.bytes.reserve_exact(capacity - length);
+        }
+        wanted
+    }
+
+    fn note_read(&mut self, read: usize, wanted: usize) -> usize {
+        self.was_full = read == wanted;
+        self.read_bytes = if self.was_full {
+            (self.read_bytes * 2).min(AHEAD_BYTES)
+        } else {
+            BASE_BYTES
+        };
+        read
+    }
+
+    fn forget_used(&mut self) {
         self.bytes.drain(..self.start);
         self.start = 0;
-        if self.bytes.is_empty() {
-            self.bytes.shrink_to(self.read_bytes);
+    }
+
+    /// Gives back all room. There must not be more than fits without it.
+    fn give_back(&mut self) {
+        self.bytes.shrink_to(BASE_BYTES);
+        self.room.give_back();
+    }
+
+    /// Gives back the room that the requests after this one don't need. Whoever waits for something else than its
+    /// client does this first.
+    fn settle(&mut self) {
+        self.room.step_aside();
+        if self.room.bytes() == 0 {
+            return;
         }
-        self.bytes.reserve(self.read_bytes);
-        let mut limited = (&mut self.reader).take(self.read_bytes as u64);
-        let read = limited.read_buf(&mut self.bytes).await?;
-        self.was_full = read == self.read_bytes;
-        self.read_bytes = if self.was_full {
-            (self.read_bytes * 2).min(MAX_READ_BYTES)
-        } else {
-            MIN_READ_BYTES
-        };
-        Ok(read)
+        let rest = self.rest().len();
+        if rest <= BASE_BYTES {
+            self.forget_used();
+            self.give_back();
+        } else if self.room.bytes() > AHEAD_BYTES
+            && rest <= BASE_BYTES + AHEAD_BYTES
+            && self.room.give_back_second()
+        {
+            self.forget_used();
+            self.bytes.shrink_to(BASE_BYTES + AHEAD_BYTES);
+        }
+    }
+
+    /// Does the same if others need the room, or if this goes on without any. This is for short waits, for which it would
+    /// not be worth to give it back otherwise.
+    fn make_way(&mut self) {
+        if self.room.is_extra() || self.room.is_wanted() {
+            self.settle();
+        }
+    }
+
+    fn forget_all(&mut self) {
+        self.bytes = Vec::new();
+        self.start = 0;
+        self.searched = 0;
+        self.needed = 0;
+    }
+
+    /// Returns the reader, and what it has read already. This gives back all room.
+    fn into_parts(self) -> (R, Vec<u8>) {
+        let rest = self.rest().to_vec();
+        (self.reader, rest)
     }
 }
 
@@ -1910,26 +2173,6 @@ async fn write_more(writer: &mut (impl AsyncWrite + Unpin), unsent: &[u8]) -> io
     match writer.write(unsent).await? {
         0 => Err(ErrorKind::WriteZero.into()),
         written => Ok(written),
-    }
-}
-
-/// Writes a whole response, failing if the client accepts no bytes for `stall_timeout`.
-///
-/// The timeout restarts whenever the client makes progress, so a slow reader of a large response
-/// is not cut off.
-async fn write_response(
-    writer: &mut (impl AsyncWrite + Unpin),
-    mut response: &[u8],
-    stall_timeout: Duration,
-) -> anyhow::Result<()> {
-    loop {
-        let written = timeout(stall_timeout, write_more(writer, response))
-            .await
-            .map_err(|_| stalled(stall_timeout))??;
-        if response.is_empty() {
-            return Ok(());
-        }
-        response = &response[written..];
     }
 }
 
@@ -1994,12 +2237,18 @@ mod tests {
     };
 
     use super::{
-        CreateOptions, MAX_CREATION_BYTES, MAX_TOTAL_UNSENT_BYTES, Parts, Reply, Reservation,
-        Session, Unsent, Writes, creation_bytes, serve,
+        AHEAD_BYTES, BASE_BYTES, CreateOptions, Input, MAX_CREATION_BYTES, MAX_TOTAL_UNSENT_BYTES,
+        Parts, Reply, Reservation, Room, Session, Unsent, Writes, creation_bytes, serve,
     };
     use crate::{
-        Access, Password, Right, ServerLimits, Services, Users, admin::Audit, describe_user,
-        monitor::Monitor, pressure::CRITICAL, serve_with_limits_until_shutdown, slots::Slots,
+        Access, Password, Right, ServerLimits, Services, Users,
+        admin::{self, Audit},
+        describe_user,
+        incoming::Incoming,
+        monitor::Monitor,
+        pressure::{CRITICAL, Pressure},
+        serve_with_limits_until_shutdown,
+        slots::Slots,
     };
 
     /// Otherwise, a client could make the server keep far more than it sent.
@@ -2049,14 +2298,15 @@ mod tests {
             let slot = slots.enter([127, 0, 0, 1].into()).unwrap();
             let (_shutdown, receiver) = watch::channel(false);
             let mut session = Session::new(
-                request.as_slice(),
+                tokio::io::empty(),
                 Vec::new(),
                 &services,
                 receiver,
                 limits,
                 &slot,
             );
-            while session.input.fill().await.unwrap() > 0 {}
+            // All of it at once, as from a client that is faster than the server.
+            session.input.bytes.extend_from_slice(&request);
             assert!(!session.answer_all().await.unwrap());
 
             let waiting = session.creations.len();
@@ -2074,6 +2324,40 @@ mod tests {
             session.send().await.unwrap();
             assert_eq!(session.writer, b"+OK\r\n".repeat(count));
         }
+    }
+
+    /// Without room for them, no more than a little memory waits.
+    #[tokio::test]
+    async fn new_series_only_wait_for_more_if_there_is_room() {
+        let directory = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(directory.path()).unwrap());
+        let limits = ServerLimits::default();
+        let (services, _) = Services::start(&engine, limits, None, &Arc::default(), None);
+        let slots = Slots::new(2, Duration::from_secs(60), false);
+        let slot = slots.enter([127, 0, 0, 1].into()).unwrap();
+        let mut full = Some(services.incoming.count(limits.max_waiting_bytes));
+        for (round, is_full) in [(0, true), (1, false)] {
+            if !is_full {
+                full = None;
+            }
+            let others = services.incoming.bytes();
+            let (_shutdown, receiver) = watch::channel(false);
+            let reader = tokio::io::empty();
+            let mut session = Session::new(reader, Vec::new(), &services, receiver, limits, &slot);
+            for number in 0..200 {
+                let request = format!("*2\r\n$9\r\nTS.CREATE\r\n$6\r\ns{round}{number:04}\r\n");
+                session.input.bytes.extend_from_slice(request.as_bytes());
+            }
+            assert!(!session.answer_all().await.unwrap());
+            assert_eq!(session.creation_bytes <= super::BASE_BYTES, is_full);
+            let counted = if is_full { 0 } else { MAX_CREATION_BYTES };
+            assert_eq!(services.incoming.bytes() - others, counted);
+            session.finish_writes().await;
+            assert_eq!(services.incoming.bytes(), others);
+            session.send().await.unwrap();
+            assert_eq!(session.writer, b"+OK\r\n".repeat(200));
+        }
+        assert!(full.is_none());
     }
 
     /// Sends requests over one connection, and returns what the record says about them, the oldest first: the user, the
@@ -2173,7 +2457,9 @@ mod tests {
         let mut deletion = Box::pin(ask(b"DELETE cpu ALL\n"));
         timeout(short, &mut deletion).await.unwrap_err();
         stop.send(true).unwrap();
-        assert_eq!(timeout(short, deletion).await.unwrap(), "OK\n");
+        // The deletion itself can still wait for the disk. This is less than what a client waits for the file.
+        let answer = timeout(admin::PATIENCE / 2, deletion).await;
+        assert_eq!(answer.unwrap(), "OK\n");
     }
 
     #[tokio::test]
@@ -2664,6 +2950,22 @@ mod tests {
         });
         let error = result.await.unwrap_err().to_string();
         assert!(error.contains("accepted no response data"), "{error}");
+    }
+
+    /// Reading on while writes are stored must not stand in the way of others that wait for room.
+    #[tokio::test]
+    async fn reading_on_never_waits_for_room() {
+        let pressure = Pressure::default();
+        let incoming = Incoming::new(3 * 2 * AHEAD_BYTES);
+        let full = incoming.count(2 * AHEAD_BYTES);
+        let mut input = Input::new(&b"more"[..], Room::new(&incoming, &pressure));
+        input.bytes = b"x".repeat(BASE_BYTES);
+        let most = 2 * AHEAD_BYTES;
+        assert_eq!(input.read_on(most).await.unwrap(), 0);
+        assert_eq!((incoming.waiting(), input.room.bytes()), (0, 0));
+        drop(full);
+        assert_eq!(input.read_on(most).await.unwrap(), 4);
+        assert_eq!(input.room.bytes(), AHEAD_BYTES);
     }
 
     /// All of them send everything before they read, and their answers need far more than the limit.

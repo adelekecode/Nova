@@ -20,6 +20,7 @@ use crate::{
     backups,
     commands::one_line,
     connection::Unsent,
+    incoming::Incoming,
     logins::{Account, Logins},
     pressure::Pressure,
     problems::Problem,
@@ -79,6 +80,8 @@ impl WriterEnd {
 pub(crate) struct ClientLimits {
     /// The memory for answers that wait for clients.
     pub answers: Arc<Unsent>,
+    /// The memory for requests that have only partly arrived.
+    pub incoming: Arc<Incoming>,
     /// The places for connections.
     pub slots: Arc<Slots>,
     /// The memory for requests over HTTP, if there is an address for them.
@@ -1056,7 +1059,6 @@ impl ServerMetrics {
 
 impl ClientLimits {
     /// Says how close clients are to the limits, and how often these took effect.
-    #[cfg_attr(not(feature = "http"), allow(unused_variables))]
     fn describe(&self, pressure: &Pressure, line: &mut impl FnMut(&str, &dyn std::fmt::Display)) {
         let Self { answers, slots, .. } = self;
         line(
@@ -1078,13 +1080,13 @@ impl ClientLimits {
                 answers.refused()
             ),
         );
+        line("request_buffers", &self.incoming.describe(pressure));
         #[cfg(feature = "http")]
         if let Some(requests) = &self.requests {
             line("http_bodies", &requests.describe(pressure));
         }
     }
 
-    #[cfg_attr(not(feature = "http"), allow(unused_variables))]
     fn write(&self, pressure: &Pressure, text: &mut Exposition) {
         let Self { answers, slots, .. } = self;
         text.gauge(
@@ -1128,6 +1130,7 @@ impl ClientLimits {
              closed.",
             answers.refused(),
         );
+        self.incoming.write(text, pressure);
         #[cfg(feature = "http")]
         if let Some(requests) = &self.requests {
             requests.write(text, pressure);

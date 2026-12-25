@@ -3,7 +3,6 @@
 use std::{
     fmt::{self, Display, Write as _},
     num::NonZeroUsize,
-    sync::Arc,
 };
 
 use nova_engine::{Engine, EngineError, PreparedWrite, PreviewError};
@@ -13,10 +12,10 @@ use nova_protocol::{
     timeseries::TimeSeriesError, write_retention_list,
 };
 use nova_types::{Point, Selector, SeriesKey};
-use tokio::task;
 
 use crate::{
-    GIT_SHA, PROFILE, RUSTC_VERSION, Services, SharedEngine, VERSION, backups,
+    GIT_SHA, PROFILE, RUSTC_VERSION, Services, VERSION, backups,
+    changes::Kind,
     connection::Held,
     queries::{Answer, Queries},
     rollups,
@@ -185,34 +184,44 @@ pub enum Read {
     Info,
 }
 
+impl Read {
+    /// Whether this is answered at once, without a turn, a thread, or the disk.
+    pub const fn is_immediate(&self) -> bool {
+        matches!(self, Self::Ping | Self::Info | Self::Audit(_))
+    }
+}
+
 /// Carries out a command that doesn't write points. Returns the memory that was taken for a long answer, which is
-/// held until the client has it. The text of the command takes `input` bytes meanwhile.
+/// held until the client has it.
 pub async fn execute(
     command: Read,
     services: &Services,
     queries: &Queries,
-    input: usize,
 ) -> Result<(Reply, Option<Held>), Refusal> {
     let Services {
         engine, monitor, ..
     } = services;
     let answered = match command {
         Read::Ping => return Ok((Reply::Simple("PONG".to_owned()), None)),
-        Read::Range { series, start, end } => queries.range(series, start, end, input).await?,
-        Read::Query(query, answer) => queries.answer(query, input, answer).await?,
-        Read::Preview(command) => queries.preview(command, input).await?,
+        Read::Range { series, start, end } => queries.range(series, start, end).await?,
+        Read::Query(query, answer) => queries.answer(query, answer).await?,
+        Read::Preview(command) => queries.preview(command).await?,
         Read::Retention(command) => {
-            let reply = execute_retention(command, engine, queries.view()).await?;
-            return Ok((reply, None));
+            return Ok((
+                execute_retention(command, services, queries.view()).await?,
+                None,
+            ));
         }
         Read::Rollup(command) => {
-            let reply = rollups::execute(command, engine, queries.view()).await?;
-            return Ok((reply, None));
+            return Ok((
+                rollups::execute(command, services, queries.view()).await?,
+                None,
+            ));
         }
-        Read::List(list) => queries.list(list, input).await?,
-        Read::Top(top) => queries.top(top, input).await?,
-        Read::Memory(selector) => queries.memory(selector, input).await?,
-        Read::Delete(command) => return Ok((delete(command, engine).await?, None)),
+        Read::List(list) => queries.list(list).await?,
+        Read::Top(top) => queries.top(top).await?,
+        Read::Memory(selector) => queries.memory(selector).await?,
+        Read::Delete(command) => return Ok((delete(command, services).await?, None)),
         Read::Backup(command) => return Ok((backups::execute(command, engine).await?, None)),
         Read::Audit(count) => {
             let count = count.map_or(DEFAULT_AUDIT_ENTRIES, NonZeroUsize::get);
@@ -280,9 +289,10 @@ pub fn info(engine: &Engine) -> [(&'static str, String); 16] {
 
 async fn execute_retention(
     command: RetentionCommand,
-    engine: &SharedEngine,
+    services: &Services,
     view: Option<&View>,
 ) -> Result<Reply, Refusal> {
+    let engine = &services.engine;
     if command == RetentionCommand::List {
         let rules = engine.retention_rules().into_iter();
         // A user that may only use some metrics sees the rules of those. Each selector has one metric.
@@ -293,19 +303,18 @@ async fn execute_retention(
             rules: rules.map(|rule| (rule.selector, rule.retention)).collect(),
         })));
     }
-    let engine = Arc::clone(engine);
     // Rules are stored before they apply, which blocks on the disk.
-    let is_known = task::spawn_blocking(move || match command {
+    let work = |engine: &Engine, command| match command {
         RetentionCommand::List => Ok(true),
         RetentionCommand::Set {
             selector,
             retention,
         } => engine.set_retention(selector, retention).map(|()| true),
         RetentionCommand::Remove { selector } => engine.remove_retention(selector),
-    })
-    .await
-    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
-    if is_known {
+    };
+    let database = (engine, &*services.monitor);
+    let is_known = services.changes.run(Kind::Rule, command, database, work);
+    if is_known.await?? {
         Ok(Reply::ok())
     } else {
         Err(unknown_rule())
@@ -321,15 +330,16 @@ pub fn unknown_rule() -> Refusal {
 }
 
 /// Deletes points. The answer comes once they can't be read anymore, also after a crash.
-async fn delete(command: DeleteCommand, engine: &SharedEngine) -> Result<Reply, Refusal> {
-    let DeleteCommand { target, start, end } = command;
-    let engine = Arc::clone(engine);
+async fn delete(command: DeleteCommand, services: &Services) -> Result<Reply, Refusal> {
     // Deletions are stored before they apply, which blocks on the disk.
-    task::spawn_blocking(move || match target {
+    let work = |engine: &Engine, DeleteCommand { target, start, end }| match target {
         DeleteTarget::Series(series) => engine.delete_series(series, start, end),
         DeleteTarget::Matching(selector) => engine.delete_matching(selector, start, end),
-    })
-    .await
-    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
+    };
+    let database = (&services.engine, &*services.monitor);
+    let deleted = services
+        .changes
+        .run(Kind::Deletion, command, database, work);
+    deleted.await??;
     Ok(Reply::ok())
 }

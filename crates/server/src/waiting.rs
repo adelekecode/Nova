@@ -1,23 +1,24 @@
-//! The memory of reads that wait for their turn.
+//! The memory of reads, and of commands that change what is kept, while they wait for their turn.
 //!
 //! A connection waits with its read, so there can be as many of them as connections. Each keeps what the client asked
 //! for, and the text of it, which is still where it arrived. Nothing is counted for a read that runs at once.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+use nova_engine::Rollup;
 use nova_metrics::Exposition;
 use nova_protocol::{
-    DeleteCommand, DeleteTarget, ListCommand, PreviewCommand, TopCommand,
-    timeseries::{Search, ShownLabels},
+    DeleteCommand, DeleteTarget, ListCommand, PreviewCommand, RetentionCommand, TopCommand,
+    timeseries::{Rule, Search, ShownLabels},
 };
 use nova_query::{Operation, Query, Selection};
 use nova_types::{LabelFilter, LabelMatcher, Listed, NameKind, Selector, SeriesKey};
 
-use crate::commands::Refusal;
+use crate::{commands::Refusal, rollups::RuleCommand};
 
 /// Why a read was refused if those of other clients that wait leave no room for it.
 pub const NO_ROOM_TO_WAIT: &str =
-    "there is no room to wait, because of the queries of other clients that do; try again later";
+    "there is no room to wait, because of what other clients wait with; try again later";
 /// What a shared block has besides its content.
 const SHARED_BYTES: usize = 2 * size_of::<usize>();
 
@@ -54,17 +55,17 @@ impl WaitingReads {
     pub fn write_metrics(&self, limit: usize, text: &mut Exposition) {
         text.gauge(
             "nova_waiting_query_bytes",
-            "Memory for what clients asked for in queries that wait for others. Over HTTP, nova_http_body_bytes has it.",
+            "Memory for what clients asked for in queries and administrative commands that wait for others. Over HTTP, nova_http_body_bytes has it.",
             self.bytes.load(Relaxed),
         );
         text.gauge(
             "nova_waiting_query_limit_bytes",
-            "How much memory queries may take while they wait for others. Less while memory is short on the machine.",
+            "How much memory these may take while they wait for others. Less while memory is short on the machine.",
             limit,
         );
         text.counter(
             "nova_waiting_queries_refused",
-            "Queries that were refused because those that waited for others left no room.",
+            "Queries and administrative commands that were refused because those that waited for others left no room.",
             self.refused.load(Relaxed),
         );
     }
@@ -208,14 +209,54 @@ impl Asked for PreviewCommand {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Merge => 0,
-            Self::Delete(DeleteCommand { target, .. }) => match target {
-                DeleteTarget::Series(series) => series.heap_bytes(),
-                DeleteTarget::Matching(selector) => selector.heap_bytes(),
-            },
+            Self::Delete(command) => command.heap_bytes(),
             Self::SetRetention { selector, .. } | Self::RemoveRetention { selector } => {
                 selector.heap_bytes()
             }
         }
+    }
+}
+
+impl Asked for DeleteCommand {
+    fn heap_bytes(&self) -> usize {
+        match &self.target {
+            DeleteTarget::Series(series) => series.heap_bytes(),
+            DeleteTarget::Matching(selector) => selector.heap_bytes(),
+        }
+    }
+}
+
+impl Asked for RetentionCommand {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::List => 0,
+            Self::Set { selector, .. } | Self::Remove { selector } => selector.heap_bytes(),
+        }
+    }
+}
+
+/// A rollup to add, or the name of one to remove.
+impl Asked for Result<Rollup, String> {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Ok(rollup) => rollup.name.heap_bytes() + rollup.selector.heap_bytes(),
+            Err(name) => name.heap_bytes(),
+        }
+    }
+}
+
+impl Asked for RuleCommand {
+    fn heap_bytes(&self) -> usize {
+        let (Self::Create(Rule {
+            source,
+            destination,
+            ..
+        })
+        | Self::Delete {
+            source,
+            destination,
+        }) = self;
+        source.heap_bytes() + destination.heap_bytes()
     }
 }
 

@@ -1,9 +1,6 @@
 //! The command `ROLLUP`, which shows, adds, and removes rollups.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nova_engine::{Engine, EngineError, Rollup, RollupFunctions, RollupOutput, RollupStatus};
 use nova_metrics::{Exposition, Labels};
@@ -13,9 +10,8 @@ use nova_protocol::{
 };
 use nova_query::Function;
 use nova_types::{Retention, SeriesKey};
-use tokio::task;
 
-use crate::{SharedEngine, commands::Refusal, users::View};
+use crate::{Services, changes::Kind, commands::Refusal, users::View};
 
 /// Each function that a rollup can keep, with what stands for it in the engine.
 const FUNCTIONS: [(Function, RollupFunctions); 4] = [
@@ -28,11 +24,11 @@ const FUNCTIONS: [(Function, RollupFunctions); 4] = [
 /// Carries out a `ROLLUP` command.
 pub async fn execute(
     command: RollupCommand,
-    engine: &SharedEngine,
+    services: &Services,
     view: Option<&View>,
 ) -> Result<Reply, Refusal> {
     if command == RollupCommand::List {
-        let rollups = engine.rollups().into_iter();
+        let rollups = services.engine.rollups().into_iter();
         // A user that may only use some metrics sees the rollups of those, whose names it may use too.
         let rollups = rollups.filter(|status| {
             let rollup = &status.rollup;
@@ -50,27 +46,26 @@ pub async fn execute(
         let listed: Vec<_> = listed.collect();
         return Ok(Reply::Bulk(write_rollup_list(&listed)));
     }
-    let engine = Arc::clone(engine);
     let change = match command {
         RollupCommand::List => return Ok(Reply::ok()),
         RollupCommand::Set { definition, name } => Ok(rollup(definition, name)?),
         RollupCommand::Remove { name } => Err(name),
     };
     // Rules are stored before they apply, which blocks on the disk.
-    task::spawn_blocking(move || match change {
+    let work = |engine: &Engine, change: Result<Rollup, String>| match change {
         Ok(rollup) => engine.set_rollup(rollup),
         Err(name) => engine.remove_rollup(&name),
-    })
-    .await
-    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
+    };
+    let database = (&services.engine, &*services.monitor);
+    let changed = services.changes.run(Kind::Rule, change, database, work);
+    changed.await??;
     Ok(Reply::ok())
 }
 
 /// Carries out `TS.CREATERULE` and `TS.DELETERULE`, and answers as Redis does.
-pub async fn execute_rule(command: RuleCommand, engine: &SharedEngine) -> Result<Reply, Refusal> {
-    let engine = Arc::clone(engine);
+pub async fn execute_rule(command: RuleCommand, services: &Services) -> Result<Reply, Refusal> {
     // Rules are stored before they apply, which blocks on the disk.
-    let result = task::spawn_blocking(move || match command {
+    let work = |engine: &Engine, command| match command {
         RuleCommand::Create(rule) => {
             let function = match rule.function {
                 Function::Avg => RollupFunctions::AVG,
@@ -85,10 +80,10 @@ pub async fn execute_rule(command: RuleCommand, engine: &SharedEngine) -> Result
             source,
             destination,
         } => engine.delete_rule(&source, &destination),
-    })
-    .await
-    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
-    match result {
+    };
+    let database = (&services.engine, &*services.monitor);
+    let result = services.changes.run(Kind::Rule, command, database, work);
+    match result.await? {
         Ok(()) => Ok(Reply::ok()),
         Err(EngineError::InvalidRollup(reason)) => {
             Err(Refusal::new("ERR", format!("TSDB: {reason}")))
