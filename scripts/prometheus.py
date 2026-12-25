@@ -308,7 +308,8 @@ def free_port():
 
 class Nova:
     def __init__(self, program, folder, users=""):
-        """`users` is what the users file has, besides `default` of the password file."""
+        """`users` is what the users file has, besides `default` of the password file. Without any, there is no such
+        file, since Nova refuses one without users."""
         self.program = program
         self.folder = folder
         self.port = free_port()
@@ -316,14 +317,16 @@ class Nova:
         self.process = None
         (folder / "password").write_text(PASSWORD)
         (folder / "password").chmod(0o600)
-        (folder / "users.toml").write_text(users)
+        self.environment = dict(os.environ)
+        if users:
+            (folder / "users.toml").write_text(users)
+            self.environment["NOVA_USERS_FILE"] = str(folder / "users.toml")
 
     def start(self, *options):
         command = [self.program, "--listen", "127.0.0.1:0", "--http-listen", f"127.0.0.1:{self.port}", "--no-banner"]
         command += ["--data-dir", self.folder / "nova", "--password-file", self.folder / "password", *options]
-        environment = {**os.environ, "NOVA_USERS_FILE": str(self.folder / "users.toml")}
-        self.process = subprocess.Popen(command, stdout=self.log, stderr=self.log, env=environment)
-        wait_for(f"http://127.0.0.1:{self.port}/ready", self.process)
+        self.process = subprocess.Popen(command, stdout=self.log, stderr=self.log, env=self.environment)
+        wait_for(f"http://127.0.0.1:{self.port}/ready", self.process, self.folder / "nova.log")
 
     def stop(self, how=signal.SIGTERM):
         self.process.send_signal(how)
@@ -341,10 +344,11 @@ class Nova:
         }
 
 
-def wait_for(address, process):
+def wait_for(address, process, log):
     for _ in range(300):
         if process.poll() is not None:
-            sys.exit(f"{process.args[0]} ended with {process.returncode}")
+            said = "\n".join(log.read_text().splitlines()[-20:])
+            sys.exit(f"{process.args[0]} ended with {process.returncode}:\n{said}")
         try:
             with urllib.request.urlopen(address, timeout=5):
                 return
@@ -380,7 +384,7 @@ remote_write:
         command.append(f"--web.listen-address={self.address.removeprefix('http://')}")
         with open(folder / "prometheus.log", "w") as log:
             self.process = subprocess.Popen(command, stdout=log, stderr=log)
-        wait_for(f"{self.address}/-/ready", self.process)
+        wait_for(f"{self.address}/-/ready", self.process, folder / "prometheus.log")
 
     def samples(self):
         """Returns everything that it has."""
