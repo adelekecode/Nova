@@ -72,8 +72,8 @@ While it holds the lock that writes need, a deletion does this:
 
 The engine can take several deletions at once. They share one cut, one write of `DELETIONS`, and one step in which they
 apply, and mean the same as if they came one after the other. Each is checked by itself, against the list with those
-before it. One that is refused gets its error, and the others go on. With replication, they are carried out one by one,
-because each has a record in the log and a start repeats only the last one.
+before it. One that is refused gets its error, and the others go on. With replication, the log gets a record of each, and
+they become durable [in one step](0021-replication.md#two-places-for-one-change).
 
 ### What it applies to
 

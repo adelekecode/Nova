@@ -746,15 +746,16 @@ impl Engine {
     }
 
     /// Carries out several deletions, as [`delete_series`](Self::delete_series) and
-    /// [`delete_matching`](Self::delete_matching) do for one, and returns what became of each. Without replication,
-    /// this takes hardly longer than for one, because all of them are stored together.
+    /// [`delete_matching`](Self::delete_matching) do for one, and returns what became of each. This takes hardly longer
+    /// than for one, because all of them are stored together.
     ///
     /// They apply to the same points as if they came one after the other. One that is refused doesn't affect the
     /// others. If storing them fails, it fails for all, and each of them can still take effect if the process ends right
     /// afterwards.
     #[must_use]
     pub fn delete_many(&self, requests: Vec<DeleteRequest>) -> Vec<Result<(), EngineError>> {
-        let commands = requests.into_iter().map(Command::from);
+        let commands: Vec<_> = requests.into_iter().map(Command::from).collect();
+        let commands = commands.iter().map(|command| (command, Record::New));
         self.shared.delete_many(&commands.collect::<Vec<_>>())
     }
 }
@@ -804,15 +805,21 @@ impl From<DeleteRequest> for Command {
 /// A command that deletes points, and what it means.
 pub struct Request<'a> {
     command: &'a Command,
+    record: Record<'a>,
     target: Arc<Target>,
     start: i64,
     end: i64,
 }
 
 impl<'a> Request<'a> {
-    pub fn new(command: &'a Command, (target, start, end): (Target, i64, i64)) -> Self {
+    pub fn new(
+        command: &'a Command,
+        record: Record<'a>,
+        (target, start, end): (Target, i64, i64),
+    ) -> Self {
         Self {
             command,
+            record,
             target: Arc::new(target),
             start,
             end,
@@ -838,6 +845,15 @@ impl<'a> Request<'a> {
             of_values: Vec::new(),
         }
     }
+}
+
+/// Returns the requests that have a result and aren't refused.
+fn accepted<'r, 'a>(
+    requests: &'r [Request<'a>],
+    results: &'r [Result<(), EngineError>],
+) -> impl Iterator<Item = &'r Request<'a>> {
+    let with_results = requests.iter().zip(results);
+    with_results.filter_map(|(request, result)| result.is_ok().then_some(request))
 }
 
 /// Replaces every success by an error that all of them have together.
@@ -873,49 +889,52 @@ impl Shared {
 
     /// Carries out a deletion. A record of it goes into the log, with replication.
     pub fn delete(&self, command: &Command, record: Record<'_>) -> Result<(), EngineError> {
-        self.checked_deletion(command)?;
-        let mut log = self.lock_log_to_delete();
-        self.finish_command(&mut log)?;
-        self.carry_out(&mut log, command, record)?;
-        Ok(())
+        let results = self.delete_many(&[(command, record)]);
+        results.into_iter().collect()
     }
 
-    /// Carries out deletions together, and returns what became of each.
-    fn delete_many(&self, commands: &[Command]) -> Vec<Result<(), EngineError>> {
-        let one_by_one = || {
-            let deleted = commands
-                .iter()
-                .map(|command| self.delete(command, Record::New));
-            deleted.collect()
-        };
-        // Each needs a record of its own then.
-        if self.replication.get().is_some() {
-            return one_by_one();
-        }
+    /// Carries out deletions together, and returns what became of each. Those that a primary sent must not be skipped, so
+    /// nothing is carried out after the first of them that fails, and the results end with it.
+    pub fn delete_many(&self, commands: &[(&Command, Record<'_>)]) -> Vec<Result<(), EngineError>> {
         let mut requests = Vec::with_capacity(commands.len());
-        let mut results = Vec::with_capacity(commands.len());
-        for command in commands {
-            let checked = self.checked_deletion(command);
-            results.push(checked.map(|target| requests.push(Request::new(command, target))));
+        let mut checked = Vec::with_capacity(commands.len());
+        for &(command, record) in commands {
+            let deletion = self.checked_deletion(command);
+            let is_last = deletion.is_err() && matches!(record, Record::Given(_));
+            checked.push(deletion.map(|deletion| {
+                requests.push(Request::new(command, record, deletion));
+            }));
+            if is_last {
+                break;
+            }
         }
         if requests.is_empty() {
-            return results;
+            return checked;
         }
         let mut log = self.lock_log_to_delete();
-        // Replication can only begin while the log is locked.
-        if self.replication.get().is_some() {
-            drop(log);
-            return one_by_one();
-        }
-        match self.finish_command(&mut log) {
-            Ok(()) => {
-                let deleted = self.delete_group(&mut log, &requests, Record::New, &mut false);
-                let valid = results.iter_mut().filter(|result| result.is_ok());
-                for (result, deleted) in valid.zip(deleted) {
-                    *result = deleted;
-                }
+        let ready = self.finish_command(&mut log).and_then(|()| {
+            // Only with replication, the log gets records of them.
+            match self.replication.get() {
+                Some(_) => self.leave_suspect_log(&mut log),
+                None => Ok(()),
             }
-            Err(error) => fail_all(&mut results, error),
+        });
+        if let Err(error) = ready {
+            fail_all(&mut checked, error);
+            return checked;
+        }
+        let deleted = self.delete_group(&mut log, &requests, &mut false);
+        drop(log);
+        let mut deleted = deleted.into_iter();
+        let mut results = Vec::with_capacity(checked.len());
+        for checked in checked {
+            match checked {
+                Ok(()) => match deleted.next() {
+                    Some(result) => results.push(result),
+                    None => break,
+                },
+                Err(error) => results.push(Err(error)),
+            }
         }
         results
     }
@@ -940,31 +959,37 @@ impl Shared {
     }
 
     /// Carries out deletions in their order, as if each came after the one before, but stores them together. Returns what
-    /// became of each: one that is refused doesn't affect the others, and if storing them fails, it fails for all others.
+    /// became of each, as [`Shared::delete_many`] does: one that is refused doesn't affect the others, and if storing them
+    /// fails, it fails for all others. Those that the log has a record of are unfinished then.
     ///
-    /// With replication, only one can be given, since a start carries out only the last record of the log again.
+    /// The records of all of them come from the same place.
     pub fn delete_group(
         &self,
         log: &mut ActiveLog,
         requests: &[Request<'_>],
-        record: Record<'_>,
         in_log: &mut bool,
     ) -> Vec<Result<(), EngineError>> {
-        let mut results: Vec<_> = requests.iter().map(|_| Ok(())).collect();
-        if let Err(error) = self.try_delete_group(log, requests, record, in_log, &mut results) {
+        let mut results = Vec::with_capacity(requests.len());
+        if let Err(error) = self.try_delete_group(log, requests, in_log, &mut results) {
+            if *in_log && !results.is_empty() {
+                let logged = accepted(requests, &results);
+                log.unfinished = Some(logged.map(|request| request.command.clone()).collect());
+            }
+            if results.is_empty() {
+                results.extend(requests.iter().map(|_| Ok(())));
+            }
             fail_all(&mut results, error);
         }
         results
     }
 
-    /// Notes in `results` which deletions are refused. An error is one of all others.
+    /// Adds to `results` which deletions are accepted and which are refused. An error is one of all that aren't refused.
     fn try_delete_group(
         &self,
         log: &mut ActiveLog,
         requests: &[Request<'_>],
-        record: Record<'_>,
         in_log: &mut bool,
-        results: &mut [Result<(), EngineError>],
+        results: &mut Vec<Result<(), EngineError>>,
     ) -> Result<(), EngineError> {
         let is_crowded = || self.read_memory().sealed_count() >= MAX_WAITING_SEGMENTS;
         let blocked = self.busy.on_others();
@@ -974,47 +999,46 @@ impl Shared {
         let current = self.deletions();
         let mut draft = Draft::of(&current);
         let time = self.now().wall;
-        let requests: Vec<_> = requests
+        let values = requests
             .iter()
-            .map(|request| {
-                let values = self.values_of(&request.target, request.start, request.end);
-                (request, values)
-            })
-            .collect();
+            .map(|request| self.values_of(&request.target, request.start, request.end));
+        let values: Vec<_> = values.collect();
         // If the first has no room, the list stays as it is for the second, and so on. So if none has room by itself, none
         // is carried out, and no log is started for them.
-        let has_room = |(request, values): &(&Request<'_>, ValuesToDelete)| {
+        let has_room = |(request, values): (&Request<'_>, &ValuesToDelete)| {
             draft.has_room_for(&request.deletion(values, time, 0, 0))
         };
-        if is_crowded() || !requests.iter().any(has_room) {
+        if is_crowded() || !requests.iter().zip(&values).any(has_room) {
             return Err(EngineError::DeletionLimit);
         }
 
-        // Everything that was written so far is now in an older log, or in a segment that was started already. A record
-        // that is carried out again is the only change of its log already, since nothing is written after it, so its log
-        // stays: a new one would hide it from the next start if storing failed again.
-        if !matches!(record, Record::Logged) {
+        // Everything that was written so far is now in an older log, or in a segment that was started already. Records
+        // that are carried out again are the only changes of their log already, since nothing is written after them, so
+        // their log stays: a new one would hide them from the next start if storing failed again.
+        let is_logged = |request: &Request<'_>| matches!(request.record, Record::Logged);
+        if !requests.iter().all(is_logged) {
             self.start_empty_log(log)?;
         }
         let mut files = self.settled_files()?;
         let first_segment = files.store.next_segment();
-        for ((request, values), result) in requests.iter().zip(&mut *results) {
+        for (request, values) in requests.iter().zip(&values) {
             // Nothing can expire anymore that is needed to calculate some values again.
-            *result = values.check_frozen(files.store.rollups()).and_then(|()| {
+            let result = values.check_frozen(files.store.rollups()).and_then(|()| {
                 draft.add(request.deletion(values, time, log.number, first_segment))
             });
+            let is_last = result.is_err() && matches!(request.record, Record::Given(_));
+            results.push(result);
+            if is_last {
+                break;
+            }
         }
-        let accepted = || {
-            let with_results = requests.iter().zip(&*results);
-            with_results.filter_map(|((request, _), result)| result.is_ok().then_some(*request))
-        };
-        if accepted().next().is_none() {
+        // The records are the first changes of the new log, so a start can tell whether the deletions were stored.
+        let commands = accepted(requests, results).map(|request| (request.command, request.record));
+        let commands: Vec<_> = commands.collect();
+        if commands.is_empty() {
             return Ok(());
         }
-        // The record is the first change of the new log, so a start can tell whether the deletion was stored.
-        for request in accepted() {
-            *in_log = self.log_command(log, request.command, record)?;
-        }
+        *in_log = self.log_commands(log, &commands)?;
         if !files
             .store
             .required_files()
@@ -1043,7 +1067,7 @@ impl Shared {
         drop(files);
         for Request {
             target, start, end, ..
-        } in accepted()
+        } in accepted(requests, results)
         {
             self.metrics.deletions.increment();
             info!(%target, start, end, "deleted points");

@@ -220,9 +220,9 @@ struct ActiveLog {
     changes: u64,
     /// The number and ID of the term that new logs belong to. Only counts with replication.
     term: (u64, [u8; 16]),
-    /// A command that is in the log, but whose file couldn't be stored. It is carried out again before anything
-    /// else is written.
-    unfinished: Option<Command>,
+    /// The command that is in the log, but whose file couldn't be stored, or all deletions that failed together. They
+    /// are carried out again before anything else is written.
+    unfinished: Option<Vec<Command>>,
     /// What waits for [`ActiveLog::unfinished`].
     after_unfinished: AfterUnfinished,
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
@@ -936,7 +936,10 @@ impl EngineError {
     /// that this server's settings set, deletions that wait for their points to be removed, and a change that this
     /// version can't read, which a copy from the same primary can't help with either.
     #[must_use]
-    pub const fn needs_copy(&self) -> bool {
+    pub fn needs_copy(&self) -> bool {
+        if let Self::Together(error) = self {
+            return error.needs_copy();
+        }
         matches!(
             self,
             Self::RuleLimit
@@ -1747,7 +1750,7 @@ impl Engine {
                 .iter()
                 .any(|result| result.as_ref().is_err_and(EngineError::is_storage_failure))
         {
-            log.unfinished = Some(command);
+            log.unfinished = Some(vec![command]);
         }
         results
     }

@@ -259,6 +259,11 @@ impl Command {
         Ok(command)
     }
 
+    /// Returns whether an encoded command deletes points.
+    fn is_encoded_deletion(encoded: &[u8]) -> bool {
+        matches!(encoded.first(), Some(&(DELETE_SERIES | DELETE_MATCHING)))
+    }
+
     /// Returns whether it deletes points, which starts a new log.
     pub const fn deletes(&self) -> bool {
         matches!(
@@ -346,7 +351,7 @@ impl Shared {
             }
         }
         if result.is_err() && in_log {
-            log.unfinished = Some(command.clone());
+            log.unfinished = Some(vec![command.clone()]);
         }
         result
     }
@@ -360,8 +365,8 @@ impl Shared {
     ) -> Result<bool, EngineError> {
         match command {
             Command::DeleteSeries { .. } | Command::DeleteMatching { .. } => {
-                let request = Request::new(command, deletion_of(command)?);
-                let results = self.delete_group(log, &[request], record, in_log);
+                let request = Request::new(command, record, deletion_of(command)?);
+                let results = self.delete_group(log, &[request], in_log);
                 results.into_iter().collect::<Result<(), _>>()?;
                 Ok(true)
             }
@@ -400,19 +405,34 @@ impl Shared {
         command: &Command,
         record: Record<'_>,
     ) -> Result<bool, EngineError> {
-        if log.is_closed && matches!(record, Record::New) {
-            return Err(EngineError::Closed);
+        self.log_commands(log, &[(command, record)])
+    }
+
+    /// Writes the records of commands to the log that are carried out together, and makes them durable in one step. Their
+    /// records come from the same place. Returns whether the log has them now.
+    pub fn log_commands(
+        &self,
+        log: &mut ActiveLog,
+        commands: &[(&Command, Record<'_>)],
+    ) -> Result<bool, EngineError> {
+        let mut frames = Vec::with_capacity(commands.len());
+        for (command, record) in commands {
+            if log.is_closed && matches!(record, Record::New) {
+                return Err(EngineError::Closed);
+            }
+            frames.push(match record {
+                Record::Logged => return Ok(true),
+                Record::New if self.replication.get().is_none() => return Ok(false),
+                Record::New => WalFrame::with_command(&command.encode()?)?,
+                Record::Given(payload) => WalFrame::from_payload(payload)?,
+            });
         }
-        let frame = match record {
-            Record::Logged => return Ok(true),
-            Record::New if self.replication.get().is_none() => return Ok(false),
-            Record::New => WalFrame::with_command(&command.encode()?)?,
-            Record::Given(payload) => WalFrame::from_payload(payload)?,
-        };
-        self.append(log, std::slice::from_ref(&frame))?;
+        self.append(log, &frames)?;
         // Even in the fast mode: the file of the change is replaced next, and the log has to have it first.
         self.sync_contents(log)?;
-        if !matches!(command, Command::CreateSeries { .. }) {
+        let is_limit =
+            |(command, _): &(&Command, _)| !matches!(command, Command::CreateSeries { .. });
+        if commands.iter().any(is_limit) {
             self.note_limit_change(log);
         }
         Ok(true)
@@ -423,12 +443,12 @@ impl Shared {
     ///
     /// A new log that a start put off for that begins afterwards. Until both worked, nothing else is written.
     pub fn finish_command(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
-        if let Some(command) = log.unfinished.take() {
+        if let Some(commands) = log.unfinished.take() {
             info!(
-                ?command,
+                ?commands,
                 "carrying out a change again that the log has, but not its file"
             );
-            self.carry_out(log, &command, Record::Logged)?;
+            self.carry_out_again(log, commands)?;
         }
         // Until it exists, nothing is written, so that nothing goes into this log under the old term.
         if log.after_unfinished.is_new_log_due {
@@ -438,6 +458,31 @@ impl Shared {
         }
         log.after_unfinished.retry = None;
         Ok(())
+    }
+
+    /// Carries out the command, or the deletions that belong together, that the end of the log has. After a failure, they
+    /// are unfinished again.
+    fn carry_out_again(
+        &self,
+        log: &mut ActiveLog,
+        commands: Vec<Command>,
+    ) -> Result<(), EngineError> {
+        if let [command] = commands.as_slice() {
+            return self.carry_out(log, command, Record::Logged).map(|_| ());
+        }
+        let requests = commands.iter().map(|command| {
+            let deletion = deletion_of(command)?;
+            Ok(Request::new(command, Record::Logged, deletion))
+        });
+        let requests: Result<Vec<_>, EngineError> = requests.collect();
+        let result = requests.and_then(|requests| {
+            let results = self.delete_group(log, &requests, &mut true);
+            results.into_iter().collect()
+        });
+        if result.is_err() {
+            log.unfinished = Some(commands);
+        }
+        result
     }
 
     /// Carries out a command that the log has, but not its file, from the thread that synchronizes, so that a quiet
@@ -462,31 +507,38 @@ impl Shared {
     }
 
     /// Carries out the last change of the last log if it is a command that the files lack, because the process ended
-    /// in between.
+    /// in between. Deletions that were carried out together are the last changes together: the file lacks all of them, or
+    /// none.
     pub fn finish_last_command(&self) -> Result<(), EngineError> {
         let mut log = self.lock_log();
-        let Some(payload) = Wal::last_command(logs::path(&self.directory, log.number))? else {
+        let path = logs::path(&self.directory, log.number);
+        let payloads = Wal::last_commands(path, |before, after| {
+            Command::is_encoded_deletion(before) && Command::is_encoded_deletion(after)
+        })?;
+        let commands = payloads.iter().map(|payload| Command::decode(payload));
+        let commands = commands.collect::<Result<Vec<_>, _>>()?;
+        let Some(last) = commands.last() else {
             return Ok(());
         };
-        let command = Command::decode(&payload)?;
         // Changing rules again changes nothing if they were stored. A deletion is carried out again only if the list
         // lacks it, because the new log that it starts would leave out the writes that came after it.
-        if command.deletes() && !self.lacks_deletion_of(log.number) {
+        if last.deletes() && !self.lacks_deletion_of(log.number) {
             return Ok(());
         }
         info!(
-            ?command,
+            ?commands,
             "carrying out the last change of the log, which its file lacks"
         );
-        match self.carry_out(&mut log, &command, Record::Logged) {
-            Ok(_) => Ok(()),
+        let text = commands.iter().map(command_text).collect::<Vec<_>>();
+        match self.carry_out_again(&mut log, commands) {
+            Ok(()) => Ok(()),
             // Clients never got a success for it, and it can't ever succeed, so Nova goes on without it. Only a log
             // that an earlier build wrote can have one.
             Err(error) if is_refusal(&error) => {
                 log.unfinished = None;
                 warn!(
                     %error,
-                    change = command_text(&command),
+                    change = text.join("; "),
                     "the last change of the log is refused when it is carried out again, so it is left out; give it \
                      again if it is still wanted"
                 );
@@ -496,7 +548,7 @@ impl Shared {
             Err(error) if error.is_storage_failure() => {
                 warn!(
                     %error,
-                    ?command,
+                    change = text.join("; "),
                     "the last change of the log can't be carried out yet; writes wait until it works"
                 );
                 Ok(())
