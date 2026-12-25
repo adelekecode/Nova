@@ -428,7 +428,8 @@ Nova has not had a release yet.
 - **Rollups get their points on a busy server.** Points that a rollup needs move to disk after 10 minutes in memory, but
   that time only started once a write wasn't holding the log at the moment the background thread looked. A server that
   took writes all the time could keep those points in memory, and the rollup without them, for much longer. Now the
-  time counts from when the points were first seen in memory.
+  time counts from when the points were first seen in memory, and if a write holds the log once they are due, the next
+  write moves them.
 - **Notes about lost points end.** A database that was restored from a backup without some segments kept its notes about
   them for good, even after their points would have expired. Now a note ends then, or once `DELETE` covers all of its
   time, and the log says so. [When notes end](docs/rfcs/0020-backup-and-restore.md#when-notes-end)

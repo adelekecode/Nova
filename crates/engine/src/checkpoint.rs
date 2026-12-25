@@ -1581,12 +1581,16 @@ impl Checkpointer {
         if !is_old && !is_wanted {
             return;
         }
-        // A write that holds the lock may be waiting for this thread. The next attempt is soon enough.
+        // A write that holds the lock may be waiting for this thread, so the next write moves the points then. A busy
+        // log could otherwise keep them in memory for many looks.
         let Some(mut log) = self.shared.try_lock_log() else {
+            self.shared.want_move(number);
             return;
         };
-        // Carrying out a command can wait for this thread. The next write does it, or the thread that synchronizes.
-        if log.unfinished.is_none() && log.number == number {
+        // Carrying out a command can wait for this thread. The next write does it, and then moves the points.
+        if log.unfinished.is_some() {
+            self.shared.want_move(number);
+        } else if log.number == number {
             self.shared.replace_log(&mut log);
         }
     }

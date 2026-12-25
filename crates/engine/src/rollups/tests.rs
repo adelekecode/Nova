@@ -18,7 +18,8 @@ use super::{
     MAX_ROLLUPS, Rollup, RollupFunctions, RollupRule, RollupStatus, roller::SEGMENTS_PER_ROUND,
 };
 use crate::{
-    Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, RestoreOptions, Shared,
+    Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, Origin, PreparedWrite,
+    RestoreOptions, Shared,
     checkpoint::{Stage, tests::copy_at_one_moment},
     disk::tests::LIMITS,
     merge_policy::FAN_OUT,
@@ -188,6 +189,34 @@ fn points_move_to_disk_for_a_rollup_although_the_log_was_busy_when_they_arrived(
         0,
         "the points stayed in memory"
     );
+    assert_eq!(minutes(&engine, "").len(), 1);
+}
+
+/// Points that are due to move to disk while a write holds the log move with the next write that holds it, so that a log
+/// that is busy at every look can't keep them in memory.
+#[test]
+fn the_next_write_moves_points_that_are_due_while_the_log_is_busy() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write_values(&engine, "cpu", [(START, 1.0), (START + MINUTE, 1.0)]);
+    let_it_run(&engine);
+    let mut log = engine.shared.lock_log();
+    setup.clock.advance(10 * MINUTE);
+    wait_until("a look while the log is busy", || {
+        engine.shared.is_move_wanted(&log)
+    });
+    let number = log.number;
+    // A series that the rollup doesn't read, so that its periods stay as they are.
+    let write = PreparedWrite::batch([(key("other"), Point::new(START, 1.0))]).unwrap();
+    let stored = engine
+        .shared
+        .store_writes(&mut log, vec![write], Origin::Client);
+    assert!(stored.unwrap().iter().all(Result::is_ok));
+    assert_ne!(log.number, number, "the write left the points in memory");
+    drop(log);
+    roll(&engine);
     assert_eq!(minutes(&engine, "").len(), 1);
 }
 
