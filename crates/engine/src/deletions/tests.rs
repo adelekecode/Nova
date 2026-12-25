@@ -626,6 +626,52 @@ fn segments_that_are_mostly_deleted_are_cleaned_soon() {
     assert_eq!(engine.metrics().deleted_series.get(), 2);
 }
 
+/// Checks that files are written again once deletions reach half of a limit, though each one deletes little and none is
+/// due, and not before. `half` deletions of one point each reach it.
+fn check_half(series: &str, target: &str, half: usize) {
+    let directory = tempdir().unwrap();
+    let engine = setup().open(directory.path());
+    let end = i64::try_from(4 * half).unwrap();
+    write(&engine, series, 0..end);
+    let deletions: Vec<_> = (0..i64::try_from(half).unwrap())
+        .map(|time| (target, (time, time)))
+        .collect();
+    let (last, others) = deletions.split_last().unwrap();
+    assert!(delete_many(&engine, others).iter().all(Result::is_ok));
+    wait_until("the segment", || engine.status().sealed_segments == 0);
+    let_it_run(&engine);
+    assert_eq!(engine.status().waiting_deletions, half - 1);
+    delete(&engine, last.0, last.1).unwrap();
+    wait_until_erased(&engine);
+    let first = i64::try_from(half).unwrap();
+    assert!(read(&engine, series).into_iter().eq(first..end));
+}
+
+#[test]
+fn files_are_written_again_at_half_of_the_deletions() {
+    check_half("cpu", "cpu", MAX_DELETIONS / 2);
+}
+
+#[test]
+fn files_are_written_again_at_half_of_the_selectors() {
+    check_half("cpu", "*cpu", MAX_SELECTORS / 2);
+}
+
+#[test]
+fn files_are_written_again_at_half_of_the_patterns() {
+    let target = r#"*cpu{host=~"a.*"}"#;
+    check_half(r#"cpu{host="ab"}"#, target, MAX_PATTERNS / 2);
+}
+
+#[test]
+fn files_are_written_again_at_half_of_the_text() {
+    let labels = (0..12).map(|label| format!(r#"l{label:02}="{:-<255}""#, ""));
+    let series = format!("cpu{{{}}}", labels.collect::<Vec<_>>().join(","));
+    let half = (MAX_TEXT_BYTES / 2).div_ceil(key(&series).to_string().len());
+    assert!(half < MAX_DELETIONS / 2);
+    check_half(&series, &series, half);
+}
+
 /// A log that is larger than the limit for memory is split when it is replayed. Its first part is written at once,
 /// but only becomes part of the database together with the rest.
 #[test]

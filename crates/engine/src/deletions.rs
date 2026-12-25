@@ -276,10 +276,17 @@ pub struct Deletions {
     by_metric: HashMap<MetricName, Vec<Arc<Deletion>>>,
     /// The last [`Deletion::id`] that was used.
     last_id: u64,
+    size: Size,
 }
 
 impl Deletions {
     fn new(list: Vec<Arc<Deletion>>, last_id: u64) -> Self {
+        let size = list.iter().map(|deletion| Size::of(deletion)).sum();
+        Self::with_size(list, last_id, size)
+    }
+
+    /// Does the same when the size of all of them together is known already.
+    fn with_size(list: Vec<Arc<Deletion>>, last_id: u64, size: Size) -> Self {
         let mut by_series: HashMap<_, Vec<_>> = HashMap::new();
         let mut by_metric: HashMap<_, Vec<_>> = HashMap::new();
         for deletion in &list {
@@ -311,7 +318,14 @@ impl Deletions {
             by_series,
             by_metric,
             last_id,
+            size,
         }
+    }
+
+    /// Returns whether so many wait that room is needed for others, whatever it costs: half of what any of the limits
+    /// allows. Beyond the limit, clients can't delete anything.
+    pub const fn are_many(&self) -> bool {
+        self.size.is_part(2)
     }
 
     /// Reads the deletions of a database, after [`required::check`](crate::required::check).
@@ -478,11 +492,7 @@ impl Draft {
         Self {
             list: deletions.list.clone(),
             last_id: deletions.last_id,
-            size: deletions
-                .list
-                .iter()
-                .map(|deletion| Size::of(deletion))
-                .sum(),
+            size: deletions.size,
         }
     }
 
@@ -524,7 +534,7 @@ impl Draft {
     }
 
     fn finish(self) -> Deletions {
-        Deletions::new(self.list, self.last_id)
+        Deletions::with_size(self.list, self.last_id, self.size)
     }
 }
 
@@ -553,6 +563,14 @@ impl Size {
             && self.selectors <= MAX_SELECTORS
             && self.patterns <= MAX_PATTERNS
             && self.bytes <= MAX_TEXT_BYTES
+    }
+
+    /// Returns whether this is at least the given part of any limit, such as a half for 2.
+    const fn is_part(self, part: usize) -> bool {
+        self.count >= MAX_DELETIONS / part
+            || self.selectors >= MAX_SELECTORS / part
+            || self.patterns >= MAX_PATTERNS / part
+            || self.bytes >= MAX_TEXT_BYTES / part
     }
 }
 
