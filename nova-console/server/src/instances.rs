@@ -57,6 +57,8 @@ const FIRST_PAUSE_WITHOUT_START: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(900);
 /// Whatever stops many databases at once must not make all of them read their files at the same time, again and again.
 const RETRIES_AT_ONCE: usize = 4;
+/// How many ports a server gets in one start if other programs take them before it can.
+const PORTS_TRIED: u32 = 5;
 /// Of each run of a database, so that one can't fill the log.
 const MAX_ERRORS_TOLD: usize = 20;
 /// The same failure is in the log once in this time.
@@ -170,6 +172,8 @@ struct Slot {
     restarts: u32,
     started: Instant,
     trouble: Option<Trouble>,
+    /// Its first start didn't even make its folder, for example on a full disk. So there is nothing to miss.
+    has_no_folder_yet: bool,
 }
 
 impl Slot {
@@ -182,6 +186,7 @@ impl Slot {
             restarts: 0,
             started: Instant::now(),
             trouble: None,
+            has_no_folder_yet: false,
         }
     }
 
@@ -358,6 +363,16 @@ impl Instances {
         self.start_locked(id, can_be_new).await
     }
 
+    /// Waits until a database runs, however long that takes.
+    pub async fn wait_for(&self, id: Uuid) -> Arc<Instance> {
+        loop {
+            if let Some(instance) = self.get(id) {
+                return instance;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     /// Says that databases are about to start, so that nobody is told meanwhile to start them.
     pub fn announce(&self, ids: &[Uuid]) {
         let mut slots = self.slots();
@@ -422,7 +437,7 @@ impl Instances {
             return Ok(instance);
         }
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
-        {
+        let can_be_new = {
             let mut slots = self.slots();
             let slot = slots.entry(id).or_insert_with(|| Slot::starting(attempt));
             slot.attempt = attempt;
@@ -431,7 +446,8 @@ impl Instances {
             if !matches!(slot.state, State::Failed { .. }) {
                 slot.state = State::Starting;
             }
-        }
+            can_be_new || slot.has_no_folder_yet
+        };
         let is_missing = !can_be_new
             && !tokio::fs::try_exists(self.directory(id))
                 .await
@@ -440,6 +456,7 @@ impl Instances {
             true => Err(NoStart {
                 reason: "its folder is missing".to_owned(),
                 log: String::new(),
+                is_port_taken: false,
             }),
             false => self.launch(id, attempt).await,
         };
@@ -452,13 +469,16 @@ impl Instances {
                         info!(database = %id, minutes, "a database that had failed runs again");
                     }
                     slot.state = State::Running;
+                    slot.has_no_folder_yet = false;
                     slot.instance = Some(Arc::clone(&instance));
                     slot.stop = Some(stop);
                 }
                 Ok(instance)
             }
             Err(error) => {
+                let has_folder = tokio::fs::try_exists(self.directory(id)).await;
                 if let Some(slot) = self.slots().get_mut(&id) {
+                    slot.has_no_folder_yet = can_be_new && !has_folder.unwrap_or(true);
                     let what = "a database didn't start";
                     let since = slot.fail(id, &self.reports, what, &error.reason, &error.log);
                     let why = match is_missing {
@@ -568,11 +588,21 @@ impl Instances {
         }
     }
 
-    async fn launch(
-        &self,
-        id: Uuid,
-        attempt: u64,
-    ) -> Result<(Arc<Instance>, oneshot::Sender<oneshot::Sender<()>>), NoStart> {
+    /// Starts a server, with another port if a program took the one that was free a moment before.
+    async fn launch(&self, id: Uuid, attempt: u64) -> Result<Launched, NoStart> {
+        let mut tried = 1;
+        loop {
+            match self.launch_once(id, attempt).await {
+                Err(error) if error.is_port_taken && tried < PORTS_TRIED => {
+                    info!(database = %id, reason = error.reason, "a database gets another port");
+                    tried += 1;
+                }
+                launched => return launched,
+            }
+        }
+    }
+
+    async fn launch_once(&self, id: Uuid, attempt: u64) -> Result<Launched, NoStart> {
         let plan = self.plans.get().map_or(Plan::Free, |plan_of| plan_of(id));
         let limits = plan.limits();
         let directory = self.directory(id);
@@ -588,7 +618,7 @@ impl Instances {
             }
             Err(error) => return Err(error.into()),
         };
-        // The port could be taken before Nova uses it. Then Nova ends, and the start fails cleanly.
+        // The port could be taken before Nova uses it. Then Nova ends and says so.
         let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
         let data_dir = directory.join("data");
         let mut child = Command::new(&self.nova_server)
@@ -644,7 +674,12 @@ impl Instances {
                     _ => "it took too long".to_owned(),
                 };
                 let (reason, log) = last_words(&end, readers, &log).await;
-                return Err(NoStart { reason, log });
+                return Err(NoStart {
+                    is_port_taken: reason
+                        .contains(&format!("another program uses {address} already")),
+                    reason,
+                    log,
+                });
             }
         };
         info!(database = %id, %address, "a database is running");
@@ -962,13 +997,18 @@ fn error_in(line: &str) -> Option<&str> {
 struct NoStart {
     reason: String,
     log: String,
+    is_port_taken: bool,
 }
+
+/// A server that runs, and how to stop it.
+type Launched = (Arc<Instance>, oneshot::Sender<oneshot::Sender<()>>);
 
 impl From<anyhow::Error> for NoStart {
     fn from(error: anyhow::Error) -> Self {
         Self {
             reason: format!("{error:#}"),
             log: String::new(),
+            is_port_taken: false,
         }
     }
 }
@@ -1131,6 +1171,38 @@ mod tests {
         let failed = instances.state(id);
         assert!(matches!(failed, State::Failed { why, .. } if why == Why::FilesAreMissing));
         assert!(!folder.exists());
+    }
+
+    /// Otherwise it would wait for a folder that it never had.
+    #[tokio::test]
+    async fn a_new_one_without_a_folder_gets_it_later() {
+        let folder = std::env::temp_dir().join(format!("nova-console-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("nova-server");
+        let script = "#!/bin/sh\n[ \"$1\" = --help ] && echo --password-file && exit 0\nexit 1\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = folder.join("databases");
+        let instances = Instances::new(&program, &root).await.unwrap();
+        // Something else is in the way of its folder.
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, "").unwrap();
+        let id = Uuid::new_v4();
+        let why = || match instances.state(id) {
+            State::Failed { why, .. } => why,
+            state => panic!("{state:?}"),
+        };
+        assert!(instances.start_new(id).await.is_err());
+        assert_eq!(why(), Why::DoesNotStart);
+        std::fs::remove_file(&root).unwrap();
+        assert!(instances.start(id).await.is_err());
+        assert_eq!(why(), Why::DoesNotStart);
+        assert!(root.join(id.to_string()).exists());
+        // From now on, it has one to miss.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(instances.start(id).await.is_err());
+        assert_eq!(why(), Why::FilesAreMissing);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// Asks a server that sends this and then closes the connection.
