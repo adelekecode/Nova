@@ -3711,12 +3711,31 @@ async fn cut_off_replica(voters: &Voters) -> (Vec<i64>, i64) {
     let cut = Instant::now();
     let mut timestamp = 2;
     while cut.elapsed() < Duration::from_secs(4) {
-        write(primary.address, "cpu", timestamp..=timestamp).await;
+        write_confirmed(primary.address, "cpu", timestamp).await;
         timestamp += 1;
         sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(replica.timestamps("cpu"), had);
     (had, timestamp - 1)
+}
+
+/// Writes a point at `timestamp` until the primary confirms it. A primary whose disk keeps writes waiting for
+/// `failover_stall_ms`, 1 s in these tests, lets its lease run out and refuses with `NO_MAJORITY` until the disk answers
+/// again, which on a busy machine happens. Writing the same point again changes nothing.
+async fn write_confirmed(address: SocketAddr, series: &str, timestamp: i64) {
+    let request = format!("WRITE {series} {timestamp} 1.5");
+    let started = Instant::now();
+    loop {
+        let answer = ask(address, &[&request]).await.remove(0);
+        if answer == "OK" {
+            return;
+        }
+        assert!(
+            answer.starts_with("ERR NO_MAJORITY") && started.elapsed() < Duration::from_secs(60),
+            "{answer}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// A replica cut off from the primary on both links doesn't take over by itself once the primary is gone, if the
