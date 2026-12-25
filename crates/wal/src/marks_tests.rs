@@ -154,6 +154,8 @@ fn only_known_marks_of_the_right_length_are_read() {
 
 #[test]
 fn each_sync_is_noted_once_and_never_ahead_of_itself() {
+    // Also once a write follows a mark that came alone: it gets a mark of its own, from just before it, which says the
+    // same about the sync.
     let directory = tempdir().unwrap();
     let path = directory.path().join("nova.wal");
     let mut wal = Wal::create(&path).unwrap();
@@ -169,6 +171,7 @@ fn each_sync_is_noted_once_and_never_ahead_of_itself() {
     wal.syncer().sync().unwrap();
     wal.mark().unwrap();
     wal.mark().unwrap();
+    let after_mark = len(&path);
     wal.write_frames([&frame(6)]).unwrap();
 
     let (marks, points) = read(&path);
@@ -183,6 +186,7 @@ fn each_sync_is_noted_once_and_never_ahead_of_itself() {
             (after_first, after_first),
             (after_second, after_second),
             (before_sync, before_sync),
+            (after_mark, before_sync),
         ]
     );
     assert!(

@@ -63,6 +63,10 @@ pub struct Wal {
     synced: Arc<Synced>,
     /// The position in the last mark.
     marked: u64,
+    /// Whether the log ends with a mark that no write followed, such as one written while no writes came. The next
+    /// write then gets a mark of its own, from just before it, so that a restore to a moment can tell it from what came
+    /// before that mark.
+    ends_with_mark: bool,
     /// See [`Wal::refuse_writes`].
     is_kept: bool,
 }
@@ -498,6 +502,7 @@ impl Wal {
                 has_failed_otherwise: AtomicBool::new(false),
             }),
             marked: synced,
+            ends_with_mark: false,
             is_kept: false,
         }
     }
@@ -575,6 +580,7 @@ impl Wal {
         wal.len = start.len() as u64;
         wal.synced.len.store(wal.len, Ordering::Relaxed);
         wal.marked = wal.len;
+        wal.ends_with_mark = follows.is_some();
         Ok(wal)
     }
 
@@ -665,7 +671,7 @@ impl Wal {
             previous: Some(previous),
             ..mark
         };
-        self.write(&self.encode_mark(mark), Some(mark), false)
+        self.write_mark(mark)
     }
 
     /// Returns whether writes can be added. If not, an earlier version of Nova wrote the log, or a start keeps it as
@@ -911,15 +917,17 @@ impl Wal {
         if bytes.is_empty() {
             return Ok(());
         }
-        // Only a sync since the last mark is news.
+        // Only a sync since the last mark is news, or the time just before this write after a mark that none followed.
         let mark = self
             .next_mark(false)
-            .filter(|mark| mark.synced > self.marked);
+            .filter(|mark| mark.synced > self.marked || self.ends_with_mark);
         let bytes = match mark {
             Some(mark) => [self.encode_mark(mark), bytes].concat(),
             None => bytes,
         };
-        self.write(&bytes, mark, sync)
+        self.write(&bytes, mark, sync)?;
+        self.ends_with_mark = false;
+        Ok(())
     }
 
     /// Adds a mark if the log was synchronized since the last one, without synchronizing it. Nova does this when no
@@ -933,7 +941,7 @@ impl Wal {
             .next_mark(false)
             .filter(|mark| mark.synced > self.marked)
         {
-            self.write(&self.encode_mark(mark), Some(mark), false)?;
+            self.write_mark(mark)?;
         }
         Ok(())
     }
@@ -950,7 +958,7 @@ impl Wal {
             return Ok(());
         }
         if let Some(mark) = self.next_mark(true) {
-            self.write(&self.encode_mark(mark), Some(mark), false)?;
+            self.write_mark(mark)?;
         }
         Ok(())
     }
@@ -982,6 +990,7 @@ impl Wal {
         [&header[..], &payload].concat()
     }
 
+    /// Writes bytes. `mark` is the mark among them.
     fn write(&mut self, bytes: &[u8], mark: Option<Mark>, sync: bool) -> Result<(), WalError> {
         let len = self.len + bytes.len() as u64;
         self.synced
@@ -990,6 +999,13 @@ impl Wal {
         if let Some(mark) = mark {
             self.marked = mark.synced;
         }
+        Ok(())
+    }
+
+    /// Writes a mark that no write follows yet.
+    fn write_mark(&mut self, mark: Mark) -> Result<(), WalError> {
+        self.write(&self.encode_mark(mark), Some(mark), false)?;
+        self.ends_with_mark = true;
         Ok(())
     }
 
