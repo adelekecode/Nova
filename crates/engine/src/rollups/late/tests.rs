@@ -335,6 +335,38 @@ fn a_damaged_block_leaves_a_stored_value_as_it_is() {
     assert_eq!(gaps.collect::<Vec<_>>(), [START]);
 }
 
+/// Other reads show what the rollup has stored, as `docs/COMMANDS.md` says.
+#[test]
+fn only_reads_of_a_destination_calculate_what_the_rollup_lacks() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    for series in ["a", "b"] {
+        create(&engine, series);
+    }
+    engine
+        .create_rule(&key("a"), &key("b"), RollupFunctions::SUM, MINUTE)
+        .unwrap();
+    let range = |engine: &Engine| {
+        let points = engine.range(&key("b"), i64::MIN, i64::MAX).unwrap();
+        let points = points.iter().map(|point| (point.timestamp, point.value));
+        points.collect::<Vec<_>>()
+    };
+    let points = [(START, 1.0), (START + 1, 2.0), (START + MINUTE, 4.0)];
+    write_values(&engine, "a", points);
+    assert_eq!(destination(&engine, "b", false), [(START, 3.0)]);
+    assert!(range(&engine).is_empty());
+    settle(&setup, &engine);
+    assert_eq!(destination(&engine, "b", false), [(START, 3.0)]);
+    assert_eq!(range(&engine), [(START, 3.0)]);
+
+    write_values(&engine, "a", [(START + 2, 10.0)]);
+    assert_eq!(destination(&engine, "b", false), [(START, 13.0)]);
+    assert_eq!(range(&engine), [(START, 3.0)]);
+    settle(&setup, &engine);
+    assert_eq!(range(&engine), [(START, 13.0)]);
+}
+
 type Summary = fn(&[f64]) -> f64;
 
 /// Compares every way to read a rule from `cpu{n="0"}` into `d` and the rollup `r` with series of `cpu` that have some
