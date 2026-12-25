@@ -1311,3 +1311,133 @@ async fn names_outside_a_users_metrics_are_in_no_answer() {
     let answer = client.get("/prometheus/api/v1/labels", &admin).await;
     assert!(answer.body.contains("zq_unique_label"), "{answer:?}");
 }
+
+/// The values of a series that `TS.CREATERULE` calculates from another metric can't be read by a user whose metrics
+/// its name fits, in any way, and lists without names leave it out.
+#[tokio::test]
+async fn a_series_calculated_from_another_metric_is_read_in_no_way() {
+    const SECRET: &str = "4242";
+    let (server, team, _, _directory) = start_with_team().await;
+    let mut redis = open(&server, "admin", true).await;
+    for command in [
+        "TS.ADD team_cpu 1000 1 LABELS a b",
+        "TS.CREATE other_cpu LABELS a b",
+        "TS.CREATE team_copy LABELS a b",
+        "TS.CREATERULE other_cpu team_copy AGGREGATION max 1000",
+        "TS.ADD other_cpu 1000 4242",
+        "TS.ADD other_cpu 2500 1",
+    ] {
+        let answer = ask(&mut redis, command, true).await;
+        assert!(!answer.starts_with('-'), "{command}: {answer}");
+    }
+    // The admin reads it, so that the test isn't empty.
+    let answer = ask(&mut redis, "TS.GET team_copy", true).await;
+    assert!(answer.contains(SECRET), "{answer}");
+
+    let mut redis = open(&server, "team", true).await;
+    let mut nova = open(&server, "team", false).await;
+    let mut answers = Vec::new();
+    for command in [
+        "TS.GET team_copy",
+        "TS.RANGE team_copy - +",
+        "TS.INFO team_copy",
+        "TS.INFO other_cpu",
+    ] {
+        let answer = ask(&mut redis, command, true).await;
+        assert!(answer.starts_with("-NOPERM "), "{command}: {answer}");
+        answers.push((command, answer, true));
+    }
+    for command in ["RANGE team_copy 0 9999", "QUERY team_copy 0 9999"] {
+        let answer = ask(&mut nova, command, false).await;
+        assert!(answer.starts_with("ERR NOPERM "), "{command}: {answer}");
+        answers.push((command, answer, true));
+    }
+    // Without the name, the user's own series are there, and this one isn't.
+    for command in ["TS.MGET FILTER a=b", "TS.MRANGE - + FILTER a=b"] {
+        let answer = ask(&mut redis, command, true).await;
+        assert!(answer.contains("team_cpu"), "{command}: {answer}");
+        answers.push((command, answer, false));
+    }
+    let answer = ask(&mut redis, "TS.INFO team_cpu", true).await;
+    assert!(answer.starts_with("*16\r\n"), "{answer}");
+    answers.push(("TS.INFO team_cpu", answer, false));
+    for command in [
+        "LIST METRICS",
+        "LIST LABELS",
+        "LIST VALUES a",
+        "TOP METRICS",
+        "TOP VALUES a",
+    ] {
+        let answer = ask(&mut nova, command, false).await;
+        assert!(!answer.starts_with("ERR"), "{command}: {answer}");
+        answers.push((command, answer, false));
+    }
+    let mut client = server.connect().await;
+    for path in [
+        "/prometheus/api/v1/query?query=team_copy&time=3",
+        "/prometheus/api/v1/query_range?query=team_copy&start=0&end=3&step=1",
+        "/prometheus/api/v1/query?query=%7Ba%3D%22b%22%7D&time=3",
+        "/prometheus/api/v1/series?match%5B%5D=%7Ba%3D%22b%22%7D",
+        "/prometheus/api/v1/label/__name__/values",
+    ] {
+        let answer = client.get(path, &team).await;
+        let named = path.contains("team_copy");
+        answers.push((path, format!("{} {}", answer.status, answer.body), named));
+        client = server.connect().await;
+    }
+    let answer = client.post("/v1/query", &team, "team_copy 0 9999").await;
+    assert_eq!(answer.status, 403, "{answer:?}");
+    answers.push(("/v1/query", answer.body, true));
+    for (asked, answer, named) in answers {
+        assert!(!answer.contains(SECRET), "{asked}: {answer}");
+        assert!(named || !answer.contains("team_copy"), "{asked}: {answer}");
+    }
+    // The admin finds the name in lists.
+    let mut nova = open(&server, "admin", false).await;
+    let answer = ask(&mut nova, "LIST METRICS", false).await;
+    assert!(answer.contains("team_copy"), "{answer}");
+}
+
+/// Returns a command in the protocol of Redis.
+fn resp(command: &str) -> String {
+    let words: Vec<_> = command.split(' ').collect();
+    let mut text = format!("*{}\r\n", words.len());
+    for word in words {
+        let _ = write!(text, "${}\r\n{word}\r\n", word.len());
+    }
+    text
+}
+
+/// Opens a connection to the address for Nova's own protocol and that of Redis, logged in as a user of
+/// [`start_with_team`].
+async fn open(server: &Server, user: &str, is_resp: bool) -> TcpStream {
+    let mut stream = TcpStream::connect(server.nova_address).await.unwrap();
+    let login = format!("AUTH {user} the-password-of-{user}");
+    let (login, ok) = if is_resp {
+        (resp(&login), "+OK\r\n")
+    } else {
+        (login + "\n", "OK\n")
+    };
+    stream.write_all(login.as_bytes()).await.unwrap();
+    let mut answer = vec![0; ok.len()];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(answer, ok.as_bytes());
+    stream
+}
+
+/// Returns the whole answer to a command, which ends where the one to `PING` after it begins.
+async fn ask(stream: &mut TcpStream, command: &str, is_resp: bool) -> String {
+    let (request, end) = if is_resp {
+        (resp(command) + &resp("PING"), "+PONG\r\n")
+    } else {
+        (format!("{command}\nPING\n"), "PONG\n")
+    };
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(end.as_bytes()) {
+        let read = timeout(PATIENCE, stream.read_buf(&mut answer));
+        assert_ne!(read.await.expect("an answer in time").unwrap(), 0);
+    }
+    answer.truncate(answer.len() - end.len());
+    String::from_utf8(answer).unwrap()
+}
