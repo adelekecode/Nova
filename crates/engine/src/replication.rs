@@ -111,10 +111,11 @@ impl Replication {
     pub fn lock_for(
         options: Option<ReplicationOptions>,
         log: &ActiveLog,
-        pending: Option<(u64, LogSync)>,
+        previous: Option<&crate::PendingLog>,
     ) -> OnceLock<Self> {
         let replication = OnceLock::new();
         if let Some(options) = options {
+            let pending = crate::PendingLog::of(previous);
             let _ = replication.set(Self::new(options, log, pending));
         }
         replication

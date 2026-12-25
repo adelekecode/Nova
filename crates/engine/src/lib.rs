@@ -1053,14 +1053,8 @@ impl Engine {
         memory.set_deletions(Arc::new(deletions));
         memory.learn_store(&mut store, gaps.wide());
         let first_log = store.first_log();
-        let settled = logs::settle_switch(directory, first_log)?;
-        #[cfg(test)]
-        hook.removed_newer_logs.fetch_add(
-            usize::from(settled.removed_newer),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        let unmarked = settled.unmarked;
-        let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
+        let ((logs, number, wal, missing), previous) =
+            open_logs(directory, first_log, last_deletion, &hook)?;
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
@@ -1075,9 +1069,7 @@ impl Engine {
             DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
 
         let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
-        let previous = PendingLog::unmarked(directory, unmarked, number)?;
-        let replicating =
-            Replication::lock_for(replication, &active, PendingLog::of(previous.as_ref()));
+        let replicating = Replication::lock_for(replication, &active, previous.as_ref());
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
             limits,
@@ -3031,13 +3023,36 @@ fn heal_small_files(directory: &Path) -> Result<u64, EngineError> {
     Ok(healed.len() as u64)
 }
 
+/// The logs to read at the start, the number of the one that new writes go to and that log, and the numbers of logs
+/// that are missing.
+type ActiveLogs = (Vec<logs::LiveLog>, u64, Wal, Vec<u64>);
+
+/// Settles what a switch to a new log left (RFC 0012), then opens the logs as [`open_active_log`] does. Also returns
+/// the log before the active one if it is whole, but the active one lacks the mark that says so.
+fn open_logs(
+    directory: &Path,
+    first_log: u64,
+    last_deletion: Option<u64>,
+    #[cfg_attr(not(test), expect(unused_variables, reason = "only tests count"))] hook: &Hook,
+) -> Result<(ActiveLogs, Option<PendingLog>), EngineError> {
+    let settled = logs::settle_switch(directory, first_log)?;
+    #[cfg(test)]
+    hook.removed_newer_logs.fetch_add(
+        usize::from(settled.removed_newer),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let opened = open_active_log(directory, first_log, last_deletion)?;
+    let previous = PendingLog::unmarked(directory, settled.unmarked, opened.1)?;
+    Ok((opened, previous))
+}
+
 /// Opens the log that new writes go to, or creates it. Also returns the logs to read at the start, and those that are
 /// missing among them.
 fn open_active_log(
     directory: &Path,
     first_log: u64,
     last_deletion: Option<u64>,
-) -> Result<(Vec<logs::LiveLog>, u64, Wal, Vec<u64>), EngineError> {
+) -> Result<ActiveLogs, EngineError> {
     let (logs, mut missing) = logs::live(directory, first_log)?;
     // New writes have to go to a log that counts as newer than the last deletion. A log that a checkpoint left as
     // the first one must exist too.
