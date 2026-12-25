@@ -299,9 +299,10 @@ max_waiting_bytes = "16 MiB"
 - A refused login is counted in `/metrics`, and is in the [record](#who-did-what) with `LOGIN`. A
   lower limit, after the file was read again, closes no connection, and the counts go on.
 - `/status` has a line for each user with a limit, such as `user_dashboards: 12 connections of 50, 0 refused, 2048
-  bytes waiting of 16777216`, and `/metrics` has the same by `user`: `nova_user_connections`,
-  `nova_user_max_connections`, `nova_user_connections_refused_total`, `nova_user_waiting_bytes`, and
-  `nova_user_max_waiting_bytes`. Users without limits are left out, so that many users don't make them long.
+  bytes waiting of 16777216, 3 answers found no room, 0 given up`, and `/metrics` has the same by `user`:
+  `nova_user_connections`, `nova_user_max_connections`, `nova_user_connections_refused_total`,
+  `nova_user_waiting_bytes`, `nova_user_max_waiting_bytes`, `nova_user_answers_without_room_total`, and
+  `nova_user_answers_refused_total`. Users without limits are left out, so that many users don't make them long.
 - With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
 
 **Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
@@ -445,6 +446,34 @@ A full disk doesn't change the first two, because reads still work. To find out 
 or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
 machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric, and
 [deploy/grafana](../deploy/grafana/README.md#alerts) has these alerts as rules for Prometheus.
+
+### Clients held up by a limit
+
+All clients share five limits: how many connections can be open, how many queries run at once, how much memory answers
+may take that clients haven't read, how much requests may take that have only partly arrived, and how much memory
+requests over HTTP may take. If a client can't connect or waits
+for its answers, these metrics tell whether one of the limits is the reason. Those that count only grow, so look at how
+fast they do:
+
+| Metric | What it tells if it is high or grows |
+| --- | --- |
+| `nova_connections` of `nova_max_connections` | How close clients are to the limit. It is lower than `max_connections` if the system allows [fewer open files](#open-files) |
+| `nova_connections_refused_total` | Clients can't connect, because every connection is in use. Raise `max_connections`, or let programs share connections |
+| `nova_connections_evicted_total` with `limit="max_connections"` | There are as many connections as there may be, and new ones only fit because others were idle for `client_idle_timeout_ms` |
+| `nova_connections_evicted_total` with `limit="before_login"` | Many connections don't log in: a program without a password, or somebody who tries to take all places |
+| `nova_queries_running` of `nova_max_concurrent_queries` | How close queries are to [the most that run at once](#queries-at-once), which is less while memory is short. `nova_query_wait_seconds` tells how long others wait |
+| `nova_waiting_query_bytes` of `nova_waiting_query_limit_bytes` | How much memory the requests take whose queries, deletions, or changes of rules wait for others. Past the limit, `nova_waiting_queries_refused_total` grows and they get `MEMORY_LIMIT`. Send fewer at once, or shorter ones |
+| `nova_waiting_bytes` of `nova_max_waiting_bytes` | How much clients still have to read. The limit is [a sixteenth of the memory](#queries-at-once), at most 128 MiB, and less while memory is short |
+| `nova_answers_without_room_total` | Answers wait for other clients, so queries take longer. Clients read too slowly, or ask for too much at once |
+| `nova_answers_refused_total` | Answers waited for as long as `client_idle_timeout_ms`, or less while memory is short, and were given up: the query got `MEMORY_LIMIT`, or the connection was closed |
+| `nova_request_buffer_bytes` of `nova_request_buffer_limit_bytes` | How much memory is reserved for requests that have only partly arrived, and for those that wait to be stored. Past the limit, connections with a request of more than 8 KiB wait for others before Nova reads the rest. Send smaller requests, or fewer at once |
+| `nova_request_buffers_closed_total` | Clients began a long request and didn't send the rest for as long as `client_idle_timeout_ms`, or less while memory is short, although others needed the memory. They got `MEMORY_LIMIT`, and their connection was closed. The same happens without an answer to a client that has sent many requests at once and takes less than 16 MiB of their answers within `client_idle_timeout_ms` |
+| `nova_http_body_bytes` of `nova_http_body_limit_bytes` | How much memory [requests over HTTP](HTTP.md#memory-for-requests) hold, for the `part` `bodies` and for the `points` in them. Each has its own limit, which is less while memory is short |
+| `nova_http_bodies_without_room_total` | Requests over HTTP wait for others. Send fewer at once, or smaller ones, and always with `Content-Length` |
+| `nova_http_bodies_refused_total` | Requests over HTTP waited longer than `query_timeout_ms` and got the status 503. Prometheus sends them again, and other programs should too |
+
+`/status` has the same in the lines `connections`, `connections_over_limit`, `answers_waiting`,
+`request_buffers`, and `http_bodies`. For [users](#users) with limits of their own, there is the same by `user`.
 
 ### Replicas and load balancers
 
@@ -799,6 +828,13 @@ are lost**, so restore a backup instead if you have a recent one. What else to k
   as well.
 - **Deleted points stay deleted.** They don't count as lost, and the new segment doesn't have them. The original still
   does.
+- **Answers go on saying what was lost.** Before the new segment takes the place of the damaged one, `--apply` writes
+  into `GAPS` which series lack points, from when to when, and how many at most. Queries then still say that they are
+  incomplete there, and `/status` counts the points in `points_missing`, after restarts, merges, and a backup and its
+  restore too. A note goes once all of its points would have expired or clients deleted them, or once you
+  [accept the loss](#accepting-a-loss) under the number of the damaged segment. If the repair stops before the new
+  segment is in place, the notes of the damaged blocks still count, and the next start forgets the new ones, so
+  nothing counts twice. Repeat the repair then.
 - **A query that works doesn't show that a block is intact.** Queries such as `SUM` or `MAX` can often use what the file
   says about a block without reading it. Only this command reads every block.
 - **There is no way back to an earlier version of Nova after a repair.** `--apply` writes the newest format of segments,
@@ -830,9 +866,10 @@ only the logs, see
 ### Accepting a loss
 
 Nova waits for a segment that can't be read, and answers say that they may lack its points. A database that was
-restored with `--allow-damage` says the same about the segments that the backup lacked. Both end by themselves once the
-points would have expired, but with the limit `forever` that is never. If no backup has the points, you can give them
-up. Stop the server, and let `repair` list what is lost:
+restored with `--allow-damage` says the same about the segments that the backup lacked, and so does one about the
+blocks that [`repair --apply`](#repairing-damaged-segments) left out, under the number of the segment they were in.
+All of these end by themselves once the points would have expired, but with the limit `forever` that is never. If no
+backup has the points, you can give them up. Stop the server, and let `repair` list what is lost:
 
 ```text
 Lost segment    17
@@ -1004,7 +1041,9 @@ If `max_query_memory_bytes` isn't set:
 | 64 | 64 GiB | 32 | 8 GiB |
 
 The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
-toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit.
+toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit. What the client
+asked for doesn't count toward it while the query runs. That is at most the largest request, as Nova keeps it, times the
+number of queries that run at once.
 
 **On a machine or in a container with little memory, Nova lowers the limits for memory by itself**, unless they are
 set. This is the memory of the machine, or of its container or service if that has a lower limit:
@@ -1014,8 +1053,22 @@ set. This is the memory of the machine, or of its container or service if that h
   once can then use an eighth of the memory together.
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
   points and the series that recent requests named. That is 128 MiB from 2 GiB on.
-- So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
-  and other programs.
+- What clients asked for in queries that [wait for others](#queries-at-once) can use a third of what answers can, which
+  is a forty-eighth of the memory, and 42 MiB from 2 GiB on. Deletions and changes of rules for retention and rollups
+  that wait count there too: two of each run at once. A command that doesn't fit is refused with `MEMORY_LIMIT`. One
+  alone always fits.
+- Requests of more than 8 KiB that arrive over other connections than HTTP can use as much again, until they are
+  complete. Each reserves 64 KiB first, for which there is half of that memory, so about 336 fit at once with 42 MiB. One
+  that is longer reserves `max_request_bytes` then, 256 KiB by default. The others wait, and Nova reads on when it is
+  their turn. Nothing is refused for that. While others wait, a connection is closed in two cases: its client doesn't
+  send the rest of a request within `client_idle_timeout_ms`, or it has sent many requests at once and takes less than
+  16 MiB of the answers in that time. **If you raise `max_request_bytes`, fewer long
+  requests fit at once**: with 16 MiB, only 2.
+- So all of them together use a little more than half of the memory. The rest is for the other parts of the process, the
+  system, and other programs.
+- Connections come on top of that. Each keeps 8 KiB for what arrives next, so 10,000 of them take about 80 MiB while
+  nothing happens. One that creates series can keep about 8 KiB more until it has several to create together. Each can also have up to 64 KiB of answers that its client hasn't taken, before those count toward the
+  limit above. That is up to 625 MiB more if none of 10,000 clients reads. On a small machine, lower `max_connections`.
 - None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
   the default.
 
@@ -1041,8 +1094,8 @@ memory. From that it chooses a level, and uses less at each one:
 | Level | Starts when | What Nova does | What clients see |
 | --- | --- | --- | --- |
 | 0 | | Uses the limits from the start | Nothing |
-| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory, and so do [requests over HTTP](HTTP.md#memory-for-requests) | A large answer or a request over HTTP can wait longer for room, and fail with `MEMORY_LIMIT` |
-| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers and requests over HTTP get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused, except over HTTP | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `MEMORY_SHORT`, and a longer request `REQUEST_TOO_LARGE` |
+| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory, and so do queries that wait for others and [requests over HTTP](HTTP.md#memory-for-requests) | A large answer or a request over HTTP can wait longer for room, and fail with `MEMORY_LIMIT` |
+| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers, queries that wait, and requests over HTTP get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused, except over HTTP | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `MEMORY_SHORT`, and a longer request `REQUEST_TOO_LARGE` |
 | 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once, if writing them fits in `max_memory_bytes`. Every 5 seconds, stops the query that holds the most memory, if it holds more than a quarter of `max_query_memory_bytes`. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
 
 Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when

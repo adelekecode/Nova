@@ -245,10 +245,13 @@ def random_times(choose, data):
 # Servers
 
 
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+def free_ports(count):
+    """Returns ports that nothing uses. All are held until the last is found, so that none comes twice."""
+    listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(count)]
+    ports = [listener.getsockname()[1] for listener in listeners]
+    for listener in listeners:
+        listener.close()
+    return ports
 
 
 class Server:
@@ -426,7 +429,7 @@ def check_one_database(options, seed, folder):
             sys.exit(f"promtool failed:\n{log.read_text()[-4000:]}")
     config = folder / "prometheus.yml"
     config.write_text("global: {}\n")
-    port, nova_port, native_port = free_port(), free_port(), free_port()
+    port, nova_port, native_port = free_ports(3)
     prometheus = [options.prometheus / "prometheus", f"--config.file={config}", f"--storage.tsdb.path={blocks}"]
     prometheus += [f"--web.listen-address=127.0.0.1:{port}", "--storage.tsdb.retention.time=100y"]
     nova = [options.nova, "--listen", f"127.0.0.1:{native_port}", "--http-listen", f"127.0.0.1:{nova_port}"]

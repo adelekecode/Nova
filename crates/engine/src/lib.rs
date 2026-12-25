@@ -1054,6 +1054,7 @@ impl Engine {
         let last_deletion = deletions.last_log();
         memory.description_bytes = descriptions.bytes();
         memory.set_deletions(Arc::new(deletions));
+        gaps.settle_stored(directory, &store);
         memory.learn_store(&mut store, gaps.wide());
         let first_log = store.first_log();
         let ((logs, number, wal, missing), previous) =
