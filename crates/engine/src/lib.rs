@@ -167,6 +167,10 @@ struct Shared {
     /// Locked for the whole of a commit, so points become visible in log order. Never locked by the
     /// thread that moves points to disk, since writers can wait for that while they hold it.
     log: Mutex<ActiveLog>,
+    /// The log before the active one, until it is durable through its end and the active one has a mark that says so
+    /// (RFC 0012). Until then nothing in the active log counts as synchronized. Locked after the log, and briefly, so
+    /// that the thread that moves points to disk can make that log durable without the log.
+    previous: Mutex<Option<PendingLog>>,
     /// Locked before the memory, and after the log. Never locked while a segment is written, so that deleting doesn't
     /// wait for that.
     files: Mutex<Files>,
@@ -222,9 +226,6 @@ struct ActiveLog {
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
-    /// The log before, until it is durable through its end and this one has a mark that says so (RFC 0012). Until
-    /// then nothing in this log counts as synchronized.
-    previous: Option<PendingLog>,
 }
 
 /// A log that a new one replaced before it was durable through its end.
@@ -240,6 +241,11 @@ struct PendingLog {
 }
 
 impl PendingLog {
+    /// Returns what readers of replication need of a log before.
+    fn of(previous: Option<&Self>) -> Option<(u64, nova_storage::LogSync)> {
+        previous.map(|previous| (previous.number, previous.syncer.clone()))
+    }
+
     /// Returns the log before the one that takes writes, if a start found it whole but without the mark that says so
     /// in the newer one. The start makes it durable, and adds the mark, before it confirms anything.
     fn unmarked(
@@ -283,7 +289,6 @@ impl ActiveLog {
                 is_new_log_due: false,
             },
             is_closed: false,
-            previous: None,
         }
     }
 }
@@ -1042,8 +1047,10 @@ impl Engine {
         let first_log = store.first_log();
         let settled = logs::settle_switch(directory, first_log)?;
         #[cfg(test)]
-        hook.removed_newer_logs
-            .fetch_add(usize::from(settled.removed_newer), std::sync::atomic::Ordering::SeqCst);
+        hook.removed_newer_logs.fetch_add(
+            usize::from(settled.removed_newer),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         let unmarked = settled.unmarked;
         let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
         let bytes = wal.file_bytes()?;
@@ -1059,9 +1066,10 @@ impl Engine {
         let disk =
             DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
 
-        let mut active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
-        active.previous = PendingLog::unmarked(directory, unmarked, number)?;
-        let replicating = Replication::lock_for(replication, &active);
+        let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
+        let previous = PendingLog::unmarked(directory, unmarked, number)?;
+        let replicating =
+            Replication::lock_for(replication, &active, PendingLog::of(previous.as_ref()));
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
             limits,
@@ -1073,6 +1081,7 @@ impl Engine {
             expiry_delay,
             opened: Instant::now(),
             log: Mutex::new(active),
+            previous: Mutex::new(previous),
             files: Mutex::new(Files::new(store)),
             unsynced: Mutex::default(),
             busy: Busy::default(),
@@ -2441,19 +2450,22 @@ impl Shared {
         let number = log.number + 1;
         // At most one log is ahead of those that are durable through their end.
         self.finish_previous(log)?;
-        // The mark says that nothing follows.
+        // The thread that synchronizes makes it durable, while writes go to the new log. A mark in the new log says
+        // when that is done. After a failure it is synchronized now, and nothing names it: a failure can have cost it
+        // a part, and a start cuts it there, while a mark would say that it is whole through its end. The new log then
+        // doesn't say that it follows this one either, so a start keeps it. Without salt there are no marks.
+        let is_synced = log.is_suspect || log.wal.salt().is_none();
+        // The mark says that nothing follows. It is no write, and the synchronization of the log before covers it,
+        // unless that happens now.
         if !log.is_suspect {
             let waiting = self.busy.on_disk();
             let ended = log.wal.end();
             drop(waiting);
             ended.inspect_err(|_| self.suspect_unsynced(log))?;
-            self.add_unsynced(Instant::now());
+            if is_synced {
+                self.add_unsynced(Instant::now());
+            }
         }
-        // The thread that synchronizes makes it durable, while writes go to the new log. A mark in the new log says
-        // when that is done. After a failure it is synchronized now, and the mark comes at once: without it, a start
-        // would take the new log for one that came before the end of this one, and remove it. Without salt there are
-        // no marks, and nothing is removed.
-        let is_synced = log.is_suspect || log.wal.salt().is_none();
         if is_synced {
             self.sync_contents(log)?;
             #[cfg(test)]
@@ -2461,25 +2473,25 @@ impl Shared {
                 .synced_switches
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let previous = log.wal.salt().map(|salt| PendingLog {
-            number: log.number,
-            syncer: log.wal.syncer(),
-            salt,
-            len: log.wal.bytes(),
-            failed: false,
-        });
+        let previous = log
+            .wal
+            .salt()
+            .filter(|_| !is_synced)
+            .map(|salt| PendingLog {
+                number: log.number,
+                syncer: log.wal.syncer(),
+                salt,
+                len: log.wal.bytes(),
+                failed: false,
+            });
         // The new log says from its start that it takes writes before this one is durable. Only such a log can a start
         // remove after a torn one: earlier versions, and a switch that synchronized at once, confirm writes in a new
         // log without a mark.
-        let follows =
-            previous
-                .as_ref()
-                .filter(|_| !is_synced)
-                .map(|previous| nova_storage::Previous {
-                    number: previous.number,
-                    salt: previous.salt,
-                    len: previous.len,
-                });
+        let follows = previous.as_ref().map(|previous| nova_storage::Previous {
+            number: previous.number,
+            salt: previous.salt,
+            len: previous.len,
+        });
         let position = self
             .replication
             .get()
@@ -2502,12 +2514,10 @@ impl Shared {
             (log.unfinished.take(), log.after_unfinished, log.is_closed);
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
         (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
-        log.previous = previous;
-        if is_synced {
-            self.note_previous(log)?;
-        }
+        let pending = PendingLog::of(previous.as_ref());
+        *self.lock_previous() = previous;
         if let Some(replication) = self.replication.get() {
-            replication.note_new_log(log);
+            replication.note_new_log(log, pending);
         }
         self.write_memory().seal(Some(number), Some(closed));
         self.signals.request();
@@ -2709,6 +2719,10 @@ impl Shared {
 
     // A poisoned lock is safe to reuse. The log rolls back an unfinished append before the next
     // one, and points reach memory only once they are stored.
+
+    fn lock_previous(&self) -> MutexGuard<'_, Option<PendingLog>> {
+        self.previous.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn lock_log(&self) -> LockedLog<'_> {
         LockedLog::new(self.log.lock().unwrap_or_else(PoisonError::into_inner))

@@ -349,7 +349,9 @@ impl Shared {
             self.finish_sync(log, started, &result);
             return result;
         }
-        if !log.is_suspect && self.lock_unsynced().oldest().is_none() {
+        // A mark for the log before is no write, but the writes after it count only once it is durable.
+        if !log.is_suspect && self.lock_unsynced().oldest().is_none() && !log.wal.has_unsynced_end()
+        {
             return Ok(());
         }
         let started = Instant::now();
@@ -366,83 +368,99 @@ impl Shared {
     /// Makes the log before durable through its end, if it isn't yet, and notes that in the log that takes writes. The
     /// caller holds that one, so writes wait meanwhile.
     pub fn finish_previous(&self, log: &mut ActiveLog) -> Result<(), WalError> {
-        let Some(previous) = &mut log.previous else {
+        let Some((number, syncer)) = self.previous_to_sync()? else {
             return Ok(());
+        };
+        let waiting = self.busy.wait(Waiter::Log);
+        let result = self.sync_log_before(&syncer);
+        drop(waiting);
+        self.note_previous_sync(number, result)?;
+        self.note_previous(log, number)
+    }
+
+    /// Makes the log before durable through its end, if there is one, without the log: the thread that moves points to
+    /// disk calls it, and writes can wait for that thread while they hold the log. Returns the number of the log that
+    /// is durable now. The mark follows from a thread that holds the log. The wait counts as `waiter`'s, if that is
+    /// given.
+    pub fn sync_previous(&self, waiter: Option<Waiter>) -> Result<Option<u64>, WalError> {
+        let Some((number, syncer)) = self.previous_to_sync()? else {
+            return Ok(None);
+        };
+        let waiting = waiter.map(|waiter| self.busy.wait(waiter));
+        let result = self.sync_log_before(&syncer);
+        drop(waiting);
+        self.note_previous_sync(number, result)?;
+        Ok(Some(number))
+    }
+
+    /// Adds the mark for the log before with that number, which was synchronized, unless another thread holds the log.
+    /// The thread that moves points to disk calls it: writes can wait for that thread while they hold the log, and
+    /// the mark then follows with the next synchronization that holds it.
+    pub fn mark_previous_unless_busy(&self, number: u64) {
+        if let Some(mut log) = self.try_lock_log() {
+            // A failure makes the log suspect, which writes report.
+            let _ = self.note_previous(&mut log, number);
+        }
+    }
+
+    /// Returns the number of the log before, and what synchronizes it. Fails if a synchronization of it ever failed.
+    fn previous_to_sync(&self) -> Result<Option<(u64, nova_storage::LogSync)>, WalError> {
+        let mut previous = self.lock_previous();
+        let Some(previous) = previous.as_mut() else {
+            return Ok(None);
         };
         previous.failed |= previous.syncer.has_failed();
         if previous.failed {
             return Err(previous_failed());
         }
-        let waiting = self.busy.wait(Waiter::Log);
-        let result = self
-            .reach(Stage::PreviousLogSync)
-            .and_then(|()| previous.syncer.sync());
-        drop(waiting);
-        // A sync at the same time, from another thread, may have failed.
-        let result = result.and_then(|()| check_previous(&previous.syncer));
-        if let Err(error) = result {
-            previous.failed = true;
-            return Err(error);
-        }
-        self.note_previous(log)
+        Ok(Some((previous.number, previous.syncer.clone())))
     }
 
-    /// Does the same as [`Shared::finish_previous`] without holding the log while the log before is synchronized. The
-    /// wait counts as `waiter`'s, if that is given.
-    pub fn sync_previous(&self, waiter: Option<Waiter>) -> Result<(), WalError> {
-        let log = self.lock_log();
-        let Some(previous) = &log.previous else {
-            return Ok(());
-        };
-        if previous.failed || previous.syncer.has_failed() {
-            return Err(previous_failed());
-        }
-        let (number, syncer) = (previous.number, previous.syncer.clone());
-        drop(log);
-        let waiting = waiter.map(|waiter| self.busy.wait(waiter));
-        let result = self
-            .reach(Stage::PreviousLogSync)
+    fn sync_log_before(&self, syncer: &nova_storage::LogSync) -> Result<(), WalError> {
+        self.reach(Stage::PreviousLogSync)
             .and_then(|()| syncer.sync())
-            .and_then(|()| check_previous(&syncer));
-        drop(waiting);
-        let mut log = self.lock_log();
-        let Some(previous) = log
-            .previous
-            .as_mut()
-            .filter(|previous| previous.number == number)
-        else {
-            return Ok(());
-        };
-        if let Err(error) = result {
+            // A sync at the same time, from another thread, may have failed.
+            .and_then(|()| check_previous(syncer))
+    }
+
+    /// Remembers a failed synchronization of the log before with that number: a later success proves nothing.
+    fn note_previous_sync(
+        &self,
+        number: u64,
+        result: Result<(), WalError>,
+    ) -> Result<(), WalError> {
+        if result.is_err()
+            && let Some(previous) = self
+                .lock_previous()
+                .as_mut()
+                .filter(|previous| previous.number == number)
+        {
             previous.failed = true;
-            return Err(error);
         }
-        self.note_previous(&mut log)
+        result
     }
 
     /// Returns whether a synchronization of the log before failed. Its points then go to a segment before anything is
     /// confirmed again.
     pub fn has_failed_previous(&self) -> bool {
-        self.lock_log()
-            .previous
+        self.lock_previous()
             .as_ref()
             .is_some_and(|previous| previous.failed)
     }
 
     /// Lets go of the log before if a synchronization of it failed and the manifest no longer needs it, since its
     /// points are in segments. It never gets the mark. A start doesn't look at it then, as it begins before
-    /// `first_log`.
+    /// `first_log`. Doesn't need the log.
     pub fn release_failed_previous(&self, first_log: u64) {
-        let mut log = self.lock_log();
-        let is_released = log
-            .previous
+        let mut previous = self.lock_previous();
+        if !previous
             .as_ref()
-            .is_some_and(|previous| previous.failed && previous.number < first_log);
-        if !is_released {
+            .is_some_and(|previous| previous.failed && previous.number < first_log)
+        {
             return;
         }
-        log.previous = None;
-        drop(log);
+        *previous = None;
+        drop(previous);
         warn!(
             "the points of a log whose synchronization failed are in segments now, so writes are confirmed again"
         );
@@ -451,13 +469,26 @@ impl Shared {
         }
     }
 
-    /// Adds the mark that says that the log before is durable through its end. Writes after it came later.
-    pub fn note_previous(&self, log: &mut ActiveLog) -> Result<(), WalError> {
-        let Some(previous) = log.previous.take() else {
+    /// Adds the mark that says that the log before is durable through its end, if it is still the one with that number,
+    /// which was synchronized. Writes after the mark came later.
+    pub fn note_previous(&self, log: &mut ActiveLog, number: u64) -> Result<(), WalError> {
+        let mut pending = self.lock_previous();
+        if pending
+            .as_ref()
+            .is_none_or(|previous| previous.number != number)
+        {
+            return Ok(());
+        }
+        // A synchronization from another thread may have failed meanwhile.
+        if pending.as_ref().is_some_and(|previous| previous.failed) {
+            return Err(previous_failed());
+        }
+        let Some(previous) = pending.take() else {
             return Ok(());
         };
-        // Nothing is added to a log that can have lost something. The next log gets a mark for this one instead, and
-        // a start only looks at the last two.
+        drop(pending);
+        // Nothing is added to a log that can have lost something. The log before is durable all the same, since its
+        // synchronization succeeded and none failed. A start that needs the mark finds that log whole and adds it.
         if log.is_suspect {
             if let Some(replication) = self.replication.get() {
                 replication.note_previous_durable();
@@ -474,7 +505,7 @@ impl Shared {
         drop(waiting);
         if let Err(error) = result {
             self.suspect_unsynced(log);
-            log.previous = Some(previous);
+            *self.lock_previous() = Some(previous);
             return Err(error);
         }
         let bytes = log.wal.bytes() - before;
@@ -491,13 +522,22 @@ impl Shared {
         // The log before first: the one that takes writes counts as synchronized only after it. A switch can leave
         // another one before the log is locked again.
         let mut log = loop {
-            if let Err(error) = self.sync_previous(Some(Waiter::Syncer)) {
-                let result = Err(error);
-                self.finish_sync(&mut self.lock_log(), Instant::now(), &result);
+            let synced = match self.sync_previous(Some(Waiter::Syncer)) {
+                Ok(synced) => synced,
+                Err(error) => {
+                    let result = Err(error);
+                    self.finish_sync(&mut self.lock_log(), Instant::now(), &result);
+                    return;
+                }
+            };
+            let mut log = self.lock_log();
+            if let Some(number) = synced
+                && let Err(error) = self.note_previous(&mut log, number)
+            {
+                self.finish_sync(&mut log, Instant::now(), &Err(error));
                 return;
             }
-            let log = self.lock_log();
-            if log.previous.is_none() {
+            if self.lock_previous().is_none() {
                 break log;
             }
         };

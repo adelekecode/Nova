@@ -700,6 +700,34 @@ impl Wal {
         Ok(!is_salted || window.len() > START_BYTES)
     }
 
+    /// Returns whether a log has frames other than marks, which say only how far it and the log before are durable. An
+    /// unfinished or damaged frame counts as one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the file cannot be read.
+    pub fn has_frames_besides_marks(path: impl AsRef<Path>) -> Result<bool, WalError> {
+        let path = path.as_ref();
+        if !Self::has_frames(path)? {
+            return Ok(false);
+        }
+        let mut reader = FrameReader::new(File::open(path)?);
+        let Ok(format @ Format::Salted(_)) = reader.begin() else {
+            return Ok(true);
+        };
+        loop {
+            let offset = reader.offset();
+            let window = reader.window()?;
+            if window.is_empty() {
+                return Ok(false);
+            }
+            let Frame::Mark { len, .. } = parse(format, window, offset, false) else {
+                return Ok(true);
+            };
+            reader.advance(len);
+        }
+    }
+
     /// Returns whether creating a log again would lose anything: whether it holds more than an intact start and the
     /// intact position that it begins with. An attempt to create it can fail after it has its name, and the next one
     /// has to be able to replace it. An unfinished or damaged frame counts as a write.

@@ -1191,7 +1191,7 @@ fn a_log_that_came_after_a_torn_one_is_removed_and_one_after_a_whole_one_gets_it
             .try_replace_log(&mut engine.shared.lock_log())
             .unwrap();
         let after = engine.wal_path();
-        assert!(engine.shared.lock_log().previous.is_some());
+        assert!(engine.shared.lock_previous().is_some());
         write(&engine, 1).unwrap();
         let copy = copy_at_one_moment(directory.path());
         drop(engine);
@@ -1212,7 +1212,7 @@ fn a_log_that_came_after_a_torn_one_is_removed_and_one_after_a_whole_one_gets_it
         assert_eq!(path_in(&after).exists(), !is_torn);
         if !is_torn {
             // The start made the log before durable, and said so in the newer one.
-            assert!(engine.shared.lock_log().previous.is_none());
+            assert!(engine.shared.lock_previous().is_none());
             let report = inspect(&path_in(&after), LogEnd::Open, UnclearStart::Refuse).unwrap();
             let names = |mark: &Mark| mark.previous.is_some_and(|previous| previous.number == 0);
             assert!(report.marks.iter().any(|(_, mark)| names(mark)));
@@ -1237,7 +1237,10 @@ fn writes_confirmed_after_a_failed_write_stay_when_the_mark_for_the_log_before_i
             .unwrap();
         let second = engine.wal_path();
         let unmarked = fs::metadata(&second).unwrap().len();
-        engine.shared.sync_previous(None).unwrap();
+        engine
+            .shared
+            .finish_previous(&mut engine.shared.lock_log())
+            .unwrap();
         assert!(fs::metadata(&second).unwrap().len() > unmarked);
         assert!(engine.shared.lock_log().wal.has_unsynced_end());
 
@@ -1279,7 +1282,7 @@ fn no_write_is_confirmed_in_a_new_log_before_the_mark_for_the_log_before() {
         if durability == Durability::Fast {
             engine.flush().unwrap();
         }
-        assert!(engine.shared.lock_log().previous.is_none(), "{durability}");
+        assert!(engine.shared.lock_previous().is_none(), "{durability}");
         let report = inspect(&path, LogEnd::Open, UnclearStart::Refuse).unwrap();
         let mark = report
             .marks
@@ -1368,12 +1371,12 @@ fn a_failed_synchronization_of_the_log_before_holds_writes_until_its_points_are_
     file.set_len(durable).unwrap();
     drop(file);
     assert_eq!(engine.flush().unwrap_err().code(), "IO");
-    assert!(engine.shared.lock_log().previous.is_some());
+    assert!(engine.shared.lock_previous().is_some());
 
     is_held.store(false, SeqCst);
     engine.shared.signals.request();
     wait_until("the points of the log before were not stored", || {
-        engine.shared.lock_log().previous.is_none()
+        engine.shared.lock_previous().is_none()
     });
     assert_eq!(engine.disk_segment_count(), 1);
     engine.flush().unwrap();

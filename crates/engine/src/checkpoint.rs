@@ -1053,10 +1053,11 @@ impl Checkpointer {
             // them in a segment while it removes a later log after a torn one (RFC 0012). A switch during the loop
             // leaves another log before. If a synchronization of it failed, nothing else makes its points durable, so
             // they go to a segment at once, and no later log is confirmed until the manifest no longer needs it.
-            if let Err(error) = self.shared.sync_previous(None)
-                && !self.shared.has_failed_previous()
-            {
-                return Err(error.into());
+            match self.shared.sync_previous(None) {
+                Ok(Some(number)) => self.shared.mark_previous_unless_busy(number),
+                Ok(None) => {}
+                Err(_) if self.shared.has_failed_previous() => {}
+                Err(error) => return Err(error.into()),
             }
             let Some(Written { segment, empty }) = self.write_segment(&sealed)? else {
                 return Ok(());
@@ -2257,11 +2258,9 @@ pub mod tests {
 
         let images = std::mem::take(&mut *images.lock().unwrap());
         let stages: HashSet<_> = images.iter().map(|image| image.stage).collect();
-        // The log is synchronized, and so is the old one through its end after a new log starts.
-        let expected = STAGES
-            .into_iter()
-            .chain([Stage::LogSync, Stage::PreviousLogSync])
-            .collect();
+        // The old log is synchronized through its end after a new log starts. Each write synchronizes the new one by
+        // itself.
+        let expected = STAGES.into_iter().chain([Stage::PreviousLogSync]).collect();
         assert_eq!(stages, expected);
         let mut nested_stages = HashSet::new();
         let (mut kinds, mut nested_kinds) = (HashSet::new(), HashSet::new());

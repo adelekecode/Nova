@@ -1189,7 +1189,7 @@ fn a_failed_checkpoint_is_repeated_before_merging() {
                 at.store(5, Ordering::SeqCst);
                 return Err(io::Error::other("disk full"));
             }
-            (5, stage) if stage != Stage::SpaceNeeded => {
+            (5, stage) if !matches!(stage, Stage::SpaceNeeded | Stage::SegmentBegins) => {
                 seen.lock().unwrap().get_or_insert(stage);
             }
             _ => {}
@@ -1391,6 +1391,16 @@ fn writes_race_with_the_removal_of_their_series() {
         assert_eq!(read(&engine, name).last(), Some(&now));
     }
     // More than 1,200 points were written, and at most the last few of each series are still needed.
+    // Writes don't wait for a new log to be durable, so on a slow disk the points of many logs can wait to move to
+    // disk once the writes are done.
+    let started = Instant::now();
+    while engine.shared.read_memory().oldest_sealed().is_some() {
+        assert!(
+            started.elapsed() < Duration::from_secs(300),
+            "the points never moved to disk"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
     wait_until("the removal to catch up", || engine.point_count() < 50);
     for name in names {
         assert_eq!(read(&engine, name).last(), Some(&now));
@@ -1451,7 +1461,7 @@ proptest! {
                     return disk.allocate(&reserve);
                 }
                 // An engine can't be opened while its log can't be synchronized.
-                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::Describe | Stage::LogCreating) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::PreviousLogSync | Stage::Append | Stage::Describe | Stage::LogCreating) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
             })
         };

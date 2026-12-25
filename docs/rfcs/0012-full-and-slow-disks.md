@@ -350,11 +350,16 @@ N+1 has whole writes. A start has to tell that from damage, and never confuse th
 **The mark.** As soon as log N is durable through its end, a frame is added to log N+1 that names log N, its salt and
 its length. Writes before the mark may have come before log N was durable. Writes after it came later.
 
+**The start of log N+1 says so too.** Log N+1 begins with another kind of mark that names log N the same way, durable
+with the start of the file, before the file has its name. Only a log with that mark can have taken writes before log N
+was durable. Earlier versions, and a switch that has to make log N durable at once after a failure, confirm writes in a
+new log without any mark, after a log without an end. A start keeps such a log whatever log N looks like.
+
 - A write in log N+1 counts as synced, for `always` and `group` and for replicas, only once log N+1 is synced through
   the mark. Until then, log N+1 has nothing that anybody was told is safe.
 - A start that finds the mark expects log N whole through the length that it names. If log N is shorter or damaged
   there, it was damaged after it was durable, and the rules for [damaged logs](../OPERATIONS.md#a-damaged-log) apply as today.
-- A start that finds no whole mark treats log N as the last log is treated today: it ends at its last whole write. If
+- A start that finds no whole mark, but the mark at the start, treats log N as the last log is treated today: it ends at its last whole write. If
   that is its end, nothing is missing, and log N+1 is read too. Otherwise log N+1 is removed with all its writes. None
   of them was confirmed with `always` or `group`, and with `fast` they are within what may be lost: writes wait once
   the oldest unsynced one is `max_unsynced_ms` old, and the switch doesn't change that clock.
@@ -396,6 +401,10 @@ also not know to remove log N+1 after a torn log N. Once a version with the mark
 first mark, as [RFC 0023](0023-upgrades.md) requires, so that earlier versions refuse to open the database with a clear
 message. No version has been released yet, so nothing needs that now. Replicas don't get the mark, which isn't a change.
 
+**A failed sync of log N.** Some systems drop what they failed to write and report success the next time. So after one
+failure, log N never gets the mark, and nothing in log N+1 is confirmed. Its points go to a segment as after any failed
+sync, and once the manifest begins after log N, a start no longer looks at it, and writes are confirmed again.
+
 **A full disk.** Log N+1 is created ahead with the reserve, as a new log is today, so a full disk never stops a
 switch. There is at most one log ahead: the switch to log N+2 waits for the mark in log N+1. If log N takes minutes to
 sync, log N+1 takes writes until then, beyond its usual size, and memory decides when writes wait, as today.
@@ -421,7 +430,15 @@ What the tests found, on branch `log-switch`:
   The order of case 2 is kept anyway, since it costs nothing.
 - **A mark that isn't synced, a failed write, and confirmed writes after it**: a switch that has to synchronize log N at
   once, after a failure, used to leave log N+1 without a mark, and a start would have removed it with its confirmed
-  writes. Such a switch now writes the mark at once, and a unit test covers it, with the mark kept and with it lost.
+  writes. A unit test covers it, with the mark kept and with it lost.
+- **Logs of earlier versions**, read in review: they confirm writes in log N+1 after a log N without an end, and have no
+  mark at all. A start would have removed log N+1. Log N+1 now says from its start that it follows log N, and only such
+  a log is removed. The same holds for a switch that synchronizes log N at once, which therefore names log N nowhere: a
+  failure can have cost log N a part that a start cuts, while a mark would say that it is whole. A unit test builds the
+  logs of an earlier version, and fails without the change.
+- **A synchronization of log N that fails once and then reports success**, read in review: the next one wrote the mark,
+  and writes were confirmed on top of the gap. Log N now never gets the mark after a failure. A unit test drops what
+  the failed synchronization would have written, and fails without the change.
 
 Then it is measured as above: the longest wait at 20 MB/s has to get clearly shorter, and fast disks must not get
 slower. It is built on its own branch, and nothing of it is used until both hold.

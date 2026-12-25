@@ -79,12 +79,16 @@ fn end_of(log: &ActiveLog) -> u64 {
 const GAP: EngineError = EngineError::Wal(WalError::Corrupt("the logs for replication have a gap"));
 
 impl Replication {
-    pub fn new(options: ReplicationOptions, log: &ActiveLog) -> Self {
+    pub fn new(
+        options: ReplicationOptions,
+        log: &ActiveLog,
+        pending: Option<(u64, LogSync)>,
+    ) -> Self {
         Self {
             options,
             logs: Mutex::new(DurableLogs {
                 active: (log.number, log.wal.syncer()),
-                pending: None,
+                pending,
             }),
             notify: OnceLock::new(),
             end: AtomicU64::new(end_of(log)),
@@ -104,10 +108,14 @@ impl Replication {
     }
 
     /// Returns what a [`Shared`] keeps: set with options, empty without.
-    pub fn lock_for(options: Option<ReplicationOptions>, log: &ActiveLog) -> OnceLock<Self> {
+    pub fn lock_for(
+        options: Option<ReplicationOptions>,
+        log: &ActiveLog,
+        pending: Option<(u64, LogSync)>,
+    ) -> OnceLock<Self> {
         let replication = OnceLock::new();
         if let Some(options) = options {
-            let _ = replication.set(Self::new(options, log));
+            let _ = replication.set(Self::new(options, log, pending));
         }
         replication
     }
@@ -118,13 +126,11 @@ impl Replication {
         }
     }
 
-    pub fn note_new_log(&self, log: &ActiveLog) {
+    /// Notes a new log, and the log before it while that isn't durable through its end. The caller holds the log.
+    pub fn note_new_log(&self, log: &ActiveLog, pending: Option<(u64, LogSync)>) {
         *self.lock_logs() = DurableLogs {
             active: (log.number, log.wal.syncer()),
-            pending: log
-                .previous
-                .as_ref()
-                .map(|previous| (previous.number, previous.syncer.clone())),
+            pending,
         };
         self.note_end(log);
         self.notify();
@@ -317,10 +323,11 @@ impl Engine {
     pub fn start_replication(&self, options: ReplicationOptions) -> Result<(), EngineError> {
         {
             let log = self.shared.lock_log();
+            let pending = crate::PendingLog::of(self.shared.lock_previous().as_ref());
             if self
                 .shared
                 .replication
-                .set(Replication::new(options, &log))
+                .set(Replication::new(options, &log, pending))
                 .is_err()
             {
                 return Err(WalError::Corrupt("replication has begun already").into());

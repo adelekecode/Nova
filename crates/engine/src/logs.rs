@@ -164,7 +164,8 @@ pub fn total_bytes(directory: &Path) -> io::Result<u64> {
 pub struct Settled {
     /// The log before, if it is whole but the newer log lacks the mark for it.
     pub unmarked: Option<Previous>,
-    /// Whether newer logs were removed after a torn one.
+    /// Whether newer logs were removed after a torn one. The log says so, and tests count it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests count it"))]
     pub removed_newer: bool,
 }
 
