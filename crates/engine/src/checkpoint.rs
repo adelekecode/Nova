@@ -2864,6 +2864,44 @@ pub mod tests {
         check(&engine, &model, "with the block back");
     }
 
+    /// A read can find a block damaged in a segment that a merge replaces before the block is read again. Then nothing
+    /// is left to note.
+    #[test]
+    fn a_block_of_a_segment_that_was_merged_since_gets_no_note() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        let mut model = Model::new();
+        let mut operations = operations().into_iter().cycle();
+        let mut write_until = |is_done: &dyn Fn() -> bool| {
+            for operation in operations.by_ref().take(1000) {
+                apply(&engine, &mut model, &operation);
+                wait_until_idle(&engine);
+                if is_done() {
+                    return;
+                }
+            }
+            panic!("too few segments");
+        };
+        write_until(&|| engine.disk_segment_count() == 1);
+        // Opened apart from the engine, which would keep the file for as long as a view has its own.
+        let path = engine.shared.read_memory().disk()[0].path().to_owned();
+        let first = DiskSegment::open(&path).unwrap();
+        write_until(&|| {
+            let disk = engine.shared.read_memory().disk();
+            disk.iter().all(|segment| segment.path() != path)
+        });
+
+        let series = first.series().next().unwrap();
+        let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
+        let gaps = &engine.shared.gaps;
+        assert!(gaps.suspect(&block, nova_storage::GapFault::Damaged, 0));
+        engine.shared.signals.request();
+        wait_until("the block to be forgotten", || !gaps.has_any());
+        assert!(gaps.notes().is_empty());
+        assert!(!directory.path().join("GAPS").exists());
+        check(&engine, &model, "without a note");
+    }
+
     /// Writes operations until there is one segment on disk, and returns it.
     fn one_segment(engine: &Engine, model: &mut Model) -> PathBuf {
         for operation in operations() {
