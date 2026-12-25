@@ -200,7 +200,8 @@ once another series has newer ones. Which periods these are isn't kept for each 
 lacks are in memory, or in the segments that it isn't done with, so a read finds the periods there. It looks for them
 only if one of these has a point from before the complete time. Memory keeps the frozen time and the number of done
 segments of each rollup next to the list of segments, so that a read sees all three as they belong together. Periods
-before the frozen time keep their stored values.
+before the frozen time keep their stored values. However many of these periods there are, and however far apart, a read
+goes through each block once for all of them, and what it calculates for them counts toward the limits of the query.
 
 A replica isn't told which points the values that it gets were calculated from. So it reads the stored values of all
 periods before that of its newest point, and those that haven't arrived from the primary yet are missing there.

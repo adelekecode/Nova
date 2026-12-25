@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use nova_query::{QueryError, TimeRange};
+use nova_query::{Execution, QueryError, TimeRange, without};
 use nova_storage::{OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError};
 use nova_types::{SeriesId, SeriesKey};
 
@@ -25,6 +25,39 @@ use crate::{
 const MAX_GUESSED_PERIODS: u64 = 16;
 /// Periods that follow each other, by the starts of the first and the last one.
 pub type Run = (i64, i64);
+
+/// Memory for each run that is found: in its list, in a copy that is in order, and in those without the ones that lack
+/// points.
+const RUN_BYTES: u64 = 4 * size_of::<Run>() as u64;
+
+/// Runs that a query finds, which count as its memory.
+struct Found<'e, 'q> {
+    runs: Vec<Run>,
+    width: i64,
+    held: u64,
+    execution: &'e mut Execution<'q>,
+}
+
+impl Found<'_, '_> {
+    fn add(&mut self, (first, last): Run) -> Result<(), QueryError> {
+        self.execution.work(1)?;
+        if let Some((start, end)) = self.runs.last_mut()
+            && *start <= first
+            && first <= end.saturating_add(self.width)
+        {
+            *end = last.max(*end);
+            return Ok(());
+        }
+        if self.runs.len() == self.runs.capacity() {
+            let more = self.runs.len().max(4);
+            self.execution.hold_memory(more as u64 * RUN_BYTES)?;
+            self.runs.reserve_exact(more);
+            self.held += more as u64 * RUN_BYTES;
+        }
+        self.runs.push((first, last));
+        Ok(())
+    }
+}
 
 /// Finds the periods of series that lack points in a rollup.
 pub struct Late<'v> {
@@ -79,28 +112,42 @@ impl<'v> Late<'v> {
         self.rule.first_whole_period(start)
     }
 
-    /// Returns the periods of a series that have points which the rollup may lack, in order and without overlaps.
-    pub fn of(&self, series: &VisibleSeries) -> Result<Vec<TimeRange>, QueryError> {
+    /// Returns the periods of a series that have points which the rollup may lack, in order and without overlaps. The
+    /// list counts as memory of the query, and so does what it takes to find them, until they are found.
+    pub fn of(
+        &self,
+        series: &VisibleSeries,
+        execution: &mut Execution<'_>,
+    ) -> Result<Vec<TimeRange>, QueryError> {
         let (start, end) = self.range;
         let start = start.max(self.first_known(series.key()));
         // Nothing says which points the values have that came from a primary.
         if start > end || self.rule.times.is_followed() {
             return Ok(Vec::new());
         }
-        let mut runs = Vec::new();
-        self.in_memory(series.id(), (start, end), &mut runs);
+        let mut found = Found {
+            runs: Vec::new(),
+            width: self.rule.rollup.width_ms,
+            held: 0,
+            execution,
+        };
+        self.in_memory(series.id(), (start, end), &mut found)?;
         let mut files = OpenFiles::default();
+        let mut touched = Vec::new();
         for segment in &self.disk {
             let Some(stored) = segment.get(series.key()) else {
                 continue;
             };
             for block in stored.blocks(start, end) {
-                match add_touched(self.rule, &block, &mut files, &mut runs) {
+                match add_touched(self.rule, &block, &mut files, &mut touched) {
                     // Its points can't be read, so the stored value stays.
                     Ok(()) | Err(StorageError::DamagedBlock(_)) => {}
                     Err(error) => {
                         return Err(storage_error(error).into());
                     }
+                }
+                for run in touched.drain(..) {
+                    found.add(run)?;
                 }
             }
         }
@@ -110,59 +157,60 @@ impl<'v> Late<'v> {
                 let waiting = deletion.waiting_values();
                 for values in waiting.filter(|values| values.name == self.rule.rollup.name) {
                     if values.recalculate_first {
-                        runs.push((values.start, values.start));
+                        found.add((values.start, values.start))?;
                     }
                     if values.recalculate_last {
-                        runs.push((values.end, values.end));
+                        found.add((values.end, values.end))?;
                     }
                 }
             }
         }
+        let Found { runs, held, .. } = found;
         if runs.is_empty() {
             return Ok(Vec::new());
         }
         let last = self.rule.period(end);
         let runs = joined(runs, self.rule.rollup.width_ms).into_iter();
         let runs = runs.map(|(first, until)| (first.max(start), until.min(last)));
+        let runs: Vec<_> = runs.collect();
         // A stored value has more points than what is left if some can't be read.
         let gaps = self.view.lost().of(series.key(), start, end);
         let gaps: Vec<_> = gaps
             .map(|((start, end), _)| (self.rule.period(start), self.rule.period(end)))
             .collect();
-        let runs = runs.flat_map(|run| self.without(run, &gaps));
-        Ok(runs
-            .filter_map(|(first, last)| TimeRange::new(first, last).ok())
-            .collect())
+        let runs = self.without(&runs, &gaps).into_iter();
+        let runs = runs.filter_map(|(first, last)| TimeRange::new(first, last).ok());
+        let runs: Vec<_> = runs.collect();
+        execution.release_memory(held);
+        execution.hold_memory(size_of_val(&*runs) as u64)?;
+        Ok(runs)
     }
 
-    fn in_memory(&self, id: SeriesId, range: Run, runs: &mut Vec<Run>) {
+    fn in_memory(
+        &self,
+        id: SeriesId,
+        range: Run,
+        found: &mut Found<'_, '_>,
+    ) -> Result<(), QueryError> {
         let period = |time| (self.rule.period(time), self.rule.period_end(time));
         for segment in self.memory {
-            segment.periods(id, range, period, |period| runs.push((period, period)));
+            segment.periods(id, range, period, |period| found.add((period, period)))?;
         }
+        Ok(())
     }
 
-    /// Returns what is left of a run without some others.
-    pub fn without(&self, run: Run, others: &[Run]) -> Vec<Run> {
-        let width = self.rule.rollup.width_ms;
-        let mut left = vec![run];
-        for &(from, until) in others {
-            left = left
-                .into_iter()
-                .flat_map(|(first, last)| {
-                    let before = (first, last.min(from.saturating_sub(width)));
-                    let after = (first.max(until.saturating_add(width)), last);
-                    if until < first || last < from {
-                        [Some((first, last)), None]
-                    } else {
-                        [Some(before), Some(after)]
-                    }
-                })
-                .flatten()
-                .filter(|(first, last)| first <= last)
-                .collect();
-        }
-        left
+    /// Returns the timestamps of the periods of runs, from the start of the first to the end of the last one of each.
+    pub fn whole(&self, runs: &[Run]) -> Vec<TimeRange> {
+        let runs = runs.iter();
+        runs.filter_map(|&(first, last)| TimeRange::new(first, self.rule.period_end(last)).ok())
+            .collect()
+    }
+
+    /// Returns what is left of runs, which are in order and don't overlap, without some others.
+    pub fn without(&self, runs: &[Run], others: &[Run]) -> Vec<Run> {
+        let left = without(&self.whole(runs), self.whole(others)).into_iter();
+        left.map(|run| (run.start(), self.rule.period(run.end())))
+            .collect()
     }
 }
 
@@ -203,6 +251,18 @@ pub fn joined(mut runs: Vec<Run>, width: i64) -> Vec<Run> {
 }
 
 impl Shared {
+    /// Returns whether any series may have points from before a time that a rollup lacks. This looks only at the times of
+    /// whole segments, so without such points a read doesn't have to look at those of each series.
+    pub fn may_have_late(&self, rule: &RollupRule, boundary: i64) -> bool {
+        // Nothing says which points the values have that came from a primary.
+        if rule.times.is_followed() {
+            return false;
+        }
+        let memory = self.read_memory();
+        memory.has_late_points(rule.number, boundary)
+            || memory.deletions().waiting().next().is_some()
+    }
+
     /// Finds how far each rollup is with the segments on disk that the memory has. It has to know whenever the segments
     /// or the manifest change, or it would take stored values for complete that aren't.
     pub fn rollup_places(files: &Files, disk: &[Arc<DiskSegment>]) -> Vec<RollupPlace> {

@@ -1,15 +1,22 @@
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
+    time::Duration,
 };
 
-use nova_query::{Aggregation, Cancellation, Function, Limits, Operation, Query, TimeRange};
+use nova_query::{
+    Aggregation, Cancellation, Function, Limits, Operation, Query, QueryError, TimeRange,
+};
 use nova_types::{Point, Retention, SeriesKey};
 use tempfile::tempdir;
 
 use crate::{
     Description, Engine,
+    checkpoint::Stage,
     retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, write},
     rollups::{
         RollupFunctions,
@@ -508,4 +515,131 @@ fn values_never_disappear_or_show_twice_while_rounds_go_on() {
             }
         }
     });
+}
+
+/// Holds up the thread that calculates rollups until it is dropped.
+struct Held(Arc<AtomicBool>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Old points with gaps between them make as many runs of periods. All of them share the limits of the query, and each
+/// point is read once for all, not once for each run.
+fn many_separate_old_points_share_the_limits(is_on_disk: bool) {
+    const RUNS: i64 = 3_000;
+    let directory = tempdir().unwrap();
+    let mut setup = forever();
+    let engine = setup.open(directory.path());
+    for (source, destination) in [("a", "b"), ("c", "d")] {
+        create(&engine, source);
+        create(&engine, destination);
+        engine
+            .create_rule(
+                &key(source),
+                &key(destination),
+                RollupFunctions::SUM,
+                MINUTE,
+            )
+            .unwrap();
+    }
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    // Both have values for every period, and others are newer.
+    let write_all = |engine: &Engine, step: i64, value: f64| {
+        let times = (0..2 * RUNS / step).map(|index| START + index * step * MINUTE + step);
+        let points: Vec<_> = times.map(|time| (time, value)).collect();
+        for series in ["a", "cpu"] {
+            for points in points.chunks(1_000) {
+                write_values(engine, series, points.iter().copied());
+            }
+        }
+    };
+    write_all(&engine, 1, 1.0);
+    let others = START + 30 * DAY;
+    write(&engine, "other", others..others + 4);
+    setup.clock.advance(31 * DAY);
+    settle(&setup, &engine);
+    let rollups = engine.rollups();
+    let mut complete = rollups.iter().filter_map(|rollup| rollup.complete);
+    assert_eq!(complete.clone().count(), 3);
+    assert!(complete.all(|time| time > START + 2 * RUNS * MINUTE));
+    drop(engine);
+
+    // From here on, no rollup gets the points: they stay in memory, or the thread is busy with another one.
+    let is_held = Arc::new(AtomicBool::new(true));
+    let hold = {
+        let is_held = Arc::clone(&is_held);
+        move |stage| {
+            while is_on_disk && stage == Stage::RollupWritten && is_held.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    if !is_on_disk {
+        setup.segment_points = 1_000_000;
+    }
+    let engine = setup.open_with(directory.path(), hold);
+    let _held = Held(is_held);
+    if is_on_disk {
+        write(&engine, "c", others + 10..others + 14);
+        let_it_run(&engine);
+    }
+    write_all(&engine, 2, 2.0);
+    let_it_run(&engine);
+    let late = |engine: &Engine| {
+        let memory = engine.shared.read_memory();
+        let segments = memory.disk_segments().iter();
+        let late = segments.filter_map(|segment| segment.get(&key("cpu")));
+        let blocks = late.flat_map(|series| series.blocks(START, others).collect::<Vec<_>>());
+        blocks
+            .map(|block| i64::from(block.stats().count))
+            .sum::<i64>()
+    };
+    let expected = if is_on_disk { 3 * RUNS } else { 2 * RUNS };
+    assert_eq!(late(&engine), expected);
+
+    let all = TimeRange::new(START, others).unwrap();
+    let sum = Operation::Aggregate(Aggregation {
+        function: Function::Sum,
+        bucket_width: None,
+        group_by: None,
+    });
+    let by_name = Query::new(key_selector("cpu:1m"), all, sum.clone()).unwrap();
+    let read_name = |limits: &Limits| engine.query(&by_name, limits, &Cancellation::new());
+    let read_rule = |limits: &Limits| {
+        let cancellation = Cancellation::new();
+        let found = engine.query_destination(&key("b"), all, &sum, true, limits, &cancellation);
+        found.map(|found| found.expect("a destination"))
+    };
+    // The points and the stored values of all periods once, and for a rule also what was calculated for it.
+    let points = 3 * RUNS + 2 * RUNS;
+    for (scanned, read) in [
+        (points, &read_name as &dyn Fn(&Limits) -> _),
+        (points + RUNS, &read_rule),
+    ] {
+        let limits = |max_points_scanned: i64, max_memory_bytes| Limits {
+            max_points_scanned: max_points_scanned.unsigned_abs(),
+            max_memory_bytes,
+            ..Limits::default()
+        };
+        let result = read(&limits(scanned, 16 << 20)).unwrap();
+        // One from each of the 6,000 periods, and two from every second one.
+        assert_eq!(result.series[0].points, [Point::new(START, 12_000.0)]);
+        // One run takes far less than this.
+        let error = read(&limits(scanned, 150_000)).unwrap_err();
+        assert!(matches!(error, QueryError::MemoryLimit(_)), "{error}");
+    }
+}
+
+#[test]
+fn many_separate_old_points_in_memory_share_the_limits_of_a_query() {
+    many_separate_old_points_share_the_limits(false);
+}
+
+#[test]
+fn many_separate_old_points_on_disk_share_the_limits_of_a_query() {
+    many_separate_old_points_share_the_limits(true);
 }
