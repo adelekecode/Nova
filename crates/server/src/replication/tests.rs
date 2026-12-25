@@ -5993,3 +5993,62 @@ async fn a_replica_is_promoted_while_a_copy_for_a_lost_segment_runs() {
     replica.stop().await;
     primary.stop().await;
 }
+
+/// A replica that receives a copy because a segment can't be read follows nothing meanwhile, but the primary's writes
+/// don't wait for it: the replica's voter goes on confirming the lease. If the primary is gone after it confirmed writes
+/// for longer than `max_failover_lag_ms`, the voters don't let the replica take over by itself: the witness heard from
+/// the primary so long after the replica last did that the replica lacks too many confirmed writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_getting_a_copy_for_a_lost_segment_doesnt_take_over_without_writes() {
+    let voters = start_voters_with_limit(true, 1_000).await;
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories: _directories,
+        ..
+    } = voters;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.copy_held_at.store(3, Ordering::Relaxed);
+    ask_for_lost_copy(&hub);
+    wait_until("the copy begins", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 3
+    })
+    .await;
+    assert!(!hub.lacks_data());
+    // Each write is confirmed while the copy runs.
+    let copying = Instant::now();
+    let mut timestamp = 2;
+    while copying.elapsed() < Duration::from_secs(4) {
+        write(primary.address, "cpu", timestamp..=timestamp).await;
+        timestamp += 1;
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(replica.timestamps("cpu"), [1]);
+    primary.stop().await;
+    let stopped = Instant::now();
+    // The witness refuses, and so does the replica's own voter.
+    let refused = format!("OLD_DATA@{}", addresses[2]);
+    let mut answer = String::new();
+    while stopped.elapsed() < Duration::from_secs(8) && !answer.contains(&refused) {
+        sleep(Duration::from_millis(100)).await;
+        answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    }
+    assert!(answer.contains(&refused), "{answer}");
+    assert!(
+        failover_of(&replica)
+            .refused
+            .contains(&(addresses[2].to_string(), "OLD_DATA")),
+        "{answer}"
+    );
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        hub.role(),
+        Role::Replica,
+        "the replica took over without the writes 2 to {} that the primary confirmed during the copy",
+        timestamp - 1
+    );
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    drop(hub);
+    replica.stop().await;
+    witness.stop().await;
+}
