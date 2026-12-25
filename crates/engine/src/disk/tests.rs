@@ -224,6 +224,74 @@ fn room_that_a_merge_waits_for_wakes_it_once() {
 }
 
 #[test]
+fn room_that_nova_makes_itself_starts_a_waiting_merge_at_that_look() {
+    let (sender, receiver) = mpsc::channel();
+    let look = move || receiver.recv().map_err(io::Error::other);
+    sender.send(found(300)).unwrap();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&woken);
+    // What the next look frees, and what was asked for last.
+    let freeing = Arc::new(AtomicU64::new(0));
+    let asked = Arc::new(AtomicU64::new(0));
+    let (frees, asks) = (Arc::clone(&freeing), Arc::clone(&asked));
+    let watch = DiskWatch::start(
+        limits(800, 100),
+        look,
+        move || {
+            counted.fetch_add(1, Relaxed);
+        },
+        move |needed| {
+            asks.store(needed, Relaxed);
+            frees.swap(0, Relaxed)
+        },
+    );
+    let watch = watch.unwrap().unwrap();
+    let numbers = AtomicU64::new(0);
+    let looks = |frees: &[u64]| {
+        for &free in frees.iter().chain(frees.last()) {
+            let number = numbers.fetch_add(1, Relaxed) + 1;
+            let look = DiskUse {
+                log_bytes: number,
+                ..found(free)
+            };
+            sender.send(look).unwrap();
+            wait_until("the look", || watch.status().0.unwrap().log_bytes == number);
+        }
+    };
+    // A merge of 300 bytes needs 400 free, 100 above the limit.
+    watch.wait_for_room(Room {
+        rewrite: None,
+        other: Some(300),
+    });
+    looks(&[300, 300]);
+    assert_eq!(woken.load(Relaxed), 0);
+    // Halfway to the warning: 450 bytes free.
+    assert_eq!(asked.load(Relaxed), 150);
+
+    // The look that frees enough brings the merge forward. The one after it frees nothing and has no room.
+    freeing.store(150, Relaxed);
+    sender
+        .send(DiskUse {
+            log_bytes: 100,
+            ..found(300)
+        })
+        .unwrap();
+    wait_until("the look", || watch.status().0.unwrap().log_bytes == 100);
+    looks(&[300]);
+    assert_eq!(woken.load(Relaxed), 1);
+    assert!(watch.take_room_returned());
+
+    // Once: more room, made again and again, brings nothing more forward.
+    for _ in 0..3 {
+        freeing.store(150, Relaxed);
+        looks(&[300]);
+    }
+    assert_eq!(woken.load(Relaxed), 1);
+    assert!(!watch.take_room_returned());
+    drop(sender);
+}
+
+#[test]
 fn systems_without_a_way_to_look_have_no_limits() {
     let look = || Err(io::ErrorKind::Unsupported.into());
     let watch = DiskWatch::start(DiskLimits::default(), look, || {}, |_| 0).unwrap();
