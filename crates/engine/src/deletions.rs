@@ -8,7 +8,8 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    ops::RangeInclusive,
+    iter::Sum,
+    ops::{Add, RangeInclusive, Sub},
     path::Path,
     sync::{Arc, MutexGuard},
 };
@@ -26,8 +27,9 @@ use crate::{
     ActiveLog, Engine, EngineError, Shared, WalError,
     checkpoint::Stage,
     commands::{Command, Record},
+    durability::LockedLog,
     logs,
-    rollups::{self, Notes, output_metrics},
+    rollups::{self, Notes, ValuesToDelete, output_metrics},
 };
 
 /// Most deletions whose points may still be in a file, since reads have to consider all of them.
@@ -457,45 +459,132 @@ impl Deletions {
         Ok(Self::new(list, self.last_id))
     }
 
-    /// Returns whether there is room for another one.
-    fn has_room_for(&self, deletion: &Deletion) -> bool {
-        let kept = self.list.iter().map(AsRef::as_ref);
-        let kept = kept.filter(|earlier| !deletion.replaces(earlier));
-        let (mut count, mut selectors, mut patterns, mut bytes) = (0, 0, 0, 0);
-        for deletion in kept.chain([deletion]) {
-            count += 1;
-            selectors += usize::from(matches!(*deletion.target, Target::Matching(_)));
-            patterns += deletion.target.patterns();
-            bytes += deletion.target.to_string().len();
-            let names = deletion.values.iter().map(|values| values.name.len());
-            bytes += names.sum::<usize>();
-        }
-        count <= MAX_DELETIONS
-            && selectors <= MAX_SELECTORS
-            && patterns <= MAX_PATTERNS
-            && bytes <= MAX_TEXT_BYTES
-    }
-
-    /// Returns these deletions with another one, without those that make no difference anymore.
-    fn with(&self, mut deletion: Deletion) -> Result<Self, EngineError> {
-        deletion.id = self.last_id + 1;
-        let (replaced, mut list): (Vec<_>, Vec<_>) = self
-            .list
-            .iter()
-            .cloned()
-            .partition(|earlier| deletion.replaces(earlier));
-        // Repeating a deletion doesn't give it more time.
-        let times = replaced.iter().map(|earlier| earlier.time);
-        deletion.time = times.fold(deletion.time, i64::min);
-        deletion.prepare_values()?;
-        list.push(Arc::new(deletion));
-        Ok(Self::new(list, self.last_id + 1))
-    }
-
     fn without(&self, ids: &HashSet<u64>) -> Self {
         let mut list = self.list.clone();
         list.retain(|deletion| !ids.contains(&deletion.id));
         Self::new(list, self.last_id)
+    }
+}
+
+/// A list of deletions that others are added to, before all of them together replace the list that applies.
+struct Draft {
+    list: Vec<Arc<Deletion>>,
+    last_id: u64,
+    size: Size,
+}
+
+impl Draft {
+    fn of(deletions: &Deletions) -> Self {
+        Self {
+            list: deletions.list.clone(),
+            last_id: deletions.last_id,
+            size: deletions
+                .list
+                .iter()
+                .map(|deletion| Size::of(deletion))
+                .sum(),
+        }
+    }
+
+    /// Returns how much there is without those that make no difference next to a new one.
+    fn size_next_to(&self, deletion: &Deletion) -> Size {
+        let replaced = self
+            .list
+            .iter()
+            .filter(|earlier| deletion.replaces(earlier));
+        self.size - replaced.map(|earlier| Size::of(earlier)).sum()
+    }
+
+    /// Returns whether there is room for another one.
+    fn has_room_for(&self, deletion: &Deletion) -> bool {
+        (self.size_next_to(deletion) + Size::of(deletion)).is_allowed()
+    }
+
+    /// Adds another one, which is newer than all others, and removes those that make no difference anymore. Without room
+    /// for it, nothing changes.
+    fn add(&mut self, mut deletion: Deletion) -> Result<(), EngineError> {
+        let size = self.size_next_to(&deletion) + Size::of(&deletion);
+        if !size.is_allowed() {
+            return Err(EngineError::DeletionLimit);
+        }
+        deletion.id = self.last_id + 1;
+        // Repeating a deletion doesn't give it more time.
+        let replaced = self
+            .list
+            .iter()
+            .filter(|earlier| deletion.replaces(earlier));
+        let times = replaced.map(|earlier| earlier.time);
+        deletion.time = times.fold(deletion.time, i64::min);
+        deletion.prepare_values()?;
+        self.size = size;
+        self.list.retain(|earlier| !deletion.replaces(earlier));
+        self.last_id = deletion.id;
+        self.list.push(Arc::new(deletion));
+        Ok(())
+    }
+
+    fn finish(self) -> Deletions {
+        Deletions::new(self.list, self.last_id)
+    }
+}
+
+/// What the limits on waiting deletions count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Size {
+    count: usize,
+    selectors: usize,
+    patterns: usize,
+    bytes: usize,
+}
+
+impl Size {
+    fn of(deletion: &Deletion) -> Self {
+        let names = deletion.values.iter().map(|values| values.name.len());
+        Self {
+            count: 1,
+            selectors: usize::from(matches!(*deletion.target, Target::Matching(_))),
+            patterns: deletion.target.patterns(),
+            bytes: deletion.target.to_string().len() + names.sum::<usize>(),
+        }
+    }
+
+    const fn is_allowed(self) -> bool {
+        self.count <= MAX_DELETIONS
+            && self.selectors <= MAX_SELECTORS
+            && self.patterns <= MAX_PATTERNS
+            && self.bytes <= MAX_TEXT_BYTES
+    }
+}
+
+impl Add for Size {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            count: self.count + other.count,
+            selectors: self.selectors + other.selectors,
+            patterns: self.patterns + other.patterns,
+            bytes: self.bytes + other.bytes,
+        }
+    }
+}
+
+impl Sub for Size {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self {
+            count: self.count - other.count,
+            selectors: self.selectors - other.selectors,
+            patterns: self.patterns - other.patterns,
+            bytes: self.bytes - other.bytes,
+        }
+    }
+}
+
+impl Sum for Size {
+    fn sum<I: Iterator<Item = Self>>(sizes: I) -> Self {
+        sizes.fold(Self::default(), Add::add)
     }
 }
 
@@ -655,6 +744,113 @@ impl Engine {
         };
         self.shared.delete(&command, Record::New)
     }
+
+    /// Carries out several deletions, as [`delete_series`](Self::delete_series) and
+    /// [`delete_matching`](Self::delete_matching) do for one, and returns what became of each. Without replication,
+    /// this takes hardly longer than for one, because all of them are stored together.
+    ///
+    /// They apply to the same points as if they came one after the other. One that is refused doesn't affect the
+    /// others. If storing them fails, it fails for all, and each of them can still take effect if the process ends right
+    /// afterwards.
+    #[must_use]
+    pub fn delete_many(&self, requests: Vec<DeleteRequest>) -> Vec<Result<(), EngineError>> {
+        let commands = requests.into_iter().map(Command::from);
+        self.shared.delete_many(&commands.collect::<Vec<_>>())
+    }
+}
+
+/// A deletion for [`Engine::delete_many`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteRequest {
+    /// Deletes from exactly one series, see [`Engine::delete_series`].
+    Series {
+        /// The series.
+        series: SeriesKey,
+        /// The first timestamp to delete.
+        start: i64,
+        /// The last timestamp to delete.
+        end: i64,
+    },
+    /// Deletes from every series that satisfies a selector, see [`Engine::delete_matching`].
+    Matching {
+        /// Which series.
+        selector: Selector,
+        /// The first timestamp to delete.
+        start: i64,
+        /// The last timestamp to delete.
+        end: i64,
+    },
+}
+
+impl From<DeleteRequest> for Command {
+    fn from(request: DeleteRequest) -> Self {
+        match request {
+            DeleteRequest::Series { series, start, end } => {
+                Self::DeleteSeries { series, start, end }
+            }
+            DeleteRequest::Matching {
+                selector,
+                start,
+                end,
+            } => Self::DeleteMatching {
+                selector: selector.normalized(),
+                start,
+                end,
+            },
+        }
+    }
+}
+
+/// A command that deletes points, and what it means.
+pub struct Request<'a> {
+    command: &'a Command,
+    target: Arc<Target>,
+    start: i64,
+    end: i64,
+}
+
+impl<'a> Request<'a> {
+    pub fn new(command: &'a Command, (target, start, end): (Target, i64, i64)) -> Self {
+        Self {
+            command,
+            target: Arc::new(target),
+            start,
+            end,
+        }
+    }
+
+    fn deletion(
+        &self,
+        values: &ValuesToDelete,
+        time: i64,
+        first_log: u64,
+        first_segment: u64,
+    ) -> Deletion {
+        Deletion {
+            id: 0,
+            first_log,
+            first_segment,
+            time,
+            start: self.start,
+            end: self.end,
+            target: Arc::clone(&self.target),
+            values: values.to_stored(),
+            of_values: Vec::new(),
+        }
+    }
+}
+
+/// Replaces every success by an error that all of them have together.
+fn fail_all(results: &mut [Result<(), EngineError>], error: EngineError) {
+    let mut open: Vec<_> = results.iter_mut().filter(|result| result.is_ok()).collect();
+    if let [only] = open.as_mut_slice() {
+        **only = Err(error);
+        return;
+    }
+    let error = Arc::new(error);
+    for result in open {
+        *result = Err(EngineError::Together(Arc::clone(&error)));
+    }
 }
 
 impl Shared {
@@ -678,7 +874,54 @@ impl Shared {
     /// Carries out a deletion. A record of it goes into the log, with replication.
     pub fn delete(&self, command: &Command, record: Record<'_>) -> Result<(), EngineError> {
         self.checked_deletion(command)?;
+        let mut log = self.lock_log_to_delete();
+        self.finish_command(&mut log)?;
+        self.carry_out(&mut log, command, record)?;
+        Ok(())
+    }
 
+    /// Carries out deletions together, and returns what became of each.
+    fn delete_many(&self, commands: &[Command]) -> Vec<Result<(), EngineError>> {
+        let one_by_one = || {
+            let deleted = commands
+                .iter()
+                .map(|command| self.delete(command, Record::New));
+            deleted.collect()
+        };
+        // Each needs a record of its own then.
+        if self.replication.get().is_some() {
+            return one_by_one();
+        }
+        let mut requests = Vec::with_capacity(commands.len());
+        let mut results = Vec::with_capacity(commands.len());
+        for command in commands {
+            let checked = self.checked_deletion(command);
+            results.push(checked.map(|target| requests.push(Request::new(command, target))));
+        }
+        if requests.is_empty() {
+            return results;
+        }
+        let mut log = self.lock_log_to_delete();
+        // Replication can only begin while the log is locked.
+        if self.replication.get().is_some() {
+            drop(log);
+            return one_by_one();
+        }
+        match self.finish_command(&mut log) {
+            Ok(()) => {
+                let deleted = self.delete_group(&mut log, &requests, Record::New, &mut false);
+                let valid = results.iter_mut().filter(|result| result.is_ok());
+                for (result, deleted) in valid.zip(deleted) {
+                    *result = deleted;
+                }
+            }
+            Err(error) => fail_all(&mut results, error),
+        }
+        results
+    }
+
+    /// Locks the log for a deletion, once there is room for another segment in memory.
+    fn lock_log_to_delete(&self) -> LockedLog<'_> {
         // Each deletion between two writes adds a segment, however small. Waiting for them to reach the disk keeps
         // their number low. It happens without the log, so that writes go on meanwhile, also when other deletions
         // crowded memory again before this one got the log. Only after some tries does it wait with the log, as a
@@ -693,43 +936,57 @@ impl Shared {
             self.signals.wait_for_progress(|_| !is_crowded());
             log = self.lock_log();
         }
-        self.finish_command(&mut log)?;
-        self.carry_out(&mut log, command, record)?;
-        Ok(())
+        log
     }
 
-    pub fn delete_and_log(
+    /// Carries out deletions in their order, as if each came after the one before, but stores them together. Returns what
+    /// became of each: one that is refused doesn't affect the others, and if storing them fails, it fails for all others.
+    ///
+    /// With replication, only one can be given, since a start carries out only the last record of the log again.
+    pub fn delete_group(
         &self,
         log: &mut ActiveLog,
-        target: Target,
-        (start, end): (i64, i64),
-        command: &Command,
+        requests: &[Request<'_>],
         record: Record<'_>,
         in_log: &mut bool,
+    ) -> Vec<Result<(), EngineError>> {
+        let mut results: Vec<_> = requests.iter().map(|_| Ok(())).collect();
+        if let Err(error) = self.try_delete_group(log, requests, record, in_log, &mut results) {
+            fail_all(&mut results, error);
+        }
+        results
+    }
+
+    /// Notes in `results` which deletions are refused. An error is one of all others.
+    fn try_delete_group(
+        &self,
+        log: &mut ActiveLog,
+        requests: &[Request<'_>],
+        record: Record<'_>,
+        in_log: &mut bool,
+        results: &mut [Result<(), EngineError>],
     ) -> Result<(), EngineError> {
-        let target = Arc::new(target);
-        let deletion = |first_log, first_segment, values| Deletion {
-            id: 0,
-            first_log,
-            first_segment,
-            time: self.now().wall,
-            start,
-            end,
-            target: Arc::clone(&target),
-            values,
-            of_values: Vec::new(),
-        };
         let is_crowded = || self.read_memory().sealed_count() >= MAX_WAITING_SEGMENTS;
         let blocked = self.busy.on_others();
         self.signals.wait_for_progress(|_| !is_crowded());
         drop(blocked);
         // Nobody else adds one while the log is locked, and neither a rollup nor values.
-        let values = self.values_of(&target, start, end);
-        let has_room = || {
-            let deletion = deletion(0, 0, values.to_stored());
-            self.deletions().has_room_for(&deletion)
+        let current = self.deletions();
+        let mut draft = Draft::of(&current);
+        let time = self.now().wall;
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let values = self.values_of(&request.target, request.start, request.end);
+                (request, values)
+            })
+            .collect();
+        // If the first has no room, the list stays as it is for the second, and so on. So if none has room by itself, none
+        // is carried out, and no log is started for them.
+        let has_room = |(request, values): &(&Request<'_>, ValuesToDelete)| {
+            draft.has_room_for(&request.deletion(values, time, 0, 0))
         };
-        if is_crowded() || !has_room() {
+        if is_crowded() || !requests.iter().any(has_room) {
             return Err(EngineError::DeletionLimit);
         }
 
@@ -740,11 +997,24 @@ impl Shared {
             self.start_empty_log(log)?;
         }
         let mut files = self.settled_files()?;
-        // Nothing can expire anymore that is needed to calculate some values again.
-        values.check_frozen(files.store.rollups())?;
+        let first_segment = files.store.next_segment();
+        for ((request, values), result) in requests.iter().zip(&mut *results) {
+            // Nothing can expire anymore that is needed to calculate some values again.
+            *result = values.check_frozen(files.store.rollups()).and_then(|()| {
+                draft.add(request.deletion(values, time, log.number, first_segment))
+            });
+        }
+        let accepted = || {
+            let with_results = requests.iter().zip(&*results);
+            with_results.filter_map(|((request, _), result)| result.is_ok().then_some(*request))
+        };
+        if accepted().next().is_none() {
+            return Ok(());
+        }
         // The record is the first change of the new log, so a start can tell whether the deletion was stored.
-        *in_log = self.log_command(log, command, record)?;
-        let current = self.deletions();
+        for request in accepted() {
+            *in_log = self.log_command(log, request.command, record)?;
+        }
         if !files
             .store
             .required_files()
@@ -758,8 +1028,7 @@ impl Shared {
             })?;
             self.reach(Stage::DeletionsRequired)?;
         }
-        let deletion = deletion(log.number, files.store.next_segment(), values.to_stored());
-        let deletions = Arc::new(current.with(deletion)?);
+        let deletions = Arc::new(draft.finish());
         files.is_uncertain = true;
         let stored = self
             .store_deletions(&deletions)
@@ -772,8 +1041,13 @@ impl Shared {
         files.is_uncertain = false;
         self.write_memory().set_deletions(deletions);
         drop(files);
-        self.metrics.deletions.increment();
-        info!(%target, start, end, "deleted points");
+        for Request {
+            target, start, end, ..
+        } in accepted()
+        {
+            self.metrics.deletions.increment();
+            info!(%target, start, end, "deleted points");
+        }
         self.signals.request();
         self.rollup_signals.request();
         Ok(())

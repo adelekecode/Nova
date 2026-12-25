@@ -63,7 +63,7 @@ pub use copies::{
     MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, checksum as file_checksum,
     install_copy, remove_copies,
 };
-pub use deletions::MAX_DELETIONS;
+pub use deletions::{DeleteRequest, MAX_DELETIONS};
 use deletions::{Deletions, Files, Hidden};
 pub use descriptions::Description;
 use descriptions::Descriptions;
@@ -785,6 +785,9 @@ pub enum EngineError {
     /// together can have the same error.
     #[error(transparent)]
     NotCreated(Arc<StorageError>),
+    /// Storing several changes together failed, so none of them was made. Each of them has this error.
+    #[error(transparent)]
+    Together(Arc<Self>),
     /// A stored description is malformed. The message says how.
     #[error("invalid description of a series: {0}")]
     StoredDescription(String),
@@ -899,6 +902,7 @@ impl EngineError {
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::DescriptionLimit => "SERIES_LIMIT",
             Self::NotCreated(error) => error.code(),
+            Self::Together(error) => error.code(),
             Self::StoredDescription(_) | Self::StoredDeletion(_) => "CORRUPT",
             Self::DeletionLimit => "DELETION_LIMIT",
             Self::InvalidDeletion => "INVALID_DELETION",

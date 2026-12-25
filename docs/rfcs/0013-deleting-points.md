@@ -70,6 +70,11 @@ While it holds the lock that writes need, a deletion does this:
    segment can get.
 3. **Apply.** Add it to the list in memory, under the lock that queries use to capture their view.
 
+The engine can take several deletions at once. They share one cut, one write of `DELETIONS`, and one step in which they
+apply, and mean the same as if they came one after the other. Each is checked by itself, against the list with those
+before it. One that is refused gets its error, and the others go on. With replication, they are carried out one by one,
+because each has a record in the log and a start repeats only the last one.
+
 ### What it applies to
 
 A stored deletion has two numbers, and nothing else has to be recorded about files:
@@ -185,7 +190,8 @@ The manifest, the logs, and `DELETIONS` are three files that can't be changed in
 from then on have a number that says that it was carried out, but they still contain the points. So the file is
 written again without it before the manifest changes in any way. If that fails as well, points stay in memory and in
 the logs until it works. If the process ends before that, the deletion can take effect at the next start, for exactly
-the points that it would have removed. COMMANDS.md says so.
+the points that it would have removed. COMMANDS.md says so. This also holds for deletions that were stored together:
+the file has all of them or none, so all get the error, and each can take effect at the next start.
 
 ## Compatibility
 
@@ -235,6 +241,7 @@ content of freed space for longer.
 - Losing power is [simulated](0001-segment-storage.md#testing) before every synchronization, with deleted points in the
   log and in segments. Confirmed deletions stay, and nothing else is gone.
 - Storing a deletion fails at each step, followed by writes and a crash.
+- The same for deletions that are stored together: after a crash, a start finds all of them or none.
 - Files that don't belong together are refused.
 - Fuzzing reads `DELETIONS` and manifests of both versions.
 - Planted mistakes, such as hiding points before the file is stored, taking the number of a segment too early, or

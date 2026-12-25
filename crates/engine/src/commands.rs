@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use crate::{
     ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, RollupOutput,
     Shared, WalError,
-    deletions::deletion_of,
+    deletions::{Request, deletion_of},
     logs,
     replication::command_text,
     rollups::{Rollups, series_of},
@@ -360,8 +360,9 @@ impl Shared {
     ) -> Result<bool, EngineError> {
         match command {
             Command::DeleteSeries { .. } | Command::DeleteMatching { .. } => {
-                let (target, start, end) = deletion_of(command)?;
-                self.delete_and_log(log, target, (start, end), command, record, in_log)?;
+                let request = Request::new(command, deletion_of(command)?);
+                let results = self.delete_group(log, &[request], record, in_log);
+                results.into_iter().collect::<Result<(), _>>()?;
                 Ok(true)
             }
             Command::SetRetention { .. } | Command::RemoveRetention { .. } => self.change_rules(
