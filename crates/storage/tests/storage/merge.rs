@@ -734,7 +734,7 @@ fn the_capacity_guide_gives_the_memory_of_a_segment_index() {
         );
     }
 
-    let long: Vec<_> = (0..MAX_BLOCK_POINTS as i64 + 1)
+    let long: Vec<_> = (0..=i64::try_from(MAX_BLOCK_POINTS).unwrap())
         .map(|time| (time, 1.0))
         .collect();
     let few: Vec<_> = names[..10]
