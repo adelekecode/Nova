@@ -2412,12 +2412,9 @@ async fn a_replica_with_a_rollup_goes_on_after_each_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_with_values_of_its_own_follows_again_with_an_empty_directory() {
     let (primary_directory, parent) = (data_directory(), data_directory());
-    let primary = Server::start_with(
-        primary_directory.path(),
-        &primary_settings(),
-        small_segments(),
-    )
-    .await;
+    // It keeps its points in memory, so it doesn't calculate the values too: they could be the same as the replica's, at
+    // the same position, and then nothing would be wrong with the replica.
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
     let settings = replica_settings(&primary);
     let answers = ask(primary.address, &["ROLLUP SET cpu EVERY 1m"]).await;
     assert!(answers[0].starts_with("OK"), "{answers:?}");
@@ -2448,7 +2445,12 @@ async fn a_replica_with_values_of_its_own_follows_again_with_an_empty_directory(
     let engine = Engine::open_with_options(&directory, options).unwrap();
     let own = primary.engine.replication_position();
     wait_until("values of its own", || engine.replication_position() > own).await;
+    let other = own.unwrap() + 1;
+    let own = engine.change_checksum(other).unwrap();
     drop((engine, prepared));
+    write(primary.address, "cpu", 1_999_999..=1_999_999).await;
+    let others = primary.engine.change_checksum(other).unwrap();
+    assert!(own.is_some() && others.is_some() && own != others);
 
     let replica = Server::start_with(&directory, &settings, small_segments()).await;
     wait_until("the primary refuses it", || {
@@ -2481,7 +2483,7 @@ async fn a_replica_with_values_of_its_own_follows_again_with_an_empty_directory(
         sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(primary_failure(&replica), None);
-    assert_eq!(replica.timestamps("cpu").len(), 24);
+    assert_eq!(replica.timestamps("cpu").len(), 25);
     replica.stop().await;
     primary.stop().await;
 }
