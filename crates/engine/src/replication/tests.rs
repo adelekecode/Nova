@@ -789,6 +789,39 @@ fn a_start_carries_out_the_deletions_whose_records_were_written() {
     }
 }
 
+/// An earlier build could log a deletion that it then refused. It doesn't keep a start from carrying out the others.
+#[test]
+fn a_start_leaves_out_only_the_deletion_that_is_refused() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    write_both(&engine);
+    {
+        let mut log = engine.shared.lock_log();
+        engine.shared.start_empty_log(&mut log).unwrap();
+        let delete = |series, time| Command::DeleteSeries {
+            series: key(series),
+            start: time,
+            end: time,
+        };
+        let refused = Command::DeleteMatching {
+            selector: selector("cpu{host=~\"(\"}"),
+            start: 0,
+            end: 9,
+        };
+        let commands = [delete("cpu", 1), refused, delete("mem", 2)];
+        let records = commands.each_ref().map(|command| (command, Record::New));
+        assert!(engine.shared.log_commands(&mut log, &records).unwrap());
+    }
+    drop(engine);
+    for deletions in [2, 0] {
+        let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+        assert_eq!(both(&engine), [vec![2, 3, 4, 5, 6], vec![1, 3, 4, 5, 6]]);
+        assert_eq!(engine.metrics().deletions.get(), deletions);
+        engine.write(key("disk"), &Point::new(1, 1.0)).unwrap();
+        engine.flush().unwrap();
+    }
+}
+
 /// A replica must not skip a change, so it stops at the first deletion that it can't carry out.
 #[test]
 fn a_replica_carries_out_deletions_up_to_the_first_that_fails() {

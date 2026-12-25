@@ -1796,9 +1796,11 @@ fn crash_with_a_group(has_deletions: bool) {
     if has_deletions {
         delete(&engine, "unused", ALL).unwrap();
     }
-    // Some are in a segment, and others only in memory.
+    // One by one, so that some are in a segment, and the last are only in memory and in the log.
     for name in NAMES {
-        write(&engine, name, 0..6);
+        for time in 0..6 {
+            write_value(&engine, name, time, 1.0);
+        }
     }
     let_it_finish(&engine);
     let before = state(&engine);

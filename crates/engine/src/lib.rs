@@ -1063,9 +1063,8 @@ impl Engine {
         memory.set_deletions(Arc::new(deletions));
         gaps.settle_stored(directory, &store);
         memory.learn_store(&mut store, gaps.wide());
-        let first_log = store.first_log();
         let ((logs, number, wal, missing), previous) =
-            open_logs(directory, first_log, last_deletion, &hook)?;
+            open_logs(directory, store.first_log(), last_deletion, &hook)?;
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());

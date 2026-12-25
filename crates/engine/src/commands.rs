@@ -460,29 +460,46 @@ impl Shared {
         Ok(())
     }
 
-    /// Carries out the command, or the deletions that belong together, that the end of the log has. After a failure, they
-    /// are unfinished again.
+    /// Carries out the command, or the deletions that belong together, that the end of the log has. Those that failed are
+    /// unfinished again. One of several that is refused is left out, so that it doesn't hold up the others.
     fn carry_out_again(
         &self,
         log: &mut ActiveLog,
-        commands: Vec<Command>,
+        mut commands: Vec<Command>,
     ) -> Result<(), EngineError> {
         if let [command] = commands.as_slice() {
             return self.carry_out(log, command, Record::Logged).map(|_| ());
         }
+        commands.retain(|command| match deletion_of(command) {
+            Err(error) if is_refusal(&error) => {
+                warn_of_refused(&error, command);
+                false
+            }
+            _ => true,
+        });
         let requests = commands.iter().map(|command| {
             let deletion = deletion_of(command)?;
             Ok(Request::new(command, Record::Logged, deletion))
         });
-        let requests: Result<Vec<_>, EngineError> = requests.collect();
-        let result = requests.and_then(|requests| {
-            let results = self.delete_group(log, &requests, &mut true);
-            results.into_iter().collect()
-        });
-        if result.is_err() {
-            log.unfinished = Some(commands);
+        let requests = requests.collect::<Result<Vec<_>, EngineError>>();
+        let results = match requests {
+            Ok(requests) if requests.is_empty() => return Ok(()),
+            Ok(requests) => self.delete_group(log, &requests, &mut true),
+            Err(error) => {
+                log.unfinished = Some(commands);
+                return Err(error);
+            }
+        };
+        let mut failure = None;
+        let mut failed = Vec::new();
+        for (command, result) in commands.into_iter().zip(results) {
+            if let Err(error) = result {
+                failed.push(command);
+                failure.get_or_insert(error);
+            }
         }
-        result
+        log.unfinished = (!failed.is_empty()).then_some(failed);
+        failure.map_or(Ok(()), Err)
     }
 
     /// Carries out a command that the log has, but not its file, from the thread that synchronizes, so that a quiet
@@ -530,22 +547,18 @@ impl Shared {
             "carrying out the last change of the log, which its file lacks"
         );
         let text = commands.iter().map(command_text).collect::<Vec<_>>();
-        match self.carry_out_again(&mut log, commands) {
-            Ok(()) => Ok(()),
+        let only = commands.first().filter(|_| commands.len() == 1).cloned();
+        match (self.carry_out_again(&mut log, commands), only) {
+            (Ok(()), _) => Ok(()),
             // Clients never got a success for it, and it can't ever succeed, so Nova goes on without it. Only a log
             // that an earlier build wrote can have one.
-            Err(error) if is_refusal(&error) => {
+            (Err(error), Some(command)) if is_refusal(&error) => {
                 log.unfinished = None;
-                warn!(
-                    %error,
-                    change = text.join("; "),
-                    "the last change of the log is refused when it is carried out again, so it is left out; give it \
-                     again if it is still wanted"
-                );
+                warn_of_refused(&error, &command);
                 Ok(())
             }
             // It stays unfinished, as it does while Nova runs: writes wait for it, and it is tried again.
-            Err(error) if error.is_storage_failure() => {
+            (Err(error), _) if error.is_storage_failure() => {
                 warn!(
                     %error,
                     change = text.join("; "),
@@ -553,7 +566,7 @@ impl Shared {
                 );
                 Ok(())
             }
-            Err(error) => Err(error),
+            (Err(error), _) => Err(error),
         }
     }
 }
@@ -564,6 +577,16 @@ const UNFINISHED_RETRY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+
+/// Tells the operator that a change of the log is left out because it can never be carried out.
+fn warn_of_refused(error: &EngineError, command: &Command) {
+    warn!(
+        %error,
+        change = command_text(command),
+        "the last change of the log is refused when it is carried out again, so it is left out; give it again if it is \
+         still wanted"
+    );
+}
 
 /// Returns whether carrying out a command failed because it is refused, so that it can never succeed.
 const fn is_refusal(error: &EngineError) -> bool {
