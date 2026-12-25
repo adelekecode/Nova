@@ -534,7 +534,8 @@ A file of Nova's is removed at once if none of its points is needed anymore. If 
 without the others, which takes as much space as it has now, for a while. That can use half of what is left below
 `min_free_disk_bytes`, so up to 256 MiB by default. With less, deleted points are hidden but still take up space. If
 less than half of a file was deleted, it can also take a day. Merging needs up to 4 GiB above the limit, and otherwise
-waits. `/status` says if something waits for room.
+waits. `/status` says if something waits for room. A merge that waits tries again a minute later, or within a second
+once there is room.
 
 **On macOS, the last 2 to 40 MB of a disk can't be used**, although the system reports them as free. This was measured on
 APFS disks of 67 MB to 429 GB. `RESERVE` is larger than that: 5% of the disk, at most 64 MiB. Once the disk is full, all

@@ -181,6 +181,8 @@ pub struct Setup {
     pub retention: &'static str,
     pub delay: Duration,
     pub segment_points: usize,
+    /// Replaces how long a merge that found no room waits, unless room returns before.
+    pub room_period: Option<Duration>,
 }
 
 impl Default for Setup {
@@ -191,6 +193,7 @@ impl Default for Setup {
             retention: "1d",
             delay: Duration::ZERO,
             segment_points: 4,
+            room_period: None,
         }
     }
 }
@@ -246,6 +249,7 @@ impl Setup {
         let hook = Hook {
             clock: Some(Box::new(move || clock.now())),
             disk: Some(self.disk.look()),
+            room_period: self.room_period,
             ..hook(call)
         };
         Engine::open_with_hook(directory, options, hook).unwrap()

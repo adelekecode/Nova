@@ -69,7 +69,7 @@ pub use descriptions::Description;
 use descriptions::Descriptions;
 pub use discovery::{MemoryUse, Names};
 pub use disk::{DiskLimit, DiskLimits, DiskStatus};
-use disk::{DiskUse, DiskWatch};
+use disk::{DiskUse, DiskWatch, Room};
 use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
 pub use files::Bytes;
@@ -292,6 +292,9 @@ struct Hook {
     /// Replaces the time between two looks for expired and deleted points.
     #[cfg(test)]
     removal_period: Option<Duration>,
+    /// Replaces the time after which a merge that found no room tries again, unless room returns before.
+    #[cfg(test)]
+    room_period: Option<Duration>,
     /// Replaces looking at the disk.
     #[cfg(test)]
     disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
@@ -2526,6 +2529,21 @@ impl Shared {
     fn has_room_for_file(&self, bytes: u64, frees_space: bool) -> bool {
         let disk = self.disk.as_ref();
         disk.is_none_or(|disk| disk.has_room_for(bytes, frees_space))
+    }
+
+    /// Asks the disk watch to wake the background thread once there is room for what a merge waits for. See
+    /// [`DiskWatch::wait_for_room`].
+    fn wait_for_disk_room(&self, room: Room) {
+        if let Some(disk) = &self.disk {
+            disk.wait_for_room(room);
+        }
+    }
+
+    /// Returns whether the room that a merge waited for has returned since the last call.
+    fn take_room_returned(&self) -> bool {
+        self.disk
+            .as_ref()
+            .is_some_and(DiskWatch::take_room_returned)
     }
 
     /// Wakes the background thread if reads found blocks that may be lost, so that it reads them again in time.
