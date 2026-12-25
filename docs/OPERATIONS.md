@@ -449,8 +449,9 @@ machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) l
 
 ### Clients held up by a limit
 
-All clients share four limits: how many connections can be open, how many queries run at once, how much memory answers
-may take that clients haven't read, and how much memory requests over HTTP may take. If a client can't connect or waits
+All clients share five limits: how many connections can be open, how many queries run at once, how much memory answers
+may take that clients haven't read, how much requests may take that have only partly arrived, and how much memory
+requests over HTTP may take. If a client can't connect or waits
 for its answers, these metrics tell whether one of the limits is the reason. Those that count only grow, so look at how
 fast they do:
 
@@ -461,16 +462,18 @@ fast they do:
 | `nova_connections_evicted_total` with `limit="max_connections"` | There are as many connections as there may be, and new ones only fit because others were idle for `client_idle_timeout_ms` |
 | `nova_connections_evicted_total` with `limit="before_login"` | Many connections don't log in: a program without a password, or somebody who tries to take all places |
 | `nova_queries_running` of `nova_max_concurrent_queries` | How close queries are to [the most that run at once](#queries-at-once), which is less while memory is short. `nova_query_wait_seconds` tells how long others wait |
-| `nova_waiting_query_bytes` of `nova_waiting_query_limit_bytes` | How much memory the requests take whose queries wait for others. Past the limit, `nova_waiting_queries_refused_total` grows and queries get `MEMORY_LIMIT`. Send fewer at once, or shorter ones |
+| `nova_waiting_query_bytes` of `nova_waiting_query_limit_bytes` | How much memory the requests take whose queries, deletions, or changes of rules wait for others. Past the limit, `nova_waiting_queries_refused_total` grows and they get `MEMORY_LIMIT`. Send fewer at once, or shorter ones |
 | `nova_waiting_bytes` of `nova_max_waiting_bytes` | How much clients still have to read. The limit is [a sixteenth of the memory](#queries-at-once), at most 128 MiB, and less while memory is short |
 | `nova_answers_without_room_total` | Answers wait for other clients, so queries take longer. Clients read too slowly, or ask for too much at once |
 | `nova_answers_refused_total` | Answers waited for as long as `client_idle_timeout_ms`, or less while memory is short, and were given up: the query got `MEMORY_LIMIT`, or the connection was closed |
+| `nova_request_buffer_bytes` of `nova_request_buffer_limit_bytes` | How much memory is reserved for requests that have only partly arrived, and for those that wait to be stored. Past the limit, connections with a request of more than 8 KiB wait for others before Nova reads the rest. Send smaller requests, or fewer at once |
+| `nova_request_buffers_closed_total` | Clients began a long request and didn't send the rest for as long as `client_idle_timeout_ms`, or less while memory is short, although others needed the memory. They got `MEMORY_LIMIT`, and their connection was closed. The same happens without an answer to a client that has sent many requests at once and takes less than 16 MiB of their answers within `client_idle_timeout_ms` |
 | `nova_http_body_bytes` of `nova_http_body_limit_bytes` | How much memory [requests over HTTP](HTTP.md#memory-for-requests) hold, for the `part` `bodies` and for the `points` in them. Each has its own limit, which is less while memory is short |
 | `nova_http_bodies_without_room_total` | Requests over HTTP wait for others. Send fewer at once, or smaller ones, and always with `Content-Length` |
 | `nova_http_bodies_refused_total` | Requests over HTTP waited longer than `query_timeout_ms` and got the status 503. Prometheus sends them again, and other programs should too |
 
-`/status` has the same in the lines `connections`, `connections_over_limit`, `answers_waiting`, and `http_bodies`. For
-[users](#users) with limits of their own, there is the same by `user`.
+`/status` has the same in the lines `connections`, `connections_over_limit`, `answers_waiting`,
+`request_buffers`, and `http_bodies`. For [users](#users) with limits of their own, there is the same by `user`.
 
 ### Replicas and load balancers
 
@@ -1051,12 +1054,20 @@ set. This is the memory of the machine, or of its container or service if that h
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
   points and the series that recent requests named. That is 128 MiB from 2 GiB on.
 - What clients asked for in queries that [wait for others](#queries-at-once) can use a third of what answers can, which
-  is a forty-eighth of the memory, and 42 MiB from 2 GiB on. A query that doesn't fit is refused with `MEMORY_LIMIT`. One
+  is a forty-eighth of the memory, and 42 MiB from 2 GiB on. Deletions and changes of rules for retention and rollups
+  that wait count there too: two of each run at once. A command that doesn't fit is refused with `MEMORY_LIMIT`. One
   alone always fits.
+- Requests of more than 8 KiB that arrive over other connections than HTTP can use as much again, until they are
+  complete. Each reserves 64 KiB first, for which there is half of that memory, so about 336 fit at once with 42 MiB. One
+  that is longer reserves `max_request_bytes` then, 256 KiB by default. The others wait, and Nova reads on when it is
+  their turn. Nothing is refused for that. While others wait, a connection is closed in two cases: its client doesn't
+  send the rest of a request within `client_idle_timeout_ms`, or it has sent many requests at once and takes less than
+  16 MiB of the answers in that time. **If you raise `max_request_bytes`, fewer long
+  requests fit at once**: with 16 MiB, only 2.
 - So all of them together use a little more than half of the memory. The rest is for the other parts of the process, the
   system, and other programs.
 - Connections come on top of that. Each keeps 8 KiB for what arrives next, so 10,000 of them take about 80 MiB while
-  nothing happens. Each can also have up to 64 KiB of answers that its client hasn't taken, before those count toward the
+  nothing happens. One that creates series can keep about 8 KiB more until it has several to create together. Each can also have up to 64 KiB of answers that its client hasn't taken, before those count toward the
   limit above. That is up to 625 MiB more if none of 10,000 clients reads. On a small machine, lower `max_connections`.
 - None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
   the default.

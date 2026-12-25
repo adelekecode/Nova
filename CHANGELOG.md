@@ -13,6 +13,11 @@ Nova has not had a release yet.
   closed to make room for another, and how often an answer found no room or was given up, for all clients and for
   each user with a limit. The memory for requests over HTTP has the same, and `nova_http_body_bytes` now tells bodies
   and points apart by `part`. The alert for too many connections follows the limit by itself now.
+- **Requests that have only partly arrived share a limit for their memory**, a forty-eighth of the memory and at most
+  42 MiB. Beyond it, connections with a request of more than 8 KiB wait for their turn, and `nova_request_buffer_bytes`
+  shows how much is in use.
+- **Two deletions run at once, and two changes of rules for retention and rollups.** Others wait for their turn, so many
+  of them no longer hold up queries, and deletions that wait for the disk don't hold up a shorter retention.
 - **Metrics show the limits next to what they limit**, as they are now: how many queries may run and what each may use,
   which are less while memory is short, how much of the log is kept for replicas, also if Nova chose it, how many series
   there may be, and how far behind a synchronization, a replica, and one that takes over may be. The alert for a replica

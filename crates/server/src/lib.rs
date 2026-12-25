@@ -3,6 +3,7 @@
 mod admin;
 mod backups;
 mod basic;
+mod changes;
 mod commands;
 mod concurrency;
 mod config;
@@ -15,6 +16,7 @@ mod http;
 #[cfg(not(feature = "http"))]
 #[path = "without_http.rs"]
 mod http;
+mod incoming;
 mod logins;
 mod monitor;
 mod open_files;
@@ -28,6 +30,8 @@ mod replication;
 mod rollups;
 mod slots;
 mod status;
+#[cfg(test)]
+mod testing;
 mod timeseries;
 #[cfg(feature = "tls")]
 mod tls;
@@ -43,9 +47,11 @@ use std::{future::Future, io::IsTerminal, net::SocketAddr, path::Path, sync::Arc
 pub use admin::{AuditSettings, check_audit_file, record_offline};
 use anyhow::Context;
 pub use backups::check_backup_directory;
+use changes::Changes;
 pub use concurrency::{ConcurrentQueries, start_runtime};
 pub use config::{OFF, ServerConfig, add_options, load_config};
 use connection::Unsent;
+use incoming::Incoming;
 pub use logins::Access;
 use logins::Logins;
 pub use monitor::Monitor;
@@ -411,6 +417,7 @@ pub async fn serve_replicated(
     // The process can't end before, and that could take hours.
     engine.stop_backups();
     let _ = shutdown_sender.send(true);
+    services.changes.stop();
     shut_down(
         connections,
         limits.shutdown_grace,
@@ -465,6 +472,7 @@ fn client_limits(
 ) -> ClientLimits {
     ClientLimits {
         answers: Arc::clone(&services.unsent),
+        incoming: Arc::clone(&services.incoming),
         slots: Arc::clone(slots),
         #[cfg(feature = "http")]
         requests: http.map(|http| http.memory().clone()),
@@ -575,6 +583,10 @@ struct Services {
     monitor: Arc<Monitor>,
     /// Answers that wait for clients.
     unsent: Arc<Unsent>,
+    /// Requests that have only partly arrived.
+    incoming: Arc<Incoming>,
+    /// The turns of commands that change what the database keeps.
+    changes: Arc<Changes>,
     /// Set if clients have to log in.
     logins: Option<Arc<Logins>>,
     /// Set if replication is on.
@@ -637,6 +649,8 @@ impl Services {
             monitor: Arc::clone(monitor),
             _pressure: Arc::new(Stopped(watch)),
             unsent,
+            incoming: Arc::new(Incoming::new(limits.max_waiting_bytes)),
+            changes: Arc::new(Changes::new(limits.max_waiting_bytes)),
             logins,
             replication,
         };
