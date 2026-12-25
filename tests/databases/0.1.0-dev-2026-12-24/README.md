@@ -1,8 +1,9 @@
 # 0.1.0-dev-2026-12-24
 
 **This database was not made by a release.** It was made by an unreleased development build of Nova 0.1.0, from the
-branch `upgrades` on December 24, 2026, because there was no release yet. It stands in for the first release until
-that release has a directory of its own here.
+branch `log-archive-3` on December 24, 2026, because there was no release yet. It stands in for the first release
+until that release has a directory of its own here. It has a rule from one series into another (`TS.CREATERULE`), which
+builds before that day can't read.
 
 - `data/` is the data directory that the server left after a clean stop, without its lock file.
 - `expected.json` lists the commands whose answers must stay the same, with the exact answer that this build gave. A

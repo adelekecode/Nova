@@ -63,7 +63,7 @@ pub use queries::IncompleteAnswers;
 use queries::Queries;
 pub use reload::Files;
 pub use replication::{
-    FailoverMode, FailoverSettings, Hub, Prepared, ReplicationSettings, Voters,
+    FailoverMode, FailoverSettings, Hub, Prepared, ReplicationSettings, Voters, archive_options,
     aside::print_changes, prepare as prepare_replication, primary_of,
 };
 use slots::{Slot, Slots};

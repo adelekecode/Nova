@@ -478,6 +478,7 @@ fn zero_is_only_accepted_where_it_has_a_meaning() {
             "client_idle_timeout_ms",
             "max_segment_age_ms",
             "replication_log_bytes",
+            "log_archive_max_bytes",
             "max_replica_lag_ms"
         ]
     );
@@ -674,6 +675,7 @@ fn the_documentation_has_every_setting() {
         let mut default = setting.field.show(&mut defaults);
         if setting.is_size
             && let Ok(bytes) = default.parse::<u64>()
+            && bytes > 0
         {
             // The largest one that has no fraction.
             let units = UNITS.iter().filter(|(_, size)| bytes.is_multiple_of(*size));

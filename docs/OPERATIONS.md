@@ -686,7 +686,8 @@ cargo run --release -p nova-server -- --data-dir ./nova-data-restored
 This checks the backup first, and never changes it. Keep the old data directory until you know that everything is
 there. If the restore is interrupted, the server refuses the new directory. Delete it, and start again.
 
-**Everything that was changed after the backup is as before.** Writes since then are missing. Points that were
+**Everything that was changed after the backup is as before,** unless you [restore to a chosen
+moment](#restoring-to-a-chosen-moment) with an archive of logs. Writes since then are missing. Points that were
 [deleted](COMMANDS.md#deleting-points) are back, and limits that were shortened have their old length. If a law
 demands that some data is deleted:
 
@@ -731,11 +732,123 @@ If it is the only one, `nova-server restore --allow-damage` restores what is lef
 - A segment that can't be opened is left out. Nothing says which series it had, so queries of every series say that
   they may lack points.
 - If `RULES` or `DESCRIPTIONS` is damaged, add `--without RULES` or `--without DESCRIPTIONS` to restore without the
-  limits in it, and without the rollups if it is `RULES`. No point is left out then because it has expired. Set the
-  limits again before the server deletes points by the default limit.
+  limits in it, and without the rollups if it is `RULES`. Rules from one series into another (`TS.CREATERULE`) are in
+  `RULES` too: their values stay as series, but nothing calculates them anymore, and the default limit applies to them.
+  No point is left out then because it has expired. Set the limits again before the server deletes points by the
+  default limit.
 - If `DELETIONS` is damaged, the backup is still refused, since deleted points would be visible again.
 
-It exits with 3.
+It exits with 3. The [record of commands](#who-did-what) gets a line with the options, and what the restored database
+lacks, such as `restore /backups/nova/2026-12-14T021500Z --allow-damage --without RULES: lacks 1 segment copied with
+damage, RULES`.
+
+### Restoring to a chosen moment
+
+A backup alone brings back the database of the night before. With an **archive of logs**, a restore can go on from
+there to any moment since, such as the second before a mistake. Set it before you need it:
+
+```toml
+# nova.toml
+log_archive_max_bytes = "20GiB"
+```
+
+The server then keeps its logs in `kept-logs/` in the data directory once their points are in segments, up to this many
+bytes, and deletes the oldest beyond it. Choose enough for the time between two backups and some more: a database that
+writes 1 GiB of logs a day needs 2 GiB for backups every night. `/status` shows how much they take
+(`kept_log_file_bytes`). When the disk runs short, kept logs go first, the oldest first, before writes are refused. Only
+backups made after the archive was turned on can be restored with it.
+
+**Archived logs never change** once they are there, so any tool, such as `rsync`, can copy them elsewhere while the
+server runs. **An archive on the same disk doesn't help when the disk dies.** Copy it away as you copy backups.
+
+**Turning the archive off** (`0`) keeps the logs that are there, since a setting can be lost by accident, and backups of
+their time can still be restored with them. The server says at its start how much they take, and `/status` shows it as
+`kept_log_file_bytes`. They go when space runs short, the oldest first, or once a new archive reaches its limit.
+
+#### A DELETE by mistake
+
+Someone deleted `cpu.usage` on 14 December at about 14:00, and the nightly backup is from 02:15 that day.
+
+1. **Find the moment in the record of commands.** `AUDIT` shows each `DELETE` with its time:
+
+   ```text
+   nova-cli AUDIT
+   ```
+
+   ```text
+   time                         user  address   result  command
+   2026-12-14 13:59:12.408 UTC  anna  10.0.0.7  OK      DELETE cpu.usage ALL
+   ```
+
+   With [`audit_file`](#who-did-what), the record outlives a restart, and `grep DELETE /var/log/nova/audit.json` finds it
+   too. Take a moment a little before it, here 13:59:11.
+
+2. **Stop the server.** The restore reads the old data directory and takes its lock, so it refuses while the server runs
+   there. It never changes anything in it. A copy that can't be written, such as a mounted snapshot, is read without a
+   lock if it has no lock file. If the lock file is there but this user can't read it, the restore refuses and names
+   the user who can.
+
+3. **Restore the backup and the logs after it, up to that moment,** into a new directory, with the settings of the
+   server:
+
+   ```bash
+   nova-server restore /backups/nova/2026-12-14T021500Z --logs ./nova-data --until 2026-12-14T13:59:11Z \
+     --data-dir ./nova-data-restored
+   ```
+
+   ```text
+   Carried out     41,736,012 changes from the logs, as a replica would
+   Stopped at      12:81234, which --until-position 12:81234 reaches again
+   Between marks   2026-12-14 13:59:11 UTC and 2026-12-14 13:59:12 UTC, 1000 ms apart. Writes between them may be from
+                   either side of the moment
+   To be sure      that nothing after 2026-12-14 13:59:11 UTC is in it, restore with --until-position 12:80770, in front
+                   of that mark
+   ```
+
+   The restore carries out every change after the backup, in order, as a replica would: writes, and also deletions and
+   changed limits. That takes about as long as a replica that catches up.
+
+   **Compare the second time of "Between marks" with the time of the mistake.** The restore has every write up to the
+   first mark after the moment, so if that time is later than the mistake, the mistake may be in it: with marks at
+   13:59:11 and 13:59:14 on a slow disk that was still synchronizing other writes, `--until 13:59:11` can bring back the
+   `DELETE` of 13:59:12. Then restore again into
+   an empty directory, with the `--until-position` of the line "To be sure", or with a moment at or before the first of
+   the two times.
+
+4. **Check it, then start the server there.** Queries show `cpu.usage` as it was. Writes after the moment are missing: everything after
+   13:59:11 isn't in the restored database. To keep them, [export](COMMANDS.md#import-and-export) them from the old
+   database first, or copy only `cpu.usage` back from the restored one.
+
+Keep the old data directory until you know that everything is there.
+
+#### How exact it is
+
+Logs have **marks** with the time, written after the log was synchronized, in front of the next writes. A restore with
+`--until` stops in front of the first mark that is later than the moment, and never in the middle of a write. Writes
+between the last mark before the moment and the first one after it may be from either side of it.
+
+**Marks are usually a second apart, but that is no promise.** While writes come, the log is synchronized at least once in
+`max_unsynced_ms` with `durability = fast`, and after every commit with the other modes. On a slow or failing disk they
+can be further apart, and so are the places where a restore can stop. That is why it always prints the distance.
+
+- **Without `--until`,** the restore goes to the end of the logs, the last intact write. This is what to use after the
+  loss of the disk with the segments, if the logs are elsewhere.
+- **A moment after the last mark** is the end of the logs, if the live log of the old directory is there and intact. The
+  restore then says when the last write was.
+- **`--until-position LOG:BYTE`** stops at an exact place that an earlier restore printed, such as to restore once more
+  to the same place.
+- **What it restores reaches up to the first mark after the moment,** so it can have writes from a little after it, as
+  far as the distance of the marks. The line "To be sure" names the place in front of the last mark before the moment:
+  `--until-position` there has nothing from after it.
+- **The first change in a new log has no mark in front of it** yet, so a restore can't tell on which side of a moment
+  it is until the next mark. A mark at the beginning of each log, which is being built, will close this.
+- **If the clock went back or jumped,** the first mark later than the moment still ends it, but that can be well before
+  the moment, so it may restore less. The restore warns when marks after the place where it stopped went back or jumped
+  by more than a minute.
+
+It refuses, and writes nothing, if the backup was made without the archive, if a log that it needs was deleted to make
+room or belongs to another database, or if a log is damaged before the moment. The message names the last moment that
+can be reached. A restored database has a history of its own: replicas of the old server get a copy from it.
 
 ### Other ways to copy a database
 
@@ -1053,6 +1166,7 @@ the directory, or write `./~/` to use it.
 | `incomplete_answers` | `answer` | answer or refuse | What a query answers if points that it needs can't be read: what there is, and what is missing (answer, the default), or the error INCOMPLETE (refuse) |
 | `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
 | `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
+| `log_archive_max_bytes` | `0` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for restores to a chosen moment, once their points are in segments, in kept-logs in the data directory. When space runs short, the oldest go first, before writes are refused. 0, the default, archives none, and leaves those of an earlier archive until space runs short |
 | `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
 | `replica_name` | not set | a name, such as db-2 | How the primary shows this replica. The name of the machine by default |
 | `max_replica_lag_ms` | `0` | a whole number | How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, the default, sets no limit. Queries are answered either way |

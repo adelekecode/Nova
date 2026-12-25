@@ -27,7 +27,7 @@ use crate::{
     deletions::{Deletions, Hidden},
     disk::DiskWatch,
     durability::{BackgroundWatch, Waiter},
-    gaps::{self, Left, Suspect},
+    gaps::{self, Suspect},
     logs,
     memory::{self, Sealed},
     merge_policy::{Divided, FINISHED_BYTES, next_merge, next_relief},
@@ -809,26 +809,13 @@ impl Checkpointer {
         // Whoever makes a limit longer now waits for this, and no note ends after that whose points it keeps.
         let _unchanged = shared.rules.hold();
         let cutoffs = cutoffs.filter(|cutoffs| self.is_current(Some(cutoffs)));
-        let notes = shared.gaps.wide();
-        let (mut left, mut ended) = (Vec::with_capacity(notes.len()), Vec::new());
-        for note in &notes {
-            match gaps::left_of(note, cutoffs, deletions) {
-                Left::Some(note) => left.push(note),
-                Left::Expired => ended.push((note, "expired")),
-                Left::Deleted => ended.push((note, "deleted")),
+        let ended = match shared.end_notes(cutoffs, deletions) {
+            Ok(ended) => ended,
+            Err(error) => {
+                warn!(%error, "failed to store that points which couldn't be read aren't missed anymore");
+                return false;
             }
-        }
-        if left == notes {
-            return true;
-        }
-        let generation = shared.gaps.next_generation();
-        let stored = shared.gaps.notes_with(&left);
-        let stored =
-            shared.with_reserve(|| Ok(store_gaps(&shared.directory, generation, &stored)?));
-        if let Err(error) = stored {
-            warn!(%error, "failed to store that points which couldn't be read aren't missed anymore");
-            return false;
-        }
+        };
         for (note, reason) in &ended {
             info!(
                 series = note.series.as_ref().map(ToString::to_string),
@@ -839,8 +826,6 @@ impl Checkpointer {
                 "points that couldn't be read aren't missed anymore, so answers no longer mention them"
             );
         }
-        shared.gaps.set_wide(left.clone());
-        shared.write_memory().set_left_out(left);
         let mut series: Vec<_> = ended
             .iter()
             .filter_map(|(note, _)| note.series.as_ref())

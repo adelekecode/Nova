@@ -6,7 +6,7 @@ use nova_storage::{
     Backup, BackupFile, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, RestoreWriter,
     RollupFunctions, RollupOutput, SegmentStore, StorageError, StoredDeletion, StoredDescription,
     StoredRollup, StoredRule, StoredRules, StoredTarget, check_backup, load_deletions, load_rules,
-    needs, read_descriptions,
+    needs, position, read_descriptions,
 };
 use nova_types::SeriesKey;
 use tempfile::{TempDir, tempdir};
@@ -230,6 +230,26 @@ fn a_backup_has_the_note_of_the_version_that_it_needs() {
     }
 }
 
+/// Where the logs after a backup begin is a note that isn't listed either, and the backup is intact with or without it.
+#[test]
+fn a_backup_has_the_position_of_the_logs_after_it() {
+    let source = tempdir().unwrap();
+    let store = SegmentStore::open(source.path()).unwrap();
+    let directory = tempdir().unwrap();
+    let start = position::LogStart {
+        stream: [7; 16],
+        term: (2, [8; 16]),
+        position: 42,
+    };
+    let mut writer = BackupWriter::start(directory.path(), "a").unwrap();
+    writer.add_position(&start).unwrap();
+    writer.finish(state(&store)).unwrap();
+    let path = directory.path().join("a");
+    assert!(check_backup(&path).unwrap().is_intact());
+    assert_eq!(names(&path), ["BACKUP", "POSITION", "segments"]);
+    assert_eq!(position::read(&path).unwrap(), position::Noted::At(start));
+}
+
 /// Notes about lost points go into a backup of version 2, whose manifest requires them, and only if there are any.
 #[test]
 fn notes_of_gaps_are_listed_only_if_there_are_any() {
@@ -375,7 +395,10 @@ fn what_interrupted_backups_left_is_removed_if_nova_wrote_all_of_it() {
         "old.partial",
         &["RULES", "DESCRIPTIONS", segment, unfinished],
     );
-    create("a.partial", &["BACKUP.tmp", "segments/MANIFEST"]);
+    create(
+        "a.partial",
+        &["BACKUP.tmp", "NEEDS", "POSITION.new", "segments/MANIFEST"],
+    );
     create(
         "c.partial",
         &["GAPS", "GAPS.2", "NEEDS", "segments/TIMES", segment],

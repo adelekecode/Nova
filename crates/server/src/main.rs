@@ -4,6 +4,7 @@ mod repair_command;
 mod segments_command;
 
 use std::{
+    fmt::Write as _,
     future::Future,
     io::{self, ErrorKind, IsTerminal},
     net::SocketAddr,
@@ -17,8 +18,8 @@ use std::{
 use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use nova_engine::{
-    AllowDamage, Durability, Engine, EngineOptions, LimitFile, RepairOptions, UnclearStart,
-    UnknownRecords,
+    AllowDamage, Durability, Engine, EngineOptions, LimitFile, RepairOptions, RestoreLogs,
+    UnclearStart, UnknownRecords, Until, UtcTime,
 };
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Hub, Monitor, OFF, PASSWORD_VARIABLE,
@@ -167,6 +168,23 @@ enum Command {
             requires = "allow_damage"
         )]
         without: Vec<LostFile>,
+        /// Also replay the changes after the backup from the logs of this data directory, the one the backup was made
+        /// of. It must have archived logs (`log_archive_max_bytes`), its server mustn't run, and it is only read.
+        /// Without --until, everything is restored, to the last intact write.
+        #[arg(long, value_name = "DIRECTORY")]
+        logs: Option<PathBuf>,
+        /// Stop in front of the first mark in the logs that is later than this time in UTC, such as
+        /// 2026-12-14T13:59:00Z. Marks are usually a second apart.
+        #[arg(
+            long,
+            value_name = "TIME",
+            requires = "logs",
+            conflicts_with = "until_position"
+        )]
+        until: Option<String>,
+        /// Stop at a place that a restore printed, as LOG:BYTE.
+        #[arg(long, value_name = "LOG:BYTE", requires = "logs")]
+        until_position: Option<String>,
     },
 }
 
@@ -252,9 +270,22 @@ fn restore(
     keep_expired: bool,
     allow_damage: bool,
     without: &[LostFile],
+    logs: Option<&RestoreLogs>,
 ) -> anyhow::Result<ExitCode> {
     check_audit_file(&config.audit, &config.data_dir)?;
     let mut command = format!("restore {}", path.display());
+    if let Some(logs) = logs {
+        let _ = write!(command, " --logs {}", logs.directory.display());
+        match logs.until {
+            Until::End => {}
+            Until::Time(ms) => {
+                let _ = write!(command, " --until {}", UtcTime::from_millis(ms));
+            }
+            Until::Position { log, byte } => {
+                let _ = write!(command, " --until-position {log}:{byte}");
+            }
+        }
+    }
     if allow_damage {
         command.push_str(" --allow-damage");
     }
@@ -270,9 +301,49 @@ fn restore(
             .iter()
             .any(|file| matches!(file, LostFile::Descriptions)),
     });
-    let result = backup_commands::restore(path, config, keep_expired, allow_damage);
+    let result = backup_commands::restore(path, config, keep_expired, allow_damage, logs);
+    if let Ok((_, lost)) = &result
+        && !lost.is_empty()
+    {
+        let _ = write!(command, ": lacks {}", lost.join(", "));
+    }
     record_offline(&config.audit, command, result.is_ok());
-    result
+    result.map(|(code, _)| code)
+}
+
+/// Returns the logs that a restore carries out after its backup, if any.
+fn restore_logs(
+    directory: Option<PathBuf>,
+    until: Option<&str>,
+    position: Option<&str>,
+) -> anyhow::Result<Option<RestoreLogs>> {
+    let Some(directory) = directory else {
+        return Ok(None);
+    };
+    let until = restore_until(until, position)?;
+    Ok(Some(RestoreLogs { directory, until }))
+}
+
+/// Returns where a restore with logs stops.
+fn restore_until(until: Option<&str>, position: Option<&str>) -> anyhow::Result<Until> {
+    if let Some(text) = until {
+        let Some(time) = UtcTime::parse(text) else {
+            bail!("--until must be a time in UTC, such as 2026-12-14T13:59:00Z, not {text}");
+        };
+        return Ok(Until::Time(time.to_millis()));
+    }
+    if let Some(text) = position {
+        let place = text
+            .split_once(':')
+            .and_then(|(log, byte)| Some((log.parse().ok()?, byte.parse().ok()?)));
+        let Some((log, byte)) = place else {
+            bail!(
+                "--until-position must be LOG:BYTE as a restore printed it, such as 12:81234, not {text}"
+            );
+        };
+        return Ok(Until::Position { log, byte });
+    }
+    Ok(Until::End)
 }
 
 /// Gives up segments that can't be read, and records which.
@@ -294,6 +365,20 @@ fn give_up_segments(
         record_offline(&config.audit, command, result.is_ok());
     }
     result
+}
+
+/// Checks the settings as a start would, and says what they mean.
+async fn check_config(config: &ServerConfig, warnings: Vec<String>) -> anyhow::Result<ExitCode> {
+    for warning in warnings {
+        println!("warning: {warning}");
+    }
+    prepare(config).await?;
+    if let Some(note) = &config.memory_note {
+        println!("{note}.");
+    }
+    println!("{}.", config.limits.concurrent_queries());
+    println!("The settings are valid.");
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn execute(
@@ -357,21 +442,21 @@ async fn execute(
             keep_expired,
             allow_damage,
             without,
+            logs,
+            until,
+            until_position,
         }) => {
-            return restore(&config, &path, keep_expired, allow_damage, &without);
+            let logs = restore_logs(logs, until.as_deref(), until_position.as_deref())?;
+            return restore(
+                &config,
+                &path,
+                keep_expired,
+                allow_damage,
+                &without,
+                logs.as_ref(),
+            );
         }
-        Some(Command::CheckConfig) => {
-            for warning in warnings {
-                println!("warning: {warning}");
-            }
-            prepare(&config).await?;
-            if let Some(note) = &config.memory_note {
-                println!("{note}.");
-            }
-            println!("{}.", config.limits.concurrent_queries());
-            println!("The settings are valid.");
-            return Ok(ExitCode::SUCCESS);
-        }
+        Some(Command::CheckConfig) => return check_config(&config, warnings).await,
         Some(Command::Password { .. } | Command::CheckBackup { .. } | Command::Changes { .. })
         | None => {}
     }
@@ -628,11 +713,11 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     loop {
         let replication = prepare_replication(&config.data_dir, &replication_settings)?;
         let mut engine_options = config.engine;
-        engine_options.replication = replication
-            .as_ref()
-            .and_then(nova_server::Prepared::engine_options);
-        let engine = open_engine(&config.data_dir, engine_options)?;
-        let engine = Arc::new(engine);
+        engine_options.replication = match &replication {
+            Some(prepared) => prepared.engine_options(),
+            None => nova_server::archive_options(&config.data_dir, &replication_settings)?,
+        };
+        let engine = Arc::new(open_engine(&config.data_dir, engine_options)?);
         let replication = replication.map(|prepared| Hub::start(prepared, &engine));
         if let Some(directory) = &config.backup_dir {
             engine.set_backup_directory(directory.clone());

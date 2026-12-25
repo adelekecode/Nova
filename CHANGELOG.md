@@ -8,6 +8,13 @@ Nova has not had a release yet.
 
 ### Added
 
+- **Restore to a moment: `nova-server restore <backup> --logs <old data directory> --until <time>`.** With
+  `log_archive_max_bytes`, the server keeps its logs in `kept-logs/` after their points are in segments, up to that many
+  bytes. A restore then carries out every change after the backup, as a replica would, up to the moment, a place that a
+  restore printed (`--until-position`), or the end of the logs. It refuses, and writes nothing, if a log is missing,
+  damaged or of another history, and names the last moment that it can reach. It says between which marks it stopped,
+  and the place in front of the last mark before the moment, which has nothing from after it. The restored database
+  begins a history of its own. [Restoring to a chosen moment](docs/OPERATIONS.md#restoring-to-a-chosen-moment)
 - **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
   stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
   closed to make room for another, and how often an answer found no room or was given up, for all clients and for
@@ -316,6 +323,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Kept logs go before the disk reaches the limit for writes.** Once free space is below halfway from
+  `warn_free_disk_bytes` to `min_free_disk_bytes`, the server deletes the oldest logs in `kept-logs/` until it is back
+  there, also those kept for replicas on a server without an archive. Before, they went only when writes were about to
+  be refused. A replica that was away for long may then need a new copy sooner.
 - **A write that would create a series while the machine is short of memory gets `MEMORY_SHORT`**, and over HTTP the
   status 503 instead of 422, because the same write works once there is memory again. Before, it got
   `SERIES_MEMORY_LIMIT`, which now only says that the series there are fill `max_memory_bytes`. Points of existing series
@@ -478,6 +489,10 @@ Nova has not had a release yet.
   period from before could be missing from queries by the name of a rollup and from the destination of
   `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the
   time, and is now shown before its points are removed.
+- **Answers from the totals of a damaged block say that its points are missing.** `COUNT`, `MIN`, `MAX`, `SUM`, and
+  `AVG` over whole blocks come from totals that a segment keeps of each block, without reading it. Once a read had found
+  a block damaged, `RANGE` and a query of all points said that its points were missing, but these answers still counted
+  them. Now every command, with and without periods, `TS.INFO`, and PromQL say so, or refuse with `INCOMPLETE`.
 - **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
   the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
   `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also

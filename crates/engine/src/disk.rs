@@ -89,6 +89,8 @@ pub struct DiskStatus {
     pub size_bytes: u64,
     /// Size of all logs.
     pub log_bytes: u64,
+    /// Size of the logs that are kept for replicas and restores to a moment, which go first when space runs short.
+    pub kept_log_bytes: u64,
     /// From [`DiskLimits::warn_free_bytes`].
     pub warning: DiskLimit,
     /// From [`DiskLimits::min_free_bytes`].
@@ -146,6 +148,7 @@ impl DiskStatus {
 pub struct DiskUse {
     pub space: DiskSpace,
     pub log_bytes: u64,
+    pub kept_log_bytes: u64,
 }
 
 impl DiskUse {
@@ -159,6 +162,7 @@ impl DiskUse {
         Ok(Self {
             space,
             log_bytes: logs::total_bytes(directory)?,
+            kept_log_bytes: logs::kept_bytes(directory),
         })
     }
 }
@@ -178,6 +182,9 @@ struct State {
     stop: Condvar,
     /// Bytes that Nova added to logs since the last look started.
     written: AtomicU64,
+    /// How many looks there were, and the last one after which a write made room.
+    looks: AtomicU64,
+    room_tried_after: AtomicU64,
 }
 
 #[derive(Default)]
@@ -185,6 +192,7 @@ struct Last {
     status: Option<DiskStatus>,
     failure: Option<String>,
     is_stopping: bool,
+    limits: Option<DiskLimits>,
 }
 
 impl DiskWatch {
@@ -193,10 +201,15 @@ impl DiskWatch {
     ///
     /// The thread calls `on_change` once a limit is reached or left, or when Nova should start to keep space for
     /// itself.
+    ///
+    /// After each look, if the disk is below the limit for warnings, it calls `make_room` with the bytes that are
+    /// missing for some distance above the limit for writes, so that writes normally never wait for room. It returns
+    /// how many bytes it freed.
     pub fn start(
         limits: DiskLimits,
         look: impl Fn() -> io::Result<DiskUse> + Send + 'static,
         on_change: impl Fn() + Send + 'static,
+        make_room: impl Fn(u64) -> u64 + Send + 'static,
     ) -> io::Result<Option<Self>> {
         let first = look();
         if matches!(&first, Err(error) if error.kind() == io::ErrorKind::Unsupported) {
@@ -213,7 +226,12 @@ impl DiskWatch {
                     let found = look();
                     // What is written during the look may count twice until the next one.
                     shared.written.fetch_sub(written, Relaxed);
-                    if shared.update(limits, found) {
+                    let mut has_changed = shared.update(limits, found);
+                    if let Some(needed) = shared.room_needed() {
+                        let freed = make_room(needed);
+                        has_changed |= shared.add_free(freed, limits);
+                    }
+                    if has_changed {
                         on_change();
                     }
                 }
@@ -234,6 +252,27 @@ impl DiskWatch {
     /// Counts bytes that were just written, so that a fast writer is noticed before the next look.
     pub fn add_written(&self, bytes: u64) {
         self.state.written.fetch_add(bytes, Relaxed);
+    }
+
+    /// Notes that files of some size were deleted since the last look at the disk, so that writes don't wait for the
+    /// next look to use the space.
+    pub fn add_freed(&self, bytes: u64) {
+        let limits = self.state.lock().limits;
+        if let Some(limits) = limits {
+            self.state.add_free(bytes, limits);
+        }
+    }
+
+    /// Returns how many bytes are missing for some distance above the limit for writes, once the disk is below the
+    /// limit for warnings.
+    pub fn room_needed(&self) -> Option<u64> {
+        self.state.room_needed()
+    }
+
+    /// Returns whether a write may try to make room, which it may once after each look at the disk.
+    pub fn take_room_attempt(&self) -> bool {
+        let looks = self.state.looks.load(Relaxed);
+        self.state.room_tried_after.swap(looks, Relaxed) != looks
     }
 
     /// Returns how many bytes are left if they are too few for writes.
@@ -292,6 +331,40 @@ impl State {
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// See [`DiskWatch::room_needed`]. Writes since the last look count.
+    fn room_needed(&self) -> Option<u64> {
+        let last = self.lock();
+        let status = last.status.filter(|_| last.failure.is_none())?;
+        let free = status.free_bytes.saturating_sub(self.written.load(Relaxed));
+        if status.minimum.bytes == 0 || free >= status.warning.bytes.max(status.minimum.ends_at()) {
+            return None;
+        }
+        // Halfway to the limit for warnings, and at least where the limit for writes ends.
+        let between = status.warning.bytes.saturating_sub(status.minimum.bytes) / 2;
+        let wanted = status
+            .minimum
+            .ends_at()
+            .max(status.minimum.bytes.saturating_add(between));
+        Some(wanted.saturating_sub(free)).filter(|&needed| needed > 0)
+    }
+
+    /// Adds deleted bytes to the free ones until the next look. Returns whether a limit was left.
+    fn add_free(&self, bytes: u64, limits: DiskLimits) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let mut last = self.lock();
+        let Some(status) = &mut last.status else {
+            return false;
+        };
+        status.free_bytes = status.free_bytes.saturating_add(bytes);
+        let (warn, min) = limits.resolve(status.size_bytes);
+        let was_reached = status.minimum.is_reached;
+        status.warning = status.warning.update(warn, status.free_bytes);
+        status.minimum = status.minimum.update(min, status.free_bytes);
+        was_reached && !status.minimum.is_reached
+    }
+
     fn wait_for_stop(&self, time: Duration) -> bool {
         self.stop
             .wait_timeout_while(self.lock(), time, |last| !last.is_stopping)
@@ -302,8 +375,14 @@ impl State {
 
     /// Returns whether something changed that others may wait for.
     fn update(&self, limits: DiskLimits, found: io::Result<DiskUse>) -> bool {
+        self.looks.fetch_add(1, Relaxed);
         let mut last = self.lock();
-        let DiskUse { space, log_bytes } = match found {
+        last.limits = Some(limits);
+        let DiskUse {
+            space,
+            log_bytes,
+            kept_log_bytes,
+        } = match found {
             Ok(found) => found,
             Err(error) => {
                 if last.failure.is_none() {
@@ -328,6 +407,7 @@ impl State {
             free_bytes: space.free_bytes,
             size_bytes: space.size_bytes,
             log_bytes,
+            kept_log_bytes,
             warning: warning.update(warn, space.free_bytes),
             minimum: minimum.update(min, space.free_bytes),
         };
