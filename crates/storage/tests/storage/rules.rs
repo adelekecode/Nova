@@ -34,7 +34,7 @@ fn rollup() -> impl Strategy<Value = StoredRollup> {
         text(),
         functions,
         1..=u64::MAX,
-        any::<(u64, i64, bool)>(),
+        any::<(u64, i64, u64, bool)>(),
     )
         .prop_map(
             |(
@@ -42,7 +42,7 @@ fn rollup() -> impl Strategy<Value = StoredRollup> {
                 name,
                 (functions, output),
                 width_ms,
-                (retention_ms, created, is_removed),
+                (retention_ms, created, set_at, is_removed),
             )| {
                 StoredRollup {
                     number: 0,
@@ -50,6 +50,7 @@ fn rollup() -> impl Strategy<Value = StoredRollup> {
                     width_ms,
                     retention_ms,
                     created,
+                    set_at,
                     functions,
                     output,
                     selector,

@@ -18,7 +18,7 @@ use crate::{
     deletions::deletion_of,
     logs,
     replication::command_text,
-    rollups::{Rollups, series_of},
+    rollups::{FinishedRound, Rollups, series_of},
 };
 
 const DELETE_SERIES: u8 = 1;
@@ -32,8 +32,11 @@ const CREATE_SERIES: u8 = 7;
 /// destination, each as its metric, the number of labels, and the name and value of each, and then the rest of that of
 /// [`SET_ROLLUP`] after the selector. As text, two of the longest keys could take more than a record can hold.
 const SET_SERIES_ROLLUP: u8 = 8;
+/// How far a rollup is on the server that calculates it. See [`FinishedRound`]. Its record has the name, then each part
+/// in order.
+const FINISH_ROUND: u8 = 9;
 /// The newest kind of command in logs. See `nova_storage::WRITTEN_FORMATS`, which says what a new one asks for.
-pub const NEWEST_COMMAND: u8 = SET_SERIES_ROLLUP;
+pub const NEWEST_COMMAND: u8 = FINISH_ROUND;
 /// The functions of a rollup, by the bit that stands for each in a record. Only a rollup into one series has the
 /// last.
 const FUNCTIONS: [RollupFunctions; 5] = [
@@ -76,6 +79,8 @@ pub enum Command {
     CreateSeries {
         series: Vec<(SeriesKey, Description)>,
     },
+    /// Says which points the values of a rollup have. It changes nothing on the server that wrote it.
+    FinishRound(FinishedRound),
 }
 
 impl Command {
@@ -161,6 +166,15 @@ impl Command {
                         writer.text(value);
                     }
                 }
+            }
+            Self::FinishRound(round) => {
+                writer.byte(FINISH_ROUND);
+                writer.text(&round.name);
+                writer.position(round.set_at);
+                writer.position(round.covered);
+                writer.number(round.complete);
+                writer.number(round.frozen);
+                writer.byte(u8::from(round.is_settled));
             }
         }
         Ok(writer.0)
@@ -251,12 +265,29 @@ impl Command {
                 }
                 Self::CreateSeries { series }
             }
+            FINISH_ROUND => Self::FinishRound(FinishedRound {
+                name: reader.text()?,
+                set_at: reader.position()?,
+                covered: reader.position()?,
+                complete: reader.number()?,
+                frozen: reader.number()?,
+                is_settled: match reader.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(damaged()),
+                },
+            }),
             _ => return Err(WalError::UnsupportedRecord.into()),
         };
         if !reader.0.is_empty() {
             return Err(damaged());
         }
         Ok(command)
+    }
+
+    /// Returns whether a record is a [`Command::FinishRound`], without reading the rest.
+    pub fn is_round(bytes: &[u8]) -> bool {
+        bytes.first() == Some(&FINISH_ROUND)
     }
 
     /// Returns whether it deletes points, which starts a new log.
@@ -389,6 +420,16 @@ impl Shared {
                     None => Ok(true),
                 }
             }
+            Command::FinishRound(round) => {
+                *in_log = self.log_command(log, command, record)?;
+                // Only what a primary sends says something new. A start finds the others in the logs itself.
+                if matches!(record, Record::Given(_))
+                    && let Some(end) = log.end_position()
+                {
+                    self.note_round(round, end.saturating_sub(1), log.number);
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -408,10 +449,15 @@ impl Shared {
             Record::New => WalFrame::with_command(&command.encode()?)?,
             Record::Given(payload) => WalFrame::from_payload(payload)?,
         };
+        // They are about the time before it.
+        log.waiting_rounds.clear();
         self.append(log, std::slice::from_ref(&frame))?;
         // Even in the fast mode: the file of the change is replaced next, and the log has to have it first.
         self.sync_contents(log)?;
-        if !matches!(command, Command::CreateSeries { .. }) {
+        if !matches!(
+            command,
+            Command::CreateSeries { .. } | Command::FinishRound(_)
+        ) {
             self.note_limit_change(log);
         }
         Ok(true)
@@ -468,6 +514,10 @@ impl Shared {
             return Ok(());
         };
         let command = Command::decode(&payload)?;
+        // It has no file. What it said is found together with those before it.
+        if matches!(command, Command::FinishRound(_)) {
+            return Ok(());
+        }
         // Changing rules again changes nothing if they were stored. A deletion is carried out again only if the list
         // lacks it, because the new log that it starts would leave out the writes that came after it.
         if command.deletes() && !self.lacks_deletion_of(log.number) {
@@ -549,6 +599,10 @@ impl Reader<'_> {
         Ok(i64::from_le_bytes(bytes))
     }
 
+    fn position(&mut self) -> Result<u64, EngineError> {
+        Ok(self.number()?.cast_unsigned())
+    }
+
     fn count(&mut self) -> Result<usize, EngineError> {
         let bytes = self.take(4)?.try_into().map_err(|_| damaged())?;
         let count = usize::try_from(u32::from_le_bytes(bytes)).map_err(|_| damaged())?;
@@ -597,6 +651,10 @@ impl Writer {
 
     fn number(&mut self, number: i64) {
         self.0.extend_from_slice(&number.to_le_bytes());
+    }
+
+    fn position(&mut self, position: u64) {
+        self.number(position.cast_signed());
     }
 
     fn count(&mut self, count: usize) {
@@ -688,6 +746,14 @@ mod tests {
                     ("mem".parse().unwrap(), Description::default()),
                 ],
             },
+            Command::FinishRound(FinishedRound {
+                name: "cpu:1m".into(),
+                set_at: 3,
+                covered: u64::MAX,
+                complete: -7,
+                frozen: i64::MIN,
+                is_settled: true,
+            }),
         ];
         for command in commands {
             let bytes = command.encode().unwrap();
@@ -782,7 +848,7 @@ mod tests {
             .collect();
         assert_eq!(
             known,
-            (1..=8).collect::<Vec<u8>>(),
+            (1..=9).collect::<Vec<u8>>(),
             "a new kind of command needs NEWEST_RECORD in crates/server/src/replication/mod.rs raised, since older \
              replicas stop at its first record; raise it, then add the kind here"
         );
@@ -791,7 +857,7 @@ mod tests {
     #[test]
     fn unknown_or_invalid_commands_are_refused() {
         assert!(matches!(
-            Command::decode(&[9]),
+            Command::decode(&[10]),
             Err(EngineError::Wal(WalError::UnsupportedRecord))
         ));
         let mut bytes = vec![REMOVE_RETENTION];

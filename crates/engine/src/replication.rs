@@ -19,6 +19,7 @@ use crate::{
     ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared,
     commands::{Command, Record},
     logs,
+    rollups::Rounds,
 };
 
 /// How to give changes positions. See [`EngineOptions::replication`](crate::EngineOptions::replication).
@@ -211,15 +212,18 @@ pub struct Following {
     /// How many terms this engine began since it opened. Each begins the wait before points expire again, because the
     /// clock and the limits of a new primary only count from then on.
     terms_begun: AtomicU64,
+    /// What the log said about finished rounds of rollups.
+    pub rounds: Rounds,
 }
 
 impl Following {
-    pub const fn new(is_on: bool) -> Self {
+    pub fn new(is_on: bool) -> Self {
         Self {
             is_on: AtomicBool::new(is_on),
             primary_time: AtomicI64::new(i64::MIN),
             last_limit_change: AtomicU64::new(0),
             terms_begun: AtomicU64::new(0),
+            rounds: Rounds::default(),
         }
     }
 }
@@ -274,7 +278,7 @@ impl Shared {
             return;
         };
         for rule in self.rules.get().rollups().active() {
-            rule.times.set_followed(true);
+            self.following.rounds.follow(rule);
             rule.times.show_until(rule.period(newest).saturating_sub(1));
         }
     }
@@ -292,6 +296,34 @@ impl Shared {
         }
         let time = self.following.primary_time.load(Relaxed);
         Some(time).filter(|time| *time > i64::MIN)
+    }
+
+    /// Notes that everything so far came before the end of the log.
+    fn note_opened(&self, log: &ActiveLog) {
+        if let Some(end) = log.end_position() {
+            self.following.rounds.open_at(end);
+        }
+    }
+
+    /// Returns the position after a command that is carried out next, or zero without replication.
+    pub(crate) fn position_after(
+        &self,
+        log: &ActiveLog,
+        record: Record<'_>,
+    ) -> Result<u64, EngineError> {
+        let is_logged = matches!(record, Record::Logged);
+        if !is_logged && self.replication.get().is_none() {
+            return Ok(0);
+        }
+        if let Some(end) = log.end_position() {
+            return Ok(end + u64::from(!is_logged));
+        }
+        // At a start, the last command is carried out before the log has its position.
+        let path = logs::path(&self.directory, log.number);
+        Ok(match Wal::read_position(&path)? {
+            Some(at) if is_logged => at.position + count_writes(&path)?,
+            _ => 0,
+        })
     }
 
     /// Notes where the log ends now, with replication. The caller holds the log.
@@ -318,9 +350,10 @@ impl Shared {
         log.term = options.term;
         if let Some(at) = at {
             log.position = Some(at.position);
-            log.changes = count_writes(&path)?;
+            log.changes = self.note_logged_rounds(log.number, options.stream)?;
             if at.term_number == options.term.0 && at.term_id == options.term.1 {
                 self.note_end(&log);
+                self.note_opened(&log);
                 self.note_limit_change(&log);
                 return Ok(());
             }
@@ -330,6 +363,7 @@ impl Shared {
             log.changes = 0;
         }
         self.note_end(&log);
+        self.note_opened(&log);
         if log.unfinished.is_some() {
             // A new log would hide the command from the next start. It begins once the command is carried out, and
             // nothing can be written before that.
@@ -733,6 +767,10 @@ pub(crate) fn command_text(command: &Command) -> String {
             let names: Vec<_> = series.iter().map(|(key, _)| key.to_string()).collect();
             format!("# described: {}", names.join(", "))
         }
+        Command::FinishRound(round) => format!(
+            "# the values of the rollup {} have every change up to {}",
+            round.name, round.covered
+        ),
     }
 }
 

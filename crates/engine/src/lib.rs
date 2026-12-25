@@ -237,6 +237,9 @@ struct ActiveLog {
     unfinished: Option<Command>,
     /// What waits for [`ActiveLog::unfinished`].
     after_unfinished: AfterUnfinished,
+    /// Records of rollups that go into the log with the next points, so that they need no synchronization of their own,
+    /// with the number of each rollup. They hold only as long as nothing but points comes after them.
+    waiting_rounds: Vec<(u64, WalFrame)>,
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
@@ -322,6 +325,7 @@ impl ActiveLog {
                 retry: None,
                 is_new_log_due: false,
             },
+            waiting_rounds: Vec::new(),
             is_closed: false,
             doubted_before: 0,
         }
@@ -1317,7 +1321,8 @@ impl Engine {
         let Some(resolved) = existing.or_else(|| Self::try_create(shared, &writes)) else {
             return Err(writes);
         };
-        let frames: Vec<_> = writes.into_iter().map(|write| write.frame).collect();
+        let mut frames: Vec<_> = writes.into_iter().map(|write| write.frame).collect();
+        shared.add_waiting_rounds(&mut log, &mut frames);
         let result = shared.store(&mut log, &frames, resolved.accepted, resolved.created);
         Ok(DirectCommit {
             is_full: result.as_ref().is_ok_and(|is_full| *is_full),
@@ -1461,9 +1466,12 @@ impl Shared {
             refused,
         } = resolved;
         let is_accepted = writes.into_iter().zip(&results);
-        let frames: Vec<_> = is_accepted
+        let mut frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
             .collect();
+        if origin != Origin::Replica {
+            shared.add_waiting_rounds(log, &mut frames);
+        }
         if let Some(mut memory) = memory {
             if let Some(full) = refused {
                 memory.warn_of_refusal(full);
@@ -2277,7 +2285,7 @@ impl Shared {
                         && !memory.has_room(memory::POINT_BYTES)
                         && memory.is_worth_sealing();
                     if memory.is_full() || is_over {
-                        memory.seal(None, None);
+                        memory.seal(None, None, None);
                         drop(memory);
                         is_split = true;
                         self.signals.request();
@@ -2312,7 +2320,7 @@ impl Shared {
                 return Err(error.into());
             }
             if position + 1 < logs.len() {
-                self.write_memory().seal(Some(log.number + 1), None);
+                self.write_memory().seal(Some(log.number + 1), None, None);
                 self.signals.request();
                 self.wait_for_room(memory::POINT_BYTES, false);
                 continue;
@@ -2323,7 +2331,7 @@ impl Shared {
             }
             if active.number != log.number {
                 // The log couldn't be opened, and a new one took its place.
-                self.write_memory().seal(Some(active.number), None);
+                self.write_memory().seal(Some(active.number), None, None);
                 self.signals.request();
             } else if let Err(error) = self.leave_earlier_log(&mut active) {
                 // Queries work without it, and so does what can free space on a full disk.
@@ -2661,7 +2669,8 @@ impl Shared {
         if let Some(replication) = self.replication.get() {
             replication.note_new_log(log, pending);
         }
-        self.write_memory().seal(Some(number), Some(closed));
+        self.write_memory()
+            .seal(Some(number), Some(closed), position);
         self.signals.request();
         Ok(())
     }

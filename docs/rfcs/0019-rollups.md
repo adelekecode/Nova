@@ -204,8 +204,46 @@ segments of each rollup next to the list of segments, so that a read sees all th
 before the frozen time keep their stored values. However many of these periods there are, and however far apart, a read
 goes through each block once for all of them, and what it calculates for them counts toward the limits of the query.
 
-A replica isn't told which points the values that it gets were calculated from. So it reads the stored values of all
-periods before that of its newest point, and those that haven't arrived from the primary yet are missing there.
+### On a replica
+
+The values reach a replica as writes. After those of a round, the primary writes a **record of the finished round**
+into its log, which replicas store like every change: the values of this rollup have every change up to a position in
+the stream. Both servers have the same changes at the same positions, but their segments don't end at the same ones.
+So each server notes for a new segment at which position it ended, and a replica is done with those of its segments
+that end at or before the position in the record. It takes over the complete and the frozen time as well. From then on,
+the same code answers queries on both: it reads what the values have, and calculates from the points what came later.
+A replica that becomes the primary goes on from there, and calculates only what came after the last record.
+
+| Size | Field of the record |
+| ---: | --- |
+| 1 | 9, the kind of the [command](0021-replication.md) |
+| 4 and variable | Length and text of the name |
+| 8 | The position after the `ROLLUP SET` that added the rollup, `u64`, or 0 if the primary doesn't know it |
+| 8 | The position that the values cover, `u64`, or 0 if the primary doesn't know it |
+| 8 | The complete time, `i64` |
+| 8 | The frozen time, `i64` |
+| 1 | 1 if no deletion before the record waits for values of this rollup, otherwise 0, or if the record doesn't say |
+
+- **The name alone doesn't say which rollup it is**, since one can be removed, and another one set with its name. Its
+  position in the stream does, and `RULES` keeps it. A record that doesn't fit the rollup of the replica changes
+  nothing, and neither does one about a rollup that the replica doesn't have, or about changes that come after the
+  record. The next changes are stored as ever.
+- **The primary writes it with the log locked**, after it has looked whether the rollup is still the same. So in the
+  log, it always comes between the `ROLLUP SET` and the `ROLLUP REMOVE` of its rollup.
+- **There is one for each round** that finished segments, about 50 bytes and the name. A primary that started again
+  doesn't know where its earlier segments ended, so its first record comes with the next segment. The records of all
+  rollups that finished together go into the log with one write.
+- **A rollup whose series get no points** gets one only when its complete time has moved on by an hour, or by a period
+  if that is longer, and never past the newest point of the database. Until then, nothing more can expire. This record
+  goes into the log with the next points that a client writes, so it needs no synchronization of its own, and a server
+  that gets no writes writes none. A command or a new log before that drops it, because it is about the time before.
+- **Only servers with replication** write them, and note positions in `RULES`. If a rollup is older than that, neither
+  the primary nor its replica knows its position, and the name is enough: a record always comes before a later change.
+- **Until the first record**, after the start of a replica or from an older primary, a replica reads the stored values
+  of all periods before that of its newest point. Those that haven't arrived yet are missing then. A start finds the
+  records in the logs that it replays, so that it rarely comes to that.
+- **After a deletion**, the last field says that the primary has calculated the values again that it removed, and that
+  they came before the record.
 
 ## Which points can expire
 
@@ -314,6 +352,7 @@ there are none, and then by entries that each start with their kind (one byte). 
 | 1 | A limit, as in version 1 |
 | 2 | A rollup, see below. They are in the order of their numbers |
 | 3 | The default limit of a [restored database](0020-backup-and-restore.md), `u64`. At most one |
+| 4 | Where a rollup was added: its number, `u64`, and the position in the stream of replication after its `ROLLUP SET`, `u64`. Only with replication, in the order of the numbers |
 
 | Size | Field of a rollup |
 | ---: | --- |

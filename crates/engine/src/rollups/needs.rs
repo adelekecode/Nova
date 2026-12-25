@@ -160,16 +160,23 @@ pub struct Notes {
 struct Note {
     /// Every point that arrived before this time is in this segment or an earlier one. Not set if nobody knows.
     closed: Option<i64>,
+    /// The position in the stream of replication after the last change in it. Not set if nobody knows.
+    end: Option<u64>,
     /// The numbers of rollups that have all of its points, or most of them. The manifest may not say so yet.
     covered: HashSet<u64>,
 }
 
 impl Notes {
     /// Notes when a new segment of memory stopped to take points.
-    pub fn add(&mut self, segment: &Segment, closed: Option<i64>) {
+    pub fn add(&mut self, segment: &Segment, closed: Option<i64>, end: Option<u64>) {
         if let Some(number) = segment_number(segment) {
             let covered = HashSet::new();
-            self.segments.insert(number, Note { closed, covered });
+            let note = Note {
+                closed,
+                end,
+                covered,
+            };
+            self.segments.insert(number, note);
         }
     }
 
@@ -182,6 +189,7 @@ impl Notes {
         // Their order is that of their times.
         let note = notes.reduce(|earlier, later| Note {
             closed: later.closed,
+            end: later.end,
             covered: &earlier.covered & &later.covered,
         });
         if let (Some(number), Some(note)) = (merged.and_then(segment_number), note) {
@@ -191,6 +199,11 @@ impl Notes {
 
     pub fn closed(&self, segment: &Segment) -> Option<i64> {
         self.get(segment)?.closed
+    }
+
+    /// Returns the position after the last change in a segment, if it is known.
+    pub fn end(&self, segment: &Segment) -> Option<u64> {
+        self.get(segment)?.end
     }
 
     pub fn is_covered(&self, segment: &Segment, rollup: u64) -> bool {

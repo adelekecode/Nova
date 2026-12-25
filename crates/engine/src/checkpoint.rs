@@ -1221,7 +1221,7 @@ impl Checkpointer {
             };
             if let Some(segment) = &segment {
                 let notes = &mut self.shared.lock_files().notes;
-                notes.add(segment, sealed.closed);
+                notes.add(segment, sealed.closed, sealed.end);
             }
             self.uncommitted.extend(segment.clone());
             // The points can leave memory before the commit, because the logs still have them.

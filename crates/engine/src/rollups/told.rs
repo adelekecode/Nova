@@ -1,0 +1,447 @@
+//! Rounds that the log says are finished, so that a replica knows which points the values of its rollups have.
+//!
+//! The values of a round come to a replica as writes. Which points they were calculated from only the primary knows, so
+//! it writes a record after them: every change up to a position is in the values. Both servers have the same changes at
+//! the same positions, but not the same segments. So the replica notes where each of its own segments ends, and is done
+//! with those that end at or before that position. From then on, it reads like its primary: values that are complete are
+//! read as they are, and what came later is calculated from the points.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
+
+use nova_storage::{Change, RollupProgress, Segment, WalFrame, read_changes};
+use tracing::{debug, warn};
+
+use super::{RollupRule, round::Halt};
+use crate::{ActiveLog, EngineError, Shared, commands::Command, deletions::Files, logs};
+
+/// How far a rollup is on the server that calculates it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinishedRound {
+    pub name: String,
+    /// See [`StoredRollup::set_at`](nova_storage::StoredRollup::set_at): another rollup can have had the same name.
+    pub set_at: u64,
+    /// The values have every change up to this position. Zero if the primary doesn't know, as right after its start.
+    pub covered: u64,
+    /// Every point that arrived before this time on the primary's clock is in the values.
+    pub complete: i64,
+    /// Values of periods that start before this time can't change anymore.
+    pub frozen: i64,
+    /// Whether the values were calculated again that every deletion so far had removed.
+    pub is_settled: bool,
+}
+
+/// What the log said about a rollup.
+#[derive(Clone, Copy, Debug)]
+struct Told {
+    covered: u64,
+    complete: i64,
+    frozen: i64,
+    /// The number of the log in which the last record was that said that no deletion waits. A deletion begins a log, so
+    /// those of this log and of earlier ones came before the record.
+    settled: Option<u64>,
+    /// Whether the manifest and the reads know which points the values have.
+    is_in_use: bool,
+}
+
+/// What the log said about the rollups, by their numbers.
+#[derive(Debug)]
+pub struct Rounds {
+    told: Mutex<HashMap<u64, Told>>,
+    /// The end of the log when it got its position. Every point that the server had then came before that.
+    opened_at: AtomicU64,
+}
+
+impl Default for Rounds {
+    fn default() -> Self {
+        Self {
+            told: Mutex::default(),
+            opened_at: AtomicU64::new(UNKNOWN),
+        }
+    }
+}
+
+/// What [`Rounds::opened_at`] holds while the log has no position.
+const UNKNOWN: u64 = u64::MAX;
+
+impl Rounds {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, Told>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes where the log ends, before anything is written with positions.
+    pub fn open_at(&self, position: u64) {
+        self.opened_at.store(position, Relaxed);
+    }
+
+    /// Returns the end of the log when it got its position, if it has one.
+    fn opened_at(&self) -> Option<u64> {
+        Some(self.opened_at.load(Relaxed)).filter(|&position| position != UNKNOWN)
+    }
+
+    /// Lets reads take the stored values of a rollup as they are, unless a record said which points they have.
+    pub fn follow(&self, rule: &RollupRule) {
+        let told = self.lock();
+        let is_known = told.get(&rule.number).is_some_and(|told| told.is_in_use);
+        rule.times.set_followed(!is_known);
+    }
+}
+
+/// Returns how far a rollup is, and the position that its values cover, or zero if nobody knows it.
+fn covered_by(files: &Files, number: u64) -> Option<(RollupProgress, u64)> {
+    let mut progress = files.store.rollups().iter();
+    let progress = progress.find(|progress| progress.number == number)?;
+    let done = files.store.readable_before(progress.done_segments);
+    let last = files.store.segments()[..done].last();
+    let end = last.and_then(|segment| files.notes.end(segment));
+    Some((*progress, end.unwrap_or(0)))
+}
+
+impl FinishedRound {
+    /// Returns whether this is about a rollup of this server that has the same name. `at` is the position before the
+    /// record.
+    const fn is_of(&self, rule: &RollupRule, at: u64) -> bool {
+        match (self.set_at, rule.set_at) {
+            // The primary had it before it noted positions. Then it is this one if it was here before the record: had
+            // it been removed since, this server would have removed it too.
+            (0, here) => here <= at,
+            (there, here) => there == here,
+        }
+    }
+}
+
+impl ActiveLog {
+    /// Returns the position after the last change, if the log has one.
+    pub fn end_position(&self) -> Option<u64> {
+        self.position.map(|position| position + self.changes)
+    }
+}
+
+/// What the last record of a rollup said, on the server that writes them.
+#[derive(Clone, Copy, Debug)]
+pub struct LastRound {
+    covered: u64,
+    complete: i64,
+}
+
+impl Default for LastRound {
+    fn default() -> Self {
+        Self {
+            covered: 0,
+            complete: i64::MIN,
+        }
+    }
+}
+
+/// A rollup that may need a record.
+pub struct Unsaid<'a> {
+    pub rule: &'a RollupRule,
+    /// What the last one said.
+    pub last: LastRound,
+    /// Whether a deletion waited for this rollup and doesn't anymore, which is worth a record too.
+    pub is_settled: bool,
+}
+
+/// While its series are quiet, a rollup gets no new values, but its complete time goes on. Replicas get that at most this
+/// often, or once for each period if that is longer.
+const COMPLETE_EVERY_MS: i64 = 60 * 60 * 1000;
+
+impl Shared {
+    /// Writes a record of how far each of these rollups is, for replicas, and notes what it said. Those of which nobody
+    /// needs one get none. All go into the log at once, so that they take one synchronization together.
+    ///
+    /// If only the complete time of a rollup has moved, its record waits for the next points, since nothing can expire
+    /// before those come. So a quiet server synchronizes nothing for these records.
+    pub fn log_rounds(&self, rollups: &mut [Unsaid<'_>]) -> Result<(), EngineError> {
+        if self.replication.get().is_none() || self.is_following() {
+            return Ok(());
+        }
+        let newest = self.newest();
+        // Nothing expires later than the newest point, so without new ones, nothing waits for a later time.
+        let shown = |complete: i64| newest.map_or(i64::MIN, |newest| newest.min(complete));
+        let is_later = |files: &Files, unsaid: &Unsaid<'_>| {
+            let (rule, last) = (unsaid.rule, unsaid.last);
+            let every = rule.rollup.width_ms.max(COMPLETE_EVERY_MS);
+            covered_by(files, rule.number).is_some_and(|(progress, covered)| {
+                covered > last.covered
+                    || shown(progress.complete) > last.complete.saturating_add(every)
+            })
+        };
+        {
+            let files = self.lock_files();
+            let mut rollups = rollups.iter();
+            if !rollups.any(|unsaid| unsaid.is_settled || is_later(&files, unsaid)) {
+                return Ok(());
+            }
+        }
+        // From here on, no change can come in between, so this holds for everything before the records.
+        let mut log = self.lock_log();
+        if log.is_closed {
+            return Err(EngineError::Closed);
+        }
+        // Another server can have become the primary meanwhile, and a record would take the place of one of its changes.
+        if self.is_following() {
+            return Ok(());
+        }
+        self.leave_suspect_log(&mut log)?;
+        let rules = self.rules.get();
+        let (mut frames, mut said) = (Vec::new(), Vec::new());
+        let files = self.lock_files();
+        for unsaid in rollups {
+            let number = unsaid.rule.number;
+            let current = rules.rollups().get(number);
+            let Some(current) = current.filter(|current| !current.is_removed) else {
+                continue;
+            };
+            let is_later = is_later(&files, unsaid);
+            let Some((progress, covered)) = covered_by(&files, number) else {
+                continue;
+            };
+            let is_settled = !self.has_waiting_values(&current.rollup.name, u64::MAX);
+            let is_urgent = covered > unsaid.last.covered || (unsaid.is_settled && is_settled);
+            if !is_urgent && !is_later {
+                continue;
+            }
+            let round = FinishedRound {
+                name: current.rollup.name.clone(),
+                set_at: current.set_at,
+                // Merges and removed segments can hide where the last one ended.
+                covered: covered.max(unsaid.last.covered),
+                complete: progress.complete,
+                frozen: progress.frozen,
+                // A deletion may come before one that waits.
+                is_settled: is_settled && is_urgent,
+            };
+            let last = LastRound {
+                covered: round.covered,
+                complete: shown(round.complete),
+            };
+            let frame = WalFrame::with_command(&Command::FinishRound(round).encode()?)?;
+            log.waiting_rounds.retain(|(waiting, _)| *waiting != number);
+            if is_urgent {
+                frames.push(frame);
+                said.push((unsaid, last));
+            } else {
+                log.waiting_rounds.push((number, frame));
+                unsaid.last = last;
+            }
+        }
+        drop(files);
+        // No file follows them, so in the fast mode they wait for the next synchronization, as writes do.
+        self.append(&mut log, &frames)?;
+        for (unsaid, last) in said {
+            unsaid.last = last;
+            unsaid.is_settled = false;
+        }
+        Ok(())
+    }
+
+    /// Adds the records that wait for the next points to those.
+    pub fn add_waiting_rounds(&self, log: &mut ActiveLog, points: &mut Vec<WalFrame>) {
+        if log.waiting_rounds.is_empty() || points.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut log.waiting_rounds);
+        // A replica has only what its primary wrote.
+        if !self.is_following() {
+            points.extend(waiting.into_iter().map(|(_, frame)| frame));
+        }
+    }
+
+    /// Returns whether a deletion of a log up to `last_log` removed values of a rollup that nobody has calculated again.
+    fn has_waiting_values(&self, name: &str, last_log: u64) -> bool {
+        self.deletions().waiting().any(|deletion| {
+            !deletion.concerns_logs_from(last_log)
+                && deletion.waiting_values().any(|values| values.name == name)
+        })
+    }
+
+    /// Notes what a record says about a rollup of this server. The thread that calculates rollups on a primary uses it.
+    /// One about a rollup that this server doesn't have, or that isn't the same, changes nothing.
+    pub fn note_round(&self, round: &FinishedRound, at: u64, log: u64) {
+        let rules = self.rules.get();
+        let mut active = rules.rollups().active();
+        let rule = active.find(|rule| rule.rollup.name == round.name);
+        // No primary writes one about changes that come after it.
+        let rule = rule.filter(|_| round.covered <= at);
+        let Some(rule) = rule.filter(|rule| round.is_of(rule, at)) else {
+            debug!(rollup = round.name, "a finished round is of another rollup");
+            return;
+        };
+        let settled = round.is_settled.then_some(log);
+        let mut told = self.following.rounds.lock();
+        let told = told.entry(rule.number).or_insert(Told {
+            covered: 0,
+            complete: i64::MIN,
+            frozen: i64::MIN,
+            settled: None,
+            is_in_use: false,
+        });
+        told.covered = told.covered.max(round.covered);
+        told.complete = told.complete.max(round.complete);
+        told.frozen = told.frozen.max(round.frozen);
+        told.settled = told.settled.max(settled);
+        self.rollup_signals.request();
+    }
+
+    /// Finds the records in the logs that a start replays, since what they said is lost otherwise until the next ones.
+    /// Returns how many changes the last log has.
+    ///
+    /// The last log must belong to a stream. In others, positions mean something else.
+    pub fn note_logged_rounds(&self, last_log: u64, stream: [u8; 16]) -> Result<u64, EngineError> {
+        let has_rollups = self.rules.get().rollups().has_any();
+        let first = if has_rollups {
+            self.lock_files().store.first_log()
+        } else {
+            last_log
+        };
+        let mut changes = 0;
+        for number in first..=last_log {
+            let path = logs::path(&self.directory, number);
+            if number < last_log && !path.exists() {
+                continue;
+            }
+            let (mut position, mut rounds) = (None, Vec::new());
+            changes = 0;
+            let read = read_changes(&path, 0, u64::MAX, |_, change| {
+                match change {
+                    Change::Position(at) => {
+                        position = Some(at.position).filter(|_| at.stream == stream);
+                    }
+                    Change::Write(_) => {
+                        let command = change.command().filter(|_| has_rollups);
+                        let command = command.filter(|command| Command::is_round(command));
+                        if let Some(Ok(Command::FinishRound(round))) = command.map(Command::decode)
+                        {
+                            rounds.push((round, changes));
+                        }
+                        changes += 1;
+                    }
+                }
+                true
+            });
+            match read {
+                Ok(_) => {}
+                // The replay has dealt with it.
+                Err(error) if number < last_log => warn!(%error, log = number, "a log has damage"),
+                Err(error) => return Err(error.into()),
+            }
+            for (round, before) in rounds {
+                if let Some(position) = position {
+                    self.note_round(&round, position + before, number);
+                }
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Does what the records said, as far as that is possible now: records which segments the rollups are done with, and
+    /// which deletions don't wait for them anymore.
+    pub fn use_told_rounds(&self) -> Result<(), Halt> {
+        let rules = self.rules.get();
+        let told: Vec<(u64, Told)> = {
+            let mut told = self.following.rounds.lock();
+            told.retain(|&number, _| {
+                let rule = rules.rollups().get(number);
+                rule.is_some_and(|rule| !rule.is_removed)
+            });
+            told.iter().map(|(&number, &told)| (number, told)).collect()
+        };
+        for (number, told) in told {
+            let Some(rule) = rules.rollups().get(number) else {
+                continue;
+            };
+            self.use_told_round(rule, told)?;
+        }
+        Ok(())
+    }
+
+    fn use_told_round(&self, rule: &RollupRule, told: Told) -> Result<(), Halt> {
+        let (name, number) = (&rule.rollup.name, rule.number);
+        let is_waiting = || {
+            told.settled
+                .is_some_and(|log| self.has_waiting_values(name, log))
+        };
+        let is_news = |files: &Files| {
+            let is_later = covered_by(files, number).is_some_and(|(progress, _)| {
+                told.complete > progress.complete || told.frozen > progress.frozen
+            });
+            told.covered > 0
+                && (is_later
+                    || !told.is_in_use
+                    || !self.told_segments(files, number, told).is_empty())
+        };
+        let is_news = is_news(&self.lock_files());
+        if !is_news && !is_waiting() {
+            return Ok(());
+        }
+        // First, since the files must not know about values that could still be lost.
+        self.sync_values()?;
+        let mut files = self.settled_files()?;
+        if files.notes.is_backup_starting {
+            return Ok(());
+        }
+        if is_waiting() {
+            let log = told.settled.unwrap_or(0);
+            let deletions = self.deletions();
+            for deletion in deletions.waiting() {
+                if !deletion.concerns_logs_from(log)
+                    && deletion.waiting_values().any(|values| &values.name == name)
+                {
+                    self.finish_recalculation(&mut files, deletion.id(), name)?;
+                }
+            }
+        }
+        if told.covered == 0 {
+            return Ok(());
+        }
+        // If there is no such rollup anymore, none of this matters.
+        let store = &mut files.store;
+        if store
+            .note_rollup_times(number, told.complete, told.frozen)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let segments = self.told_segments(&files, number, told);
+        if !segments.is_empty() {
+            let files = &mut *files;
+            self.with_reserve(|| Ok(files.store.finish_rollup_round(number, &segments)?))?;
+        }
+        let places = Self::rollup_places(&files, self.read_memory().disk_segments());
+        self.write_memory().set_rollups(places);
+        drop(files);
+        // Points may have waited for this before they can expire.
+        self.signals.request();
+        let mut rounds = self.following.rounds.lock();
+        if let Some(told) = rounds.get_mut(&number) {
+            told.is_in_use = true;
+            rule.times.set_followed(false);
+        }
+        Ok(())
+    }
+
+    /// Returns the next segments of a rollup that end at or before the position that a record covers.
+    fn told_segments(&self, files: &Files, number: u64, told: Told) -> Vec<Arc<Segment>> {
+        let mut progress = files.store.rollups().iter();
+        let Some(progress) = progress.find(|progress| progress.number == number) else {
+            return Vec::new();
+        };
+        let opened_at = self.following.rounds.opened_at();
+        let next = files.store.readable_after(progress.done_segments).iter();
+        let next = next.take_while(|segment| {
+            // Nobody knows more about those from before the start than that they ended by then.
+            let end = files.notes.end(segment).or(opened_at);
+            end.is_some_and(|end| end <= told.covered) && !files.notes.is_in_merge(segment)
+        });
+        next.cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

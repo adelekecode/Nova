@@ -5,8 +5,9 @@
 //!
 //! Version 2 is only used if there is something that the first one can't hold. The header is followed by the number of
 //! the next rollup as a `u64`, or zero if there are no rollups. Each entry starts with its kind, and they are in this
-//! order: 1 for a rule as above, 2 for a rollup, see [`StoredRollup`], and 3 for the default limit in milliseconds as a
-//! `u64`, of which there is at most one. `docs/rfcs/0019-rollups.md` describes them.
+//! order: 1 for a rule as above, 2 for a rollup, see [`StoredRollup`], 3 for the default limit in milliseconds as a
+//! `u64`, of which there is at most one, and 4 for where in the stream of replication a rollup was added, as its number
+//! and the position, both as a `u64`. `docs/rfcs/0019-rollups.md` describes them.
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,7 @@ pub(crate) const NEWEST_VERSION: u32 = VERSION_WITH_KINDS;
 const LIMIT: u8 = 1;
 const ROLLUP: u8 = 2;
 const DEFAULT_LIMIT: u8 = 3;
+const ROLLUP_POSITION: u8 = 4;
 /// Longest file that is read, which bounds the memory that this can use.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -135,6 +137,11 @@ fn encode(rules: &StoredRules) -> Option<Vec<u8>> {
         bytes.push(DEFAULT_LIMIT);
         bytes.extend_from_slice(&default_ms.to_le_bytes());
     }
+    for rollup in rules.rollups.iter().filter(|rollup| rollup.set_at > 0) {
+        bytes.push(ROLLUP_POSITION);
+        bytes.extend_from_slice(&rollup.number.to_le_bytes());
+        bytes.extend_from_slice(&rollup.set_at.to_le_bytes());
+    }
     let checksum = crc32fast::hash(&bytes[HEADER_BYTES..]);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     Some(bytes)
@@ -183,7 +190,7 @@ fn decode_kinds(reader: &mut ByteReader<'_>) -> Result<StoredRules, Unreadable> 
         next_rollup: reader.u64()?,
         ..StoredRules::default()
     };
-    let mut last_kind = 0;
+    let (mut last_kind, mut last_position) = (0, None);
     while !reader.is_empty() {
         let [kind] = reader.array()?;
         match kind {
@@ -192,6 +199,17 @@ fn decode_kinds(reader: &mut ByteReader<'_>) -> Result<StoredRules, Unreadable> 
             DEFAULT_LIMIT => {
                 if rules.default_ms.replace(reader.u64()?).is_some() {
                     return Err(Unreadable::Damaged("there are two default limits"));
+                }
+            }
+            ROLLUP_POSITION => {
+                let (number, set_at) = (reader.u64()?, reader.u64()?);
+                // In the order of the rollups, and none without a position.
+                let is_next = last_position.is_none_or(|last| last < number);
+                last_position = Some(number);
+                let mut rollups = rules.rollups.iter_mut();
+                match rollups.find(|rollup| rollup.number == number) {
+                    Some(rollup) if is_next && set_at > 0 => rollup.set_at = set_at,
+                    _ => return Err(Unreadable::Damaged("a position is of no rollup")),
                 }
             }
             _ => return Err(Unreadable::Unknown),
@@ -248,6 +266,7 @@ mod tests {
             width_ms: 60_000,
             retention_ms: 5 * number,
             created: -2,
+            set_at: 3 * number,
             functions: RollupFunctions::MIN.with(RollupFunctions::COUNT),
             output: RollupOutput::Named,
             selector: "cpu".to_owned(),
@@ -331,7 +350,9 @@ mod tests {
         assert_eq!(&bytes[70..75], b"\x09\0\0\0\0");
         assert_eq!(&bytes[75..90], "\x03\0\0\0cpu\x04\0\0\0wéb".as_bytes());
         assert_eq!(&bytes[90..99], b"\x03\xd0\x07\0\0\0\0\0\0");
-        assert_eq!(bytes.len(), 103);
+        assert_eq!(&bytes[99..108], b"\x04\x04\0\0\0\0\0\0\0");
+        assert_eq!(&bytes[108..116], b"\x0c\0\0\0\0\0\0\0");
+        assert_eq!(bytes.len(), 120);
         assert_eq!(fs::read(second(&path)).unwrap(), bytes);
     }
 
@@ -349,17 +370,52 @@ mod tests {
             rollup[position] = value;
             rollup.to_vec()
         };
+        let position = |number: u64, set_at: u64| {
+            [&[4][..], &number.to_le_bytes(), &set_at.to_le_bytes()].concat()
+        };
         // One function of one series, as `TS.CREATERULE` makes it.
         let mut into_series = changed(34, 16);
         into_series[38] = 1;
         for (next, entries, code) in [
             (0_u64, default.to_vec(), None),
             (1, default.to_vec(), Some("CORRUPT")),
-            (0, b"\x04".to_vec(), Some("UNSUPPORTED_VERSION")),
+            (0, b"\x05".to_vec(), Some("UNSUPPORTED_VERSION")),
             (
                 0,
-                [&default[..], b"\x04"].concat(),
+                [&default[..], b"\x05"].concat(),
                 Some("UNSUPPORTED_VERSION"),
+            ),
+            (1, [&rollup[..], &position(0, 7)].concat(), None),
+            (1, [&rollup[..], default, &position(0, 7)].concat(), None),
+            (
+                2,
+                [&rollup[..], &changed(1, 1), &position(1, 7)].concat(),
+                None,
+            ),
+            // Of no rollup, without a position, twice, out of order, before the rollup, and cut off.
+            (1, [&rollup[..], &position(1, 7)].concat(), Some("CORRUPT")),
+            (1, [&rollup[..], &position(0, 0)].concat(), Some("CORRUPT")),
+            (
+                1,
+                [&rollup[..], &position(0, 7), &position(0, 7)].concat(),
+                Some("CORRUPT"),
+            ),
+            (
+                2,
+                [
+                    &rollup[..],
+                    &changed(1, 1),
+                    &position(1, 7),
+                    &position(0, 7),
+                ]
+                .concat(),
+                Some("CORRUPT"),
+            ),
+            (1, [&position(0, 7)[..], &rollup].concat(), Some("CORRUPT")),
+            (
+                1,
+                [&rollup[..], &position(0, 7)[..9]].concat(),
+                Some("CORRUPT"),
             ),
             (0, Vec::new(), Some("CORRUPT")),
             (0, limit.to_vec(), Some("CORRUPT")),

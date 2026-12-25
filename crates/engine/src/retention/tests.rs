@@ -226,18 +226,37 @@ impl Setup {
         self.open_replicated_with(directory, |_| Ok(()))
     }
 
+    /// Opens a replica with a copy that was made at a position.
+    pub fn open_following_from(&self, directory: &Path, start: u64) -> Engine {
+        self.open_replicated_at(directory, start, true, |_| Ok(()))
+    }
+
     /// Opens with replication, and calls a function at every stage of the background thread.
     pub fn open_replicated_with(
         &self,
         directory: &Path,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
-        self.open_with_options(directory, Some(REPLICATION), false, call)
+        self.open_replicated_at(directory, 0, false, call)
     }
 
     /// Opens an engine that follows a primary from the start.
     pub fn open_following(&self, directory: &Path) -> Engine {
-        self.open_with_options(directory, Some(REPLICATION), true, |_| Ok(()))
+        self.open_replicated_at(directory, 0, true, |_| Ok(()))
+    }
+
+    fn open_replicated_at(
+        &self,
+        directory: &Path,
+        start: u64,
+        is_following: bool,
+        call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Engine {
+        let replication = crate::ReplicationOptions {
+            start,
+            ..REPLICATION
+        };
+        self.open_with_options(directory, Some(replication), is_following, call)
     }
 
     fn open_with_options(

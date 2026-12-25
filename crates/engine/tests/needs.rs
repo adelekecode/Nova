@@ -152,7 +152,7 @@ fn the_formats_that_this_build_writes() {
         ("newest kind of mark", 4),
         ("command record", 1),
         ("position record", 1),
-        ("kind of command in logs", 8),
+        ("kind of command in logs", 9),
     ];
     assert_eq!(found, expected);
     assert_eq!(needs::WRITTEN, needs::FIRST_RELEASE);

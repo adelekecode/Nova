@@ -283,13 +283,13 @@ around, the primary could send a kind of record that the replica doesn't know. S
 and the primary refuses it at once if it may use others, and not days later when the first one comes.
 
 **Built:** the `JOIN` of a replica carries the newest kind of record that it can store. 1 is the batches that every
-build knows, 2 adds those with [long names](0016-longer-names-and-labels.md#log), and 3 the command for a rule from one
-series into another of [`TS.CREATERULE`](0019-rollups.md#part-3-tscreaterule). A primary refuses a replica that
-knows fewer kinds than it may write, before it decides anything else, also before a copy, with `REFUSED` and the code
-`REPLICA_TOO_OLD` (byte 4). The text names the primary's version, and says that replicas are upgraded before their
-primary. The replica keeps its data, answers reads, and tries again after a second and after at most 10, as after a
-lost connection, so it follows by itself once it is upgraded. An older build reads the code as its own
-`REPLICATION_VERSION`, with the same text.
+build knows, 2 adds those with [long names](0016-longer-names-and-labels.md#log), 3 the command for a rule from one
+series into another of [`TS.CREATERULE`](0019-rollups.md#part-3-tscreaterule), and 4 the [record of a finished
+round](0019-rollups.md#on-a-replica) of a rollup. A primary refuses a replica that knows fewer kinds than it may write,
+before it decides anything else, also before a copy, with `REFUSED` and the code `REPLICA_TOO_OLD` (byte 4). The text
+names the primary's version, and says that replicas are upgraded before their primary. The replica keeps its data,
+answers reads, and tries again after a second and after at most 10, as after a lost connection, so it follows by itself
+once it is upgraded. An older build reads the code as its own `REPLICATION_VERSION`, with the same text.
 
 The promise, from the first release with replication on: a replica can follow a primary of the same or the previous
 minor version. With that, an upgrade needs no more than the seconds of a [planned
@@ -734,7 +734,7 @@ These came up while Part 1 was built, and the code follows them:
 | Commands in the log | A command is a change of its own, with the marker `F8 FF`, a version, and then its kind and parts: the series or selector as text, the range, or the limit in milliseconds. Replaying a log at a start skips commands, because they were carried out when they were written, and a replica stores a command exactly as it came, so that both logs have the same changes. Only a server with replication writes them, and only a rule that changes something gets one |
 | The next start carries out the last record | It carries out a deletion only if the list of deletions lacks one that begins at that log, and it keeps a deletion in that list as long as its log is the last one, even if its points are gone. Otherwise a start could not tell a deletion that was never stored from one that is finished |
 | `ROLLUP SET` is sent as a command | Its command also carries the **time the rollup was created**, on the primary's clock, because a rollup only covers points from then on. `ROLLUP REMOVE` and `TS.CREATE` are commands too. With replication, `TS.CREATE` holds the log for a moment, so that nothing comes in between |
-| A replica calculates rollups like a primary | It **calculates none**. Its values arrive as writes once the primary has calculated them, so both have the same values. A replica shows them up to the period of its newest point, as a primary does. After a promotion, the new primary calculates again from where it has values |
+| A replica calculates rollups like a primary | It **calculates none**. Its values arrive as writes once the primary has calculated them, so both have the same values. After each round, the log gets a [record](0019-rollups.md#on-a-replica) of how far it went, so a replica reads its values like a primary and calculates what came later from the points when it is asked. After a promotion, the new primary goes on after the last record |
 | Points expire on a replica by its own clock | They expire by the **primary's clock**, which comes with `STATE` every second, and only once the replica has every change of a limit that the primary had made by then (`last_limit_change`). Until a replica has heard from its primary, nothing expires. Otherwise a replica could remove points that the primary still has, under a limit that it hadn't received yet |
 | `max_replica_lag_ms` has no limit by default | It is **0 by default**, which sets no limit, as `replication_log_bytes = 0` and other settings do |
 | Both sides show the distance in seconds | The primary measures it by its own clock: it notes which change it had each second, and a replica that confirmed a change is behind since the primary had the next one. `nova_replication_copies_total` counts the copies since the process started |

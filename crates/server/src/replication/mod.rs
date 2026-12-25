@@ -67,12 +67,13 @@ const MAX_REPLICAS: usize = 8;
 const DEFAULT_LOG_BYTES: u64 = 4 << 30;
 /// The newest kind of record in a log that this version can store. 2 has batches with long names and labels
 /// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)), and 3 the command for a rollup from one series
-/// into another, as `TS.CREATERULE` makes it ([RFC 0019](../../../../docs/rfcs/0019-rollups.md)). A primary refuses a
-/// replica that knows fewer, since it may send such records at any time: replicas are upgraded first, then the primary.
+/// into another, as `TS.CREATERULE` makes it ([RFC 0019](../../../../docs/rfcs/0019-rollups.md)), and 4 the record of a
+/// finished round of a rollup. A primary refuses a replica that knows fewer, since it may send such records at any time:
+/// replicas are upgraded first, then the primary.
 /// Any change to what the log holds that an older server can't read raises it: a new kind of record, a new format of
 /// one, and also a new kind of command in a record of commands, or a new version of their format. The engine's test
 /// `every_kind_of_command_is_known_to_replication` fails when a kind of command is added.
-const NEWEST_RECORD: u8 = 3;
+const NEWEST_RECORD: u8 = 4;
 /// A connection ends if the primary sends nothing for this long.
 const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 /// A connection ends if a replica confirms nothing for this long.

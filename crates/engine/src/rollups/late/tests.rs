@@ -31,7 +31,7 @@ use crate::{
 
 const EVERYTHING: (i64, i64) = (i64::MIN, i64::MAX);
 
-fn create(engine: &Engine, series: &str) {
+pub fn create(engine: &Engine, series: &str) {
     let description = Description {
         retention: None,
         labels: Vec::new(),
@@ -48,7 +48,7 @@ fn looks_for_old_points(engine: &Engine, series: &str) -> bool {
 }
 
 /// Reads the destination of a rule as `TS.RANGE` does.
-fn destination(engine: &Engine, series: &str, latest: bool) -> Vec<(i64, f64)> {
+pub fn destination(engine: &Engine, series: &str, latest: bool) -> Vec<(i64, f64)> {
     let result = engine
         .query_destination(
             &key(series),
@@ -138,7 +138,7 @@ fn aggregate(engine: &Engine, selector: &str, function: Function, width: i64) ->
 }
 
 /// Checks that a query by the name of a rollup agrees with one over the points.
-fn check_name(engine: &Engine, name: &str, width: i64, when: &str) {
+pub fn check_name(engine: &Engine, name: &str, width: i64, when: &str) {
     for function in [
         Function::Min,
         Function::Max,

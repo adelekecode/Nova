@@ -130,7 +130,8 @@ the old version all the same, only with a less clear message.
 ## 3. Upgrade servers with replicas
 
 **Upgrade the replicas first, and the primary last.** A newer primary can write kinds of records that an older replica
-can't read. A newer replica can always follow an older primary.
+can't read, such as the one that says how far a rollup is. A newer replica can always follow an older primary. Until
+that one is new too, it has old points that come late in its rollups only once the primary has sent their values.
 
 ### Without automatic failover
 
