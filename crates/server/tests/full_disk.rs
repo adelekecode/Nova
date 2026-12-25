@@ -279,28 +279,31 @@ fn recovers_once_data_expires(disk: &Path, filled: Filled) {
     // Only the recent points are left.
     let left = client.send(&count);
     assert!(left.ends_with(&format!(" {recent}")), "{left}");
-    if filled == Filled::Running {
-        // The files of the expired points are gone. The recent points can be in several small segments, since writes
-        // went on until the disk was full.
-        wait_until("the space of expired points", || {
-            segment_bytes(&directory) < stored / 10
-        });
+    // The files of the expired points are gone. The recent points can be in several small segments: writes went on
+    // until the disk was full, or points that were written while room was being made were moved to disk apart. Merging
+    // so few points makes no room, so nothing has to.
+    let patience = if filled == Filled::Running {
+        PATIENCE
     } else {
-        let started = Instant::now();
-        while files(&directory.join("segments"), "seg") != 1 {
-            if started.elapsed() >= NEXT_ROUND + PATIENCE {
-                let points = client.send(&count);
-                let found = [&directory, &directory.join("segments")].map(|place| sizes(place));
-                server.kill();
-                let (_, output) = server.wait_for_exit();
-                panic!(
-                    "waited for the last segment, and found {found:?}\nwith the points: {points}\nwhat the server \
-                     wrote:\n{output}"
-                );
-            }
-            thread::sleep(Duration::from_millis(20));
+        NEXT_ROUND + PATIENCE
+    };
+    let started = Instant::now();
+    while segment_bytes(&directory) >= stored / 10 {
+        if started.elapsed() >= patience {
+            let points = client.send(&count);
+            let found = [&directory, &directory.join("segments")].map(|place| sizes(place));
+            server.kill();
+            let (_, output) = server.wait_for_exit();
+            panic!(
+                "waited for the space of expired points, and found {found:?}\nwith the points: {points}\nwhat the \
+                 server wrote:\n{output}"
+            );
         }
+        thread::sleep(Duration::from_millis(20));
     }
+    // The recent points are still there without those files.
+    let left = client.send(&count);
+    assert!(left.ends_with(&format!(" {recent}")), "{left}");
     server.kill();
 }
 
