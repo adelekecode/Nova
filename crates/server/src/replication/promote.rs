@@ -968,6 +968,8 @@ mod tests {
             role: Role::HandingOver,
             position: Some(3),
             kept_log_bytes: 0,
+            keep_log_bytes: 0,
+            max_lag_ms: None,
             copies: 0,
             replicas: Vec::new(),
             primary: None,
@@ -975,6 +977,7 @@ mod tests {
             rejoin_failing: None,
             set_aside: (0, 0),
             restored: (0, 0),
+            replica_of: None,
         };
         let line = show(&report);
         assert!(

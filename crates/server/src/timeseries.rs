@@ -22,6 +22,7 @@ use crate::{
     monitor::RequestKind,
     queries::{Answered, Queries, QueryRunner, REPLY_POINT_BYTES},
     rollups::RuleCommand,
+    waiting::Asked,
     writer::Parts,
 };
 
@@ -271,6 +272,15 @@ pub async fn create(
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
+impl Asked for Read {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::One(series, _) | Self::Info(series) => series.heap_bytes(),
+            Self::Many(search, _) => search.heap_bytes(),
+        }
+    }
+}
+
 /// Carries out a command that only reads.
 pub async fn read(
     command: Read,
@@ -280,11 +290,15 @@ pub async fn read(
     // A read of one series is short, so it is done here, without the cost of handing it to another thread.
     if matches!(command, Read::One(..) | Read::Info(_)) {
         return queries
-            .run_here(move |runner| answer(runner, &command, version))
+            .run_here(command, move |runner, command| {
+                answer(runner, command, version)
+            })
             .await;
     }
     queries
-        .run(move |runner| answer(runner, &command, version))
+        .run(command, move |runner, command| {
+            answer(runner, &command, version)
+        })
         .await
 }
 
@@ -313,7 +327,8 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
             return Ok(writer.finish());
         }
         Read::Many(search, Wanted::Newest { latest }) => {
-            let read = engine.latest_matching(&search.filters, limits, cancellation);
+            let metrics = |metric: &str| runner.allows(metric);
+            let read = engine.latest_matching_of(&search.filters, limits, cancellation, &metrics);
             let mut read = read.map_err(refuse)?;
             runner.count_scanned(read.points_scanned);
             // The destinations of rules also have the values of the periods that have ended since the last round.
@@ -340,7 +355,11 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
         Read::Info(_) => unreachable!("answered above"),
         Read::Many(search, wanted) => (
             // One more than allowed, to notice that there are too many.
-            engine.find_series(&search.filters, runner.limits.max_series.saturating_add(1)),
+            engine.find_series_of(
+                &search.filters,
+                runner.limits.max_series.saturating_add(1),
+                &|metric| runner.allows(metric),
+            ),
             wanted,
             Some(&search.labels),
         ),
@@ -484,7 +503,10 @@ fn info(runner: &QueryRunner, series: &SeriesKey, version: Version) -> Result<Re
     let retention = engine.retention_of(series).millis();
     let retention = retention.map_or(0, |millis| i64::try_from(millis.get()).unwrap_or(i64::MAX));
     // Version 3 has a map from each destination to the rest, as in Redis.
-    let listed = rules.destinations.iter().map(|rule| {
+    // A rule into or from a series of a metric that the user may not use is somebody else's.
+    let destinations = rules.destinations.iter();
+    let destinations = destinations.filter(|rule| runner.allows(rule.destination.metric.as_str()));
+    let listed = destinations.map(|rule| {
         let destination = text(&rule.destination.to_string());
         let rest = vec![
             Reply::Integer(rule.width_ms),
@@ -508,7 +530,8 @@ fn info(runner: &QueryRunner, series: &SeriesKey, version: Version) -> Result<Re
     };
     let source = rules
         .source
-        .map_or(Reply::Null, |source| text(&source.to_string()));
+        .filter(|source| runner.allows(source.metric.as_str()));
+    let source = source.map_or(Reply::Null, |source| text(&source.to_string()));
     let fields = vec![
         integer("totalSamples", total),
         integer("firstTimestamp", first.map_or(0, |point| point.timestamp)),

@@ -81,7 +81,7 @@ pub fn retire(directory: &Path, number: u64, keep: Option<u64>) -> Result<(), Wa
     Ok(())
 }
 
-/// Deletes the oldest logs that are kept for replicas until the rest take at most `keep` bytes.
+/// Deletes the oldest logs that are kept for replicas and restores until the rest take at most `keep` bytes.
 pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
     let kept = directory.join(KEPT_DIRECTORY_NAME);
     let numbers = match on_disk(|| list(&kept)) {
@@ -108,7 +108,35 @@ pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
     Ok(())
 }
 
+/// Deletes the oldest logs that are kept for replicas and restores until `needed` bytes are free, or none are left.
+/// Returns how many bytes and logs were deleted.
+pub fn delete_oldest_kept(directory: &Path, needed: u64) -> Result<(u64, usize), WalError> {
+    let kept = directory.join(KEPT_DIRECTORY_NAME);
+    let numbers = match on_disk(|| list(&kept)) {
+        Ok(numbers) => numbers,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error.into()),
+    };
+    let (mut freed, mut count) = (0, 0);
+    for number in numbers {
+        if freed >= needed {
+            break;
+        }
+        let path = kept_path(directory, number);
+        let len = on_disk(|| fs::metadata(&path)).map_or(0, |metadata| metadata.len());
+        match on_disk(|| fs::remove_file(&path)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => {
+                freed += len;
+                count += 1;
+            }
+        }
+    }
+    Ok((freed, count))
+}
+
 /// Returns how many bytes the logs that are kept for replicas take.
+#[must_use]
 pub fn kept_bytes(directory: &Path) -> u64 {
     let kept = directory.join(KEPT_DIRECTORY_NAME);
     let Ok(numbers) = list(&kept) else {
@@ -133,7 +161,7 @@ fn parse_name(name: &str) -> Option<u64> {
 }
 
 /// Returns the numbers of all logs in ascending order, including those that are no longer needed.
-fn list(directory: &Path) -> io::Result<Vec<u64>> {
+pub(crate) fn list(directory: &Path) -> io::Result<Vec<u64>> {
     let mut numbers = Vec::new();
     for entry in fs::read_dir(directory)? {
         numbers.extend(entry?.file_name().to_str().and_then(parse_name));

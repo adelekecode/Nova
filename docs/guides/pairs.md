@@ -47,7 +47,9 @@ voters = ["127.0.0.1:7422", "127.0.0.1:7432", "127.0.0.1:7442"]
 
 - `replication = true` makes db-1 the first primary.
 - `replica_of` makes db-2 a replica of it. It counts only for an empty data directory: after the first start, each
-  server keeps the role that it has, which changes with every takeover.
+  server keeps the role that it has, which changes with every takeover. `/status` shows `replica_of_setting` then, which
+  says what the server does instead. On a primary that took over, that is normal and nothing has to be done. Only a
+  replica that follows another server is told how `REPLICA OF` would make it follow the named one.
 - `replica_name` is how a primary lists its replica. Both servers have one, since both can be either.
 - The witness has no data, but needs a data directory of its own, for its votes.
 
@@ -87,7 +89,7 @@ OK
 db-1 confirms the write before db-2 has it, as Redis does, and db-2 gets it within about a second:
 
 ```bash
-sleep 2
+sleep 5
 ```
 
 ```text
@@ -130,7 +132,7 @@ OK
 db-1 follows db-2 by itself now:
 
 ```bash
-sleep 2
+sleep 5
 ```
 
 ```text
@@ -160,11 +162,11 @@ $ nova-cli WRITE cpu 4000 4
 OK
 ```
 
-Start db-2 again. It finds out that db-1 took over, and follows it:
+Start db-2 again. It finds out that db-1 took over, and follows it, which takes about 3 seconds:
 
 ```bash
 nova-server --config db-2.toml
-sleep 2
+sleep 5
 ```
 
 ```text
@@ -244,7 +246,7 @@ on these metrics. [`alerts.yml`](../../deploy/grafana/README.md#alerts) has the 
 | Metric | Alert when | Rule |
 | --- | --- | --- |
 | `nova_replicas` | It is 0 for a minute: there is no copy of new writes. Only a primary has it | `NovaPrimaryWithoutReplica` |
-| `nova_replica_lag_seconds` | It is above 10 for a minute on a replica: with the usual `max_failover_lag_ms`, it would not take over by itself | `NovaReplicaBehind` |
+| `nova_replica_lag_seconds` | It is above `nova_max_failover_lag_seconds` for a minute on a replica: it would not take over by itself | `NovaReplicaBehind` |
 | `nova_failover_voters_reachable` | It is below 3 for a minute: one more failure, and nobody takes over | `NovaVoterUnreachable` |
 | `nova_failovers_total` | It grows: a takeover happened, and the old primary may have set writes aside. `REPLICA PROMOTE` counts too | `NovaTookOver` |
 

@@ -144,6 +144,7 @@ byte.
 | What happens | Result |
 | --- | --- |
 | The new version doesn't start after an upgrade | Install the old one again. That works if the old one reads every format that the new one writes, which the changelog says. Otherwise the new one wrote `NEEDS` when it opened the database, and the old one names the version that is needed |
+| Going back to a version without the archive of logs, with `log_archive_max_bytes` set | It refuses the unknown setting. Without it, it reads the role `off` in `REPLICATION` as replication that is off, and starts. Delete `REPLICATION` (with replication off) to end the archive's history: restores with older backups reach up to that start, `kept-logs/` stays unused, and the next upgrade begins a new history |
 | The disk is full during `migrate` | It stops after the current file. The database can be opened |
 | `NEEDS` can't be written | The change that needs it fails, like any other change of a file |
 | Someone edits `NEEDS` to get around it | The files themselves refuse |

@@ -40,6 +40,10 @@ pub struct Report {
     pub position: Option<u64>,
     /// Bytes of logs that are only kept for replicas, as last measured.
     pub kept_log_bytes: u64,
+    /// How many of them are kept at most.
+    pub keep_log_bytes: u64,
+    /// How far behind a replica may be and still be ready, if that is limited.
+    pub max_lag_ms: Option<u64>,
     /// Full copies that this process received from a primary.
     pub copies: u64,
     /// The replicas that follow this server.
@@ -54,6 +58,8 @@ pub struct Report {
     /// data again: how many, and their bytes.
     pub set_aside: (u64, u64),
     pub restored: (u64, u64),
+    /// How the primary that the settings name differs from what this server does, which is no problem.
+    pub replica_of: Option<String>,
 }
 
 /// A replica, as its primary sees it.
@@ -259,6 +265,8 @@ impl Hub {
             role,
             position,
             kept_log_bytes: self.kept_bytes.load(Relaxed),
+            keep_log_bytes: self.keep_log_bytes,
+            max_lag_ms: self.max_lag_ms,
             copies: COPIES.load(Relaxed),
             replicas: replicas.collect(),
             primary,
@@ -266,11 +274,34 @@ impl Hub {
             rejoin_failing: self.rejoin_failing(),
             set_aside,
             restored,
+            replica_of: self.replica_of_differs(role),
         }
     }
 
-    /// Counts the files in `replaced`, and their bytes: those with changes that only this server had, and those whose
-    /// changes are part of its data again.
+    /// Says how `replica_of` in the settings differs from what this server does, as it does after every takeover. It
+    /// counts only for an empty data directory, so the stored role counts, and this is no problem. Only a replica that
+    /// follows another server is told how to follow the named one: after a takeover the named server is usually this
+    /// primary's replica, and making the primary follow it would turn the pair around.
+    fn replica_of_differs(&self, role: Role) -> Option<String> {
+        let named = self.replica_of.as_deref()?;
+        match role {
+            Role::Primary => Some(format!(
+                "replica_of names {named}, but this server is a primary, as REPLICATION says. That is normal after a \
+                 takeover: replica_of counts only for an empty data directory, so nothing has to be done"
+            )),
+            Role::Replica => {
+                let following = self.primary_address();
+                (following != named).then(|| {
+                    format!(
+                        "replica_of names {named}, but this replica follows {following}, as REPLICATION says: that \
+                         counts after the first start. REPLICA OF {named} makes it follow that server"
+                    )
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Returns how many milliseconds this replica is behind its primary, if it heard from one, as the report says.
     fn behind_ms(&self) -> Option<u64> {
         let own = Position::new(self.engine.replication_position().unwrap_or(0));
@@ -280,6 +311,8 @@ impl Hub {
         Some(following.lag.behind_ms(own, since))
     }
 
+    /// Counts the files in `replaced`, and their bytes: those with changes that only this server had, and those whose
+    /// changes are part of its data again.
     fn replaced_files(&self) -> ((u64, u64), (u64, u64)) {
         let mut set_aside = (0, 0);
         let mut restored = (0, 0);
@@ -371,6 +404,9 @@ impl Report {
     pub fn describe(&self) -> Vec<(String, String)> {
         let mut lines = vec![("replication_role".to_owned(), self.role.name().to_owned())];
         let mut line = |name: &str, value: String| lines.push((name.to_owned(), value));
+        if let Some(differs) = &self.replica_of {
+            line("replica_of_setting", differs.clone());
+        }
         if let Some(position) = self.position {
             line("replication_position", position.to_string());
         }
@@ -517,6 +553,18 @@ impl Report {
             "Bytes of logs that are only kept for replicas.",
             self.kept_log_bytes,
         );
+        text.gauge(
+            "nova_replication_log_limit_bytes",
+            "How many bytes of logs are kept for replicas at most. One that needs older ones gets a full copy.",
+            self.keep_log_bytes,
+        );
+        if let Some(max) = self.max_lag_ms {
+            text.gauge(
+                "nova_max_replica_lag_seconds",
+                "How far a replica may be behind its primary and still be ready.",
+                Duration::from_millis(max).as_secs_f64(),
+            );
+        }
         let (changes, millis): (Vec<_>, Vec<_>) = if let Some(primary) = &self.primary {
             text.counter(
                 "nova_replication_copies",
@@ -565,6 +613,13 @@ impl Report {
         );
         if let Some(failover) = &self.failover {
             failover.write_metrics(text);
+            if self.role != Role::Witness {
+                text.gauge(
+                    "nova_max_failover_lag_seconds",
+                    "How old the data of a replica may be that takes over by itself.",
+                    failover.max_lag.as_secs_f64(),
+                );
+            }
         }
     }
 }
@@ -581,6 +636,11 @@ impl FailoverReport {
             "nova_failover_lease_seconds",
             "On the primary, how long its lease lasts still. 0 means that it can't confirm writes.",
             self.lease_left().as_secs_f64(),
+        );
+        text.gauge(
+            "nova_failover_lease_limit_seconds",
+            "How long a lease of the primary lasts from when it gets one.",
+            self.lease.as_secs_f64(),
         );
         text.gauge(
             "nova_failover_voters_reachable",

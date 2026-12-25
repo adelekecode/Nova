@@ -90,7 +90,9 @@ The modes differ in what happens when the machine loses power:
 
 With `fast`, confirmed writes that can be lost were all made within one second, or the period that
 `--max-unsynced-ms` sets. If the disk is too slow for that, writes wait for it. If only Nova ends, nothing is lost. Use
-`group` for data where even the last second matters. `unsafe`, the old name of `fast`, still works, with a warning in
+`group` for data where even the last second matters. It makes the same promise as `always`, but writes that wait at the
+same time share one sync, while with `always` each waits for a sync of its own, one after another. So `group` is the
+better choice on a slow disk. `unsafe`, the old name of `fast`, still works, with a warning in
 the log.
 
 In every mode, the server starts by itself after losing power, and also with a [damaged log](#a-damaged-log).
@@ -305,6 +307,61 @@ max_waiting_bytes = "16 MiB"
   `nova_user_answers_refused_total`. Users without limits are left out, so that many users don't make them long.
 - With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
 
+**Users for some metrics only.** A user with `metrics` may only use the metrics whose names are in it, where `*`
+stands for any text, also none. Several teams or customers can then share one server:
+
+```toml
+[users.team_a]
+rights = ["read", "write"]
+password_sha256 = ["9d2e..."]
+metrics = ["team_a_*", "shared_uptime"]
+```
+
+- A command that names another metric is refused with `NOPERM`, which names only the metric that was sent: `your user
+  may not use the metric cpu`. The answer is the same whether that metric exists, so it tells nothing about it. This
+  holds for every protocol: `WRITE`, `BATCH`, `RANGE`, `QUERY`, `EXPLAIN QUERY`, `MEMORY <selector>`, `LIST` with a
+  selector, `TS.ADD`, `TS.MADD`, `TS.CREATE`, `TS.GET`, `TS.RANGE`, `TS.INFO`, `/v1/write`, and `/v1/query`. A batch
+  with one such metric is refused whole.
+- What finds series by their labels finds only those of the user's metrics, as if there were no others, and counts
+  only those for its limits: `TS.MGET`, `TS.MRANGE`, every selector of PromQL, also in `count()` or `absent()`, and
+  `/prometheus/api/v1/series`, `labels`, and `label/<name>/values`. Lists and counts without a selector are of those
+  metrics too: `LIST METRICS`, `LIST LABELS`, `LIST VALUES`, and `TOP`. Without a selector, `LIST LABELS`,
+  `LIST VALUES`, `TOP LABELS`, and `TOP VALUES` go through every series of those metrics, which takes about as long as
+  `LIST SERIES` of each.
+- `INFO` shows only what is about the server, not about series: `version`, `git`, `rustc`, `profile`, `durability`,
+  and `retention`. The section on replication has only the role. `RETENTION` and `ROLLUP` show only the rules and
+  rollups of the user's metrics, and `TS.INFO` leaves out rules from or into series of other metrics.
+- From Prometheus, the samples of other metrics are refused with the reason `not_allowed`, and the others are stored,
+  as for other reasons.
+- An error names only what the user sent. A write into the values of a rollup is refused with `ROLLUP_OUTPUT`
+  without the name of the rollup, which can be outside the user's metrics.
+- The values of a rollup are made of the points of the metric that it selects. If that is a metric that the user may
+  not use, the name and the values of the rollup are refused with `NOPERM` as another metric is, also if the user's
+  patterns fit that name, and lists leave them out. An empty answer would say that there are no points. So such a
+  user can learn that the name exists, and a name outside its patterns avoids that. `ROLLUP SET` and `TS.CREATERULE`
+  allow such a name, since that can be what is wanted. The log warns about each name once: at the start, after the
+  users file was read again, and after the rule was made, in one line for each user with at most ten of the new names
+  and their count. `/status` has a line such as `user_team_a_hidden: team_a_max: fit its metrics, but are calculated
+  from others, ...`, with at most ten names, for those that may see `/status`.
+- `ROLLUP REMOVE` and `TS.DELETERULE` keep the values as ordinary series. A user whose patterns fit their name can
+  read them from then on, although they are made of the points of another metric. The log warns about that too.
+- Numbers about the whole server are left out: `INFO` has none, and `ROLLUP` writes `-` for the segments that a
+  rollup waits for. What such a user still learns of the server as a whole is what every client has to know: that it
+  is full, when `SERIES_LIMIT`, `MEMORY_LIMIT`, or `DISK_FULL` refuses a write, with the limit that the settings name,
+  and how fast it answers.
+- `MEMORY` without a selector, `/metrics`, and `/status` are about all series, and are refused with `NOPERM`. On a
+  status address that only this machine can reach, `/metrics` and `/status` need [no login](#monitoring) for anyone.
+- Such a user can't have the right `admin` or `replicate`, which are about every series. A users file in which one has
+  is refused, with the line.
+- A refusal is in the [record](#who-did-what), with the user and the command. The limit is the one that the file has
+  at the time of each request: after the file was read again, the next request of a connection that is there already
+  has the new one, with the limits of the same reading. A request that runs keeps the metrics with which it started.
+  A user that is removed is told so, and its connections end. One that is removed and added again before its
+  connection sends anything again is a new user: the connection gets its metrics and limits, and counts for it.
+- Redis limits keys in the same way, with patterns such as `~team_a:*` in its users' rules, but finds series by labels
+  across all keys, so that `TS.MGET` and `TS.MRANGE` show others' series there. In Nova, they show only the user's
+  own.
+
 **Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
 trust, or [encrypt the connections](#encryption).
 
@@ -449,9 +506,11 @@ machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) l
 
 ### Clients held up by a limit
 
-All clients share two limits: how many connections can be open, and how much memory answers may take that clients
-haven't read. If a client can't connect or waits for its answers, these metrics tell whether one of the limits is the
-reason. Those that count only grow, so look at how fast they do:
+All clients share five limits: how many connections can be open, how many queries run at once, how much memory answers
+may take that clients haven't read, how much requests may take that have only partly arrived, and how much memory
+requests over HTTP may take. If a client can't connect or waits
+for its answers, these metrics tell whether one of the limits is the reason. Those that count only grow, so look at how
+fast they do:
 
 | Metric | What it tells if it is high or grows |
 | --- | --- |
@@ -459,12 +518,19 @@ reason. Those that count only grow, so look at how fast they do:
 | `nova_connections_refused_total` | Clients can't connect, because every connection is in use. Raise `max_connections`, or let programs share connections |
 | `nova_connections_evicted_total` with `limit="max_connections"` | There are as many connections as there may be, and new ones only fit because others were idle for `client_idle_timeout_ms` |
 | `nova_connections_evicted_total` with `limit="before_login"` | Many connections don't log in: a program without a password, or somebody who tries to take all places |
+| `nova_queries_running` of `nova_max_concurrent_queries` | How close queries are to [the most that run at once](#queries-at-once), which is less while memory is short. `nova_query_wait_seconds` tells how long others wait |
+| `nova_waiting_query_bytes` of `nova_waiting_query_limit_bytes` | How much memory the requests take whose queries, deletions, or changes of rules wait for others. Past the limit, `nova_waiting_queries_refused_total` grows and they get `MEMORY_LIMIT`. Send fewer at once, or shorter ones |
 | `nova_waiting_bytes` of `nova_max_waiting_bytes` | How much clients still have to read. The limit is [a sixteenth of the memory](#queries-at-once), at most 128 MiB, and less while memory is short |
 | `nova_answers_without_room_total` | Answers wait for other clients, so queries take longer. Clients read too slowly, or ask for too much at once |
 | `nova_answers_refused_total` | Answers waited for as long as `client_idle_timeout_ms`, or less while memory is short, and were given up: the query got `MEMORY_LIMIT`, or the connection was closed |
+| `nova_request_buffer_bytes` of `nova_request_buffer_limit_bytes` | How much memory is reserved for requests that have only partly arrived, and for those that wait to be stored. Past the limit, connections with a request of more than 8 KiB wait for others before Nova reads the rest. Send smaller requests, or fewer at once |
+| `nova_request_buffers_closed_total` | Clients began a long request and didn't send the rest for as long as `client_idle_timeout_ms`, or less while memory is short, although others needed the memory. They got `MEMORY_LIMIT`, and their connection was closed. The same happens without an answer to a client that has sent many requests at once and takes less than 16 MiB of their answers within `client_idle_timeout_ms` |
+| `nova_http_body_bytes` of `nova_http_body_limit_bytes` | How much memory [requests over HTTP](HTTP.md#memory-for-requests) hold, for the `part` `bodies` and for the `points` in them. Each has its own limit, which is less while memory is short |
+| `nova_http_bodies_without_room_total` | Requests over HTTP wait for others. Send fewer at once, or smaller ones, and always with `Content-Length` |
+| `nova_http_bodies_refused_total` | Requests over HTTP waited longer than `query_timeout_ms` and got the status 503. Prometheus sends them again, and other programs should too |
 
-`/status` has the same in the lines `connections`, `connections_over_limit`, and `answers_waiting`. For
-[users](#users) with limits of their own, there is the same by `user`.
+`/status` has the same in the lines `connections`, `connections_over_limit`, `answers_waiting`,
+`request_buffers`, and `http_bodies`. For [users](#users) with limits of their own, there is the same by `user`.
 
 ### Replicas and load balancers
 
@@ -622,7 +688,8 @@ cargo run --release -p nova-server -- --data-dir ./nova-data-restored
 This checks the backup first, and never changes it. Keep the old data directory until you know that everything is
 there. If the restore is interrupted, the server refuses the new directory. Delete it, and start again.
 
-**Everything that was changed after the backup is as before.** Writes since then are missing. Points that were
+**Everything that was changed after the backup is as before,** unless you [restore to a chosen
+moment](#restoring-to-a-chosen-moment) with an archive of logs. Writes since then are missing. Points that were
 [deleted](COMMANDS.md#deleting-points) are back, and limits that were shortened have their old length. If a law
 demands that some data is deleted:
 
@@ -667,11 +734,123 @@ If it is the only one, `nova-server restore --allow-damage` restores what is lef
 - A segment that can't be opened is left out. Nothing says which series it had, so queries of every series say that
   they may lack points.
 - If `RULES` or `DESCRIPTIONS` is damaged, add `--without RULES` or `--without DESCRIPTIONS` to restore without the
-  limits in it, and without the rollups if it is `RULES`. No point is left out then because it has expired. Set the
-  limits again before the server deletes points by the default limit.
+  limits in it, and without the rollups if it is `RULES`. Rules from one series into another (`TS.CREATERULE`) are in
+  `RULES` too: their values stay as series, but nothing calculates them anymore, and the default limit applies to them.
+  No point is left out then because it has expired. Set the limits again before the server deletes points by the
+  default limit.
 - If `DELETIONS` is damaged, the backup is still refused, since deleted points would be visible again.
 
-It exits with 3.
+It exits with 3. The [record of commands](#who-did-what) gets a line with the options, and what the restored database
+lacks, such as `restore /backups/nova/2026-12-14T021500Z --allow-damage --without RULES: lacks 1 segment copied with
+damage, RULES`.
+
+### Restoring to a chosen moment
+
+A backup alone brings back the database of the night before. With an **archive of logs**, a restore can go on from
+there to any moment since, such as the second before a mistake. Set it before you need it:
+
+```toml
+# nova.toml
+log_archive_max_bytes = "20GiB"
+```
+
+The server then keeps its logs in `kept-logs/` in the data directory once their points are in segments, up to this many
+bytes, and deletes the oldest beyond it. Choose enough for the time between two backups and some more: a database that
+writes 1 GiB of logs a day needs 2 GiB for backups every night. `/status` shows how much they take
+(`kept_log_file_bytes`). When the disk runs short, kept logs go first, the oldest first, before writes are refused. Only
+backups made after the archive was turned on can be restored with it.
+
+**Archived logs never change** once they are there, so any tool, such as `rsync`, can copy them elsewhere while the
+server runs. **An archive on the same disk doesn't help when the disk dies.** Copy it away as you copy backups.
+
+**Turning the archive off** (`0`) keeps the logs that are there, since a setting can be lost by accident, and backups of
+their time can still be restored with them. The server says at its start how much they take, and `/status` shows it as
+`kept_log_file_bytes`. They go when space runs short, the oldest first, or once a new archive reaches its limit.
+
+#### A DELETE by mistake
+
+Someone deleted `cpu.usage` on 14 December at about 14:00, and the nightly backup is from 02:15 that day.
+
+1. **Find the moment in the record of commands.** `AUDIT` shows each `DELETE` with its time:
+
+   ```text
+   nova-cli AUDIT
+   ```
+
+   ```text
+   time                         user  address   result  command
+   2026-12-14 13:59:12.408 UTC  anna  10.0.0.7  OK      DELETE cpu.usage ALL
+   ```
+
+   With [`audit_file`](#who-did-what), the record outlives a restart, and `grep DELETE /var/log/nova/audit.json` finds it
+   too. Take a moment a little before it, here 13:59:11.
+
+2. **Stop the server.** The restore reads the old data directory and takes its lock, so it refuses while the server runs
+   there. It never changes anything in it. A copy that can't be written, such as a mounted snapshot, is read without a
+   lock if it has no lock file. If the lock file is there but this user can't read it, the restore refuses and names
+   the user who can.
+
+3. **Restore the backup and the logs after it, up to that moment,** into a new directory, with the settings of the
+   server:
+
+   ```bash
+   nova-server restore /backups/nova/2026-12-14T021500Z --logs ./nova-data --until 2026-12-14T13:59:11Z \
+     --data-dir ./nova-data-restored
+   ```
+
+   ```text
+   Carried out     41,736,012 changes from the logs, as a replica would
+   Stopped at      12:81234, which --until-position 12:81234 reaches again
+   Between marks   2026-12-14 13:59:11 UTC and 2026-12-14 13:59:12 UTC, 1000 ms apart. Writes between them may be from
+                   either side of the moment
+   To be sure      that nothing after 2026-12-14 13:59:11 UTC is in it, restore with --until-position 12:80770, in front
+                   of that mark
+   ```
+
+   The restore carries out every change after the backup, in order, as a replica would: writes, and also deletions and
+   changed limits. That takes about as long as a replica that catches up.
+
+   **Compare the second time of "Between marks" with the time of the mistake.** The restore has every write up to the
+   first mark after the moment, so if that time is later than the mistake, the mistake may be in it: with marks at
+   13:59:11 and 13:59:14 on a slow disk that was still synchronizing other writes, `--until 13:59:11` can bring back the
+   `DELETE` of 13:59:12. Then restore again into
+   an empty directory, with the `--until-position` of the line "To be sure", or with a moment at or before the first of
+   the two times.
+
+4. **Check it, then start the server there.** Queries show `cpu.usage` as it was. Writes after the moment are missing: everything after
+   13:59:11 isn't in the restored database. To keep them, [export](COMMANDS.md#import-and-export) them from the old
+   database first, or copy only `cpu.usage` back from the restored one.
+
+Keep the old data directory until you know that everything is there.
+
+#### How exact it is
+
+Logs have **marks** with the time, written after the log was synchronized, in front of the next writes. A restore with
+`--until` stops in front of the first mark that is later than the moment, and never in the middle of a write. Writes
+between the last mark before the moment and the first one after it may be from either side of it.
+
+**Marks are usually a second apart, but that is no promise.** While writes come, the log is synchronized at least once in
+`max_unsynced_ms` with `durability = fast`, and after every commit with the other modes. On a slow or failing disk they
+can be further apart, and so are the places where a restore can stop. That is why it always prints the distance.
+
+- **Without `--until`,** the restore goes to the end of the logs, the last intact write. This is what to use after the
+  loss of the disk with the segments, if the logs are elsewhere.
+- **A moment after the last mark** is the end of the logs, if the live log of the old directory is there and intact. The
+  restore then says when the last write was.
+- **`--until-position LOG:BYTE`** stops at an exact place that an earlier restore printed, such as to restore once more
+  to the same place.
+- **What it restores reaches up to the first mark after the moment,** so it can have writes from a little after it, as
+  far as the distance of the marks. The line "To be sure" names the place in front of the last mark before the moment:
+  `--until-position` there has nothing from after it.
+- **The first change in a new log has no mark in front of it** yet, so a restore can't tell on which side of a moment
+  it is until the next mark. A mark at the beginning of each log, which is being built, will close this.
+- **If the clock went back or jumped,** the first mark later than the moment still ends it, but that can be well before
+  the moment, so it may restore less. The restore warns when marks after the place where it stopped went back or jumped
+  by more than a minute.
+
+It refuses, and writes nothing, if the backup was made without the archive, if a log that it needs was deleted to make
+room or belongs to another database, or if a log is damaged before the moment. The message names the last moment that
+can be reached. A restored database has a history of its own: replicas of the old server get a copy from it.
 
 ### Other ways to copy a database
 
@@ -996,6 +1175,7 @@ the directory, or write `./~/` to use it.
 | `give_up_lost_files_days` | `7` | a whole number | After how many days of failed tries Nova gives up a segment whose file is missing or damaged, as nova-server repair --accept-loss would, while answers go on saying which points they lack. Only the hours in which the server ran and tried count, also across restarts. 0 never gives up. See docs/guides/problems/segments-missing.md |
 | `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
 | `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
+| `log_archive_max_bytes` | `0` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for restores to a chosen moment, once their points are in segments, in kept-logs in the data directory. When space runs short, the oldest go first, before writes are refused. 0, the default, archives none, and leaves those of an earlier archive until space runs short |
 | `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
 | `replica_name` | not set | a name, such as db-2 | How the primary shows this replica. The name of the machine by default |
 | `max_replica_lag_ms` | `0` | a whole number | How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, the default, sets no limit. Queries are answered either way |
@@ -1039,7 +1219,9 @@ If `max_query_memory_bytes` isn't set:
 | 64 | 64 GiB | 32 | 8 GiB |
 
 The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
-toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit.
+toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit. What the client
+asked for doesn't count toward it while the query runs. That is at most the largest request, as Nova keeps it, times the
+number of queries that run at once.
 
 **On a machine or in a container with little memory, Nova lowers the limits for memory by itself**, unless they are
 set. This is the memory of the machine, or of its container or service if that has a lower limit:
@@ -1049,8 +1231,22 @@ set. This is the memory of the machine, or of its container or service if that h
   once can then use an eighth of the memory together.
 - Answers that wait for clients can use a sixteenth of it together, and so can bodies of requests over HTTP with their
   points and the series that recent requests named. That is 128 MiB from 2 GiB on.
-- So all of them together use at most half of the memory. The other half is for the rest of the process, the system,
-  and other programs.
+- What clients asked for in queries that [wait for others](#queries-at-once) can use a third of what answers can, which
+  is a forty-eighth of the memory, and 42 MiB from 2 GiB on. Deletions and changes of rules for retention and rollups
+  that wait count there too: two of each run at once. A command that doesn't fit is refused with `MEMORY_LIMIT`. One
+  alone always fits.
+- Requests of more than 8 KiB that arrive over other connections than HTTP can use as much again, until they are
+  complete. Each reserves 64 KiB first, for which there is half of that memory, so about 336 fit at once with 42 MiB. One
+  that is longer reserves `max_request_bytes` then, 256 KiB by default. The others wait, and Nova reads on when it is
+  their turn. Nothing is refused for that. While others wait, a connection is closed in two cases: its client doesn't
+  send the rest of a request within `client_idle_timeout_ms`, or it has sent many requests at once and takes less than
+  16 MiB of the answers in that time. **If you raise `max_request_bytes`, fewer long
+  requests fit at once**: with 16 MiB, only 2.
+- So all of them together use a little more than half of the memory. The rest is for the other parts of the process, the
+  system, and other programs.
+- Connections come on top of that. Each keeps 8 KiB for what arrives next, so 10,000 of them take about 80 MiB while
+  nothing happens. One that creates series can keep about 8 KiB more until it has several to create together. Each can also have up to 64 KiB of answers that its client hasn't taken, before those count toward the
+  limit above. That is up to 625 MiB more if none of 10,000 clients reads. On a small machine, lower `max_connections`.
 - None of them goes below 16 MiB by itself, and none is ever raised. A number that is set always counts, even if it is
   the default.
 
@@ -1076,8 +1272,8 @@ memory. From that it chooses a level, and uses less at each one:
 | Level | Starts when | What Nova does | What clients see |
 | --- | --- | --- | --- |
 | 0 | | Uses the limits from the start | Nothing |
-| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory, and so do [requests over HTTP](HTTP.md#memory-for-requests) | A large answer or a request over HTTP can wait longer for room, and fail with `MEMORY_LIMIT` |
-| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers and requests over HTTP get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused, except over HTTP | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `MEMORY_SHORT`, and a longer request `REQUEST_TOO_LARGE` |
+| 1 | Less than 35% of the memory is left | Answers that wait for clients get half the memory, and so do queries that wait for others and [requests over HTTP](HTTP.md#memory-for-requests) | A large answer or a request over HTTP can wait longer for room, and fail with `MEMORY_LIMIT` |
+| 2 | Less than a fifth is left, or programs wait for memory more than a tenth of the time | Half as many queries run at once, each with half of `max_query_memory_bytes`. Answers, queries that wait, and requests over HTTP get a quarter of the memory. No series are created. Requests longer than 64 KiB are refused, except over HTTP | Large queries wait longer, and can fail with `MEMORY_LIMIT` where they worked before. Writes to existing series work. A write that would create a series gets `MEMORY_SHORT`, and a longer request `REQUEST_TOO_LARGE` |
 | 3 | Less than a tenth is left, all programs wait for memory more than 5% of the time, or the container ran out of memory | A quarter as many queries run at once, but at least one, each with a quarter of the memory. Moves the points in memory to disk at once, if writing them fits in `max_memory_bytes`. Every 5 seconds, stops the query that holds the most memory, if it holds more than a quarter of `max_query_memory_bytes`. Closes the connection of a client that takes none of its answers for 5 seconds while others wait for room | That query gets `MEMORY_LIMIT`. Writes to existing series still work, but can wait for the disk |
 
 Queries give up memory first. Points keep theirs at every level, so writes go on as before: points move to disk when

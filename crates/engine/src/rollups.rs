@@ -4,6 +4,7 @@
 //! rollup and a function, such as `cpu:1m:max`.
 
 mod destination;
+mod late;
 mod needs;
 pub use destination::{SeriesRule, SeriesRules};
 mod read;
@@ -16,7 +17,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
     },
 };
 
@@ -126,12 +127,16 @@ pub struct RollupStatus {
 #[derive(Debug)]
 pub struct Times {
     last_visible: AtomicI64,
+    /// Whether the values came from a primary. Then nobody knows which points they have, until this server has
+    /// calculated all of them itself.
+    is_followed: AtomicBool,
 }
 
 impl Default for Times {
     fn default() -> Self {
         Self {
             last_visible: AtomicI64::new(i64::MIN),
+            is_followed: AtomicBool::new(false),
         }
     }
 }
@@ -145,6 +150,14 @@ impl Times {
     /// Shows values up to a timestamp. Those that could be seen before stay visible.
     pub fn show_until(&self, last: i64) {
         self.last_visible.fetch_max(last, Relaxed);
+    }
+
+    pub fn is_followed(&self) -> bool {
+        self.is_followed.load(Relaxed)
+    }
+
+    pub fn set_followed(&self, is_followed: bool) {
+        self.is_followed.store(is_followed, Relaxed);
     }
 }
 
@@ -469,6 +482,18 @@ impl Rollups {
     pub fn output_of(&self, key: &SeriesKey) -> Option<&Arc<RollupRule>> {
         let named = self.with_output(&key.metric);
         named.or_else(|| self.by_destination.get(key))
+    }
+
+    /// Returns each metric whose values are calculated from points of another metric, with that one: the name and
+    /// the values of each rollup, and the metric of each series into which a rollup calculates.
+    pub fn derived(&self) -> impl Iterator<Item = (&str, &MetricName)> {
+        let named = self.by_output.iter();
+        let named = named.map(|(name, rule)| (name.as_str(), &rule.matcher.selector().metric));
+        let into_series = self.by_destination.iter();
+        let into_series = into_series.filter_map(|(destination, rule)| {
+            Some((destination.metric.as_str(), &rule.source()?.metric))
+        });
+        named.chain(into_series)
     }
 
     /// Returns a rollup with values in a series that a selector can select.

@@ -144,6 +144,7 @@ fn the_formats_that_this_build_writes() {
         ("DESCRIPTIONS", 1),
         ("GAPS", 1),
         ("BACKUP", 2),
+        ("POSITION", 1),
         ("TIMES", 1),
         ("WAITING", 1),
         ("log", 2),

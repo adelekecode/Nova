@@ -549,32 +549,138 @@ complete, and each can be deleted without affecting others. If the file system c
 
 ## Part 3: Restoring to a chosen moment
 
-With the setting `archive_dir`, logs aren't deleted once their points are in segments, but first copied there. A
-backup and all logs since then are enough to restore any moment in between:
+**Decided on 24 December 2026,** with the questions of the outline answered: marks of time once a second, as Redis has
+them, the archive only inside the data directory, and a limit in bytes only. Off by default, as Redis's
+`aof-timestamp-enabled` is. Redis itself has no restore to a moment: `redis-check-aof --truncate-to-timestamp` cuts
+the last file of an AOF at the first mark later than the moment, by hand, to the second.
+
+### What is kept
+
+With `log_archive_max_bytes` above 0, a log whose points are in segments isn't deleted, but moved into
+`kept-logs/` in the data directory, where logs for replicas are kept already. It is the same move, a rename on the same
+disk, so it costs nothing and can't fail halfway. The oldest kept logs are deleted until the rest take at most the
+larger of `log_archive_max_bytes` and the bytes kept for replicas. Archived logs never change once they are there, so
+any tool can copy them elsewhere. **An archive on the same disk doesn't help when the disk dies:** copy it away, as
+backups.
+
+1. **The limit in bytes wins** over every other wish, also over the logs that the oldest backup needs. Otherwise one
+   forgotten backup fills the disk. When a log goes that the newest backup still needs, the server says so once in its
+   log and in `/status` (`archive_reaches_backup=false`): from then on, no backup reaches the present, until the next
+   one. **When space runs short, kept logs go first,** oldest first, and only as many as make room: once the disk is
+   below the limit for warnings, the thread that looks at the disk deletes them until there is some distance above the
+   limit for writes, halfway to the warning. So a write normally never waits for it. A write that would be refused
+   with `DISK_FULL` tries it once more for each look at the disk, as the last step. Replicas that are behind need the
+   newest logs, so the oldest going first spares them longest. A replica that was reading a log that goes gets a copy.
+2. Backups don't contain the archive. `/status` and `nova-cli` show the oldest and the newest moment that it reaches.
+
+### Time in the logs
+
+**Logs have the time already.** Every salted log has marks: after each synchronization, in front of the next writes,
+Nova writes how far the log is durable and the time, in milliseconds. With `durability = fast`, a log is synchronized
+at least once in `max_unsynced_ms`, a second by default, and with the other modes after every commit. So there is a mark
+about once a second while writes come, as Redis's `#TS` lines, and **no new kind of record is needed**. Logs keep their
+format, `NEWEST_RECORD` of replication and `NEEDS` stay, and earlier builds read archived logs as any other. Marks
+aren't changes, so they don't count in positions. A mark takes its time right before the write that follows it, so a
+quiet period stays exact.
+
+**A second is the usual distance, not a promise.** A mark only comes once the log is durable further. While a
+synchronization takes longer, on a slow disk, or fails, marks are further apart, and so are the places where a restore
+can stop. Every restore prints the distance between the two marks around the place where it stopped.
+
+### Restoring
 
 ```bash
-nova-server restore <backup> --archive <directory> --until 2026-12-14T13:59:00Z --data-dir <directory>
+nova-server restore <backup> --logs <old data directory> [--until 2026-12-14T13:59:00Z | --until-position 42:81234]
 ```
 
-- **Time in the log.** Log records have no time today. While logs are archived, the server adds a new kind of
-  record with the current time before the next write, at most once per second. It gets a marker of its own ([RFC
-  0003](0003-labels.md)). Earlier builds refuse a log with it instead of misreading it.
-- **How exact it is.** The restore stops at the first time that is later than the chosen one. So it is exact to one
-  second by the server's clock, and never cuts a write or a batch. If the clock was set back, it stops at the first
-  such record.
-- **Rules, deletions, and descriptions aren't in the log.** Each change of them is archived as well, with the
-  number of the log that was active. Deletions start a new log, so their exact place is known. Limits are those of
-  the chosen moment.
-- **A deletion can be left out on purpose.** Restoring to the moment before a mistaken `DELETE` is the most likely
-  reason to use this.
-- **What can be lost** if the whole machine is lost are the writes in the log that is still in use. It is closed at
-  least every 5 minutes while logs are archived.
-- **If the archive is full or can't be reached,** logs are kept in the data directory and it is tried again.
-  `nova_failing{task="archive"}` is 1. A gap in the archive would only be noticed when it is too late. But on a
-  full disk, logs that can't be deleted keep it full. What goes first then has to be decided before this is built.
-- A restore refuses a gap between logs, and says up to which moment it can go.
+The backup is restored as in part 1. Then the changes in the logs of the old data directory, archived and live, are
+carried out in the new database, from the first log that the backup needs, as a replica carries out those of its
+primary. Deletions, limits, rollups and created series are commands in the logs, so they come back in their order,
+with the limits of that moment. Copying the logs for the first start to replay wouldn't do: a start only replays
+writes, since the commands before the last one are in the files already.
 
-This needs its own details before it is built, above all together with replication, which also has to keep logs.
+Notes about points that the backup lacked end as they would have in the old database: a deletion in the logs that
+covers all the time of a note's series ends it, before the restore finishes, so no query of the new database mentions
+points that were deleted. A note that doesn't name its series stays, as everywhere. `TIMES` is written by the new
+database for its own segments, also those that the changes made.
+
+A restore with logs that stops at any step, also in the middle of the changes, leaves the marker `RESTORING`, and nothing
+opens the directory. Deleting it and starting again gives the complete restore.
+
+- **Without `--until`, it goes to the end:** the backup and every log there is, to the last intact write. This is the
+  most common need after an accident, and the last second before it has no later mark.
+- **With `--until`, it stops in front of the first mark that is later than the moment.** It never cuts a write or a
+  batch. Writes between the last mark before the moment and the first one after it may be from after the moment: the
+  precision is the distance of marks, usually a second while writes come. The restore prints the place in front of the
+  last mark before the moment, for `--until-position`, which has nothing from after the moment. The first change in
+  a new log has no mark in front of it yet, so its side of a moment is known only from the next mark; a mark at the
+  beginning of each log will close this.
+- **A moment after the last mark is the end of the logs,** if the live log of the old data directory is there and its
+  end is intact: nothing was written between the last write and the moment. A server that got its last write at
+  10:00 and is restored to 13:00 is restored to the end, and the restore says "the last write is from about 10:00".
+- **Clocks go back and jump.** Marks are taken as they are, in the order of the log, so the rule stays the same: the
+  first mark later than the moment ends the restore. If the clock was a day ahead for a minute, every moment of that
+  day stops at the start of that minute, and the writes from then on aren't restored. That is never more than was
+  asked for. The restore says when marks went back or jumped by more than a minute after the place where it stopped,
+  with the moments around it. `--until-position <log>:<byte>` stops in front of an exact place instead, which the
+  output of every restore names.
+- **It always prints where it really stopped:** the time of the last mark before it, the distance to the next one, the
+  log and the byte, and how many changes it carried out.
+- **The old data directory is only read.** The restore takes the lock that the server takes, so it refuses while the
+  server runs there, and while it reads, that server can't start.
+
+### A history of its own
+
+A restored database goes on with a history of its own, and its logs must never be taken for those of the old one.
+Positions of replication fit this: every archived log begins with the ID of its stream, the term, and its position.
+
+- **The archive needs positions.** With `log_archive_max_bytes`, a server without replication gets a stream ID as a
+  primary does (in `REPLICATION`, with the role `off`), and writes positions into its logs. Nothing else of replication
+  starts. If replication starts later, the stream goes on.
+- **Data from before isn't in the logs.** A server that turns the archive on with data counts that data as the first
+  change, which no log has, as a new primary with data does: its first position is 1, not 0. So the logs never seem to
+  reach back to the beginning. Only a backup made after that fits the archive, and a restore from an older one says
+  so. A new replica of such a server gets a copy, and never follows from a position whose earlier data it lacks.
+- **Turning the archive off ends its stream.** Logs written without it have no positions, so the file `REPLICATION`
+  with the role `off` is deleted, and the archive begins with a new stream, at position 1, when it is turned on again.
+  The archived logs stay, since a setting can be lost by accident. They carry the ID of their stream, so they are never
+  taken for a later one, and `restore --logs` can still use them with a backup of their time. They go when space runs
+  short, or when a new archive reaches its limit. The start and `/status` (`kept_log_file_bytes`) say how much they
+  take.
+- **A backup notes where its logs begin:** an unlisted file `POSITION`, like `NEEDS`, with the stream, the term and the
+  position of its first log, and a checksum of its own. Earlier builds ignore it. A damaged one counts as missing: the
+  backup alone can still be restored, and with `--logs` it is refused. A restore with `--logs` also refuses logs of
+  another stream, and a gap in the positions.
+- **A restored database gets a new stream ID.** The restore copies neither `REPLICATION` nor `POSITION`, and its own logs
+  have the changes that it carried out, without positions of the old stream. With the archive on, its first start makes
+  a new stream, and counts the data from before as change 1, as for any database with data. So only backups made after
+  the restore fit its archive. The old data directory and its archive stay as they are. Its replicas need a copy, as
+  after any restore.
+- **A replica can keep an archive of its own.** Its logs have the positions of its primary's stream, so its archive
+  fits the primary's backups, and serves when the primary's disk is gone.
+
+### When the moment can't be reached
+
+The restore refuses and writes nothing. Every refusal names the nearest moment that can be reached:
+
+| Case | The message says |
+| --- | --- |
+| The moment is before the backup | The backup is from X. Choose an older one |
+| The moment is in the future | It is now X |
+| The moment is after the last mark, and the live log is missing or its end damaged | The logs reach until Y, and writes after it may be missing |
+| The backup is older than the archive, or has no intact `POSITION` | The archive begins at X. Choose a backup made after it |
+| A log is missing in between, or of another stream | Which one, and the last moment before it |
+| A log is damaged | Where, and the last moment before the damage |
+
+There is no option to go past a gap.
+
+### Tests
+
+- Kill tests at each step of moving a log into the archive, of deleting the oldest, and of a restore.
+- A random test with a model: random writes, deletions, limits, and steps of the clock, also back and forward; every
+  second that the archive reaches is restored and compared with the model at that mark.
+- A restore of a restored database never takes the logs of the first history.
+- A new replica of a server whose archive began over data, or was off for a while, gets a copy and every point (built).
 
 ## Failure modes
 
@@ -713,7 +819,7 @@ The owner decided these on 14 December 2026:
 5. **A restore brings back what was deleted after the backup,** with a clear warning. The guide explains it for
    people who must delete data by law.
 6. **Restoring to a chosen moment (part 3) is built after part 1 is in use.** It is the largest part, and
-   replication has to solve some of it.
+   replication has to solve some of it. On 24 December 2026, this was lifted, with the design in part 3.
 7. **The rest of a backup that was damaged later can be restored,** with an option that has to be given on purpose.
    Without it, the backup is refused. It isn't part of the first version.
 

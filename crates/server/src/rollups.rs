@@ -1,9 +1,6 @@
 //! The command `ROLLUP`, which shows, adds, and removes rollups.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nova_engine::{Engine, EngineError, Rollup, RollupFunctions, RollupOutput, RollupStatus};
 use nova_metrics::{Exposition, Labels};
@@ -13,9 +10,8 @@ use nova_protocol::{
 };
 use nova_query::Function;
 use nova_types::{Retention, SeriesKey};
-use tokio::task;
 
-use crate::{SharedEngine, commands::Refusal};
+use crate::{Services, changes::Kind, commands::Refusal, users::View};
 
 /// Each function that a rollup can keep, with what stands for it in the engine.
 const FUNCTIONS: [(Function, RollupFunctions); 4] = [
@@ -26,33 +22,50 @@ const FUNCTIONS: [(Function, RollupFunctions); 4] = [
 ];
 
 /// Carries out a `ROLLUP` command.
-pub async fn execute(command: RollupCommand, engine: &SharedEngine) -> Result<Reply, Refusal> {
+pub async fn execute(
+    command: RollupCommand,
+    services: &Services,
+    view: Option<&View>,
+) -> Result<Reply, Refusal> {
     if command == RollupCommand::List {
-        let rollups = engine.rollups();
-        let listed: Vec<_> = rollups.into_iter().map(listed).collect();
+        let rollups = services.engine.rollups().into_iter();
+        // A user that may only use some metrics sees the rollups of those, whose names it may use too.
+        let rollups = rollups.filter(|status| {
+            let rollup = &status.rollup;
+            view.is_none_or(|view| {
+                view.allows(&rollup.name) && view.allows(rollup.selector.metric.as_str())
+            })
+        });
+        let listed = rollups.map(listed).map(|mut listed| {
+            // The files have the points of all series.
+            if view.is_some() {
+                listed.waiting_segments = None;
+            }
+            listed
+        });
+        let listed: Vec<_> = listed.collect();
         return Ok(Reply::Bulk(write_rollup_list(&listed)));
     }
-    let engine = Arc::clone(engine);
     let change = match command {
         RollupCommand::List => return Ok(Reply::ok()),
         RollupCommand::Set { definition, name } => Ok(rollup(definition, name)?),
         RollupCommand::Remove { name } => Err(name),
     };
     // Rules are stored before they apply, which blocks on the disk.
-    task::spawn_blocking(move || match change {
+    let work = |engine: &Engine, change: Result<Rollup, String>| match change {
         Ok(rollup) => engine.set_rollup(rollup),
         Err(name) => engine.remove_rollup(&name),
-    })
-    .await
-    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
+    };
+    let database = (&services.engine, &*services.monitor);
+    let changed = services.changes.run(Kind::Rule, change, database, work);
+    changed.await??;
     Ok(Reply::ok())
 }
 
 /// Carries out `TS.CREATERULE` and `TS.DELETERULE`, and answers as Redis does.
-pub async fn execute_rule(command: RuleCommand, engine: &SharedEngine) -> Result<Reply, Refusal> {
-    let engine = Arc::clone(engine);
+pub async fn execute_rule(command: RuleCommand, services: &Services) -> Result<Reply, Refusal> {
     // Rules are stored before they apply, which blocks on the disk.
-    let result = task::spawn_blocking(move || match command {
+    let work = |engine: &Engine, command| match command {
         RuleCommand::Create(rule) => {
             let function = match rule.function {
                 Function::Avg => RollupFunctions::AVG,
@@ -67,10 +80,10 @@ pub async fn execute_rule(command: RuleCommand, engine: &SharedEngine) -> Result
             source,
             destination,
         } => engine.delete_rule(&source, &destination),
-    })
-    .await
-    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
-    match result {
+    };
+    let database = (&services.engine, &*services.monitor);
+    let result = services.changes.run(Kind::Rule, command, database, work);
+    match result.await? {
         Ok(()) => Ok(Reply::ok()),
         Err(EngineError::InvalidRollup(reason)) => {
             Err(Refusal::new("ERR", format!("TSDB: {reason}")))
@@ -209,7 +222,7 @@ fn listed(status: RollupStatus) -> ListedRollup {
         },
         complete,
         frozen,
-        waiting_segments: waiting_segments as u64,
+        waiting_segments: Some(waiting_segments as u64),
     }
 }
 

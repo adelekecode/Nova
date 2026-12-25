@@ -335,6 +335,27 @@ async fn idle_clients_are_counted() {
     assert_number(refused, 0.0);
 }
 
+/// They are shown as they are now, but the tests run where memory may be short.
+#[tokio::test]
+async fn limits_are_shown_next_to_what_they_limit() {
+    let mut limits = ServerLimits {
+        max_concurrent_queries: Some(1),
+        ..ServerLimits::default()
+    };
+    limits.query.max_memory_bytes = 8 << 20;
+    let server = Server::start(limits).await;
+    let of = async |name| metric(server.status, name).await;
+    assert_number(of("nova_max_concurrent_queries").await, 1.0);
+    let memory = of("nova_max_query_memory_bytes").await;
+    assert!((2_097_152.0..=8_388_608.0).contains(&memory), "{memory}");
+    assert_number(of("nova_max_series").await, 1_000_000.0);
+    let (_, metrics) = get(server.status, "/metrics").await;
+    // This server synchronizes before it answers, and has no replicas.
+    for name in ["nova_max_unsynced_seconds", "nova_max_replica_lag_seconds"] {
+        assert!(!metrics.contains(name), "{name}: {metrics}");
+    }
+}
+
 /// Only one client is there, so its answer goes on without room.
 #[tokio::test]
 async fn answers_without_room_are_counted() {
@@ -487,6 +508,7 @@ async fn fast_durability_is_visible_everywhere() {
 
     assert_eq!(client.send("WRITE cpu 1 1").await, "OK");
     assert!(metric(status, "nova_unsynced_seconds").await > 0.0);
+    assert_number(metric(status, "nova_max_unsynced_seconds").await, 600.0);
     let syncs = "nova_log_sync_duration_seconds_count";
     assert_number(metric(status, syncs).await, 0.0);
     assert_number(metric(status, "nova_log_sync_failures_total").await, 0.0);
@@ -779,7 +801,9 @@ async fn only_users_with_the_right_to_read_see_more_than_the_health() {
     let password = Password::new(PASSWORD.to_owned()).unwrap();
     let entries = [("reader", Right::Read), ("writer", Right::Write)];
     let entries = entries.map(|(name, right)| describe_user(name, &[right], &password).unwrap());
-    fs::write(&file, entries.concat()).unwrap();
+    // What these pages show is about all series and all clients, so a user that may only use some metrics can't see it.
+    let team = describe_user("team", &[Right::Read], &password).unwrap();
+    fs::write(&file, entries.concat() + &team + "metrics = [\"team_*\"]\n").unwrap();
     let users = Users::new(None).with_file(&file).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -798,6 +822,7 @@ async fn only_users_with_the_right_to_read_see_more_than_the_health() {
     // `reader:correct-horse-battery`, and so on.
     let reader = "cmVhZGVyOmNvcnJlY3QtaG9yc2UtYmF0dGVyeQ==";
     let writer = "d3JpdGVyOmNvcnJlY3QtaG9yc2UtYmF0dGVyeQ==";
+    let team = "dGVhbTpjb3JyZWN0LWhvcnNlLWJhdHRlcnk=";
     let wrong = "cmVhZGVyOndyb25n";
     for path in ["/metrics", "/status", "/status?x"] {
         for (header, expected) in [
@@ -811,6 +836,7 @@ async fn only_users_with_the_right_to_read_see_more_than_the_health() {
                 format!("Authorization: Basic {writer}\r\n"),
                 "HTTP/1.1 403 ",
             ),
+            (format!("Authorization: Basic {team}\r\n"), "HTTP/1.1 403 "),
             (
                 format!("Authorization: Basic {reader}\r\n"),
                 "HTTP/1.1 200 ",

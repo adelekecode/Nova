@@ -187,6 +187,17 @@ version says: it works if the old version reads every format that the new one wr
 `NEEDS` when it opened the database, and the old one refuses, saying that the database needs a later version, or that a
 file is from a newer version. Then [restore the backup](#before-10-restore-the-backup).
 
+**With the archive of logs on** (`log_archive_max_bytes`), a version without it refuses to start, because the setting
+is unknown to it: `"log_archive_max_bytes" … is not a setting`. Remove the setting, and with replication off, also
+delete the file `REPLICATION` in the data directory: its role is `off`, and it only holds the archive's history. The
+older version then starts with everything there. What going back ends:
+
+- **Restores to a moment** with a backup from before reach only up to when the older version started, since its logs
+  have no positions. A restore refuses logs after that, and names the last moment that it can reach.
+- **The logs in `kept-logs/` stay,** and the older version neither uses nor deletes them. Keep them for restores of
+  those backups, or delete the folder for the room.
+- **After the next upgrade,** the archive starts a new history, and only backups made from then on fit it.
+
 **Repair a database with the newest version that has opened it.** An earlier version can't read what a later one
 wrote, and `repair --apply` itself writes the newest format. After it, the way back to an earlier version is the backup.
 

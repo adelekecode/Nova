@@ -23,12 +23,14 @@ use crate::{
     backups,
     commands::one_line,
     connection::Unsent,
+    incoming::Incoming,
     logins::{Account, Logins},
     pressure::Pressure,
     problems::Problem,
     replication::{Hub, Report},
     rollups,
     slots::Slots,
+    waiting::WaitingReads,
 };
 
 /// Observes a server from before it opens its database until it has stopped.
@@ -55,6 +57,11 @@ pub struct Monitor {
     pub(crate) audit: Arc<Audit>,
     /// How short memory is.
     pub(crate) pressure: Pressure,
+    /// The memory of reads that wait for their turn.
+    pub(crate) waiting_reads: WaitingReads,
+    /// The turns of queries, so that tests can take them.
+    #[cfg(test)]
+    pub(crate) turns: OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Set once the task that stores writes has ended, also when a panic ended it.
@@ -76,8 +83,13 @@ impl WriterEnd {
 pub(crate) struct ClientLimits {
     /// The memory for answers that wait for clients.
     pub answers: Arc<Unsent>,
+    /// The memory for requests that have only partly arrived.
+    pub incoming: Arc<Incoming>,
     /// The places for connections.
     pub slots: Arc<Slots>,
+    /// The memory for requests over HTTP, if there is an address for them.
+    #[cfg(feature = "http")]
+    pub requests: Option<crate::http::RequestMemory>,
 }
 
 /// Which addresses there are, and whether connections to them are encrypted.
@@ -107,6 +119,32 @@ struct Serving {
     logins: Option<Arc<Logins>>,
     /// Weak, so that monitoring never keeps it either.
     replication: Option<Weak<Hub>>,
+}
+
+/// Writes how many users there are, what those with limits hold, and which names each one can learn exist, although
+/// it may not read them.
+fn describe_users(
+    logins: &Logins,
+    engine: &nova_engine::Engine,
+    line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+) {
+    line("users", &logins.users());
+    // Only those with a limit, so that a file with many users doesn't make this long.
+    for account in logins
+        .accounts()
+        .iter()
+        .filter(|account| account.is_limited())
+    {
+        line(
+            &format!("user_{}", account.name()),
+            &describe_account(account),
+        );
+    }
+    for account in logins.accounts() {
+        if let Some(hidden) = account.view(engine).as_deref().and_then(describe_hidden) {
+            line(&format!("user_{}_hidden", account.name()), &hidden);
+        }
+    }
 }
 
 /// Describes for people how clients reach the server.
@@ -156,6 +194,9 @@ impl Default for Monitor {
             metrics: ServerMetrics::default(),
             audit: Arc::default(),
             pressure: Pressure::default(),
+            waiting_reads: WaitingReads::default(),
+            #[cfg(test)]
+            turns: OnceLock::new(),
         }
     }
 }
@@ -211,7 +252,7 @@ impl Monitor {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn clients(&self) -> Option<ClientLimits> {
+    pub(crate) fn clients(&self) -> Option<ClientLimits> {
         self.lock_clients().clone()
     }
 
@@ -337,23 +378,12 @@ impl Monitor {
                 &metrics.connections_before_login.get(),
             );
             if let Some(clients) = self.clients() {
-                clients.describe(&mut line);
+                clients.describe(&self.pressure, &mut line);
             }
             let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
             if let Some(logins) = &serving.logins {
-                line("users", &logins.users());
-                // Only those with a limit, so that a file with many users doesn't make this long.
-                for account in logins
-                    .accounts()
-                    .iter()
-                    .filter(|account| account.is_limited())
-                {
-                    line(
-                        &format!("user_{}", account.name()),
-                        &describe_account(account),
-                    );
-                }
+                describe_users(logins, &engine, &mut line);
             }
             if let Some(addresses) = self.addresses.get() {
                 describe_addresses(addresses, &mut line);
@@ -369,7 +399,11 @@ impl Monitor {
             let queries = metrics.queries_running.get();
             line(
                 "queries_running",
-                &format_args!("{queries} of {}", limits.concurrent_queries().number),
+                &format_args!(
+                    "{queries} of {}",
+                    self.pressure
+                        .concurrent_queries(limits.concurrent_queries().number)
+                ),
             );
             line("memory_level", &memory_level(self.pressure.level()));
             let engine_limits = engine.limits();
@@ -441,6 +475,9 @@ impl Monitor {
         }
         if let Some(disk) = &status.disk {
             line("log_file_bytes", &disk.log_bytes);
+            if disk.kept_log_bytes > 0 {
+                line("kept_log_file_bytes", &disk.kept_log_bytes);
+            }
             line(
                 "disk_free_bytes",
                 &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
@@ -625,8 +662,14 @@ impl Monitor {
             );
         }
         self.metrics.write(&mut text);
+        if let Some(serving) = self.serving() {
+            write_query_limits(serving.limits, &self.pressure, &mut text);
+            let limit = WaitingReads::share(serving.limits.max_waiting_bytes);
+            self.waiting_reads
+                .write_metrics(self.pressure.shared_bytes(limit), &mut text);
+        }
         if let Some(clients) = self.clients() {
-            clients.write(&mut text);
+            clients.write(&self.pressure, &mut text);
         }
         if let Some(logins) = self.serving().and_then(|serving| serving.logins.clone()) {
             write_user_metrics(&logins.accounts(), &mut text);
@@ -938,8 +981,6 @@ pub struct ServerMetrics {
     pub connections_before_login: Gauge,
     /// Those that use HTTP. They are connections too.
     pub http_connections: Gauge,
-    /// Memory that is reserved for the bodies of their requests.
-    pub http_body_bytes: Arc<Gauge>,
     #[cfg(feature = "http")]
     pub prometheus: crate::http::PrometheusMetrics,
     pub connections_accepted: Counter,
@@ -1019,11 +1060,6 @@ impl ServerMetrics {
             "Open client connections that use HTTP.",
             self.http_connections.get(),
         );
-        text.gauge(
-            "nova_http_body_bytes",
-            "Memory that is reserved for the bodies of HTTP requests, and for their points.",
-            self.http_body_bytes.get(),
-        );
         #[cfg(feature = "http")]
         self.prometheus.write(text);
         text.counter(
@@ -1100,8 +1136,8 @@ impl ServerMetrics {
 
 impl ClientLimits {
     /// Says how close clients are to the limits, and how often these took effect.
-    fn describe(&self, line: &mut impl FnMut(&str, &dyn std::fmt::Display)) {
-        let Self { answers, slots } = self;
+    fn describe(&self, pressure: &Pressure, line: &mut impl FnMut(&str, &dyn std::fmt::Display)) {
+        let Self { answers, slots, .. } = self;
         line(
             "connections_over_limit",
             &format_args!(
@@ -1121,10 +1157,15 @@ impl ClientLimits {
                 answers.refused()
             ),
         );
+        line("request_buffers", &self.incoming.describe(pressure));
+        #[cfg(feature = "http")]
+        if let Some(requests) = &self.requests {
+            line("http_bodies", &requests.describe(pressure));
+        }
     }
 
-    fn write(&self, text: &mut Exposition) {
-        let Self { answers, slots } = self;
+    fn write(&self, pressure: &Pressure, text: &mut Exposition) {
+        let Self { answers, slots, .. } = self;
         text.gauge(
             "nova_max_connections",
             "How many client connections can be open at once: max_connections, or fewer if the system allows fewer open \
@@ -1166,6 +1207,11 @@ impl ClientLimits {
              closed.",
             answers.refused(),
         );
+        self.incoming.write(text, pressure);
+        #[cfg(feature = "http")]
+        if let Some(requests) = &self.requests {
+            requests.write(text, pressure);
+        }
     }
 }
 
@@ -1182,6 +1228,18 @@ fn describe_account(account: &Account) -> String {
         account.waiting().without_room(),
         account.waiting().refused(),
     )
+}
+
+/// Says which names fit the metrics of a user but are calculated from others, at most ten of them, or nothing if there
+/// are none.
+fn describe_hidden(view: &crate::users::View) -> Option<String> {
+    let (count, text) = crate::logins::some_names(view.hidden().iter());
+    if count == 0 {
+        return None;
+    }
+    Some(format!(
+        "{text}: fit its metrics, but are calculated from others, so it is refused them and can learn only that they exist"
+    ))
 }
 
 /// Writes what the users with limits hold. Users without any are left out, so that many of them don't make it long.
@@ -1423,15 +1481,38 @@ fn write_give_up_status(status: &EngineStatus, text: &mut Exposition) {
     );
 }
 
-fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition) {
-    let status = engine.status();
+/// Writes how many queries may run, and what each may use, as it is now.
+fn write_query_limits(limits: ServerLimits, pressure: &Pressure, text: &mut Exposition) {
+    text.gauge(
+        "nova_max_concurrent_queries",
+        "How many queries may run at once. Fewer while memory is short on the machine.",
+        pressure.concurrent_queries(limits.concurrent_queries().number),
+    );
+    text.gauge(
+        "nova_max_query_memory_bytes",
+        "How much memory one query may use. Less while memory is short on the machine.",
+        pressure.query_limits(limits.query).max_memory_bytes,
+    );
+}
+
+fn write_series_status(engine: &Engine, status: &EngineStatus, text: &mut Exposition) {
     text.gauge("nova_metric_names", "Distinct metrics.", status.metrics);
     text.gauge("nova_series", "Stored series.", status.series);
+    text.gauge(
+        "nova_max_series",
+        "How many series there may be. max_memory_bytes can allow fewer.",
+        engine.limits().series.series,
+    );
     text.gauge(
         "nova_series_nearly_full",
         "Whether there are nearly as many series as max_series or max_memory_bytes allow.",
         u8::from(status.series_warning.is_some()),
     );
+}
+
+fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition) {
+    let status = engine.status();
+    write_series_status(engine, &status, text);
     text.gauge(
         "nova_points",
         "Stored points. Replaced, expired, and deleted ones count until they are removed.",
@@ -1513,6 +1594,13 @@ fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition)
         "Age of the oldest acknowledged write that losing power would undo.",
         status.unsynced_for.as_secs_f64(),
     );
+    if engine.durability() == Durability::Fast {
+        text.gauge(
+            "nova_max_unsynced_seconds",
+            "How old an acknowledged write may become before it is synchronized.",
+            engine.max_unsynced().as_secs_f64(),
+        );
+    }
     if let Some(disk) = &status.disk {
         write_disk_status(disk, text);
     }

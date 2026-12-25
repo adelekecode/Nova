@@ -8,7 +8,7 @@ use std::{
 };
 
 use nova_query::Cancellation;
-use nova_storage::{Segment, WalError};
+use nova_storage::{RollupProgress, Segment, WalError};
 use nova_types::{Selector, SeriesKey};
 use tracing::{debug, warn};
 
@@ -159,6 +159,7 @@ impl Roller {
     /// Makes sure that the store knows every rollup, shows the values that are there already, and starts to calculate.
     pub fn start(shared: Arc<Shared>) -> Result<JoinHandle<()>, EngineError> {
         shared.add_rollups_to_store()?;
+        shared.update_rollup_places();
         shared.show_stored_values();
         let roller = Self {
             shared,
@@ -246,6 +247,7 @@ impl Roller {
         }
         shared.finish_removing_rollups()?;
         shared.add_rollups_to_store()?;
+        shared.update_rollup_places();
         if shared.is_following() {
             // The values come from the primary, as writes, and only once it has calculated them.
             shared.show_followed_values();
@@ -424,6 +426,7 @@ impl Work {
             return Ok(());
         };
         self.complete = self.complete.max(complete);
+        rule.times.set_followed(false);
         if let Some(newest) = shared.newest() {
             rule.show_complete(self.complete, newest);
         }
@@ -450,6 +453,7 @@ impl Shared {
     /// rollup is only once all points that it lacks are on disk, which can take until the next segment is written.
     /// Until then, values whose points have expired would be missing, since they can't be calculated.
     fn show_stored_values(&self) {
+        self.show_frozen_values(self.lock_files().store.rollups());
         if self.is_following() {
             self.show_followed_values();
             return;
@@ -463,6 +467,25 @@ impl Shared {
             if complete > i64::MIN {
                 rule.show_complete(complete, newest);
             }
+        }
+    }
+
+    /// Shows the values that can't change anymore because points of their periods are gone. The last of these periods
+    /// can still be hidden if nothing was written until its points had expired: the first new point lets them go, and
+    /// the next round may only come minutes later.
+    pub fn show_frozen_values(&self, rollups: &[RollupProgress]) {
+        let newest = self.newest().unwrap_or(i64::MIN);
+        let rules = self.rules.get();
+        for progress in rollups {
+            let (Some(rule), Some(last)) = (
+                rules.rollups().get(progress.number),
+                progress.frozen.checked_sub(1),
+            ) else {
+                continue;
+            };
+            // A replica removes points without its rollups, also of a period that hasn't ended.
+            let ended = rule.period(progress.complete.max(newest)).saturating_sub(1);
+            rule.times.show_until(rule.period_end(last).min(ended));
         }
     }
 
@@ -577,6 +600,8 @@ impl Shared {
         if !segments.is_empty() {
             let files = &mut *files;
             self.with_reserve(|| Ok(files.store.finish_rollup_round(number, &segments)?))?;
+            let places = Self::rollup_places(files, self.read_memory().disk_segments());
+            self.write_memory().set_rollups(places);
             self.reach(Stage::RollupRecorded)?;
         }
         Ok(!is_held)

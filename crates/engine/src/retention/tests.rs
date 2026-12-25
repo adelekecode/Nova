@@ -276,11 +276,13 @@ pub fn read(engine: &Engine, series: &str) -> Vec<i64> {
     points.iter().map(|point| point.timestamp).collect()
 }
 
+/// Waits until something has happened. The limit only stops a test that hangs: on a busy machine, the background thread
+/// can need far more than 20 seconds for work that takes a second on an idle one.
 pub fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_done() {
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < Duration::from_secs(120),
             "waited for: {what}"
         );
         thread::sleep(Duration::from_millis(1));

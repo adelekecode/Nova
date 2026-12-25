@@ -171,8 +171,9 @@ stretch without a restart, and fails if the slope per hour is clearly above zero
 one open file, 4 MiB on disk, eight files, and 50 series per hour, each with an option such as `--limit-resident-mib`.
 They come from the first runs on GitHub. The
 table at the end gives each slope with its uncertainty and the smallest leak that the run could have seen. On Linux it
-also shows, without judging them, the slopes of the bytes that jemalloc counts in use and of those it holds: the first
-growing is a leak, and only the second growing is the allocator keeping freed pages. A run too
+also judges the bytes that jemalloc counts in use, at 1 MiB per hour, and those it holds, at 2 MiB, from a run of five
+hours without restarts: the first growing is a leak, and only the second growing is the allocator keeping freed pages.
+Builds without jemalloc don't have them, which doesn't stop a pass. A run too
 short to judge exits with 2. It also fails if a write or a chore was refused, no write was confirmed for 30 seconds,
 merges waited during the whole last half, or Nova reported a fault or an unusable segment. The samples stay in the file
 also when it fails or is interrupted.
@@ -200,8 +201,11 @@ its copies no extra disk space where the file system can share it, as with APFS 
 ## Prometheus
 
 `prometheus.py` starts a real Prometheus that sends its data to Nova. Nova is killed, stopped, and seems to have a full
-disk meanwhile. In the end, both must have the same samples, except for the series that Nova can't store. It takes about
-two minutes, and runs [every night](../.github/workflows/prometheus.yml).
+disk meanwhile. In the end, both must have the same samples, except for the series that Nova can't store. Then
+Prometheus sends as a user that may only use some metrics: Nova must have all samples of those, refuse the others as
+Prometheus counts them, and show that user no other metric or label in what the Prometheus data source of Grafana asks:
+metadata, names, labels, series, and queries. It takes about two and a half minutes, and runs
+[every night](../.github/workflows/prometheus.yml).
 
 ```bash
 cargo build -p nova-server

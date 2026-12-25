@@ -38,6 +38,7 @@ fn found(free_bytes: u64) -> DiskUse {
             size_bytes: 1000,
         },
         log_bytes: 7,
+        kept_log_bytes: 0,
     }
 }
 
@@ -128,7 +129,7 @@ fn changes_are_noticed_and_a_look_that_hangs_blocks_nothing() {
     let (sender, receiver) = mpsc::channel();
     let look = move || receiver.recv().map_err(io::Error::other);
     sender.send(found(500)).unwrap();
-    let watch = DiskWatch::start(limits(100, 10), look, || {})
+    let watch = DiskWatch::start(limits(100, 10), look, || {}, |_| 0)
         .unwrap()
         .unwrap();
     assert!(!watch.status().0.unwrap().warning.is_reached);
@@ -148,7 +149,7 @@ fn changes_are_noticed_and_a_look_that_hangs_blocks_nothing() {
 #[test]
 fn systems_without_a_way_to_look_have_no_limits() {
     let look = || Err(io::ErrorKind::Unsupported.into());
-    let watch = DiskWatch::start(DiskLimits::default(), look, || {}).unwrap();
+    let watch = DiskWatch::start(DiskLimits::default(), look, || {}, |_| 0).unwrap();
     assert!(watch.is_none());
 }
 
@@ -231,6 +232,7 @@ impl FakeDisk {
                     size_bytes: 20_000,
                 },
                 log_bytes: 0,
+                kept_log_bytes: 0,
             })
         })
     }
@@ -306,7 +308,7 @@ fn a_fast_writer_is_noticed_before_the_next_look() {
     let (sender, receiver) = mpsc::channel();
     let look = move || receiver.recv().map_err(io::Error::other);
     sender.send(found(500)).unwrap();
-    let watch = DiskWatch::start(limits(200, 100), look, || {}).unwrap();
+    let watch = DiskWatch::start(limits(200, 100), look, || {}, |_| 0).unwrap();
     let watch = watch.unwrap();
     assert!(watch.has_room_for(400, false) && !watch.has_room_for(401, false));
     // What makes the database smaller can use half of the rest.
@@ -386,6 +388,7 @@ fn how_much_is_kept_depends_on_the_disk() {
             free_bytes,
             size_bytes,
             log_bytes: 0,
+            kept_log_bytes: 0,
             warning: limit(warn),
             minimum: limit(min),
         };

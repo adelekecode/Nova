@@ -27,7 +27,7 @@ use crate::{
     deletions::{Deletions, Hidden},
     disk::DiskWatch,
     durability::{BackgroundWatch, Waiter},
-    gaps::{self, Left, Suspect},
+    gaps::{self, Suspect},
     logs,
     memory::{self, Sealed},
     merge_policy::{Divided, FINISHED_BYTES, next_merge, next_relief},
@@ -175,6 +175,9 @@ pub enum Stage {
     /// The files of a segment that is given up have second names, but the manifest still lists it.
     #[cfg(test)]
     GiveUpKept,
+    /// A read of a rollup knows which values it can use, and is about to keep the points for the others.
+    #[cfg(test)]
+    RollupRead,
 }
 
 /// What writers and the background thread tell each other.
@@ -820,26 +823,13 @@ impl Checkpointer {
         // Whoever makes a limit longer now waits for this, and no note ends after that whose points it keeps.
         let _unchanged = shared.rules.hold();
         let cutoffs = cutoffs.filter(|cutoffs| self.is_current(Some(cutoffs)));
-        let notes = shared.gaps.wide();
-        let (mut left, mut ended) = (Vec::with_capacity(notes.len()), Vec::new());
-        for note in &notes {
-            match gaps::left_of(note, cutoffs, deletions) {
-                Left::Some(note) => left.push(note),
-                Left::Expired => ended.push((note, "expired")),
-                Left::Deleted => ended.push((note, "deleted")),
+        let ended = match shared.end_notes(cutoffs, deletions) {
+            Ok(ended) => ended,
+            Err(error) => {
+                warn!(%error, "failed to store that points which couldn't be read aren't missed anymore");
+                return false;
             }
-        }
-        if left == notes {
-            return true;
-        }
-        let generation = shared.gaps.next_generation();
-        let stored = shared.gaps.notes_with(&left);
-        let stored =
-            shared.with_reserve(|| Ok(store_gaps(&shared.directory, generation, &stored)?));
-        if let Err(error) = stored {
-            warn!(%error, "failed to store that points which couldn't be read aren't missed anymore");
-            return false;
-        }
+        };
         for (note, reason) in &ended {
             info!(
                 series = note.series.as_ref().map(ToString::to_string),
@@ -850,8 +840,6 @@ impl Checkpointer {
                 "points that couldn't be read aren't missed anymore, so answers no longer mention them"
             );
         }
-        shared.gaps.set_wide(left.clone());
-        shared.write_memory().set_left_out(left);
         let mut series: Vec<_> = ended
             .iter()
             .filter_map(|(note, _)| note.series.as_ref())
@@ -895,6 +883,8 @@ impl Checkpointer {
             }
         }
         memory.set_unusable(&files.store);
+        let places = Shared::rollup_places(&files, memory.disk_segments());
+        memory.set_rollups(places);
         #[cfg(test)]
         {
             // Memory also has segments that aren't in the manifest yet, but the others are in the same order.
@@ -1535,9 +1525,13 @@ impl Checkpointer {
             }
             #[cfg(test)]
             let _ = shared.reach(Stage::FileReleased);
+            // The attempt to remove it has noted which values are final now.
+            shared.show_frozen_values(files.store.rollups());
             let mut memory = shared.write_memory();
             memory.replace_disk_segments(std::slice::from_ref(segment), None);
             memory.set_unusable(&files.store);
+            let places = Shared::rollup_places(&files, memory.disk_segments());
+            memory.set_rollups(places);
             drop(memory);
             drop(files);
             self.unusable_at
@@ -1568,35 +1562,41 @@ impl Checkpointer {
             && (self.is_failing() || !signals.take_request() || self.try_checkpoint())
     }
 
-    /// Moves points to disk that have been in memory for long.
+    /// Moves points to disk that have been in memory for long. Their age counts from when this thread first saw them,
+    /// also if a write held the log's lock then.
     fn seal_old_points(&mut self) {
+        let now = self.shared.now().steady;
+        let number = {
+            let memory = self.shared.read_memory();
+            if memory.active().is_empty() {
+                self.memory_since = None;
+                return;
+            }
+            memory.active().log()
+        };
+        let since = match self.memory_since {
+            Some((seen, since)) if seen == number => since,
+            _ => {
+                self.memory_since = Some((number, now));
+                return;
+            }
+        };
+        let age = now.saturating_sub(since);
+        let rules = self.shared.rules.get();
+        let is_old = age >= MAX_MEMORY_AGE && rules.can_expire();
+        let mut rollups = rules.rollups().active();
+        let is_wanted =
+            age >= MAX_ROLLUP_DELAY && rollups.any(|rule| self.shared.has_points_in_memory(rule));
+        if !is_old && !is_wanted {
+            return;
+        }
         // A write that holds the lock may be waiting for this thread. The next attempt is soon enough.
         let Some(mut log) = self.shared.try_lock_log() else {
             return;
         };
         // Carrying out a command can wait for this thread. The next write does it, or the thread that synchronizes.
-        if log.unfinished.is_some() {
-            return;
-        }
-        if self.shared.read_memory().active().is_empty() {
-            self.memory_since = None;
-            return;
-        }
-        let now = self.shared.now().steady;
-        match self.memory_since {
-            Some((number, since)) if number == log.number => {
-                let age = now.saturating_sub(since);
-                let rules = self.shared.rules.get();
-                let is_old = age >= MAX_MEMORY_AGE && rules.can_expire();
-                let mut rollups = rules.rollups().active();
-                if is_old
-                    || (age >= MAX_ROLLUP_DELAY
-                        && rollups.any(|rule| self.shared.has_points_in_memory(rule)))
-                {
-                    self.shared.replace_log(&mut log);
-                }
-            }
-            _ => self.memory_since = Some((log.number, now)),
+        if log.unfinished.is_none() && log.number == number {
+            self.shared.replace_log(&mut log);
         }
     }
 
@@ -1838,6 +1838,8 @@ impl Checkpointer {
         memory.replace_disk_segments(&merged.inputs, merged.segment.clone());
         // Some of them may have been segments that couldn't be read.
         memory.set_unusable(&files.store);
+        let places = Shared::rollup_places(&files, memory.disk_segments());
+        memory.set_rollups(places);
         let has_unusable = !files.store.unusable().is_empty();
         drop(memory);
         drop(files);
@@ -1955,6 +1957,8 @@ impl Checkpointer {
         files
             .notes
             .replace(&merged.inputs, merged.segment.as_deref());
+        // Before reads miss the points that are gone.
+        self.shared.show_frozen_values(files.store.rollups());
         Ok(true)
     }
 
@@ -2872,6 +2876,44 @@ pub mod tests {
         wait_until("the note to go", || stored() == (2, Vec::new()));
         assert_eq!(engine.status().gaps, 0);
         check(&engine, &model, "with the block back");
+    }
+
+    /// A read can find a block damaged in a segment that a merge replaces before the block is read again. Then nothing
+    /// is left to note.
+    #[test]
+    fn a_block_of_a_segment_that_was_merged_since_gets_no_note() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        let mut model = Model::new();
+        let mut operations = operations().into_iter().cycle();
+        let mut write_until = |is_done: &dyn Fn() -> bool| {
+            for operation in operations.by_ref().take(1000) {
+                apply(&engine, &mut model, &operation);
+                wait_until_idle(&engine);
+                if is_done() {
+                    return;
+                }
+            }
+            panic!("too few segments");
+        };
+        write_until(&|| engine.disk_segment_count() == 1);
+        // Opened apart from the engine, which would keep the file for as long as a view has its own.
+        let path = engine.shared.read_memory().disk()[0].path().to_owned();
+        let first = DiskSegment::open(&path).unwrap();
+        write_until(&|| {
+            let disk = engine.shared.read_memory().disk();
+            disk.iter().all(|segment| segment.path() != path)
+        });
+
+        let series = first.series().next().unwrap();
+        let block = series.blocks(i64::MIN, i64::MAX).next().unwrap();
+        let gaps = &engine.shared.gaps;
+        assert!(gaps.suspect(&block, nova_storage::GapFault::Damaged, 0));
+        engine.shared.signals.request();
+        wait_until("the block to be forgotten", || !gaps.has_any());
+        assert!(gaps.notes().is_empty());
+        assert!(!directory.path().join("GAPS").exists());
+        check(&engine, &model, "without a note");
     }
 
     /// Writes operations until there is one segment on disk, and returns it.

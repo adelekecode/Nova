@@ -107,7 +107,8 @@ export function readRollups(answer: string): Rollup[] {
     const [name, selector, width, functions, limit, complete, frozen, waiting] = words.slice(start, start + ROLLUP_WORDS) as [
       string, string, string, string, string, string, string, string,
     ];
-    const rollup: Rollup = { name, selector, width, functions: functions.split(","), limit, waitingSegments: count(waiting, answer) };
+    const rollup: Rollup = { name, selector, width, functions: functions.split(","), limit };
+    if (waiting !== "-") rollup.waitingSegments = count(waiting, answer);
     if (complete !== "-") rollup.complete = readTime(complete, answer);
     if (frozen !== "-") rollup.frozen = readTime(frozen, answer);
     result.push(rollup);

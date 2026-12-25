@@ -90,6 +90,12 @@ how many at most, or `-` if that isn't known. It lists at most 100 of them:
 SERIES 1 cpu.usage{region="accra"} 1 0 5 INCOMPLETE 1 cpu.usage{region="accra"} 60000 120000 -
 ```
 
+Nova learns that a block is damaged when something reads it. Until then, answers that come from the totals Nova keeps of
+each block, without reading it, as `COUNT`, `MIN`, `MAX`, and `SUM` over whole blocks do, still count its points. From
+then on, every answer says that they are missing, whichever command, function, or periods ask for them. Nova reads
+the block again after one and after ten seconds, and only then stores a note that survives a restart: a block found
+damaged just before a stop counts again after the start, until a read finds it once more.
+
 **A metric without labels there can stand for series that Nova doesn't know.** If a segment is damaged so badly that
 nothing says which series it had, any answer about a metric may lack some of them. Usually nothing says when its points
 were either, so every query of points says so, whatever its range, until the segment can be read again. After a backup
@@ -270,8 +276,11 @@ return, except for these:
 - Each stored sum was rounded once, so the last bits of a sum or an average can differ, by at most 3 × 2⁻⁵² times the
   sum of the absolute values. A sum that passes about 1.8 × 10³⁰⁸ can be infinite in one answer and finite in the other.
 - The periods that the rollup doesn't have yet are calculated from the points, so nothing is missing or late. That
-  includes points that have expired, but are still kept because the rollup doesn't have them yet. A late
-  point that corrects an earlier period appears with the next round, within a period and a few minutes.
+  includes points that have expired, but are still kept because the rollup doesn't have them yet. A point that
+  comes late, or that is older than the newest ones of other series, counts at once too. The values of each function,
+  such as `cpu:1m:max`, get it with the next round, within a period and a few minutes. If points of its period are
+  gone already, the value stays as it is. A replica has such values, and those of the periods before that of its newest
+  point, only once the primary has calculated and sent them. The same holds for the destination of `TS.CREATERULE`.
 - The values stay after their points have expired.
 - If a stored sum or count can't be read, an average leaves out the periods of both, and says what it lacks.
 
@@ -299,7 +308,9 @@ should have at least about 30 points, or a rollup saves little.
 
 `ROLLUP` answers with the number of rollups and, for each, its name, selector, width, functions, limit, the time
 before which every point is in it, the time before which its values can't change anymore, and how many segments
-still have points that may not be in it. A time that isn't set is `-`, and a limit of years is written in days:
+still have points that may not be in it. A time that isn't set is `-`, and a limit of years is written in days. The
+segments are `-` for a [user that may only use some metrics](OPERATIONS.md#users), since they
+have the points of all series:
 
 ```text
 ROLLUPS 1 cpu:1m cpu 1m MIN,MAX,SUM,COUNT 365d 1765800000000 - 0
@@ -360,6 +371,8 @@ doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
   point, but not the `LABELS` and `RETENTION` that come with it.
 - If the answer is `IO`, nothing is deleted. In rare cases, the deletion takes effect after all when the server starts
   the next time. Send it again if the points should be gone, or restart the server and look at them if they shouldn't.
+- Two deletions run at once, for all clients together, and the others wait for their turn, however long that takes. If
+  the server stops meanwhile, they get `IO` and nothing is deleted.
 - At most 10,000 deletions can wait to be carried out, 1,000 of them with `MATCHING`. Further ones are refused with
   `DELETION_LIMIT`. One deletion of a long range is faster than many of single points, because each waits for the disk.
 
@@ -758,7 +771,9 @@ if their bytes are, so `a.b` and `a_b` are two labels. Names of metrics have let
 Other limits: WAL frame payloads are capped at 32 KiB, requests are capped at 256 KiB, the server
 allows up to 10,000 active TCP connections, and clients are closed if they don't accept any of a pending
 response for 60 seconds. Idle clients stay connected, but those idle for more than 60 seconds are closed when
-all connections are in use and another client needs one.
+all connections are in use and another client needs one. While requests of more than 8 KiB wait for
+[memory](OPERATIONS.md#queries-at-once) that others hold, so is a client that began such a request and doesn't send the
+rest for 60 seconds.
 
 By default the server accepts 1,000,000 series, 100,000 of them for one metric, and 100,000 distinct
 values for one label name. All series together can also take at most three quarters of the memory below, where each
@@ -787,7 +802,9 @@ Reads have [limits of their own](OPERATIONS.md#configuration-file). `RANGE` has 
 `max_query_result_points` points, and is refused with `RESULT_LIMIT` otherwise, so read a long range in parts. The text
 of an answer counts toward `max_query_memory_bytes` together with the result. An answer that waits for its client counts
 toward the memory for such answers, and if those of other clients leave no room for it, it is refused with
-`MEMORY_LIMIT`. Try it again later then.
+`MEMORY_LIMIT`. Try it again later then. The same goes for a read that has to wait for others while those that wait
+already leave no room for what it asks for, and for the commands that set or remove [rules](#retention) and that delete
+points.
 
 `WRITE` is an upsert keyed on `(series, timestamp)`: writing an existing timestamp again replaces
 the previously visible value. Points may be written in any timestamp order — Nova does not require
@@ -852,13 +869,14 @@ identifier that a client can match on without parsing the human-readable message
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
 | `TOO_MANY_REPLICAS` | The primary has 8 replicas already |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
-| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read leave no room; try again later then |
+| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read, or queries and administrative commands that wait for others, leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
 | `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
 | `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
 | `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
+| `MEMORY_LIMIT` | The rest of a long request didn't arrive for as long as [`client_idle_timeout_ms`](OPERATIONS.md#configuration-file), while others needed its memory. It was not carried out, and the connection is closed |
 | `INVALID_TEXT` | The request isn't valid UTF-8 |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |
