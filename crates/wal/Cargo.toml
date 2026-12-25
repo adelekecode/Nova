@@ -19,6 +19,9 @@ getrandom.workspace = true
 nova-types.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
