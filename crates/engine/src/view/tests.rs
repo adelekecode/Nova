@@ -404,7 +404,12 @@ fn a_view_does_not_change_while_points_are_written_moved_and_merged() {
 
     let query = query("cpu{host}", (0, 100), Operation::Points);
     let before = run(&engine, &query);
-    let (limits, cancellation) = (Limits::default(), Cancellation::new());
+    // The query's time runs from here, through all the writes below, which take long on a busy machine.
+    let limits = Limits {
+        timeout: Duration::from_secs(3600),
+        ..Limits::default()
+    };
+    let cancellation = Cancellation::new();
     let mut execution = Execution::new(&limits, &SystemClock, &cancellation);
     let view = View::open(
         &query,
