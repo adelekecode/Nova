@@ -365,24 +365,48 @@ fn a_server_that_restarts_often_doesnt_count_faster() {
     );
 }
 
+/// A replica gives nothing up, and its count stays a day short of the limit, or at nothing for a limit of a day or
+/// less. A promotion then always leaves a day of tries, with a warning at the first, before the segment is given up.
 #[test]
-fn a_replica_counts_but_gives_nothing_up() {
-    let setup = setup();
-    let (directory, paths) = create(&setup, 2);
-    lose(&paths[0], Loss::File);
-    let engine = setup.open(directory.path());
-    engine.hold_give_up(true);
-    try_for(&engine, &setup.clock, LIMIT + 1);
-    let status = engine.status();
-    assert_eq!(tried(&engine), [(number(&paths[0]), LIMIT + 1)]);
-    let wait = &status.waiting_segments[0];
-    assert!(wait.is_held && wait.gives_up_at_ms.is_none() && wait.hours_left.is_none());
-    assert_eq!(status.given_up_segments, []);
-    assert_eq!(status.unusable_segments, 1);
-    // Once it no longer follows a primary, the next try gives it up.
-    engine.hold_give_up(false);
-    setup.clock.advance(HOUR_MS);
-    wait_for_given_up(&engine, 1);
+fn a_promoted_replica_warns_and_waits_a_day_before_giving_up() {
+    for (limit, held_at) in [(30, 6), (LIMIT, 0)] {
+        let setup = Setup {
+            give_up_hours: Some(limit),
+            ..setup()
+        };
+        let (directory, paths) = create(&setup, 2);
+        let lost = number(&paths[0]);
+        lose(&paths[0], Loss::File);
+        let engine = setup.open(directory.path());
+        engine.hold_give_up(true);
+        for _ in 0..limit + 10 {
+            setup.clock.advance(HOUR_MS);
+            let_it_look(&engine);
+        }
+        let status = engine.status();
+        assert_eq!(tried(&engine), [(lost, held_at)], "{limit}");
+        let wait = &status.waiting_segments[0];
+        assert!(wait.is_held && wait.gives_up_at_ms.is_none() && wait.hours_left.is_none());
+        assert_eq!(status.given_up_segments, []);
+        // Only the first try said that it is held.
+        let warnings = engine.shared.waits().warnings;
+        assert_eq!(warnings, 1);
+
+        engine.hold_give_up(false);
+        try_for(&engine, &setup.clock, 1);
+        assert_eq!(tried(&engine), [(lost, held_at + 1)]);
+        assert_eq!(engine.shared.waits().warnings, warnings + 1, "{limit}");
+        let status = engine.status();
+        assert_eq!(
+            status.waiting_segments[0].hours_left,
+            Some(limit - held_at - 1)
+        );
+        assert_eq!(status.given_up_segments, []);
+        try_for(&engine, &setup.clock, limit - held_at - 2);
+        assert_eq!(engine.status().given_up_segments, []);
+        setup.clock.advance(HOUR_MS);
+        wait_for_given_up(&engine, 1);
+    }
 }
 
 /// What the hosted console takes for a database that lacks something: any of these in `INFO` above 0.

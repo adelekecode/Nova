@@ -44,6 +44,8 @@ use crate::{EngineError, SEGMENTS_DIRECTORY_NAME, backup::left_out_notes, gaps};
 /// half an hour, at a restart, still doesn't count.
 const COUNTS_AFTER: Duration = Duration::from_secs(59 * 60);
 const HOUR_MS: i64 = 60 * 60 * 1000;
+/// The tries that a promotion always leaves before a segment is given up.
+const DAY_OF_TRIES: u32 = 24;
 /// Where people read what to do.
 const GUIDE: &str = "docs/guides/problems/segments-missing.md";
 
@@ -98,6 +100,12 @@ pub struct Waits {
     pub untold: Vec<GivenUpSegment>,
     /// How often the background thread looked at them.
     pub looks: u64,
+    /// Whether giving up was held at the last look, so that the end of a hold is noticed.
+    pub was_held: bool,
+    /// Whether the next try that counts warns, as after a hold ended.
+    pub must_warn: bool,
+    /// How many warnings said when a segment is given up, or that it is held.
+    pub warnings: u64,
 }
 
 impl Waits {
@@ -109,6 +117,9 @@ impl Waits {
             given_up: Vec::new(),
             untold: Vec::new(),
             looks: 0,
+            was_held: false,
+            must_warn: false,
+            warnings: 0,
         }
     }
 }
@@ -133,10 +144,7 @@ impl Checkpointer {
         let now = shared.now();
         let is_hour = may_count && now.steady.saturating_sub(self.counted_at) >= COUNTS_AFTER;
         let directory = shared.directory.join(SEGMENTS_DIRECTORY_NAME);
-        let (limit, is_held) = {
-            let waits = shared.waits();
-            (waits.limit, waits.is_held)
-        };
+        let (limit, is_held, must_warn) = hold_state(&shared);
         let files = shared.lock_files();
         let unusable: Vec<_> = files
             .store
@@ -157,31 +165,17 @@ impl Checkpointer {
                 None => counts(segment),
             })
             .collect();
-        let mut on_trial = Vec::new();
-        if is_hour {
-            for (segment, counts) in unusable.iter().zip(&found) {
-                if matches!(counts, Counts::No(_)) {
-                    continue;
-                }
-                let tried = self
-                    .waiting
-                    .segments
-                    .entry(segment.number)
-                    .or_insert(Tried {
-                        hours: 0,
-                        since_ms: now.wall,
-                    });
-                tried.hours = tried.hours.saturating_add(1);
-                if matches!(counts, Counts::IfStored) {
-                    on_trial.push(segment.number);
-                }
-            }
-        }
+        let (on_trial, first) = if is_hour {
+            self.count_hour(&unusable, &found, now.wall, limit.filter(|_| is_held))
+        } else {
+            (Vec::new(), Vec::new())
+        };
         if !on_trial.is_empty() && self.store_on_trial(&directory, &unusable, &on_trial, &mut found)
         {
             before.clone_from(&self.waiting);
         }
-        let (mut waits, mut due) = (Vec::with_capacity(unusable.len()), Vec::new());
+        let (mut waits, mut due, mut warnings) =
+            (Vec::with_capacity(unusable.len()), Vec::new(), 0);
         for (segment, counts) in unusable.iter().zip(found) {
             let not_counted = match counts {
                 Counts::No(reason) => Some(reason),
@@ -189,8 +183,13 @@ impl Checkpointer {
             };
             let tried = self.waiting.segments.get(&segment.number).copied();
             let hours = tried.map_or(0, |tried| tried.hours);
-            if is_hour && not_counted.is_none() && tried.is_some() {
-                warn_ahead(segment, hours, limit, is_held, now.wall);
+            let is_due_to_warn = if is_held {
+                first.contains(&segment.number)
+            } else {
+                must_warn || hours == 1 || (hours > 0 && hours.is_multiple_of(24))
+            };
+            if is_hour && not_counted.is_none() && tried.is_some() && is_due_to_warn {
+                warnings += u64::from(warn_ahead(segment, hours, limit, is_held, now.wall));
             }
             let hours_left = limit
                 .filter(|_| not_counted.is_none() && !is_held)
@@ -223,10 +222,50 @@ impl Checkpointer {
         let mut shared_waits = shared.waits();
         shared_waits.segments = waits;
         shared_waits.looks += 1;
+        shared_waits.warnings += warnings;
+        shared_waits.must_warn &= !is_hour;
         drop(shared_waits);
         for number in due {
             self.give_up(number);
         }
+    }
+
+    /// Counts a try for each segment whose tries count. While giving up is held, as on a replica, the count stays at
+    /// least a day of tries short of `held_limit`, so that a promotion always leaves a day with its warnings before the
+    /// segment is given up. Returns the segments whose tries count only if the count can be stored, and those whose
+    /// first try counted now.
+    fn count_hour(
+        &mut self,
+        unusable: &[&UnusableSegment],
+        found: &[Counts],
+        now_ms: i64,
+        held_limit: Option<u32>,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let (mut on_trial, mut first) = (Vec::new(), Vec::new());
+        for (segment, counts) in unusable.iter().zip(found) {
+            if matches!(counts, Counts::No(_)) {
+                continue;
+            }
+            if !self.waiting.segments.contains_key(&segment.number) {
+                first.push(segment.number);
+            }
+            let tried = self
+                .waiting
+                .segments
+                .entry(segment.number)
+                .or_insert(Tried {
+                    hours: 0,
+                    since_ms: now_ms,
+                });
+            tried.hours = tried.hours.saturating_add(1);
+            if let Some(limit) = held_limit {
+                tried.hours = tried.hours.min(limit.saturating_sub(DAY_OF_TRIES));
+            }
+            if matches!(counts, Counts::IfStored) {
+                on_trial.push(segment.number);
+            }
+        }
+        (on_trial, first)
     }
 
     /// Stores the count, and takes back the tries in `on_trial` unless it could be read back: an error of input and
@@ -250,7 +289,7 @@ impl Checkpointer {
                     .to_owned(),
             );
             if let Some(tried) = self.waiting.segments.get_mut(&segment.number) {
-                tried.hours -= 1;
+                tried.hours = tried.hours.saturating_sub(1);
                 if tried.hours == 0 {
                     self.waiting.segments.remove(&segment.number);
                 }
@@ -456,19 +495,19 @@ fn disk_problem(
     })
 }
 
-/// Says at the first try that counts, and then once a day, when a segment will be given up.
+/// Says when a segment will be given up, or that it is held. Returns whether it said anything.
 fn warn_ahead(
     segment: &UnusableSegment,
     hours: u32,
     limit: Option<u32>,
     is_held: bool,
     now_ms: i64,
-) {
+) -> bool {
     let Some(limit) = limit else {
-        return;
+        return false;
     };
-    if hours >= limit || (hours != 1 && !hours.is_multiple_of(24)) {
-        return;
+    if hours >= limit {
+        return false;
     }
     if is_held {
         warn!(
@@ -479,7 +518,7 @@ fn warn_ahead(
             "a segment can't be read because its file is missing or damaged. This server follows a primary, so it \
              isn't given up: a new copy from the primary brings its points back"
         );
-        return;
+        return true;
     }
     let left = limit - hours;
     let at =
@@ -496,6 +535,16 @@ fn warn_ahead(
          after so many more days of failed tries, at about the time above, and its points then count as lost. To keep \
          them, put the file back, or restore a backup"
     );
+    true
+}
+
+/// Returns the limit, whether giving up is held, and whether the next try that counts has to warn, as after a hold
+/// ended.
+fn hold_state(shared: &crate::Shared) -> (Option<u32>, bool, bool) {
+    let mut waits = shared.waits();
+    waits.must_warn |= waits.was_held && !waits.is_held;
+    waits.was_held = waits.is_held;
+    (waits.limit, waits.is_held, waits.must_warn)
 }
 
 #[cfg(test)]

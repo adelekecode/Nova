@@ -311,7 +311,9 @@ act.
   counts, the log again once a day with the days that are left, `/metrics` has the segments and the hours left the whole
   time, and the record of administrative commands gets an entry once it happens.
 - **A replica gives nothing up.** It writes its own segments from the changes it gets, so its primary may still have the
-  points, and a new copy from there brings them back. Its tries count, and `/status` says that it holds off. On a
+  points, and a new copy from there brings them back. Its tries count, but stay a day short of the limit, or at none
+  for a limit of a day or less, so that a promotion always leaves a day, with a warning at its first try, before the
+  segment is given up. `/status` says that it holds off. On a
   primary with replicas, the warnings say that a replica may still have the points, and that `REPLICA PROMOTE` on it
   keeps them. Nova doesn't hand over by itself for this.
 

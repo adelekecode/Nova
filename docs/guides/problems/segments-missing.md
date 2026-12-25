@@ -69,7 +69,10 @@ it again by itself, and the count ends. Restoring a backup to a new data directo
   have expired or were deleted, or you [accept the loss](../../OPERATIONS.md#accepting-a-loss). Merges, rollups,
   expiry, and backups no longer wait for the segment.
 - **A replica gives nothing up.** Its primary may still have the points, and a new copy from it brings them back: start
-  the replica with an empty data directory and `replica_of`. The tries still count, and the line says so.
+  the replica with an empty data directory and `replica_of`. The tries still count, but stay a day short of the
+  limit, or at none for a limit of a day or less, and the line says so. A replica that is promoted therefore warns at
+  its first try, and gives the segment up a day of tries later at the earliest, while the old primary may still have
+  the points.
 - **A primary with replicas** says that a replica may still have the points. `REPLICA PROMOTE` on that replica keeps
   them. Nova doesn't hand over by itself for this.
 
