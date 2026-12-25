@@ -844,7 +844,7 @@ fn redis_questions() -> Vec<Vec<String>> {
     let (start, end) = (START.to_string(), END.to_string());
     let (t0, hour) = (T0.to_string(), (T0 + 3_600_000).to_string());
     let (start, end, t0, hour) = (start.as_str(), end.as_str(), t0.as_str(), hour.as_str());
-    let questions: [&[&str]; 8] = [
+    let questions: [&[&str]; 10] = [
         &["TS.RANGE", HALL_TEMP, start, end],
         &["TS.RANGE", DOOR, start, end],
         &["TS.MRANGE", start, end, "WITHLABELS", "FILTER", "room=hall"],
@@ -852,7 +852,9 @@ fn redis_questions() -> Vec<Vec<String>> {
         &["TS.RANGE", CPU_A, t0, hour, "AGGREGATION", "avg", "60000"],
         &["TS.MRANGE", t0, hour, "WITHLABELS", "FILTER", "host=a"],
         &["TS.RANGE", WIND_AVG, start, end],
+        &["TS.RANGE", WIND_AVG, start, end, "LATEST"],
         &["TS.MGET", "WITHLABELS", "FILTER", "site=roof"],
+        &["TS.MGET", "LATEST", "WITHLABELS", "FILTER", "site=roof"],
     ];
     questions
         .iter()
