@@ -183,7 +183,11 @@ fn points_move_to_disk_for_a_rollup_although_the_log_was_busy_when_they_arrived(
     setup.clock.advance(10 * MINUTE);
     drop(log);
     roll(&engine);
-    assert_ne!(engine.disk_segment_count(), 0, "the points stayed in memory");
+    assert_ne!(
+        engine.disk_segment_count(),
+        0,
+        "the points stayed in memory"
+    );
     assert_eq!(minutes(&engine, "").len(), 1);
 }
 
