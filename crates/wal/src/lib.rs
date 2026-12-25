@@ -482,7 +482,10 @@ impl Wal {
         let file = OpenOptions::new().append(true).read(true).open(path)?;
         let format = FrameReader::new(&file).begin()?;
         let len = file.metadata()?.len();
-        Ok(Self::with(file, format, len))
+        let mut wal = Self::with(file, format, len);
+        // Its last mark can be from long before this start, so the first write gets one of its own.
+        wal.ends_with_mark = len > START_BYTES as u64;
+        Ok(wal)
     }
 
     fn with(file: File, format: Format, len: u64) -> Self {

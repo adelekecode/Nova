@@ -152,6 +152,39 @@ fn only_known_marks_of_the_right_length_are_read() {
     assert!(decode_plain(&payload, true).unwrap_err().is_damage());
 }
 
+/// A log that is opened again can have its last mark from long before. The first write after that gets a mark of its
+/// own, so that a restore to a moment in between can tell it from what came before.
+#[test]
+fn the_first_write_after_a_log_is_opened_again_has_a_mark_of_its_own() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("nova.wal");
+    let mut wal = Wal::create(&path).unwrap();
+    wal.append_frames([&frame(1)]).unwrap();
+    wal.mark().unwrap();
+    drop(wal);
+    let reopened = len(&path);
+
+    let mut wal = Wal::open(&path).unwrap();
+    wal.append_frames([&frame(2)]).unwrap();
+    wal.append_frames([&frame(3)]).unwrap();
+    let (marks, points) = read(&path);
+    assert_eq!(points, [1, 2, 3]);
+    let offsets: Vec<_> = marks.iter().map(|(offset, _)| *offset).collect();
+    assert!(offsets.contains(&reopened), "{offsets:?} {reopened}");
+    let first = marks
+        .iter()
+        .find(|(offset, _)| *offset == reopened)
+        .unwrap()
+        .1;
+    let before = marks
+        .iter()
+        .rev()
+        .find(|(offset, _)| *offset < reopened)
+        .unwrap()
+        .1;
+    assert!(first.time_ms >= before.time_ms);
+}
+
 #[test]
 fn each_sync_is_noted_once_and_never_ahead_of_itself() {
     // Also once a write follows a mark that came alone: it gets a mark of its own, from just before it, which says the

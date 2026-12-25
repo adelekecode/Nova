@@ -32,6 +32,8 @@ enum Change {
     RemoveRollup(usize),
     /// Moves the points to segments, so that some logs are kept ones.
     Flush,
+    /// Stops the server and starts it again, which goes on with the same log.
+    Restart,
 }
 
 fn change() -> impl Strategy<Value = Change> {
@@ -44,6 +46,7 @@ fn change() -> impl Strategy<Value = Change> {
         1 => (0..3_usize).prop_map(Change::SetRollup),
         1 => (0..3_usize).prop_map(Change::RemoveRollup),
         1 => Just(Change::Flush),
+        1 => Just(Change::Restart),
     ]
 }
 
@@ -136,6 +139,8 @@ fn apply(engine: &Engine, model: &mut Model, change: &Change, now: i64, value: &
                 model.rollups.remove(&name);
             }
         }
+        // The caller does it, since it needs the engine itself.
+        Change::Restart => {}
         Change::Flush => {
             engine.move_logs_to_segments().unwrap();
             // A new log has no mark in front of its first change, so a restore can't tell on which side of a moment
@@ -193,7 +198,7 @@ proptest! {
         chosen in any::<prop::sample::Index>(),
     ) {
         let (old, backups, places) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
-        let engine = Engine::open_with_options(old.path(), options()).unwrap();
+        let mut engine = Engine::open_with_options(old.path(), options()).unwrap();
         let now = system_time();
         let (mut model, mut value) = (Model::default(), 0.0);
         for change in &before {
@@ -207,6 +212,10 @@ proptest! {
         for change in &after {
             // Marks are in milliseconds.
             thread::sleep(Duration::from_millis(3));
+            if matches!(change, Change::Restart) {
+                drop(engine);
+                engine = Engine::open_with_options(old.path(), options()).unwrap();
+            }
             apply(&engine, &mut model, change, now, &mut value);
             moments.push((system_time(), model.clone()));
             thread::sleep(Duration::from_millis(3));
