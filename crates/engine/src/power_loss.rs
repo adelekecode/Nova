@@ -491,14 +491,21 @@ fn a_step_is_durable_once_its_log_and_the_one_before_are_whatever_the_order() {
     assert_eq!(inner.progress.durable, 1);
 }
 
-/// Returns where the last frame of a salted log ends that isn't a mark: before the marks that end it.
+/// Returns where the last frame of a salted log with these contents ends that isn't a mark: before the marks that end
+/// it. The file can have more by now, such as a mark that the log got since the contents were read.
 fn writes_end(path: &Path, bytes: &[u8]) -> usize {
     let report = inspect(path, LogEnd::Open, UnclearStart::Refuse).unwrap();
-    let mut end = usize::try_from(report.len).unwrap();
-    for &(offset, _) in report.marks.iter().rev() {
-        let offset = usize::try_from(offset).unwrap();
+    let mut end = bytes.len();
+    let marks = report
+        .marks
+        .iter()
+        .map(|&(offset, _)| usize::try_from(offset).unwrap());
+    for offset in marks.rev().skip_while(|&offset| offset >= bytes.len()) {
         // A salted frame begins with the length of its payload, after which a header of 12 bytes comes.
-        let payload = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let Some(payload) = bytes.get(offset..offset + 4) else {
+            break;
+        };
+        let payload = u32::from_le_bytes(payload.try_into().unwrap());
         if offset + 12 + usize::try_from(payload).unwrap() != end {
             break;
         }
