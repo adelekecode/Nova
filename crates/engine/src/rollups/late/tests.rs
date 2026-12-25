@@ -723,8 +723,7 @@ fn the_last_period_stays_on_a_replica_whose_points_expire() {
     let directories = (tempdir().unwrap(), tempdir().unwrap());
     let setup = with_short_retention();
     let primary = setup.open_replicated(directories.0.path());
-    let mut replica = setup.open_replicated(directories.1.path());
-    replica.set_following(true);
+    let mut replica = setup.open_following(directories.1.path());
     with_a_last_period(&setup, &primary);
     setup.clock.advance(HOUR);
     settle(&setup, &primary);
@@ -745,8 +744,7 @@ fn the_last_period_stays_on_a_replica_whose_points_expire() {
     expected.push(NEWER);
     let_points_go(&replica, &expected);
     drop(replica);
-    replica = setup.open_replicated(directories.1.path());
-    replica.set_following(true);
+    replica = setup.open_following(directories.1.path());
     check_last_period(&replica, &expected, "opened again");
 }
 
