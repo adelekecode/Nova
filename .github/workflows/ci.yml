@@ -50,13 +50,20 @@ jobs:
       # All failures at once, instead of those of the first crate that has one. The tests of lost power make every image
       # of the disk themselves and don't depend on what the disk does, but creating and deleting the files of each image
       # is most of their time. So they run on a disk in memory, and all others on the real disk, which is part of what
-      # they test.
+      # they test. The build is a step of its own, so that the tests of lost power also run after another test failed, but
+      # not after the build did.
+      - name: Build the tests
+        id: build
+        run: cargo test --workspace --all-features --no-run
       - run: cargo test --workspace --all-features --no-fail-fast -- --skip 'power_loss::'
+      # /dev/shm holds about half of the runner's memory.
       - name: Test lost power on a disk in memory
-        if: ${{ !cancelled() }}
-        run: TMPDIR=/dev/shm cargo test -p nova-engine --all-features --lib --bins --tests --no-fail-fast 'power_loss::'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          scripts/peak_use.sh /dev/shm env TMPDIR=/dev/shm \
+            cargo test -p nova-engine --all-features --lib --bins --tests --no-fail-fast 'power_loss::'
       - name: Check that the two steps ran every test once
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           list() { cargo test --all-features --lib --bins --tests "$@" | grep ': test$'; }
           diff <(list --workspace -- --list --format terse | sort) \
@@ -193,19 +200,26 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # The tests of lost power run on a disk in memory of 1 GiB, as on Linux.
+      # The tests of lost power run on a disk in memory, as on Linux: 2 GiB if the runner has 6 GiB or more, else 1 GiB.
       - name: Make a disk in memory
         run: |
-          device=$(hdiutil attach -nomount ram://2097152 | awk '{print $1}')
+          memory=$(sysctl -n hw.memsize)
+          gib=$((memory >= 6 << 30 ? 2 : 1))
+          echo "The runner has $((memory >> 20)) MiB of memory; the disk in memory gets $gib GiB."
+          device=$(hdiutil attach -nomount "ram://$((gib << 21))" | awk '{print $1}')
           diskutil erasevolume HFS+ NovaPower "$device"
+      # nextest builds the same programs. As on Linux, the build is a step of its own.
+      - name: Build the tests
+        id: build
+        run: cargo test --workspace --all-features --no-run
       - run: cargo nextest run --workspace --all-features --profile ci -E 'not (package(nova-engine) & test(/^power_loss::/))'
       - name: Test lost power on the disk in memory
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          TMPDIR=/Volumes/NovaPower/ cargo nextest run --workspace --all-features --profile ci \
-            -E 'package(nova-engine) & test(/^power_loss::/)'
+          scripts/peak_use.sh /Volumes/NovaPower env TMPDIR=/Volumes/NovaPower/ \
+            cargo nextest run --workspace --all-features --profile ci -E 'package(nova-engine) & test(/^power_loss::/)'
       - name: Check that the two steps ran every test once
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           power='package(nova-engine) & test(/^power_loss::/)'
           list() { cargo nextest list --workspace --all-features --message-format oneline "$@"; }
