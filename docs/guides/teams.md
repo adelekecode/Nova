@@ -67,8 +67,8 @@ $ nova-cli --user team_a --password-file team_a.password WRITE team_b_cpu 170000
 ERR NOPERM your user may not use the metric team_b_cpu
 ```
 
-The refusal names only the metric that was sent. It is the same whether that metric exists, so it tells `team_a`
-nothing about `team_b`. Reading is refused in the same way:
+The refusal names only the metric that was sent. It is the same whether or not that metric exists, so it tells
+`team_a` nothing about `team_b`. Reading is refused in the same way:
 
 ```text
 $ nova-cli --user team_a --password-file team_a.password RANGE team_b_cpu 0 now
@@ -162,6 +162,15 @@ max_waiting_bytes = "16 MiB"
 `max_connections` is how many connections may be logged in as the team at once. `max_waiting_bytes` is how much memory
 answers may take that the team's clients haven't read yet. Neither limits how many requests or points a team sends: a
 busy team is as fast as before. [Limits for a user](../OPERATIONS.md#users) has the details.
+
+## 8. Delete the passwords
+
+Once each team, and whoever uses `admin`, has its password, delete the files that hold them. The files from step 1
+have them in their comments too. The server needs only `nova-users.toml`, which has the hashes:
+
+```bash
+rm admin.password team_a.password team_b.password admin.toml team_a.toml team_b.toml
+```
 
 ## When something goes wrong
 

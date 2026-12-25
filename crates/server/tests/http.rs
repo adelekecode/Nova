@@ -1372,6 +1372,8 @@ async fn a_series_calculated_from_another_metric_is_read_in_no_way() {
         assert!(!answer.starts_with("ERR"), "{command}: {answer}");
         answers.push((command, answer, false));
     }
+    // The answers for Prometheus are only shown to hold neither the value nor the name where they don't name it: until
+    // the rollup has stored the value, which takes minutes, an admin gets empty answers from them as well.
     let mut client = server.connect().await;
     for path in [
         "/prometheus/api/v1/query?query=team_copy&time=3",
