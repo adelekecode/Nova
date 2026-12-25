@@ -774,8 +774,7 @@ impl Checkpointer {
                 shared.signals.request();
             }
             let is_exhausted = self.was_short;
-            let room_at = self.room.was_useless.then_some(self.expiry_at);
-            let room_at = room_at.max(self.merge_at);
+            let room_at = self.next_room_at();
             shared.signals.report(|state| {
                 state.exhausted = is_exhausted;
                 state.room.next = room_at;
@@ -1484,13 +1483,21 @@ impl Checkpointer {
             return;
         };
         let took = since.elapsed();
-        self.shared.signals.report(|state| {
-            (state.room.since, state.room.took) = (None, took);
-        });
         self.room.was_useless = !room.freed.is_part(USEFUL_PART);
         if self.room.was_useless {
             // At least half of the time is for everything else.
             self.expiry_at = self.expiry_at.max(Instant::now() + took);
+        }
+        // Not only at the end of the round, because a long merge can follow.
+        let next = self.next_room_at();
+        self.shared.signals.report(|state| {
+            state.room = RoomTimes {
+                since: None,
+                next,
+                took,
+            };
+        });
+        if self.room.was_useless {
             return;
         }
         // Those that were refused meanwhile have room now, unless as many others came.
@@ -1498,6 +1505,12 @@ impl Checkpointer {
         if self.shared.deletions().are_many() {
             self.expiry_at = Instant::now();
         }
+    }
+
+    /// Returns when the next look can make room for deletions, if it can't at once.
+    fn next_room_at(&self) -> Option<Instant> {
+        let looks_at = self.room.was_useless.then_some(self.expiry_at);
+        looks_at.max(self.merge_at)
     }
 
     /// Looks once for points to remove, and removes them.

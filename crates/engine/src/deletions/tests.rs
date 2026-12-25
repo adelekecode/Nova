@@ -684,13 +684,17 @@ fn files_are_written_again_at_half_of_the_text() {
     check_half(&series, &series, half);
 }
 
-/// Opens an engine that only looks for points to remove when something asks for it, except for the first time.
+const HOUR_LONG: Duration = Duration::from_secs(60 * 60);
+
+/// Opens an engine that only looks for points to remove when something asks for it, except for the first time and after
+/// each `period`.
 fn open_that_waits(
     directory: &Path,
+    period: Duration,
     call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
 ) -> Engine {
     let hook = Hook {
-        removal_period: Some(Duration::from_secs(60 * 60)),
+        removal_period: Some(period),
         ..hook(call)
     };
     let options = EngineOptions {
@@ -725,7 +729,7 @@ fn deletions_get_room_at_once_while_writes_go_on() {
     let is_resumed = Mutex::new(is_resumed);
     let is_armed = Arc::new(AtomicBool::new(false));
     let armed = Arc::clone(&is_armed);
-    let engine = open_that_waits(directory.path(), move |stage| {
+    let engine = open_that_waits(directory.path(), HOUR_LONG, move |stage| {
         if stage == Stage::MergeWritten && armed.swap(false, Ordering::SeqCst) {
             started.send(()).unwrap();
             is_resumed.lock().unwrap().recv().unwrap();
@@ -768,7 +772,7 @@ fn room_is_made_before_all_files_are_written() {
     let engine = {
         let (images, armed) = (Arc::clone(&images), Arc::clone(&is_armed));
         let path = directory.path().to_owned();
-        open_that_waits(directory.path(), move |stage| {
+        open_that_waits(directory.path(), HOUR_LONG, move |stage| {
             // The rest is before the deletions are in effect, or a copy of what was there before.
             if armed.load(Ordering::SeqCst) && !matches!(stage, Stage::Append | Stage::SpaceNeeded)
             {
@@ -801,10 +805,20 @@ fn room_is_made_before_all_files_are_written() {
 
     let images = std::mem::take(&mut *images.lock().unwrap());
     let stages: Vec<_> = images.iter().map(|(stage, _)| *stage).collect();
-    let is_step = |stage: &&Stage| matches!(stage, Stage::MergeCommitted | Stage::DeletionsRetired);
-    let steps: Vec<_> = stages.iter().filter(is_step).collect();
-    let expected = [Stage::MergeCommitted, Stage::DeletionsRetired].repeat(2);
-    assert!(steps.into_iter().eq(&expected), "{stages:?}");
+    // All 13 of them: storing the group, and writing each of the two segments again with a shorter list after it. The
+    // log can be synchronized at any time, so that only counts as one more image.
+    let of_segment = [
+        Stage::Merging,
+        Stage::MergeWritten,
+        Stage::MergePublished,
+        Stage::MergeCommitted,
+        Stage::MergedFilesRemoved,
+        Stage::DeletionsRetired,
+    ];
+    let expected = [&[Stage::DeletionStored][..], &of_segment, &of_segment].concat();
+    assert_eq!(expected.len(), 13);
+    let steps = stages.iter().filter(|stage| **stage != Stage::LogSync);
+    assert!(steps.eq(&expected), "{stages:?}");
     for (stage, image) in images {
         let setup = setup();
         let engine = setup.open(image.path());
@@ -823,7 +837,7 @@ fn room_is_made_before_all_files_are_written() {
 #[test]
 fn a_look_that_makes_no_room_is_not_repeated_at_once() {
     let directory = tempdir().unwrap();
-    let engine = open_that_waits(directory.path(), |_| Ok(()));
+    let engine = open_that_waits(directory.path(), HOUR_LONG, |_| Ok(()));
     write_around(&engine, "cpu");
     let path = engine.shared.read_memory().disk()[0].path().to_owned();
     damage_block(&path, 0);
@@ -842,6 +856,58 @@ fn a_look_that_makes_no_room_is_not_repeated_at_once() {
     wait_until("the background thread", || signals.is_waiting());
     assert_eq!(signals.sweeps(), 1);
     assert_eq!(engine.status().waiting_deletions, 1_000);
+}
+
+/// A refused client is told when the next look comes, also while a merge goes on after one that made no room.
+#[test]
+fn a_refused_deletion_is_told_when_the_next_look_comes() {
+    const PERIOD: Duration = Duration::from_secs(6);
+    let directory = tempdir().unwrap();
+    let (started, has_started) = mpsc::channel();
+    let (resume, is_resumed) = mpsc::channel::<()>();
+    let is_resumed = Mutex::new(is_resumed);
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&is_armed);
+    let engine = open_that_waits(directory.path(), PERIOD, move |stage| {
+        if stage == Stage::MergeWritten && armed.swap(false, Ordering::SeqCst) {
+            started.send(()).unwrap();
+            is_resumed.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    write_around(&engine, "cpu");
+    let path = engine.shared.read_memory().disk()[0].path().to_owned();
+    damage_block(&path, 0);
+    // The third segment starts a merge, which finds the damage. The other two are too few for one.
+    write(&engine, "mem", 0..4);
+    write(&engine, "mem", 4..8);
+    let signals = &engine.shared.signals;
+    wait_until("the damage", || {
+        engine.status().merge_failure.is_some() && signals.is_waiting()
+    });
+    // These get a segment of their own from the deletions, so there is a merge after the look.
+    write(&engine, "mem", 8..11);
+    is_armed.store(true, Ordering::SeqCst);
+    let begun = Instant::now();
+    assert_eq!(delete_points(&engine, 1..1_001), ["OK"]);
+    has_started.recv_timeout(Duration::from_secs(120)).unwrap();
+    assert_eq!(signals.sweeps(), 1);
+
+    let asked = Instant::now();
+    let seconds = refused_for(&engine, 1_001);
+    let told = Duration::from_secs(seconds);
+    // The answer counts whole seconds, and includes how long the last look took.
+    let since_begun = asked.duration_since(begun);
+    assert!(told + since_begun >= PERIOD, "{told:?}, {since_begun:?}");
+    resume.send(()).unwrap();
+    wait_until("the next look", || signals.sweeps() == 2);
+    let waited = asked.elapsed();
+    let slack = since_begun + Duration::from_secs(1);
+    assert!(waited + slack >= told, "{waited:?}, {told:?}");
+    assert!(
+        waited <= told + Duration::from_secs(5),
+        "{waited:?}, {told:?}"
+    );
 }
 
 /// A log that is larger than the limit for memory is split when it is replayed. Its first part is written at once,
