@@ -74,7 +74,7 @@ fn list(deletions: Vec<Deletion>) -> Deletions {
 
 fn with(list: &Deletions, deletion: Deletion) -> Deletions {
     let mut draft = Draft::of(list);
-    draft.add(deletion).unwrap();
+    assert!(draft.add(deletion).unwrap());
     draft.finish()
 }
 
@@ -670,6 +670,98 @@ fn files_are_written_again_at_half_of_the_text() {
     let half = (MAX_TEXT_BYTES / 2).div_ceil(key(&series).to_string().len());
     assert!(half < MAX_DELETIONS / 2);
     check_half(&series, &series, half);
+}
+
+/// Opens an engine that only looks for points to remove when something asks for it, except for the first time.
+fn open_that_waits(
+    directory: &Path,
+    call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+) -> Engine {
+    let hook = Hook {
+        removal_period: Some(Duration::from_secs(60 * 60)),
+        ..hook(call)
+    };
+    let options = EngineOptions {
+        limits: limits(4),
+        ..EngineOptions::default()
+    };
+    Engine::open_with_hook(directory, options, hook).unwrap()
+}
+
+/// Deletes single points of `cpu`, each with a selector.
+fn delete_points(engine: &Engine, times: Range<i64>) -> Vec<&'static str> {
+    let deletions: Vec<_> = times.map(|time| ("*cpu", (time, time))).collect();
+    let mut codes = codes(&delete_many(engine, &deletions));
+    codes.dedup();
+    codes
+}
+
+#[test]
+fn deletions_get_room_at_once_while_writes_go_on() {
+    let directory = tempdir().unwrap();
+    let (started, has_started) = mpsc::channel();
+    let (resume, is_resumed) = mpsc::channel::<()>();
+    let is_resumed = Mutex::new(is_resumed);
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&is_armed);
+    let engine = open_that_waits(directory.path(), move |stage| {
+        if stage == Stage::MergeWritten && armed.swap(false, Ordering::SeqCst) {
+            started.send(()).unwrap();
+            is_resumed.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    write(&engine, "cpu", 0..4_000);
+    // The first look finds nothing worthwhile, and the next one is an hour away.
+    assert_eq!(delete_points(&engine, 0..1), ["OK"]);
+    let signals = &engine.shared.signals;
+    wait_until("the first look", || {
+        signals.sweeps() == 1 && signals.is_waiting()
+    });
+
+    is_armed.store(true, Ordering::SeqCst);
+    assert_eq!(delete_points(&engine, 1..500), ["OK"]);
+    has_started.recv_timeout(Duration::from_secs(120)).unwrap();
+    // The file is being written. Until that is over, others only have the other half.
+    assert_eq!(delete_points(&engine, 500..1_000), ["OK"]);
+    assert_eq!(delete_points(&engine, 1_000..1_001), ["DELETION_LIMIT"]);
+    write(&engine, "mem", 0..3);
+    assert_eq!(read(&engine, "mem"), [0, 1, 2]);
+    assert!(read(&engine, "cpu").into_iter().eq(1_000..4_000));
+    assert_eq!(signals.sweeps(), 2);
+
+    resume.send(()).unwrap();
+    wait_until("room", || {
+        delete_points(&engine, 1_000..1_001) == ["OK"]
+    });
+    // The other half needs no request of its own.
+    wait_until("the others", || engine.status().waiting_deletions <= 1);
+    assert!(read(&engine, "cpu").into_iter().eq(1_001..4_000));
+}
+
+/// Otherwise a client that goes on deleting would keep the disk busy.
+#[test]
+fn a_look_that_makes_no_room_is_not_repeated_at_once() {
+    let directory = tempdir().unwrap();
+    let engine = open_that_waits(directory.path(), |_| Ok(()));
+    write(&engine, "cpu", 0..4_000);
+    wait_until("the segment", || engine.disk_segment_count() == 1);
+    let path = engine.shared.read_memory().disk()[0].path().to_owned();
+    damage_block(&path, 0);
+
+    let signals = &engine.shared.signals;
+    let looks = |count| signals.sweeps() == count && signals.is_waiting();
+    assert_eq!(delete_points(&engine, 0..500), ["OK"]);
+    wait_until("the only look", || looks(1));
+    for start in (500..1_000).step_by(100) {
+        assert_eq!(delete_points(&engine, start..start + 100), ["OK"]);
+    }
+    for _ in 0..10 {
+        assert_eq!(delete_points(&engine, 1_000..1_001), ["DELETION_LIMIT"]);
+    }
+    wait_until("the background thread", || signals.is_waiting());
+    assert_eq!(signals.sweeps(), 1);
+    assert_eq!(engine.status().waiting_deletions, 1_000);
 }
 
 /// A log that is larger than the limit for memory is split when it is replayed. Its first part is written at once,

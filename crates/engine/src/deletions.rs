@@ -510,12 +510,12 @@ impl Draft {
         (self.size_next_to(deletion) + Size::of(deletion)).is_allowed()
     }
 
-    /// Adds another one, which is newer than all others, and removes those that make no difference anymore. Without room
-    /// for it, nothing changes.
-    fn add(&mut self, mut deletion: Deletion) -> Result<(), EngineError> {
+    /// Adds another one, which is newer than all others, and removes those that make no difference anymore. Returns
+    /// whether there was room for it. Without room, nothing changes.
+    fn add(&mut self, mut deletion: Deletion) -> Result<bool, EngineError> {
         let size = self.size_next_to(&deletion) + Size::of(&deletion);
         if !size.is_allowed() {
-            return Err(EngineError::DeletionLimit);
+            return Ok(false);
         }
         deletion.id = self.last_id + 1;
         // Repeating a deletion doesn't give it more time.
@@ -530,7 +530,7 @@ impl Draft {
         self.list.retain(|earlier| !deletion.replaces(earlier));
         self.last_id = deletion.id;
         self.list.push(Arc::new(deletion));
-        Ok(())
+        Ok(true)
     }
 
     fn finish(self) -> Deletions {
@@ -540,7 +540,7 @@ impl Draft {
 
 /// What the limits on waiting deletions count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Size {
+pub struct Size {
     count: usize,
     selectors: usize,
     patterns: usize,
@@ -566,7 +566,7 @@ impl Size {
     }
 
     /// Returns whether this is at least the given part of any limit, such as a half for 2.
-    const fn is_part(self, part: usize) -> bool {
+    pub const fn is_part(self, part: usize) -> bool {
         self.count >= MAX_DELETIONS / part
             || self.selectors >= MAX_SELECTORS / part
             || self.patterns >= MAX_PATTERNS / part
@@ -1026,8 +1026,11 @@ impl Shared {
         let has_room = |(request, values): (&Request<'_>, &ValuesToDelete)| {
             draft.has_room_for(&request.deletion(values, time, 0, 0))
         };
-        if is_crowded() || !requests.iter().zip(&values).any(has_room) {
+        if is_crowded() {
             return Err(EngineError::DeletionLimit);
+        }
+        if !requests.iter().zip(&values).any(has_room) {
+            return Err(self.refuse_for_room());
         }
 
         // Everything that was written so far is now in an older log, or in a segment that was started already. Records
@@ -1042,7 +1045,9 @@ impl Shared {
         for (request, values) in requests.iter().zip(&values) {
             // Nothing can expire anymore that is needed to calculate some values again.
             let result = values.check_frozen(files.store.rollups()).and_then(|()| {
-                draft.add(request.deletion(values, time, log.number, first_segment))
+                let deletion = request.deletion(values, time, log.number, first_segment);
+                let has_room = draft.add(deletion)?;
+                has_room.then_some(()).ok_or_else(|| self.refuse_for_room())
             });
             let is_last = result.is_err() && matches!(request.record, Record::Given(_));
             results.push(result);
@@ -1081,8 +1086,12 @@ impl Shared {
             return Err(error);
         }
         files.is_uncertain = false;
+        let are_many = deletions.are_many();
         self.write_memory().set_deletions(deletions);
         drop(files);
+        if are_many {
+            self.signals.request_room();
+        }
         for Request {
             target, start, end, ..
         } in accepted(requests, results)
@@ -1093,6 +1102,12 @@ impl Shared {
         self.signals.request();
         self.rollup_signals.request();
         Ok(())
+    }
+
+    /// Has the background thread make room for deletions, and returns the error for one that found none.
+    fn refuse_for_room(&self) -> EngineError {
+        self.signals.request_room();
+        EngineError::DeletionLimit
     }
 
     /// Returns whether the last log begins with a deletion that the list lacks, because the process ended before it
@@ -1148,12 +1163,12 @@ impl Shared {
         self.read_memory().deletions()
     }
 
-    /// Removes deletions from the list whose points are gone from all files.
+    /// Removes deletions from the list whose points are gone from all files. Returns how much room that made.
     pub fn retire_deletions(
         &self,
         files: &mut Files,
         finished: &HashSet<u64>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Size, EngineError> {
         let current = self.deletions();
         let mut finished = finished.clone();
         if self.replication.get().is_some() {
@@ -1165,16 +1180,17 @@ impl Shared {
                 finished.remove(&deletion.id);
             }
             if finished.is_empty() {
-                return Ok(());
+                return Ok(Size::default());
             }
         }
         let deletions = Arc::new(current.without(&finished));
+        let freed = current.size - deletions.size;
         // It doesn't matter if a restart finds those that were finished.
         self.store_deletions(&deletions)?;
         files.is_uncertain = false;
         self.reach(Stage::DeletionsRetired)?;
         self.write_memory().set_deletions(deletions);
-        Ok(())
+        Ok(freed)
     }
 
     /// Locks the files that say which segments are live, to change them.

@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     EngineError, Shared,
-    deletions::{Deletions, Hidden},
+    deletions::{Deletions, Hidden, Size},
     disk::DiskWatch,
     durability::{BackgroundWatch, Waiter},
     gaps::{self, Left, Suspect},
@@ -103,6 +103,8 @@ const EXPIRY_PERIOD: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(60)
 };
+/// A look that made room for deletions was worth its writing if it freed this part of a limit on them, a tenth.
+const USEFUL_PART: usize = 10;
 /// For how long points can stay in memory if they can expire. Only points on disk are removed, and with
 /// few writes, it could take forever until a segment is full.
 const MAX_MEMORY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -208,6 +210,8 @@ struct State {
     relief_at: Option<Instant>,
     /// A write did so.
     merge_early: bool,
+    /// So many deletions wait that more need room, or some were refused already.
+    room_requested: bool,
     /// The thread has nothing left to do, not even later.
     #[cfg(test)]
     idle: bool,
@@ -240,6 +244,17 @@ impl Signals {
         }
         drop(state);
         self.request();
+    }
+
+    /// Asks for files to be written again without their deleted points, because deletions need room on the list.
+    pub fn request_room(&self) {
+        self.lock().room_requested = true;
+        self.request();
+    }
+
+    /// Returns whether deletions need room, and forgets that.
+    fn take_room_request(&self) -> bool {
+        mem::take(&mut self.lock().room_requested)
     }
 
     /// Returns whether merging can't free enough memory. This is out of date once there is more for other reasons.
@@ -363,6 +378,13 @@ impl Signals {
     }
 }
 
+/// How a look for expired and deleted points ended.
+enum Look {
+    Over,
+    /// Something else is more important, and the next look goes on at once.
+    Interrupted,
+}
+
 /// What the background thread waits for.
 #[derive(Clone, Copy)]
 enum Wait {
@@ -410,6 +432,18 @@ struct Merged {
     frozen: Frozen,
     /// Whether the manifest lists it.
     is_live: bool,
+}
+
+/// How the background thread makes room on the list of deletions.
+#[derive(Default)]
+struct RoomForDeletions {
+    /// Whether the current look is for that.
+    is_needed: bool,
+    /// What it has freed so far, also before something more important interrupted it.
+    freed: Size,
+    /// Whether the last one was over without freeing much, for example because a file is damaged. The next one then has
+    /// to wait. Otherwise a client that goes on deleting would keep the disk busy with writing the same files.
+    was_useless: bool,
 }
 
 /// How an attempt to merge segments, or to write one again, ended.
@@ -570,6 +604,7 @@ pub struct Checkpointer {
     was_short: bool,
     /// When to look for expired and deleted points next.
     expiry_at: Instant,
+    room: RoomForDeletions,
     /// How many merged segments were given up because what their plan relied on changed. A plan for removing points
     /// ends then, and the next one starts from what is true now.
     given_up: u64,
@@ -641,6 +676,7 @@ impl Checkpointer {
             has_made_room: false,
             was_short: false,
             expiry_at: Instant::now(),
+            room: RoomForDeletions::default(),
             given_up: 0,
             gave_up_for_room: None,
             without_index_copy,
@@ -1375,8 +1411,12 @@ impl Checkpointer {
         self.use_merged().map(drop)
     }
 
-    /// Removes expired and deleted points from the segments on disk, as long as that is worthwhile.
+    /// Removes expired and deleted points from the segments on disk, as long as that is worthwhile, if it is time for
+    /// that or deletions need room.
     fn remove_points(&mut self) -> Result<(), EngineError> {
+        if self.shared.signals.take_room_request() && !self.room.was_useless {
+            self.expiry_at = Instant::now();
+        }
         if Instant::now() < self.expiry_at || !self.can_remove_points() {
             return Ok(());
         }
@@ -1388,14 +1428,44 @@ impl Checkpointer {
             }
             self.shared.signals.report(|state| state.sweeps += 1);
         }
+        let started = Instant::now();
+        let result = self.look_for_points();
+        if !matches!(result, Ok(Look::Interrupted)) {
+            self.finish_look(started.elapsed());
+        }
+        result.map(drop)
+    }
+
+    /// Decides when to look again after a look that made room for deletions.
+    fn finish_look(&mut self, took: Duration) {
+        let room = mem::take(&mut self.room);
+        if !room.is_needed {
+            return;
+        }
+        self.room.was_useless = !room.freed.is_part(USEFUL_PART);
+        if self.room.was_useless {
+            // At least half of the time is for everything else.
+            self.expiry_at = self.expiry_at.max(Instant::now() + took);
+            return;
+        }
+        // Those that were refused meanwhile have room now, unless as many others came.
+        self.shared.signals.take_room_request();
+        if self.shared.deletions().are_many() {
+            self.expiry_at = Instant::now();
+        }
+    }
+
+    /// Looks once for points to remove, and removes them.
+    fn look_for_points(&mut self) -> Result<Look, EngineError> {
         let deletions = self.shared.deletions();
+        self.room.is_needed |= deletions.are_many();
         let expired = self.removable();
         // Notes have to know of deletions before those are forgotten.
         let is_noted = self.end_notes(expired.as_ref(), &deletions);
         self.seal_old_points();
         let cutoffs = self.removable_with_needs();
         if cutoffs.is_none() && deletions.is_empty() {
-            return Ok(());
+            return Ok(Look::Over);
         }
         let now = self.shared.now().wall;
         let mut plan = Plan::new(cutoffs, deletions, now);
@@ -1413,7 +1483,7 @@ impl Checkpointer {
                 if plan.measure(segment) && !self.let_checkpoint_run() {
                     // The next attempt goes on at once.
                     self.expiry_at = Instant::now();
-                    return Ok(());
+                    return Ok(Look::Interrupted);
                 }
             }
             let whole = plan.whole(&segments);
@@ -1438,7 +1508,8 @@ impl Checkpointer {
                 let segments = files.store.listed();
                 let finished = plan.finished_deletions(&segments, files.store.first_log());
                 if is_noted && !finished.is_empty() {
-                    self.shared.retire_deletions(&mut files, &finished)?;
+                    let freed = self.shared.retire_deletions(&mut files, &finished)?;
+                    self.room.freed = self.room.freed + freed;
                 }
                 break;
             };
@@ -1463,7 +1534,7 @@ impl Checkpointer {
                 }
                 Ok(Attempt::Stopped) => {
                     self.expiry_at = Instant::now();
-                    return Ok(());
+                    return Ok(Look::Interrupted);
                 }
                 // What was written has to be used or given up first.
                 Err(error) if self.merged.is_some() => return Err(error),
@@ -1473,7 +1544,7 @@ impl Checkpointer {
                 }
             }
         }
-        first_error.map_or(Ok(()), Err)
+        first_error.map_or(Ok(Look::Over), Err)
     }
 
     /// Returns all live segments, after telling the plan which ones have to stay as they are now.
