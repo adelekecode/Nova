@@ -342,6 +342,25 @@ fn a_restore_copies_files_only_as_they_were_checked() {
     assert_eq!(copied(BackupFile::Segment(3)), None);
 }
 
+/// The copy of an index isn't in the list, so its checksums are all that protect it. One that gives its segment an
+/// impossible length makes the segment count as damaged, which a restore checks first, and takes no memory for it.
+#[test]
+fn a_copy_of_an_index_with_an_impossible_length_is_a_fault() {
+    let (directory, _) = backup();
+    let path = BackupFile::Segment(1).path(directory.path());
+    let mut segment = layout::segment(NEWEST, &sample(), &PLAIN);
+    fs::write(&path, &segment).unwrap();
+    Segment::open(&path).unwrap().write_index_copy().unwrap();
+    crate::index_copy::claim_length(&path.with_extension("index"), NEWEST, 1 << 60);
+    segment[1] ^= 1;
+    fs::write(&path, &segment).unwrap();
+    list(directory.path(), &files());
+
+    let faults = faults(directory.path());
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(faults[0].0, "segments/00000000000000000001.seg");
+}
+
 /// Only a segment is worth having with damage. A segment of another database doesn't become a part of the new one.
 #[test]
 fn a_restore_refuses_files_that_do_not_belong_in_the_new_database() {

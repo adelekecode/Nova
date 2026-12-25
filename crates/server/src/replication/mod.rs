@@ -130,9 +130,12 @@ pub struct Prepared {
 /// Makes the settings for following the primary at an address, from the settings of this server.
 type Connect = Arc<dyn Fn(&str) -> anyhow::Result<nova_client::Options> + Send + Sync>;
 
+/// Length of the longest file with the state of replication, far more than any history of terms takes.
+const MAX_STATE_BYTES: u64 = 16 << 20;
+
 /// Reads the file `REPLICATION`, if there is one.
 fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
-    match fs::read(path) {
+    match nova_engine::read_whole(path, MAX_STATE_BYTES) {
         Ok(bytes) => Ok(Some(
             ReplicationState::decode(&bytes)
                 .with_context(|| format!("{} is damaged", path.display()))?,
@@ -472,7 +475,7 @@ fn machine_name() -> String {
 fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
     let temporary = path.with_extension("new");
     let write = || -> io::Result<()> {
-        let mut file = File::create(&temporary)?;
+        let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&state.encode())?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;

@@ -68,6 +68,21 @@ pub fn directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a file to write, in place of any file or link that has its name. It never follows a link, so what is
+/// written can't end up in a file elsewhere. Its name isn't durable yet.
+///
+/// # Errors
+///
+/// Returns an error if what has the name can't be removed, or the file can't be created, also when something took the
+/// name meanwhile.
+pub fn create_replacing(path: &Path) -> io::Result<File> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    File::options().write(true).create_new(true).open(path)
+}
+
 /// Makes the names in a file's directory durable.
 ///
 /// # Errors

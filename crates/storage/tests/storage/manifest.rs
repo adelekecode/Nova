@@ -8,8 +8,8 @@ use std::{
 };
 
 use nova_storage::{
-    DeletedPoints, RequiredFiles, Segment, SegmentStore, StorageError, check_segments,
-    segment_number,
+    DeletedPoints, MAX_SEGMENT_NUMBER, RequiredFiles, Segment, SegmentStore, StorageError,
+    check_segments, segment_number,
 };
 use proptest::{
     collection::{btree_set, vec},
@@ -251,9 +251,9 @@ proptest! {
 
     #[test]
     fn any_documented_manifest_is_read(
-        generation in any::<u64>(),
+        generation in 0..=1_u64 << 60,
         first_log in any::<u64>(),
-        segments in btree_set(0..u64::MAX, 0..12).prop_map(Vec::from_iter).prop_shuffle(),
+        segments in btree_set(0..=MAX_SEGMENT_NUMBER, 0..12).prop_map(Vec::from_iter).prop_shuffle(),
         missing in any::<Index>(),
         files in 0_u32..16,
         skipped in any::<u64>(),
@@ -288,7 +288,7 @@ proptest! {
         // New segments never take the name of one that exists, however high its number is.
         if skipped % 2 == 0 {
             store.skip_segments_before(skipped);
-            prop_assert!(store.next_segment() >= skipped);
+            prop_assert!(store.next_segment() >= skipped || skipped > MAX_SEGMENT_NUMBER + 1);
         }
         let next = store.next_segment();
         match store.create_segment() {

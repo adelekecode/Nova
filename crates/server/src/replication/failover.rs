@@ -313,7 +313,8 @@ pub fn plan(directory: &Path, settings: &FailoverSettings) -> anyhow::Result<Opt
         })
         .collect::<anyhow::Result<_>>()?;
     let path = directory.join(VOTES_FILE_NAME);
-    let stored = match fs::read(&path) {
+    // Far more than the votes of any number of terms take.
+    let stored = match nova_engine::read_whole(&path, 16 << 20) {
         Ok(bytes) => {
             Some(Votes::decode(&bytes).with_context(|| format!("{} is damaged", path.display()))?)
         }
@@ -616,7 +617,7 @@ impl Voting {
         }
         let path = self.plan.path.with_file_name(OFF_FILE_NAME);
         let write = || -> io::Result<()> {
-            let mut file = File::create(&path)?;
+            let mut file = nova_engine::create_replacing(&path)?;
             writeln!(
                 file,
                 "REPLICA PROMOTE ALONE turned failover off on this server. Delete this file and restart it to vote again"
@@ -1688,7 +1689,7 @@ async fn send_all(
 fn store(path: &Path, votes: &Votes) -> anyhow::Result<()> {
     let temporary = path.with_extension("new");
     let write = || -> io::Result<()> {
-        let mut file = File::create(&temporary)?;
+        let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&votes.encode())?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;

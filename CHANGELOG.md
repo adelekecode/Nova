@@ -483,6 +483,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Lengths and counts in files are checked before memory is taken for them.** A file is read whole only once it is
+  known to be a regular file of a length that it can have, and a number that Nova never writes makes a file count as
+  damaged, or as one that isn't Nova's, which is left alone. Temporary files take the place of whatever has their name,
+  and the time to look through a damaged file grows with its length.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

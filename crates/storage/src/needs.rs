@@ -137,12 +137,7 @@ impl std::error::Error for NeedsNewer {}
 #[must_use]
 pub fn read(directory: &Path) -> Note {
     let path = directory.join(FILE_NAME);
-    let bytes = match fs::metadata(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Note::Missing,
-        Ok(metadata) if metadata.len() <= MAX_BYTES => fs::read(&path),
-        Ok(_) | Err(_) => return Note::Damaged,
-    };
-    match bytes {
+    match crate::files::read_whole(&path, MAX_BYTES) {
         Ok(bytes) => parse(&bytes).map_or(Note::Damaged, Note::Needs),
         Err(error) if error.kind() == ErrorKind::NotFound => Note::Missing,
         Err(_) => Note::Damaged,
@@ -219,7 +214,7 @@ pub fn note(directory: &Path, needed: Version) -> io::Result<bool> {
         return Ok(false);
     }
     let new = directory.join(format!("{FILE_NAME}.new"));
-    let mut file = fs::File::create(&new)?;
+    let mut file = sync::create_replacing(&new)?;
     file.write_all(format!("nova {needed}\n").as_bytes())?;
     sync::file(&file)?;
     drop(file);
