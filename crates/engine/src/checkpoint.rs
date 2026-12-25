@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use crate::{
     EngineError, Shared,
     deletions::{Deletions, Hidden},
-    disk::DiskWatch,
+    disk::{DiskWatch, Room},
     durability::{BackgroundWatch, Waiter},
     gaps::{self, Suspect},
     logs,
@@ -559,6 +559,8 @@ pub struct Checkpointer {
     merge_at: Option<Instant>,
     /// Whether something wasn't merged or written again, because the disk has too little space for that.
     is_waiting_for_room: bool,
+    /// What didn't fit in this attempt to merge, before it started to write.
+    room: Room,
     /// Whether segments were deleted since the last attempt to move points to disk.
     has_made_room: bool,
     /// Whether memory was short when the last decision about merging was made.
@@ -633,6 +635,7 @@ impl Checkpointer {
             merge_retry: Retry::up_to(MAX_MERGE_RETRY),
             merge_at: None,
             is_waiting_for_room: false,
+            room: Room::default(),
             has_made_room: false,
             was_short: false,
             expiry_at: Instant::now(),
@@ -669,7 +672,10 @@ impl Checkpointer {
         let _stopped = ReportStopped(&shared.signals);
         while shared.signals.wait_for_work(self.next_wait()) {
             let is_early = shared.signals.take_merge_early();
-            let is_merge_due = is_early || self.merge_at.is_none_or(|time| time <= Instant::now());
+            // Only after an attempt that found no room, and once for each time that room returns.
+            let is_room_back = shared.take_room_returned();
+            let is_merge_due =
+                is_early || is_room_back || self.merge_at.is_none_or(|time| time <= Instant::now());
             let is_removal_due = self.removal_at.is_some_and(|time| time <= Instant::now());
             // A removal can be due before it, and has to find room first.
             if self.checkpoint_at.is_none_or(|time| time <= Instant::now()) {
@@ -965,6 +971,9 @@ impl Checkpointer {
     /// writes. While points can't be moved to disk, this only deletes whole segments.
     fn try_merge(&mut self) {
         self.is_waiting_for_room = false;
+        self.room = Room::default();
+        // Only an attempt that ends waiting for room asks again.
+        self.shared.wait_for_disk_room(Room::default());
         self.gave_up_for_room = None;
         let started = Instant::now();
         let given_up = self.given_up;
@@ -996,7 +1005,15 @@ impl Checkpointer {
             self.shared.lock_failures().merge.clone_from(&self.damage);
             self.merge_retry.delay = None;
             let is_waiting = self.is_waiting_for_room;
-            self.merge_at = is_waiting.then(|| Instant::now() + ROOM_PERIOD);
+            #[cfg(not(test))]
+            let room_period = ROOM_PERIOD;
+            #[cfg(test)]
+            let room_period = self.shared.hook.room_period.unwrap_or(ROOM_PERIOD);
+            self.merge_at = is_waiting.then(|| Instant::now() + room_period);
+            if is_waiting {
+                // Then it doesn't wait for long once there is room again.
+                self.shared.wait_for_disk_room(mem::take(&mut self.room));
+            }
         }
         self.shared.lock_failures().is_waiting_for_room = self.is_waiting_for_room;
         self.shared
@@ -1121,6 +1138,18 @@ impl Checkpointer {
         let bytes = bytes + copies;
         let has_room = self.shared.has_room_for_file(bytes, frees_space);
         self.is_waiting_for_room |= !has_room;
+        if !has_room {
+            self.room.add(bytes, frees_space);
+        }
+        has_room
+    }
+
+    /// Does the same while a merge writes, but without remembering what didn't fit. A merge that stops then gives
+    /// back the space it took, and would otherwise start again at once, only to stop again.
+    fn has_room_left(&mut self, inputs: &[Arc<DiskSegment>]) -> bool {
+        let room = self.room;
+        let has_room = self.has_room_for(inputs, 0);
+        self.room = room;
         has_room
     }
 
@@ -1743,7 +1772,7 @@ impl Checkpointer {
         while merge.step(|key| keep.points(key, &inputs, &deletions))? {
             self.shared.reach(Stage::Merging)?;
             // The new segments follow all inputs, so the merge can go on afterwards.
-            if !self.let_checkpoint_run() || !self.has_room_for(&inputs, 0) {
+            if !self.let_checkpoint_run() || !self.has_room_left(&inputs) {
                 return Ok(None);
             }
         }

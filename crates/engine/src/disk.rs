@@ -3,7 +3,7 @@
 //! `docs/rfcs/0012-full-and-slow-disks.md` explains the limits.
 
 use std::{
-    io,
+    io, mem,
     path::Path,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -193,14 +193,56 @@ struct Last {
     failure: Option<String>,
     is_stopping: bool,
     limits: Option<DiskLimits>,
+    /// What a merge waits for room for, until a look finds it.
+    waiting_for: Option<Room>,
+    /// A look found it since the merge last asked.
+    has_room_returned: bool,
+}
+
+/// The smallest files that a merge found no room for, by whether they replace a larger one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Room {
+    /// A segment that is written again alone, to remove points from it.
+    pub rewrite: Option<u64>,
+    /// Any other file.
+    pub other: Option<u64>,
+}
+
+impl Room {
+    /// Adds a file that didn't fit.
+    pub fn add(&mut self, bytes: u64, frees_space: bool) {
+        let smallest = if frees_space {
+            &mut self.rewrite
+        } else {
+            &mut self.other
+        };
+        *smallest = Some(smallest.map_or(bytes, |known| known.min(bytes)));
+    }
+
+    fn fits(self, free: u64, minimum: DiskLimit) -> bool {
+        let fits = |bytes: Option<u64>, frees_space| {
+            bytes.is_some_and(|bytes| has_room(free, minimum, bytes, frees_space))
+        };
+        fits(self.rewrite, true) || fits(self.other, false)
+    }
+}
+
+/// Returns whether a file of some size can be written with this much space free. See [`DiskWatch::has_room_for`].
+fn has_room(free: u64, minimum: DiskLimit, bytes: u64, frees_space: bool) -> bool {
+    let left = free.saturating_sub(bytes);
+    if frees_space {
+        left >= minimum.bytes / 2
+    } else {
+        !minimum.is_reached && left >= minimum.bytes
+    }
 }
 
 impl DiskWatch {
     /// Looks at the disk for the first time and starts the thread. Returns `None` where the system has no way
     /// to find out about free space.
     ///
-    /// The thread calls `on_change` once a limit is reached or left, or when Nova should start to keep space for
-    /// itself.
+    /// The thread calls `on_change` once a limit is reached or left, when Nova should start to keep space for
+    /// itself, or when it finds the room that a merge waits for.
     ///
     /// After each look, if the disk is below the limit for warnings, it calls `make_room` with the bytes that are
     /// missing for some distance above the limit for writes, so that writes normally never wait for room. It returns
@@ -231,7 +273,8 @@ impl DiskWatch {
                         let freed = make_room(needed);
                         has_changed |= shared.add_free(freed, limits);
                     }
-                    if has_changed {
+                    // After making room, so that a merge doesn't wait for the next look to use it.
+                    if shared.notice_room() || has_changed {
                         on_change();
                     }
                 }
@@ -291,14 +334,22 @@ impl DiskWatch {
     /// Returns whether a file of some size can be written without reaching the limit. If it replaces a larger one,
     /// it may use half of the space below the limit. Otherwise deleted points could never make room for writes again.
     pub fn has_room_for(&self, bytes: u64, frees_space: bool) -> bool {
-        self.free().is_none_or(|(free, minimum)| {
-            let left = free.saturating_sub(bytes);
-            if frees_space {
-                left >= minimum.bytes / 2
-            } else {
-                !minimum.is_reached && left >= minimum.bytes
-            }
-        })
+        self.free()
+            .is_none_or(|(free, minimum)| has_room(free, minimum, bytes, frees_space))
+    }
+
+    /// Remembers what a merge waits for room for, in place of what it waited for before. Once a look finds that
+    /// room, the thread calls `on_change`, but only once: until the merge asks again, nothing more brings it
+    /// forward. So a disk that goes back and forth around the limit can't make it try again and again.
+    pub fn wait_for_room(&self, room: Room) {
+        let mut last = self.state.lock();
+        last.waiting_for = (room != Room::default()).then_some(room);
+        last.has_room_returned = false;
+    }
+
+    /// Returns whether a look found the room that a merge waited for, since the last call.
+    pub fn take_room_returned(&self) -> bool {
+        mem::take(&mut self.state.lock().has_room_returned)
     }
 
     /// Returns how much space Nova should keep for itself, if it should now.
@@ -312,10 +363,7 @@ impl DiskWatch {
     /// Returns the free bytes and the limit for writes, unless they are unknown. Old numbers don't count, since
     /// nobody could tell when there is space again.
     fn free(&self) -> Option<(u64, DiskLimit)> {
-        let last = self.state.lock();
-        let status = last.status.filter(|_| last.failure.is_none())?;
-        let written = self.state.written.load(Relaxed);
-        Some((status.free_bytes.saturating_sub(written), status.minimum))
+        self.state.free(&self.state.lock())
     }
 }
 
@@ -371,6 +419,27 @@ impl State {
             .unwrap_or_else(PoisonError::into_inner)
             .0
             .is_stopping
+    }
+
+    fn free(&self, last: &Last) -> Option<(u64, DiskLimit)> {
+        let status = last.status.filter(|_| last.failure.is_none())?;
+        let written = self.written.load(Relaxed);
+        Some((status.free_bytes.saturating_sub(written), status.minimum))
+    }
+
+    /// Returns whether the last look found the room that a merge waits for, which it then no longer waits for.
+    fn notice_room(&self) -> bool {
+        let mut last = self.lock();
+        let free = self.free(&last);
+        let room = last.waiting_for;
+        let has_room = room
+            .zip(free)
+            .is_some_and(|(room, (free, minimum))| room.fits(free, minimum));
+        if has_room {
+            last.waiting_for = None;
+            last.has_room_returned = true;
+        }
+        has_room
     }
 
     /// Returns whether something changed that others may wait for.

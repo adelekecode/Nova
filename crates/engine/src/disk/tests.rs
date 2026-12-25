@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
     thread,
@@ -14,7 +14,7 @@ use nova_storage::{DiskSpace, WalError};
 use nova_types::Point;
 use tempfile::tempdir;
 
-use super::{DiskLimit, DiskLimits, DiskStatus, DiskUse, DiskWatch, PERIOD, State};
+use super::{DiskLimit, DiskLimits, DiskStatus, DiskUse, DiskWatch, PERIOD, Room, State};
 use crate::{
     Description, Engine, EngineError, EngineOptions,
     checkpoint::Stage,
@@ -143,6 +143,83 @@ fn changes_are_noticed_and_a_look_that_hangs_blocks_nothing() {
     // By now, the thread waits for a disk that doesn't answer.
     assert!(watch.is_running());
     drop(watch);
+    drop(sender);
+}
+
+#[test]
+fn room_that_a_merge_waits_for_wakes_it_once() {
+    let (sender, receiver) = mpsc::channel();
+    let look = move || receiver.recv().map_err(io::Error::other);
+    sender.send(found(450)).unwrap();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&woken);
+    let watch = DiskWatch::start(
+        limits(200, 100),
+        look,
+        move || {
+            counted.fetch_add(1, Relaxed);
+        },
+        |_| 0,
+    );
+    let watch = watch.unwrap().unwrap();
+    // Each look is numbered. One is over once the next has started, so the last one is repeated.
+    let numbers = AtomicU64::new(0);
+    let looks = |frees: &[u64]| {
+        for &free in frees.iter().chain(frees.last()) {
+            let number = numbers.fetch_add(1, Relaxed) + 1;
+            let look = DiskUse {
+                log_bytes: number,
+                ..found(free)
+            };
+            sender.send(look).unwrap();
+            wait_until("the look", || watch.status().0.unwrap().log_bytes == number);
+        }
+    };
+    let mut room = Room::default();
+    room.add(400, false);
+    room.add(380, false);
+    room.add(460, true);
+    assert_eq!(
+        room,
+        Room {
+            rewrite: Some(460),
+            other: Some(380)
+        }
+    );
+
+    // The smaller file fits with 480 bytes free, and nothing else changes then.
+    watch.wait_for_room(room);
+    looks(&[450, 479]);
+    assert_eq!(woken.load(Relaxed), 0);
+    assert!(!watch.take_room_returned());
+    looks(&[480]);
+    assert_eq!(woken.load(Relaxed), 1);
+    assert!(watch.take_room_returned());
+    assert!(!watch.take_room_returned());
+
+    // The disk goes back and forth, but nothing waits anymore.
+    looks(&[450, 480, 450, 480]);
+    assert_eq!(woken.load(Relaxed), 1);
+    assert!(!watch.take_room_returned());
+
+    // Until the merge asks again, once more.
+    watch.wait_for_room(room);
+    looks(&[450, 480, 450, 480]);
+    assert_eq!(woken.load(Relaxed), 2);
+    // A segment that is written again alone may use half of the space below the limit.
+    watch.wait_for_room(Room {
+        rewrite: Some(460),
+        other: None,
+    });
+    looks(&[509]);
+    assert_eq!(woken.load(Relaxed), 2);
+    looks(&[510]);
+    assert_eq!(woken.load(Relaxed), 3);
+    // Nothing to wait for.
+    watch.wait_for_room(Room::default());
+    looks(&[450, 1000]);
+    assert_eq!(woken.load(Relaxed), 3);
+    assert!(!watch.take_room_returned());
     drop(sender);
 }
 
@@ -718,6 +795,51 @@ fn merging_waits_until_there_is_room() {
     wait_until("merges", || engine.disk_segment_count() < 3);
     wait_until("the note", || !engine.status().is_waiting_for_room);
     assert_eq!(read(&engine, "cpu").len(), 24);
+}
+
+#[test]
+fn a_merge_that_waits_for_room_starts_once_room_returns() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "forever",
+        // Without the room returning, it would wait for longer than any test.
+        room_period: Some(Duration::from_secs(60 * 60)),
+        ..Setup::default()
+    };
+    let engine = open(&setup, directory.path());
+    setup.disk.set_free(LITTLE);
+    wait_for_look(&engine, LITTLE);
+    for batch in 0..3 {
+        write(
+            &engine,
+            "cpu",
+            (0..4).map(|index| START + batch * 4 + index),
+        );
+        wait_until("the next look", || engine.shared.disk_shortage().is_none());
+    }
+    wait_until("the segments", || engine.disk_segment_count() == 3);
+    wait_until("the note", || engine.status().is_waiting_for_room);
+    // Looks at a disk that stays as full bring nothing forward.
+    let looked = Instant::now();
+    while looked.elapsed() < PERIOD * 20 {
+        setup.disk.set_free(LITTLE - 1);
+        wait_for_look(&engine, LITTLE - 1);
+        setup.disk.set_free(LITTLE);
+        wait_for_look(&engine, LITTLE);
+    }
+    assert_eq!(engine.metrics().merge_seconds.count(), 0);
+    assert_eq!(engine.disk_segment_count(), 3);
+
+    let started = Instant::now();
+    setup.disk.set_free(PLENTY);
+    wait_until("the merge", || engine.disk_segment_count() == 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    wait_until("the note", || !engine.status().is_waiting_for_room);
+    assert_eq!(read(&engine, "cpu").len(), 12);
 }
 
 #[test]

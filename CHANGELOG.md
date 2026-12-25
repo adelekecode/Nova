@@ -471,6 +471,9 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
+  attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
+  returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
 - **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
