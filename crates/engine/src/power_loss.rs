@@ -719,14 +719,21 @@ impl Disk {
                 is_log.then(|| (path.clone(), file, state.files[file].now.len()))
             })
             .collect();
-        let on_disk = |path: &Path| self.directory.path().join(path);
-        let own = logs.iter().rposition(|(path, ..)| {
-            nova_storage::Wal::has_frames_besides_marks(on_disk(path)).unwrap()
+        // The engine goes on in the meantime, and can write to a log or delete it, so this reads copies of what was read
+        // above.
+        let copies = tempdir().unwrap();
+        let copy = |file: usize| {
+            let path = copies.path().join(format!("{file}.wal"));
+            fs::write(&path, &state.files[file].now).unwrap();
+            path
+        };
+        let own = logs.iter().rposition(|&(_, file, _)| {
+            nova_storage::Wal::has_frames_besides_marks(copy(file)).unwrap()
         });
         if let Some(own) = own {
             logs.truncate(own + 1);
-            let (path, file, len) = &mut logs[own];
-            *len = writes_end(&on_disk(path), &state.files[*file].now);
+            let (_, file, len) = &mut logs[own];
+            *len = writes_end(&copy(*file), &state.files[*file].now);
         } else {
             logs.clear();
         }
