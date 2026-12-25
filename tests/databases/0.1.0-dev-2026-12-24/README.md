@@ -8,6 +8,8 @@ builds before that day can't read.
 - `data/` is the data directory that the server left after a clean stop, without its lock file.
 - `expected.json` lists the commands whose answers must stay the same, with the exact answer that this build gave. A
   command is text for Nova's own protocol, or a list of words for the protocol of Redis.
+  Two answers were corrected since, for `TS.RANGE` and `TS.MGET` of `wind.speed.avg`: this build already showed the
+  period of the newest point of `wind.speed` there, which Redis only shows with `LATEST`.
 - `made-by.txt` has the version and commit of the build.
 
 The test `every_earlier_database_opens_with_the_same_answers` in `crates/server/tests/databases.rs` opens a copy with
