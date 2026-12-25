@@ -1027,7 +1027,7 @@ impl Shared {
             draft.has_room_for(&request.deletion(values, time, 0, 0))
         };
         if is_crowded() {
-            return Err(EngineError::DeletionLimit);
+            return Err(EngineError::CheckpointFailed);
         }
         if !requests.iter().zip(&values).any(has_room) {
             return Err(self.refuse_for_room());
@@ -1107,7 +1107,8 @@ impl Shared {
     /// Has the background thread make room for deletions, and returns the error for one that found none.
     fn refuse_for_room(&self) -> EngineError {
         self.signals.request_room();
-        EngineError::DeletionLimit
+        let wait = self.signals.wait_for_room();
+        EngineError::DeletionLimit { wait }
     }
 
     /// Returns whether the last log begins with a deletion that the list lacks, because the process ended before it

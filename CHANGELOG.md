@@ -19,6 +19,10 @@ Nova has not had a release yet.
 - **Deletions that wait are carried out together, and two changes of rules for retention and rollups run at once.**
   Others wait for their turn, so many of them no longer hold up queries, and deletions that wait for the disk don't hold
   up a shorter retention.
+- **Deletions get room as soon as half of any limit on them is reached.** Until now, only the number of all deletions
+  counted, so those with `MATCHING` or regular expressions could reach their lower limits and be refused for up to a
+  day. A refused deletion is told after about how many seconds to try again. If it is refused because points can't be
+  moved to disk, the code is now `CHECKPOINT_FAILED` instead of `DELETION_LIMIT`.
 - **Metrics show the limits next to what they limit**, as they are now: how many queries may run and what each may use,
   which are less while memory is short, how much of the log is kept for replicas, also if Nova chose it, how many series
   there may be, and how far behind a synchronization, a replica, and one that takes over may be. The alert for a replica

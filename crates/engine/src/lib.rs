@@ -794,12 +794,22 @@ pub enum EngineError {
     /// A stored description is malformed. The message says how.
     #[error("invalid description of a series: {0}")]
     StoredDescription(String),
-    /// Too many deletions are waiting for their points to be removed, or too many points for the disk. Nothing was
-    /// deleted.
+    /// Too many deletions are waiting for their points to be removed. Nothing was deleted.
     #[error(
-        "too many deletions are waiting for their points to be removed, or points can't be moved to disk"
+        "too many deletions are waiting for their points to be removed from the files, which Nova does in the \
+         background; try again in about {} s", .wait.as_secs()
     )]
-    DeletionLimit,
+    DeletionLimit {
+        /// About how long it takes until there is room for more, in whole seconds.
+        wait: Duration,
+    },
+    /// A deletion has to wait until points in memory are on the disk, and the last attempt to move them there failed.
+    /// Nothing was deleted.
+    #[error(
+        "points can't be moved from memory to disk, and a deletion has to wait for that; Nova keeps trying, so try \
+         again later"
+    )]
+    CheckpointFailed,
     /// The name of a series or a label in a deletion is malformed. Nothing was deleted.
     #[error("a name in the deletion is not valid")]
     InvalidDeletion,
@@ -907,7 +917,8 @@ impl EngineError {
             Self::NotCreated(error) => error.code(),
             Self::Together(error) => error.code(),
             Self::StoredDescription(_) | Self::StoredDeletion(_) => "CORRUPT",
-            Self::DeletionLimit => "DELETION_LIMIT",
+            Self::DeletionLimit { .. } => "DELETION_LIMIT",
+            Self::CheckpointFailed => "CHECKPOINT_FAILED",
             Self::InvalidDeletion => "INVALID_DELETION",
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
             Self::NeedsNewerVersion(_) => "NEEDS_NEWER_VERSION",

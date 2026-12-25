@@ -51,7 +51,8 @@ from `TS.CREATE`, and so it can find more or fewer series ([RFC 0011](0011-listi
 | --- | --- |
 | `INVALID_RANGE` | The start is after the end |
 | `INVALID_METRIC`, `INVALID_LABELS`, `INVALID_MATCHER`, `INVALID_REGEX` | As for other commands |
-| `DELETION_LIMIT` | Too many deletions wait to be carried out, see [Limits](#limits) |
+| `DELETION_LIMIT` | Too many deletions wait to be carried out, see [Limits](#limits). The message says after about how many seconds to try again |
+| `CHECKPOINT_FAILED` | Too many segments in memory wait for the disk, and the last attempt to move them there failed |
 | `IO` | The deletion couldn't be stored. In rare cases it still takes effect, see [Failure modes](#failure-modes) |
 
 ## Design
@@ -117,7 +118,12 @@ this. A segment is
 - **deleted** if all of its points were deleted or have expired. This reads nothing, so it works for damaged files and
   on a full disk too.
 - **written again** if at least as much of it was deleted as is left, if one of its deletions is 23 hours old, or if
-  half of the [possible deletions](#limits) wait.
+  deletions have reached half of any [limit](#limits).
+
+The thread looks for such segments once a minute, and at once when half of a limit is reached or a deletion is refused.
+If a look for room frees less than a tenth of every limit, for example because a segment is damaged, the next one waits
+for its minute, or for as long as the last one took if that is more. Otherwise a client that goes on deleting would keep
+the disk busy with the same segments. There is one look at a time, and writes go on beside it.
 
 Merges leave deleted points out as well. A deletion is **finished**, and leaves the list and the file, when the log that
 was active before it is no longer needed, and no segment that it applies to has a block of its series in its range.
@@ -139,9 +145,10 @@ Every read has to consider the deletions that wait, and the whole file is writte
 | Of these, with a selector | 1,000 |
 | Regular expressions in all selectors together | 100 |
 | Length of all series and selectors | 4 MiB |
-| Segments in memory that wait for the disk | 8. A deletion waits for them without the lock that writes need, with it only after 4 tries, and is refused if the disk is failing |
+| Segments in memory that wait for the disk | 8. A deletion waits for them without the lock that writes need, with it only after 4 tries, and is refused with `CHECKPOINT_FAILED` if the last attempt to write one failed |
 
-Beyond that, a deletion is refused with `DELETION_LIMIT`, and nothing changes.
+Beyond the others, a deletion is refused with `DELETION_LIMIT`, and nothing changes. The message estimates when there is
+room, from the time until the next look and how long the last one for room took, between a second and 5 minutes.
 
 ## Files
 

@@ -105,6 +105,10 @@ const EXPIRY_PERIOD: Duration = if cfg!(test) {
 };
 /// A look that made room for deletions was worth its writing if it freed this part of a limit on them, a tenth.
 const USEFUL_PART: usize = 10;
+/// The least and the most that a client is told to wait for room for its deletion. The estimate can be wrong, for
+/// example because a file turns out to be damaged or is removed as a whole.
+const MIN_WAIT_FOR_ROOM: Duration = Duration::from_secs(1);
+const MAX_WAIT_FOR_ROOM: Duration = Duration::from_secs(5 * 60);
 /// For how long points can stay in memory if they can expire. Only points on disk are removed, and with
 /// few writes, it could take forever until a segment is full.
 const MAX_MEMORY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -212,6 +216,8 @@ struct State {
     merge_early: bool,
     /// So many deletions wait that more need room, or some were refused already.
     room_requested: bool,
+    /// For telling clients when there will be room.
+    room: RoomTimes,
     /// The thread has nothing left to do, not even later.
     #[cfg(test)]
     idle: bool,
@@ -250,6 +256,11 @@ impl Signals {
     pub fn request_room(&self) {
         self.lock().room_requested = true;
         self.request();
+    }
+
+    /// Returns about how long it takes until there is room for more deletions, in whole seconds.
+    pub fn wait_for_room(&self) -> Duration {
+        self.lock().room.left(Instant::now())
     }
 
     /// Returns whether deletions need room, and forgets that.
@@ -378,6 +389,33 @@ impl Signals {
     }
 }
 
+/// When the background thread makes room for deletions.
+#[derive(Clone, Copy, Default)]
+struct RoomTimes {
+    /// When it began, if it is doing that now.
+    since: Option<Instant>,
+    /// When it can begin, if it can't at once.
+    next: Option<Instant>,
+    /// How long it took the last time.
+    took: Duration,
+}
+
+impl RoomTimes {
+    /// Estimates how long it takes until there is room, in whole seconds.
+    fn left(self, now: Instant) -> Duration {
+        let left = if let Some(since) = self.since {
+            let elapsed = now.saturating_duration_since(since);
+            // Once it takes longer than the last time, nobody knows how much is left. Then clients ask less and less often.
+            self.took.checked_sub(elapsed).unwrap_or(elapsed)
+        } else {
+            let pause = self.next.map(|next| next.saturating_duration_since(now));
+            pause.unwrap_or_default() + self.took
+        };
+        let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        Duration::from_secs(seconds).clamp(MIN_WAIT_FOR_ROOM, MAX_WAIT_FOR_ROOM)
+    }
+}
+
 /// How a look for expired and deleted points ended.
 enum Look {
     Over,
@@ -437,8 +475,8 @@ struct Merged {
 /// How the background thread makes room on the list of deletions.
 #[derive(Default)]
 struct RoomForDeletions {
-    /// Whether the current look is for that.
-    is_needed: bool,
+    /// Since when the current look is for that, if it is.
+    since: Option<Instant>,
     /// What it has freed so far, also before something more important interrupted it.
     freed: Size,
     /// Whether the last one was over without freeing much, for example because a file is damaged. The next one then has
@@ -735,9 +773,12 @@ impl Checkpointer {
                 shared.signals.request();
             }
             let is_exhausted = self.was_short;
-            shared
-                .signals
-                .report(|state| state.exhausted = is_exhausted);
+            let room_at = self.room.was_useless.then_some(self.expiry_at);
+            let room_at = room_at.max(self.merge_at);
+            shared.signals.report(|state| {
+                state.exhausted = is_exhausted;
+                state.room.next = room_at;
+            });
         }
     }
 
@@ -1428,20 +1469,23 @@ impl Checkpointer {
             }
             self.shared.signals.report(|state| state.sweeps += 1);
         }
-        let started = Instant::now();
         let result = self.look_for_points();
         if !matches!(result, Ok(Look::Interrupted)) {
-            self.finish_look(started.elapsed());
+            self.finish_look();
         }
         result.map(drop)
     }
 
     /// Decides when to look again after a look that made room for deletions.
-    fn finish_look(&mut self, took: Duration) {
+    fn finish_look(&mut self) {
         let room = mem::take(&mut self.room);
-        if !room.is_needed {
+        let Some(since) = room.since else {
             return;
-        }
+        };
+        let took = since.elapsed();
+        self.shared.signals.report(|state| {
+            (state.room.since, state.room.took) = (None, took);
+        });
         self.room.was_useless = !room.freed.is_part(USEFUL_PART);
         if self.room.was_useless {
             // At least half of the time is for everything else.
@@ -1458,7 +1502,12 @@ impl Checkpointer {
     /// Looks once for points to remove, and removes them.
     fn look_for_points(&mut self) -> Result<Look, EngineError> {
         let deletions = self.shared.deletions();
-        self.room.is_needed |= deletions.are_many();
+        if deletions.are_many() {
+            let since = *self.room.since.get_or_insert_with(Instant::now);
+            self.shared
+                .signals
+                .report(|state| state.room.since = Some(since));
+        }
         let expired = self.removable();
         // Notes have to know of deletions before those are forgotten.
         let is_noted = self.end_notes(expired.as_ref(), &deletions);
@@ -2140,7 +2189,7 @@ pub mod tests {
     use proptest::prelude::*;
     use tempfile::{TempDir, tempdir};
 
-    use super::{DiskSegment, Stage};
+    use super::{DiskSegment, RoomTimes, Stage};
     use crate::{
         Engine, EngineLimits, Hook, MemoryLimits, PreparedWrite, RepairOptions,
         SEGMENTS_DIRECTORY_NAME, UnclearStart, inspect_logs, logs,
@@ -2171,6 +2220,26 @@ pub mod tests {
 
     fn series(index: usize) -> SeriesKey {
         SERIES[index].parse().unwrap()
+    }
+
+    #[test]
+    fn clients_are_told_how_long_room_takes() {
+        let now = Instant::now() + Duration::from_secs(1_000);
+        let seconds = Duration::from_secs;
+        let left = |since: Option<u64>, next: Option<u64>, took| {
+            let since = since.map(|ago| now.checked_sub(seconds(ago)).unwrap());
+            let next = next.map(|later| now + seconds(later));
+            RoomTimes { since, next, took }.left(now).as_secs()
+        };
+        // Nothing is known yet.
+        assert_eq!(left(None, None, Duration::ZERO), 1);
+        // It begins at once, or later.
+        assert_eq!(left(None, None, Duration::from_millis(7_100)), 8);
+        assert_eq!(left(None, Some(40), seconds(8)), 48);
+        // It has begun, and takes longer than the last time in the end.
+        assert_eq!(left(Some(3), None, seconds(8)), 5);
+        assert_eq!(left(Some(20), None, seconds(8)), 20);
+        assert_eq!(left(None, Some(3_600), seconds(8)), 300);
     }
 
     pub fn limits(segment_points: usize) -> EngineLimits {

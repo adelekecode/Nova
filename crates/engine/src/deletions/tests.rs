@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs, io,
+    ops::Range,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -28,12 +29,12 @@ use super::{
     MAX_SELECTORS, MAX_TEXT_BYTES, MAX_WAITING_SEGMENTS, Target,
 };
 use crate::{
-    Description, Engine, EngineError, EngineOptions, PreparedWrite, RepairOptions,
+    Description, Engine, EngineError, EngineOptions, Hook, PreparedWrite, RepairOptions,
     checkpoint::{
         Stage,
         tests::{
-            END_MARK_BYTES, copy_at_one_moment, damage_block, is_long, keeps, remove_both,
-            write_both,
+            END_MARK_BYTES, copy_at_one_moment, damage_block, hook, is_long, keeps, limits,
+            remove_both, write_both,
         },
     },
     logs, repair_logs,
@@ -696,6 +697,15 @@ fn delete_points(engine: &Engine, times: Range<i64>) -> Vec<&'static str> {
     codes
 }
 
+/// Deletes a point of `cpu` while there is no room for that, and returns how many seconds the answer says to wait.
+fn refused_for(engine: &Engine, time: i64) -> u64 {
+    let error = delete(engine, "*cpu", (time, time)).unwrap_err();
+    assert_eq!(error.code(), "DELETION_LIMIT");
+    let text = error.to_string();
+    let (_, seconds) = text.split_once("try again in about ").unwrap();
+    seconds.strip_suffix(" s").unwrap().parse().unwrap()
+}
+
 #[test]
 fn deletions_get_room_at_once_while_writes_go_on() {
     let directory = tempdir().unwrap();
@@ -724,16 +734,14 @@ fn deletions_get_room_at_once_while_writes_go_on() {
     has_started.recv_timeout(Duration::from_secs(120)).unwrap();
     // The file is being written. Until that is over, others only have the other half.
     assert_eq!(delete_points(&engine, 500..1_000), ["OK"]);
-    assert_eq!(delete_points(&engine, 1_000..1_001), ["DELETION_LIMIT"]);
+    assert!(refused_for(&engine, 1_000) <= 120);
     write(&engine, "mem", 0..3);
     assert_eq!(read(&engine, "mem"), [0, 1, 2]);
     assert!(read(&engine, "cpu").into_iter().eq(1_000..4_000));
     assert_eq!(signals.sweeps(), 2);
 
     resume.send(()).unwrap();
-    wait_until("room", || {
-        delete_points(&engine, 1_000..1_001) == ["OK"]
-    });
+    wait_until("room", || delete_points(&engine, 1_000..1_001) == ["OK"]);
     // The other half needs no request of its own.
     wait_until("the others", || engine.status().waiting_deletions <= 1);
     assert!(read(&engine, "cpu").into_iter().eq(1_001..4_000));
@@ -757,7 +765,8 @@ fn a_look_that_makes_no_room_is_not_repeated_at_once() {
         assert_eq!(delete_points(&engine, start..start + 100), ["OK"]);
     }
     for _ in 0..10 {
-        assert_eq!(delete_points(&engine, 1_000..1_001), ["DELETION_LIMIT"]);
+        // The next look is an hour away, but a client is never told to wait that long.
+        assert_eq!(refused_for(&engine, 1_000), 5 * 60);
     }
     wait_until("the background thread", || signals.is_waiting());
     assert_eq!(signals.sweeps(), 1);
@@ -1682,7 +1691,7 @@ fn deletions_are_refused_while_too_many_segments_wait() {
         match delete(&engine, "cpu", (time, time)) {
             Ok(()) => accepted += 1,
             Err(error) => {
-                assert_eq!(error.code(), "DELETION_LIMIT");
+                assert_eq!(error.code(), "CHECKPOINT_FAILED");
                 break;
             }
         }
@@ -2233,8 +2242,8 @@ proptest! {
                                 continue;
                             };
                             match error.code() {
-                                "DELETION_LIMIT" if attempts >= 20 => is_refused = true,
-                                "IO" | "DELETION_LIMIT" => prop_assert!(attempts < 1000),
+                                "CHECKPOINT_FAILED" if attempts >= 20 => is_refused = true,
+                                "IO" | "CHECKPOINT_FAILED" => prop_assert!(attempts < 1000),
                                 _ => prop_assert!(false, "{}", error),
                             }
                         }

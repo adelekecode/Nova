@@ -144,7 +144,9 @@ Restore the file from a backup. If there is none, you can give up what was in it
 
 Points that clients delete with [`DELETE`](COMMANDS.md#deleting-points) can't be read anymore at once. A background
 thread then writes the files that still have them again: within minutes if at least half of a file was deleted, and
-otherwise after 23 hours, so that the values are gone within 24 hours. This can take longer if
+otherwise after 23 hours, so that the values are gone within 24 hours. If deletions reach half of
+[what can wait](rfcs/0013-deleting-points.md#limits), it writes all of these files again at once, to make room for
+others. The values can stay longer if
 
 - the server isn't running, or the disk is full or failing. `nova_failing` shows that.
 - a file is damaged. [Repairing it](#repairing-damaged-segments) removes its deleted points too.
