@@ -223,6 +223,9 @@ struct State {
     /// How often the thread started to look for expired points.
     #[cfg(test)]
     sweeps: u64,
+    /// When the thread tries to merge again after failures, as it was at the end of its last look.
+    #[cfg(test)]
+    merge_at: Option<Instant>,
 }
 
 impl Signals {
@@ -349,6 +352,20 @@ impl Signals {
     #[cfg(test)]
     pub fn sweeps(&self) -> u64 {
         self.lock().sweeps
+    }
+
+    /// Returns what a test that waits for long shows of the background thread: whether it has something to do, and how
+    /// long until it tries to merge again after failures.
+    #[cfg(test)]
+    pub fn describe(&self) -> String {
+        let state = self.lock();
+        let merge_in = state
+            .merge_at
+            .map(|time| time.saturating_duration_since(Instant::now()));
+        format!(
+            "busy {}, waiting {}, failing {}, sweeps {}, next merge in {merge_in:?}",
+            state.busy, state.waiting, state.failing, state.sweeps
+        )
     }
 
     #[cfg(test)]
@@ -719,9 +736,15 @@ impl Checkpointer {
                 shared.signals.request();
             }
             let is_exhausted = self.was_short;
-            shared
-                .signals
-                .report(|state| state.exhausted = is_exhausted);
+            #[cfg(test)]
+            let merge_at = self.merge_at;
+            shared.signals.report(|state| {
+                state.exhausted = is_exhausted;
+                #[cfg(test)]
+                {
+                    state.merge_at = merge_at;
+                }
+            });
         }
     }
 

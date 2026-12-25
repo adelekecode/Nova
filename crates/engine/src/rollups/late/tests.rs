@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nova_query::{
@@ -19,7 +19,9 @@ use tempfile::tempdir;
 use crate::{
     Description, Engine,
     checkpoint::Stage,
-    retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, wait_until, write},
+    retention::tests::{
+        DAY, HOUR, START, Setup, key, key_selector, let_it_run, read, wait_until, write,
+    },
     rollups::{
         RollupFunctions,
         destination::boundary,
@@ -564,15 +566,26 @@ fn check_last_period(engine: &Engine, expected: &[(i64, f64)], when: &str) {
 /// The first point after a while without any.
 const NEWER: (i64, f64) = (START + 7 * HOUR, 8.0);
 
-/// Reads all the time until points from before `NEWER` are gone.
+/// Reads all the time until points from before `NEWER` are gone. A wait of more than 20 seconds shows once a second what
+/// keeps the points, so that a test that stops there says why.
 fn let_points_go(engine: &Engine, expected: &[(i64, f64)]) {
     engine.shared.signals.request();
+    let started = Instant::now();
+    let mut shown = started + Duration::from_secs(20);
     wait_until("the points to be removed", || {
         let rollups = engine.rollups();
-        let mut rollups = rollups.iter().filter(|rollup| rollup.rollup.name != "d");
+        let mut kept = rollups.iter().filter(|rollup| rollup.rollup.name != "d");
         let has_removed =
-            rollups.all(|rollup| rollup.frozen.is_some_and(|frozen| frozen > START - HOUR));
+            kept.all(|rollup| rollup.frozen.is_some_and(|frozen| frozen > START - HOUR));
         check_last_period(engine, expected, "while points are removed");
+        if !has_removed && Instant::now() >= shown {
+            shown = Instant::now() + Duration::from_secs(1);
+            eprintln!(
+                "after {:?}: {}",
+                started.elapsed(),
+                describe_removal(engine)
+            );
+        }
         has_removed
     });
     let_it_run(engine);
@@ -581,6 +594,31 @@ fn let_points_go(engine: &Engine, expected: &[(i64, f64)]) {
         let left = engine.range(&key(series), i64::MIN, i64::MAX).unwrap();
         assert_eq!(left.len(), 1, "{series}");
     }
+}
+
+/// What decides whether old points are removed: the background thread, failed merges, a round of a rollup that holds
+/// segments, how far each rollup is, and the points that are left.
+fn describe_removal(engine: &Engine) -> String {
+    let in_round = engine.shared.lock_files().notes.in_round().len();
+    let rollups: Vec<_> = engine
+        .rollups()
+        .iter()
+        .map(|rollup| {
+            format!(
+                "{} complete {:?} frozen {:?} waiting {}",
+                rollup.rollup.name, rollup.complete, rollup.frozen, rollup.waiting_segments
+            )
+        })
+        .collect();
+    let left = ["a", "cpu"].map(|series| read(engine, series).len());
+    format!(
+        "{}; failed merges {} ({:?}); segments in a round {in_round} of {} on disk; {}; points that reads show in a and cpu {left:?}",
+        engine.shared.signals.describe(),
+        engine.metrics().merge_failures.get(),
+        engine.status().merge_failure,
+        engine.disk_segment_count(),
+        rollups.join("; "),
+    )
 }
 
 /// A disk that is full until the file of a segment is gone.
