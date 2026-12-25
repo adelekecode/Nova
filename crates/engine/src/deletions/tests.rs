@@ -627,25 +627,36 @@ fn segments_that_are_mostly_deleted_are_cleaned_soon() {
     assert_eq!(engine.metrics().deleted_series.get(), 2);
 }
 
+/// The first and the last point of a series that single points between them are deleted from. All of these deletions
+/// concern its segment, although few find a point, and most of it stays.
+const AROUND: [i64; 2] = [0, 1_000_000];
+
+/// Writes these and two points between them, and waits for their segment. It would be written without the points that
+/// are deleted before that, and no deletion would have to wait.
+fn write_around(engine: &Engine, series: &str) {
+    write(engine, series, [AROUND[0], 1, 2, AROUND[1]]);
+    wait_until("the segment", || {
+        engine.disk_segment_count() == 1 && engine.status().sealed_segments == 0
+    });
+}
+
 /// Checks that files are written again once deletions reach half of a limit, though each one deletes little and none is
-/// due, and not before. `half` deletions of one point each reach it.
+/// due, and not before. `half` deletions reach it.
 fn check_half(series: &str, target: &str, half: usize) {
     let directory = tempdir().unwrap();
     let engine = setup().open(directory.path());
-    let end = i64::try_from(4 * half).unwrap();
-    write(&engine, series, 0..end);
-    let deletions: Vec<_> = (0..i64::try_from(half).unwrap())
-        .map(|time| (target, (time, time)))
-        .collect();
+    write_around(&engine, series);
+    let times = 1..=i64::try_from(half).unwrap();
+    let deletions: Vec<_> = times.map(|time| (target, (time, time))).collect();
     let (last, others) = deletions.split_last().unwrap();
     assert!(delete_many(&engine, others).iter().all(Result::is_ok));
-    wait_until("the segment", || engine.status().sealed_segments == 0);
     let_it_run(&engine);
     assert_eq!(engine.status().waiting_deletions, half - 1);
+    assert_eq!(engine.metrics().deleted_points.get(), 0);
     delete(&engine, last.0, last.1).unwrap();
     wait_until_erased(&engine);
-    let first = i64::try_from(half).unwrap();
-    assert!(read(&engine, series).into_iter().eq(first..end));
+    assert_eq!(engine.metrics().deleted_points.get(), 2);
+    assert_eq!(read(&engine, series), AROUND);
 }
 
 #[test]
@@ -721,30 +732,30 @@ fn deletions_get_room_at_once_while_writes_go_on() {
         }
         Ok(())
     });
-    write(&engine, "cpu", 0..4_000);
+    write_around(&engine, "cpu");
     // The first look finds nothing worthwhile, and the next one is an hour away.
-    assert_eq!(delete_points(&engine, 0..1), ["OK"]);
+    assert_eq!(delete_points(&engine, 1..2), ["OK"]);
     let signals = &engine.shared.signals;
     wait_until("the first look", || {
         signals.sweeps() == 1 && signals.is_waiting()
     });
 
     is_armed.store(true, Ordering::SeqCst);
-    assert_eq!(delete_points(&engine, 1..500), ["OK"]);
+    assert_eq!(delete_points(&engine, 2..501), ["OK"]);
     has_started.recv_timeout(Duration::from_secs(120)).unwrap();
     // The file is being written. Until that is over, others only have the other half.
-    assert_eq!(delete_points(&engine, 500..1_000), ["OK"]);
-    assert!(refused_for(&engine, 1_000) <= 120);
+    assert_eq!(delete_points(&engine, 501..1_001), ["OK"]);
+    assert!(refused_for(&engine, 1_001) <= 120);
     write(&engine, "mem", 0..3);
     assert_eq!(read(&engine, "mem"), [0, 1, 2]);
-    assert!(read(&engine, "cpu").into_iter().eq(1_000..4_000));
+    assert_eq!(read(&engine, "cpu"), AROUND);
     assert_eq!(signals.sweeps(), 2);
 
     resume.send(()).unwrap();
-    wait_until("room", || delete_points(&engine, 1_000..1_001) == ["OK"]);
+    wait_until("room", || delete_points(&engine, 1_001..1_002) == ["OK"]);
     // The other half needs no request of its own.
     wait_until("the others", || engine.status().waiting_deletions <= 1);
-    assert!(read(&engine, "cpu").into_iter().eq(1_001..4_000));
+    assert_eq!(read(&engine, "cpu"), AROUND);
 }
 
 /// Otherwise a client that goes on deleting would keep the disk busy.
@@ -752,21 +763,20 @@ fn deletions_get_room_at_once_while_writes_go_on() {
 fn a_look_that_makes_no_room_is_not_repeated_at_once() {
     let directory = tempdir().unwrap();
     let engine = open_that_waits(directory.path(), |_| Ok(()));
-    write(&engine, "cpu", 0..4_000);
-    wait_until("the segment", || engine.disk_segment_count() == 1);
+    write_around(&engine, "cpu");
     let path = engine.shared.read_memory().disk()[0].path().to_owned();
     damage_block(&path, 0);
 
     let signals = &engine.shared.signals;
     let looks = |count| signals.sweeps() == count && signals.is_waiting();
-    assert_eq!(delete_points(&engine, 0..500), ["OK"]);
+    assert_eq!(delete_points(&engine, 1..501), ["OK"]);
     wait_until("the only look", || looks(1));
-    for start in (500..1_000).step_by(100) {
+    for start in (501..1_001).step_by(100) {
         assert_eq!(delete_points(&engine, start..start + 100), ["OK"]);
     }
     for _ in 0..10 {
         // The next look is an hour away, but a client is never told to wait that long.
-        assert_eq!(refused_for(&engine, 1_000), 5 * 60);
+        assert_eq!(refused_for(&engine, 1_001), 5 * 60);
     }
     wait_until("the background thread", || signals.is_waiting());
     assert_eq!(signals.sweeps(), 1);
