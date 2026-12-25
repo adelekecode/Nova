@@ -299,9 +299,9 @@ Nova has not had a release yet.
 
 - **On Linux, merges start writing each 512 KiB of a merged file to the disk as soon as it is written.** Before, each
   4 MiB reached the disk at once when it was synchronized, and a synchronization of the log right after it waited for
-  all of it: up to 34 ms at 125 MB/s and 210 ms at 20 MB/s, for every write with `always` or `group` in that moment.
-  Nova asks the system with `posix_fadvise`, which doesn't wait, and synchronizes every 4 MiB as before. Other systems
-  are unchanged. The guides now also say that `group` makes the same promise as `always` and is the better choice on a
+  all of it. In a model of such a disk, that was up to 34 ms at 125 MB/s and 210 ms at 20 MB/s, for every write with
+  `always` or `group` in that moment. What a real Linux disk gains is not measured yet. Nova asks the system with
+  `posix_fadvise`, which doesn't wait, and synchronizes every 4 MiB as before. Other systems are unchanged. The guides now also say that `group` makes the same promise as `always` and is the better choice on a
   slow disk.
 - **A write that would create a series while the machine is short of memory gets `MEMORY_SHORT`**, and over HTTP the
   status 503 instead of 422, because the same write works once there is memory again. Before, it got

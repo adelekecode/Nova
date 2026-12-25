@@ -26,7 +26,9 @@ const PART_BYTES: usize = 4 << 20;
 /// After how many bytes of a part the system is asked to start writing them to the disk, without waiting.
 ///
 /// Otherwise all of a part reaches the disk at once when it is synchronized, and a synchronization of the log that comes
-/// just after it waits for all of it: 4 MiB take 34 ms at 125 MB/s. A part is a whole number of pieces.
+/// just after it waits for all of it: 4 MiB take 34 ms at 125 MB/s. A part is a whole number of pieces. Only Linux does
+/// something with the request. The model in `slow_disk_model.rs` shows shorter waits, but what a real Linux disk gains
+/// is not measured yet.
 const PIECE_BYTES: usize = 512 << 10;
 
 /// A file that appears under its final name only once it is complete and durable.
