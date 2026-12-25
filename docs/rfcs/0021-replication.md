@@ -277,12 +277,27 @@ replica that joins and on a primary that is asked. No copy or backup includes it
 removes it. The same holds for logs that go early because the disk is short of space, and only one thread at a time
 deletes logs, so that the note is always about the change right before the oldest log that is left. If the note can't be
 written, as on a full disk, the logs go nevertheless, and it is written again in the room that they leave. If that fails
-too, the servers go on without it. To find the change, only the end of a log is read, since logs can go while the disk
-is busy. A server knows where it is for the logs that it closed since its last start, and reads an older one as a whole.
+too, the server writes a warning at once. To find the change, only the end of a log is read, since logs can go while the
+disk is busy. A server knows where it is for the logs that it closed since its last start, and reads an older one as a
+whole.
 
 A replica that has its last change neither in a log nor in a note, and not from a copy either, sends 0 as its checksum.
 It still sends the term and position: without them, the primary would take it for a new replica, and its own changes
 would go without being set aside.
+
+**If one side doesn't know the checksum,** the replica goes on, since its stream, term and position fit. The primary
+writes one warning for each time that it joins, with the name of the replica, the position, and which of the two lacks
+the checksum. The replica writes one only if it lacks the checksum itself, since `CONTINUE` doesn't say whether the
+primary compared it. That can be added once the protocol needs a version 2 for another reason. The warning says that the
+contents of the last change weren't compared, that nothing is known to be wrong, and that nothing has to be done.
+Whoever wants to be sure moves the data directory of the replica aside, keeps it, and starts the replica with an empty
+one. This can happen after an upgrade from a version without the note, to a replica that is exactly at the end of the
+logs that one of the two deleted. The first logs that a server deletes after the upgrade leave a note, so from then on
+it only happens if a note couldn't be written or was damaged. Nova doesn't send a copy there by itself. A copy would
+delete changes that only the replica has, if there are any, and nobody would see it, which `DIVERGED` is there to
+prevent. It would also send the whole database to each replica after an upgrade, almost always for nothing. Redis goes
+on there as well: it compares its replication ID and the offset, and never the contents. A primary whose data began with
+a copy knows the checksum of the last change in it from the copy.
 
 The primary sends nothing for 10 seconds, or the replica confirms nothing for 30: the connection is closed. The replica
 tries again after one second, and after at most 10.

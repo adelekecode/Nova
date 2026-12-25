@@ -19,7 +19,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    Answer, BEAT, Hub, PRIMARY_SILENCE, REPLICA_SILENCE, copy,
+    Answer, BEAT, Hub, Lacks, PRIMARY_SILENCE, REPLICA_SILENCE, copy,
     frames::{Messages, send},
     lag::Lag,
 };
@@ -240,16 +240,26 @@ async fn welcome<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             stream,
             terms,
             after,
-        } => Ok(Some(Welcomed {
-            server,
-            name,
-            after,
-            answer: Message::Continue {
-                stream,
-                terms,
+            lacks_checksum,
+        } => {
+            if let Some(lacks) = lacks_checksum {
+                let lacks = match lacks {
+                    Lacks::Primary => "this server",
+                    Lacks::Replica => "the replica",
+                };
+                hub.note_uncompared(&name, after, lacks);
+            }
+            Ok(Some(Welcomed {
+                server,
+                name,
                 after,
-            },
-        })),
+                answer: Message::Continue {
+                    stream,
+                    terms,
+                    after,
+                },
+            }))
+        }
         Answer::Copy => {
             info!(
                 replica = name,

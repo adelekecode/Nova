@@ -489,7 +489,9 @@ Nova has not had a release yet.
 - **Servers with different changes notice it also when a log is gone.** When a replica connects, the primary compares
   the last change of both. If either had deleted the log with that change, as with a small `replication_log_bytes`, it
   compared only how many changes both had, and the replica went on although its data was different. Now a server notes
-  the checksum of that change before the log goes.
+  the checksum of that change before the log goes. If one of them still doesn't know it, as can happen once after an
+  upgrade, the replica goes on, and the primary writes a warning that this change wasn't compared. Nothing has to be done
+  then.
 - **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body

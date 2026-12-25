@@ -3593,11 +3593,12 @@ enum Loses {
 /// A replica that stopped right before the oldest log of its primary goes on from there if its last change is the
 /// primary's, and is refused if it is one of its own. The primary has that change in no log anymore, but later ones.
 async fn a_replica_right_before_the_oldest_log(loses: Loses, has_its_own: bool) {
+    // Room for four logs, which begin with 4 KiB each. The default is this limit too, only larger.
+    const LIMIT: u64 = 20_000;
     let (primary_directory, replica_directory) = (data_directory(), data_directory());
     let at_start = without_logs();
-    // Room for a few of the logs that two points fill. The default is this limit too, only larger.
     let at_limit = ReplicationSettings {
-        log_bytes: Some(1_000),
+        log_bytes: Some(LIMIT),
         ..primary_settings()
     };
     let primary_settings = match loses {
@@ -3649,24 +3650,30 @@ async fn a_replica_right_before_the_oldest_log(loses: Loses, has_its_own: bool) 
             )
         }
         Loses::AtItsLimit => {
-            // Two points fill a log. Each one goes before the next comes, so that only the oldest is deleted.
+            // The primary is done with old logs before each point, so that it deletes only one at a time.
+            let is_done = || {
+                let names = std::fs::read_dir(primary_directory.path()).unwrap();
+                let names = names.map(|entry| entry.unwrap().file_name());
+                // The first one, `nova.wal`, only says that others follow.
+                let is_log =
+                    |name: &std::ffi::OsString| name.to_string_lossy().starts_with("nova-");
+                names.filter(is_log).count() == 1 && primary.engine.kept_log_bytes() <= LIMIT
+            };
             while primary.engine.find_change(3).unwrap().is_some() {
                 assert!(last < 1_000, "the primary deletes no logs");
-                let segments = primary.engine.disk_segment_count();
-                write(address, "cpu", last + 1..=last + 2).await;
-                last += 2;
-                let started = Instant::now();
-                while primary.engine.disk_segment_count() == segments
-                    && started.elapsed() < Duration::from_millis(200)
-                {
-                    sleep(Duration::from_millis(5)).await;
-                }
+                last += 1;
+                write(address, "cpu", last..=last).await;
+                wait_until("the primary is done with old logs", is_done).await;
             }
             primary
         }
     };
-    last += 1;
-    write(address, "cpu", last..=last).await;
+    if loses == Loses::AtItsStart {
+        last += 1;
+        write(address, "cpu", last..=last).await;
+    } else {
+        assert!(primary.engine.kept_log_bytes() > 0, "it keeps no logs");
+    }
     assert!(primary.engine.find_change(3).unwrap().is_none());
     assert!(primary.engine.find_change(4).unwrap().is_some());
 
@@ -3706,6 +3713,197 @@ async fn a_replica_right_before_the_oldest_log_within_the_limit_goes_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_with_its_own_change_right_before_the_oldest_log_within_the_limit_is_refused() {
     a_replica_right_before_the_oldest_log(Loses::AtItsLimit, true).await;
+}
+
+/// What a server said about replicas that went on without a comparison: the position, and who lacked the checksum.
+fn uncompared(server: &Server) -> Vec<(u64, String)> {
+    let hub = server.hub.as_ref().unwrap();
+    hub.test.uncompared.lock().unwrap().clone()
+}
+
+/// What a server has of the checksum of its last change once the log with it is gone.
+#[derive(Clone, Copy)]
+enum Note {
+    /// No note, as after an upgrade.
+    Missing,
+    /// That of an earlier change, as after a loss of power between the end of the log and its note on a full disk.
+    Older,
+}
+
+impl Note {
+    fn leave(self, directory: &Path) {
+        let path = directory.join("LAST_CHANGE");
+        let mut note = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        if matches!(self, Self::Older) {
+            // The position comes after eight letters and the stream, and the checksum of the note at the end.
+            assert_eq!(note[24..32], 4_u64.to_le_bytes());
+            note[24..32].copy_from_slice(&3_u64.to_le_bytes());
+            let (contents, checksum) = note.split_last_chunk_mut::<4>().unwrap();
+            *checksum = crc32fast::hash(contents).to_le_bytes();
+            std::fs::write(&path, note).unwrap();
+        }
+    }
+}
+
+/// A replica goes on if one side has neither the last change nor a note of it. The primary says so, once, and the replica
+/// if it is the one that lacks it.
+async fn a_replica_goes_on_without_a_comparison(primary_lacks_it: bool, note: Note) {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (keeps, keeps_none) = (primary_settings(), without_logs());
+    let primary_settings = if primary_lacks_it {
+        &keeps_none
+    } else {
+        &keeps
+    };
+    let primary =
+        Server::start_with(primary_directory.path(), primary_settings, small_segments()).await;
+    let address = primary.address;
+    let mut settings = replica_settings(&primary);
+    settings.log_bytes = (!primary_lacks_it).then_some(0);
+    let replica = Server::start_with(replica_directory.path(), &settings, small_segments()).await;
+    write(address, "cpu", 1..=4).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4]
+    })
+    .await;
+    replica.stop().await;
+
+    let primary = if primary_lacks_it {
+        primary.stop().await;
+        let primary = start_without_last_change(primary_directory.path(), primary_settings).await;
+        primary.stop().await;
+        note.leave(primary_directory.path());
+        let listener = bind_again(address).await;
+        let options = EngineOptions::default();
+        Server::start_on(
+            listener,
+            primary_directory.path(),
+            primary_settings,
+            options,
+        )
+    } else {
+        let replica = start_without_last_change(replica_directory.path(), &settings).await;
+        replica.stop().await;
+        note.leave(replica_directory.path());
+        primary
+    };
+    assert_eq!(uncompared(&primary), []);
+
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    wait_until("the replica joins", || !uncompared(&primary).is_empty()).await;
+    write(address, "cpu", 5..=5).await;
+    wait_until("the replica goes on", || {
+        replica.timestamps("cpu") == [1, 2, 3, 4, 5]
+    })
+    .await;
+    // The primary sends something every second.
+    sleep(Duration::from_millis(2_500)).await;
+    let expected = |lacks: &str| vec![(4, lacks.to_owned())];
+    if primary_lacks_it {
+        assert_eq!(uncompared(&primary), expected("this server"));
+        assert_eq!(uncompared(&replica), []);
+    } else {
+        assert_eq!(uncompared(&primary), expected("the replica"));
+        assert_eq!(uncompared(&replica), expected("this server"));
+    }
+    assert_eq!(primary_failure(&replica), None);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_goes_on_if_its_primary_lacks_the_checksum() {
+    a_replica_goes_on_without_a_comparison(true, Note::Missing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_does_not_take_an_older_note_for_the_last_change() {
+    a_replica_goes_on_without_a_comparison(true, Note::Older).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_lacks_the_checksum_goes_on() {
+    a_replica_goes_on_without_a_comparison(false, Note::Missing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_does_not_take_an_older_note_for_its_last_change() {
+    a_replica_goes_on_without_a_comparison(false, Note::Older).await;
+}
+
+/// The data of a replica that was promoted can begin with a copy, whose last change is in none of its logs. The copy
+/// said what its checksum is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_that_began_with_a_copy_compares_its_last_change() {
+    let (first_directory, directory) = (data_directory(), data_directory());
+    let first = Server::start_with(first_directory.path(), &without_logs(), small_segments()).await;
+    write(first.address, "cpu", 1..=4).await;
+    let expected = first.engine.change_checksum(4).unwrap().unwrap();
+    let address = first.address;
+    first.stop().await;
+    let first = start_without_last_change(first_directory.path(), &without_logs()).await;
+    first.stop().await;
+    let first = Server::start_on(
+        bind_again(address).await,
+        first_directory.path(),
+        &without_logs(),
+        EngineOptions::default(),
+    );
+    let settings = replica_settings(&first);
+    let server = Server::start(directory.path(), &settings).await;
+    let hub = Arc::clone(server.hub.as_ref().unwrap());
+    wait_until("the replica received a copy", || hub.has_copy()).await;
+    drop(hub);
+    server.stop().await;
+    let server = Server::start(directory.path(), &settings).await;
+    wait_until("the replica follows", || {
+        server.timestamps("cpu") == [1, 2, 3, 4] && primary_failure(&server).is_none()
+    })
+    .await;
+    let hub = server.hub.as_ref().unwrap();
+    let promoted = Instant::now();
+    // It is refused until the replica has heard from its primary.
+    while hub.role() != Role::Primary {
+        let answer = ask(server.address, &["REPLICA PROMOTE"]).await;
+        assert!(promoted.elapsed() < Duration::from_secs(20), "{answer:?}");
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(server.engine.change_checksum(4).unwrap(), None);
+
+    let join = |checksum| {
+        let state = hub.lock_state();
+        let position = nova_replication::Position::new(4);
+        let term = state.terms.term_of(position);
+        nova_replication::JoinRequest {
+            server: nova_replication::ServerId::from_bytes([9; 16]),
+            name: "another".to_owned(),
+            stream: state.stream,
+            last: Some(nova_replication::LastChange {
+                term: term.number,
+                term_id: term.id,
+                position,
+                checksum,
+            }),
+            newest_record: NEWEST_RECORD,
+            wants_copy: false,
+        }
+    };
+    let answer = hub.decide_now(&join(expected)).unwrap();
+    assert!(matches!(
+        answer,
+        super::Answer::Continue {
+            lacks_checksum: None,
+            ..
+        }
+    ));
+    let answer = hub.decide_now(&join(expected ^ 1)).unwrap();
+    assert!(matches!(
+        answer,
+        super::Answer::Refuse(nova_replication::Refusal::Diverged)
+    ));
+    server.stop().await;
+    first.stop().await;
 }
 
 /// After a planned promotion, an old primary whose last change is in none of its logs follows the new one: from where
