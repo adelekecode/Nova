@@ -302,7 +302,9 @@ should have at least about 30 points, or a rollup saves little.
 
 `ROLLUP` answers with the number of rollups and, for each, its name, selector, width, functions, limit, the time
 before which every point is in it, the time before which its values can't change anymore, and how many segments
-still have points that may not be in it. A time that isn't set is `-`, and a limit of years is written in days:
+still have points that may not be in it. A time that isn't set is `-`, and a limit of years is written in days. The
+segments are `-` for a [user that may only use some metrics](OPERATIONS.md#users), since they
+have the points of all series:
 
 ```text
 ROLLUPS 1 cpu:1m cpu 1m MIN,MAX,SUM,COUNT 365d 1765800000000 - 0

@@ -43,13 +43,13 @@ use crate::{
     commands::{self, Prepared, Refusal},
     features::features,
     incoming::{AHEAD_BYTES, BASE_BYTES, Overdue, Room, Taken},
-    logins::{Account, Fingerprint, LoginError, Seat},
+    logins::{Account, Entry, Fingerprint, LoginError, Seat, ViewStamp},
     monitor::RequestKind,
     redis::{self, Connection},
     replication, rollups,
     slots::Slot,
     timeseries::{self, WriteAnswer, Writes},
-    users::{Right, Rights, changes_data, right_for, right_needed},
+    users::{self, Right, Rights, View, changes_data, check_metrics, right_for, right_needed},
     writer::{Collected, Collector, CommitError, Parts},
 };
 
@@ -634,6 +634,11 @@ struct Session<'a, R, W> {
     known: Option<(Fingerprint, watch::Receiver<()>)>,
     /// Counts this connection for its user's `max_connections`. Not set without a login.
     seat: Option<Seat>,
+    /// The only metrics that the user of the request that is carried out may use, if there is a limit. It is read for
+    /// each request, as the users file has it then.
+    view: Option<Arc<View>>,
+    /// What the view is of, so that it is made again only after a change.
+    view_stamp: ViewStamp,
     wrong_passwords: u32,
     shutdown: watch::Receiver<bool>,
     /// Set once the client asked for replication, which takes over the connection.
@@ -745,6 +750,8 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             rights: Rights::ALL,
             known: None,
             seat: None,
+            view: None,
+            view_stamp: ViewStamp::default(),
             wrong_passwords: 0,
             shutdown,
             replicating: None,
@@ -842,8 +849,19 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         };
         // Nobody has looked at the data yet, so the answer says nothing about what there is.
         let right = right_for(&request);
-        if let Some(right) = right.filter(|right| !self.rights.has(*right)) {
-            let refusal = right_needed(right);
+        // Of the account that the connection is counted for, as the users file and the rules are now.
+        match &self.seat {
+            Some(seat) => {
+                let engine = &self.services.engine;
+                seat.account()
+                    .keep_view(engine, &mut self.view_stamp, &mut self.view);
+            }
+            None => self.view = None,
+        }
+        let refusal = right
+            .filter(|right| !self.rights.has(*right))
+            .map(right_needed);
+        if let Some(refusal) = refusal.or_else(|| self.refuse_metrics(&request)) {
             // Somebody who hasn't logged in gets this for everything.
             if self.known.is_some() {
                 let audit = &self.services.monitor.audit;
@@ -888,6 +906,13 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             redis::Request::TimeSeries(command) => self.execute_redis(command, changes).await,
         }
         Ok(false)
+    }
+
+    /// Refuses a request of a user that may only use some metrics, if it names others or is about all of them. The
+    /// limit is the one that the users file has now.
+    fn refuse_metrics(&self, request: &redis::Request) -> Option<Refusal> {
+        let view = self.view.as_ref()?;
+        check_metrics(request, view).err()
     }
 
     /// Refuses a request that would change data on a server that may not change it, such as a replica.
@@ -1174,7 +1199,10 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     self.input.settle();
                 }
                 self.finish_writes().await;
-                let queries = self.services.queries.for_user(self.reservation.user());
+                let queries = self
+                    .services
+                    .queries
+                    .for_user(self.reservation.user(), self.view.as_ref());
                 let answered = commands::execute(command, self.services, &queries).await;
                 let answered = self.confirm_change(changes, answered);
                 return self.finish_answered(kind, started, answered);
@@ -1262,7 +1290,10 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                     Some(Protocol::Resp(version)) => version,
                     _ => Version::default(),
                 };
-                let queries = self.services.queries.for_user(self.reservation.user());
+                let queries = self
+                    .services
+                    .queries
+                    .for_user(self.reservation.user(), self.view.as_ref());
                 let answered = timeseries::read(command, &queries, version).await;
                 let answered = answered.map(|answered| (answered.answer, Some(answered.room)));
                 let answered = self.confirm_change(changes, answered);
@@ -1392,10 +1423,23 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     async fn show_info(&mut self) {
         let started = Instant::now();
         self.finish_writes().await;
-        let facts = commands::info(&self.services.engine);
-        let facts = facts.map(|(name, value)| format!("{name}:{value}\r\n"));
-        let mut text = format!("# Nova\r\n{}", facts.concat());
-        if let Some(replication) = replication::redis_info(self.services.replication.as_deref()) {
+        let limited = self.view.is_some();
+        let facts = commands::info_for(&self.services.engine, limited);
+        let facts = facts
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}\r\n"));
+        let mut text = format!("# Nova\r\n{}", facts.collect::<String>());
+        let replication = replication::redis_info(self.services.replication.as_deref());
+        // Positions count the changes of all users, so such a user only learns the role.
+        let replication = replication.map(|section| {
+            if !limited {
+                return section;
+            }
+            let lines = section.split_inclusive("\r\n");
+            let lines = lines.filter(|line| line.starts_with('#') || line.starts_with("role:"));
+            lines.collect()
+        });
+        if let Some(replication) = replication {
             text = format!("{text}\r\n{replication}");
         }
         let reply = Reply::Bulk(text);
@@ -1416,6 +1460,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
 
     /// Answers a request, and counts it.
     fn finish(&mut self, kind: RequestKind, started: Instant, result: Result<Reply, Refusal>) {
+        let view = self.view.as_deref();
+        // Also the refusals inside an answer, so that no kind of answer can name a rollup to such a user.
+        let result = result
+            .map(|mut reply| {
+                users::hide_in(&mut reply, view);
+                reply
+            })
+            .map_err(|refusal| users::as_seen_with(refusal, view));
         let metrics = self.services.monitor.metrics.request(kind);
         metrics.duration.record(started.elapsed());
         if let Err(refusal) = &result {
@@ -1527,12 +1579,11 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             _ = self.shutdown.changed() => return Ok(LoginResult::Gone),
         };
         match result {
-            Ok(rights) => {
+            Ok(Entry { rights, account }) => {
                 // Logging in again as the same user keeps the place.
-                let account = logins.account(known.0);
-                let seat = match (account, &self.seat) {
-                    (Some(account), Some(seat)) if Arc::ptr_eq(seat.account(), &account) => None,
-                    (Some(account), _) => match account.take_seat() {
+                let seat = match &self.seat {
+                    Some(seat) if Arc::ptr_eq(seat.account(), &account) => None,
+                    _ => match account.take_seat() {
                         Ok(seat) => Some(seat),
                         Err(max) => {
                             let refusal = user_connection_limit(&account, max);
@@ -1545,7 +1596,6 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
                             return Ok(LoginResult::Refused(refusal));
                         }
                     },
-                    (None, _) => None,
                 };
                 if self.guest.is_some() && !self.slot.leave_guests() {
                     self.say_goodbye();
@@ -1612,21 +1662,40 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
     }
 
     /// Looks again at what the client may do, because the users have changed. Returns false if the connection has to
-    /// end, because its user or the password is gone.
+    /// end, because its user or the password is gone, or because a user of the same name that came back has as many
+    /// connections as it may.
     fn update_rights(&mut self) -> bool {
         let (Some(logins), Some((fingerprint, changes))) = (&self.services.logins, &mut self.known)
         else {
             return true;
         };
         changes.mark_unchanged();
-        if let Some(rights) = logins.rights(*fingerprint) {
-            self.rights = rights;
-            return true;
-        }
-        let refusal = Refusal::new(
-            "NOAUTH",
-            "your user or its password was removed; log in again",
-        );
+        let refusal = match logins.entry(*fingerprint) {
+            Some(Entry { rights, account }) => {
+                self.rights = rights;
+                // A user that was removed and added again has another account, with the metrics and limits of now.
+                let is_counted = self
+                    .seat
+                    .as_ref()
+                    .is_some_and(|seat| Arc::ptr_eq(seat.account(), &account));
+                if is_counted {
+                    return true;
+                }
+                match account.take_seat() {
+                    Ok(seat) => {
+                        self.reservation
+                            .set_user(Some(Arc::clone(seat.account().waiting())));
+                        self.seat = Some(seat);
+                        return true;
+                    }
+                    Err(max) => user_connection_limit(&account, max),
+                }
+            }
+            None => Refusal::new(
+                "NOAUTH",
+                "your user or its password was removed; log in again",
+            ),
+        };
         let metrics = &self.services.monitor.metrics;
         metrics.count_connection_error(refusal.code);
         // A client of Redis would take this for the answer to its next request.

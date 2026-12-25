@@ -86,8 +86,9 @@ class Rollup(NamedTuple):
     """Every point before this time is in the values."""
     frozen: int | None
     """Values before this time can't change anymore."""
-    waiting_segments: int
-    """How many files still have points that may not be in the values."""
+    waiting_segments: int | None
+    """How many files still have points that may not be in the values. None for a user that may only use some
+    metrics."""
 
 
 class Backup(NamedTuple):
@@ -290,8 +291,9 @@ def parse_rollups(answer: object) -> list[Rollup]:
         rollups = []
         for start in range(0, len(rest), size):
             name, selector, width, functions, limit, complete, frozen, waiting = rest[start : start + _ROLLUP_WORDS]
+            waiting_segments = None if waiting == "-" else _count(waiting)
             rollups.append(
-                Rollup(name, selector, width, functions.split(","), limit, _time(complete), _time(frozen), int(waiting))
+                Rollup(name, selector, width, functions.split(","), limit, _time(complete), _time(frozen), waiting_segments)
             )
     except (ValueError, IndexError):
         raise _malformed(text) from None

@@ -305,6 +305,61 @@ max_waiting_bytes = "16 MiB"
   `nova_user_answers_refused_total`. Users without limits are left out, so that many users don't make them long.
 - With only `users_file`, there is no `default`, and `AUTH` needs a name. With both settings, `default` keeps all rights.
 
+**Users for some metrics only.** A user with `metrics` may only use the metrics whose names are in it, where `*`
+stands for any text, also none. Several teams or customers can then share one server:
+
+```toml
+[users.team_a]
+rights = ["read", "write"]
+password_sha256 = ["9d2e..."]
+metrics = ["team_a_*", "shared_uptime"]
+```
+
+- A command that names another metric is refused with `NOPERM`, which names only the metric that was sent: `your user
+  may not use the metric cpu`. The answer is the same whether that metric exists, so it tells nothing about it. This
+  holds for every protocol: `WRITE`, `BATCH`, `RANGE`, `QUERY`, `EXPLAIN QUERY`, `MEMORY <selector>`, `LIST` with a
+  selector, `TS.ADD`, `TS.MADD`, `TS.CREATE`, `TS.GET`, `TS.RANGE`, `TS.INFO`, `/v1/write`, and `/v1/query`. A batch
+  with one such metric is refused whole.
+- What finds series by their labels finds only those of the user's metrics, as if there were no others, and counts
+  only those for its limits: `TS.MGET`, `TS.MRANGE`, every selector of PromQL, also in `count()` or `absent()`, and
+  `/prometheus/api/v1/series`, `labels`, and `label/<name>/values`. Lists and counts without a selector are of those
+  metrics too: `LIST METRICS`, `LIST LABELS`, `LIST VALUES`, and `TOP`. Without a selector, `LIST LABELS`,
+  `LIST VALUES`, `TOP LABELS`, and `TOP VALUES` go through every series of those metrics, which takes about as long as
+  `LIST SERIES` of each.
+- `INFO` shows only what is about the server, not about series: `version`, `git`, `rustc`, `profile`, `durability`,
+  and `retention`. The section on replication has only the role. `RETENTION` and `ROLLUP` show only the rules and
+  rollups of the user's metrics, and `TS.INFO` leaves out rules from or into series of other metrics.
+- From Prometheus, the samples of other metrics are refused with the reason `not_allowed`, and the others are stored,
+  as for other reasons.
+- An error names only what the user sent. A write into the values of a rollup is refused with `ROLLUP_OUTPUT`
+  without the name of the rollup, which can be outside the user's metrics.
+- The values of a rollup are made of the points of the metric that it selects. If that is a metric that the user may
+  not use, the name and the values of the rollup are refused with `NOPERM` as another metric is, also if the user's
+  patterns fit that name, and lists leave them out. An empty answer would say that there are no points. So such a
+  user can learn that the name exists, and a name outside its patterns avoids that. `ROLLUP SET` and `TS.CREATERULE`
+  allow such a name, since that can be what is wanted. The log warns about each name once: at the start, after the
+  users file was read again, and after the rule was made, in one line for each user with at most ten of the new names
+  and their count. `/status` has a line such as `user_team_a_hidden: team_a_max: fit its metrics, but are calculated
+  from others, ...`, with at most ten names, for those that may see `/status`.
+- `ROLLUP REMOVE` and `TS.DELETERULE` keep the values as ordinary series. A user whose patterns fit their name can
+  read them from then on, although they are made of the points of another metric. The log warns about that too.
+- Numbers about the whole server are left out: `INFO` has none, and `ROLLUP` writes `-` for the segments that a
+  rollup waits for. What such a user still learns of the server as a whole is what every client has to know: that it
+  is full, when `SERIES_LIMIT`, `MEMORY_LIMIT`, or `DISK_FULL` refuses a write, with the limit that the settings name,
+  and how fast it answers.
+- `MEMORY` without a selector, `/metrics`, and `/status` are about all series, and are refused with `NOPERM`. On a
+  status address that only this machine can reach, `/metrics` and `/status` need [no login](#monitoring) for anyone.
+- Such a user can't have the right `admin` or `replicate`, which are about every series. A users file in which one has
+  is refused, with the line.
+- A refusal is in the [record](#who-did-what), with the user and the command. The limit is the one that the file has
+  at the time of each request: after the file was read again, the next request of a connection that is there already
+  has the new one, with the limits of the same reading. A request that runs keeps the metrics with which it started.
+  A user that is removed is told so, and its connections end. One that is removed and added again before its
+  connection sends anything again is a new user: the connection gets its metrics and limits, and counts for it.
+- Redis limits keys in the same way, with patterns such as `~team_a:*` in its users' rules, but finds series by labels
+  across all keys, so that `TS.MGET` and `TS.MRANGE` show others' series there. In Nova, they show only the user's
+  own.
+
 **Connections to `listen` aren't encrypted.** Others on the network can read the password, so use a network that you
 trust, or [encrypt the connections](#encryption).
 

@@ -67,7 +67,7 @@ pub use deletions::MAX_DELETIONS;
 use deletions::{Deletions, Files, Hidden};
 pub use descriptions::Description;
 use descriptions::Descriptions;
-pub use discovery::{MemoryUse, Names};
+pub use discovery::{MemoryUse, Metrics, Names};
 pub use disk::{DiskLimit, DiskLimits, DiskStatus};
 use disk::{DiskUse, DiskWatch};
 use durability::{Busy, LockedLog, Unsynced, Waiter};
@@ -100,7 +100,8 @@ use nova_storage::{
     store_rules, sync,
 };
 use nova_types::{
-    InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
+    InvalidLabels, LabelFilter, MetricName, Point, Retention, Selector, SeriesId, SeriesKey,
+    is_stale_marker,
 };
 pub use previews::{Preview, PreviewError};
 pub use replication::{ChangeCursor, ChangeLine, ReplicationOptions, describe_change};
@@ -1589,6 +1590,24 @@ impl Engine {
         result
     }
 
+    /// Returns a number that rises with each change of the rules, also of rollups. What [`Self::derived_metrics`]
+    /// returns after it is at least as new.
+    #[must_use]
+    pub fn rules_changes(&self) -> u64 {
+        self.shared.rules.changes()
+    }
+
+    /// Returns each metric whose values are calculated from points of another metric, with that one, for every
+    /// rollup: its name and its values, or the metric of the series into which it calculates.
+    #[must_use]
+    pub fn derived_metrics(&self) -> Vec<(String, MetricName)> {
+        let rules = self.shared.rules.get();
+        let derived = rules.rollups().derived();
+        derived
+            .map(|(metric, source)| (metric.to_owned(), source.clone()))
+            .collect()
+    }
+
     /// Returns how long points are kept in series that no rule matches.
     #[must_use]
     pub fn default_retention(&self) -> Retention {
@@ -1811,12 +1830,28 @@ impl Engine {
     /// have to be looked at.
     #[must_use]
     pub fn find_series(&self, filters: &[LabelFilter], max: usize) -> Vec<SeriesKey> {
-        let found = self.find_shared(filters, max);
+        self.find_series_of(filters, max, &|_| true)
+    }
+
+    /// Does what [`Engine::find_series`] does, but only finds series of the metrics that `metrics` accepts. Others
+    /// don't count for `max`.
+    pub fn find_series_of(
+        &self,
+        filters: &[LabelFilter],
+        max: usize,
+        metrics: Metrics<'_>,
+    ) -> Vec<SeriesKey> {
+        let found = self.find_shared(filters, max, metrics);
         found.iter().map(|key| SeriesKey::clone(key)).collect()
     }
 
-    /// Does what [`Engine::find_series`] does, and returns the series in the form that is cheap to keep.
-    fn find_shared(&self, filters: &[LabelFilter], max: usize) -> Vec<Arc<SeriesKey>> {
+    /// Does what [`Engine::find_series_of`] does, and returns the series in the form that is cheap to keep.
+    fn find_shared(
+        &self,
+        filters: &[LabelFilter],
+        max: usize,
+        metrics: Metrics<'_>,
+    ) -> Vec<Arc<SeriesKey>> {
         let descriptions = &self.shared.descriptions;
         let count = |filter: &&LabelFilter| {
             let memory = self.shared.read_memory();
@@ -1841,6 +1876,7 @@ impl Engine {
                 let part = next_part();
                 let is_last = part.len() < SERIES_PER_LOCK;
                 let part = part.into_iter();
+                let part = part.filter(|series| metrics(series.metric.as_str()));
                 for series in part.filter(|series| descriptions.matches(series, filters)) {
                     found.push(series);
                     *counted += 1;

@@ -33,6 +33,7 @@ use crate::{
     MAX_WAITING_BYTES, Monitor, SharedEngine,
     commands::{Refusal, unknown_rule},
     connection::{Held, Unsent},
+    users::View,
     waiting::{Asked, WaitingReads},
 };
 
@@ -110,6 +111,8 @@ pub struct Queries {
     unsent: Arc<Unsent>,
     /// Those of the user who asks, if it logged in.
     user: Option<Arc<Unsent>>,
+    /// The only metrics that the user who asks may use, if there is a limit.
+    view: Option<Arc<View>>,
     /// How long a finished query waits for room for its answer.
     wait: Duration,
     /// How much memory those that wait for their turn may take together while memory isn't short.
@@ -204,6 +207,7 @@ impl Queries {
             unsent: Arc::default(),
             max_waiting: WaitingReads::share(MAX_WAITING_BYTES),
             user: None,
+            view: None,
             wait: Duration::from_secs(60),
             concurrency,
             withheld: Arc::default(),
@@ -268,15 +272,22 @@ impl Queries {
         }
     }
 
-    /// Returns the same queue, whose answers also count for a user, if there is one.
-    pub fn for_user(&self, user: Option<&Arc<Unsent>>) -> Cow<'_, Self> {
-        match user {
-            None => Cow::Borrowed(self),
-            Some(user) => Cow::Owned(Self {
-                user: Some(Arc::clone(user)),
-                ..self.clone()
-            }),
+    /// Returns the same queue, whose answers also count for a user, if there is one, and which only finds the metrics
+    /// that it may use, if there is a limit.
+    pub fn for_user(&self, user: Option<&Arc<Unsent>>, view: Option<&Arc<View>>) -> Cow<'_, Self> {
+        if user.is_none() && view.is_none() {
+            return Cow::Borrowed(self);
         }
+        Cow::Owned(Self {
+            user: user.cloned(),
+            view: view.cloned(),
+            ..self.clone()
+        })
+    }
+
+    /// Returns the only metrics that the user who asks may use, if there is a limit.
+    pub fn view(&self) -> Option<&View> {
+        self.view.as_deref()
     }
 
     /// Sets what queries answer if points that they need can't be read.
@@ -337,7 +348,14 @@ impl Queries {
         write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
     ) -> Result<Answered<T>, Refusal> {
         self.run((), move |reader, ()| {
-            reader.answer(&read()?, point_bytes, write)
+            let query = read()?;
+            // It was checked when it arrived, with the same metrics. A second reading is checked again.
+            if let nova_query::Selection::Matching(selector) = query.selection()
+                && !reader.allows(selector.metric.as_str())
+            {
+                return Err(crate::users::metric_not_allowed(selector.metric.as_str()));
+            }
+            reader.answer(&query, point_bytes, write)
         })
         .await
     }
@@ -371,9 +389,14 @@ impl Queries {
             let limit = runner.names(limit, DEFAULT_LIST_LIMIT);
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
             let after = after.as_deref();
-            let found = runner
-                .engine
-                .list(&listed, after, limit, limits, cancellation);
+            let engine = &runner.engine;
+            let found = match &runner.view {
+                Some(view) => {
+                    let metrics = |metric: &str| view.allows(metric);
+                    engine.list_of(&listed, after, limit, limits, cancellation, &metrics)
+                }
+                None => engine.list(&listed, after, limit, limits, cancellation),
+            };
             let Names { names, has_more } =
                 found.map_err(|error| Refusal::new(error.code(), error))?;
             Ok(write_list(&NameList { names, has_more }))
@@ -386,7 +409,14 @@ impl Queries {
         self.run(command, move |runner, TopCommand { kind, limit }| {
             let limit = runner.names(limit, DEFAULT_TOP_LIMIT);
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
-            let found = runner.engine.largest(&kind, limit, limits, cancellation);
+            let engine = &runner.engine;
+            let found = match &runner.view {
+                Some(view) => {
+                    let metrics = |metric: &str| view.allows(metric);
+                    engine.largest_of(&kind, limit, limits, cancellation, &metrics)
+                }
+                None => engine.largest(&kind, limit, limits, cancellation),
+            };
             let names = found.map_err(|error| Refusal::new(error.code(), error))?;
             Ok(write_top(&kind, &names))
         })
@@ -509,6 +539,7 @@ impl Queries {
             cancellation: cancellation.0.clone(),
             monitor: Arc::clone(&self.monitor),
             incomplete: self.incomplete,
+            view: self.view.clone(),
         };
         Turn {
             runner,
@@ -584,9 +615,16 @@ pub struct QueryRunner {
     pub cancellation: Cancellation,
     monitor: Arc<Monitor>,
     incomplete: IncompleteAnswers,
+    /// The only metrics that the user who asks may use, if there is a limit.
+    pub view: Option<Arc<View>>,
 }
 
 impl QueryRunner {
+    /// Returns whether the user who asks may use a metric.
+    pub fn allows(&self, metric: &str) -> bool {
+        self.view.as_ref().is_none_or(|view| view.allows(metric))
+    }
+
     /// Runs a query, and returns what becomes of its result. See [`Queries::answer_with`].
     fn answer<T>(
         &self,
@@ -866,6 +904,7 @@ pub(crate) mod tests {
             cancellation: Cancellation::new(),
             monitor: Arc::default(),
             incomplete: IncompleteAnswers::Answer,
+            view: None,
         };
         runner.query(&validate(command(query)).unwrap()).unwrap();
         runner.cancellation.memory_bytes()
@@ -1102,6 +1141,7 @@ pub(crate) mod tests {
                 cancellation: Cancellation::new(),
                 monitor: Arc::default(),
                 incomplete: IncompleteAnswers::Answer,
+                view: None,
             };
             let query = validate(command(&format!("QUERY cpu 0 {end}"))).unwrap();
             runner.query(&query).unwrap();
@@ -1139,6 +1179,7 @@ pub(crate) mod tests {
             cancellation: cancellation.clone(),
             monitor: Arc::default(),
             incomplete: IncompleteAnswers::Answer,
+            view: None,
         };
         let (range, query) = (Cancellation::new(), Cancellation::new());
         let cpu: SeriesKey = "cpu".parse().unwrap();
