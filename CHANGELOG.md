@@ -38,7 +38,8 @@ Nova has not had a release yet.
   every protocol. Another name is refused with `NOPERM`, which says the same whether the metric exists. Lists, counts,
   `TS.MGET`, `TS.MRANGE`, and PromQL find only series of those metrics, as if there were no others, and `INFO`,
   `RETENTION`, `ROLLUP`, and `TS.INFO` leave out the rest. Rollups made of others' points are as if they weren't
-  there. Such users can't have `admin` or `replicate`. [Users](docs/OPERATIONS.md#users)
+  there. Such users can't have `admin` or `replicate`. [Users](docs/OPERATIONS.md#users), and
+  [a guide](docs/guides/teams.md) for sharing a server between teams.
 - **Upgrades have rules, a guide, and a command.** [RFC 0023](docs/rfcs/0023-upgrades.md) is accepted: every version
   opens the files of every release before it, and before 1.0, going back after an upgrade means restoring the backup
   from before it. A data directory can have a file `NEEDS` with the lowest version that reads it. A version that is

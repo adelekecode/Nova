@@ -347,7 +347,8 @@ metrics = ["team_a_*", "shared_uptime"]
   rollup waits for. What such a user still learns of the server as a whole is what every client has to know: that it
   is full, when `SERIES_LIMIT`, `MEMORY_LIMIT`, or `DISK_FULL` refuses a write, with the limit that the settings name,
   and how fast it answers.
-- `MEMORY` without a selector, `/metrics`, and `/status` are about all series, and are refused with `NOPERM`.
+- `MEMORY` without a selector, `/metrics`, and `/status` are about all series, and are refused with `NOPERM`. On a
+  status address that only this machine can reach, `/metrics` and `/status` need [no login](#monitoring) for anyone.
 - Such a user can't have the right `admin` or `replicate`, which are about every series. A users file in which one has
   is refused, with the line.
 - A refusal is in the [record](#who-did-what), with the user and the command. The limit is the one that the file has
