@@ -6162,8 +6162,14 @@ async fn a_replica_sets_aside_the_points_that_a_needed_copy_lacks() {
         answer.contains(&format!("copy_lacked=replaced/{name}")),
         "{answer}"
     );
-    hub.copy_held_at.store(0, Ordering::Relaxed);
+    // Reading and writing the points can take long. The replica needs the connection no more by then: it outlasts how
+    // long either side waits for the other, and the same copy goes on, without a new one.
+    sleep(super::REPLICA_SILENCE + Duration::from_secs(5)).await;
+    hub.copy_held_at.store(3, Ordering::Relaxed);
     wait_until("the copy is ready", || hub.has_copy()).await;
+    // The last step of the same copy, after its rename: a new one would have stopped at its first.
+    assert_eq!(hub.copy_reached.load(Ordering::Relaxed), 2);
+    hub.copy_held_at.store(0, Ordering::Relaxed);
     drop(hub);
     let monitor = Arc::clone(&replica.monitor);
     replica.stop().await;

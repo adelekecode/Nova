@@ -524,13 +524,13 @@ impl Hub {
         });
     }
 
-    /// Holds a copy that is being written at the step `at`, while tests ask for that, for 20 seconds at most, so that a
-    /// test that fails meanwhile ends.
+    /// Holds a copy that is being written at the step `at`, while tests ask for that, for 45 seconds at most, so that a
+    /// test that fails meanwhile ends, and one can outlast how long the primary waits after the last part.
     #[cfg(test)]
     fn hold_copy(&self, at: u8) {
         use std::sync::atomic::Ordering;
         self.copy_reached.store(at, Ordering::Relaxed);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(45);
         while self.copy_held_at.load(Ordering::Relaxed) == at && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -767,8 +767,8 @@ fn keep_what_the_copy_lacks(
             .unwrap_or_default();
         warn!(
             file = %path.display(),
-            "the copy from the primary lacks {} that this replica has, so they are set aside before the copy goes in \
-             place. nova-server changes lists them",
+            "the copy from the primary may lack {} that this replica has, by the series and times that its notes name, \
+             so they are set aside before the copy goes in place. nova-server changes lists them",
             summary.describe()
         );
         hub.note_lacked(&name, &summary);

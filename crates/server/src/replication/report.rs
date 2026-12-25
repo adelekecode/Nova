@@ -529,8 +529,8 @@ impl Report {
             line(
                 "copy_lacked",
                 format!(
-                    "replaced/{name}: {holds} that this server had and a copy from the primary lacked. nova-server \
-                     changes lists them"
+                    "replaced/{name}: {holds} that this server had and a copy from the primary may have lacked, by the \
+                     series and times that its notes name. nova-server changes lists them"
                 ),
             );
         }

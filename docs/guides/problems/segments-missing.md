@@ -73,7 +73,7 @@ it again by itself, and the count ends. Restoring a backup to a new data directo
   answers reads until the copy is complete; then it starts again with it. Meanwhile it still stands in elections and
   can be promoted, with its own data. If the copy's notes say that it lacks points which the replica still has, the
   replica drops the copy before its segments come, keeps its data, warns, and asks again after a week at the earliest.
-  A copy that a replica needs, to follow at all, is kept: the points that it lacks and the replica has go to
+  A copy that a replica needs, to follow at all, is kept: the points that it may lack and the replica has go to
   `replaced/copy-<time>.changes` first. `nova-cli REPLICA` names the file as `copy_lacked`, and `nova-server changes`
   prints its points as commands.
   The tries still count, but stay a day short of the limit, or at none for a limit of a day or less, and the line says

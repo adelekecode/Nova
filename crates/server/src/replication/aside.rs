@@ -209,7 +209,7 @@ pub fn set_aside_lacked(
         return Ok(None);
     }
     if let Some(newest) = newest_lacked(&replaced)
-        && fs::read(&newest).ok() == fs::read(&temporary).ok()
+        && is_same(&newest, &temporary)
     {
         fs::remove_file(&temporary)
             .with_context(|| format!("failed to delete {}", temporary.display()))?;
@@ -221,6 +221,43 @@ pub fn set_aside_lacked(
     };
     finish().with_context(|| format!("failed to write {}", path.display()))?;
     Ok(Some((path, summary)))
+}
+
+/// Returns whether two files have the same bytes. The lengths come first, and then the contents in parts, so that large
+/// files take little memory. A file that can't be read counts as different.
+fn is_same(one: &Path, other: &Path) -> bool {
+    let compare = || -> io::Result<bool> {
+        let (one, other) = (File::open(one)?, File::open(other)?);
+        if one.metadata()?.len() != other.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut one, mut other) = (io::BufReader::new(one), io::BufReader::new(other));
+        let (mut ones, mut others) = (vec![0; READ_BYTES], vec![0; READ_BYTES]);
+        loop {
+            let read = read_full(&mut one, &mut ones)?;
+            if read != read_full(&mut other, &mut others)? || ones[..read] != others[..read] {
+                return Ok(false);
+            }
+            if read == 0 {
+                return Ok(true);
+            }
+        }
+    };
+    compare().unwrap_or(false)
+}
+
+/// Fills `buffer` as far as the file goes. Returns how many bytes it read.
+fn read_full(file: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut read = 0;
+    while read < buffer.len() {
+        match file.read(&mut buffer[read..]) {
+            Ok(0) => break,
+            Ok(more) => read += more,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(read)
 }
 
 /// Returns how many bytes [`set_aside_lacked`] writes for `notes`, so that the disk can be checked for room first.
@@ -322,8 +359,10 @@ fn new_name(replaced: &Path, term: impl std::fmt::Display) -> PathBuf {
 /// Returns an error if the file can't be read, isn't a file of changes, or is damaged. What came before the damage is
 /// printed.
 pub fn print_changes(path: &Path, out: &mut impl Write) -> anyhow::Result<Summary> {
-    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let mut input = bytes.as_slice();
+    let opened = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
+    // Change by change, so that a large file takes no more memory than its largest change.
+    let mut left = opened.metadata()?.len();
+    let mut input = io::BufReader::new(opened);
     let mut header = [0; MAGIC.len() + 8];
     if input.read_exact(&mut header).is_err() || &header[..MAGIC.len()] != MAGIC {
         bail!(
@@ -342,8 +381,8 @@ pub fn print_changes(path: &Path, out: &mut impl Write) -> anyhow::Result<Summar
     if is_lacked {
         writeln!(
             out,
-            "# Points that this server had and a copy from the primary lacked, as commands. Nova sends none of them \
-             again by itself: the primary's data decides."
+            "# Points that this server had and a copy from the primary may lack, as commands: the copy's notes name \
+             these series and times. Nova sends none of them again by itself: the primary's data decides."
         )?;
     } else {
         writeln!(
@@ -363,23 +402,30 @@ pub fn print_changes(path: &Path, out: &mut impl Write) -> anyhow::Result<Summar
              was in place. Nobody needs to send them."
         )?;
     }
-    while !input.is_empty() {
+    left = left.saturating_sub(header.len() as u64);
+    let mut payload = Vec::new();
+    while left > 0 {
         let position = summary.after + summary.changes + 1;
         let damaged = || format!("{} is damaged at change {position}", path.display());
         let mut len = [0; 4];
         input.read_exact(&mut len).with_context(damaged)?;
-        let len = usize::try_from(u32::from_le_bytes(len))?;
-        if input.len() < len + 4 {
+        let len = u64::from(u32::from_le_bytes(len));
+        // The length is checked against what is left before anything is read for it, so a damaged one costs no memory.
+        if left < 4 + len + 4 {
             bail!(damaged());
         }
-        let (payload, rest) = input.split_at(len);
-        let (checksum, rest) = rest.split_at(4);
-        input = rest;
-        if crc32fast::hash(payload).to_le_bytes() != checksum {
+        left -= 4 + len + 4;
+        payload.resize(usize::try_from(len)?, 0);
+        let mut checksum = [0; 4];
+        input
+            .read_exact(&mut payload)
+            .and_then(|()| input.read_exact(&mut checksum))
+            .with_context(damaged)?;
+        if crc32fast::hash(&payload).to_le_bytes() != checksum {
             bail!(damaged());
         }
         writeln!(out, "# change {position}")?;
-        for line in summary.add(payload).with_context(damaged)? {
+        for line in summary.add(&payload).with_context(damaged)? {
             writeln!(out, "{line}")?;
         }
     }
@@ -573,5 +619,41 @@ mod tests {
                 .is_none()
         );
         assert_eq!(fs::read_dir(&replaced).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_damaged_file_is_printed_up_to_the_damage() {
+        let directory = tempdir().unwrap();
+        let engine = engine(directory.path());
+        for timestamp in 1..=3 {
+            let point = Point::new(timestamp * 1000, 2.5);
+            engine.write("cpu".parse().unwrap(), &point).unwrap();
+        }
+        let last = engine.durable_position().unwrap().unwrap();
+        let (path, _) = set_aside(&engine, directory.path(), 3, 0, last).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let first = (MAGIC.len() + 8) as u64;
+        let first_len = u64::from(u32::from_le_bytes(bytes[24..28].try_into().unwrap()));
+        let second = usize::try_from(first + 4 + first_len + 4).unwrap();
+        // Cut in the middle of the last change, and a length far beyond the end of the file.
+        let mut cut = bytes.clone();
+        cut.truncate(bytes.len() - 3);
+        let mut long = bytes.clone();
+        long[second..second + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        for (name, damaged) in [("cut.changes", cut), ("long.changes", long)] {
+            let damaged_path = directory.path().join(name);
+            fs::write(&damaged_path, damaged).unwrap();
+            let mut listed = Vec::new();
+            let error = print_changes(&damaged_path, &mut listed).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("is damaged at change"),
+                "{error:#}"
+            );
+            let listed = String::from_utf8(listed).unwrap();
+            assert!(
+                listed.contains("\nWRITE cpu 1000 2.5\n"),
+                "{name}: {listed}"
+            );
+        }
     }
 }

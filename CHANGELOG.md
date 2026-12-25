@@ -9,7 +9,8 @@ Nova has not had a release yet.
 ### Added
 
 - **A replica keeps the points that a copy from its primary lacks.** Before a copy that it needs goes in place, the
-  replica writes its points that the copy's notes say the primary can't read to `replaced/copy-<time>.changes`.
+  replica writes its points in the series and times that the copy's notes say the primary can't read to
+  `replaced/copy-<time>.changes`.
   `REPLICA` and `/status` name the file as `copy_lacked`, and `nova-server changes` prints it.
 - **A replica that its primary refuses with `DIVERGED` goes on by itself.** It writes the changes that only it has to a
   file in `replaced/`, gets a new copy, and follows again, at most once a day. `REPLICA` and `/status` name the file,
