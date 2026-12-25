@@ -2173,7 +2173,7 @@ mod tests {
     };
     use crate::{
         Access, Password, Right, ServerLimits, Services, Users,
-        admin::Audit,
+        admin::{self, Audit},
         describe_user,
         incoming::Incoming,
         monitor::Monitor,
@@ -2388,7 +2388,9 @@ mod tests {
         let mut deletion = Box::pin(ask(b"DELETE cpu ALL\n"));
         timeout(short, &mut deletion).await.unwrap_err();
         stop.send(true).unwrap();
-        assert_eq!(timeout(short, deletion).await.unwrap(), "OK\n");
+        // The deletion itself can still wait for the disk. This is less than what a client waits for the file.
+        let answer = timeout(admin::PATIENCE / 2, deletion).await;
+        assert_eq!(answer.unwrap(), "OK\n");
     }
 
     #[tokio::test]
