@@ -247,6 +247,9 @@ impl Hub {
             Some(held) => Some(held),
             None if force => Some(self.hold_old_data()?),
             None if self.lacks_data() => return Err(self.copy_incomplete_without_force()),
+            // It goes on with its own data, which lacks only the segment that it can't read, and what the primary
+            // confirmed since this replica asked for the copy.
+            None if self.asks_for_lost() => Some(self.hold_old_data()?),
             None => None,
         };
         let old_data = held.is_some();
@@ -596,6 +599,7 @@ impl Hub {
             drop(mark);
             self.wants_copy
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.end_lost_copy();
             *self.lock_copying_from() = None;
             // A change that it refused belongs to the old primary.
             match super::refused::Refused::remove(self.directory()) {

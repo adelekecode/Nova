@@ -68,8 +68,8 @@ pub use descriptions::{
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
 pub use gaps::{
-    Covered, GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS, MAX_GAPS_BYTES, gaps_path,
-    load_gaps, repeats_blocks, store_gaps,
+    Covered, FILE_NAME as GAPS_FILE_NAME, GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS,
+    MAX_GAPS_BYTES, gaps_path, load_gaps, repeats_blocks, store_gaps, uncovered,
 };
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
 pub use lost::{

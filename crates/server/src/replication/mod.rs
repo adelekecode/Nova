@@ -14,6 +14,7 @@ mod failover;
 mod fit;
 mod frames;
 mod lag;
+mod lost;
 mod primary;
 mod promote;
 mod refused;
@@ -118,6 +119,7 @@ pub struct Prepared {
     failover: Option<failover::Plan>,
     connect: Connect,
     wants_copy: bool,
+    lost_copy: lost::LostCopy,
 }
 
 /// Makes the settings for following the primary at an address, from the settings of this server.
@@ -198,12 +200,17 @@ pub fn prepare(
     // Also true if an earlier start ended before the first log with positions, as its files are there.
     let had_data = state.role == Role::Primary && has_data(directory)?;
     save_in(directory, &path, &state)?;
-    if state.role == Role::Replica {
-        copy::install(directory, &path, &mut state)?;
-    } else if state.role != Role::Witness {
-        nova_engine::remove_copies(directory).context("failed to delete copies for replicas")?;
-    }
+    let installed = if state.role == Role::Replica {
+        copy::install(directory, &path, &mut state)?.is_some()
+    } else {
+        if state.role != Role::Witness {
+            nova_engine::remove_copies(directory)
+                .context("failed to delete copies for replicas")?;
+        }
+        false
+    };
     let wants_copy = rejoin::wants_copy(directory, state.role)?;
+    let lost_copy = lost::at_start(directory, state.role, installed)?;
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
     let follow = if state.role == Role::Replica {
         Some(client_options(&state.address, settings)?)
@@ -217,6 +224,7 @@ pub fn prepare(
     Ok(Some(Prepared {
         connect,
         wants_copy,
+        lost_copy,
         keep_log_bytes: settings
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory)),
@@ -570,6 +578,8 @@ pub struct Hub {
     connect: Connect,
     /// Set once this replica's own changes were set aside, until it has a new copy.
     wants_copy: AtomicBool,
+    /// Whether this replica asks for a copy because a segment can't be read, and when it may ask again.
+    lost_copy: Mutex<lost::LostCopy>,
     /// Closed while a person promotes this replica with its old data: a copy from the primary that completes meanwhile
     /// isn't put in place. Whoever renames the copy or makes the server the primary holds it.
     copy_gate: Mutex<bool>,
@@ -664,6 +674,7 @@ impl Hub {
             failover,
             connect,
             wants_copy,
+            lost_copy,
         } = prepared;
         let (durable, _) = watch::channel(());
         // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
@@ -692,6 +703,7 @@ impl Hub {
             voting: failover.map(failover::Voting::new),
             connect,
             wants_copy: AtomicBool::new(wants_copy),
+            lost_copy: Mutex::new(lost_copy),
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
             copying_from: Mutex::default(),
@@ -745,13 +757,11 @@ impl Hub {
                 hub.durable.send_replace(());
             }
         }));
-        let state = hub.lock_state();
         info!(
-            role = state.role.name(),
+            role = hub.role().name(),
             position = engine.replication_position(),
             "replication is on"
         );
-        drop(state);
         hub
     }
 
@@ -1239,7 +1249,7 @@ impl Hub {
             stream,
             last,
             newest_record: self.newest_record(),
-            wants_copy: self.wants_copy.load(Ordering::Relaxed),
+            wants_copy: self.wants_copy.load(Ordering::Relaxed) || self.asks_for_lost(),
         })
     }
 

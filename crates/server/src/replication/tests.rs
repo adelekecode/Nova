@@ -5748,3 +5748,248 @@ async fn a_former_primary_of_other_data_never_mixes_it_with_another_primary() {
     other.stop().await;
     primary.stop().await;
 }
+
+/// The segments in a directory of segments that have a copy of their index, in order.
+fn segments_with_index(segments: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(segments) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.extension().is_some_and(|extension| extension == "seg")
+                && path.with_extension("index").exists()
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A primary and a replica that both have `cpu` at 1 to 8 in small segments, and then each lost a segment: the replica
+/// its newest, and the primary its oldest if `primary_loses`. Both run again, the primary on its address.
+struct LostSegment {
+    primary_directory: TempDir,
+    replica_directory: TempDir,
+    primary: Server,
+    replica: Server,
+}
+
+async fn lost_segment(primary_loses: bool) -> LostSegment {
+    let primary_directory = data_directory();
+    let primary = Server::start_with(
+        primary_directory.path(),
+        &primary_settings(),
+        small_segments(),
+    )
+    .await;
+    write(primary.address, "cpu", 1..=8).await;
+    let replica_directory = data_directory();
+    let replica = Server::start_with(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        small_segments(),
+    )
+    .await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu").len() == 8
+    })
+    .await;
+    let segments = |directory: &TempDir| directory.path().join("segments");
+    wait_until("both have segments with copies of their indexes", || {
+        segments_with_index(&segments(&replica_directory)).len() >= 3
+            && segments_with_index(&segments(&primary_directory)).len() >= 3
+    })
+    .await;
+    replica.stop().await;
+    let replica_lost = segments_with_index(&segments(&replica_directory));
+    std::fs::remove_file(replica_lost.last().unwrap()).unwrap();
+    let address = primary.address;
+    let primary = if primary_loses {
+        primary.stop().await;
+        let primary_lost = segments_with_index(&segments(&primary_directory));
+        std::fs::remove_file(&primary_lost[0]).unwrap();
+        let listener = bind_again(address).await;
+        Server::start_on(
+            listener,
+            primary_directory.path(),
+            &primary_settings(),
+            small_segments(),
+        )
+    } else {
+        primary
+    };
+    let replica = Server::start_with(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        small_segments(),
+    )
+    .await;
+    assert_eq!(replica.engine.status().unusable_segments, 1);
+    LostSegment {
+        primary_directory,
+        replica_directory,
+        primary,
+        replica,
+    }
+}
+
+/// Has the replica of [`LostSegment`] ask for a copy, as it does once a segment has failed for an hour.
+fn ask_for_lost_copy(hub: &Hub) {
+    let now = super::refused::now_ms();
+    let hour_ago = i64::try_from(now).unwrap() - 60 * 60 * 1000;
+    hub.look_at_lost(Some(hour_ago), now);
+    assert!(hub.asks_for_lost());
+}
+
+/// A replica that can't read a segment asks for a new copy, keeps its data until the copy is complete, and stands in
+/// elections meanwhile. Once the copy is in place, it has every point again, and follows the primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_cant_read_a_segment_gets_a_new_copy() {
+    let LostSegment {
+        primary_directory: _primary_directory,
+        replica_directory,
+        primary,
+        replica,
+    } = lost_segment(false).await;
+    let kept = replica.timestamps("cpu");
+    assert!(kept.len() < 8, "{kept:?}");
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    // Not before it has failed for an hour.
+    let now = super::refused::now_ms();
+    hub.look_at_lost(Some(i64::try_from(now).unwrap() - 60_000), now);
+    assert!(!hub.asks_for_lost());
+    hub.copy_held_at.store(3, Ordering::Relaxed);
+    ask_for_lost_copy(&hub);
+    assert!(!hub.lacks_data());
+    let lost = super::lost::LostCopy::read(replica_directory.path()).unwrap();
+    assert!(lost.is_asked);
+    // Not again while it is asked for.
+    hub.look_at_lost(
+        Some(i64::try_from(now).unwrap() - 60 * 60 * 1000),
+        now + 1000,
+    );
+    assert_eq!(
+        super::lost::LostCopy::read(replica_directory.path()).unwrap(),
+        lost
+    );
+    wait_until("the copy begins", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 3
+    })
+    .await;
+    assert_eq!(replica.timestamps("cpu"), kept);
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    wait_until("the copy is ready", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    assert_eq!(replica.timestamps("cpu"), (1..=8).collect::<Vec<_>>());
+    assert_eq!(replica.engine.status().unusable_segments, 0);
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    assert!(!hub.asks_for_lost());
+    let after = super::lost::LostCopy::read(replica_directory.path()).unwrap();
+    assert_eq!(
+        after,
+        super::lost::LostCopy {
+            is_asked: false,
+            ..lost
+        }
+    );
+    drop(hub);
+    write(primary.address, "cpu", 9..=9).await;
+    wait_until("the replica follows the primary", || {
+        replica.timestamps("cpu").len() == 9
+    })
+    .await;
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A copy whose notes say that it lacks points which the replica still has would take them. The replica drops it before
+/// its segments come, keeps its own data, follows the primary again, and asks again only after a week.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_keeps_its_data_when_the_copy_lacks_other_points() {
+    let LostSegment {
+        primary_directory: _primary_directory,
+        replica_directory,
+        primary,
+        replica,
+    } = lost_segment(true).await;
+    let kept = replica.timestamps("cpu");
+    let on_primary = primary.timestamps("cpu");
+    let only_here: Vec<_> = kept
+        .iter()
+        .filter(|timestamp| !on_primary.contains(timestamp))
+        .copied()
+        .collect();
+    assert!(!only_here.is_empty(), "{kept:?} {on_primary:?}");
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    let asked_at = super::refused::now_ms();
+    ask_for_lost_copy(&hub);
+    wait_until("the replica drops the copy", || !hub.asks_for_lost()).await;
+    let lost = super::lost::LostCopy::read(replica_directory.path()).unwrap();
+    assert!(!lost.is_asked);
+    assert!(
+        lost.next_ms >= asked_at + 7 * 24 * 60 * 60 * 1000,
+        "{lost:?}"
+    );
+    assert!(!hub.has_copy());
+    drop(hub);
+    for name in [super::copy::PARTIAL_NAME, super::copy::INCOMING_NAME] {
+        let path = replica_directory.path().join(name);
+        wait_until("what the copy left is gone", || !path.exists()).await;
+    }
+    assert_eq!(replica.timestamps("cpu"), kept);
+    write(primary.address, "cpu", 9..=9).await;
+    wait_until("the replica follows the primary again", || {
+        replica.timestamps("cpu").contains(&9)
+    })
+    .await;
+    let now = replica.timestamps("cpu");
+    assert!(only_here.iter().all(|timestamp| now.contains(timestamp)));
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica that receives a copy only because it can't read a segment can be promoted meanwhile: it goes on with its
+/// own data, and the copy ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_is_promoted_while_a_copy_for_a_lost_segment_runs() {
+    let LostSegment {
+        primary_directory: _primary_directory,
+        replica_directory,
+        primary,
+        replica,
+    } = lost_segment(false).await;
+    let kept = replica.timestamps("cpu");
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.copy_held_at.store(3, Ordering::Relaxed);
+    ask_for_lost_copy(&hub);
+    wait_until("the copy begins", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 3
+    })
+    .await;
+    let answer = &ask(replica.address, &["REPLICA PROMOTE"]).await[0];
+    assert!(answer.starts_with("OK "), "{answer}");
+    assert_eq!(hub.role(), Role::Primary);
+    assert!(!hub.asks_for_lost());
+    assert!(
+        !super::lost::LostCopy::read(replica_directory.path())
+            .unwrap()
+            .is_asked
+    );
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    let partial = replica_directory.path().join(super::copy::PARTIAL_NAME);
+    wait_until("what the copy left is gone", || !partial.exists()).await;
+    assert!(!hub.has_copy());
+    drop(hub);
+    assert_eq!(replica.timestamps("cpu"), kept);
+    write(replica.address, "cpu", 20..=20).await;
+    replica.stop().await;
+    primary.stop().await;
+}

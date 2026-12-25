@@ -128,8 +128,9 @@ pub fn install(
         .and_then(|name| name.to_str())
         .unwrap_or(nova_replication::STATE_FILE_NAME);
     // What a voter stored has to outlive the data: a voter that forgot its vote could vote twice in a term. Changes that
-    // only an old primary had stay too, and so does what a replica refused, which counts the copies that it cost. The
-    // file that asks for this copy goes with the old data.
+    // only an old primary had stay too, and so does what a replica refused, which counts the copies that it cost, and
+    // when one that can't read a segment may ask for the next copy. The file that asks for this copy goes with the old
+    // data.
     let keep = [
         state_name,
         COPIED_NAME,
@@ -137,6 +138,7 @@ pub fn install(
         super::failover::OFF_FILE_NAME,
         super::aside::REPLACED_DIRECTORY,
         super::refused::REFUSED_NAME,
+        super::lost::LOST_COPY_NAME,
     ];
     let Some(about) = About::read(&incoming.join(ABOUT_NAME))? else {
         if directory.join(nova_engine::MOVING_COPY_FILE_NAME).exists() {
@@ -403,6 +405,10 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     for file in &files {
         relative_path(&file.path)?;
     }
+    // A copy that the replica asked for only because a segment can't be read mustn't take points that only the replica
+    // has.
+    let checks_notes =
+        hub.asks_for_lost() && !hub.wants_copy.load(std::sync::atomic::Ordering::Relaxed);
     hub.note_copy(&about);
     info!(
         position = %about.position,
@@ -418,7 +424,7 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
             .copy_writer
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let written = write_copy(&writer, &directory, &about, &files, received);
+        let written = write_copy(&writer, &directory, &about, &files, checks_notes, received);
         // A copy that wasn't renamed takes no room: the next one begins from nothing, and a disk that is full may
         // have room again for a promotion. Nor does one that the server dropped once it became the primary.
         if written.is_err()
@@ -569,6 +575,7 @@ fn write_copy(
     directory: &Path,
     about: &About,
     files: &[CopiedFile],
+    checks_notes: bool,
     mut parts: mpsc::Receiver<Received>,
 ) -> anyhow::Result<()> {
     ensure!(
@@ -584,6 +591,11 @@ fn write_copy(
     let root = partial.join(FILES_NAME);
     fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;
     let mut open: Option<(u32, File, u64)> = None;
+    let mut are_notes_checked = !checks_notes;
+    // The notes come before the segments, since the files come in the order of their paths.
+    let notes_file = files
+        .iter()
+        .position(|file| file.path == nova_engine::GAPS_FILE_NAME);
     loop {
         let Some(part) = parts.blocking_recv() else {
             bail!("the copy ended early");
@@ -608,6 +620,11 @@ fn write_copy(
             bail!("the primary sent part of file {number}, which the copy doesn't have");
         };
         if open.as_ref().is_none_or(|(open, ..)| *open != number) {
+            let has_notes = notes_file.is_none_or(|at| at < number as usize);
+            if !are_notes_checked && has_notes && file.path.starts_with("segments/") {
+                check_notes(hub, &root)?;
+                are_notes_checked = true;
+            }
             let path = root.join(relative_path(&file.path)?);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
@@ -639,7 +656,34 @@ fn write_copy(
     if let Some((_, done, _)) = open {
         done.sync_all()?;
     }
+    if !are_notes_checked {
+        check_notes(hub, &root)?;
+    }
     finish_copy(hub, directory, about, files)
+}
+
+/// Drops a copy whose notes say that it lacks points which this replica doesn't say it lacks: in place of the
+/// replica's data, it would take them. The replica keeps its data and follows the primary again. So it does if they
+/// can't be read, and asks again a day after it asked, as for any copy that it asks for because a segment can't be read.
+fn check_notes(hub: &Hub, root: &Path) -> anyhow::Result<()> {
+    let lacking = match hub.engine.lacks_beyond(root) {
+        Ok(lacking) => lacking,
+        Err(error) => {
+            hub.end_lost_copy();
+            return Err(error).context(
+                "can't read the notes of the copy from the primary, so the replica keeps its own data and drops the \
+                 copy",
+            );
+        }
+    };
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    hub.drop_lost_copy(&lacking);
+    bail!(
+        "the copy from the primary lacks points that this replica still has, so the replica keeps its own data and \
+         drops the copy"
+    )
 }
 
 /// Checks every file of a copy that was written, and renames it, so that it goes in place.
