@@ -9,6 +9,7 @@ mod concurrency;
 mod config;
 mod connection;
 mod features;
+mod given_up;
 pub mod heaps;
 mod hosts;
 #[cfg(feature = "http")]
@@ -593,6 +594,8 @@ struct Services {
     replication: Option<Arc<replication::Hub>>,
     /// Watches memory as long as there are services.
     _pressure: Arc<Stopped>,
+    /// Records the segments that the engine gives up.
+    _given_up: Arc<Stopped>,
     /// Makes the views of users that may only use some metrics again when the rules or the users change.
     _views: Option<Arc<Stopped>>,
 }
@@ -654,6 +657,11 @@ impl Services {
             queries,
             monitor: Arc::clone(monitor),
             _pressure: Arc::new(Stopped(watch)),
+            _given_up: Arc::new(Stopped(task::spawn(given_up::record(
+                Arc::clone(engine),
+                Arc::clone(monitor),
+                replication.clone(),
+            )))),
             _views: views,
             unsent,
             incoming: Arc::new(Incoming::new(limits.max_waiting_bytes)),

@@ -174,6 +174,12 @@ pub enum Stage {
     /// A merged segment that the manifest couldn't list for lack of space was given up. Only counted.
     #[cfg(test)]
     MergeGivenUp,
+    /// The notes about the points of a segment that is given up are stored.
+    #[cfg(test)]
+    GiveUpNoted,
+    /// The files of a segment that is given up have second names, but the manifest still lists it.
+    #[cfg(test)]
+    GiveUpKept,
     /// A read of a rollup knows which values it can use, and is about to keep the points for the others.
     #[cfg(test)]
     RollupRead,
@@ -584,6 +590,10 @@ pub struct Checkpointer {
     unusable_at: Option<Instant>,
     /// How often that was tried.
     unusable_tries: usize,
+    /// How long tries of segments that can't be read counted, also before restarts.
+    waiting: nova_storage::Waiting,
+    /// When the last try that counted was, by the clock that never jumps.
+    counted_at: Duration,
     /// When to check the notes about lost points again.
     notes_at: Instant,
     /// When the notes about damaged logs are read again, if there are any.
@@ -625,9 +635,10 @@ impl Checkpointer {
             (!files.store.unusable().is_empty()).then(|| Instant::now() + UNUSABLE_RETRIES[0]);
         drop(files);
         let settling = Settling::start(shared.rules.get(), shared.now());
+        let counted_at = shared.now().steady;
         // There can be segments to merge already.
         shared.signals.request();
-        let checkpointer = Self {
+        let mut checkpointer = Self {
             shared,
             uncommitted: Vec::new(),
             first_log,
@@ -649,6 +660,8 @@ impl Checkpointer {
             without_index_copy,
             unusable_at,
             unusable_tries: 0,
+            waiting: nova_storage::Waiting::default(),
+            counted_at,
             notes_at: Instant::now(),
             damaged_logs_at: Instant::now(),
             settling,
@@ -661,6 +674,7 @@ impl Checkpointer {
         // So that the status is right before the first round. Damage that no one has read yet isn't known.
         let (segments, divided) = checkpointer.sizes_to_merge();
         checkpointer.count_waiting(&segments, &divided);
+        checkpointer.load_waiting();
         thread::Builder::new()
             .name("nova-checkpoint".into())
             .spawn(move || checkpointer.run())
@@ -901,6 +915,7 @@ impl Checkpointer {
         self.unusable_tries += 1;
         let pause = UNUSABLE_RETRIES[self.unusable_tries.min(UNUSABLE_RETRIES.len() - 1)];
         self.unusable_at = is_left.then(|| Instant::now() + pause);
+        self.count_tries();
         if !opened.is_empty() {
             // They may have to be merged, and rollups can go on past them.
             self.shared.signals.request();
@@ -2057,6 +2072,7 @@ impl Drop for ReportStopped<'_> {
     }
 }
 
+pub mod give_up;
 #[cfg(test)]
 mod relief_tests;
 

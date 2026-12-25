@@ -13,6 +13,8 @@ mod disk;
 mod durability;
 mod files;
 mod gaps;
+#[cfg(test)]
+mod give_up_tests;
 mod latest;
 mod logs;
 pub use logs::{KEPT_DIRECTORY_NAME, kept_bytes as kept_log_bytes};
@@ -56,6 +58,7 @@ use backup::Backups;
 pub use backup::{
     BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
 };
+pub use checkpoint::give_up::{GivenUpSegment, SegmentWait};
 use checkpoint::{Checkpointer, Signals, Stage};
 pub use commands::NEWEST_COMMAND;
 use commands::{Command, Record};
@@ -194,6 +197,8 @@ struct Shared {
     metrics: EngineMetrics,
     /// Points on disk that can't be read.
     gaps: GapBook,
+    /// What the background thread found about segments that can't be read.
+    waits: Mutex<checkpoint::give_up::Waits>,
     failures: Mutex<Failures>,
     hook: Hook,
     /// Set if changes have positions for replication.
@@ -415,6 +420,10 @@ pub struct EngineOptions {
     /// for a primary calculates rollups at once, and what it writes then takes the places of its primary's changes. See
     /// [`Engine::set_following`].
     pub is_following: bool,
+    /// After how many hours of failed tries a live segment whose file is missing or damaged is given up while the
+    /// engine runs, as `nova-server repair --accept-loss` would, except that the notes about its points stay. Only the
+    /// hours in which the engine ran and tried count, also across restarts. `None` waits forever. A week by default.
+    pub give_up_hours: Option<u32>,
 }
 
 impl Default for EngineOptions {
@@ -428,6 +437,7 @@ impl Default for EngineOptions {
             disk: DiskLimits::default(),
             replication: None,
             is_following: false,
+            give_up_hours: Some(7 * 24),
         }
     }
 }
@@ -1069,8 +1079,8 @@ impl Engine {
             disk: disk_limits,
             replication,
             is_following,
+            give_up_hours,
         } = options.into();
-        let keep_logs = replication.map(|replication| replication.keep_log_bytes);
         // Recovery removes files, so the lock must be held before it starts.
         let directory_lock = lock_to_open(directory, hook.is_restoring)?;
         // Before the first file that this build writes.
@@ -1095,6 +1105,7 @@ impl Engine {
         let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
+        let keep_logs = replication.map(|options| options.keep_log_bytes);
         logs::remove_before(directory, store.first_log(), keep_logs)?;
         logs::remove_unfinished(directory)?;
 
@@ -1138,6 +1149,7 @@ impl Engine {
             refused: Refused::default(),
             metrics: EngineMetrics::default(),
             gaps,
+            waits: Mutex::new(checkpoint::give_up::Waits::new(give_up_hours)),
             failures: Mutex::default(),
             hook,
             replication: replicating,
@@ -2075,6 +2087,7 @@ impl Engine {
         };
         let is_exhausted = self.shared.signals.is_exhausted();
         let gap_totals = self.shared.gaps.totals();
+        let waits = self.shared.waits();
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         let deletions = memory.deletions();
@@ -2116,7 +2129,27 @@ impl Engine {
             disk_failure,
             is_waiting_for_room: failures.is_waiting_for_room,
             damaged_logs: failures.damaged_logs,
+            // A merge may have removed some since, all of whose points expired.
+            waiting_segments: waits
+                .segments
+                .iter()
+                .filter(|wait| memory.is_unusable(wait.number))
+                .cloned()
+                .collect(),
+            given_up_segments: waits.given_up.clone(),
         }
+    }
+
+    /// Keeps segments that can't be read from being given up while `is_held`, as on a server that follows a primary:
+    /// a new copy from there brings the points back. Tries still count.
+    pub fn hold_give_up(&self, is_held: bool) {
+        self.shared.waits().is_held = is_held;
+    }
+
+    /// Returns the segments that were given up since the last call, so that each can be recorded once.
+    #[must_use]
+    pub fn take_given_up(&self) -> Vec<GivenUpSegment> {
+        std::mem::take(&mut self.shared.waits().untold)
     }
 
     /// Returns the number of stored points.
@@ -2817,6 +2850,10 @@ impl Shared {
     /// Returns which points reads can see.
     fn visible(&self) -> Cutoffs {
         Cutoffs::new(self.rules.get(), self.now().wall)
+    }
+
+    fn waits(&self) -> MutexGuard<'_, checkpoint::give_up::Waits> {
+        self.waits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg_attr(

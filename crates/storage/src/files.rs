@@ -166,7 +166,8 @@ pub fn keep_original(path: &Path) -> Result<PathBuf, StorageError> {
     keep_as(path, "damaged")
 }
 
-/// Does the same as [`keep_original`], with another word at the end of the name.
+/// Does the same as [`keep_original`], with another word at the end of the name. A second name that already is the file,
+/// or a complete copy of it, is used again, so that repeating this after a later step failed adds no files.
 pub fn keep_as(path: &Path, word: &str) -> Result<PathBuf, StorageError> {
     let mut number = 1;
     loop {
@@ -174,6 +175,10 @@ pub fn keep_as(path: &Path, word: &str) -> Result<PathBuf, StorageError> {
         let is_used = backup
             .try_exists()
             .map_err(|error| StorageError::io(&backup, error))?;
+        if is_used && is_same_file(path, &backup)? {
+            sync_parent(&backup)?;
+            return Ok(backup);
+        }
         if !is_used {
             if fs::hard_link(path, &backup).is_ok() {
                 sync_parent(&backup)?;
@@ -183,6 +188,43 @@ pub fn keep_as(path: &Path, word: &str) -> Result<PathBuf, StorageError> {
             return Ok(backup);
         }
         number += 1;
+    }
+}
+
+/// Returns whether two names are of the same file, or of files with the same bytes.
+fn is_same_file(one: &Path, other: &Path) -> Result<bool, StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let first = fs::metadata(one).map_err(|error| StorageError::io(one, error))?;
+        let second = fs::metadata(other).map_err(|error| StorageError::io(other, error))?;
+        if (first.dev(), first.ino()) == (second.dev(), second.ino()) {
+            return Ok(true);
+        }
+        if first.len() != second.len() {
+            return Ok(false);
+        }
+    }
+    let open = |path: &Path| {
+        File::open(path)
+            .map(io::BufReader::new)
+            .map_err(|error| StorageError::io(path, error))
+    };
+    let (mut first, mut second) = (open(one)?, open(other)?);
+    loop {
+        let (left, right) = (
+            io::BufRead::fill_buf(&mut first).map_err(|error| StorageError::io(one, error))?,
+            io::BufRead::fill_buf(&mut second).map_err(|error| StorageError::io(other, error))?,
+        );
+        let length = left.len().min(right.len());
+        if left[..length] != right[..length] {
+            return Ok(false);
+        }
+        if length == 0 {
+            return Ok(left.is_empty() && right.is_empty());
+        }
+        io::BufRead::consume(&mut first, length);
+        io::BufRead::consume(&mut second, length);
     }
 }
 
@@ -269,7 +311,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{copy, disk_space, keep_original};
+    use super::{copy, disk_space, keep_as, keep_original};
 
     #[cfg(unix)]
     mod parts {
@@ -481,6 +523,26 @@ mod tests {
             assert_eq!(fs::read(&backup).unwrap(), [number]);
             fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn a_name_that_already_keeps_the_file_is_used_again() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("1.seg");
+        fs::write(&path, b"some points").unwrap();
+        let first = keep_as(&path, "lost").unwrap();
+        assert!(first.ends_with("1.seg.lost-1"));
+        assert_eq!(keep_as(&path, "lost").unwrap(), first);
+        // Where there are no hard links, a complete copy is used again, but not a part of one.
+        fs::remove_file(&first).unwrap();
+        fs::write(&first, b"some").unwrap();
+        let second = keep_as(&path, "lost").unwrap();
+        assert!(second.ends_with("1.seg.lost-2"));
+        fs::remove_file(&second).unwrap();
+        fs::write(&second, b"some points").unwrap();
+        assert_eq!(keep_as(&path, "lost").unwrap(), second);
+        let names = fs::read_dir(directory.path()).unwrap().count();
+        assert_eq!(names, 3);
     }
 
     #[test]

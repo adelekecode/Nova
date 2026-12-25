@@ -1074,6 +1074,12 @@ know before:
 - An interrupted command can be repeated. Until then, answers go on to say what they may lack.
 - Each replica that got the same notes with its copy needs the same step.
 
+A running server takes out a segment whose file stays missing or damaged by itself after
+[`give_up_lost_files_days`](#configuration-file), 7 by default, of failed tries, and keeps its files the same way. Its
+notes stay then, so answers still say what they lack until you accept the loss as above. A replica holds off, since its
+primary may still have the points. See
+[segments that can't be read](guides/problems/segments-missing.md#after-a-week).
+
 ## Listing segments
 
 With the server stopped, this lists every segment in use, oldest first, with its size, its number of series and
@@ -1168,6 +1174,7 @@ the directory, or write `./~/` to use it.
 | `max_query_memory_bytes` | `256MiB` | a whole number of at least 1, also with a unit: KiB, MiB, GiB, KB, MB, or GB | Approximate bytes of memory one query can use. If it isn't set, Nova uses less on Linux if a thirty-second of the memory is less |
 | `query_timeout_ms` | `30000` | a whole number of at least 1 | Maximum time one query can run, and the maximum time it can wait to start, in milliseconds |
 | `incomplete_answers` | `answer` | answer or refuse | What a query answers if points that it needs can't be read: what there is, and what is missing (answer, the default), or the error INCOMPLETE (refuse) |
+| `give_up_lost_files_days` | `7` | a whole number | After how many days of failed tries Nova gives up a segment whose file is missing or damaged, as nova-server repair --accept-loss would, while answers go on saying which points they lack. Only the hours in which the server ran and tried count, also across restarts. 0 never gives up. See docs/guides/problems/segments-missing.md |
 | `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
 | `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
 | `log_archive_max_bytes` | `0` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for restores to a chosen moment, once their points are in segments, in kept-logs in the data directory. When space runs short, the oldest go first, before writes are refused. 0, the default, archives none, and leaves those of an earlier archive until space runs short |

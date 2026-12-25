@@ -26,6 +26,8 @@ pub struct EngineMetrics {
     pub log_sync_failures: Counter,
     /// Copies of small files, such as the manifest, that were missing, damaged, or older at a start.
     pub copies_healed: Counter,
+    /// Segments that couldn't be read for so long that they were given up while the server ran.
+    pub segments_given_up: Counter,
     /// Bytes that a start cut from the end of a log, because they were never synchronized and are damaged.
     pub log_bytes_cut: Counter,
     /// Damaged logs whose kept files were deleted, the oldest first, because the disk was full.
@@ -148,6 +150,11 @@ pub struct EngineStatus {
     pub is_waiting_for_room: bool,
     /// Logs in which writes can be missing, as a start found them. They stay here until someone deletes their files.
     pub damaged_logs: Vec<DamagedLog>,
+    /// The live segments that can't be read although their points are still needed, how long that was tried, and when
+    /// they are given up.
+    pub waiting_segments: Vec<crate::SegmentWait>,
+    /// The segments that were given up since the engine was opened.
+    pub given_up_segments: Vec<crate::GivenUpSegment>,
 }
 
 /// A log in which writes can be missing. A start keeps it as it is, with all of its intact writes, and goes on.

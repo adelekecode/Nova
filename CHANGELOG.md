@@ -148,6 +148,13 @@ Nova has not had a release yet.
   backups have these times too, so they end once the points would have expired.
 - **What an interrupted backup left is removed again** if it already had notes about missing points or a note of the
   version that it needs. Such a directory stayed until someone removed it.
+- **A running server gives up a segment whose file stays missing or damaged after 7 days of failed tries,** as
+  `repair --accept-loss` would, while answers and `INFO` go on saying which points are missing. Only the hours in which
+  it ran and tried count, also across restarts, and not while the disk seems at fault. `/status` and the log name the
+  file and the time from the first hour, and the log again once a day. The files are kept with `.lost-1` added to their
+  names, and the record of administrative commands names them. A replica holds off, since its primary may still have
+  the points, and a promoted one still waits a day. `give_up_lost_files_days` changes the number of days, and 0 never gives up. `/metrics` has
+  `nova_segments_given_up_total`, `nova_segments_to_give_up`, and `nova_give_up_hours_left`.
 - **`nova-server repair --accept-loss <segment>` gives up points that are lost for good,** so that answers no longer
   say that they may be missing. `repair` lists what is lost, with the numbers. It refuses a segment whose points may be
   intact, says first if a new copy from the primary has them, and keeps what is left of the files.

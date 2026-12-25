@@ -146,6 +146,7 @@ fn the_formats_that_this_build_writes() {
         ("BACKUP", 2),
         ("POSITION", 1),
         ("TIMES", 1),
+        ("WAITING", 1),
         ("log", 2),
         ("marker of the newest kind of record", 0xF8),
         ("newest kind of mark", 4),

@@ -183,6 +183,8 @@ pub struct Setup {
     pub segment_points: usize,
     /// Replaces how long a merge that found no room waits, unless room returns before.
     pub room_period: Option<Duration>,
+    /// See [`EngineOptions::give_up_hours`].
+    pub give_up_hours: Option<u32>,
 }
 
 impl Default for Setup {
@@ -194,6 +196,7 @@ impl Default for Setup {
             delay: Duration::ZERO,
             segment_points: 4,
             room_period: None,
+            give_up_hours: EngineOptions::default().give_up_hours,
         }
     }
 }
@@ -251,6 +254,7 @@ impl Setup {
             disk: LIMITS,
             replication,
             is_following,
+            give_up_hours: self.give_up_hours,
             ..EngineOptions::default()
         };
         let clock = self.clock.clone();
