@@ -603,12 +603,13 @@ class Load:
         self.run("chore", do, timeout=3600)
 
 
-def judge_growth(samples, settle_seconds, restart_settle_seconds, limits):
+def judge_growth(samples, settle_seconds, restart_settle_seconds, limits, expect_allocator=False):
     """Fits a line through the samples of each stretch without a restart, after the first expiry and a while after each
     restart, with one slope for all stretches. Returns a row for each measure: its slope per hour, the standard error of
     the slope, the limit, the smallest leak that the samples could show, and the verdict, which is "pass", "fail", or
     "not judged". A slope fails if it is above the limit and more than three standard errors above zero. A measure
-    without a limit is only shown, and one of the allocator that the build doesn't have is "not measured"."""
+    without a limit is only shown, and one of the allocator that the build doesn't have is "not measured", or "missing"
+    if the build should have it."""
     rows = []
     for key, limit in limits.items():
         by_process = collections.defaultdict(list)
@@ -624,7 +625,7 @@ def judge_growth(samples, settle_seconds, restart_settle_seconds, limits):
         freedom = count - len(stretches) - 1
         row = {"measure": key, "samples": count, "slope": None, "error": None, "limit": limit, "smallest": None}
         if count == 0 and key in ALLOCATOR and all(sample.get(key) is None for sample in samples):
-            rows.append(row | {"verdict": "not measured"})
+            rows.append(row | {"verdict": "missing" if expect_allocator else "not measured"})
             continue
         sxx = sxy = 0.0
         means = []
@@ -654,7 +655,7 @@ def judge_growth(samples, settle_seconds, restart_settle_seconds, limits):
 
 def overall(rows):
     verdicts = {row["verdict"] for row in rows if row["limit"] is not None and row["verdict"] != "not measured"}
-    if "fail" in verdicts:
+    if "fail" in verdicts or "missing" in verdicts:
         return "fail"
     if "not judged" in verdicts:
         return "not judged"
@@ -711,13 +712,15 @@ def self_check():
     # A build without jemalloc has no samples of the allocator, which doesn't stop a pass. One that has them is judged.
     samples = made_up(5, 200, seed=5)
     allocator = {"resident_mib": LIMITS["resident_mib"], "allocated_mib": LIMITS["allocated_mib"]}
-    for name, with_allocator, leak, expected in [
-        ("a build without the allocator's measures", False, 0, "pass"),
-        ("a leak of 3 MiB per hour in use, which only the allocator shows", True, 3, "fail"),
+    # A build that should have them, such as one on Linux, fails without them, so that a renamed metric is noticed.
+    for name, with_allocator, expect, leak, expected in [
+        ("a build without the allocator's measures", False, False, 0, "pass"),
+        ("a build that should have the allocator's measures, without them", False, True, 0, "fail"),
+        ("a leak of 3 MiB per hour in use, which only the allocator shows", True, False, 3, "fail"),
     ]:
         made = made_up(5, 200, leak, seed=6)
         given = [sample | {"allocated_mib": leaking["resident_mib"]} for sample, leaking in zip(samples, made)]
-        rows = judge_growth(given if with_allocator else samples, settle, restart_settle, allocator)
+        rows = judge_growth(given if with_allocator else samples, settle, restart_settle, allocator, expect)
         verdict = overall(rows)
         print(f"{'ok' if verdict == expected else 'WRONG':5} {name}: {verdict} ({rows[1]['verdict']}), "
               f"expected {expected}")
@@ -811,6 +814,8 @@ def parse_arguments():
     for key, limit in LIMITS.items():
         parser.add_argument(f"--limit-{key.replace('_', '-')}", type=float, default=limit,
                             help=f"the growth per hour that counts as a leak (default {limit:g})")
+    parser.add_argument("--expect-allocator", action="store_true",
+                        help="fail if Nova doesn't report the allocator's bytes, as builds with jemalloc do")
     parser.add_argument("--max-stall", type=float, default=30, help="the longest time without a confirmed write")
     parser.add_argument("--work", type=pathlib.Path, help="an empty directory for the data, the log, and the samples")
     parser.add_argument("nova_arguments", nargs="*", help="more options for Nova, after --")
@@ -929,11 +934,16 @@ def main():
     if len(nova.starts) > 2 and nova.starts[-1] > nova.starts[0] * 3 + 2:
         failures.append(f"Nova started in {nova.starts[-1]:.1f} s at last, against {nova.starts[0]:.1f} s at first")
     failures += faults(samples, settle_seconds)
-    rows = judge_growth(samples, settle_seconds, 60 * options.restart_settle_minutes, limits)
+    rows = judge_growth(samples, settle_seconds, 60 * options.restart_settle_minutes, limits, options.expect_allocator)
     print(f"\nGrowth after {settle_seconds / 60:.0f} minutes, per hour:\n{table(rows)}")
     verdict = overall(rows)
     if verdict == "fail":
-        failures.append("something grew: " + ", ".join(row["measure"] for row in rows if row["verdict"] == "fail"))
+        grew = [row["measure"] for row in rows if row["verdict"] == "fail"]
+        missing = [row["measure"] for row in rows if row["verdict"] == "missing"]
+        if grew:
+            failures.append("something grew: " + ", ".join(grew))
+        if missing:
+            failures.append("Nova didn't report " + ", ".join(missing))
     print(f"Samples: {work / 'samples.csv'}")
     if failures:
         sys.exit("FAILED: " + "; ".join(failures))
