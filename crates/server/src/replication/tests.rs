@@ -5627,7 +5627,7 @@ async fn a_former_primary_of_other_data_never_mixes_it_with_another_primary() {
     let shown = ask(other.address, &["REPLICA"]).await;
     assert!(shown[0].starts_with("REPLICA role=primary "), "{shown:?}");
     // The status says so, as information, and that nothing has to be done, without a command that would turn the pair
-    // around.
+    // around. The guide says what to do if it should be a replica.
     let report = other.hub.as_ref().unwrap().report();
     let differs = report
         .replica_of
@@ -5637,7 +5637,8 @@ async fn a_former_primary_of_other_data_never_mixes_it_with_another_primary() {
     assert!(
         differs.contains(&format!(
             "replica_of names {named}, but this server is a primary"
-        )) && differs.ends_with("nothing has to be done")
+        )) && differs.contains("nothing has to be done then")
+            && differs.ends_with("see docs/guides/pairs.md")
             && !differs.contains("REPLICA OF"),
         "{differs}"
     );
