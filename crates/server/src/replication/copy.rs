@@ -403,11 +403,12 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     for file in &files {
         relative_path(&file.path)?;
     }
+    let bytes = total_bytes(&files)?;
     hub.note_copy(&about);
     info!(
         position = %about.position,
         files = files.len(),
-        bytes = files.iter().map(|file| file.len).sum::<u64>(),
+        bytes,
         "receiving a copy of the database from the primary"
     );
     let (parts, received) = mpsc::channel(WAITING_PARTS);
@@ -553,6 +554,14 @@ impl Hub {
     }
 }
 
+/// Returns how many bytes the files of a copy have together, which no disk has room for if the sum is too large.
+fn total_bytes(files: &[CopiedFile]) -> anyhow::Result<u64> {
+    files
+        .iter()
+        .try_fold(0_u64, |total, file| total.checked_add(file.len))
+        .context("the files of the copy are larger than any disk")
+}
+
 /// Returns a path of a copy as one in the data directory, if it stays in there.
 fn relative_path(path: &str) -> anyhow::Result<PathBuf> {
     let relative = PathBuf::from(path);
@@ -579,7 +588,7 @@ fn write_copy(
     remove_all(&partial)?;
     remove_all(&directory.join(INCOMING_NAME))?;
     // Once what an earlier copy left is gone, the copy beside the data must fit, before anything is written.
-    hub.check_room(files.iter().map(|file| file.len).sum())?;
+    hub.check_room(total_bytes(files)?)?;
     hub.note_following(|following| following.room = None);
     let root = partial.join(FILES_NAME);
     fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;
@@ -717,6 +726,22 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn the_files_of_a_copy_are_added_up_without_wrapping_around() {
+        let file = |len| CopiedFile {
+            path: "segments/MANIFEST".to_owned(),
+            len,
+            checksum: 0,
+        };
+        assert_eq!(total_bytes(&[file(1), file(2)]).unwrap(), 3);
+        assert_eq!(total_bytes(&[]).unwrap(), 0);
+        let error = total_bytes(&[file(u64::MAX), file(2)]).unwrap_err();
+        assert!(
+            error.to_string().contains("larger than any disk"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn only_paths_inside_the_data_directory_are_taken() {

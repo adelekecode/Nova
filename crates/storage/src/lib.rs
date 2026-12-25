@@ -64,7 +64,7 @@ pub use descriptions::{
     DescriptionFile, StoredDescription, descriptions_path, read_descriptions, store_no_descriptions,
 };
 pub use error::{BlockFault, DamagedBlock, StorageError};
-pub use files::{DiskSpace, disk_space};
+pub use files::{DiskSpace, disk_space, read_whole};
 pub use gaps::{
     Covered, GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS, MAX_GAPS_BYTES, gaps_path,
     load_gaps, repeats_blocks, store_gaps,
@@ -93,7 +93,8 @@ pub use segment::{
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{
-    ListedSegment, SegmentStore, UnusableSegment, live_segment_numbers, segment_number,
+    ListedSegment, MAX_SEGMENT_NUMBER, SegmentStore, UnusableSegment, live_segment_numbers,
+    segment_number,
 };
 pub use times::{SegmentTimes, backup_times};
 pub use watch::{OperationWatch, on_disk, watch_thread};

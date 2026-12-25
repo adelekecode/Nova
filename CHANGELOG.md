@@ -443,6 +443,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Lengths and counts in files are checked before memory is taken for them.** A file is read whole only once it is
+  known to be a regular file of a length that it can have, and a number that Nova never writes makes a file count as
+  damaged, or as one that isn't Nova's, which is left alone. Temporary files take the place of whatever has their name,
+  and the time to look through a damaged file grows with its length.
 - **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body

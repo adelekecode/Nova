@@ -396,7 +396,7 @@ fn write_intact_writes(
     expected: &LogReport,
 ) -> Result<(), WalError> {
     let salt = random_salt()?;
-    let mut output = BufWriter::new(File::create(repaired)?);
+    let mut output = BufWriter::new(crate::sync::create_replacing(repaired)?);
     output.write_all(&encode_start(salt))?;
     // Both formats have the same fields, at other positions.
     let position = match reading.format {

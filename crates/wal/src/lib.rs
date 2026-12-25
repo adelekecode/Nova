@@ -475,7 +475,7 @@ impl Wal {
             start.extend_from_slice(&header);
             start.extend_from_slice(&payload);
         }
-        let mut file = File::create(&unfinished)?;
+        let mut file = sync::create_replacing(&unfinished)?;
         file.write_all(&start)?;
         sync::file(&file)?;
         drop(file);
@@ -663,7 +663,7 @@ impl Wal {
     pub fn mark_moved(path: impl AsRef<Path>) -> Result<(), WalError> {
         let path = path.as_ref();
         let replacement = repair::with_suffix(path, ".moved");
-        let mut file = File::create(&replacement)?;
+        let mut file = sync::create_replacing(&replacement)?;
         file.write_all(&WalFrame::new(&payload::MOVED_MARKER)?.0)?;
         sync::file(&file)?;
         repair::replace_file(path, &replacement)?;

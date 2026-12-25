@@ -18,7 +18,6 @@
 
 use std::{
     collections::HashMap,
-    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -118,15 +117,12 @@ pub struct GapSummary {
 /// would give wrong sums without saying so.
 pub fn load_gaps(directory: &Path) -> Result<(u64, Vec<Gap>), StorageError> {
     let path = gaps_path(directory);
-    let len = match fs::metadata(&path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, Vec::new())),
-        Err(error) => return Err(StorageError::io(&path, error)),
+    let bytes = match crate::files::read_whole_or_damaged(&path, MAX_GAPS_BYTES, |_| ()) {
+        Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok((0, Vec::new()));
+        }
+        bytes => bytes?,
     };
-    if len > MAX_GAPS_BYTES {
-        return Err(StorageError::damaged(&path, "file is too long"));
-    }
-    let bytes = fs::read(&path).map_err(|error| StorageError::io(&path, error))?;
     decode(&path, &bytes)
 }
 

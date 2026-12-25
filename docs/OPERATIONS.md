@@ -260,12 +260,16 @@ nobody can find the password with it.
 | `read` | `RANGE`, `QUERY`, `EXPLAIN QUERY`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
 | `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `EXPLAIN` before one of these three, `EXPLAIN MERGE`, `ROLLUP SET`, `ROLLUP REMOVE`, `AUDIT`, `BACKUP`, and `REPLICA` |
-| `replicate` | `REPLICATE`, which only replicas send to their primary |
+| `replicate` | `REPLICATE` and `VOTE`, which servers that replicate send to each other |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
   in `--rights read,write,admin`. Everything else is refused with `NOPERM` and names the missing right.
 - **Rights are for the whole database.** They can't be limited to some series. Someone with `write` can also replace
   points that exist, and find out with `TS.CREATE` whether a series exists.
+- **`replicate` is for servers of the same operator.** It reads every point, and it moves the role of the primary: a
+  replica that takes over stops the writes of the primary, which then hands over. Should the replica not finish, a
+  primary without `failover = "on"` accepts no writes until `REPLICA PROMOTE FORCE`, since only voters could tell whether
+  the other one took over. Give it only to the users as which replicas and voters log in, `primary_user` and `voters_user`.
 - **Only use passwords that `nova-server password` made.** The hash of one that people can remember is guessed quickly.
 - A user can have two passwords. To change one without an interruption, add the new hash to the list, change the
   programs, and remove the old hash. A mistake in the file keeps the server from starting, and the error names the line.

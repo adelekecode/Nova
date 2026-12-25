@@ -99,6 +99,7 @@ use nova_storage::{
     StoredRules, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
     store_rules, sync,
 };
+pub use nova_storage::{read_whole, sync::create_replacing};
 use nova_types::{
     InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
 };
@@ -996,6 +997,7 @@ impl Engine {
         rules.get().rollups().check_progress(directory, &store)?;
         let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
+        warn_of_foreign_files(&store);
         store.remove_orphans()?;
         logs::remove_before(directory, store.first_log(), keep_logs)?;
         logs::remove_unfinished(directory)?;
@@ -2978,6 +2980,16 @@ fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
     let lock = lock_directory(directory)?;
     needs::check(directory, this).map_err(EngineError::NeedsNewerVersion)?;
     Ok(lock)
+}
+
+/// Says which files among the segments Nova didn't make, which it leaves as they are.
+fn warn_of_foreign_files(store: &SegmentStore) {
+    for path in store.foreign_files() {
+        warn!(
+            path = %path.display(),
+            "this file is named like a segment, but with a number that Nova never gives, so it is left as it is"
+        );
+    }
 }
 
 /// Does the same for a directory that a backup is being restored to.

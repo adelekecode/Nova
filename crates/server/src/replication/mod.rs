@@ -243,8 +243,11 @@ pub fn primary_of(directory: &Path) -> anyhow::Result<Option<String>> {
     Ok(replica.map(|state| state.address))
 }
 
+/// Length of the longest file with the state of replication, far more than any history of terms takes.
+const MAX_STATE_BYTES: u64 = 16 << 20;
+
 fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
-    match fs::read(path) {
+    match nova_engine::read_whole(path, MAX_STATE_BYTES) {
         Ok(bytes) => {
             let state = ReplicationState::decode(&bytes);
             Ok(Some(state.with_context(|| {
@@ -352,7 +355,7 @@ fn machine_name() -> String {
 fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
     let temporary = path.with_extension("new");
     let write = || -> io::Result<()> {
-        let mut file = File::create(&temporary)?;
+        let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&state.encode())?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;

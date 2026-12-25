@@ -239,7 +239,7 @@ pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), 
             removed.map_err(|error| at(&path, error))?;
         }
         sync::directory(directory).map_err(|error| at(directory, error))?;
-        File::create(&moving)
+        sync::create_replacing(&moving)
             .and_then(|_| sync::parent(&moving))
             .map_err(|error| at(&moving, error))?;
     }

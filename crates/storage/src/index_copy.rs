@@ -29,6 +29,9 @@ use crate::{StorageError, files::UnpublishedFile};
 const MAGIC: [u8; 4] = *b"NVIX";
 pub(crate) const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 32;
+/// Length of the longest copy of the index of a segment that is missing. The index of a segment of version 1 has a
+/// length with 32 bits, and the names in one of version 2 have the same bound.
+pub const MAX_BYTES: u64 = 2 * u32::MAX as u64;
 /// The extension that a copy has instead of the segment's.
 pub const EXTENSION: &str = "index";
 
@@ -62,6 +65,13 @@ impl Image {
     /// The length of the segment.
     pub const fn segment_len(&self) -> u64 {
         self.len
+    }
+
+    /// Returns whether the bytes from `start` to `end` are all in the start or all in the end that this holds.
+    #[must_use]
+    pub fn holds(&self, start: u64, end: u64) -> bool {
+        let within = |from: u64, len: usize| start >= from && end - from <= len as u64;
+        start <= end && (within(0, self.head.len()) || within(self.tail_start, self.tail.len()))
     }
 
     /// Fills a buffer from a position in the segment.
@@ -126,9 +136,9 @@ pub fn write(segment: &Path, image: &Image) -> Result<(), StorageError> {
 /// # Errors
 ///
 /// Returns an error if it can't be read or is damaged, or has a version this build doesn't know.
-pub fn read(segment: &Path) -> Result<Image, StorageError> {
+pub fn read(segment: &Path, max_bytes: u64) -> Result<Image, StorageError> {
     let path = copy_path(segment);
-    let bytes = fs::read(&path).map_err(|error| StorageError::io(&path, error))?;
+    let bytes = crate::files::read_whole_or_damaged(&path, max_bytes, |_| ())?;
     let damaged = |reason| StorageError::damaged(&path, reason);
     let (header, rest) = bytes
         .split_first_chunk::<HEADER_BYTES>()
@@ -179,7 +189,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{HEADER_BYTES, Image, copy_bytes, copy_path, read, write};
+    use super::{HEADER_BYTES, Image, MAX_BYTES, copy_bytes, copy_path, read, write};
     use crate::StorageError;
 
     #[test]
@@ -194,7 +204,7 @@ mod tests {
         write(&segment, &image).unwrap();
         let written = std::fs::metadata(copy_path(&segment)).unwrap().len();
         assert_eq!(written, copy_bytes(3, 4));
-        let copy = read(&segment).unwrap();
+        let copy = read(&segment, MAX_BYTES).unwrap();
         assert_eq!(copy.segment_len(), 20);
         let mut buffer = [0; 3];
         copy.read_exact_at(&mut buffer, 0).unwrap();
@@ -220,7 +230,7 @@ mod tests {
             let mut bytes = intact.clone();
             bytes[position] ^= 0x10;
             std::fs::write(&path, &bytes).unwrap();
-            let error = read(&segment).unwrap_err();
+            let error = read(&segment, MAX_BYTES).unwrap_err();
             assert!(
                 matches!(error, StorageError::Damaged { .. }),
                 "{position}: {error}"
@@ -228,14 +238,17 @@ mod tests {
         }
         for len in 0..intact.len() {
             std::fs::write(&path, &intact[..len]).unwrap();
-            let error = read(&segment).unwrap_err();
+            let error = read(&segment, MAX_BYTES).unwrap_err();
             assert!(
                 matches!(error, StorageError::Damaged { .. }),
                 "{len}: {error}"
             );
         }
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(read(&segment), Err(StorageError::Io { .. })));
+        assert!(matches!(
+            read(&segment, MAX_BYTES),
+            Err(StorageError::Io { .. })
+        ));
     }
 
     #[test]
@@ -250,7 +263,7 @@ mod tests {
             let checksum = crc32fast::hash(&bytes[..28]);
             bytes[28..HEADER_BYTES].copy_from_slice(&checksum.to_le_bytes());
             std::fs::write(&path, &bytes).unwrap();
-            read(&segment).unwrap_err()
+            read(&segment, MAX_BYTES).unwrap_err()
         };
         let newer = rewrite(&|bytes| bytes[4] = 2);
         assert!(matches!(

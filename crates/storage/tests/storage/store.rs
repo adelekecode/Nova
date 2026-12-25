@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path, sync::Arc};
 
-use nova_storage::{Segment, SegmentStore, StorageError};
+use nova_storage::{MAX_SEGMENT_NUMBER, Segment, SegmentStore, StorageError};
 use tempfile::tempdir;
 
 use crate::layout::{
@@ -375,4 +375,83 @@ fn a_file_stays_for_as_long_as_something_needs_it() {
     );
     drop(reopened);
     assert_eq!(names(directory.path()), [SECOND_INDEX, SECOND, "MANIFEST"]);
+}
+
+/// Writes both copies of a manifest of the first version, with any numbers.
+fn write_manifest(directory: &Path, generation: u64, segments: &[u64]) {
+    let mut bytes = b"NVMF\x01\0\0\0".to_vec();
+    let checksum = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    let mut body = generation.to_le_bytes().to_vec();
+    body.extend_from_slice(&0_u64.to_le_bytes());
+    for segment in segments {
+        body.extend_from_slice(&segment.to_le_bytes());
+    }
+    let checksum = crc32fast::hash(&body);
+    bytes.extend_from_slice(&body);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    for name in ["MANIFEST", "MANIFEST.2"] {
+        fs::write(directory.join(name), &bytes).unwrap();
+    }
+}
+
+/// Writes the file `TIMES` with a next number and no segments.
+fn write_times(directory: &Path, next_number: u64) {
+    let mut bytes = b"NVTM\x01\0\0\0".to_vec();
+    let checksum = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    let mut body = 0_u64.to_le_bytes().to_vec();
+    body.extend_from_slice(&next_number.to_le_bytes());
+    let checksum = crc32fast::hash(&body);
+    bytes.extend_from_slice(&body);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    fs::write(directory.join("TIMES"), bytes).unwrap();
+}
+
+#[test]
+fn numbers_that_no_store_gives_are_not_believed() {
+    let directory = tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segment = Arc::new(write_segment(&mut store, &one_point(1.0)));
+    store.commit(&[segment], 1).unwrap();
+    drop(store);
+
+    // Files named like segments, with numbers that no store gives, aren't from Nova: they are left alone, and a next
+    // number in `TIMES` that no store gives counts as little as a damaged file.
+    let foreign = [
+        "01152921504606846977.index",
+        "18446744073709551615.seg",
+        "18446744073709551615.seg.tmp",
+    ];
+    for name in foreign {
+        fs::write(path(name), b"").unwrap();
+    }
+    write_times(directory.path(), u64::MAX);
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let mut found = store.foreign_files().to_vec();
+    found.sort();
+    assert_eq!(found, foreign.map(path));
+    assert!(store.orphans().is_empty(), "{:?}", store.orphans());
+    store.remove_orphans().unwrap();
+    assert!(foreign.iter().all(|name| path(name).exists()));
+    // The same for the next number that the deletions give.
+    store.skip_segments_before(u64::MAX);
+    assert_eq!(store.next_segment(), 2);
+    let next = write_segment(&mut store, &one_point(2.0));
+    assert!(
+        next.path().ends_with("00000000000000000002.seg"),
+        "{}",
+        next.path().display()
+    );
+    drop((store, next));
+
+    // A manifest with such a number, or a generation that no manifest gets, is damaged.
+    for (generation, segments) in [(1, vec![MAX_SEGMENT_NUMBER + 1]), (1 << 61, vec![1])] {
+        write_manifest(directory.path(), generation, &segments);
+        let error = SegmentStore::open(directory.path()).unwrap_err();
+        assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
+    }
+    write_manifest(directory.path(), 1, &[1, MAX_SEGMENT_NUMBER]);
+    drop(SegmentStore::open(directory.path()).unwrap());
 }
