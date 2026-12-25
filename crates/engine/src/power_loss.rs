@@ -707,7 +707,8 @@ impl Disk {
             .filter_map(|(path, node)| {
                 let Node::File(file) = *node else { return None };
                 let name = path.file_name()?.to_str()?;
-                let is_log = name.starts_with("nova-") && name.ends_with(".wal");
+                let is_log = name.starts_with("nova-")
+                    && path.extension().is_some_and(|extension| extension == "wal");
                 is_log.then(|| (path.clone(), file, state.files[file].now.len()))
             })
             .collect();
