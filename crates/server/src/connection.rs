@@ -42,7 +42,7 @@ use crate::{
     admin::{self, Client, Description, Running, Written},
     commands::{self, Prepared, Refusal},
     features::features,
-    logins::{Account, Entry, Fingerprint, LoginError, Seat},
+    logins::{Account, Entry, Fingerprint, LoginError, Seat, ViewStamp},
     monitor::RequestKind,
     redis::{self, Connection},
     replication, rollups,
@@ -624,6 +624,8 @@ struct Session<'a, R, W> {
     /// The only metrics that the user of the request that is carried out may use, if there is a limit. It is read for
     /// each request, as the users file has it then.
     view: Option<Arc<View>>,
+    /// What the view is of, so that it is made again only after a change.
+    view_stamp: ViewStamp,
     wrong_passwords: u32,
     shutdown: watch::Receiver<bool>,
     /// Set once the client asked for replication, which takes over the connection.
@@ -731,6 +733,7 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             known: None,
             seat: None,
             view: None,
+            view_stamp: ViewStamp::default(),
             wrong_passwords: 0,
             shutdown,
             replicating: None,
@@ -826,11 +829,14 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
         // Nobody has looked at the data yet, so the answer says nothing about what there is.
         let right = right_for(&request);
         // Of the account that the connection is counted for, as the users file and the rules are now.
-        let engine = &self.services.engine;
-        self.view = self
-            .seat
-            .as_ref()
-            .and_then(|seat| seat.account().view(engine));
+        match &self.seat {
+            Some(seat) => {
+                let engine = &self.services.engine;
+                seat.account()
+                    .keep_view(engine, &mut self.view_stamp, &mut self.view);
+            }
+            None => self.view = None,
+        }
         let refusal = right
             .filter(|right| !self.rights.has(*right))
             .map(right_needed);

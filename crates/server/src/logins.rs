@@ -9,7 +9,7 @@ use std::{
     net::{IpAddr, Ipv6Addr},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -490,6 +490,20 @@ pub struct Account {
     metrics: RwLock<Option<Arc<MetricPatterns>>>,
     /// The view that was made last for those metrics, with the number of changes of the rules then.
     view: Mutex<Option<(u64, Arc<View>)>>,
+    /// Whether there are metrics above, so that a user without them needs no lock to learn it.
+    has_metrics: AtomicBool,
+    /// How often the users file gave the account its settings, so that a connection knows when to look again.
+    settings_changes: AtomicU64,
+    /// Different for each account there ever was in the process, from one.
+    number: u64,
+}
+
+/// For which account, and after how many changes of the rules and of its settings, a connection has its view.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ViewStamp {
+    account: u64,
+    rules: u64,
+    settings: u64,
 }
 
 /// The limits and the metrics of a user, as one reading of the users file has them.
@@ -512,6 +526,31 @@ impl Account {
             max_waiting_bytes: AtomicUsize::new(0),
             metrics: RwLock::default(),
             view: Mutex::default(),
+            has_metrics: AtomicBool::new(false),
+            settings_changes: AtomicU64::new(0),
+            number: {
+                static ACCOUNTS: AtomicU64 = AtomicU64::new(0);
+                ACCOUNTS.fetch_add(1, Ordering::Relaxed) + 1
+            },
+        }
+    }
+
+    /// Keeps the view of a connection as [`Account::view`] would make it now. In the usual case, that it hasn't
+    /// changed, this only reads counters that change with the rules and the users file, and takes no lock.
+    pub fn keep_view(&self, engine: &Engine, stamp: &mut ViewStamp, view: &mut Option<Arc<View>>) {
+        if !self.has_metrics.load(Ordering::Acquire) {
+            *view = None;
+            return;
+        }
+        // Before the view is made, so that a change in between makes it again for the next request.
+        let now = ViewStamp {
+            account: self.number,
+            rules: engine.rules_changes(),
+            settings: self.settings_changes.load(Ordering::Acquire),
+        };
+        if *stamp != now || view.is_none() {
+            *view = self.view(engine);
+            *stamp = now;
         }
     }
 
@@ -600,6 +639,8 @@ impl Account {
         let mut current = self.metrics.write().unwrap_or_else(PoisonError::into_inner);
         self.set_limits(limits);
         *current = metrics.cloned();
+        self.has_metrics.store(metrics.is_some(), Ordering::Release);
+        self.settings_changes.fetch_add(1, Ordering::Release);
     }
 
     pub fn name(&self) -> &str {
@@ -1024,6 +1065,50 @@ mod tests {
             }
         });
         assert!(found > 0);
+    }
+
+    /// A connection keeps its view while nothing changes, and gets another after the rules or the users file change.
+    #[test]
+    fn a_view_is_made_again_only_after_a_change() {
+        let password = Password::new(RIGHT.to_owned()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let read = |settings: &str| {
+            let file = directory.path().join("users.toml");
+            let user = crate::users::describe_user("team", &[Right::Read], &password).unwrap();
+            std::fs::write(&file, format!("{user}{settings}")).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::open(data.path()).unwrap();
+        let logins = Logins::new(&read("metrics = [\"team_*\"]\n")).unwrap();
+        let login = Login::parse(["team", RIGHT]).unwrap();
+        let account = logins.entry(logins.fingerprint(&login)).unwrap().account;
+        let (mut stamp, mut view) = (ViewStamp::default(), None);
+        account.keep_view(&engine, &mut stamp, &mut view);
+        let first = view.clone().expect("team has patterns");
+        assert!(first.allows("team_copy"));
+        account.keep_view(&engine, &mut stamp, &mut view);
+        assert!(Arc::ptr_eq(&first, view.as_ref().unwrap()));
+
+        let (source, destination): (nova_types::SeriesKey, nova_types::SeriesKey) =
+            ("other_cpu".parse().unwrap(), "team_copy".parse().unwrap());
+        for key in [&source, &destination] {
+            let description = nova_engine::Description::default();
+            engine.create_series(key.clone(), description).unwrap();
+        }
+        let max = nova_engine::RollupFunctions::MAX;
+        engine
+            .create_rule(&source, &destination, max, 1_000)
+            .unwrap();
+        account.keep_view(&engine, &mut stamp, &mut view);
+        assert!(!view.as_ref().unwrap().allows("team_copy"));
+
+        logins.replace(&read(""));
+        account.keep_view(&engine, &mut stamp, &mut view);
+        assert!(view.is_none());
+        logins.replace(&read("metrics = [\"other_*\"]\n"));
+        account.keep_view(&engine, &mut stamp, &mut view);
+        assert!(view.as_ref().unwrap().allows("other_cpu"));
     }
 
     /// Whoever reads the settings of a user while the users file is read again gets those of one reading, never the

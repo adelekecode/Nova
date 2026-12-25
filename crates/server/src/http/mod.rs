@@ -55,7 +55,7 @@ use crate::{
     commands::Refusal,
     connection::{Held, Unsent, user_connection_limit},
     hosts::is_fixed_host,
-    logins::{Account, Entry, Fingerprint, LoginError, Logins, Seat},
+    logins::{Account, Entry, Fingerprint, LoginError, Logins, Seat, ViewStamp},
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM, validate},
     slots::Slot,
@@ -232,6 +232,7 @@ pub async fn serve(
         })),
         known: Mutex::default(),
         seat: Mutex::default(),
+        view: Mutex::default(),
         wrong_passwords: AtomicU32::new(0),
         is_evicted: AtomicBool::new(false),
         progress: progress.clone(),
@@ -297,6 +298,8 @@ struct Session<'a> {
     known: Mutex<Option<(Fingerprint, Arc<str>)>>,
     /// Counts this connection for the `max_connections` of the user of the last request that was allowed.
     seat: Mutex<Option<Seat>>,
+    /// The view of the last request, and what it is of, so that it is made again only after a change.
+    view: Mutex<(ViewStamp, Option<Arc<View>>)>,
     wrong_passwords: AtomicU32,
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
@@ -765,7 +768,13 @@ impl<'a> Session<'a> {
         let is_known = known == Some(fingerprint);
         // The view is the one that the users file has now, for the account that the connection is counted for, so that
         // its limits and its metrics are of the same reading of that file.
-        let view = |account: &Account| account.view(&self.services.engine);
+        let view = |account: &Account| {
+            // Only this connection takes it.
+            let mut known = self.view.lock().unwrap_or_else(PoisonError::into_inner);
+            let (stamp, view) = &mut *known;
+            account.keep_view(&self.services.engine, stamp, view);
+            view.clone()
+        };
         // The user can be gone since then. Rights and account are of one reading of the users file.
         if let Some(entry) = logins.entry(fingerprint).filter(|_| is_known) {
             self.take_seat(&entry.account)?;
