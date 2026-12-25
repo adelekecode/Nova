@@ -54,6 +54,8 @@ pub struct Report {
     /// data again: how many, and their bytes.
     pub set_aside: (u64, u64),
     pub restored: (u64, u64),
+    /// The newest file in `replaced` with points that a copy from the primary lacked, and what it holds.
+    pub lacked: Option<(String, String)>,
 }
 
 /// A replica, as its primary sees it.
@@ -273,7 +275,29 @@ impl Hub {
             rejoin_failing: self.rejoin_failing(),
             set_aside,
             restored,
+            lacked: self.lacked(),
         }
+    }
+
+    /// Notes the file with points that a copy from the primary lacked, which was just written.
+    pub(super) fn note_lacked(&self, name: &str, summary: &super::aside::Summary) {
+        self.lock_following().lacked = Some((name.to_owned(), summary.describe()));
+    }
+
+    /// Returns the newest file in `replaced` with points that a copy from the primary lacked, and what it holds. Reads a
+    /// file only the first time that it is the newest.
+    fn lacked(&self) -> Option<(String, String)> {
+        let replaced = self.directory().join(super::aside::REPLACED_DIRECTORY);
+        let newest = super::aside::newest_lacked(&replaced)?;
+        let name = newest.file_name()?.to_string_lossy().into_owned();
+        let known = self.lock_following().lacked.clone();
+        if let Some(known) = known.filter(|(known, _)| *known == name) {
+            return Some(known);
+        }
+        let summary = super::aside::print_changes(&newest, &mut std::io::sink()).ok()?;
+        let known = (name, summary.describe());
+        self.lock_following().lacked = Some(known.clone());
+        Some(known)
     }
 
     /// Counts the files in `replaced`, and their bytes: those with changes that only this server had, and those whose
@@ -480,6 +504,15 @@ impl Report {
                     "{} files, {} bytes: changes that only this server had. nova-server changes lists them, and only a \
                      person deletes them",
                     self.set_aside.0, self.set_aside.1
+                ),
+            );
+        }
+        if let Some((name, holds)) = &self.lacked {
+            line(
+                "copy_lacked",
+                format!(
+                    "replaced/{name}: {holds} that this server had and a copy from the primary lacked. nova-server \
+                     changes lists them"
                 ),
             );
         }

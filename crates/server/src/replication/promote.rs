@@ -998,6 +998,7 @@ mod tests {
             rejoin_failing: None,
             set_aside: (0, 0),
             restored: (0, 0),
+            lacked: None,
         };
         let line = show(&report);
         assert!(

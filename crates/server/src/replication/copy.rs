@@ -26,7 +26,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    BEAT, CopyingFrom, Hub, PRIMARY_SILENCE, REPLICA_SILENCE,
+    BEAT, CopyingFrom, Hub, PRIMARY_SILENCE, REPLICA_SILENCE, aside,
     frames::{Messages, send},
     primary::{now_ms, refuse},
     save,
@@ -582,6 +582,20 @@ impl Hub {
             .map_or(0, |disk| disk.minimum.bytes)
     }
 
+    /// Returns a [`NoRoom`] for a copy of `copy_bytes` that is written already, and is deleted now, and a file of `bytes`
+    /// beside it that doesn't fit.
+    fn no_room_beside(&self, copy_bytes: u64, bytes: u64) -> anyhow::Error {
+        let free = self.free_bytes().unwrap_or(0);
+        NoRoom {
+            needed: copy_bytes
+                .saturating_add(bytes)
+                .saturating_add(self.min_free_bytes()),
+            free: free.saturating_add(copy_bytes),
+            next_try_ms: None,
+        }
+        .into()
+    }
+
     /// Fails with [`NoRoom`] unless the disk has room for a copy of `bytes`.
     fn check_room(&self, bytes: u64) -> anyhow::Result<()> {
         let needed = bytes.saturating_add(self.min_free_bytes());
@@ -701,7 +715,79 @@ fn write_copy(
     if !are_notes_checked {
         check_notes(hub, &root)?;
     }
+    if !checks_notes {
+        keep_what_the_copy_lacks(hub, directory, &root, files)?;
+    }
     finish_copy(hub, directory, about, files)
+}
+
+/// Sets aside the points of this replica that a copy lacks, by its notes, unless the replica says that it lacks them
+/// too: in place of the replica's data, the copy would take them. They go to a file in `replaced`, which is complete
+/// and on the disk before the copy is renamed, so before it goes in place. The copy is kept, since the replica needs it
+/// to follow. If the disk has no room for the file beside the copy and what `min_free_disk_bytes` keeps free, the copy
+/// is dropped, and the replica asks for it again once the disk has room for both.
+fn keep_what_the_copy_lacks(
+    hub: &Hub,
+    directory: &Path,
+    root: &Path,
+    files: &[CopiedFile],
+) -> anyhow::Result<()> {
+    let lacking = hub
+        .engine
+        .lacks_beyond(root)
+        .context("can't read the notes of the copy from the primary")?;
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    let copy_bytes: u64 = files.iter().map(|file| file.len).sum();
+    let bytes = aside::lacked_bytes(&hub.engine, &lacking)
+        .context("can't read the points that the copy from the primary lacks")?;
+    if bytes == 0 {
+        return Ok(());
+    }
+    #[cfg(test)]
+    hub.hold_copy(4);
+    if hub.check_room(bytes).is_err() {
+        return Err(hub.no_room_beside(copy_bytes, bytes));
+    }
+    let set_aside = match aside::set_aside_lacked(&hub.engine, directory, &lacking) {
+        Ok(set_aside) => set_aside,
+        Err(error) if is_disk_full(&error) => return Err(hub.no_room_beside(copy_bytes, bytes)),
+        Err(error) => {
+            return Err(
+                error.context("can't set aside the points that the copy from the primary lacks")
+            );
+        }
+    };
+    if let Some((path, summary)) = set_aside {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        warn!(
+            file = %path.display(),
+            "the copy from the primary lacks {} that this replica has, so they are set aside before the copy goes in \
+             place. nova-server changes lists them",
+            summary.describe()
+        );
+        hub.note_lacked(&name, &summary);
+        #[cfg(test)]
+        hub.hold_copy(5);
+    }
+    ensure!(
+        hub.role() == Role::Replica,
+        "this server isn't a replica anymore, so it drops the copy"
+    );
+    Ok(())
+}
+
+/// Returns whether a disk had no room.
+fn is_disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::StorageFull)
+    })
 }
 
 /// Drops a copy whose notes say that it lacks points which this replica doesn't say it lacks: in place of the

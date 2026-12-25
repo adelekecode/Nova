@@ -366,6 +366,22 @@ The files first go to the directory `incoming`. Once all are there and durable, 
 "installing", the old files are replaced, and the role changes to "replica". After a crash, the next start does these
 steps again.
 
+**Points that a copy lacks are set aside first.** A copy has the primary's notes of points that it can't read
+([RFC 0020](0020-backup-and-restore.md)), and the replica may still have some of them. Once all files of a copy that it
+needs are written, the replica compares the copy's notes with its own, by series and time, and reads the points that
+the copy lacks and it doesn't: those series in those times, or every series in that time for a note about all series.
+They go to `replaced/copy-<time>.changes`, as `WRITE` commands in the format of [changes that were set
+aside](#an-old-primary-comes-back), written and synced before the copy is renamed, so before it can go in place. After a
+crash between the two, the next copy uses the same file again if it has the same points. The disk needs room for the
+file beside the copy and what `min_free_disk_bytes` keeps free; if it hasn't, the copy is dropped, the replica keeps its
+data, and it asks again as for a copy without room, with `copy_waits_for_room` saying how much the copy and the file
+need. `REPLICA` and `/status` name the newest such file as `copy_lacked`, with how many points over which time, and
+`replaced_changes` counts it with the others. Nova sends none of them again by itself, since a replica has exactly its
+primary's data; `nova-server changes <file>` prints them, so that a person can decide. Redis, on a full
+resynchronization, flushes the replica's data and loads the master's: it has no record of what a master lacks. A copy
+of Nova says what it lacks, so the replica can keep it. A copy that a replica asks for only because it can't read a
+segment is dropped instead, since that replica can go on without it (see [below](#changes-while-building-it)).
+
 **A replica keeps its old data until the new copy is complete.** So for a while it needs room for both. If there isn't
 enough, it stops, says how much is missing, and keeps answering queries with what it has. `REPLICA COPY DISCARD` deletes
 the old data first, if someone decides that. If the primary broke during the copy, nothing would be left otherwise.
