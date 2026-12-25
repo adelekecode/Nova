@@ -108,14 +108,14 @@ impl Server {
     /// Waits until a removal pass has removed `count` expired points in all.
     fn wait_for_expired(&self, count: u64) {
         let started = Instant::now();
-        while self.metric("nova_points_expired") < count {
+        while self.metric("nova_points_expired_total") < count {
             assert!(
                 started.elapsed() < REMOVAL_PATIENCE,
                 "no removal pass removed {count} expired points"
             );
             thread::sleep(Duration::from_millis(200));
         }
-        assert_eq!(self.metric("nova_points_expired"), count);
+        assert_eq!(self.metric("nova_points_expired_total"), count);
     }
 
     fn stop(mut self) {
@@ -243,7 +243,7 @@ fn a_clock_that_jumps_back_goes_on_writing_and_deleting() {
     assert_eq!(timestamps(server.address), kept);
     server.set_clock("+0");
     assert_eq!(timestamps(server.address), kept);
-    assert_eq!(server.metric("nova_points_expired"), 1);
+    assert_eq!(server.metric("nova_points_expired_total"), 1);
     server.stop();
 }
 
