@@ -968,6 +968,8 @@ mod tests {
             role: Role::HandingOver,
             position: Some(3),
             kept_log_bytes: 0,
+            keep_log_bytes: 0,
+            max_lag_ms: None,
             copies: 0,
             replicas: Vec::new(),
             primary: None,
