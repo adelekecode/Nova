@@ -18,15 +18,15 @@ use std::{
 use anyhow::{Context, anyhow, bail, ensure};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use nova_engine::{
-    AllowDamage, Durability, Engine, EngineOptions, LimitFile, RepairOptions, RestoreLogs,
-    UnclearStart, UnknownRecords, Until, UtcTime,
+    AllowDamage, Durability, Engine, LimitFile, RepairOptions, RestoreLogs, UnclearStart,
+    UnknownRecords, Until, UtcTime,
 };
 use nova_server::{
     Access, Addresses, Certificate, Files, HttpAddress, Hub, Monitor, OFF, PASSWORD_VARIABLE,
-    Password, Right, ServerConfig, StatusAddress, Users, add_options, check_audit_file,
-    check_backup_directory, check_exposure, check_http, describe_user, heaps, is_reachable,
-    load_config, prepare_replication, print_banner, print_changes, record_offline,
-    serve_replicated, serve_status, start_runtime,
+    Password, ReplicationSettings, Right, ServerConfig, StatusAddress, Users, add_options,
+    check_audit_file, check_backup_directory, check_exposure, check_http, describe_user, heaps,
+    is_reachable, load_config, prepare_replication, print_banner, print_changes, record_offline,
+    serve_replicated, serve_status, set_engine_options, start_runtime,
 };
 use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
@@ -712,12 +712,11 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // A replica starts again here once it received a copy of the whole database from its primary.
     loop {
         let replication = prepare_replication(&config.data_dir, &replication_settings)?;
-        let mut engine_options = config.engine;
-        engine_options.replication = match &replication {
-            Some(prepared) => prepared.engine_options(),
-            None => nova_server::archive_options(&config.data_dir, &replication_settings)?,
-        };
-        let engine = Arc::new(open_engine(&config.data_dir, engine_options)?);
+        let engine = Arc::new(open_engine(
+            &config,
+            replication.as_ref(),
+            &replication_settings,
+        )?);
         let replication = replication.map(|prepared| Hub::start(prepared, &engine));
         if let Some(directory) = &config.backup_dir {
             engine.set_backup_directory(directory.clone());
@@ -775,8 +774,15 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
     }
 }
 
-/// Opens the database, and says what to do if its logs are damaged.
-fn open_engine(directory: &Path, options: EngineOptions) -> anyhow::Result<Engine> {
+/// Opens the database with what replication has to tell it before, and says what to do if its logs are damaged.
+fn open_engine(
+    config: &ServerConfig,
+    replication: Option<&nova_server::Prepared>,
+    settings: &ReplicationSettings,
+) -> anyhow::Result<Engine> {
+    let directory = &config.data_dir;
+    let mut options = config.engine;
+    set_engine_options(replication, directory, settings, &mut options)?;
     Engine::open_with_options(directory, options).map_err(|error| {
         let damaged = error.is_log_damage();
         let error = anyhow::Error::new(error).context(format!(

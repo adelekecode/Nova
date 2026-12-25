@@ -346,6 +346,10 @@ pub struct EngineOptions {
     pub disk: DiskLimits,
     /// Whether changes get positions for replication, and in which stream. Off by default, which changes nothing.
     pub replication: Option<ReplicationOptions>,
+    /// Whether the engine follows a primary from the start. It has to know before it opens, since one that takes itself
+    /// for a primary calculates rollups at once, and what it writes then takes the places of its primary's changes. See
+    /// [`Engine::set_following`].
+    pub is_following: bool,
 }
 
 impl Default for EngineOptions {
@@ -358,6 +362,7 @@ impl Default for EngineOptions {
             expiry_delay: Duration::from_secs(10 * 60),
             disk: DiskLimits::default(),
             replication: None,
+            is_following: false,
         }
     }
 }
@@ -998,6 +1003,7 @@ impl Engine {
             expiry_delay,
             disk: disk_limits,
             replication,
+            is_following,
         } = options.into();
         let keep_logs = replication.map(|replication| replication.keep_log_bytes);
         // Recovery removes files, so the lock must be held before it starts.
@@ -1068,7 +1074,7 @@ impl Engine {
             failures: Mutex::default(),
             hook,
             replication: replicating,
-            following: Following::default(),
+            following: Following::new(is_following),
             _directory_lock: directory_lock,
         });
         shared.metrics.copies_healed.add(healed);

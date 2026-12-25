@@ -1438,8 +1438,7 @@ fn a_follower_gets_rollups_series_and_values_from_its_primary_and_calculates_not
     let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
     let setup = forever();
     let primary = setup.open_replicated(primary_directory.path());
-    let replica = setup.open_replicated(replica_directory.path());
-    replica.set_following(true);
+    let replica = setup.open_following(replica_directory.path());
     let description = crate::Description {
         retention: None,
         labels: vec![("team".into(), "web".into())],
@@ -1488,13 +1487,142 @@ fn a_follower_gets_rollups_series_and_values_from_its_primary_and_calculates_not
     assert!(replica.rollups().is_empty());
 }
 
+/// Returns a primary, and the directory of a follower that has its points in a segment, but none of the values.
+fn follower_without_values(setup: &Setup, directory: &Path) -> (tempfile::TempDir, Engine) {
+    let primary_directory = tempdir().unwrap();
+    let primary = setup.open_replicated(primary_directory.path());
+    let follower = setup.open_following(directory);
+    primary.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write_values(&primary, "cpu", [(START, 3.0), (START + MINUTE, 5.0)]);
+    write_values(
+        &primary,
+        "cpu",
+        [(START + 2 * MINUTE, 7.0), (START + 3 * MINUTE, 1.0)],
+    );
+    let points = crate::replication::tests::changes_after(&primary, 0);
+    follower.apply_changes(&points).unwrap();
+    settle(setup, &follower);
+    assert!(follower.disk_segment_count() > 0);
+    drop(follower);
+    (primary_directory, primary)
+}
+
+/// Its own values would take the places of its primary's next changes, which it would then never ask for.
+#[test]
+fn a_follower_that_starts_again_calculates_nothing() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let (_primary_directory, primary) = follower_without_values(&setup, directory.path());
+    let follower = setup.open_following(directory.path());
+    let position = follower.replication_position();
+    settle(&setup, &follower);
+    assert_eq!(follower.replication_position(), position);
+    assert!(minutes(&follower, "").is_empty());
+
+    write_values(&primary, "cpu", [(START + 10 * MINUTE, 9.0)]);
+    settle(&setup, &primary);
+    let changes = crate::replication::tests::changes_after(&primary, position.unwrap());
+    follower.apply_changes(&changes).unwrap();
+    settle(&setup, &follower);
+    assert_eq!(minutes(&follower, ""), minutes(&primary, ""));
+    assert_eq!(values(&follower, "cpu"), values(&primary, "cpu"));
+}
+
+/// A server can begin to follow another one while it calculates values.
+#[test]
+fn a_round_that_goes_on_stores_nothing_once_the_server_follows_another_one() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let (_primary_directory, _primary) = follower_without_values(&setup, directory.path());
+    let follower = setup.open_following(directory.path());
+    let position = follower.replication_position();
+    let shared = &follower.shared;
+    let segments = shared.lock_files().store.segments().to_vec();
+    let rules = shared.rules.get();
+    let rule = rules.rollups().active().next().unwrap();
+    let mut round = super::round::Round::new(shared, rule, false);
+    let result = round.calculate(&segments, None);
+    assert!(matches!(result, Err(super::round::Halt::Changed)));
+    assert_eq!(follower.replication_position(), position);
+
+    // The other way around: once it is the primary, it calculates what is missing.
+    follower.set_following(false);
+    settle(&setup, &follower);
+    assert_eq!(minutes(&follower, "").len(), 3);
+    assert!(follower.replication_position() > position);
+    let after = follower.replication_position();
+    follower.set_following(true);
+    settle(&setup, &follower);
+    assert_eq!(follower.replication_position(), after);
+}
+
+/// Whatever a follower finds at its start, only its primary's changes move its position.
+#[test]
+fn only_the_primary_moves_the_position_of_a_follower() {
+    let directories = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = Setup::default();
+    let primary = setup.open_replicated(directories.0.path());
+    let mut follower = setup.open_following(directories.1.path());
+    let old = START - 2 * DAY;
+    let points = |from: i64| (0..6).map(move |minute| (from + minute * MINUTE, 1.0));
+    write_values(&primary, "cpu", points(old));
+    write_values(&primary, "a", points(old));
+    let mut expected = 0;
+    for step in 0..6 {
+        match step {
+            0 => primary.set_rollup(rollup("cpu", MINUTE)).unwrap(),
+            1 => {
+                primary
+                    .create_series(key("b"), crate::Description::default())
+                    .unwrap();
+                primary
+                    .create_rule(&key("a"), &key("b"), RollupFunctions::SUM, MINUTE)
+                    .unwrap();
+            }
+            2 => primary
+                .delete_series(key("cpu"), START + 1, START + MINUTE)
+                .unwrap(),
+            3 => primary
+                .set_retention(key_selector("a"), "2h".parse().unwrap())
+                .unwrap(),
+            4 => primary
+                .delete_series(key("a"), START, START + 2 * MINUTE)
+                .unwrap(),
+            _ => settle(&setup, &primary),
+        }
+        write_values(&primary, "cpu", points(START + step * HOUR));
+        write_values(&primary, "a", points(START + step * HOUR));
+        let changes = crate::replication::tests::changes_after(&primary, expected);
+        expected = follower.apply_changes(&changes).unwrap();
+        // Everything that waits for time can happen: rounds, points that expire, and merges.
+        for start in 0..3 {
+            follower.note_primary_time(setup.clock.now().wall);
+            settle(&setup, &follower);
+            assert_eq!(
+                follower.replication_position(),
+                Some(expected),
+                "step {step}, start {start}"
+            );
+            drop(follower);
+            follower = setup.open_following(directories.1.path());
+        }
+        setup.clock.advance(HOUR);
+    }
+    settle(&setup, &primary);
+    let changes = crate::replication::tests::changes_after(&primary, expected);
+    follower.apply_changes(&changes).unwrap();
+    assert_eq!(
+        follower.replication_position(),
+        primary.replication_position()
+    );
+}
+
 #[test]
 fn a_follower_removes_old_points_by_its_primarys_clock() {
     let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
     let setup = Setup::default();
     let primary = setup.open_replicated(primary_directory.path());
-    let replica = setup.open_replicated(replica_directory.path());
-    replica.set_following(true);
+    let replica = setup.open_following(replica_directory.path());
     write(
         &primary,
         "cpu",
