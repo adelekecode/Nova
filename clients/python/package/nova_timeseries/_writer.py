@@ -24,7 +24,8 @@ _MAX_BATCHES = 64
 # Pauses in seconds after a failure, each twice as long as the one before.
 _FIRST_PAUSE = 0.1
 _LAST_PAUSE = 5.0
-# Reasons that can go away by themselves. All others stay the same for the same points.
+# Reasons for which everything waits, because they can go away by themselves. MEMORY_SHORT can too, but it only concerns new
+# series, and may take long. Points of all others would have to wait with them.
 _TEMPORARY = ("MEMORY_LIMIT", "DISK_FULL", "IO")
 # The server isn't the primary, or can't be sure that it still is. Another server can take over within seconds.
 _NOT_PRIMARY = ("READ_ONLY", "REPLACED", "NO_MAJORITY")

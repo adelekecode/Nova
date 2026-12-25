@@ -97,7 +97,7 @@ function DeleteAccount({ login, isPaying, onCancel }: { login: string; isPaying:
     ],
     ["key", isPaying ? "Your Pro subscription ends now. Nothing more is charged, and the rest of this period isn't refunded." : "No subscription to end: you're on Free, so nothing is charged."],
     ["out", "Nova's access to your GitHub account. GitHub asks you to confirm, then forgets that Nova may read your name and email."],
-    ["pause", "Nightly backups of your databases are encrypted, and are deleted by themselves within 7 days."],
+    ["pause", "Nightly backups of your databases are encrypted, and are deleted by themselves after about 8 days."],
   ];
   return (
     <form onSubmit={confirm}>

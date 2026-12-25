@@ -227,7 +227,12 @@ impl Deletion {
     pub fn concerns(&self, segment: &DiskSegment) -> bool {
         // All of them are from the store. If one wasn't, hiding too much would be noticed, and showing deleted
         // points might not.
-        segment_number(segment).is_none_or(|number| number < self.first_segment)
+        segment_number(segment).is_none_or(|number| self.concerns_number(number))
+    }
+
+    /// Returns whether the segment with a number can hold its points.
+    pub const fn concerns_number(&self, segment: u64) -> bool {
+        segment < self.first_segment
     }
 
     /// Returns whether a log that begins at `first_log` can hold its points.
@@ -505,6 +510,11 @@ impl Hidden {
             return Self::default();
         }
         Self::new(deletions, |deletion| deletion.concerns(segment))
+    }
+
+    /// Returns what is deleted from the segment with a number, which needn't be there anymore.
+    pub fn in_numbered(deletions: &[Arc<Deletion>], segment: u64) -> Self {
+        Self::new(deletions, |deletion| deletion.concerns_number(segment))
     }
 
     /// Returns what is deleted from a segment in memory that came from a certain log.

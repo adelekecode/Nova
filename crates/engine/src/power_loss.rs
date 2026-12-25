@@ -105,6 +105,13 @@ impl Unsynced {
     const ALL: [Self; 4] = [Self::Lost, Self::Kept, Self::Half, Self::Zeros];
 }
 
+/// Returns whether a file is only a help that nothing depends on: `TIMES`, which is never synchronized. Any of its contents
+/// must be harmless, but not in every combination with those of all other files.
+fn is_unimportant(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| name.starts_with("TIMES"))
+}
+
 impl State {
     /// A state that losing power doesn't change.
     fn of(tree: &Tree) -> Self {
@@ -127,10 +134,10 @@ impl State {
     /// Returns what losing power can leave.
     fn after_losing_power(&self) -> HashSet<Tree> {
         let paths: BTreeSet<_> = self.now.keys().chain(self.durable.keys()).collect();
-        let changed: Vec<_> = paths
+        let (unimportant, changed): (Vec<_>, Vec<_>) = paths
             .into_iter()
             .filter(|path| self.now.get(*path) != self.durable.get(*path))
-            .collect();
+            .partition(|path| is_unimportant(path));
         let mut kept: Vec<HashSet<&PathBuf>> = Vec::new();
         if changed.len() <= 4 {
             for combination in 0_u32..1 << changed.len() {
@@ -151,18 +158,34 @@ impl State {
         } else {
             self.fates()
         };
-        kept.iter()
-            .flat_map(|kept| fates.iter().map(|fates| self.tree(kept, fates)))
+        let combinations = kept
+            .iter()
+            .flat_map(|kept| fates.iter().map(move |fates| (kept, fates)));
+        // The files that don't matter take turns, so that they don't multiply the combinations of the others.
+        let turns = combinations.zip(self.files.len()..);
+        turns
+            .map(|((kept, fates), turn)| {
+                let (mut kept, mut fates) = (kept.clone(), fates.clone());
+                if (turn / Unsynced::ALL.len()).is_multiple_of(2) {
+                    kept.extend(&unimportant);
+                }
+                for file in self.unsynced(true) {
+                    let fate = Unsynced::ALL[turn % Unsynced::ALL.len()];
+                    fates.entry(file).or_insert(fate);
+                }
+                self.tree(&kept, &fates)
+            })
             .collect()
     }
 
-    /// Returns the files whose contents aren't all durable.
-    fn unsynced(&self) -> BTreeSet<usize> {
-        let nodes = self.now.values().chain(self.durable.values());
+    /// Returns the files whose contents aren't all durable: either those that matter or those that don't, see
+    /// [`is_unimportant`].
+    fn unsynced(&self, unimportant: bool) -> BTreeSet<usize> {
+        let nodes = self.now.iter().chain(&self.durable);
         nodes
-            .filter_map(|node| match node {
-                Node::File(file) => Some(*file),
-                Node::Directory => None,
+            .filter_map(|(path, node)| match node {
+                Node::File(file) if is_unimportant(path) == unimportant => Some(*file),
+                Node::File(_) | Node::Directory => None,
             })
             .filter(|&file| self.files[file].now != self.files[file].durable)
             .collect()
@@ -171,7 +194,7 @@ impl State {
     /// Returns what can become of the files that are not synchronized, as pages. All are lost or kept, or each has a
     /// mix of its own.
     fn page_fates(&self) -> Vec<Fates> {
-        let files = self.unsynced();
+        let files = self.unsynced(false);
         let all = |fate| files.iter().map(|&file| (file, fate)).collect();
         let mut fates: Vec<Fates> = vec![all(Unsynced::Lost), all(Unsynced::Kept)];
         for mix in 0..self.mixes {
@@ -185,14 +208,7 @@ impl State {
 
     /// Returns what can become of the files that are not synchronized. Each one has its own fate.
     fn fates(&self) -> Vec<Fates> {
-        let nodes = self.now.values().chain(self.durable.values());
-        let files: BTreeSet<_> = nodes
-            .filter_map(|node| match node {
-                Node::File(file) => Some(*file),
-                Node::Directory => None,
-            })
-            .filter(|&file| self.files[file].now != self.files[file].durable)
-            .collect();
+        let files = self.unsynced(false);
         if files.len() <= 3 {
             return files.iter().fold(vec![Fates::new()], |all, &file| {
                 let with = |fates: &Fates| {

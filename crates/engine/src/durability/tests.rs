@@ -1062,15 +1062,9 @@ fn many_short_operations_dont_add_up() {
     let directory = tempdir().unwrap();
     let slow = Arc::new(AtomicBool::new(true));
     let is_slow = Arc::clone(&slow);
-    // How long one lasted at most, in microseconds: a busy machine sleeps for longer than it was asked to.
-    let slowest = Arc::new(AtomicU64::new(0));
-    let slowest_so_far = Arc::clone(&slowest);
     let engine = with_background_disk(directory.path(), little_memory(), move |waiter| {
         if matches!(waiter, Waiter::Checkpoint) && is_slow.load(SeqCst) {
-            let started = Instant::now();
             thread::sleep(Duration::from_millis(50));
-            let micros = u64::try_from(started.elapsed().as_micros()).unwrap();
-            slowest_so_far.fetch_max(micros, SeqCst);
         }
     });
     let writing = Writing::start(&engine);
@@ -1091,7 +1085,9 @@ fn many_short_operations_dont_add_up() {
         longest >= Duration::from_millis(600),
         "no write waited long: {longest:?}"
     );
-    let slowest = Duration::from_micros(slowest.load(SeqCst));
+    // How long one lasted at most, from its start to its end, and not only the sleep: on a busy machine, a sleep and
+    // the disk take longer, and a synchronization of the log can be slow too.
+    let slowest = engine.shared.busy.longest();
     assert!(
         most < slowest + Duration::from_millis(150),
         "operations of at most {slowest:?} added up to {most:?}"

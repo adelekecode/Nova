@@ -296,7 +296,9 @@ async fn serves_real_tcp_commands() {
     let info = send(address, "INFO").await;
     assert!(info.starts_with("INFO version="), "{info}");
     assert!(info.contains(" metrics=2 "), "{info}");
-    assert!(info.ends_with(" points=4"), "{info}");
+    // Nothing is missing, which every server says.
+    let whole = " points=4 segments_unusable=0 gaps=0 points_missing=0 damaged_logs=0";
+    assert!(info.ends_with(whole), "{info}");
 
     shutdown.send(()).expect("send shutdown");
     server.await.expect("server task");
@@ -423,7 +425,7 @@ async fn labels_select_separate_series() {
     );
     let info = send(address, "INFO").await;
     assert!(info.contains(" metrics=1 series=3 memory_bytes="), "{info}");
-    assert!(info.ends_with(" points=4"), "{info}");
+    assert!(info.contains(" points=4 "), "{info}");
 
     shutdown.send(()).expect("send shutdown");
     server.await.expect("server task");
