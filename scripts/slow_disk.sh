@@ -67,6 +67,14 @@ fi
 work=$(mktemp -d "$directory/nova-slow-disk.XXXXXX")
 server=
 writer=
+sampler=
+stop_sampler() {
+    if [[ -n $sampler ]]; then
+        kill "$sampler" 2>/dev/null || true
+        wait "$sampler" 2>/dev/null || true
+        sampler=
+    fi
+}
 stop_writer() {
     if [[ -n $writer ]]; then
         kill "$writer" 2>/dev/null || true
@@ -81,7 +89,7 @@ stop_server() {
         server=
     fi
 }
-trap 'stop_writer; stop_server; rm -rf -- "$work"' EXIT
+trap 'stop_sampler; stop_writer; stop_server; rm -rf -- "$work"' EXIT
 
 cargo build --release -p nova-server -p nova-bench
 # The same commit, but with so many segments for one merge that there never is one.
@@ -202,6 +210,23 @@ size_of() {
 
 # Runs the load on a copy of the prepared database. Takes the name of the run, the server, and its options. The
 # variable rate can set another number of requests per second.
+# Writes a line once a second: the time, the KiB in the folder of segments, and how many sectors the disk has read and
+# written in all ("- -" where /proc/diskstats can't tell). The summary uses them to find the seconds right after large
+# files were removed, and those in which the disk read more than it wrote.
+sample_disk() {
+    local segments=$1 file=$2 device kib sectors
+    device=$(findmnt --noheadings --output MAJ:MIN --target "$directory" 2>/dev/null | tr -d ' ') || device=
+    while true; do
+        kib=$(du -sk "$segments" 2>/dev/null | cut -f1) || kib=
+        sectors=
+        if [[ -n $device && -r /proc/diskstats ]]; then
+            sectors=$(awk -v device="$device" '$1 ":" $2 == device { print $6, $10 }' /proc/diskstats) || sectors=
+        fi
+        echo "$(date +%s) ${kib:--} ${sectors:-- -}" >>"$file"
+        sleep 1
+    done
+}
+
 measure() {
     local name=$1 binary=$2
     shift 2
@@ -212,11 +237,14 @@ measure() {
     start_server "$name" "$data" "$binary" "$@"
 
     echo "== $name" | tee -a "$output/results.txt"
+    sample_disk "$data/segments" "$output/$name.disk" &
+    sampler=$!
     target/release/nova-bench --address "$address" --clients "$clients" --batch-sizes "$points" \
         --dataset "$dataset" --rate "${rate:-$requests}" --readers "$readers" \
         --disk-readers "$disk_readers" --disk-dataset financial --disk-clients "$prepare_clients" \
         --disk-span-ms "$disk_span_ms" --seconds "$seconds" --warmup-seconds 5 \
         --json "$output/$name.json" --longest-waits "$output/$name.csv" | tee -a "$output/results.txt"
+    stop_sampler
     curl --silent --fail "http://$status/metrics" >"$output/$name.metrics"
     grep -E '^nova_(checkpoint|merge)_((duration|wait)_seconds_(sum|count)|written_bytes)|^nova_memory_wait' \
         "$output/$name.metrics" | tee -a "$output/results.txt"
@@ -266,6 +294,47 @@ for server in ["b-checkpoints", "c-merges", "b-always", "b-alone-always", "c-alw
         continue
     middle = [statistics.median(column) for column in zip(*rows)]
     print("{:20} {:9.2f} {:9.2f} {:9.2f} {:11.1f} {:13.2f} {:16.1f} {:12.2f} {:16.1f} {:14.1f} {:18.2f}".format(server, *middle))
+
+# The longest write in the second in which more than 64 MiB left the folder of segments and in the second after it,
+# and in the seconds in which the disk read more than it wrote (at least 1 MiB), each next to the longest in the
+# other seconds. A merge removes its inputs only after its output is complete, so the folder shrinks by about as much
+# as they held. Reading takes /proc/diskstats.
+def longest(waits, seconds):
+    chosen = [wait for second, wait in waits.items() if second in seconds]
+    return max(chosen, default=float("nan"))
+
+print()
+print(f"{'middle of all runs':20} {'removals':>9} {'after removal ms':>17} {'other s ms':>11} {'reading s':>10} {'while reading ms':>17} {'other s ms':>11}")
+for server in ["b-checkpoints", "c-merges", "b-always", "c-always", "b-group", "c-group"]:
+    rows = []
+    for path in sorted(output.glob(f"{server}-*.json")):
+        waits = {}
+        for line in path.with_suffix(".csv").read_text().splitlines()[1:]:
+            *_, second, wait = line.split(",")
+            waits[int(float(second))] = float(wait)
+        samples = [line.split() for line in path.with_suffix(".disk").read_text().splitlines()]
+        removed, reading, removals = set(), set(), 0
+        for before, after in zip(samples, samples[1:]):
+            if before[1] != "-" and after[1] != "-" and int(before[1]) - int(after[1]) > 64 * 1024:
+                removed.update(range(int(before[0]), int(after[0]) + 1))
+                removals += 1
+            if "-" not in before[2:] + after[2:]:
+                read = int(after[2]) - int(before[2])
+                written = int(after[3]) - int(before[3])
+                if read > written and read * 512 >= 1 << 20:
+                    reading.add(int(before[0]))
+        rows.append([
+            removals,
+            longest(waits, removed),
+            longest(waits, set(waits) - removed),
+            len(reading & set(waits)),
+            longest(waits, reading),
+            longest(waits, set(waits) - reading),
+        ])
+    if not rows:
+        continue
+    middle = [statistics.median(column) for column in zip(*rows)]
+    print("{:20} {:9.0f} {:17.1f} {:11.1f} {:10.0f} {:17.1f} {:11.1f}".format(server, *middle))
 PYTHON
 }
 
