@@ -1,49 +1,89 @@
 #!/usr/bin/env python3
-"""Upgrades a primary and its replica again and again while a client writes and reads without pause, and checks that no
-confirmed write is lost. See scripts/README.md.
+"""Upgrades a primary and its replica from an earlier build to today's, round after round, while a client writes and
+reads without pause, and checks that no confirmed write is lost. See scripts/README.md.
 
     scripts/previous_main.sh /tmp/previous
-    cargo build --release --manifest-path /tmp/previous/Cargo.toml --target-dir /tmp/previous-target -p nova-server
-    cargo build --release -p nova-server
+    cargo build --release --locked --manifest-path /tmp/previous/Cargo.toml --target-dir /tmp/previous-target \\
+        -p nova-server
+    cargo build --release --locked -p nova-server
     python3 scripts/upgrade_soak.py --old /tmp/previous-target/release/nova-server --new target/release/nova-server \\
         --minutes 5 --work /var/tmp/upgrade-soak
-    python3 scripts/upgrade_soak.py --trial target/release/nova-server --minutes 3
 
-Two servers on 127.0.0.1 start with the earlier build: one primary, and one replica of it. A writer sends numbered
-points to whichever is the primary, and keeps the ones that were confirmed; a reader reads them back from both. Then,
-in rounds, until the time is up, the servers are upgraded the way the guide to upgrades says, without stopping writes
-for longer than a planned switch takes:
+Every round starts with a fresh pair of the earlier build on 127.0.0.1, in directories of its own: a primary, and a
+replica of it. A writer sends numbered points to whichever server is the primary, and keeps those that were confirmed.
+After a few seconds, the pair is upgraded once, without pausing the writer:
 
-1. The replica stops and starts with the other build on the same data, and catches up.
-2. `REPLICA PROMOTE` makes it the primary. The writer follows it.
-3. The old primary stops, starts with the other build, and follows the new primary with `REPLICA OF`.
+- **Replica first**, as the guide to upgrades says, in odd rounds. The replica starts with today's build on its data and
+  catches up. `REPLICA PROMOTE` makes it the primary, and the writer follows it. The old primary starts with today's
+  build, and follows the new one with `REPLICA OF`.
+- **Primary first** in even rounds. The primary starts with today's build. Its replica of the earlier build may be
+  refused with `REPLICA_TOO_OLD` then, which is right, until it runs today's build too, and then it has to follow
+  without losing anything. If it isn't refused, it has to follow correctly. A planned switch ends the round.
 
-The next round does the same with the roles swapped, so each server is upgraded as a replica and as a primary in turn.
+With `--kill-chance`, a round ends one server with SIGKILL at one of these moments: while the upgraded server catches
+up, during `REPLICA PROMOTE` (the old primary, which may make the promotion fail, so that `REPLICA PROMOTE FORCE`
+follows once it is off), right after a promotion (the new primary), or while the old primary begins to follow. Each
+killed server starts again with the same build.
 
-At the end, every confirmed point is on the primary, both servers hold the same points, and nothing that wasn't written
-is there. `--trial` runs both builds from one program, to try the script itself without a second build. It needs
-Python 3.9, and runs on Linux and macOS.
+Then the round is checked in full, and deleted if everything was right. A failed round keeps its directories and logs.
+The last `--long-share` of the time goes to one pair that stays on today's build, with switches, restarts and kills,
+so that something also runs for long.
+
+The checks, for each pair:
+
+- Every confirmed point is on the primary, with its number. Only in a pair where a kill hit `REPLICA PROMOTE` may a
+  point be missing there instead, if a file in `replaced/` names it with its number, as `nova-server changes` prints it.
+  The table counts these.
+- Both servers hold the same points, and the primary none that wasn't sent.
+- A rollup of the numbered points has the sum and the count of each period, on both servers, as the points give them.
+- A second metric has a retention of `--retention`, and the first none, so that a missing point and an expired one
+  don't look the same: points of the second that are older than the retention by a margin are gone on both, and its
+  confirmed points that are younger by a margin are there.
+- No write goes without a confirmation for longer than `--max-wait` seconds, and none is refused for a reason that isn't
+  expected: a server that is stopped, hands over, was replaced, or is a replica. The table counts refusals by reason.
+
+`--break` breaks one check on purpose, such as deleting one confirmed point, to show that it notices: the run must
+fail. `--trial` runs both builds from one program, to try the script itself without a second build. It needs Python
+3.9, and runs on Linux and macOS.
 """
 
 import argparse
+import array
+import bisect
+import collections
 import contextlib
 import os
 import pathlib
 import random
+import re
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
-SERIES = 'upgrade.points{client="writer"}'
+POINTS = 'upgrade.points{client="writer"}'
+EXPIRING = 'upgrade.expiring{client="writer"}'
+ROLLUP = "upgrade.rollup"
+ROLLUP_SERIES = 'upgrade.rollup{client="writer"}'
+ROLLUP_MS = 5_000
 # A range is read in parts of at most this many milliseconds, so that no answer has more points than Nova allows.
-READ_PART_MS = 60_000
-# How long a server may take to catch up, start, or answer, before the run fails.
+READ_PART_MS = 30_000
+# Points this close to the retention's limit may expire while they are read, so the check of those that are kept keeps
+# away from it. Points this far beyond it must be gone.
+KEPT_MARGIN_MS = 10_000
+GONE_MARGIN_MS = 30_000
+EXPIRY_DELAY_MS = 1_000
 CATCH_UP_SECONDS = 120
 START_SECONDS = 120
+# Refusals of a write that a planned upgrade brings: the server is stopped or stopping, hands over, was replaced, or is
+# a replica. Any other reason fails the run.
+EXPECTED_REFUSALS = {"no connection", "no answer", "READ_ONLY", "REPLACED", "SHUTTING_DOWN", "NOT_PRIMARY"}
+KILLS = ["catching up", "promoting", "promoted", "following"]
+BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal"]
 
 
 class Failure(Exception):
@@ -59,27 +99,49 @@ def free_ports(count):
     return ports
 
 
-def request(address, command, timeout=10.0):
-    """Sends one command over a new connection, and returns the answer's line, or None if the server doesn't answer."""
-    try:
-        with socket.create_connection(address, timeout=timeout) as connection:
-            connection.sendall(f"{command}\n".encode())
-            answer = b""
-            while not answer.endswith(b"\n"):
-                part = connection.recv(1 << 20)
-                if not part:
-                    break
-                answer += part
-            return answer.decode().rstrip("\r\n")
-    except OSError:
-        return None
+def now_ms():
+    return time.time_ns() // 1_000_000
 
 
-def replica_report(address):
-    """The facts of `REPLICA` as a dictionary, or None if the server doesn't answer."""
-    answer = request(address, "REPLICA", timeout=2.0)
+class Connection:
+    """One connection to a server that stays open, as a client's does. It is opened again only after an error, or when
+    the server was stopped. Each thread that talks to a server has one of its own."""
+
+    def __init__(self, address):
+        self.address = address
+        self.socket = None
+        self.file = None
+
+    def ask(self, command, timeout=10.0):
+        """Sends one command, and returns the answer's line, or None if the server doesn't answer. A command that got
+        no answer isn't sent again: it may have been carried out."""
+        try:
+            if self.socket is None:
+                self.socket = socket.create_connection(self.address, timeout=timeout)
+                self.file = self.socket.makefile("rwb")
+            self.socket.settimeout(timeout)
+            self.file.write(command.encode() + b"\n")
+            self.file.flush()
+            line = self.file.readline()
+        except OSError:
+            line = b""
+        if not line:
+            self.close()
+            return None
+        return line.decode().rstrip("\r\n")
+
+    def close(self):
+        for part in (self.file, self.socket):
+            if part is not None:
+                with contextlib.suppress(OSError):
+                    part.close()
+        self.socket = self.file = None
+
+
+def parse_report(answer):
+    """The facts of an answer to `REPLICA` as a dictionary, empty if there is none."""
     if not answer or not answer.startswith("REPLICA "):
-        return None
+        return {}
     text = answer[len("REPLICA "):]
     facts = {}
     if " failure=" in text:
@@ -94,18 +156,51 @@ def host_port(address):
     return f"{address[0]}:{address[1]}"
 
 
+def wait_until(what, condition, seconds):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise Failure(f"waited {seconds} seconds for: {what}")
+        time.sleep(0.2)
+
+
+def ok(answer, what):
+    if answer is None or not answer.startswith("OK"):
+        raise Failure(f"{what} answered {answer!r}")
+    return answer
+
+
+def milliseconds(text):
+    """A duration such as 90s, 2m or 1h, in milliseconds."""
+    units = {"ms": 1, "s": 1_000, "m": 60_000, "h": 3_600_000}
+    match = re.fullmatch(r"(\d+)(ms|s|m|h)", text)
+    if not match:
+        raise argparse.ArgumentTypeError(f"{text} isn't a duration such as 90s, 2m or 1h")
+    return int(match[1]) * units[match[2]]
+
+
 class Server:
     """One data directory, run by one build or the other, as the primary or as a replica."""
 
-    def __init__(self, name, work):
+    def __init__(self, name, directory):
         self.name = name
-        self.directory = work / name
+        self.directory = directory / name
         self.data = self.directory / "data"
         port, status_port = free_ports(2)
         self.address = ("127.0.0.1", port)
         self.status = f"127.0.0.1:{status_port}"
         self.process = None
         self.program = None
+        self.connection = Connection(self.address)
+
+    def ask(self, command, timeout=10.0):
+        return self.connection.ask(command, timeout)
+
+    def report(self):
+        return parse_report(self.ask("REPLICA", timeout=2.0))
+
+    def running(self):
+        return self.process is not None and self.process.poll() is None
 
     def start(self, program, primary=None):
         """Starts with `program`, as a replica of `primary`, or as a primary without one."""
@@ -118,7 +213,7 @@ class Server:
         environment = os.environ | {"NOVA_ALLOW_WITHOUT_PASSWORD": "true"}
         command = [
             str(program), "--listen", host_port(self.address), "--status-listen", self.status, "--config",
-            str(settings), "--data-dir", str(self.data), "--no-banner",
+            str(settings), "--data-dir", str(self.data), "--expiry-delay-ms", str(EXPIRY_DELAY_MS), "--no-banner",
         ]
         with open(self.directory / "nova.log", "ab") as log:
             log.write(f"\n==== {time.strftime('%H:%M:%S')} start with {program}\n".encode())
@@ -126,14 +221,16 @@ class Server:
             self.process = subprocess.Popen(command, env=environment, stdout=log, stderr=log)
         self.program = program
         deadline = time.monotonic() + START_SECONDS
-        while request(self.address, "PING", timeout=1.0) != "PONG":
+        self.connection.close()
+        while self.ask("PING", timeout=1.0) != "PONG":
             if self.process.poll() is not None or time.monotonic() > deadline:
                 raise Failure(f"{self.name} didn't start; see {self.directory / 'nova.log'}")
-            time.sleep(0.1)
+            time.sleep(0.05)
 
     def stop(self, kill=False):
         """Ends the process, with SIGKILL or SIGTERM. It is only ever ended by its process ID."""
-        if self.process is None or self.process.poll() is not None:
+        self.connection.close()
+        if not self.running():
             return
         os.kill(self.process.pid, signal.SIGKILL if kill else signal.SIGTERM)
         try:
@@ -143,15 +240,25 @@ class Server:
             self.process.wait()
             raise Failure(f"{self.name} didn't end within 2 minutes of SIGTERM") from None
 
-    def points(self, first, last):
-        """The points of the series between two timestamps, by timestamp, read in parts."""
+    def position(self):
+        facts = self.report()
+        return int(facts["position"]) if "position" in facts else None
+
+    def query(self, command):
+        answer = self.ask(command, timeout=60.0)
+        if answer is None or answer.startswith("ERR"):
+            raise Failure(f"{self.name} answered {command} with {answer!r}")
+        return answer
+
+    def points(self, series, first, last):
+        """The points of a series between two timestamps, by timestamp."""
         found = {}
         start = first
         while start <= last:
             end = min(start + READ_PART_MS - 1, last)
-            answer = request(self.address, f"RANGE {SERIES} {start} {end}", timeout=60.0)
-            if answer is None or not answer.startswith("POINTS "):
-                raise Failure(f"{self.name} answered a read with {answer!r}")
+            answer = self.query(f"RANGE {series} {start} {end}")
+            if not answer.startswith("POINTS ") or "INCOMPLETE" in answer:
+                raise Failure(f"{self.name} answered a read with {answer[:200]!r}")
             body = answer.split(" ", 2)[2] if answer.count(" ") >= 2 else ""
             for point in filter(None, body.split(";")):
                 timestamp, number = point.split(" ")
@@ -159,71 +266,382 @@ class Server:
             start = end + 1
         return found
 
+    def periods(self, function, first, last):
+        """The values of the rollup per period, by the time that each starts, as a query by its name gives them."""
+        answer = self.query(f"QUERY {ROLLUP_SERIES} {first} {last} {function} EVERY {ROLLUP_MS}")
+        words = answer.split(" ")
+        if words[0] != "SERIES" or "INCOMPLETE" in words:
+            raise Failure(f"{self.name} answered a query of the rollup with {answer[:200]!r}")
+        if words[1] == "0":
+            return {}
+        values = words[4:4 + 2 * int(words[3])]
+        return {int(values[i]): float(values[i + 1]) for i in range(0, len(values), 2)}
 
-class Writer:
-    """Writes numbered points to the primary of the moment without pause, and keeps those that were confirmed. Each point
-    has a timestamp of its own, and its number as its value."""
+    def set_aside(self, program):
+        """The points that files in `replaced/` name, by series and timestamp, as `nova-server changes` prints them."""
+        named = {}
+        for path in sorted((self.data / "replaced").glob("*.changes")):
+            printed = subprocess.run(
+                [str(program), "changes", str(path)], capture_output=True, text=True, check=False, timeout=300,
+            )
+            for line in printed.stdout.splitlines():
+                match = re.fullmatch(r"WRITE (\S+) (-?\d+) (\S+)", line)
+                if match:
+                    named[(match[1], int(match[2]))] = float(match[3])
+        return named
+
+
+class Confirmed:
+    """The points that the primary confirmed, in the order of their timestamps, in arrays, so that hours of them take
+    little memory."""
 
     def __init__(self):
-        self.primary = None
+        self.timestamps = array.array("q")
+        self.numbers = array.array("q")
+
+    def add(self, timestamp, number):
+        self.timestamps.append(timestamp)
+        self.numbers.append(number)
+
+    def between(self, first, last):
+        """The confirmed points from `first` to `last`, by timestamp."""
+        start = bisect.bisect_left(self.timestamps, first)
+        end = bisect.bisect_right(self.timestamps, last)
+        return {self.timestamps[i]: float(self.numbers[i]) for i in range(start, end)}
+
+
+class Writer:
+    """Writes numbered points to the primary of the moment, each to both metrics with the same timestamp, and keeps those
+    that were confirmed. The number is the value. A write that was sent and not answered may have been stored, so it is
+    kept apart: the primary may have such points, and none other that wasn't confirmed."""
+
+    def __init__(self, primary, options):
+        self.primary = primary
+        self.options = options
         self.lock = threading.Lock()
-        self.confirmed = {}
-        self.refused = 0
+        self.confirmed = {POINTS: Confirmed(), EXPIRING: Confirmed()}
+        self.uncertain = {}
+        self.refusals = collections.Counter()
         self.last_timestamp = 0
-        self.longest_pause = 0.0
+        self.last_confirmed = time.monotonic()
+        self.longest_wait = 0.0
+        self.break_refusal = options.break_check == "refusal"
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
+    def start(self):
+        self.last_confirmed = time.monotonic()
+        self.thread.start()
+
+    def stop(self):
+        if self.stopping.is_set():
+            return
+        self.stopping.set()
+        self.thread.join(60)
+        with self.lock:
+            self.longest_wait = max(self.longest_wait, time.monotonic() - self.last_confirmed)
+
+    def send(self, connection, command):
+        """Sends one write. Returns the answer, and the reason if it wasn't confirmed."""
+        try:
+            connection.write(command.encode() + b"\n")
+            connection.flush()
+            line = connection.readline()
+        except OSError:
+            return "no answer"
+        if not line:
+            return "no answer"
+        answer = line.decode().rstrip("\r\n")
+        if answer == "OK":
+            return None
+        words = answer.split(" ")
+        return words[1] if words[0] == "ERR" and len(words) > 1 else words[0]
+
     def run(self):
         number = 0
-        last_confirmed = time.monotonic()
+        connection = connected_to = None
+        pace = 1.0 / self.options.rate
         while not self.stopping.is_set():
             primary = self.primary
-            timestamp = max(time.time_ns() // 1_000_000, self.last_timestamp + 1)
-            self.last_timestamp = timestamp
+            if connection is not None and connected_to is not primary:
+                with contextlib.suppress(OSError):
+                    connection.close()
+                connection = None
             number += 1
-            answer = request(primary.address, f"WRITE {SERIES} {timestamp} {number}", timeout=5.0)
-            now = time.monotonic()
-            if answer == "OK":
+            timestamp = max(now_ms(), self.last_timestamp + 1)
+            self.last_timestamp = timestamp
+            for series in (POINTS, EXPIRING):
+                command = f"WRITE {series} {timestamp} {number}"
+                if self.break_refusal and number > 100:
+                    self.break_refusal = False
+                    command = f"WRITE {series} {timestamp}"
+                if connection is None:
+                    try:
+                        connection = socket.create_connection(primary.address, timeout=5.0).makefile("rwb")
+                        connected_to = primary
+                    except OSError:
+                        connection = None
+                if connection is None:
+                    reason = "no connection"
+                    time.sleep(0.05)
+                else:
+                    reason = self.send(connection, command)
+                    if reason == "no answer":
+                        with contextlib.suppress(OSError):
+                            connection.close()
+                        connection = None
                 with self.lock:
-                    self.confirmed[timestamp] = float(number)
-                self.longest_pause = max(self.longest_pause, now - last_confirmed)
-                last_confirmed = now
-            else:
-                # Refused or unanswered while a server stops or the roles change: it is never counted as written.
-                self.refused += 1
-                time.sleep(0.05)
-
-    def first_and_last(self):
-        with self.lock:
-            return (min(self.confirmed), max(self.confirmed)) if self.confirmed else (0, 0)
-
-
-def wait_until(what, condition, seconds):
-    deadline = time.monotonic() + seconds
-    while not condition():
-        if time.monotonic() > deadline:
-            raise Failure(f"waited {seconds} seconds for: {what}")
-        time.sleep(0.2)
+                    if reason is None:
+                        self.confirmed[series].add(timestamp, number)
+                        if series == POINTS:
+                            now = time.monotonic()
+                            self.longest_wait = max(self.longest_wait, now - self.last_confirmed)
+                            self.last_confirmed = now
+                    else:
+                        self.refusals[reason] += 1
+                        if reason == "no answer":
+                            self.uncertain[(series, timestamp)] = float(number)
+            time.sleep(pace)
+        if connection is not None:
+            with contextlib.suppress(OSError):
+                connection.close()
 
 
-def position(server):
-    """The position of the server's log, or None if it doesn't answer."""
-    facts = replica_report(server.address)
-    return int(facts["position"]) if facts and "position" in facts else None
+class Pair:
+    """Two servers in directories of their own, with a writer, and what happened to them."""
 
+    def __init__(self, run, name):
+        self.run = run
+        self.options = run.options
+        self.random = run.random
+        self.name = name
+        self.directory = run.work / name
+        self.a = Server("a", self.directory)
+        self.b = Server("b", self.directory)
+        self.primary, self.replica = self.a, self.b
+        self.writer = None
+        self.order = "-"
+        self.kills = collections.Counter()
+        self.promote_killed = False
+        self.old_replica = "-"
+        self.excused = 0
+        self.started = time.monotonic()
 
-def catch_up(replica, primary):
-    """Waits until the replica follows the primary and has every change that the primary had when the wait began. The
-    writer doesn't pause, so the two don't meet while it writes."""
-    wait_until(f"{primary.name} answers", lambda: position(primary) is not None, CATCH_UP_SECONDS)
-    target = position(primary)
+    def begin(self, program):
+        retention = self.options.retention
+        if self.options.break_check == "gone":
+            # The servers keep the points for longer than the checks expect.
+            retention = f"{milliseconds(retention) + 2 * GONE_MARGIN_MS}ms"
+        self.a.start(program)
+        self.b.start(program, self.a)
+        ok(self.a.ask(f"RETENTION SET upgrade.expiring {retention}"), "RETENTION SET")
+        ok(self.a.ask(f"ROLLUP SET upgrade.points EVERY {ROLLUP_MS // 1000}s OF SUM,COUNT AS {ROLLUP}"),
+           "ROLLUP SET")
+        self.writer = Writer(self.a, self.options)
+        self.writer.start()
 
-    def reached():
-        facts = replica_report(replica.address)
-        return bool(facts) and facts.get("connected") == "true" and int(facts.get("position", -1)) >= target
+    def stop(self):
+        if self.writer:
+            self.writer.stop()
+        for server in (self.a, self.b):
+            with contextlib.suppress(Failure):
+                server.stop()
 
-    wait_until(f"{replica.name} catches up with {primary.name}", reached, CATCH_UP_SECONDS)
+    def catch_up(self, replica, primary):
+        """Waits until the replica follows the primary and has every change that the primary had when the wait began.
+        The writer doesn't pause, so the two don't meet while it writes."""
+        wait_until(f"{primary.name} answers", lambda: primary.position() is not None, CATCH_UP_SECONDS)
+        target = primary.position()
+
+        def reached():
+            facts = replica.report()
+            return facts.get("connected") == "true" and int(facts.get("position", -1)) >= target
+
+        wait_until(f"{replica.name} catches up with {primary.name}", reached, CATCH_UP_SECONDS)
+
+    def kill_soon(self, server, primary=None):
+        """Ends a server that has just started with SIGKILL at a random moment of its first half second, and starts it
+        again with the same build."""
+        time.sleep(self.random.uniform(0, 0.5))
+        self.kills["catching up" if primary else "primary"] += 1
+        server.stop(kill=True)
+        server.start(server.program, primary)
+
+    def upgrade_replica(self, program, kill):
+        replica, primary = self.replica, self.primary
+        replica.stop()
+        replica.start(program, primary)
+        if kill == "catching up":
+            self.kill_soon(replica, primary)
+        self.catch_up(replica, primary)
+
+    def switch(self, program, kill):
+        """A planned switch: the replica becomes the primary, the writer follows it, and the old primary, with
+        `program`, follows it."""
+        old, new = self.primary, self.replica
+        if kill == "promoting":
+            # The old primary ends during the promotion, at a random moment: before, during or after its handover.
+            answers = []
+
+            def promote():
+                # On a connection of its own, since this thread goes on meanwhile.
+                connection = Connection(new.address)
+                answers.append(connection.ask("REPLICA PROMOTE", timeout=60.0))
+                connection.close()
+
+            promotion = threading.Thread(target=promote)
+            promotion.start()
+            time.sleep(self.random.uniform(0, 0.1))
+            old.stop(kill=True)
+            promotion.join(90)
+            self.kills[kill] += 1
+            self.promote_killed = True
+            answer = answers[0] if answers else None
+            if answer is None or not answer.startswith("OK"):
+                # The old primary is off, so nothing takes writes there: the replica takes over with what it has.
+                ok(new.ask("REPLICA PROMOTE FORCE", timeout=60.0), f"REPLICA PROMOTE FORCE on {new.name}")
+        else:
+            ok(new.ask("REPLICA PROMOTE", timeout=60.0), f"REPLICA PROMOTE on {new.name}")
+        self.primary, self.replica = new, old
+        self.writer.primary = new
+        if kill == "promoted":
+            self.kills[kill] += 1
+            new.stop(kill=True)
+            new.start(new.program)
+        if old.program != program or not old.running():
+            old.stop()
+            old.start(program, new)
+        ok(old.ask(f"REPLICA OF {host_port(new.address)}", timeout=60.0), f"REPLICA OF on {old.name}")
+        if kill == "following":
+            time.sleep(self.random.uniform(0, 0.5))
+            self.kills[kill] += 1
+            old.stop(kill=True)
+            old.start(program, new)
+        self.catch_up(old, new)
+
+    def upgrade_primary_first(self, program, kill):
+        """The primary starts with the new build first. Its replica of the earlier build is either refused with
+        REPLICA_TOO_OLD, which is right, or follows correctly. Then the replica is upgraded too."""
+        primary, replica = self.primary, self.replica
+        primary.stop()
+        primary.start(program)
+        if kill == "catching up":
+            self.kill_soon(primary)
+        target = primary.position()
+        deadline = time.monotonic() + CATCH_UP_SECONDS
+        while True:
+            facts = replica.report()
+            if "REPLICA_TOO_OLD" in facts.get("failure", "") and facts.get("connected") != "true":
+                self.old_replica = "refused"
+                break
+            if facts.get("connected") == "true" and int(facts.get("position", -1)) >= target:
+                self.old_replica = "followed"
+                break
+            if time.monotonic() > deadline:
+                raise Failure(f"the replica of the earlier build neither followed nor was refused: {facts}")
+            time.sleep(0.2)
+        self.upgrade_replica(program, None)
+
+    def check(self, program):
+        """The checks of the module's description. Returns how many points were confirmed."""
+        options, writer = self.options, self.writer
+        writer.stop()
+        primary, replica = self.primary, self.replica
+        breaking = options.break_check
+        confirmed = writer.confirmed[POINTS]
+        if not confirmed.timestamps:
+            raise Failure("no write was confirmed")
+        first, last = confirmed.timestamps[0], confirmed.timestamps[-1]
+        middle = confirmed.timestamps[len(confirmed.timestamps) // 2]
+        if breaking in ("missing", "excused"):
+            ok(primary.ask(f"DELETE {POINTS} {middle} {middle}"), "DELETE")
+            # As if a kill had hit the promotion: the point still has to be named in replaced/, and isn't.
+            self.promote_killed = self.promote_killed or breaking == "excused"
+        if breaking == "extra":
+            ok(primary.ask(f"WRITE {POINTS} {last + 1} 7"), "WRITE")
+        if breaking == "kept":
+            ok(primary.ask("RETENTION SET upgrade.expiring 1s"), "RETENTION SET")
+        # Once the writer has stopped, both servers come to the same position.
+        wait_until(
+            "both servers have the same position",
+            lambda: replica.report().get("connected") == "true"
+            and replica.position() == primary.position(),
+            CATCH_UP_SECONDS,
+        )
+        if writer.longest_wait > options.max_wait or breaking == "wait":
+            raise Failure(f"a write waited {writer.longest_wait:.1f} s for a confirmation, more than {options.max_wait}")
+        unexpected = {reason: count for reason, count in writer.refusals.items() if reason not in EXPECTED_REFUSALS}
+        if unexpected:
+            raise Failure(f"writes were refused for reasons that aren't expected: {unexpected}")
+
+        # Every confirmed point is on the primary, or, after a kill during a promotion, named in replaced/.
+        on_primary = primary.points(POINTS, first, last + 1)
+        on_replica = replica.points(POINTS, first, last + 1)
+        wanted = confirmed.between(first, last)
+        missing = {timestamp: number for timestamp, number in wanted.items() if on_primary.get(timestamp) != number}
+        if missing and self.promote_killed:
+            named = {}
+            for server in (primary, replica):
+                named.update(server.set_aside(program))
+            excused = {timestamp for timestamp, number in missing.items() if named.get((POINTS, timestamp)) == number}
+            self.excused = len(excused)
+            missing = {timestamp: number for timestamp, number in missing.items() if timestamp not in excused}
+        if missing:
+            timestamp = min(missing)
+            raise Failure(
+                f"{len(missing)} confirmed points are missing or wrong on the primary, the first at {timestamp} with "
+                f"{missing[timestamp]:g}, where it has {on_primary.get(timestamp)}"
+            )
+        # Nothing that wasn't sent.
+        for timestamp, number in on_primary.items():
+            if wanted.get(timestamp, writer.uncertain.get((POINTS, timestamp))) != number:
+                raise Failure(f"the primary has a point that wasn't written: {timestamp} {number:g}")
+        # Both servers hold the same points.
+        if breaking == "differ":
+            on_replica.pop(middle, None)
+        if on_primary != on_replica:
+            differing = sorted(set(on_primary.items()) ^ set(on_replica.items()))
+            raise Failure(f"{len(differing)} points differ between the servers, the first {differing[0]}")
+
+        # The rollup has the sum and the count of each period, as the points give them.
+        model = collections.defaultdict(lambda: [0.0, 0])
+        for timestamp, number in on_primary.items():
+            period = model[timestamp - timestamp % ROLLUP_MS]
+            period[0] += number
+            period[1] += 1
+        start = first - first % ROLLUP_MS
+        for server in (primary, replica):
+            sums, counts = server.periods("SUM", start, last), server.periods("COUNT", start, last)
+            if breaking == "rollup":
+                sums[next(iter(sums))] += 1
+            for period, (total, count) in sorted(model.items()):
+                if sums.get(period) != total or counts.get(period) != count:
+                    raise Failure(
+                        f"the rollup on {server.name} has {sums.get(period)} and {counts.get(period)} for the period at "
+                        f"{period}, and its points {total:g} and {count}"
+                    )
+            if set(sums) - set(model) or set(counts) - set(model):
+                raise Failure(f"the rollup on {server.name} has periods without points")
+
+        # The points with a retention: the old ones are gone, the young ones there, on both.
+        retention_ms = milliseconds(options.retention)
+        expiring = writer.confirmed[EXPIRING]
+        now = now_ms()
+        kept_from = now - retention_ms + KEPT_MARGIN_MS
+        gone_before = now - retention_ms - GONE_MARGIN_MS
+        for server in (primary, replica):
+            found = server.points(EXPIRING, first, now)
+            old = [timestamp for timestamp in found if timestamp < gone_before]
+            if old:
+                raise Failure(f"{server.name} still has {len(old)} points that expired, the first at {min(old)}")
+            young = expiring.between(max(first, kept_from), last)
+            lost = [timestamp for timestamp, number in young.items() if found.get(timestamp) != number]
+            if lost:
+                raise Failure(
+                    f"{server.name} lacks {len(lost)} confirmed points younger than the retention, the first at "
+                    f"{min(lost)}"
+                )
+        return len(wanted)
 
 
 class Run:
@@ -231,77 +649,116 @@ class Run:
         self.options = options
         self.work = options.work
         self.random = random.Random(options.seed)
-        self.servers = [Server("a", self.work), Server("b", self.work)]
-        self.writer = Writer()
-        self.rounds = []
+        self.rows = []
+        self.refusals = collections.Counter()
+        self.longest_wait = 0.0
+        self.pairs = []
 
-    def upgrade(self, server, program, primary=None):
-        """Stops a server, and starts it with `program` on the same data."""
-        server.stop()
-        server.start(program, primary)
+    def kill_for_round(self):
+        if self.random.random() < self.options.kill_chance:
+            return self.random.choice(KILLS)
+        return None
 
-    def switch(self, replica, primary):
-        """Makes the replica the primary with a planned promotion, and has the writer follow it."""
-        answer = request(replica.address, "REPLICA PROMOTE", timeout=60.0)
-        if answer is None or not answer.startswith("OK"):
-            raise Failure(f"REPLICA PROMOTE on {replica.name} answered {answer!r}")
-        self.writer.primary = replica
+    def checked(self, pair, program, body):
+        """Runs a pair, checks it, and deletes it if everything was right. A failed pair keeps its directories."""
+        self.pairs.append(pair)
+        confirmed = None
+        try:
+            body()
+            time.sleep(1)
+            confirmed = pair.check(program)
+        finally:
+            pair.stop()
+            self.note(pair, confirmed)
+        shutil.rmtree(pair.directory, ignore_errors=True)
+        self.pairs.remove(pair)
 
-    def round(self, number, program):
-        primary, replica = self.writer.primary, next(s for s in self.servers if s is not self.writer.primary)
-        started = time.monotonic()
-        self.upgrade(replica, program, primary)
-        catch_up(replica, primary)
-        self.switch(replica, primary)
-        self.upgrade(primary, program, replica)
-        answer = request(primary.address, f"REPLICA OF {host_port(replica.address)}", timeout=60.0)
-        if answer is None or not answer.startswith("OK"):
-            raise Failure(f"REPLICA OF on {primary.name} answered {answer!r}")
-        catch_up(primary, replica)
-        self.rounds.append((number, program.name, replica.name, time.monotonic() - started))
+    def upgrade_round(self, number):
+        options = self.options
+        pair = Pair(self, f"round {number}")
+        pair.directory = self.work / f"round-{number}"
+        pair.order = "replica first" if number % 2 else "primary first"
+        kill = self.kill_for_round()
 
-    def check(self):
-        """Every confirmed point is on the primary, and both servers hold the same points."""
-        first, last = self.writer.first_and_last()
-        with self.writer.lock:
-            confirmed = dict(self.writer.confirmed)
-        primary = self.writer.primary
-        replica = next(s for s in self.servers if s is not primary)
-        catch_up(replica, primary)
-        on_primary, on_replica = primary.points(first, last), replica.points(first, last)
-        missing = [timestamp for timestamp in confirmed if on_primary.get(timestamp) != confirmed[timestamp]]
-        if missing:
-            raise Failure(f"{len(missing)} confirmed points are missing or wrong on the primary, first at {missing[0]}")
-        if on_primary != on_replica:
-            differing = sorted(set(on_primary.items()) ^ set(on_replica.items()))
-            raise Failure(f"{len(differing)} points differ between the servers, first {differing[0]}")
-        return len(confirmed), len(on_primary)
+        def body():
+            pair.begin(options.old)
+            time.sleep(options.round_seconds)
+            if pair.order == "replica first":
+                pair.upgrade_replica(options.new, kill)
+                pair.switch(options.new, kill)
+            else:
+                pair.upgrade_primary_first(options.new, kill)
+                pair.switch(options.new, None if kill == "catching up" else kill)
+
+        self.checked(pair, options.new, body)
+
+    def long_pair(self, deadline):
+        """One pair on today's build until the deadline, with switches, restarts and kills."""
+        options = self.options
+        pair = Pair(self, "long")
+        pair.order = "today's only"
+        program = options.new
+
+        def body():
+            pair.begin(program)
+            while time.monotonic() < deadline:
+                time.sleep(options.round_seconds)
+                action = self.random.choice(["switch", "restart replica", "restart primary", "kill"])
+                if action == "switch":
+                    pair.switch(program, None)
+                elif action == "restart replica":
+                    pair.replica.stop()
+                    pair.replica.start(program, pair.primary)
+                    pair.catch_up(pair.replica, pair.primary)
+                elif action == "restart primary":
+                    pair.primary.stop()
+                    pair.primary.start(program)
+                    pair.catch_up(pair.replica, pair.primary)
+                else:
+                    kill = self.random.choice(KILLS)
+                    if kill == "catching up":
+                        pair.upgrade_replica(program, kill)
+                    else:
+                        pair.switch(program, kill)
+
+        self.checked(pair, program, body)
+
+    def note(self, pair, confirmed):
+        if pair.writer:
+            self.refusals.update(pair.writer.refusals)
+            self.longest_wait = max(self.longest_wait, pair.writer.longest_wait)
+        kills = ", ".join(f"{count} {kill}" for kill, count in sorted(pair.kills.items())) or "-"
+        self.rows.append(
+            (pair.name, pair.order, kills, pair.old_replica, pair.excused, time.monotonic() - pair.started, confirmed),
+        )
 
     def main(self):
         options = self.options
-        a, b = self.servers
-        a.start(options.old)
-        b.start(options.old, a)
-        self.writer.primary = a
-        self.writer.thread.start()
-        deadline = time.monotonic() + options.minutes * 60
-        builds = [options.new, options.old]
+        end = time.monotonic() + options.minutes * 60
+        long_from = end - options.minutes * 60 * options.long_share
         number = 0
         try:
-            while time.monotonic() < deadline:
+            while number == 0 or time.monotonic() < long_from:
                 number += 1
-                self.round(number, builds[(number - 1) % 2])
-        finally:
-            self.writer.stopping.set()
-            self.writer.thread.join(30)
-        confirmed, kept = self.check()
-        print(f"{'round':>5}  {'build':<12} {'first upgraded':<15} {'seconds':>8}")
-        for row in self.rounds:
-            print(f"{row[0]:>5}  {row[1]:<12} {row[2]:<15} {row[3]:>8.1f}")
-        print(
-            f"{confirmed} confirmed points, {kept} on both servers, {self.writer.refused} writes refused while servers "
-            f"stopped, longest pause without a confirmed write {self.writer.longest_pause:.1f} s"
-        )
+                self.upgrade_round(number)
+            if options.long_share > 0:
+                self.long_pair(end)
+        except Failure as failure:
+            self.table()
+            directories = ", ".join(str(pair.directory) for pair in self.pairs)
+            raise Failure(f"{failure}. Kept: {directories}") from None
+        self.table()
+
+    def table(self):
+        print(f"{'pair':<9} {'order':<14} {'kills':<30} {'old replica':<11} {'set aside':>9} {'seconds':>8} "
+              f"{'confirmed':>10}")
+        for name, order, kills, old_replica, excused, seconds, confirmed in self.rows:
+            shown = "failed" if confirmed is None else str(confirmed)
+            print(f"{name:<9} {order:<14} {kills:<30} {old_replica:<11} {excused:>9} {seconds:>8.1f} {shown:>10}")
+        print(f"longest wait for a confirmed write: {self.longest_wait:.1f} s, of at most {self.options.max_wait:g} s")
+        print("refused writes by reason:")
+        for reason, count in sorted(self.refusals.items()):
+            print(f"  {reason:<16} {count:>8}{'' if reason in EXPECTED_REFUSALS else '  not expected'}")
 
 
 def parse_arguments():
@@ -311,44 +768,49 @@ def parse_arguments():
     parser.add_argument("--trial", type=pathlib.Path, help="one build for both, to try the script itself")
     parser.add_argument("--minutes", type=float, default=5.0)
     parser.add_argument("--hours", type=float, help="instead of --minutes")
+    parser.add_argument("--long-share", type=float, default=0.4,
+                        help="the share of the time for the pair that stays on today's build")
+    parser.add_argument("--round-seconds", type=float, default=4.0, help="seconds of writes before each step")
+    parser.add_argument("--kill-chance", type=float, default=0.4, help="how often a round has a SIGKILL")
+    parser.add_argument("--max-wait", type=float, default=20.0,
+                        help="seconds that a write may go without a confirmation")
+    parser.add_argument("--rate", type=float, default=500.0, help="points per second at most, to each metric")
+    parser.add_argument("--retention", default="1m", help="of the second metric, such as 90s or 2m")
     parser.add_argument("--work", type=pathlib.Path, help="where the data and logs go; a new one is made by default")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--break", dest="break_check", choices=BREAKS,
+                        help="break one check on purpose, to see that the run fails")
     options = parser.parse_args()
     if options.trial:
         options.old = options.new = options.trial
     if not options.old or not options.new:
         parser.error("give --old and --new, or --trial")
+    options.old, options.new = options.old.resolve(), options.new.resolve()
+    milliseconds(options.retention)
     if options.hours:
         options.minutes = options.hours * 60
     if options.work is None:
-        options.work = pathlib.Path(tempfile_directory())
-    elif options.work.exists():
-        parser.error(f"{options.work} exists already")
+        options.work = pathlib.Path(tempfile.mkdtemp(prefix="upgrade-soak-"))
+    elif options.work.exists() and any(options.work.iterdir()):
+        parser.error(f"{options.work} isn't empty")
     options.work.mkdir(parents=True, exist_ok=True)
     return options
-
-
-def tempfile_directory():
-    import tempfile
-
-    return tempfile.mkdtemp(prefix="upgrade-soak-")
 
 
 def main():
     options = parse_arguments()
     run = Run(options)
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         run.main()
     except Failure as failure:
-        print(f"FAILED: {failure}. The logs are in {options.work}", file=sys.stderr)
+        print(f"FAILED: {failure}", file=sys.stderr)
         return 1
     finally:
-        for server in run.servers:
-            with contextlib.suppress(Failure):
-                server.stop()
-    if not options.work.name.startswith("upgrade-soak-"):
-        return 0
-    shutil.rmtree(options.work, ignore_errors=True)
+        for pair in list(run.pairs):
+            pair.stop()
+        signal.signal(signal.SIGTERM, previous)
+    print("every check passed")
     return 0
 
 

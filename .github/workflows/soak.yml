@@ -13,6 +13,9 @@ on:
       settle_minutes:
         description: Minutes before the growth is fitted, or empty for the script's default
         default: ""
+      upgrade_hours:
+        description: Hours of upgrades from main's merge before the latest one to this revision
+        default: "3"
 
 permissions:
   contents: read
@@ -75,4 +78,41 @@ jobs:
           path: |
             ${{ runner.temp }}/slow-soak/work/nova.log
             ${{ runner.temp }}/slow-soak/work/samples.csv
+          if-no-files-found: ignore
+
+  # A primary and its replica are upgraded from the merge into main before the latest one to this revision, in rounds,
+  # while a client writes and reads without pause; servers are ended with SIGKILL in the middle of some. Every round
+  # begins with a fresh pair of the earlier build, and the last part of the time goes to one pair of today's build. Both
+  # builds are made here, so nothing is downloaded. See scripts/upgrade_soak.py.
+  upgrade-soak:
+    name: Upgrade a primary and its replica for hours
+    runs-on: ubuntu-24.04
+    # Two builds take a quarter of an hour, and the run the hours it is given, three on Saturdays.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The history of main, to find its merge before the latest one.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - name: Find the earlier version
+        run: scripts/previous_main.sh "$RUNNER_TEMP/previous" ${{ github.ref_name == 'main' && 'HEAD' || 'origin/main' }}
+      - name: Build both
+        run: |
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/previous/Cargo.toml" \
+            --target-dir "$RUNNER_TEMP/previous-target" -p nova-server
+          cargo build --release --locked -p nova-server
+      - name: Upgrades
+        env:
+          HOURS: ${{ inputs.upgrade_hours || '3' }}
+        run: |
+          python3 scripts/upgrade_soak.py --old "$RUNNER_TEMP/previous-target/release/nova-server" \
+            --new target/release/nova-server --hours "$HOURS" --work "$RUNNER_TEMP/upgrade-soak"
+      # Only a failed pair keeps its directories, with the logs of both servers.
+      - name: Keep what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-soak
+          path: ${{ runner.temp }}/upgrade-soak
           if-no-files-found: ignore
