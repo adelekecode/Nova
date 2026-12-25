@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -16,7 +16,7 @@ use tempfile::{TempDir, tempdir};
 use crate::{
     Description, Engine, Rollup, RollupFunctions,
     checkpoint::Stage,
-    retention::tests::{Setup, TestClock, key, read, wait_until, write},
+    retention::tests::{START, Setup, TestClock, key, read, wait_until, write},
 };
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
@@ -34,7 +34,7 @@ fn setup() -> Setup {
 
 /// Creates a database with `count` segments of 4 points each. The first has points of `cpu` and is the only one with
 /// `mem{host="a"}`, at 12 and 13. Returns the paths of the segments.
-fn create(setup: &Setup, count: usize) -> (TempDir, Vec<PathBuf>) {
+pub(crate) fn create(setup: &Setup, count: usize) -> (TempDir, Vec<PathBuf>) {
     let directory = tempdir().unwrap();
     let paths = fill(&setup.open(directory.path()), count);
     (directory, paths)
@@ -54,12 +54,14 @@ fn fill(engine: &Engine, count: usize) -> Vec<PathBuf> {
     for segment in disk.iter() {
         wait_until("the copies of their indexes", || segment.has_index_copy());
     }
-    disk.iter().map(|segment| segment.path().to_owned()).collect()
+    disk.iter()
+        .map(|segment| segment.path().to_owned())
+        .collect()
 }
 
 /// How a segment is lost.
 #[derive(Clone, Copy, Debug)]
-enum Loss {
+pub(crate) enum Loss {
     /// Its file is missing, and the copy of its index says what it had.
     File,
     /// Its file and the copy of its index are missing.
@@ -69,7 +71,7 @@ enum Loss {
 }
 
 /// Loses a segment, and returns what to put back to bring it back.
-fn lose(path: &Path, loss: Loss) -> Vec<(PathBuf, Vec<u8>)> {
+pub(crate) fn lose(path: &Path, loss: Loss) -> Vec<(PathBuf, Vec<u8>)> {
     let index = path.with_extension("index");
     let files = match loss {
         Loss::File => vec![path.to_owned()],
@@ -123,12 +125,15 @@ fn segments_directory(directory: &Path) -> PathBuf {
     directory.join("segments")
 }
 
-fn notes_of(directory: &Path, number: u64) -> Vec<Gap> {
+pub(crate) fn notes_of(directory: &Path, number: u64) -> Vec<Gap> {
     let (_, notes) = load_gaps(directory).unwrap();
-    notes.into_iter().filter(|note| note.segment == number).collect()
+    notes
+        .into_iter()
+        .filter(|note| note.segment == number)
+        .collect()
 }
 
-fn number(path: &Path) -> u64 {
+pub(crate) fn number(path: &Path) -> u64 {
     let name = path.file_name().unwrap().to_str().unwrap();
     name.split('.').next().unwrap().parse().unwrap()
 }
@@ -209,8 +214,9 @@ fn a_lost_segment_is_given_up_after_hours_of_tries_that_count_across_restarts() 
         for path in &given_up.kept {
             assert!(path.exists());
         }
-        // Answers and the status still say what is missing.
+        // Answers and the status still say what is missing, so the console keeps the backup from before.
         assert!(status.gaps > 0 && status.missing_points >= 4, "{status:?}");
+        assert!(is_damaged(&status));
         assert!(!engine.missing_points(&key(LOST)).is_empty());
         assert!(!engine.missing_points(&key("cpu")).is_empty());
         assert_eq!(read(&engine, "cpu"), [20, 21, 22, 23]);
@@ -221,10 +227,17 @@ fn a_lost_segment_is_given_up_after_hours_of_tries_that_count_across_restarts() 
         drop(engine);
         let engine = setup.open(directory.path());
         let status = engine.status();
-        assert_eq!((status.unusable_segments, status.waiting_segments.len()), (0, 0));
+        assert_eq!(
+            (status.unusable_segments, status.waiting_segments.len()),
+            (0, 0)
+        );
         assert_eq!(notes_of(directory.path(), lost), notes);
         assert!(!engine.missing_points(&key(LOST)).is_empty());
-        assert!(!segments_directory(directory.path()).join("WAITING").exists());
+        assert!(
+            !segments_directory(directory.path())
+                .join("WAITING")
+                .exists()
+        );
         // A stop after the manifest, before the count was forgotten, gives up nothing more.
         drop(engine);
         let mut waiting = Waiting::default();
@@ -233,10 +246,16 @@ fn a_lost_segment_is_given_up_after_hours_of_tries_that_count_across_restarts() 
             since_ms: 0,
         };
         waiting.segments.insert(lost, stale);
-        waiting.store(&segments_directory(directory.path())).unwrap();
+        waiting
+            .store(&segments_directory(directory.path()))
+            .unwrap();
         let engine = setup.open(directory.path());
         assert_eq!(engine.status().waiting_segments, []);
-        assert!(!segments_directory(directory.path()).join("WAITING").exists());
+        assert!(
+            !segments_directory(directory.path())
+                .join("WAITING")
+                .exists()
+        );
         assert_eq!(notes_of(directory.path(), lost), notes);
         drop(engine);
     }
@@ -255,11 +274,16 @@ fn a_file_that_comes_back_on_the_last_day_ends_the_count() {
     setup.clock.advance(HOUR_MS);
     wait_until("the segment", || engine.status().unusable_segments == 0);
     let status = engine.status();
-    assert_eq!((status.waiting_segments, status.given_up_segments), (Vec::new(), Vec::new()));
+    assert_eq!(
+        (status.waiting_segments, status.given_up_segments),
+        (Vec::new(), Vec::new())
+    );
     assert_eq!(read(&engine, LOST), [12, 13]);
     assert_eq!((status.gaps, status.missing_points), (0, 0));
     wait_until("the count to go", || {
-        !segments_directory(directory.path()).join("WAITING").exists()
+        !segments_directory(directory.path())
+            .join("WAITING")
+            .exists()
     });
     drop(engine);
     let engine = setup.open(directory.path());
@@ -286,7 +310,10 @@ fn tries_only_count_while_the_points_cant_be_intact() {
     }
     let status = engine.status();
     let reason = status.waiting_segments[0].not_counted.as_deref();
-    assert!(reason.is_some_and(|reason| reason.contains("out of reach")), "{reason:?}");
+    assert!(
+        reason.is_some_and(|reason| reason.contains("out of reach")),
+        "{reason:?}"
+    );
     assert_eq!(status.waiting_segments[0].gives_up_at_ms, None);
     assert_eq!(status.unusable_segments, 1);
     fs::rename(&away, &segments).unwrap();
@@ -295,15 +322,134 @@ fn tries_only_count_while_the_points_cant_be_intact() {
 }
 
 #[test]
+fn tries_dont_count_while_most_segments_fail() {
+    let setup = setup();
+    let (directory, paths) = create(&setup, 4);
+    for path in &paths[..3] {
+        lose(path, Loss::File);
+    }
+    let engine = setup.open(directory.path());
+    for _ in 0..=LIMIT {
+        try_in_vain(&engine, &setup.clock);
+    }
+    let status = engine.status();
+    assert_eq!(status.waiting_segments.len(), 3);
+    for wait in &status.waiting_segments {
+        let reason = wait.not_counted.as_deref();
+        assert!(
+            reason.is_some_and(|reason| reason.contains("most other")),
+            "{reason:?}"
+        );
+        assert_eq!((wait.hours, wait.hours_left), (0, None));
+    }
+    assert_eq!(status.given_up_segments, []);
+}
+
+#[test]
+fn a_server_that_restarts_often_doesnt_count_faster() {
+    let setup = setup();
+    let (directory, paths) = create(&setup, 2);
+    lose(&paths[0], Loss::File);
+    for _ in 0..3 * LIMIT {
+        let engine = setup.open(directory.path());
+        setup.clock.advance(HOUR_MS / 2);
+        let_it_look(&engine);
+        drop(engine);
+    }
+    let engine = setup.open(directory.path());
+    assert_eq!(tried(&engine), [(number(&paths[0]), 0)]);
+    assert!(
+        !segments_directory(directory.path())
+            .join("WAITING")
+            .exists()
+    );
+}
+
+#[test]
+fn a_replica_counts_but_gives_nothing_up() {
+    let setup = setup();
+    let (directory, paths) = create(&setup, 2);
+    lose(&paths[0], Loss::File);
+    let engine = setup.open(directory.path());
+    engine.hold_give_up(true);
+    try_for(&engine, &setup.clock, LIMIT + 1);
+    let status = engine.status();
+    assert_eq!(tried(&engine), [(number(&paths[0]), LIMIT + 1)]);
+    let wait = &status.waiting_segments[0];
+    assert!(wait.is_held && wait.gives_up_at_ms.is_none() && wait.hours_left.is_none());
+    assert_eq!(status.given_up_segments, []);
+    assert_eq!(status.unusable_segments, 1);
+    // Once it no longer follows a primary, the next try gives it up.
+    engine.hold_give_up(false);
+    setup.clock.advance(HOUR_MS);
+    wait_for_given_up(&engine, 1);
+}
+
+/// What the hosted console takes for a database that lacks something: any of these in `INFO` above 0.
+fn is_damaged(status: &crate::EngineStatus) -> bool {
+    !status.damaged_logs.is_empty()
+        || status.unusable_segments + status.gaps > 0
+        || status.missing_points > 0
+}
+
+#[test]
+fn after_giving_up_expiry_and_backups_go_on_and_the_database_stays_damaged() {
+    let setup = setup();
+    let (directory, paths) = create(&setup, 2);
+    let lost = number(&paths[0]);
+    lose(&paths[0], Loss::File);
+    let engine = setup.open(directory.path());
+    try_for(&engine, &setup.clock, LIMIT);
+    wait_for_given_up(&engine, 1);
+    assert!(is_damaged(&engine.status()));
+
+    // A newer point makes those of cpu that are left older than a day.
+    engine
+        .set_retention("cpu".parse().unwrap(), "1d".parse().unwrap())
+        .unwrap();
+    write(&engine, "cpu", [START]);
+    wait_until("the expiry", || engine.point_count() == 1);
+    assert_eq!(read(&engine, "cpu"), [START]);
+    let notes = notes_of(directory.path(), lost);
+    assert!(
+        notes.iter().any(|note| note.series == Some(key(LOST))),
+        "{notes:?}"
+    );
+    assert!(is_damaged(&engine.status()));
+
+    let places = tempdir().unwrap();
+    let backup = engine.back_up(places.path(), None).unwrap();
+    assert!(nova_storage::check_backup(&backup.path).unwrap().gaps > 0);
+    let restored = places.path().join("restored");
+    let options = crate::RestoreOptions {
+        keep_expired: true,
+        disk: crate::DiskLimits {
+            warn_free_bytes: Some(0),
+            min_free_bytes: Some(0),
+        },
+        allow_damage: None,
+    };
+    crate::restore(&backup.path, &restored, options).unwrap();
+    let engine = setup.open(&restored);
+    assert!(is_damaged(&engine.status()));
+    assert!(!engine.missing_points(&key(LOST)).is_empty());
+}
+
+#[test]
 fn two_segments_lost_at_different_times_are_given_up_in_turn() {
     let setup = setup();
-    let (directory, paths) = create(&setup, 3);
-    let (first, second) = (number(&paths[0]), number(&paths[1]));
+    // At least half of the others can still be read, also after merges.
+    let (directory, paths) = create(&setup, 5);
+    let first = number(&paths[0]);
     lose(&paths[0], Loss::File);
     let engine = setup.open(directory.path());
     try_for(&engine, &setup.clock, 2);
+    // Segments may have been merged meanwhile.
+    let path = engine.shared.read_memory().disk()[0].path().to_owned();
+    let before = read(&engine, "cpu");
     drop(engine);
-    lose(&paths[1], Loss::Both);
+    let second = number(&path);
+    lose(&path, Loss::Both);
     let engine = setup.open(directory.path());
     assert_eq!(tried(&engine), [(first, 2), (second, 0)]);
     try_for(&engine, &setup.clock, LIMIT - 2);
@@ -312,12 +458,18 @@ fn two_segments_lost_at_different_times_are_given_up_in_turn() {
     try_for(&engine, &setup.clock, 2);
     wait_for_given_up(&engine, 2);
     let status = engine.status();
-    let given_up: Vec<_> = status.given_up_segments.iter().map(|segment| segment.number).collect();
+    let given_up: Vec<_> = status
+        .given_up_segments
+        .iter()
+        .map(|segment| segment.number)
+        .collect();
     assert_eq!(given_up, [first, second]);
     assert_eq!(status.unusable_segments, 0);
     assert!(!notes_of(directory.path(), first).is_empty());
     assert!(!notes_of(directory.path(), second).is_empty());
-    assert_eq!(read(&engine, "cpu"), [40, 41, 42, 43]);
+    let after = read(&engine, "cpu");
+    assert!(!after.is_empty() && after.len() < before.len(), "{after:?}");
+    assert!(after.iter().all(|time| before.contains(time)));
 }
 
 #[test]
@@ -381,7 +533,10 @@ fn a_stop_at_each_step_of_giving_up_loses_nothing_and_counts_nothing_twice() {
     let engine = complete.open(directory.path());
     try_for(&engine, &complete.clock, LIMIT);
     wait_for_given_up(&engine, 1);
-    let expected = (notes_of(directory.path(), lost), engine.status().missing_points);
+    let expected = (
+        notes_of(directory.path(), lost),
+        engine.status().missing_points,
+    );
     drop(engine);
 
     for stage in [Stage::GiveUpNoted, Stage::GiveUpKept] {
@@ -405,7 +560,9 @@ fn a_stop_at_each_step_of_giving_up_loses_nothing_and_counts_nothing_twice() {
         drop(engine);
 
         let engine = setup.open(directory.path());
-        wait_until("the segment to be given up", || engine.status().given_up_segments.len() == 1);
+        wait_until("the segment to be given up", || {
+            engine.status().given_up_segments.len() == 1
+        });
         let status = engine.status();
         assert_eq!(
             (notes_of(directory.path(), lost), status.missing_points),
@@ -413,9 +570,54 @@ fn a_stop_at_each_step_of_giving_up_loses_nothing_and_counts_nothing_twice() {
             "{stage:?}"
         );
         assert_eq!(status.unusable_segments, 0);
-        assert!(status.given_up_segments[0].kept.iter().all(|path| path.exists()));
+        assert!(
+            status.given_up_segments[0]
+                .kept
+                .iter()
+                .all(|path| path.exists())
+        );
         drop(engine);
         let engine = setup.open(directory.path());
         assert_eq!(engine.status().missing_points, expected.1);
     }
+}
+
+#[test]
+fn a_manifest_that_fails_again_and_again_adds_no_files() {
+    let setup = setup();
+    let (directory, paths) = create(&setup, 2);
+    lose(&paths[0], Loss::Damaged);
+    let engine = setup.open(directory.path());
+    try_for(&engine, &setup.clock, LIMIT - 1);
+    drop(engine);
+    let failures = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::clone(&failures);
+    // The step after the files fails, such as the manifest on a full disk.
+    let engine = setup.open_with(directory.path(), move |stage| {
+        if stage == Stage::GiveUpKept && failed.fetch_add(1, Ordering::Relaxed) < 3 {
+            return Err(io::Error::other("the disk is full"));
+        }
+        Ok(())
+    });
+    for times in 1..=3 {
+        setup.clock.advance(HOUR_MS);
+        wait_until("another failure", || {
+            failures.load(Ordering::Relaxed) >= times
+        });
+    }
+    setup.clock.advance(HOUR_MS);
+    wait_for_given_up(&engine, 1);
+    let mut kept: Vec<_> = fs::read_dir(segments_directory(directory.path()))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".lost-"))
+        .collect();
+    kept.sort();
+    let given_up = &engine.status().given_up_segments[0];
+    assert_eq!(given_up.kept.len(), 2);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept.iter().all(|name| name.ends_with(".lost-1")),
+        "{kept:?}"
+    );
 }

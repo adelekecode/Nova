@@ -895,7 +895,8 @@ know before:
 
 A running server takes out a segment whose file stays missing or damaged by itself after
 [`give_up_lost_files_days`](#configuration-file), 7 by default, of failed tries, and keeps its files the same way. Its
-notes stay then, so answers still say what they lack until you accept the loss as above. See
+notes stay then, so answers still say what they lack until you accept the loss as above. A replica holds off, since its
+primary may still have the points. See
 [segments that can't be read](guides/problems/segments-missing.md#after-a-week).
 
 ## Listing segments

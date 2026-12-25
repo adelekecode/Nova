@@ -6,8 +6,11 @@
 //! successful read ends it.
 //!
 //! Tries count only while the points can't be intact: the file is missing, or both it and the copy of its index are
-//! damaged, as `nova-server repair --accept-loss` requires. An error of the disk, missing rights, an unreadable
-//! manifest, or segments that all fail at once say nothing about the points, so the count stands still.
+//! damaged, as `nova-server repair --accept-loss` requires. A damaged place on a disk also shows as an error of input
+//! and output for one file, for good, so that counts too, if the count itself could be written and read back on the same
+//! disk in that try. Missing rights, too many open files, or too little memory never count, since a person or a setting
+//! causes those. Nor does a try while the manifest can't be read, or most other segments can't be read either, since the
+//! disk is then more likely at fault than the segment. The count stands still then.
 //!
 //! Giving up does what `repair --accept-loss` would, apart from ending the notes, in three steps that each are durable
 //! before the next one starts:
@@ -29,13 +32,17 @@ use nova_storage::{
 };
 use tracing::warn;
 
+use super::Checkpointer;
 #[cfg(test)]
 use super::Stage;
-use super::Checkpointer;
 use crate::{EngineError, SEGMENTS_DIRECTORY_NAME, backup::left_out_notes, gaps};
 
-/// How long a try counts for. Tries are an hour apart once a segment has failed for a minute.
-pub(super) const HOUR: Duration = Duration::from_secs(60 * 60);
+/// How long after the last try that counted the next one counts. Tries are an hour apart once a segment has failed for a
+/// minute, and each that counts stands for an hour. The next try is planned by another clock than the one
+/// this reads, from a moment just before this one read it, so it can come a little less than an hour later by this
+/// clock. If it then didn't count, only every second try would, and a week would take two. A try that comes after
+/// half an hour, at a restart, still doesn't count.
+const COUNTS_AFTER: Duration = Duration::from_secs(59 * 60);
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// Where people read what to do.
 const GUIDE: &str = "docs/guides/problems/segments-missing.md";
@@ -56,6 +63,10 @@ pub struct SegmentWait {
     pub gives_up_at_ms: Option<i64>,
     /// Why tries don't count, if they don't: something says that its points may still be intact.
     pub not_counted: Option<String>,
+    /// Whether it isn't given up, since this server follows a primary that may still have the points.
+    pub is_held: bool,
+    /// How many hours of failed tries are left until it is given up, with the same conditions as `gives_up_at_ms`.
+    pub hours_left: Option<u32>,
 }
 
 /// A segment that a running server gave up.
@@ -77,6 +88,8 @@ pub struct GivenUpSegment {
 pub struct Waits {
     /// See [`crate::EngineOptions::give_up_hours`].
     pub limit: Option<u32>,
+    /// See [`crate::Engine::hold_give_up`].
+    pub is_held: bool,
     /// The live segments that can't be read, as of the last try.
     pub segments: Vec<SegmentWait>,
     /// Those that were given up since the engine was opened.
@@ -91,6 +104,7 @@ impl Waits {
     pub const fn new(limit: Option<u32>) -> Self {
         Self {
             limit,
+            is_held: false,
             segments: Vec::new(),
             given_up: Vec::new(),
             untold: Vec::new(),
@@ -113,12 +127,16 @@ impl Checkpointer {
         self.look_at_waits(true);
     }
 
+    /// Gives up only if `may_count`, so that a start only says what it found.
     fn look_at_waits(&mut self, may_count: bool) {
         let shared = Arc::clone(&self.shared);
         let now = shared.now();
-        let is_hour = may_count && now.steady.saturating_sub(self.counted_at) >= HOUR;
+        let is_hour = may_count && now.steady.saturating_sub(self.counted_at) >= COUNTS_AFTER;
         let directory = shared.directory.join(SEGMENTS_DIRECTORY_NAME);
-        let limit = shared.waits().limit;
+        let (limit, is_held) = {
+            let waits = shared.waits();
+            (waits.limit, waits.is_held)
+        };
         let files = shared.lock_files();
         let unusable: Vec<_> = files
             .store
@@ -126,30 +144,62 @@ impl Checkpointer {
             .iter()
             .filter(|segment| !segment.is_released)
             .collect();
-        let before = self.waiting.clone();
+        let mut before = self.waiting.clone();
         let is_waiting = |number: &u64| unusable.iter().any(|segment| segment.number == *number);
         self.waiting.segments.retain(|number, _| is_waiting(number));
         let disk = (!unusable.is_empty())
             .then(|| disk_problem(&directory, files.store.segments(), &unusable))
             .flatten();
-        let (mut waits, mut due) = (Vec::with_capacity(unusable.len()), Vec::new());
-        for segment in &unusable {
-            let not_counted = disk.clone().or_else(|| why_kept(segment));
-            if is_hour && not_counted.is_none() {
-                let tried = self.waiting.segments.entry(segment.number).or_insert(Tried {
-                    hours: 0,
-                    since_ms: now.wall,
-                });
+        let mut found: Vec<_> = unusable
+            .iter()
+            .map(|segment| match &disk {
+                Some(problem) => Counts::No(problem.clone()),
+                None => counts(segment),
+            })
+            .collect();
+        let mut on_trial = Vec::new();
+        if is_hour {
+            for (segment, counts) in unusable.iter().zip(&found) {
+                if matches!(counts, Counts::No(_)) {
+                    continue;
+                }
+                let tried = self
+                    .waiting
+                    .segments
+                    .entry(segment.number)
+                    .or_insert(Tried {
+                        hours: 0,
+                        since_ms: now.wall,
+                    });
                 tried.hours = tried.hours.saturating_add(1);
-                warn_ahead(segment, tried.hours, limit, now.wall);
+                if matches!(counts, Counts::IfStored) {
+                    on_trial.push(segment.number);
+                }
             }
+        }
+        if !on_trial.is_empty() && self.store_on_trial(&directory, &unusable, &on_trial, &mut found)
+        {
+            before.clone_from(&self.waiting);
+        }
+        let (mut waits, mut due) = (Vec::with_capacity(unusable.len()), Vec::new());
+        for (segment, counts) in unusable.iter().zip(found) {
+            let not_counted = match counts {
+                Counts::No(reason) => Some(reason),
+                Counts::Yes | Counts::IfStored => None,
+            };
             let tried = self.waiting.segments.get(&segment.number).copied();
             let hours = tried.map_or(0, |tried| tried.hours);
-            let gives_up_at_ms = limit.filter(|_| not_counted.is_none()).map(|limit| {
-                let left = i64::from(limit.saturating_sub(hours));
-                now.wall.saturating_add(left.saturating_mul(HOUR_MS))
+            if is_hour && not_counted.is_none() && tried.is_some() {
+                warn_ahead(segment, hours, limit, is_held, now.wall);
+            }
+            let hours_left = limit
+                .filter(|_| not_counted.is_none() && !is_held)
+                .map(|limit| limit.saturating_sub(hours));
+            let gives_up_at_ms = hours_left.map(|left| {
+                now.wall
+                    .saturating_add(i64::from(left).saturating_mul(HOUR_MS))
             });
-            if not_counted.is_none() && limit.is_some_and(|limit| hours >= limit) {
+            if may_count && gives_up_at_ms.is_some() && limit.is_some_and(|limit| hours >= limit) {
                 due.push(segment.number);
             }
             waits.push(SegmentWait {
@@ -159,6 +209,8 @@ impl Checkpointer {
                 since_ms: tried.map(|tried| tried.since_ms),
                 gives_up_at_ms,
                 not_counted,
+                is_held,
+                hours_left,
             });
         }
         drop(files);
@@ -175,6 +227,36 @@ impl Checkpointer {
         for number in due {
             self.give_up(number);
         }
+    }
+
+    /// Stores the count, and takes back the tries in `on_trial` unless it could be read back: an error of input and
+    /// output counts only if the disk could store the count. Returns whether it was stored.
+    fn store_on_trial(
+        &mut self,
+        directory: &Path,
+        unusable: &[&UnusableSegment],
+        on_trial: &[u64],
+        found: &mut [Counts],
+    ) -> bool {
+        if self.waiting.store(directory).is_ok() && Waiting::read(directory) == self.waiting {
+            return true;
+        }
+        for (segment, counts) in unusable.iter().zip(found) {
+            if !on_trial.contains(&segment.number) {
+                continue;
+            }
+            *counts = Counts::No(
+                "the count of tries couldn't be written and read back, so the disk may be at fault"
+                    .to_owned(),
+            );
+            if let Some(tried) = self.waiting.segments.get_mut(&segment.number) {
+                tried.hours -= 1;
+                if tried.hours == 0 {
+                    self.waiting.segments.remove(&segment.number);
+                }
+            }
+        }
+        false
     }
 
     fn store_waiting(&self) {
@@ -226,6 +308,10 @@ impl Checkpointer {
     fn try_give_up(&self, number: u64) -> Result<Option<GivenUpSegment>, EngineError> {
         let shared = &self.shared;
         let mut files = shared.settled_files()?;
+        // A backup that starts lists the files as they are. The next try is soon enough.
+        if files.notes.is_backup_starting {
+            return Ok(None);
+        }
         let unusable = files.store.unusable().iter();
         let Some(segment) = unusable
             .filter(|segment| !segment.is_released)
@@ -241,6 +327,8 @@ impl Checkpointer {
         let index = segment.index.clone();
         let kept = keep_lost_files_of(segment);
         // First the notes, so that whichever step a stop interrupts, the points never count as missing without one.
+        // Until the manifest no longer lists the segment, it counts among those that can't be read, but its points count
+        // in `points_missing` only by these notes, so never twice.
         let again = Covered::by(&notes);
         let mut wide = shared.gaps.wide();
         wide.retain(|note| !(note.segment == number && again.covers(note)));
@@ -302,21 +390,35 @@ fn keep_lost_files_of(
     move || keep_lost_files(&segment)
 }
 
-/// Says why the count of tries stands still for a segment that can't be read, if it does.
-fn why_kept(segment: &UnusableSegment) -> Option<String> {
+/// Whether a try of a segment that can't be read counts.
+enum Counts {
+    Yes,
+    /// Only if the count can be written and read back on the same disk.
+    IfStored,
+    /// No, for this reason.
+    No(String),
+}
+
+/// The number of the error of input and output, the same on Linux and macOS.
+const EIO: i32 = 5;
+
+/// Says whether a failed try of a segment counts, by what made it fail.
+fn counts(segment: &UnusableSegment) -> Counts {
     if is_lost(segment) {
-        return None;
+        return Counts::Yes;
     }
-    Some(match &segment.error {
-        StorageError::Damaged { .. } => "the copy of its index can be read, so `nova-server repair` can still \
-                                         keep the blocks that are intact"
-            .to_owned(),
-        error => format!("its points may be intact: {error}"),
-    })
+    match &segment.error {
+        StorageError::Io { source, .. } if source.raw_os_error() == Some(EIO) => Counts::IfStored,
+        StorageError::Damaged { .. } => Counts::No(
+            "the copy of its index can be read, so `nova-server repair` can still keep the blocks that are intact"
+                .to_owned(),
+        ),
+        error => Counts::No(format!("its points may be intact: {error}")),
+    }
 }
 
 /// Says what makes it likely that the disk, and not a segment, is at fault, if anything does: the manifest can't be
-/// read again, or no segment can be read anymore.
+/// read again, or most other segments can't be read either.
 fn disk_problem(
     directory: &Path,
     readable: &[Arc<DiskSegment>],
@@ -328,15 +430,24 @@ fn disk_problem(
                 "the manifest can't be read either, so the disk or the directory may be out of reach: {error}"
             ));
         }
-        Ok(live) if unusable.iter().any(|segment| !live.contains(&segment.number)) => {
+        Ok(live)
+            if unusable
+                .iter()
+                .any(|segment| !live.contains(&segment.number)) =>
+        {
             return Some(
-                "the manifest on the disk doesn't list it, so the directory may be out of reach".to_owned(),
+                "the manifest on the disk doesn't list it, so the directory may be out of reach"
+                    .to_owned(),
             );
         }
         Ok(_) => {}
     }
-    if readable.is_empty() && unusable.len() > 1 {
-        return Some("no segment can be read, which looks like a problem of the disk".to_owned());
+    let others = readable.len() + unusable.len() - 1;
+    if others > 0 && readable.len() * 2 < others {
+        return Some(
+            "most other segments can't be read either, which looks like a problem of the disk"
+                .to_owned(),
+        );
     }
     let is_gone = |segment: &&Arc<DiskSegment>| segment.path().metadata().is_err();
     (!readable.is_empty() && readable.iter().all(|segment| is_gone(&segment))).then(|| {
@@ -345,27 +456,83 @@ fn disk_problem(
     })
 }
 
-/// Says early, and again a day before, when a segment will be given up.
-fn warn_ahead(segment: &UnusableSegment, hours: u32, limit: Option<u32>, now_ms: i64) {
+/// Says at the first try that counts, and then once a day, when a segment will be given up.
+fn warn_ahead(
+    segment: &UnusableSegment,
+    hours: u32,
+    limit: Option<u32>,
+    is_held: bool,
+    now_ms: i64,
+) {
     let Some(limit) = limit else {
         return;
     };
-    let is_first = hours == 1;
-    let is_day_before = limit > 24 && hours == limit - 24;
-    if !is_first && !is_day_before {
+    if hours >= limit || (hours != 1 && !hours.is_multiple_of(24)) {
         return;
     }
-    let left = i64::from(limit.saturating_sub(hours));
-    let at = crate::UtcTime::from_millis(now_ms.saturating_add(left.saturating_mul(HOUR_MS))).to_string();
+    if is_held {
+        warn!(
+            path = %segment.path.display(),
+            error = %segment.error,
+            hours_tried = hours,
+            see = GUIDE,
+            "a segment can't be read because its file is missing or damaged. This server follows a primary, so it \
+             isn't given up: a new copy from the primary brings its points back"
+        );
+        return;
+    }
+    let left = limit - hours;
+    let at =
+        crate::UtcTime::from_millis(now_ms.saturating_add(i64::from(left).saturating_mul(HOUR_MS)))
+            .to_string();
     warn!(
         path = %segment.path.display(),
         error = %segment.error,
         hours_tried = hours,
-        give_up_after_hours = limit,
+        days_left = left.div_ceil(24),
         about = at,
         see = GUIDE,
         "a segment can't be read because its file is missing or damaged. Unless it can be read again, it is given up \
-         after so many hours of failed tries, at about the time above, and its points then count as lost. To keep \
+         after so many more days of failed tries, at about the time above, and its points then count as lost. To keep \
          them, put the file back, or restore a backup"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use nova_storage::{StorageError, UnusableSegment};
+
+    use super::{Counts, counts};
+
+    fn failing_with(error: io::Error) -> Counts {
+        let path = std::path::PathBuf::from("/nowhere/00000000000000000001.seg");
+        counts(&UnusableSegment {
+            number: 1,
+            error: StorageError::Io {
+                path: path.clone(),
+                source: error,
+            },
+            path,
+            index: None,
+            times: None,
+            is_released: false,
+        })
+    }
+
+    #[test]
+    fn only_errors_that_a_damaged_disk_causes_count() {
+        assert!(matches!(
+            failing_with(io::Error::from_raw_os_error(super::EIO)),
+            Counts::IfStored
+        ));
+        for error in [
+            io::ErrorKind::PermissionDenied.into(),
+            io::Error::from_raw_os_error(24),
+            io::ErrorKind::OutOfMemory.into(),
+        ] {
+            assert!(matches!(failing_with(error), Counts::No(_)));
+        }
+    }
 }

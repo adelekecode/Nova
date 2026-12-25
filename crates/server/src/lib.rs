@@ -629,6 +629,7 @@ impl Services {
             _given_up: Arc::new(Stopped(task::spawn(given_up::record(
                 Arc::clone(engine),
                 Arc::clone(monitor),
+                replication.clone(),
             )))),
             unsent,
             logins,

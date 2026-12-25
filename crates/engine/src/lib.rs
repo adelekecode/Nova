@@ -13,11 +13,11 @@ mod disk;
 mod durability;
 mod files;
 mod gaps;
+#[cfg(test)]
+mod give_up_tests;
 mod latest;
 mod logs;
 mod losses;
-#[cfg(test)]
-mod give_up_tests;
 #[cfg(test)]
 mod lost_tests;
 mod memory;
@@ -57,6 +57,7 @@ use backup::Backups;
 pub use backup::{
     BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
 };
+pub use checkpoint::give_up::{GivenUpSegment, SegmentWait};
 use checkpoint::{Checkpointer, Signals, Stage};
 pub use commands::NEWEST_COMMAND;
 use commands::{Command, Record};
@@ -82,7 +83,6 @@ use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
 pub use merge_policy::MergePreview;
 use metrics::Failures;
-pub use checkpoint::give_up::{GivenUpSegment, SegmentWait};
 pub use metrics::{DamagedLog, EngineMetrics, EngineStatus};
 pub use migrate::{MigrationPlan, MigrationStep, SegmentFormat, migrate, plan_migration};
 use nova_index::IndexError;
@@ -280,6 +280,9 @@ struct AfterUnfinished {
     is_new_log_due: bool,
 }
 
+/// Finds out how much space the disk has.
+type LookAtDisk = Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>;
+
 /// Lets tests observe or fail the steps of a checkpoint.
 #[derive(Default)]
 struct Hook {
@@ -299,7 +302,7 @@ struct Hook {
     removal_period: Option<Duration>,
     /// Replaces looking at the disk.
     #[cfg(test)]
-    disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
+    disk: Option<LookAtDisk>,
     /// Replaces looking at the disk with the backups.
     #[cfg(test)]
     backup_disk: Option<Box<dyn Fn() -> nova_storage::DiskSpace + Send + Sync>>,
@@ -1007,7 +1010,8 @@ impl Engine {
         let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
-        logs::remove_before(directory, store.first_log(), replication.map(|options| options.keep_log_bytes))?;
+        let keep_logs = replication.map(|options| options.keep_log_bytes);
+        logs::remove_before(directory, store.first_log(), keep_logs)?;
         logs::remove_unfinished(directory)?;
 
         let last_deletion = deletions.last_log();
@@ -1015,15 +1019,13 @@ impl Engine {
         memory.set_deletions(Arc::new(deletions));
         gaps.settle_stored(directory, &store);
         memory.learn_store(&mut store, gaps.wide());
-        let first_log = store.first_log();
-        let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
+        let (logs, number, wal, missing) =
+            open_active_log(directory, store.first_log(), last_deletion)?;
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
-        let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
-            let directory = directory.to_owned();
-            Box::new(move || DiskUse::of(&directory))
-        };
+        let owned = directory.to_owned();
+        let look: LookAtDisk = Box::new(move || DiskUse::of(&owned));
         #[cfg(test)]
         let look = hook.disk.take().unwrap_or(look);
         let woken = Arc::clone(&signals);
@@ -2010,6 +2012,12 @@ impl Engine {
                 .collect(),
             given_up_segments: waits.given_up.clone(),
         }
+    }
+
+    /// Keeps segments that can't be read from being given up while `is_held`, as on a server that follows a primary:
+    /// a new copy from there brings the points back. Tries still count.
+    pub fn hold_give_up(&self, is_held: bool) {
+        self.shared.waits().is_held = is_held;
     }
 
     /// Returns the segments that were given up since the last call, so that each can be recorded once.

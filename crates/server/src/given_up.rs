@@ -1,4 +1,5 @@
-//! Records in the audit the segments that the engine gave up, because their files stayed missing or damaged.
+//! Records in the audit the segments that the engine gave up, because their files stayed missing or damaged, and keeps
+//! a replica from giving any up.
 
 use std::{sync::Arc, time::Duration};
 
@@ -6,19 +7,24 @@ use nova_engine::GivenUpSegment;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::{
-    Monitor, SharedEngine,
+    Hub, Monitor, SharedEngine,
     admin::{Client, Text},
 };
 
 /// How soon one is recorded. The engine gives up at most one segment per hour of tries.
 const PERIOD: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
-/// Records them until the server stops.
-pub async fn record(engine: SharedEngine, monitor: Arc<Monitor>) {
+/// Records them until the server stops. A server that follows a primary gives none up, since a new copy from there
+/// brings the points back. The first tick comes at once.
+pub async fn record(engine: SharedEngine, monitor: Arc<Monitor>, replication: Option<Arc<Hub>>) {
     let mut ticks = interval(PERIOD);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
+        let is_replica = replication
+            .as_ref()
+            .is_some_and(|hub| hub.role() == nova_replication::Role::Replica);
+        engine.hold_give_up(is_replica);
         for segment in engine.take_given_up() {
             monitor
                 .audit

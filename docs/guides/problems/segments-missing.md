@@ -47,26 +47,35 @@ If the file is missing, or both it and the copy of its index are damaged, Nova g
 failed tries, as [`repair --accept-loss`](../../OPERATIONS.md#accepting-a-loss) would, without a restart. The setting
 `give_up_lost_files_days` changes the number of days, and 0 never gives up.
 
-- **Only the hours in which the server ran and tried count.** It tries every hour and keeps the count in the file
-  `segments/WAITING`, also across restarts. A server that was off for a week, or a clock that was set, doesn't make it
-  happen sooner. One successful read ends the count.
-- **The disk must be fine.** If the directory, the manifest or every segment is out of reach, if the system refuses
-  access, or if the disk reports an error, the points may be intact. Nova then warns, keeps trying, and doesn't count.
-  The line above says so instead of a time.
+Until then, the way that brings the points back is to **put the file back at its place**: Nova tries every hour, reads
+it again by itself, and the count ends. Restoring a backup to a new data directory is the other way.
+
+- **Only the hours in which the server ran and tried count.** A try counts only once the server has run for an hour since
+  the last one that did. The count is kept in the file `segments/WAITING`, also across restarts, and the file goes once
+  no segment is waited for. A server that was off for a week, restarts often, or has a clock that was set doesn't get
+  there sooner. One successful read ends the count.
+- **The disk must be fine.** Tries don't count while the manifest can't be read, the directory is out of reach, or most
+  other segments can't be read either. Nor do they while the system refuses access, too many files are open, or memory
+  is short, since a person or a setting causes those. A disk error for this one file counts only if Nova could write the
+  count, sync it, and read it back on the same disk in that try, since a damaged place on a disk stays damaged. Nova
+  warns and keeps trying, and the line above says why the tries don't count instead of giving a time.
 - **It says so early.** The log and this line name the file and the time from the first hour that counts, and the log
-  again a day before.
+  again once a day with the days that are left. `/metrics` has `nova_segments_to_give_up` and
+  `nova_give_up_hours_left` the whole time.
 - **Nothing is deleted.** What is left of the file and the copy of its index is kept with `.lost-1` added to their
   names, and the log, `/status`, and the [record of administrative commands](../../OPERATIONS.md#who-did-what) name
   them.
 - **Answers still say what they lack,** and `INFO` still counts it in `gaps` and `points_missing`, until the points would
-  have expired or were deleted, or you [accept the loss](../../OPERATIONS.md#accepting-a-loss). Merges, rollups, and
-  expiry no longer wait for the segment.
-- **On a replica,** each server decides for its own files. The other server of the pair keeps its own copy of the
-  points, and a new copy from it brings them back.
+  have expired or were deleted, or you [accept the loss](../../OPERATIONS.md#accepting-a-loss). Merges, rollups,
+  expiry, and backups no longer wait for the segment.
+- **A replica gives nothing up.** Its primary may still have the points, and a new copy from it brings them back: start
+  the replica with an empty data directory and `replica_of`. The tries still count, and the line says so.
+- **A primary with replicas** says that a replica may still have the points. `REPLICA PROMOTE` on that replica keeps
+  them. Nova doesn't hand over by itself for this.
 
-Nova doesn't take a segment back once it gave it up, so don't put the kept file back into the directory `segments`. If
-the file turns up, keep it elsewhere, and get the points from a backup that has them: restore that backup to a new data
-directory, and get from there what is missing.
+Once the segment is given up, putting the file back no longer brings its points back, so don't put the kept file back
+into the directory `segments`. Keep it elsewhere, and get the points from a backup that has them: restore that backup to
+a new data directory, and get from there what is missing.
 
 If the disk was full before a restart, Nova may have deleted the file itself, because all of its points had expired.
 Then nothing is missing, and the line goes once there is [space](disk-full.md) again.

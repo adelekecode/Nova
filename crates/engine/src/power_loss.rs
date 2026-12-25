@@ -1380,6 +1380,127 @@ fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up() {
     assert!(given_up > 0);
 }
 
+/// Giving up a segment whose file stays missing takes three steps, each durable before the next: its notes, a second
+/// name for what is left of its files, and a manifest without it. Losing power at any moment must leave the segment in
+/// the manifest, or its notes and its files under their second names, and the database must start.
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_lost_file_is_given_up() {
+    use crate::{
+        give_up_tests::{Loss, create, lose, number},
+        retention::tests::Setup,
+    };
+    let made = Setup {
+        retention: "forever",
+        give_up_hours: Some(1),
+        ..Setup::default()
+    };
+    let (directory, paths) = create(&made, 2);
+    let lost = number(&paths[0]);
+    lose(&paths[0], Loss::File);
+    let mut tree = Tree::from([
+        (PathBuf::from("new"), None),
+        (PathBuf::from(DATABASE), None),
+    ]);
+    let mut directories = vec![PathBuf::new()];
+    while let Some(inner) = directories.pop() {
+        for entry in fs::read_dir(directory.path().join(&inner)).unwrap() {
+            let entry = entry.unwrap();
+            let path = inner.join(entry.file_name());
+            if entry.file_name() == RESERVE {
+                continue;
+            }
+            let contents = if entry.metadata().unwrap().is_dir() {
+                directories.push(path.clone());
+                None
+            } else {
+                Some(fs::read(entry.path()).unwrap())
+            };
+            tree.insert(Path::new(DATABASE).join(path), contents);
+        }
+    }
+    let (disk, watch) = Disk::new(State::of(&tree), Progress::default(), true, Space::Plenty);
+    let engine = made.open(&disk.database());
+    made.clock.advance(60 * 60 * 1_000);
+    let started = Instant::now();
+    while engine.status().given_up_segments.is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "never given up"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(engine);
+    drop(watch);
+    let images = disk.lock().images.take().unwrap().after_losing_power;
+
+    let next = AtomicUsize::new(0);
+    let (problems, given_up) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(image) = images.get(next.fetch_add(1, SeqCst)) {
+                    match check_given_up(image, lost) {
+                        Ok(true) => _ = given_up.fetch_add(1, SeqCst),
+                        Ok(false) => {}
+                        Err(problem) => {
+                            let problem = format!("{}: {problem}", image.context);
+                            problems.lock().unwrap().push(problem);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let problems = problems.into_inner().unwrap();
+    let given_up = given_up.into_inner();
+    println!(
+        "{} images, {given_up} with the segment given up",
+        images.len()
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+    assert!(given_up > 0 && given_up < images.len());
+}
+
+/// Starts a database that losing power left while a segment was given up. Returns whether it was given up, or what is
+/// wrong.
+fn check_given_up(image: &Image, lost: u64) -> Result<bool, String> {
+    use crate::{
+        give_up_tests::notes_of,
+        retention::tests::{Setup, read},
+    };
+    let (disk, watch) = Disk::new(image.state.clone(), image.progress, false, Space::Plenty);
+    let database = disk.database();
+    let setup = Setup {
+        retention: "forever",
+        give_up_hours: None,
+        ..Setup::default()
+    };
+    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = setup.open(&database);
+        let status = engine.status();
+        let segments = fs::read_dir(database.join("segments")).unwrap();
+        let names: Vec<_> = segments
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let is_kept = names.iter().any(|name| name.contains(".lost-"));
+        let has_notes = !notes_of(&database, lost).is_empty();
+        let is_listed = status.unusable_segments == 1;
+        let is_given_up = is_kept && has_notes && status.missing_points > 0;
+        (
+            is_listed,
+            is_given_up,
+            read(&engine, "cpu") == [20, 21, 22, 23],
+        )
+    }));
+    drop(watch);
+    match opened {
+        Err(_) => Err("doesn't start".to_owned()),
+        Ok((false, false, _)) => Err("neither listed nor noted and kept".to_owned()),
+        Ok((_, _, false)) => Err("lacks points of other segments".to_owned()),
+        Ok((is_listed, _, true)) => Ok(!is_listed),
+    }
+}
+
 /// Returns how often a merged segment was given up.
 fn room_is_made_with_the_power(steps: Vec<Step>, mark_period: Option<Duration>) -> usize {
     let mut test = Test::new(steps);
