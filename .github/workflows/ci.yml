@@ -47,8 +47,21 @@ jobs:
           ! grep -E 'nova-prom(ql|etheus)' <<< "$tree"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      # All failures at once, instead of those of the first crate that has one.
-      - run: cargo test --workspace --all-features --no-fail-fast
+      # All failures at once, instead of those of the first crate that has one. The tests of lost power make every image
+      # of the disk themselves and don't depend on what the disk does, but creating and deleting the files of each image
+      # is most of their time. So they run on a disk in memory, and all others on the real disk, which is part of what
+      # they test.
+      - run: cargo test --workspace --all-features --no-fail-fast -- --skip 'power_loss::'
+      - name: Test lost power on a disk in memory
+        if: ${{ !cancelled() }}
+        run: TMPDIR=/dev/shm cargo test -p nova-engine --all-features --lib --bins --tests --no-fail-fast 'power_loss::'
+      - name: Check that the two steps ran every test once
+        if: ${{ !cancelled() }}
+        run: |
+          list() { cargo test --all-features --lib --bins --tests "$@" | grep ': test$'; }
+          diff <(list --workspace -- --list --format terse | sort) \
+            <({ list --workspace -- --list --format terse --skip 'power_loss::'
+                list -p nova-engine -- --list --format terse 'power_loss::'; } | sort)
       # Nobody else builds this, but it has to stay possible.
       - name: Build without HTTP
         run: cargo clippy -p nova-server --all-targets --no-default-features -- -D warnings
@@ -180,7 +193,23 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - run: cargo nextest run --workspace --all-features --profile ci
+      # The tests of lost power run on a disk in memory of 1 GiB, as on Linux.
+      - name: Make a disk in memory
+        run: |
+          device=$(hdiutil attach -nomount ram://2097152 | awk '{print $1}')
+          diskutil erasevolume HFS+ NovaPower "$device"
+      - run: cargo nextest run --workspace --all-features --profile ci -E 'not (package(nova-engine) & test(/^power_loss::/))'
+      - name: Test lost power on the disk in memory
+        if: ${{ !cancelled() }}
+        run: |
+          TMPDIR=/Volumes/NovaPower/ cargo nextest run --workspace --all-features --profile ci \
+            -E 'package(nova-engine) & test(/^power_loss::/)'
+      - name: Check that the two steps ran every test once
+        if: ${{ !cancelled() }}
+        run: |
+          power='package(nova-engine) & test(/^power_loss::/)'
+          list() { cargo nextest list --workspace --all-features --message-format oneline "$@"; }
+          diff <(list | sort) <({ list -E "not ($power)"; list -E "$power"; } | sort)
       # cargo-nextest doesn't run the examples in the documentation.
       - run: cargo test --workspace --all-features --doc
 
