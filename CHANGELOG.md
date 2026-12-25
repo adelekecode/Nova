@@ -11,6 +11,9 @@ Nova has not had a release yet.
 - **A replica keeps the points that a copy from its primary lacks.** Before a copy that it needs goes in place, the
   replica writes its points that the copy's notes say the primary can't read to `replaced/copy-<time>.changes`.
   `REPLICA` and `/status` name the file as `copy_lacked`, and `nova-server changes` prints it.
+- **A replica that its primary refuses with `DIVERGED` goes on by itself.** It writes the changes that only it has to a
+  file in `replaced/`, gets a new copy, and follows again, at most once a day. `REPLICA` and `/status` name the file,
+  and `nova-server changes` prints it. A replica of another database stays refused, with its data untouched.
 - **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
   stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
   closed to make room for another, and how often an answer found no room or was given up, for all clients and for

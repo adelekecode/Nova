@@ -602,6 +602,13 @@ impl Hub {
             self.end_lost_copy();
             *self.lock_copying_from() = None;
             // A change that it refused belongs to the old primary.
+            match super::diverged::Diverged::remove(self.directory()) {
+                Ok(()) => self.note_following(|following| following.diverged = None),
+                Err(error) => warn!(
+                    error = format!("{error:#}"),
+                    "can't delete the count of set-asides for a primary that refused this server. The next one does"
+                ),
+            }
             match super::refused::Refused::remove(self.directory()) {
                 Ok(()) => self.note_following(|following| following.refused = None),
                 Err(error) => warn!(
