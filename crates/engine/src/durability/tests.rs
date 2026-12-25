@@ -1063,9 +1063,11 @@ fn many_short_operations_dont_add_up() {
     let writing = Writing::start(&engine);
     let started = Instant::now();
     let mut most = Duration::ZERO;
-    // Until a write has waited for much longer than an operation lasts, however long it takes to fill the memory.
+    // Until a write has waited for much longer than an operation lasts, however long it takes to fill the memory. Alone,
+    // that happens while the first or second segment is written; on a busy machine, it can take ten or more, at two
+    // seconds each, so the limit only stops a test that hangs.
     while writing.current() < Duration::from_millis(600)
-        && started.elapsed() < Duration::from_secs(30)
+        && started.elapsed() < Duration::from_secs(120)
     {
         most = most.max(engine.disk_waited());
         thread::sleep(Duration::from_millis(1));
