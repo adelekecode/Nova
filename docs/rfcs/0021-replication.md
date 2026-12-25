@@ -269,6 +269,17 @@ After `JOIN`, the primary decides:
 | Has the checksum 0 | As above, without comparing checksums |
 | Belongs to another stream | `REFUSED` with `OTHER_STREAM` |
 
+**Built:** a replica that is refused with `DIVERGED` goes on by itself, as a server that the voters replaced does: it
+writes the changes after the history that both share to a file of their own in `replaced/`, which the copy keeps, asks
+for a new copy with the file `COPY_WANTED`, and follows again once the copy is in place. It does so at most once a day
+for the same primary, so that a primary whose history keeps changing doesn't cost a copy each time: the file
+**`DIVERGED`**, which the copy keeps too, counts the times and says when the next may be, never later than a day from
+now if the clock was ahead when it was set. `REPLICA` and `/status` say that it happened, and name the file, while the
+copy isn't in place or the primary refuses it again. If its logs lack some of those changes, it stays refused with
+`CHANGES_LOST` and keeps its data as it is. A replica of another database is refused with `OTHER_STREAM`, and stays
+refused with its data untouched. Redis answers a replica whose history doesn't fit with a full copy, which discards what
+the replica had; Nova keeps it in a file first.
+
 A replica whose last change is in none of its logs, such as the last change of a copy, or of a server whose logs were
 deleted, sends 0 as its checksum. It still sends the term and position: without them, the primary would take it for a
 new replica, and its own changes would go without being set aside.

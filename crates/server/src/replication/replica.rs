@@ -20,6 +20,7 @@ use tracing::{info, warn};
 
 use super::{
     BEAT, Hub, PRIMARY_SILENCE, copy,
+    diverged::Diverged,
     frames::{Messages, send},
     promote::{Answer, Promotion, TAKE_OVER_TIME, promoted_message},
     refused::{self, Refused},
@@ -59,6 +60,15 @@ pub async fn follow(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             "can't read which change this replica refused"
         ),
         Err(error) => warn!(%error, "can't read which change this replica refused"),
+    }
+    let directory = hub.directory().to_owned();
+    match tokio::task::spawn_blocking(move || Diverged::read(&directory)).await {
+        Ok(Ok(diverged)) => hub.note_following(|following| following.diverged = diverged),
+        Ok(Err(error)) => warn!(
+            error = format!("{error:#}"),
+            "can't read when this replica set its changes aside last"
+        ),
+        Err(error) => warn!(%error, "can't read when this replica set its changes aside last"),
     }
     let mut rejoin_to = hub.rejoin_to.subscribe();
     // The takeover whose primary a rejoin gave up on, since only a person can go on. A later takeover is tried again.
@@ -175,6 +185,7 @@ async fn follow_while_replica(
             }
             Err(error) => {
                 let refused = error.downcast_ref::<RefusedChange>().cloned();
+                let diverged = error.downcast_ref::<DivergedFrom>().cloned();
                 no_room = error.downcast_ref::<copy::NoRoom>().cloned();
                 let error = format!("{error:#}");
                 warn!(%error, "can't follow the primary");
@@ -182,6 +193,9 @@ async fn follow_while_replica(
                 if let Some(refused) = refused {
                     note_refusal(hub, refused).await;
                     is_refused = true;
+                }
+                if let Some(diverged) = diverged {
+                    is_refused = set_aside_after_divergence(hub, diverged).await;
                 }
             }
         }
@@ -273,6 +287,77 @@ impl std::fmt::Display for RefusedChange {
 }
 
 impl std::error::Error for RefusedChange {}
+
+/// The primary refused this replica with `DIVERGED`: the two histories split. Only the same database is refused so.
+#[derive(Clone, Debug)]
+struct DivergedFrom {
+    /// The primary's terms.
+    terms: nova_replication::Terms,
+    text: String,
+}
+
+impl std::fmt::Display for DivergedFrom {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the primary refused with DIVERGED: {}",
+            self.text
+        )
+    }
+}
+
+impl std::error::Error for DivergedFrom {}
+
+/// Sets the changes that only this replica has aside and asks for a new copy, as a server that the voters replaced
+/// does, at most once a day for the same primary. Returns whether it did, so that the replica joins again at once.
+async fn set_aside_after_divergence(hub: &Arc<Hub>, diverged: DivergedFrom) -> bool {
+    let primary = hub.primary_address();
+    let now = refused::now_ms();
+    let mut previous = hub.lock_following().diverged.clone();
+    if let Some(last) = previous.as_mut().filter(|last| last.primary == primary) {
+        if last.correct_clock(now) {
+            let corrected = last.clone();
+            hub.note_following(|following| following.diverged = Some(corrected.clone()));
+            store_divergence(hub, corrected).await;
+        }
+        if !last.is_due(now) {
+            return false;
+        }
+    }
+    let (text, file) = match hub.set_aside(&primary, diverged.terms).await {
+        Ok(set_aside) => set_aside,
+        Err(refusal) => {
+            let failure = format!(
+                "the primary refused with DIVERGED, and this replica can't set its own changes aside: {}: {}",
+                refusal.code, refusal.message
+            );
+            warn!(%failure, "can't follow the primary");
+            hub.note_following(|following| following.failure = Some(failure));
+            return false;
+        }
+    };
+    let next = Diverged::after(previous.as_ref(), &primary, file, now);
+    warn!(set_asides = next.set_asides, "{text}");
+    hub.note_following(|following| following.diverged = Some(next.clone()));
+    store_divergence(hub, next).await;
+    true
+}
+
+/// Stores when this replica set its changes aside last, in a file that outlives the copy and a restart.
+async fn store_divergence(hub: &Arc<Hub>, diverged: Diverged) {
+    let directory = hub.directory().to_owned();
+    let written = tokio::task::spawn_blocking(move || diverged.write(&directory)).await;
+    if let Err(error) = written
+        .map_err(anyhow::Error::from)
+        .and_then(|written| written)
+    {
+        // Kept in memory all the same: it counts until the next start.
+        warn!(
+            error = format!("{error:#}"),
+            "can't store when this replica set its changes aside"
+        );
+    }
+}
 
 /// Keeps what was refused, and counts the copy that it costs, in a file that outlives the copy and a restart.
 async fn note_refusal(hub: &Arc<Hub>, refused: RefusedChange) {
@@ -610,9 +695,7 @@ async fn join(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<
         Some(Message::Refused { refusal, text }) => {
             bail!("the primary refused with {}: {text}", refusal.code())
         }
-        Some(Message::Diverged { text, .. }) => {
-            bail!("the primary refused with DIVERGED: {text}")
-        }
+        Some(Message::Diverged { terms, text }) => Err(DivergedFrom { terms, text }.into()),
         Some(copy @ Message::Copy { .. }) => {
             // The replica sends nothing more, which tells the primary when it may delete the copy.
             writer.shutdown().await?;

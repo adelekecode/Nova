@@ -28,7 +28,16 @@ follows again the stream has one server with data fewer. `/ready` on the replica
 4. **It refused a change of the primary:** the line names it and its code. Most often the primary is newer than the
    replica. Update the replica, since replicas are updated first, as in [the guide to upgrades](../upgrades.md). It asks
    for a new copy by itself.
-5. **An old primary after a takeover:** see [what it does](../../OPERATIONS.md#an-old-primary-after-a-takeover). If
+5. **The primary refused it with `DIVERGED`:** the replica has changes after the history that it shares with the
+   primary. It goes on by itself: it writes those changes to a file of their own in `replaced/` of its data directory,
+   gets a new copy, and follows again once the copy is in place. The line names the file; `nova-server changes <file>`
+   prints its changes as commands, so that you can decide which to send to the primary again. It does so at most once a
+   day: if the primary refuses it again within a day, the line says when it tries again. If its logs lack some of those
+   changes, the line says `CHANGES_LOST`, and the replica keeps its data as it is: keep its directory if they matter,
+   and start a new replica with an empty one.
+6. **It belongs to another database:** the line says `OTHER_STREAM`. The replica changes nothing, and stays refused
+   until its `replica_of` names a primary of its own database, or it starts with an empty directory.
+7. **An old primary after a takeover:** see [what it does](../../OPERATIONS.md#an-old-primary-after-a-takeover). If
    `rejoin_failing` is shown, it can't follow by itself.
 
 ## When it is over

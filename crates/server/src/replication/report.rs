@@ -233,7 +233,19 @@ impl Hub {
                 _ => None,
             };
             let address = self.primary_address();
+            let wants_copy = self.wants_copy.load(Relaxed);
             let mut following = self.lock_following();
+            // Where its changes went, while the copy that it asked for after it set them aside isn't in place, or the
+            // primary refuses it again.
+            let is_refused = following
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.contains("DIVERGED"));
+            let diverged = following
+                .diverged
+                .as_ref()
+                .filter(|_| wants_copy || is_refused)
+                .map(|diverged| diverged.describe(super::refused::now_ms()));
             let heard = following.primary.as_ref().map(|state| state.position);
             let heard_ms_ago = following.heard_at.map(super::clock::since_ms);
             let since = heard_ms_ago.unwrap_or(0);
@@ -242,12 +254,18 @@ impl Hub {
                 address,
                 connected: following.connected,
                 // Until the replica follows again, the refusal says best what goes on.
-                failure: following
-                    .refused
-                    .as_ref()
-                    .filter(|_| !following.connected || following.failure.is_some())
-                    .map(|refused| refused.describe(super::refused::now_ms()))
-                    .or_else(|| following.failure.clone()),
+                failure: match (
+                    following
+                        .refused
+                        .as_ref()
+                        .filter(|_| !following.connected || following.failure.is_some())
+                        .map(|refused| refused.describe(super::refused::now_ms()))
+                        .or_else(|| following.failure.clone()),
+                    diverged,
+                ) {
+                    (Some(failure), Some(diverged)) => Some(format!("{failure}; {diverged}")),
+                    (failure, diverged) => failure.or(diverged),
+                },
                 position: heard,
                 behind_changes: heard.map(|heard| heard.get().saturating_sub(own.get())),
                 behind_ms,

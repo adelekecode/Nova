@@ -5752,3 +5752,108 @@ async fn a_former_primary_of_other_data_never_mixes_it_with_another_primary() {
     other.stop().await;
     primary.stop().await;
 }
+
+/// Copies every file under `from` to `to`.
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A replica whose history split from that of its primary is refused with DIVERGED. It sets the changes that only it
+/// has aside, says so in `REPLICA`, gets a new copy, follows the primary again, and its changes are in the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_whose_history_split_sets_its_changes_aside_and_follows_again() {
+    let primary_directory = data_directory();
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let address = primary.address;
+    write(address, "cpu", 1..=2).await;
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu").len() == 2
+    })
+    .await;
+    primary.stop().await;
+    let before = data_directory();
+    copy_directory(primary_directory.path(), before.path());
+    let start = |directory: &Path, listener| {
+        Server::start_on(
+            listener,
+            directory,
+            &primary_settings(),
+            EngineOptions::default(),
+        )
+    };
+    let primary = start(primary_directory.path(), bind_again(address).await);
+    write(address, "cpu", 3..=3).await;
+    wait_until("the replica has the last point", || {
+        replica.timestamps("cpu").len() == 3
+    })
+    .await;
+    primary.stop().await;
+    // The primary goes on from its data as it was before its last write, which the replica has.
+    let primary = start(before.path(), bind_again(address).await);
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.copy_held_at.store(1, Ordering::Relaxed);
+    wait_until("the replica set its changes aside and gets a copy", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 1
+    })
+    .await;
+    let answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    let files = set_aside_files(replica_directory.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(
+        answer.contains(&format!("replaced/{}", files[0])),
+        "{answer}"
+    );
+    let diverged = super::diverged::Diverged::read(replica_directory.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (diverged.set_asides, diverged.file.as_deref()),
+        (1, Some(files[0].as_str()))
+    );
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    wait_until("the copy is ready", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2]);
+    write(address, "cpu", 4..=4).await;
+    wait_until("the replica follows the primary again", || {
+        replica.timestamps("cpu") == [1, 2, 4]
+    })
+    .await;
+    // The count outlives the copy, so that the next set-aside waits a day.
+    assert_eq!(
+        super::diverged::Diverged::read(replica_directory.path()).unwrap(),
+        Some(diverged)
+    );
+    let mut listed = Vec::new();
+    let path = replica_directory
+        .path()
+        .join(super::aside::REPLACED_DIRECTORY)
+        .join(&files[0]);
+    super::aside::print_changes(&path, &mut listed).unwrap();
+    let listed = String::from_utf8(listed).unwrap();
+    assert!(
+        listed.lines().any(|line| line == "WRITE cpu 3 1.5"),
+        "{listed}"
+    );
+    replica.stop().await;
+    primary.stop().await;
+}
