@@ -403,7 +403,10 @@ message. No version has been released yet, so nothing needs that now. Replicas d
 
 **A failed sync of log N.** Some systems drop what they failed to write and report success the next time. So after one
 failure, log N never gets the mark, and nothing in log N+1 is confirmed. Its points go to a segment as after any failed
-sync, and once the manifest begins after log N, a start no longer looks at it, and writes are confirmed again.
+sync, and once the manifest begins after log N, a start no longer looks at it, and writes are confirmed again. Until
+then writes are refused with the error of the failure: `DISK_FULL` if the disk was full, so that a client frees space
+and tries again, as on any full disk. A start without the mark could otherwise find log N torn and remove log N+1 with
+writes that were confirmed.
 
 **A full disk.** Log N+1 is created ahead with the reserve, as a new log is today, so a full disk never stops a
 switch. There is at most one log ahead: the switch to log N+2 waits for the mark in log N+1. If log N takes minutes to
