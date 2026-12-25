@@ -62,6 +62,14 @@ uses by default.
 cargo +nightly fuzz run index_copy -- -max_total_time=60 $(cat fuzz/options/index_copy.txt)
 ```
 
+Some targets also have inputs to begin with in `seeds/<name>/`, for paths that random changes rarely reach in minutes.
+CI reads them as a second corpus, so every run tries them first. Add a seed for an input that once found a fault, and
+give it a name that says what it does:
+
+```bash
+cargo +nightly fuzz run index_copy fuzz/corpus/index_copy fuzz/seeds/index_copy
+```
+
 ## When a target fails
 
 The failing input is saved in `fuzz/artifacts/<target>/`. Run it again with
