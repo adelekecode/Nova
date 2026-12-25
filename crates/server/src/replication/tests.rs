@@ -5285,13 +5285,13 @@ async fn replica_of_ends_the_wait_after_a_full_disk_in_a_rejoin() {
     let_rejoin(&old);
     // The pause doubles from a second after each attempt.
     let mut next_try_ms = 0;
-    wait_until("it waits at least 3 s before it tries again", || {
+    wait_until("it waits at least 6 s before it tries again", || {
         let failing = hub.report().rejoin_failing;
         next_try_ms = failing
             .filter(|failing| failing.code == "DISK_FULL")
             .and_then(|failing| failing.next_try_ms)
             .unwrap_or(0);
-        next_try_ms >= super::primary::now_ms() + 3_000
+        next_try_ms >= super::primary::now_ms() + 6_000
     })
     .await;
     assert_eq!(hub.role(), Role::Replaced);
@@ -5299,9 +5299,14 @@ async fn replica_of_ends_the_wait_after_a_full_disk_in_a_rejoin() {
     let follow = format!("REPLICA OF {}", places.addresses[1]);
     let answer = ask(old.address, &[&follow]).await.remove(0);
     assert!(answer.starts_with("OK"), "{answer}");
-    // Had it slept on, it couldn't connect before it tried again, however fast the machine.
-    wait_until("it gets a copy", || hub.has_copy()).await;
+    // Had it slept on, it would still have this note then. The report leaves it out once the server is a replica.
+    wait_until("it ends its wait", || {
+        hub.rejoin_failing.lock().unwrap().is_none()
+    })
+    .await;
     assert!(super::primary::now_ms() < next_try_ms);
+    // How long this takes depends on the disk.
+    wait_until("it gets a copy", || hub.has_copy()).await;
     assert!(hub.report().rejoin_failing.is_none());
     drop(hub);
     old.stop().await;
