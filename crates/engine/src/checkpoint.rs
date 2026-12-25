@@ -1553,35 +1553,41 @@ impl Checkpointer {
             && (self.is_failing() || !signals.take_request() || self.try_checkpoint())
     }
 
-    /// Moves points to disk that have been in memory for long.
+    /// Moves points to disk that have been in memory for long. Their age counts from when this thread first saw them,
+    /// also if a write held the log's lock then.
     fn seal_old_points(&mut self) {
+        let now = self.shared.now().steady;
+        let number = {
+            let memory = self.shared.read_memory();
+            if memory.active().is_empty() {
+                self.memory_since = None;
+                return;
+            }
+            memory.active().log()
+        };
+        let since = match self.memory_since {
+            Some((seen, since)) if seen == number => since,
+            _ => {
+                self.memory_since = Some((number, now));
+                return;
+            }
+        };
+        let age = now.saturating_sub(since);
+        let rules = self.shared.rules.get();
+        let is_old = age >= MAX_MEMORY_AGE && rules.can_expire();
+        let mut rollups = rules.rollups().active();
+        let is_wanted =
+            age >= MAX_ROLLUP_DELAY && rollups.any(|rule| self.shared.has_points_in_memory(rule));
+        if !is_old && !is_wanted {
+            return;
+        }
         // A write that holds the lock may be waiting for this thread. The next attempt is soon enough.
         let Some(mut log) = self.shared.try_lock_log() else {
             return;
         };
         // Carrying out a command can wait for this thread. The next write does it, or the thread that synchronizes.
-        if log.unfinished.is_some() {
-            return;
-        }
-        if self.shared.read_memory().active().is_empty() {
-            self.memory_since = None;
-            return;
-        }
-        let now = self.shared.now().steady;
-        match self.memory_since {
-            Some((number, since)) if number == log.number => {
-                let age = now.saturating_sub(since);
-                let rules = self.shared.rules.get();
-                let is_old = age >= MAX_MEMORY_AGE && rules.can_expire();
-                let mut rollups = rules.rollups().active();
-                if is_old
-                    || (age >= MAX_ROLLUP_DELAY
-                        && rollups.any(|rule| self.shared.has_points_in_memory(rule)))
-                {
-                    self.shared.replace_log(&mut log);
-                }
-            }
-            _ => self.memory_since = Some((log.number, now)),
+        if log.unfinished.is_none() && log.number == number {
+            self.shared.replace_log(&mut log);
         }
     }
 
