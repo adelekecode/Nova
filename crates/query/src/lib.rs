@@ -19,6 +19,7 @@ mod rollup;
 mod runs;
 mod source;
 mod summarize;
+mod within;
 
 pub use budget::{Cancellation, Clock, Incomplete, Limits, SystemClock};
 pub use error::{QueryError, SourceError};
@@ -31,3 +32,4 @@ pub use rollup::RollupRead;
 pub use runs::Runs;
 pub use source::{ChunkInfo, Columns, Contents, Source, Statistics};
 pub use summarize::{PeriodSummary, SeriesSummaries, Summaries};
+pub use within::without;
