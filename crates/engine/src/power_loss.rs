@@ -324,6 +324,13 @@ impl Contents {
     /// A log is only ever added to.
     fn after(&self, unsynced: Unsynced, is_log: bool) -> Vec<u8> {
         let added = self.now.strip_prefix(&self.durable[..]);
+        // The mark that says the log before is durable follows a sync of that log that never failed, so a start finds
+        // that log whole whether the mark is there, torn or gone, and keeps this one. Only its writes after the mark
+        // would matter, and they make the mark durable too. So one fate stands for all, which keeps the images of a
+        // switch to a new log from multiplying with every step of the checkpoint while the mark waits for a sync.
+        if is_log && added.is_some_and(is_lone_previous_mark) {
+            return self.durable.clone();
+        }
         match (unsynced, added) {
             (Unsynced::Pages(mix), _) => self.pages(mix),
             (Unsynced::Kept, _) => self.now.clone(),
@@ -365,6 +372,33 @@ impl Contents {
         contents.truncate(size);
         contents
     }
+}
+
+#[test]
+fn a_lone_mark_for_the_log_before_is_told_from_other_marks() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("nova.wal");
+    let mut wal = nova_storage::Wal::create(&path).unwrap();
+    let before = fs::read(&path).unwrap().len();
+    let previous = nova_storage::Previous {
+        number: 1,
+        salt: 2,
+        len: 3,
+    };
+    wal.note_previous(previous).unwrap();
+    let after = fs::read(&path).unwrap();
+    assert!(is_lone_previous_mark(&after[before..]));
+    wal.syncer().sync().unwrap();
+    wal.mark().unwrap();
+    let marked = fs::read(&path).unwrap();
+    assert!(marked.len() > after.len());
+    assert!(!is_lone_previous_mark(&marked[after.len()..]));
+}
+
+/// Returns whether bytes are one mark that names the log before as durable, and nothing else: a frame header of 12
+/// bytes, then the mark of 39 bytes, which begins with its marker and kind 3. See `nova_wal::Mark`.
+fn is_lone_previous_mark(bytes: &[u8]) -> bool {
+    bytes.len() == 12 + 39 && bytes[12..15] == [0xFA, 0xFF, 3]
 }
 
 /// The `SplitMix64` generator, so that each mix is the same every time.
