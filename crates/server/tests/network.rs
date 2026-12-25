@@ -135,15 +135,32 @@ fn pump(mut from: TcpStream, mut to: TcpStream, fault: &Mutex<Fault>) {
     let _ = to.shutdown(Shutdown::Both);
 }
 
-fn start(directory: &TempDir, settings: &str) -> (ServerProcess, SocketAddr) {
+fn spawn(directory: &TempDir, settings: &str) -> ServerProcess {
     let file = directory.path().join("nova.toml");
     fs::write(&file, settings).unwrap();
-    let mut server = ServerProcess::spawn_with(
+    ServerProcess::spawn_with(
         &directory.path().join("data"),
         &["--config", file.to_str().unwrap()],
-    );
+    )
+}
+
+fn start(directory: &TempDir, settings: &str) -> (ServerProcess, SocketAddr) {
+    let mut server = spawn(directory, settings);
     let address = server.wait_until_ready();
     (server, address)
+}
+
+/// Returns how many connections of clients a server has, from its metrics.
+fn connections(status: SocketAddr) -> u64 {
+    let mut stream = TcpStream::connect(status).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    let request = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let mut lines = answer.lines();
+    let found = lines.find_map(|line| line.strip_prefix("nova_connections "));
+    found.unwrap().parse().unwrap()
 }
 
 /// Sends commands on one connection, and returns the answer to each.
@@ -242,7 +259,10 @@ fn writes_that_arrive_one_byte_at_a_time_are_all_stored() {
 #[test]
 fn a_client_that_takes_no_answers_is_closed_and_others_go_on() {
     let directory = tempdir().unwrap();
-    let (_server, address) = start(&directory, "client_idle_timeout_ms = 2000\n");
+    let settings = "client_idle_timeout_ms = 2000\nstatus_listen = \"127.0.0.1:0\"\n";
+    let mut server = spawn(&directory, settings);
+    let status = server.wait_for_status_address();
+    let address = server.wait_until_ready();
     assert_eq!(ask(address, &writes(1..=1000)), vec!["OK"; 1000]);
     // Each answer has every point, so the answers fill what the network holds long before the requests end.
     let stalled = TcpStream::connect(address).unwrap();
@@ -265,6 +285,8 @@ fn a_client_that_takes_no_answers_is_closed_and_others_go_on() {
         );
         thread::sleep(Duration::from_millis(100));
     }
+    // Reading before the server has given it up would go on with the answers, as for any client that is only slow.
+    wait_until("the end of the connection", || connections(status) == 0);
     // Closed: what it has not read yet ends, rather than going on forever. Some systems refuse to change a connection
     // that the other side has closed already.
     let _ = stalled.set_read_timeout(Some(PATIENCE));

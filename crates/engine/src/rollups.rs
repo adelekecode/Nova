@@ -4,6 +4,7 @@
 //! rollup and a function, such as `cpu:1m:max`.
 
 mod destination;
+mod late;
 mod needs;
 pub use destination::{SeriesRule, SeriesRules};
 mod read;
@@ -16,7 +17,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
     },
 };
 
@@ -126,12 +127,16 @@ pub struct RollupStatus {
 #[derive(Debug)]
 pub struct Times {
     last_visible: AtomicI64,
+    /// Whether the values came from a primary. Then nobody knows which points they have, until this server has
+    /// calculated all of them itself.
+    is_followed: AtomicBool,
 }
 
 impl Default for Times {
     fn default() -> Self {
         Self {
             last_visible: AtomicI64::new(i64::MIN),
+            is_followed: AtomicBool::new(false),
         }
     }
 }
@@ -145,6 +150,14 @@ impl Times {
     /// Shows values up to a timestamp. Those that could be seen before stay visible.
     pub fn show_until(&self, last: i64) {
         self.last_visible.fetch_max(last, Relaxed);
+    }
+
+    pub fn is_followed(&self) -> bool {
+        self.is_followed.load(Relaxed)
+    }
+
+    pub fn set_followed(&self, is_followed: bool) {
+        self.is_followed.store(is_followed, Relaxed);
     }
 }
 
@@ -501,6 +514,11 @@ impl Rollups {
     pub fn shortest(&self) -> Retention {
         let limits = self.active().map(|rule| rule.rollup.retention);
         limits.min().unwrap_or(Retention::FOREVER)
+    }
+
+    /// Returns the longest limit for values, if there are any rollups.
+    pub fn longest(&self) -> Option<Retention> {
+        self.active().map(|rule| rule.rollup.retention).max()
     }
 
     /// Counts the regular expressions in all of them.
@@ -969,6 +987,33 @@ impl ValuesToDelete {
     /// Returns how many rollups have such values.
     pub const fn rollups(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Returns how many periods would lose their values, because the deletion covers them whole, and how many would be
+    /// calculated again from the points that are left in them, counted once for each rollup. Only periods between the
+    /// earliest and the latest point that the database has, in `span`, count, but not all of them need to have values,
+    /// so these are the most there can be.
+    pub fn periods(&self, span: Option<(i64, i64)>) -> (u64, u64) {
+        let Some((oldest, newest)) = span else {
+            return (0, 0);
+        };
+        let (mut removed, mut again) = (0, 0);
+        for (rule, values) in self.rules.iter().zip(self.to_stored()) {
+            let first = values.start.max(rule.period(oldest));
+            let last = values.end.min(rule.period(newest));
+            if first > last {
+                continue;
+            }
+            let width = i128::from(rule.rollup.width_ms);
+            let count = (i128::from(last) - i128::from(first)) / width + 1;
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            // A period that is left out at either end lies in the deletion whole. Two are never the same one.
+            let partial = u64::from(values.recalculate_first && first == values.start)
+                + u64::from(values.recalculate_last && last == values.end);
+            removed += count - partial;
+            again += partial;
+        }
+        (removed, again)
     }
 
     /// Returns what the file of deletions holds for them.

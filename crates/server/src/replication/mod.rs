@@ -136,14 +136,7 @@ pub fn prepare(
     settings: &ReplicationSettings,
 ) -> anyhow::Result<Option<Prepared>> {
     let path = directory.join(STATE_FILE_NAME);
-    let stored = match fs::read(&path) {
-        Ok(bytes) => Some(
-            ReplicationState::decode(&bytes)
-                .with_context(|| format!("{} is damaged", path.display()))?,
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
-    };
+    let stored = read_state(&path)?;
     let witness = settings.failover.witness;
     let mut state = match stored {
         Some(state) if (state.role == Role::Witness) != witness => {
@@ -236,6 +229,31 @@ pub fn prepare(
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
     }))
+}
+
+/// Returns the address of the primary that a data directory follows, or `None` if it isn't one of a replica. Nothing is
+/// changed.
+///
+/// # Errors
+///
+/// Returns an error if the file `REPLICATION` is damaged or can't be read.
+pub fn primary_of(directory: &Path) -> anyhow::Result<Option<String>> {
+    let state = read_state(&directory.join(STATE_FILE_NAME))?;
+    let replica = state.filter(|state| state.role == Role::Replica);
+    Ok(replica.map(|state| state.address))
+}
+
+fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let state = ReplicationState::decode(&bytes);
+            Ok(Some(state.with_context(|| {
+                format!("{} is damaged", path.display())
+            })?))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context(format!("failed to read {}", path.display())),
+    }
 }
 
 /// Replication is off, which failover needs.
@@ -422,6 +440,18 @@ pub struct Following {
     /// When the primary said something last, by [`clock::steady_ms`], which goes on while the system is suspended. A
     /// replica tells the voters how long ago that was, as it asks for votes.
     heard_at: Option<u64>,
+    /// Since when, by [`clock::steady_ms`], the replica has had no connection, or a failure. Only following the stream
+    /// again ends it: a copy that begins and then fails for lack of room doesn't.
+    stopped_at: Option<u64>,
+}
+
+impl Following {
+    /// Notes when the replica stopped following, after a change of its state.
+    fn note_stop(&mut self) {
+        if !self.connected || self.failure.is_some() {
+            self.stopped_at.get_or_insert_with(clock::steady_ms);
+        }
+    }
 }
 
 /// A replica that is connected to this primary.
@@ -1245,7 +1275,9 @@ impl Hub {
     }
 
     fn note_following(&self, change: impl FnOnce(&mut Following)) {
-        change(&mut self.lock_following());
+        let mut following = self.lock_following();
+        change(&mut following);
+        following.note_stop();
     }
 
     /// Notes what the primary said about its stream. Points expire by the primary's clock, but only once this replica

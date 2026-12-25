@@ -17,7 +17,9 @@ use nova_query::{
     SystemClock, TimeRange,
 };
 use nova_storage::{WalFrame, WalRecord};
-use nova_types::{LabelMatcher, LabelSet, Listed, MatchKind, NameKind, Point, Selector, SeriesKey};
+use nova_types::{
+    LabelMatcher, LabelSet, Listed, MatchKind, NameKind, Point, Retention, Selector, SeriesKey,
+};
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
@@ -1570,6 +1572,46 @@ fn a_deletion_waits_for_the_disk_without_the_log() {
     });
     assert_eq!(read(engine, "cpu"), [1, 2, 3, 4, 5, 6]);
     assert_eq!(read(engine, "mem"), [1]);
+}
+
+/// Any number of deletions can wait for the disk, and a rule that makes room there is still stored at once.
+#[test]
+fn a_rule_is_stored_while_deletions_wait_for_the_disk() {
+    let directory = tempdir().unwrap();
+    let is_held = Arc::new(AtomicBool::new(true));
+    let held = Arc::clone(&is_held);
+    let engine = setup().open_with(directory.path(), move |stage| {
+        while stage == Stage::SegmentWritten && held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    });
+    for time in 0..MAX_WAITING_SEGMENTS {
+        write(&engine, "cpu", [i64::try_from(time).unwrap()]);
+        engine.shared.write_memory().seal(None, None);
+        engine.shared.signals.request();
+    }
+    let engine = &engine;
+    thread::scope(|scope| {
+        let deleting: Vec<_> = (0..4)
+            .map(|time| scope.spawn(move || delete(engine, "cpu", (time, time))))
+            .collect();
+        thread::sleep(Duration::from_millis(100));
+        let (stored, is_stored) = mpsc::channel();
+        scope.spawn(move || {
+            let limit = Retention::from_millis(1);
+            let _ = stored.send(engine.set_retention("mem".parse().unwrap(), limit));
+        });
+        let result = is_stored.recv_timeout(Duration::from_secs(5));
+        let were_waiting = deleting.iter().all(|deletion| !deletion.is_finished());
+        is_held.store(false, Ordering::SeqCst);
+        result.expect("the rule waited for the deletions").unwrap();
+        assert!(were_waiting, "the deletions didn't wait");
+        for deletion in deleting {
+            deletion.join().unwrap().unwrap();
+        }
+    });
+    assert_eq!(read(engine, "cpu"), [4, 5, 6, 7]);
 }
 
 /// Several deletions without a write in between need only one new log.

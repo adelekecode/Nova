@@ -1,6 +1,8 @@
 //! The server behind Nova Console: accounts, databases, and the public API. The website is in `../web`.
 
 mod account;
+mod activity;
+mod admin;
 mod alerts;
 mod assistant;
 mod auth;
@@ -11,6 +13,7 @@ mod channels;
 mod claude;
 mod command;
 mod config;
+mod damage;
 mod dashboards;
 mod databases;
 mod db;
@@ -25,6 +28,8 @@ mod limits;
 mod live;
 mod news;
 mod overview;
+mod reports;
+mod restore;
 mod sample;
 mod secret;
 mod storage;
@@ -71,6 +76,9 @@ pub struct App {
     demo: demo::Demo,
     http: reqwest::Client,
     jobs: jobs::Jobs,
+    activity: activity::Activity,
+    place: storage::Place,
+    started_at: i64,
 }
 
 #[tokio::main]
@@ -82,11 +90,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments
-        .first()
-        .is_some_and(|command| command == "restore")
-    {
-        return backup::restore(&arguments[1..]).await;
+    match arguments.first().map(String::as_str) {
+        Some("backup") => return backup::by_hand(&arguments[1..]).await,
+        Some("restore") => return restore::by_hand(&arguments[1..]).await,
+        _ => {}
     }
     let config = Config::load()?;
     let postgres = db::connect(&config.database_url, config.database_ca_file.as_deref()).await?;
@@ -95,13 +102,14 @@ async fn main() -> anyhow::Result<()> {
         .context("can't read the keys and sign-ins")?;
     let instances = Instances::new(&config.nova_server, &config.data_dir).await?;
     instances
-        .start(SYSTEM)
+        .start_new(SYSTEM)
         .await
         .context("the console's own database didn't start")?;
     let http = reqwest::Client::builder()
         .user_agent("nova-console")
         .timeout(Duration::from_secs(15))
         .build()?;
+    let (activity, told) = activity::Activity::new();
     let app = Arc::new(App {
         config,
         postgres,
@@ -111,7 +119,11 @@ async fn main() -> anyhow::Result<()> {
         demo: demo::Demo::default(),
         http,
         jobs: jobs::Jobs::default(),
+        activity,
+        place: storage::find(instances.root()),
+        started_at: time::now(),
     });
+    tokio::spawn(activity::keep(Arc::clone(&app), told));
     // From now on, a database starts with the limits of its owner's plan.
     let plans = Arc::downgrade(&app);
     instances.find_plans_with(move |database| {
@@ -131,15 +143,27 @@ async fn main() -> anyhow::Result<()> {
     if app.config.github.is_none() {
         warn!("nobody can sign in: GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not set");
     }
+    if let Some(admins) = &app.config.admins {
+        info!(github_ids = ?admins.github_ids, "the admin site is at {}", admins.origin());
+    }
     if app.config.claude.is_none() {
         info!("there is no assistant: ANTHROPIC_API_KEY is not set");
     }
-    storage::tell(app.instances.root(), app.config.backups.is_some());
+    let is_kept = storage::tell(
+        app.place,
+        app.instances.root(),
+        app.config.backups.is_some(),
+    );
+    // Before anything can start a database, as starting one without its files makes it an empty one.
+    let lost = restore::find_lost(&app)
+        .await
+        .context("can't compare the databases with their files")?;
     tokio::spawn(start_databases(Arc::clone(&app)));
+    tokio::spawn(restore::bring_back(Arc::clone(&app), lost, is_kept));
     tokio::spawn(cache::keep(Arc::clone(&app)));
     tokio::spawn(backup::keep(Arc::clone(&app)));
     tokio::spawn(alerts::keep(Arc::clone(&app)));
-    tokio::spawn(usage::record(Arc::clone(&instances)));
+    tokio::spawn(usage::record(Arc::clone(&app)));
 
     let listener = tokio::net::TcpListener::bind(app.config.listen)
         .await
@@ -160,6 +184,7 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(stopped)
         .await?;
     info!("stopping all databases");
+    app.activity.finish().await;
     let _ = usage::store(&instances).await;
     let _ = app.cache.store(&app.postgres).await;
     instances.stop_all().await;
@@ -179,7 +204,14 @@ async fn start_databases(app: Arc<App>) {
         // A failure is logged, and the console shows it to the owner.
         Ok(ids) => {
             // One after the other, the last ones would be away for long after every new version of the console.
-            let starts = ids.into_iter().map(|id| app.instances.start(id));
+            // Those that wait for a backup start once it is there.
+            let ids: Vec<Uuid> = ids
+                .into_iter()
+                .filter(|id| !app.instances.is_lost(*id))
+                .collect();
+            app.instances.announce(&ids);
+            // Whichever has no folder now was only just created.
+            let starts = ids.into_iter().map(|id| app.instances.start_new(id));
             together(STARTS_AT_ONCE, starts.collect()).await;
         }
         Err(error) => warn!(
@@ -202,6 +234,8 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/databases/{id}/start", post(databases::start))
         .route("/databases/{id}/stop", post(databases::stop))
+        .route("/databases/{id}/start-empty", post(databases::start_empty))
+        .route("/databases/{id}/loss-seen", post(databases::see_loss))
         .route("/databases/{id}/sample", post(databases::add_sample))
         .route("/databases/{id}/metrics", get(databases::metrics))
         .route(
@@ -237,6 +271,7 @@ fn router(app: Arc<App>) -> Router {
             get(dashboards::answers),
         )
         .route("/databases/{id}/overview", get(overview::show))
+        .route("/databases/{id}/activity", get(activity::show))
         .route("/account/deletion", post(account::ask))
         .route("/channels", get(channels::list).post(channels::create))
         .route("/channels/{channel}", delete(channels::delete))
@@ -264,6 +299,14 @@ fn router(app: Arc<App>) -> Router {
             Arc::clone(&app),
             only_from_the_website,
         ));
+    // Apart from the console, so that neither can be used with the other's session.
+    let admin = Router::new()
+        .route("/session", get(admin::session).delete(admin::sign_out))
+        .route("/overview", get(admin::overview))
+        .route("/databases", get(admin::databases))
+        .route("/people", get(admin::people))
+        .route("/activity", get(admin::activity))
+        .fallback(async || ApiError::not_found());
     let public = Router::new()
         .route("/write", post(gateway::write))
         .route("/query", post(gateway::query))
@@ -276,10 +319,13 @@ fn router(app: Arc<App>) -> Router {
     let website = app.config.web_origin();
     Router::new()
         .nest("/api", console)
+        .nest("/api/admin", admin)
         .nest("/v1", public)
         .nest("/demo", demo)
         .route("/auth/github", get(auth::start))
         .route("/auth/github/callback", get(auth::callback))
+        .route("/auth/admin", get(admin::start))
+        .route("/auth/admin/finish", get(admin::finish))
         .route("/health", get(async || "ok"))
         // Bachs calls this itself, with a signature in place of a cookie.
         .route("/billing/webhook", post(billing::webhook))

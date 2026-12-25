@@ -1,6 +1,9 @@
 //! Running a query against a source.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, btree_map::Entry},
+};
 
 use nova_types::{Point, SeriesKey, is_stale_marker};
 
@@ -14,6 +17,7 @@ use crate::{
     rollup::{RollupRead, read_rollup},
     runs::Segment,
     summarize::{summarize, whole_periods},
+    within::Within,
 };
 
 /// Bytes a result point of an aggregation takes while it is computed and returned.
@@ -119,6 +123,20 @@ impl<'a> Execution<'a> {
         &self.budget.incomplete
     }
 
+    /// Notes points that could be in the answer, but can't be read, for a caller that finds the series itself. Each is
+    /// only noted once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query would need more memory than allowed.
+    pub fn add_incomplete(&mut self, missing: &Incomplete) -> Result<(), QueryError> {
+        if self.budget.incomplete.contains(missing) {
+            return Ok(());
+        }
+        self.budget
+            .add_incomplete(&missing.series, missing.range, missing.points)
+    }
+
     pub(crate) const fn budget(&mut self) -> &mut Budget<'a> {
         &mut self.budget
     }
@@ -130,6 +148,33 @@ impl<'a> Execution<'a> {
     /// Returns the same errors as [`execute`].
     pub fn run<S: Source>(self, query: &Query, source: &S) -> Result<QueryResult, QueryError> {
         run(query, source, self.limits, self.budget)
+    }
+
+    /// Runs a query over some ranges of a source whose answer this one needs first, such as for values that are calculated
+    /// for it. The ranges are in order and don't overlap, and the range of the query goes from the start of the first to
+    /// the end of the last one. Each chunk is read once, however many ranges there are.
+    ///
+    /// Both queries share the limits. Memory for the answer stays counted, but its points aren't returned. Returns the
+    /// answer with what it lacks, which the answer of this query doesn't say.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`execute`].
+    pub fn run_first<S: Source>(
+        &mut self,
+        query: &Query,
+        ranges: &[TimeRange],
+        source: &S,
+    ) -> Result<(Vec<SeriesResult>, Vec<Incomplete>), QueryError> {
+        let returned = self.budget.explain.points_returned;
+        let said = self.budget.incomplete.len();
+        let bytes = ranges_bytes(ranges);
+        self.budget.hold_memory(bytes)?;
+        let within = Within::new(source, ranges);
+        let series = answer(query, &within, self.limits, &mut self.budget)?;
+        self.budget.release_memory(bytes);
+        self.budget.explain.points_returned = returned;
+        Ok((series, self.budget.incomplete.split_off(said)))
     }
 
     /// Runs a query by the name of a rollup. Its selection lists the series of the points and of the values that it
@@ -192,20 +237,33 @@ fn run<S: Source>(
     limits: &Limits,
     mut budget: Budget,
 ) -> Result<QueryResult, QueryError> {
-    let found = find(query, source, limits, &mut budget)?;
-    let series = match query.operation() {
-        Operation::Points | Operation::First(_) | Operation::Last(_) => {
-            select(query, source, &found, &mut budget)?
-        }
-        Operation::Aggregate(aggregation) => {
-            aggregate(query, aggregation, source, &found, &mut budget)?
-        }
-    };
+    let series = answer(query, source, limits, &mut budget)?;
     Ok(QueryResult {
         series,
         explain: budget.explain,
         incomplete: budget.incomplete,
     })
+}
+
+fn answer<S: Source>(
+    query: &Query,
+    source: &S,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<Vec<SeriesResult>, QueryError> {
+    let found = find(query, source, limits, budget)?;
+    match query.operation() {
+        Operation::Points | Operation::First(_) | Operation::Last(_) => {
+            select(query, source, &found, budget)
+        }
+        Operation::Aggregate(aggregation) => aggregate(query, aggregation, source, &found, budget),
+    }
+}
+
+/// Returns what it takes to read only some ranges: a list of them, one of what is between them, and what each chunk
+/// leaves out, while they are put in order.
+pub const fn ranges_bytes(ranges: &[TimeRange]) -> u64 {
+    4 * size_of_val(ranges) as u64
 }
 
 /// Finds the series to read, in ascending order of their keys.
@@ -231,6 +289,9 @@ pub fn find<S: Source>(
             series: pair[0].0.clone(),
             problem: "series is listed more than once",
         });
+    }
+    for lost in source.lost_series(query.selection(), query.range()) {
+        budget.add_incomplete(&lost.series, lost.range, lost.points)?;
     }
     Ok(found)
 }
@@ -396,6 +457,7 @@ pub fn add_series_with<S: Source>(
         needs,
         parts,
         current: None,
+        fresh: rows.is_empty().then(Vec::new),
         rows,
     };
     while let Some(run) = merge.next_run(budget)? {
@@ -431,6 +493,7 @@ pub fn add_series_with<S: Source>(
         }
     }
     buckets.finish(budget)?;
+    buckets.flush(budget)?;
     merge.close(budget);
     Ok(())
 }
@@ -444,6 +507,38 @@ struct Buckets<'a> {
     current: Option<(Bucket, Partial)>,
     /// The results of the group, by the start of their bucket.
     rows: &'a mut BTreeMap<i64, Summary>,
+    /// The results of this series that come after those in `rows`, in ascending order, when the group had none before
+    /// this series. Past [`DIRECT_ROWS`] they go into `rows` at once when the series is done, which saves looking up
+    /// the place of each one in it.
+    fresh: Option<Vec<(i64, Summary)>>,
+}
+
+/// Rows of a group up to which each result of a series is looked up in its map. Beyond, a search costs more than
+/// keeping results aside and building the map once.
+const DIRECT_ROWS: usize = 512;
+
+impl Drop for Buckets<'_> {
+    /// Keeps the results of a series that stopped early.
+    fn drop(&mut self) {
+        if let Some(fresh) = self.fresh.take() {
+            put_after(self.rows, fresh);
+        }
+    }
+}
+
+/// Adds results that all come after those of a map to it, building it again at once.
+///
+/// Collecting the vector into a map reuses its memory, and `append` frees the nodes of both maps as it passes them, so
+/// neither copies the results. Building the map sorts them first, which takes up to [`sort_bytes`] of scratch memory.
+fn put_after(rows: &mut BTreeMap<i64, Summary>, fresh: Vec<(i64, Summary)>) {
+    let mut after: BTreeMap<i64, Summary> = fresh.into_iter().collect();
+    rows.append(&mut after);
+}
+
+/// Bytes the stable sort of the standard library takes at most for scratch space, which is as much as the results
+/// themselves.
+const fn sort_bytes(fresh: &[(i64, Summary)]) -> u64 {
+    size_of_val(fresh) as u64
 }
 
 impl Buckets<'_> {
@@ -514,8 +609,61 @@ impl Buckets<'_> {
                 (None, Some(start)) => start,
                 _ => bucket.start,
             };
-            add_row(self.rows, start, &(self.parts.convert)(summary), budget)?;
+            self.add_row(start, &(self.parts.convert)(summary), budget)?;
         }
+        Ok(())
+    }
+
+    /// Adds a result to the group.
+    fn add_row(
+        &mut self,
+        timestamp: i64,
+        summary: &Summary,
+        budget: &mut Budget,
+    ) -> Result<(), QueryError> {
+        let Some(fresh) = &mut self.fresh else {
+            return add_row(self.rows, timestamp, summary, budget);
+        };
+        if fresh.is_empty() && self.rows.len() < DIRECT_ROWS {
+            return add_row(self.rows, timestamp, summary, budget);
+        }
+        let after = match fresh.last_mut() {
+            None => self
+                .rows
+                .last_key_value()
+                .is_none_or(|(&last, _)| timestamp > last),
+            Some((last, row)) => match timestamp.cmp(last) {
+                Ordering::Greater => true,
+                Ordering::Equal => return row.merge(summary),
+                Ordering::Less => false,
+            },
+        };
+        if !after {
+            self.flush(budget)?;
+            return add_row(self.rows, timestamp, summary, budget);
+        }
+        budget.return_point()?;
+        budget.hold_memory(ROW_BYTES)?;
+        if fresh.len() == fresh.capacity() {
+            let more = fresh.capacity().max(64);
+            budget.hold_memory((more * size_of::<(i64, Summary)>()) as u64)?;
+            fresh.reserve_exact(more);
+        }
+        fresh.push((timestamp, *summary));
+        Ok(())
+    }
+
+    /// Puts the results held aside into the group, all at once.
+    fn flush(&mut self, budget: &mut Budget) -> Result<(), QueryError> {
+        let Some(fresh) = &self.fresh else {
+            return Ok(());
+        };
+        let scratch = sort_bytes(fresh);
+        budget.hold_memory(scratch)?;
+        let fresh = self.fresh.take().unwrap_or_default();
+        let held = (fresh.capacity() * size_of::<(i64, Summary)>()) as u64;
+        put_after(self.rows, fresh);
+        budget.release_memory(scratch + held);
         Ok(())
     }
 }

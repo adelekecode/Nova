@@ -16,25 +16,51 @@ use uuid::Uuid;
 
 use crate::{
     App,
+    activity::Event,
     auth::User,
     cache,
     command::{self, Access, Answer, Question},
+    damage,
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE, State as Running},
-    secret, time,
+    restore, secret, time,
     together::together,
 };
+
+const DID_NOT_START: &str =
+    "The database didn't start. Nothing of it was deleted, and the server keeps trying by itself.";
 
 #[derive(Serialize)]
 pub struct Database {
     id: Uuid,
     name: String,
     created_at: i64,
-    /// `running`, `starting`, `stopped`, or `failed`.
+    /// `running`, `starting`, `stopped`, `failed`, or `restoring`.
     state: &'static str,
     problem: Option<String>,
+    /// The time of the first failure, for one that `failed`.
+    failed_since: Option<i64>,
+    loss: Option<Loss>,
+    /// For one that runs, although points can be missing.
+    damage: Option<Damage>,
+    /// The time of a backup from before it failed or was damaged, which is kept until it is whole again.
+    kept_backup: Option<i64>,
     has_sample: bool,
     stats: Option<Stats>,
+}
+
+/// What happened to the data of a database that came back without it.
+#[derive(Serialize)]
+struct Loss {
+    at: i64,
+    /// The time of the backup that is in its place. `None` if it started empty.
+    restored_from: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Damage {
+    /// When the console noticed it. It can have happened earlier.
+    since: i64,
 }
 
 #[derive(Serialize)]
@@ -47,45 +73,89 @@ struct Stats {
 }
 
 const COLUMNS: &str =
-    "id, name, (extract(epoch FROM created_at) * 1000)::bigint AS created_at, is_running";
+    "id, name, (extract(epoch FROM created_at) * 1000)::bigint AS created_at, is_running,
+     (extract(epoch FROM lost_at) * 1000)::bigint AS lost_at,
+     (extract(epoch FROM restored_from) * 1000)::bigint AS restored_from, is_loss_seen,
+     (extract(epoch FROM damaged_since) * 1000)::bigint AS damaged_since,
+     (extract(epoch FROM good_backup_at) * 1000)::bigint AS good_backup_at,
+     kept_problem IS NULL AS is_kept";
 
 async fn describe(app: &App, row: &Row) -> Database {
-    let id = row.get("id");
-    let (state, problem) = match app.instances.state(id) {
+    let id: Uuid = row.get("id");
+    let state = app.instances.state(id);
+    let failed_since = match state {
+        Running::Failed { since, .. } => Some(since),
+        _ => None,
+    };
+    let (state, problem) = match state {
         Running::Running => ("running", None),
         Running::Starting => ("starting", None),
-        Running::Failed(problem) => ("failed", Some(problem)),
+        Running::Failed { why, .. } => ("failed", Some(why.for_people().to_owned())),
+        Running::Restoring(problem) => ("restoring", problem),
         Running::Stopped if row.get("is_running") => ("starting", None),
         Running::Stopped => ("stopped", None),
     };
-    let stats = match app.instances.get(id) {
-        Some(instance) => stats(&instance).await,
+    let instance = app.instances.get(id);
+    let status = match &instance {
+        Some(instance) => instance.client.info().await.ok(),
         None => None,
     };
+    let stats = match (&instance, &status) {
+        (Some(instance), Some(status)) => Some(stats(instance, status).await),
+        _ => None,
+    };
+    // What it says itself is newer than what was noted.
+    let damage = if status.is_some_and(|status| damage::is_in(&status) == Some(true)) {
+        let noted = row.get::<_, Option<i64>>("damaged_since");
+        if noted.is_none()
+            && let Err(error) = damage::note(app, &[id], &[]).await
+        {
+            // It is noted again soon. Until then, it seems to have been noticed only now.
+            tracing::warn!(database = %id, error = format!("{error:#}"), "it wasn't noted since when a database is damaged");
+        }
+        Some(Damage {
+            since: noted.unwrap_or_else(time::now),
+        })
+    } else {
+        None
+    };
+    let wrong_since = damage.as_ref().map(|damage| damage.since).or(failed_since);
+    // Nobody is told that it is kept while that isn't sure.
+    let kept_backup = damage::kept_backup(row.get("good_backup_at"), wrong_since)
+        .filter(|_| app.config.backups.is_some() && row.get("is_kept"));
     Database {
         id,
         name: row.get("name"),
         created_at: row.get("created_at"),
         state,
         problem,
+        failed_since,
+        loss: row
+            .get::<_, Option<i64>>("lost_at")
+            .filter(|_| !row.get::<_, bool>("is_loss_seen"))
+            .map(|at| Loss {
+                at,
+                restored_from: row.get("restored_from"),
+            }),
+        damage,
+        kept_backup,
         has_sample: app.samples.is_running(id),
         stats,
     }
 }
 
-async fn stats(instance: &Instance) -> Option<Stats> {
-    let info = instance.client.info().await.ok()?;
+async fn stats(instance: &Instance, status: &[(String, String)]) -> Stats {
     let number = |name: &str| {
-        let fact = info.iter().find(|(found, _)| found == name);
+        let fact = status.iter().find(|(found, _)| found == name);
         fact.and_then(|(_, value)| value.parse().ok()).unwrap_or(0)
     };
-    Some(Stats {
+    Stats {
         points: number("points"),
         series: number("series"),
         metrics: number("metrics"),
         memory_bytes: number("memory_bytes"),
         disk_bytes: instance.disk_bytes().await,
-    })
+    }
 }
 
 /// Finds a database of this person. Those of others look as if they didn't exist.
@@ -108,7 +178,7 @@ pub async fn find_running(app: &App, user: &User, id: Uuid) -> ApiResult<Arc<Ins
     check_owner(app, user, id).await?;
     app.instances
         .get(id)
-        .ok_or_else(|| ApiError::unavailable("The database isn't running."))
+        .ok_or_else(|| ApiError::unavailable(app.instances.absence(id)))
 }
 
 pub async fn list(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Vec<Database>>> {
@@ -177,7 +247,8 @@ pub async fn create(
         can_write: true,
     };
     app.cache.add_key(secret::hash(&key), first);
-    let instance = app.instances.start(id).await?;
+    app.activity.tell(id, Some(&user), Event::Created);
+    let instance = app.instances.start_new(id).await?;
     if new.with_sample {
         app.samples.start(id, instance);
     }
@@ -211,12 +282,16 @@ pub async fn rename(
     check_owner(&app, &user, id).await?;
     let name = check_name(&new.name)?;
     let client = app.postgres.get().await?;
-    client
+    let changed = client
         .execute(
-            "UPDATE databases SET name = $2 WHERE id = $1",
+            "UPDATE databases SET name = $2 WHERE id = $1 AND name <> $2",
             &[&id, &name],
         )
         .await?;
+    if changed > 0 {
+        let event = Event::Renamed(name.to_owned());
+        app.activity.tell(id, Some(&user), event);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -226,10 +301,54 @@ pub async fn start(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     set_running(&app, &user, id, true).await?;
+    if app.instances.is_lost(id) {
+        return Err(ApiError::unavailable(
+            "The database is being restored from its backup, and starts by itself afterwards.",
+        ));
+    }
+    let was_running = app.instances.get(id).is_some();
     app.instances
         .start(id)
         .await
-        .map_err(|_| ApiError::unavailable("The database didn't start."))?;
+        .map_err(|_| ApiError::unavailable(DID_NOT_START))?;
+    if !was_running {
+        app.activity.tell(id, Some(&user), Event::Started);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends the wait for a backup that can't be had at the moment. The backup stays where it is.
+pub async fn start_empty(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    check_owner(&app, &user, id).await?;
+    if !matches!(app.instances.state(id), Running::Restoring(Some(_))) {
+        let message = "The database isn't waiting for a backup that can't be had.";
+        return Err(ApiError::new(StatusCode::CONFLICT, "NOT_WAITING", message));
+    }
+    if restore::settle_empty(&app, id).await? {
+        app.activity.tell(id, Some(&user), Event::StartedEmpty);
+    }
+    set_running(&app, &user, id, true).await?;
+    app.instances
+        .start(id)
+        .await
+        .map_err(|_| ApiError::unavailable(DID_NOT_START))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Closes the note about lost data.
+pub async fn see_loss(
+    State(app): State<Arc<App>>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    check_owner(&app, &user, id).await?;
+    let client = app.postgres.get().await?;
+    let query = "UPDATE databases SET is_loss_seen = true WHERE id = $1";
+    client.execute(query, &[&id]).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -240,7 +359,11 @@ pub async fn stop(
 ) -> ApiResult<StatusCode> {
     set_running(&app, &user, id, false).await?;
     app.samples.stop(id);
+    let was_stopped = app.instances.state(id) == Running::Stopped;
     app.instances.stop(id).await;
+    if !was_stopped {
+        app.activity.tell(id, Some(&user), Event::Stopped);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -281,6 +404,7 @@ pub async fn add_sample(
 ) -> ApiResult<StatusCode> {
     let instance = find_running(&app, &user, id).await?;
     app.samples.start(id, instance);
+    app.activity.tell(id, Some(&user), Event::SampleAdded);
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -432,6 +556,9 @@ pub async fn import(
     let instance = find_running(&app, &user, id).await?;
     instance.writes.check()?;
     let written = command::write(&instance, body.read(instance.limits)?).await?;
+    if written > 0 {
+        app.activity.tell(id, Some(&user), Event::Imported(written));
+    }
     Ok(Json(json!({ "written": written })))
 }
 
@@ -531,6 +658,8 @@ pub async fn create_key(
         can_write: new.can_write,
     };
     app.cache.add_key(secret::hash(&key), added);
+    let event = Event::KeyCreated(name.to_owned());
+    app.activity.tell(id, Some(&user), event);
     Ok((StatusCode::CREATED, Json(json!({ "key": key }))))
 }
 
@@ -541,11 +670,13 @@ pub async fn delete_key(
 ) -> ApiResult<StatusCode> {
     check_owner(&app, &user, id).await?;
     let client = app.postgres.get().await?;
-    let query = "DELETE FROM api_keys WHERE id = $1 AND database_id = $2";
-    match client.execute(query, &[&key, &id]).await? {
-        0 => Err(ApiError::not_found()),
-        _ => {
+    let query = "DELETE FROM api_keys WHERE id = $1 AND database_id = $2 RETURNING name";
+    match client.query_opt(query, &[&key, &id]).await? {
+        None => Err(ApiError::not_found()),
+        Some(row) => {
             app.cache.remove_key(key);
+            let event = Event::KeyDeleted(row.get(0));
+            app.activity.tell(id, Some(&user), event);
             Ok(StatusCode::NO_CONTENT)
         }
     }

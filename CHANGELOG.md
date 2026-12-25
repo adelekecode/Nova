@@ -8,10 +8,37 @@ Nova has not had a release yet.
 
 ### Added
 
+- **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
+  stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
+  closed to make room for another, and how often an answer found no room or was given up, for all clients and for
+  each user with a limit. The memory for requests over HTTP has the same, and `nova_http_body_bytes` now tells bodies
+  and points apart by `part`. The alert for too many connections follows the limit by itself now.
+- **Requests that have only partly arrived share a limit for their memory**, a forty-eighth of the memory and at most
+  42 MiB. Beyond it, connections with a request of more than 8 KiB wait for their turn, and `nova_request_buffer_bytes`
+  shows how much is in use.
+- **Two deletions run at once, and two changes of rules for retention and rollups.** Others wait for their turn, so many
+  of them no longer hold up queries, and deletions that wait for the disk don't hold up a shorter retention.
+- **Metrics show the limits next to what they limit**, as they are now: how many queries may run and what each may use,
+  which are less while memory is short, how much of the log is kept for replicas, also if Nova chose it, how many series
+  there may be, and how far behind a synchronization, a replica, and one that takes over may be. The alert for a replica
+  that is behind follows `max_failover_lag_ms` by itself now.
+  [What each one tells](docs/OPERATIONS.md#clients-held-up-by-a-limit)
+- **`INFO` tells whether something is missing.** `segments_unusable`, `gaps`, `points_missing`, and `damaged_logs` have
+  the same names as on `/status`, and are 0 while the database is whole. A program that is connected anyway no longer
+  needs the HTTP address for that. [What they mean](docs/COMMANDS.md#what-is-missing-in-info)
+- **`EXPLAIN DELETE` says what a deletion does to rollups.** `periods_removed` counts the periods that it covers
+  whole, whose values go, and `periods_recalculated` those that it covers in part, which are calculated again, also for
+  rules into another series. They are counted from the times alone, without reading points.
+  [Commands](docs/COMMANDS.md#seeing-what-a-command-would-remove)
 - **`nova-server restore --allow-damage` restores what is left of a backup that was damaged since it was made.** It
   copies damaged segments as they are for `repair`, leaves out those that can't be opened with notes that queries
   report, and with `--without RULES` or `--without DESCRIPTIONS` restores without a damaged file of limits, keeping
   every point. A damaged `DELETIONS` is still refused, so that deleted points never come back.
+- **Limits for each user.** In `users_file`, `max_connections` limits how many connections a user may have at once, and
+  `max_waiting_bytes` how much memory answers may take that its clients haven't read. Both are off unless they are set.
+  A login past `max_connections` is refused with `USER_CONNECTION_LIMIT`, counted, and on record, and the connections
+  that are there go on. `/status` and `/metrics` show both for each user that has one.
+  [Users](docs/OPERATIONS.md#users)
 - **Upgrades have rules, a guide, and a command.** [RFC 0023](docs/rfcs/0023-upgrades.md) is accepted: every version
   opens the files of every release before it, and before 1.0, going back after an upgrade means restoring the backup
   from before it. A data directory can have a file `NEEDS` with the lowest version that reads it. A version that is
@@ -93,9 +120,23 @@ Nova has not had a release yet.
   next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
   damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
   says when a segment's copy was read, and `--apply` writes the segment again with an intact index.
+- **PromQL says where the values of a rollup are.** A query with the name of a rollup, such as `cpu:1m`, finds nothing,
+  because only `QUERY` reads rollups so. The answer now has a warning with the names that exist, such as `cpu:1m:max`.
 - **The server starts even if a segment is missing or can't be read.** Reads that may need its points go on without
   them, and everything else works. Nova tries the file again after 10 seconds, after a minute, and then every hour.
   `/metrics` has `nova_unusable_segments`.
+- **If a segment and the copy of its index are both lost, only answers about its time say that they lack points,** and
+  no longer all answers. Nova keeps the first and last timestamp of each segment in a small new file, `TIMES`. Notes in
+  backups have these times too, so they end once the points would have expired.
+- **What an interrupted backup left is removed again** if it already had notes about missing points or a note of the
+  version that it needs. Such a directory stayed until someone removed it.
+- **`nova-server repair --accept-loss <segment>` gives up points that are lost for good,** so that answers no longer
+  say that they may be missing. `repair` lists what is lost, with the numbers. It refuses a segment whose points may be
+  intact, says first if a new copy from the primary has them, and keeps what is left of the files.
+- **Merging, expiry, and deletions go on while a segment can't be read.** Until now, older segments weren't merged, no
+  points left the disk, and deletions waited, so the disk could fill up. Only expired points that may be newer values of
+  points in the lost segment stay, and the deletions that concern it. Once all of its points would have expired, Nova
+  stops looking for it, also if only their times are known.
 - **A damaged block no longer fails reads.** Nova reads it again at once, without the system's cached copy, and if it
   is still damaged, reads go on without its points. A block that stays damaged gets a note in the new file `GAPS`,
   which is checked again at each start and once a day. `/metrics` has `nova_gaps`, `nova_points_missing`, and
@@ -237,7 +278,10 @@ Nova has not had a release yet.
   write and a copy of each original log.
 - `nova-server repair` also checks segments. It names the series and times in damaged blocks, and earlier values that
   can become visible again. With `--apply` it writes new segments without those blocks and keeps the originals. Points
-  that are intact are kept, even if their description in the file is wrong.
+  that are intact are kept, even if their description in the file is wrong. Answers and `points_missing` go on saying
+  what it left out, after restarts, merges and restores, until those points would have expired, were deleted, or
+  the loss is accepted.
+  [Repairing damaged segments](docs/OPERATIONS.md#repairing-damaged-segments)
 - `nova-server segments` lists a stopped server's segments with their sizes, series, points, and times.
 - Writing a timestamp again replaces its value, and points can be written in any order.
 - Stable error codes: errors are sent as `ERR <CODE> <message>`.
@@ -266,6 +310,17 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **A write that would create a series while the machine is short of memory gets `MEMORY_SHORT`**, and over HTTP the
+  status 503 instead of 422, because the same write works once there is memory again. Before, it got
+  `SERIES_MEMORY_LIMIT`, which now only says that the series there are fill `max_memory_bytes`. Points of existing series
+  are stored as before, also those in the same request over HTTP or from Prometheus.
+  [When memory gets short](docs/OPERATIONS.md#when-memory-gets-short)
+- **`incomplete_answers = "refuse"` applies to `RANGE` too. Check this before you upgrade if you use the setting.** If
+  a point that `RANGE` needs can't be read, it now answers with the error `INCOMPLETE`, as `QUERY`, HTTP, PromQL and
+  the `TS` commands do. Before, it left the point out without a word. A series that Nova doesn't know, but that may
+  have been in a segment that can't be read, is refused as well, and so is `TS.GET` if a newer point than the one it
+  found may be missing. Such answers count in `nova_incomplete_answers_total` with either setting. With `answer`, the
+  default, `RANGE` answers as before.
 - **Requests over HTTP take less memory while memory is short on the machine**: half at level 1, and a quarter from level 2
   on, as answers do. More of them wait for room then, and get the status 503 with `MEMORY_LIMIT` after
   `query_timeout_ms`, so Prometheus sends them again. [Memory for requests](docs/HTTP.md#memory-for-requests)
@@ -293,6 +348,15 @@ Nova has not had a release yet.
   place of `ERR TOO_MANY_CONNECTIONS ...`, which libraries for Redis couldn't read. nova-cli and the Rust client still
   show the code, and the Node.js package says that all connections are taken. Update them together with the server: an
   older nova-cli takes the new line for a normal answer. [Codes](docs/COMMANDS.md#formats-and-limits)
+- **Aggregations with many buckets per series take a third to half less time.** Past 512 results in a group, the
+  results of a series are kept in order and put into the group at once, instead of each being looked up there. On a
+  Mac, an average by minute over a million points of one series took 15 ms instead of 23 ms, and 11 ms instead of 20 ms
+  where the values don't change. Answers are the same.
+- **Reading a block from disk takes 10 to 30% less time.** Queries read its bytes and decode its columns into the
+  memory of the blocks they read before, and check that its timestamps ascend eight at a time, which the processor does
+  with wide instructions. On a Mac, an hourly maximum over a million points whose values change took 2.7 ms instead of
+  3.0 ms, and reading them all 8.7 ms instead of 9.3 ms. Answers are the same.
+  [ADR 0003](docs/adr/0003-reading-blocks.md)
 - **Aggregations over values that rarely change take a fraction of the time.** A block whose values are stored as
   runs of one value at a regular interval is added up run by run, without unpacking its points, wherever no other
   block overlaps it. On a Mac, an hourly maximum over a million points of one constant series took 0.24 ms instead of
@@ -379,6 +443,46 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
+  queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
+  is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
+  is there.
+- **Queries of all other clients count as memory while they wait for others.** What the client asked for, and the text of
+  it, share a third of `max_waiting_bytes`, less while memory is short. One that doesn't fit is refused at once with
+  `MEMORY_LIMIT` and can come again later. One alone always fits, and one that doesn't have to wait isn't counted.
+  `nova_waiting_query_bytes`, its limit, and `nova_waiting_queries_refused_total` show it.
+  [Memory](docs/OPERATIONS.md#queries-at-once)
+- **Notes about lost points end.** A database that was restored from a backup without some segments kept its notes about
+  them for good, even after their points would have expired. Now a note ends then, or once `DELETE` covers all of its
+  time, and the log says so. [When notes end](docs/rfcs/0020-backup-and-restore.md#when-notes-end)
+- **A series stays known while a note says that it lacks points.** If its other points expired, Nova forgot it, and
+  queries by metric or label no longer said that anything was missing.
+- **A replica no longer confirms changes that a failed synchronization can have cost it.** Some systems drop what they
+  failed to write to disk, and report success the next time. A replica confirmed such changes all the same, so a
+  primary could hand over to it, and a loss of power before their points were in a segment took them from the new
+  primary. A replica now starts a new log after such a failure, and confirms the changes only once their points are in
+  a segment.
+- **Rollups and rules count old points at once.** If another series had newer points, the periods of points that came
+  after them were missing from the destination of `TS.CREATERULE` and from queries by the name of a rollup, until the
+  next round. Afterwards, `TS.RANGE` could also show the period that hadn't ended without `LATEST`. Now the periods that
+  got points since the last round are calculated from the points, also when a point comes late, and only the points of
+  the source decide which period has ended, as in Redis. A replica still has old points in a rollup only once the
+  primary has sent the values.
+- **A rollup no longer lacks a period after a break.** If nothing was written for longer than points are kept, the last
+  period from before could be missing from queries by the name of a rollup and from the destination of
+  `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the
+  time, and is now shown before its points are removed.
+- **Answers say so if nobody knows which series are missing.** If a segment and the copy of its index couldn't be read,
+  the series that only it had were gone without a word: `QUERY` found nothing and said nothing. The answer now ends with
+  `INCOMPLETE` and the metric without labels, which stands for all series that may be missing. PromQL has a warning, also
+  for searches without a metric. A database that was restored from a backup with such gaps lists the series that the
+  backup names. `/status` shows a [problem](docs/guides/problems/segments-missing.md) while a segment can't be read.
+- **`/metrics` names the takeovers `nova_failovers_total`** and the messages between voters that were dropped
+  `nova_failover_messages_dropped_total`, as the documentation says. Both names ended in `_total` twice, so an alert
+  for a takeover never fired. Change a dashboard or an alert that uses the name with `_total_total`.
+  [Alerts for a pair](docs/guides/pairs.md#on-three-machines)
+- **Only a primary shows `nova_replicas`.** A witness and a server that was replaced showed 0, which looked like a
+  primary that has no copy of its writes.
 - **A planned promotion no longer waits for the old primary's lease when its disk is slow.** While a server wrote its
   `REPLICATION` file, its voter waited for it too: it sent no rounds and read no messages, and after more than two
   seconds it took the pause for a clock that jumped and voted for nobody for a lease. The voter now reads what it needs
@@ -424,6 +528,10 @@ Nova has not had a release yet.
   the name of its directory was not made durable. If the server was killed while it moved points to disk, and the
   power was lost soon after the next start, the files that replace its logs could be missing. Labels from before
   the server was killed could be lost in the same way.
+- **Losing power after a write had failed on a full or failing disk could lose later writes, also with `group` and
+  `always`.** The failed write could cost the log a note of how far it was synchronized. The next start then cut the log
+  at that place, with everything after it. Nova now starts a new log after such a failure, and refuses writes until it
+  has one.
 - Writes could be refused with `MEMORY_LIMIT` although merging segments would have made room for them. This could
   happen with nearly full memory, if points moved to disk at that very moment. Such a write now waits for the merge.
 - After a full disk, writes could be refused with `MEMORY_LIMIT` for up to a minute longer than necessary. This could

@@ -4,6 +4,7 @@
 //! of both, and leaves processor time for writes. Others wait their turn.
 
 use std::{
+    borrow::Cow,
     fmt::{self, Write},
     mem,
     num::NonZeroUsize,
@@ -15,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_engine::{EngineError, MemoryUse, MergePreview, Names, Preview};
+use nova_engine::{EngineError, MemoryUse, MergePreview, Names, Preview, RangePoints};
 use nova_protocol::{
     DeleteCommand, DeleteTarget, ListCommand, NameList, PreviewCommand, QueryCommand, TopCommand,
     resp::Reply, write_list, write_result, write_top,
@@ -29,9 +30,10 @@ use tokio::{
 };
 
 use crate::{
-    Monitor, SharedEngine,
+    MAX_WAITING_BYTES, Monitor, SharedEngine,
     commands::{Refusal, unknown_rule},
     connection::{Held, Unsent},
+    waiting::{Asked, WaitingReads},
 };
 
 /// The most bytes that a point takes in the answer to a query or to `RANGE`, as text. A timestamp has up to 20
@@ -106,8 +108,12 @@ pub struct Queries {
     incomplete: IncompleteAnswers,
     /// Answers that wait for clients, of which those of queries are a part.
     unsent: Arc<Unsent>,
+    /// Those of the user who asks, if it logged in.
+    user: Option<Arc<Unsent>>,
     /// How long a finished query waits for room for its answer.
     wait: Duration,
+    /// How much memory those that wait for their turn may take together while memory isn't short.
+    max_waiting: usize,
     /// How many can run at once while memory isn't short.
     concurrency: usize,
     /// Turns that are taken away while memory is short.
@@ -185,16 +191,21 @@ impl Queries {
         limits: Limits,
         monitor: Arc<Monitor>,
     ) -> Self {
-        let permits = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
+        let concurrency = max_concurrent.clamp(1, Semaphore::MAX_PERMITS);
+        let permits = Arc::new(Semaphore::new(concurrency));
+        #[cfg(test)]
+        let _ = monitor.turns.set(Arc::clone(&permits));
         Self {
             engine,
-            permits: Arc::new(Semaphore::new(permits)),
+            permits,
             limits,
             monitor,
             incomplete: IncompleteAnswers::default(),
             unsent: Arc::default(),
+            max_waiting: WaitingReads::share(MAX_WAITING_BYTES),
+            user: None,
             wait: Duration::from_secs(60),
-            concurrency: permits,
+            concurrency,
             withheld: Arc::default(),
             running: Arc::default(),
             next_id: Arc::default(),
@@ -250,9 +261,21 @@ impl Queries {
     #[must_use]
     pub fn with_answers(self, unsent: Arc<Unsent>, wait: Duration) -> Self {
         Self {
+            max_waiting: WaitingReads::share(unsent.most()),
             unsent,
             wait,
             ..self
+        }
+    }
+
+    /// Returns the same queue, whose answers also count for a user, if there is one.
+    pub fn for_user(&self, user: Option<&Arc<Unsent>>) -> Cow<'_, Self> {
+        match user {
+            None => Cow::Borrowed(self),
+            Some(user) => Cow::Owned(Self {
+                user: Some(Arc::clone(user)),
+                ..self.clone()
+            }),
         }
     }
 
@@ -271,6 +294,8 @@ impl Queries {
     }
 
     /// Returns the response to a query. Dropping the future stops the query.
+    ///
+    /// While it waits for its turn, this and the methods below count what the client asked for.
     pub async fn answer(
         &self,
         command: QueryCommand,
@@ -295,12 +320,24 @@ impl Queries {
         point_bytes: u64,
         write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
     ) -> Result<Answered<T>, Refusal> {
-        let query = validate(command).map_err(|error| Refusal::new(error.code(), error))?;
-        self.run(move |reader| {
-            let started = Instant::now();
-            let result = reader.query(&query)?;
-            reader.check_answer(&result, point_bytes)?;
-            Ok(write(&result, started))
+        let query = validate(command)?;
+        self.run(query, move |reader, query| {
+            reader.answer(&query, point_bytes, write)
+        })
+        .await
+    }
+
+    /// Does the same as [`Queries::answer_with`] for a query that is only read once it is its turn, since it can take
+    /// many times as much memory as its text. What `read` holds is free again after that.
+    #[cfg(feature = "http")]
+    pub async fn answer_later<T: Measured + Send + 'static>(
+        &self,
+        read: impl FnOnce() -> Result<Query, Refusal> + Send + 'static,
+        point_bytes: u64,
+        write: impl FnOnce(&QueryResult, Instant) -> T + Send + 'static,
+    ) -> Result<Answered<T>, Refusal> {
+        self.run((), move |reader, ()| {
+            reader.answer(&read()?, point_bytes, write)
         })
         .await
     }
@@ -317,13 +354,15 @@ impl Queries {
             let error = EngineError::InvalidRange;
             return Err(Refusal::new(error.code(), error));
         }
-        self.run(move |runner| runner.range(&series, start, end))
-            .await
+        self.run(series, move |runner, series| {
+            runner.range(&series, start, end)
+        })
+        .await
     }
 
     /// Returns the response to a request for a list. Dropping the future stops the work.
     pub async fn list(&self, command: ListCommand) -> Result<Answered<String>, Refusal> {
-        self.run(move |runner| {
+        self.run(command, move |runner, command| {
             let ListCommand {
                 listed,
                 after,
@@ -343,11 +382,8 @@ impl Queries {
     }
 
     /// Returns the response to a request for the largest names. Dropping the future stops the work.
-    pub async fn top(
-        &self,
-        TopCommand { kind, limit }: TopCommand,
-    ) -> Result<Answered<String>, Refusal> {
-        self.run(move |runner| {
+    pub async fn top(&self, command: TopCommand) -> Result<Answered<String>, Refusal> {
+        self.run(command, move |runner, TopCommand { kind, limit }| {
             let limit = runner.names(limit, DEFAULT_TOP_LIMIT);
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
             let found = runner.engine.largest(&kind, limit, limits, cancellation);
@@ -359,12 +395,12 @@ impl Queries {
 
     /// Counts what a command would remove, without carrying it out. Dropping the future stops the work.
     pub async fn preview(&self, command: PreviewCommand) -> Result<Answered<String>, Refusal> {
-        self.run(move |runner| runner.preview(command)).await
+        self.run(command, QueryRunner::preview).await
     }
 
     /// Returns how much memory the database or some series use. Dropping the future stops the work.
     pub async fn memory(&self, selector: Option<Selector>) -> Result<Answered<String>, Refusal> {
-        self.run(move |runner| {
+        self.run(selector, move |runner, selector| {
             let (limits, cancellation) = (&runner.limits, &runner.cancellation);
             let used = runner
                 .engine
@@ -391,12 +427,14 @@ impl Queries {
     ///
     /// The turn ends once there is room for the answer among those that wait for clients, so answers that aren't
     /// counted there are bounded by the number of queries that run at once.
-    pub async fn run<T: Measured + Send + 'static>(
+    pub async fn run<A: Asked + Send + 'static, T: Measured + Send + 'static>(
         &self,
-        work: impl FnOnce(&QueryRunner) -> Result<T, Refusal> + Send + 'static,
+        asked: A,
+        work: impl FnOnce(&QueryRunner, A) -> Result<T, Refusal> + Send + 'static,
     ) -> Result<Answered<T>, Refusal> {
-        let permit = self.wait_for_turn().await?;
+        let permit = self.wait_for_turn(&asked).await?;
         let turn = self.start();
+        let work = move |runner: &QueryRunner| work(runner, asked);
         let (answer, permit) = apart(turn.runner.clone(), permit, work).await;
         self.finish(answer, &turn.stopped, permit).await
     }
@@ -404,12 +442,14 @@ impl Queries {
     /// Runs a short read on this thread when it is its turn, without the cost of handing it to another one. It has
     /// the same turns and limits as [`Queries::run`], except that it may scan at most [`POINTS_HERE`] points here. One
     /// that needs more starts again on a thread of its own, so that it doesn't hold up others that this thread serves.
-    pub async fn run_here<T: Measured + Send + 'static>(
+    pub async fn run_here<A: Asked + Send + 'static, T: Measured + Send + 'static>(
         &self,
-        work: impl Fn(&QueryRunner) -> Result<T, Refusal> + Send + 'static,
+        asked: A,
+        work: impl Fn(&QueryRunner, &A) -> Result<T, Refusal> + Send + 'static,
     ) -> Result<Answered<T>, Refusal> {
-        let permit = self.wait_for_turn().await?;
+        let permit = self.wait_for_turn(&asked).await?;
         let turn = self.start();
+        let work = move |runner: &QueryRunner| work(runner, &asked);
         let mut here = turn.runner.clone();
         here.limits.max_points_scanned = here.limits.max_points_scanned.min(POINTS_HERE);
         let answer = {
@@ -425,12 +465,16 @@ impl Queries {
     }
 
     /// Waits for a turn to run a query. The turns are never closed, so a permit is always given.
-    async fn wait_for_turn(&self) -> Result<Permit, Refusal> {
+    /// Whoever has to wait is counted until then, or refused if there is no room.
+    async fn wait_for_turn(&self, asked: &impl Asked) -> Result<Permit, Refusal> {
         // A free turn is taken without a clock or a timer. When others wait, none is free.
         if let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() {
             self.monitor.metrics.query_wait.record(Duration::ZERO);
             return Ok(Some(permit));
         }
+        let monitor = &self.monitor;
+        let limit = monitor.pressure.shared_bytes(self.max_waiting);
+        let _waits = monitor.waiting_reads.enter(asked.heap_bytes(), limit)?;
         let arrived = Instant::now();
         let waiting = Arc::clone(&self.permits).acquire_owned();
         let permit = timeout(self.limits.timeout, waiting).await;
@@ -488,7 +532,8 @@ impl Queries {
             return Err(Refusal::new("MEMORY_LIMIT", STOPPED));
         }
         let answer = answer?;
-        let room = self.unsent.hold(answer.answer_bytes(), self.wait).await;
+        let (user, bytes) = (self.user.as_ref(), answer.answer_bytes());
+        let room = self.unsent.hold_for(user, bytes, self.wait).await;
         drop(permit);
         let Some(room) = room else {
             return Err(Refusal::new("MEMORY_LIMIT", NO_ROOM));
@@ -542,6 +587,19 @@ pub struct QueryRunner {
 }
 
 impl QueryRunner {
+    /// Runs a query, and returns what becomes of its result. See [`Queries::answer_with`].
+    fn answer<T>(
+        &self,
+        query: &Query,
+        point_bytes: u64,
+        write: impl FnOnce(&QueryResult, Instant) -> T,
+    ) -> Result<T, Refusal> {
+        let started = Instant::now();
+        let result = self.query(query)?;
+        self.check_answer(&result, point_bytes)?;
+        Ok(write(&result, started))
+    }
+
     /// Reads the points of one series from `start` to `end` and returns the response to `RANGE`.
     fn range(&self, series: &SeriesKey, start: i64, end: i64) -> Result<String, Refusal> {
         let refuse = |error: QueryError| Refusal::new(error.code(), error);
@@ -550,7 +608,9 @@ impl QueryRunner {
         let read = read.map_err(|error| Refusal::new(error.code(), error))?;
         let points = read.finish_at_most(usize::try_from(max_points).unwrap_or(usize::MAX));
         let points = points.map_err(|error| Refusal::new(error.code(), error))?;
-        let points = points.ok_or_else(|| refuse(QueryError::ResultLimit(max_points)))?;
+        let RangePoints { points, incomplete } =
+            points.ok_or_else(|| refuse(QueryError::ResultLimit(max_points)))?;
+        self.check_incomplete(&incomplete)?;
         // Values are written in full, so a point can take hundreds of bytes. They are counted as they are written.
         let max_bytes = self.limits.max_memory_bytes;
         let result_bytes = (points.len() as u64).saturating_mul(RESULT_POINT_BYTES);
@@ -586,6 +646,8 @@ impl QueryRunner {
             bytes,
             returning_points,
             rollups,
+            periods_removed,
+            periods_recalculated,
             blocks_lost,
         } = match command {
             PreviewCommand::Delete(DeleteCommand { target, start, end }) => match target {
@@ -618,7 +680,8 @@ impl QueryRunner {
         }?;
         Ok(format!(
             "EXPLAIN series={series} points={points} segments={segments} bytes={bytes} \
-             returning_points={returning_points} rollups={rollups} blocks_lost={blocks_lost}"
+             returning_points={returning_points} rollups={rollups} blocks_lost={blocks_lost} \
+             periods_removed={periods_removed} periods_recalculated={periods_recalculated}"
         ))
     }
 
@@ -674,15 +737,35 @@ impl QueryRunner {
         Ok(())
     }
 
+    /// Does what [`QueryRunner::check_incomplete`] does for a search that didn't name its metrics. It may also lack
+    /// series that nobody knows, because a segment that had them can't be read.
+    pub fn check_found(
+        &self,
+        incomplete: &[Incomplete],
+        lacks_series: bool,
+    ) -> Result<(), Refusal> {
+        if !incomplete.is_empty() || !lacks_series {
+            return self.check_incomplete(incomplete);
+        }
+        self.monitor.metrics.incomplete_answers.add(1);
+        if self.incomplete == IncompleteAnswers::Refuse {
+            let message = "a segment can't be read, so series may be missing, and answers aren't given without them";
+            return Err(Refusal::new("INCOMPLETE", message));
+        }
+        Ok(())
+    }
+
     /// Counts the points that a successful query read.
     pub fn count_scanned(&self, points: u64) {
         self.monitor.metrics.query_points_scanned.add(points);
     }
 }
 
-fn validate(command: QueryCommand) -> Result<Query, QueryError> {
-    let range = TimeRange::new(command.start, command.end)?;
-    Query::new(command.selector, range, command.operation)
+/// Returns the query that a command asks for.
+pub fn validate(command: QueryCommand) -> Result<Query, Refusal> {
+    let query = TimeRange::new(command.start, command.end)
+        .and_then(|range| Query::new(command.selector, range, command.operation));
+    query.map_err(|error| Refusal::new(error.code(), error))
 }
 
 fn explain(result: &QueryResult, started: Instant) -> String {
@@ -811,7 +894,7 @@ pub(crate) mod tests {
         let read = async |end: i64| {
             let threads = Arc::new(Mutex::new(Vec::new()));
             let tried = Arc::clone(&threads);
-            let answer = queries.run_here(move |runner| {
+            let answer = queries.run_here((), move |runner, ()| {
                 tried.lock().unwrap().push(thread::current().id());
                 let query = validate(command(&format!("QUERY cpu 0 {end}"))).unwrap();
                 let result = runner.query(&query)?;
@@ -989,7 +1072,10 @@ pub(crate) mod tests {
                     release.wait();
                     answer
                 };
-                queries.run(stop).await.map(|_| ())
+                queries
+                    .run((), move |runner, ()| stop(runner))
+                    .await
+                    .map(|_| ())
             })
         };
         task::spawn_blocking(move || started.wait()).await.unwrap();
@@ -1159,6 +1245,37 @@ pub(crate) mod tests {
         bytes[position] ^= 1;
         std::fs::write(path, bytes).unwrap();
         (directory, engine)
+    }
+
+    /// Returns an engine without a segment and the copy of its index, the only one that had `mem{host="a"}`.
+    pub(crate) async fn with_lost_segment() -> (TempDir, Arc<Engine>) {
+        let directory = tempdir().unwrap();
+        let limits = EngineLimits {
+            memory: MemoryLimits {
+                segment_points: 100,
+                ..MemoryLimits::default()
+            },
+            ..EngineLimits::default()
+        };
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        let mem: SeriesKey = r#"mem{host="a"}"#.parse().unwrap();
+        let points = (0..100).map(|time| (mem.clone(), Point::new(time, 1.0)));
+        engine
+            .commit(vec![PreparedWrite::batch(points).unwrap()])
+            .unwrap();
+        while engine.disk_segment_count() == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        drop(engine);
+        for file in std::fs::read_dir(directory.path().join("segments")).unwrap() {
+            let path = file.unwrap().path();
+            let extension = path.extension().and_then(|extension| extension.to_str());
+            if matches!(extension, Some("seg" | "index")) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+        (directory, Arc::new(engine))
     }
 
     #[tokio::test]

@@ -840,7 +840,8 @@ pub async fn write(instance: &Instance, points: Vec<(SeriesKey, Point)>) -> ApiR
         }
     }
     let (count, copy) = (points.len(), instance.live.copy(&points));
-    instance.client.write_many(points).await?;
+    let written = instance.client.write_many(points).await;
+    written.map_err(ApiError::refused_write)?;
     instance.live.send(copy);
     instance
         .points_written

@@ -104,10 +104,18 @@ pub struct EngineStatus {
     /// Segments on disk that can't be read. They are tried again after 10 seconds, after a minute, and then every
     /// hour.
     pub unusable_segments: usize,
+    /// How many of them have points that are still needed. The others were deleted on purpose, since all of their points
+    /// have expired.
+    pub missing_segments: usize,
+    /// How many of the missing ones have no copy of their index either, so nobody knows which series they had.
+    pub unlisted_segments: usize,
     /// Notes about points that can't be read, and blocks that may be lost but have no note yet.
     pub gaps: usize,
     /// How many points those can have at most.
     pub missing_points: u64,
+    /// Blocks of segments in use that can't be read, with or without a note, and how many points they can have at most.
+    /// `nova-server repair` takes them out of the segment, which ends this, while their notes stay.
+    pub damaged_blocks: (usize, u64),
     /// Size of the segments on disk.
     pub disk_bytes: u64,
     /// Deletions whose points may still be in some file. Reads don't show those points.

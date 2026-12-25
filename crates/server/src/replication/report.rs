@@ -40,6 +40,10 @@ pub struct Report {
     pub position: Option<u64>,
     /// Bytes of logs that are only kept for replicas, as last measured.
     pub kept_log_bytes: u64,
+    /// How many of them are kept at most.
+    pub keep_log_bytes: u64,
+    /// How far behind a replica may be and still be ready, if that is limited.
+    pub max_lag_ms: Option<u64>,
     /// Full copies that this process received from a primary.
     pub copies: u64,
     /// The replicas that follow this server.
@@ -85,6 +89,31 @@ pub struct PrimaryReport {
     pub unfit: Option<String>,
     /// Set while a copy from the primary waits for room on the disk.
     pub room: Option<super::copy::NoRoom>,
+    /// For how many milliseconds the replica hasn't followed its primary, if it doesn't now.
+    pub not_following_ms: Option<u64>,
+}
+
+/// Returns for how many milliseconds a replica hasn't followed its primary, if it doesn't now: with a failure, or
+/// without a connection and with nothing from the primary for longer than a connection would wait. A copy that moves on
+/// is as far as a replica can follow then. While the primary makes one, which can take long, it says every second that
+/// it is there.
+fn not_following_ms(following: &super::Following, heard_ms_ago: Option<u64>) -> Option<u64> {
+    let stopped_ms_ago = super::clock::since_ms(following.stopped_at?);
+    if following.failure.is_some() {
+        return Some(stopped_ms_ago);
+    }
+    if following.connected {
+        return None;
+    }
+    match heard_ms_ago {
+        Some(heard) if heard <= duration_ms(super::PRIMARY_SILENCE) => None,
+        Some(heard) => Some(stopped_ms_ago.min(heard)),
+        None => Some(stopped_ms_ago),
+    }
+}
+
+fn duration_ms(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Returns the section `# Replication` of `INFO`, with the fields of Redis that clients such as Lettuce read to find
@@ -226,6 +255,7 @@ impl Hub {
                 clock_off_ms: comparison.map(|comparison| comparison.clock_off_ms),
                 unfit,
                 room: following.room.clone(),
+                not_following_ms: not_following_ms(&following, heard_ms_ago),
             }
         });
         let (set_aside, restored) = self.replaced_files();
@@ -233,6 +263,8 @@ impl Hub {
             role,
             position,
             kept_log_bytes: self.kept_bytes.load(Relaxed),
+            keep_log_bytes: self.keep_log_bytes,
+            max_lag_ms: self.max_lag_ms,
             copies: COPIES.load(Relaxed),
             replicas: replicas.collect(),
             primary,
@@ -329,7 +361,7 @@ impl Report {
     pub fn is_failing(&self) -> bool {
         self.primary
             .as_ref()
-            .is_some_and(|primary| !primary.connected || primary.failure.is_some())
+            .is_some_and(|primary| primary.not_following_ms.is_some())
     }
 
     /// Whether automatic failover can't do its work: too few voters can be reached, or `VOTES` can't be stored.
@@ -491,6 +523,18 @@ impl Report {
             "Bytes of logs that are only kept for replicas.",
             self.kept_log_bytes,
         );
+        text.gauge(
+            "nova_replication_log_limit_bytes",
+            "How many bytes of logs are kept for replicas at most. One that needs older ones gets a full copy.",
+            self.keep_log_bytes,
+        );
+        if let Some(max) = self.max_lag_ms {
+            text.gauge(
+                "nova_max_replica_lag_seconds",
+                "How far a replica may be behind its primary and still be ready.",
+                Duration::from_millis(max).as_secs_f64(),
+            );
+        }
         let (changes, millis): (Vec<_>, Vec<_>) = if let Some(primary) = &self.primary {
             text.counter(
                 "nova_replication_copies",
@@ -502,11 +546,14 @@ impl Report {
             both.map(|(changes, ms)| (vec![(Vec::new(), changes)], vec![(Vec::new(), ms)]))
                 .unwrap_or_default()
         } else {
-            text.gauge(
-                "nova_replicas",
-                "Replicas that are connected.",
-                self.replicas.len(),
-            );
+            // A witness has no replicas, and neither has a server that was replaced. A 0 would look like a problem.
+            if matches!(self.role, Role::Primary | Role::HandingOver) {
+                text.gauge(
+                    "nova_replicas",
+                    "Replicas that are connected.",
+                    self.replicas.len(),
+                );
+            }
             self.replicas
                 .iter()
                 .map(|replica| {
@@ -536,6 +583,13 @@ impl Report {
         );
         if let Some(failover) = &self.failover {
             failover.write_metrics(text);
+            if self.role != Role::Witness {
+                text.gauge(
+                    "nova_max_failover_lag_seconds",
+                    "How old the data of a replica may be that takes over by itself.",
+                    failover.max_lag.as_secs_f64(),
+                );
+            }
         }
     }
 }
@@ -554,17 +608,22 @@ impl FailoverReport {
             self.lease_left().as_secs_f64(),
         );
         text.gauge(
+            "nova_failover_lease_limit_seconds",
+            "How long a lease of the primary lasts from when it gets one.",
+            self.lease.as_secs_f64(),
+        );
+        text.gauge(
             "nova_failover_voters_reachable",
             "How many voters answered within a lease, this one included.",
             self.reachable,
         );
         text.counter(
-            "nova_failovers_total",
+            "nova_failovers",
             "Elections that this server won.",
             self.wins,
         );
         text.counter(
-            "nova_failover_messages_dropped_total",
+            "nova_failover_messages_dropped",
             "Messages for other voters that were dropped, since their connection was too slow.",
             self.dropped,
         );
@@ -589,7 +648,46 @@ mod tests {
             clock_off_ms: None,
             unfit: None,
             room: None,
+            not_following_ms: None,
         }
+    }
+
+    fn not_following(
+        failure: Option<&str>,
+        connected: bool,
+        stopped_ms_ago: u64,
+        heard_ms_ago: Option<u64>,
+    ) -> Option<u64> {
+        let mut following = crate::replication::Following {
+            failure: failure.map(str::to_owned),
+            connected,
+            ..Default::default()
+        };
+        following.stopped_at =
+            Some(crate::replication::clock::steady_ms().saturating_sub(stopped_ms_ago));
+        super::not_following_ms(&following, heard_ms_ago).map(|ms| ms / 1000 * 1000)
+    }
+
+    #[test]
+    fn a_replica_follows_while_it_is_connected_or_hears_from_the_primary() {
+        // Connected, with nothing wrong.
+        assert_eq!(not_following(None, true, 0, Some(500)), None);
+        // Waiting for a copy that the primary makes, which says every second that it is there.
+        assert_eq!(not_following(None, false, 600_000, Some(900)), None);
+        // Without a connection, and nothing from the primary since 20 seconds after it stopped.
+        assert_eq!(
+            not_following(None, false, 120_000, Some(100_000)),
+            Some(100_000)
+        );
+        // Never heard from it.
+        assert_eq!(not_following(None, false, 70_000, None), Some(70_000));
+        // A failure counts from when it stopped, even while the primary says it is there.
+        assert_eq!(
+            not_following(Some("DISK_FULL"), false, 90_000, Some(500)),
+            Some(90_000)
+        );
+        // A copy that moves on, after it had stopped, with nothing from the primary while the files come.
+        assert_eq!(not_following(None, true, 90_000, Some(60_000)), None);
     }
 
     fn lines(section: Option<String>) -> Vec<String> {

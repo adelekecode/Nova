@@ -1,0 +1,118 @@
+# Alerts for Nova's own metrics, as rules for Prometheus. Prometheus checks them and not Nova, so that they work while
+# Nova has a problem. To use them elsewhere, copy this file and name it under `rule_files` in the settings of Prometheus.
+# RFC 0006 says what each metric means: docs/rfcs/0006-health-and-metrics.md
+groups:
+  - name: nova
+    rules:
+      - alert: NovaNotReady
+        expr: nova_ready == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} doesn't accept commands. /ready on its status address says why."
+
+      - alert: NovaTaskFails
+        expr: nova_failing == 1
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} can't do the task {{ $labels.task }}. /status says why."
+
+      - alert: NovaDiskLow
+        expr: nova_disk_low == 1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "The disk of {{ $labels.instance }} has less free space than the limit {{ $labels.limit }}."
+
+      # Before anything is refused: 80% of the series that max_series or max_memory_bytes allow.
+      - alert: NovaSeriesNearlyFull
+        expr: nova_series_nearly_full == 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has nearly as many series as it may have. Raise max_series or max_memory_bytes, or find the label with too many values."
+
+      - alert: NovaRefusesNewSeries
+        expr: >-
+          sum by (instance, code) (increase(nova_errors_total{command=~"write|batch|http_write",
+          code=~"SERIES_LIMIT|METRIC_SERIES_LIMIT|LABEL_VALUES_LIMIT|SERIES_MEMORY_LIMIT|MEMORY_SHORT"}[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} refuses writes with new series: {{ $labels.code }}."
+
+      - alert: NovaRefusesNewSeriesOfPrometheus
+        expr: sum by (instance) (increase(nova_prometheus_refused_total{reason="series_limit"}[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} refuses samples of new series from Prometheus. They are lost."
+
+      - alert: NovaMemoryShort
+        expr: nova_memory_short == 1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Series and the indexes of segments leave {{ $labels.instance }} too little memory for points. Raise max_memory_bytes."
+
+      # From level 2 on, new series and large queries are refused.
+      - alert: NovaMachineShortOfMemory
+        expr: nova_memory_level >= 2
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The machine of {{ $labels.instance }} is short of memory (level {{ $value }} of 3)."
+
+      # Before anything is refused: 80% of max_connections, or of what the system's limit for open files allows.
+      - alert: NovaConnectionsNearlyFull
+        expr: nova_connections > 0.8 * nova_max_connections
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value }} connections, close to max_connections."
+
+      # A rollup starts once a period is over, so one with a value per day is up to a day behind without any problem. With
+      # longer periods, raise this to twice the longest one.
+      - alert: NovaRollupBehind
+        expr: nova_rollup_lag_seconds > 172800
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "The rollup {{ $labels.rollup }} of {{ $labels.instance }} is {{ $value | humanizeDuration }} behind. Points wait for it on disk before they expire."
+
+  # For two servers that take over from each other, as docs/guides/pairs.md sets them up. That guide has the same list.
+  # A server without replication or failover doesn't have these metrics, so nothing fires there.
+  - name: nova-pairs
+    rules:
+      # Only a primary has this metric.
+      - alert: NovaPrimaryWithoutReplica
+        expr: nova_replicas == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "No replica is connected to the primary {{ $labels.instance }}, so there is no copy of new writes."
+
+      # The limit is max_failover_lag_ms. A replica without automatic failover has none, and 10 seconds count there. The
+      # primary has the metric of the lag too, with the label `replica`, and would fire a second time.
+      - alert: NovaReplicaBehind
+        expr: >-
+          nova_replica_lag_seconds{replica=""}
+          > (nova_max_failover_lag_seconds or 0 * nova_replica_lag_seconds{replica=""} + 10)
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "The replica {{ $labels.instance }} is {{ $value | humanizeDuration }} behind its primary, too far to take over by itself."
+
+      # All three voters. A server sees this even if it is another one that is gone.
+      - alert: NovaVoterUnreachable
+        expr: nova_failover_voters_reachable < 3
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} reaches {{ $value }} of 3 voters. If one more fails, nobody can take over."
+
+      # It fires after REPLICA PROMOTE too, which is an election like any other.
+      - alert: NovaTookOver
+        expr: increase(nova_failovers_total[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} took over as the primary. See whether the old one set writes aside in its directory replaced/."

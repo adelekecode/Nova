@@ -58,6 +58,11 @@ series are still stored, and the error says how many:
 {"error": {"code": "SERIES_LIMIT", "message": "..."}, "points": 1200}
 ```
 
+While the machine is [short of memory](OPERATIONS.md#when-memory-gets-short), no series are created, and the points of
+all others are stored in the same way. The code is then `MEMORY_SHORT` with the status 503, because the same request
+works once there is memory again. Prometheus gets [another answer](PROMETHEUS.md#series-that-nova-refuses), so that it
+goes on with its next samples.
+
 ### Points as JSON
 
 If the body starts with `[`, it is a list of series:
@@ -104,6 +109,7 @@ for at most 100 series, the time in which points are missing, and how many at mo
 
 A sum or a count over that time can be too small, and an older value of a point can show instead of one that was lost.
 Answers that the stored statistics of the lost points still give exactly don't get the field.
+Empty `labels` can stand for [series that Nova doesn't know](COMMANDS.md#queries).
 [Damaged segments](OPERATIONS.md#repairing-damaged-segments) says where this comes from, and the setting
 `incomplete_answers` can refuse such queries with the error `INCOMPLETE` instead.
 
@@ -192,11 +198,13 @@ least 16 MiB ([limits on a machine with little memory](OPERATIONS.md#queries-at-
 | Series that recent requests named | a sixteenth | 8 MiB | 4 MiB |
 
 A request takes its place before Nova reads the body: as much as `Content-Length` says, or the largest size that is
-allowed if it says nothing. So clients that send many requests at once should send `Content-Length`. Points can take
-several times as much memory as their text.
+allowed if it says nothing, until the body is there. So clients that send many requests at once should send
+`Content-Length`. Points can take several times as much memory as their text. The text of a query in a body keeps its
+place while the query waits for its turn.
 
 If there is no room, the request waits for up to `query_timeout_ms`. Then it gets the status 503 with the code
-`MEMORY_LIMIT`, and nothing of it was stored.
+`MEMORY_LIMIT`, and nothing of it was stored. [Metrics](OPERATIONS.md#clients-held-up-by-a-limit) tell how often either
+happens.
 
 While [memory is short on the machine](OPERATIONS.md#when-memory-gets-short), bodies and points have less: half at level 1,
 and a quarter from level 2 on. More requests wait then, but none is refused for its size. One that needs more than there

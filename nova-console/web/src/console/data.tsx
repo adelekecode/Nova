@@ -577,7 +577,7 @@ function Points({
               onChange={(event) => setFilter(event.target.value)}
               aria-label="Find in the rows"
               placeholder="Find in the rows"
-              className="h-8 w-40 rounded-md border border-line-strong bg-surface pr-2 pl-8 text-[13px] outline-offset-0 placeholder:text-faint"
+              className="h-8 w-44 rounded-md border border-line-strong bg-surface pr-2 pl-8 text-[13px] outline-offset-0 placeholder:text-faint"
             />
           </label>
           <ExportMenu name={metric ?? "nova-live"} sheet={sheet} rows={rows} />

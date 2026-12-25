@@ -598,6 +598,65 @@ async fn users_can_only_do_what_they_have_the_right_to() {
     assert_eq!(server.points(), 2);
 }
 
+/// A connection over HTTP counts for the user of its last request that was allowed, with those of the other protocols.
+#[tokio::test]
+async fn a_user_with_as_many_connections_as_it_may_is_refused() {
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    let password = "the-password-of-team";
+    let entry = describe_user(
+        "team",
+        &[Right::Read],
+        &Password::new(password.to_owned()).unwrap(),
+    );
+    std::fs::write(&file, entry.unwrap() + "max_connections = 1\n").unwrap();
+    let settings = Settings {
+        users: Some(Users::default().with_file(&file).unwrap()),
+        ..Settings::default()
+    };
+    let server = Server::start_with(settings).await;
+    let login = format!(
+        "Authorization: Basic {}\r\n",
+        base64(&format!("team:{password}"))
+    );
+    let mut first = server.connect().await;
+    for _ in 0..2 {
+        assert_eq!(first.post("/v1/query", &login, "cpu 0 5").await.status, 200);
+    }
+    let mut second = server.connect().await;
+    let answer = second.post("/v1/query", &login, "cpu 0 5").await;
+    assert_eq!(
+        (answer.status, answer.code()),
+        (503, "USER_CONNECTION_LIMIT".to_owned())
+    );
+    let mut native = TcpStream::connect(server.nova_address).await.unwrap();
+    native
+        .write_all(format!("AUTH team {password}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = vec![0; 25];
+    native.read_exact(&mut line).await.unwrap();
+    assert_eq!(line, b"ERR USER_CONNECTION_LIMIT");
+    drop(native);
+
+    // Once the first connection ends, the place is free.
+    drop(first);
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = server
+            .connect()
+            .await
+            .post("/v1/query", &login, "cpu 0 5")
+            .await;
+        if answer.status == 200 {
+            break;
+        }
+        assert_eq!(answer.code(), "USER_CONNECTION_LIMIT");
+        assert!(Instant::now() < until, "the place is freed");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn guessing_passwords_is_slow_but_not_for_others() {
     let settings = Settings {
@@ -811,6 +870,23 @@ async fn points_of_known_series_are_stored_at_the_limit() {
     let c: SeriesKey = "c".parse().unwrap();
     assert!(!server.engine.has_series(&c));
     assert_eq!(server.points(), 5);
+}
+
+#[tokio::test]
+async fn points_of_known_series_are_stored_while_the_machine_is_short_of_memory() {
+    let server = Server::start().await;
+    assert_eq!(server.write("a 1 1\nb 1 1").await.status, 200);
+    server.engine.refuse_new_series(true);
+    let all = "c 1 1\na 2 2\nd 1 1\nb 2 2\nb 3 3";
+    let answer = server.write(all).await;
+    assert_eq!((answer.status, &*answer.code()), (503, "MEMORY_SHORT"));
+    assert!(answer.head.contains("\r\nretry-after: 5\r\n"), "{answer:?}");
+    assert_eq!(answer.json()["points"], 3);
+    assert_eq!(server.points(), 5);
+
+    server.engine.refuse_new_series(false);
+    assert_eq!(server.write(all).await.status, 200);
+    assert_eq!(server.points(), 7);
 }
 
 #[tokio::test]

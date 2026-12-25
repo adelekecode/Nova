@@ -22,6 +22,7 @@ use crate::{
     monitor::RequestKind,
     queries::{Answered, Queries, QueryRunner, REPLY_POINT_BYTES},
     rollups::RuleCommand,
+    waiting::Asked,
     writer::Parts,
 };
 
@@ -271,6 +272,15 @@ pub async fn create(
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
+impl Asked for Read {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::One(series, _) | Self::Info(series) => series.heap_bytes(),
+            Self::Many(search, _) => search.heap_bytes(),
+        }
+    }
+}
+
 /// Carries out a command that only reads.
 pub async fn read(
     command: Read,
@@ -280,11 +290,15 @@ pub async fn read(
     // A read of one series is short, so it is done here, without the cost of handing it to another thread.
     if matches!(command, Read::One(..) | Read::Info(_)) {
         return queries
-            .run_here(move |runner| answer(runner, &command, version))
+            .run_here(command, move |runner, command| {
+                answer(runner, command, version)
+            })
             .await;
     }
     queries
-        .run(move |runner| answer(runner, &command, version))
+        .run(command, move |runner, command| {
+            answer(runner, &command, version)
+        })
         .await
 }
 
@@ -296,9 +310,7 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
     // The newest point of each series is usually known without a query.
     match command {
         Read::One(series, wanted @ Wanted::Newest { latest }) => {
-            if !engine.has_series(series) {
-                return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
-            }
+            check_exists(runner, series)?;
             let destination = engine.latest_of_destination(series, *latest, limits, cancellation);
             if let Some((point, incomplete)) = destination.map_err(refuse)? {
                 runner.check_incomplete(&incomplete)?;
@@ -327,7 +339,8 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
                     read.incomplete.extend(incomplete);
                 }
             }
-            runner.check_incomplete(&read.incomplete)?;
+            let all_times = TimeRange::new(i64::MIN, i64::MAX).map_err(refuse)?;
+            runner.check_found(&read.incomplete, engine.lacks_series(all_times))?;
             return Ok(newest_table(engine, &read.latest, &search.labels, version));
         }
         Read::Info(series) => return info(runner, series, version),
@@ -335,9 +348,7 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
     }
     let (series, wanted, labels) = match command {
         Read::One(series, wanted) => {
-            if !engine.has_series(series) {
-                return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
-            }
+            check_exists(runner, series)?;
             (vec![series.clone()], wanted, None)
         }
         Read::Info(_) => unreachable!("answered above"),
@@ -354,6 +365,11 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
         return Err(Refusal::new(error.code(), error));
     }
     let (mut found, mut missing) = read_ranges(runner, &series, wanted)?;
+    // Those that lack points have been counted, and refused if the setting says so.
+    if labels.is_some() && missing.is_empty() && !wanted.is_empty() {
+        let range = wanted.query(Vec::new()).map_err(refuse)?.range();
+        runner.check_found(&[], engine.lacks_series(range))?;
+    }
     // Also series without any points.
     let mut points = |series: &SeriesKey| {
         let points = found.remove(series).unwrap_or_default();
@@ -371,6 +387,16 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
         table.row(engine, series, &points(series));
     }
     Ok(table.finish())
+}
+
+/// Refuses a series that doesn't exist, as Redis does. If segments can't be read that could have had it, the answer counts
+/// as one that lacks points.
+fn check_exists(runner: &QueryRunner, series: &SeriesKey) -> Result<(), Refusal> {
+    if runner.engine.has_series(series) {
+        return Ok(());
+    }
+    runner.check_incomplete(&runner.engine.missing_points(series))?;
+    Err(Refusal::new("ERR", "TSDB: the key does not exist"))
 }
 
 /// The points of each series that was read, and the times in which some of them may be missing.
@@ -437,9 +463,7 @@ fn read_ranges(
 /// Nova stores points in other ways.
 fn info(runner: &QueryRunner, series: &SeriesKey, version: Version) -> Result<Reply, Refusal> {
     let engine = &runner.engine;
-    if !engine.has_series(series) {
-        return Err(Refusal::new("ERR", "TSDB: the key does not exist"));
-    }
+    check_exists(runner, series)?;
     let count = Operation::Aggregate(Aggregation {
         function: Function::Count,
         bucket_width: None,
@@ -802,9 +826,54 @@ mod tests {
         Monitor,
         queries::{
             Answer, IncompleteAnswers, Queries,
-            tests::{command, with_damaged_block},
+            tests::{command, with_damaged_block, with_lost_segment},
         },
     };
+
+    /// Redis's commands have no place to say that a segment can't be read, and that nobody knows which series it had. So
+    /// such answers only count, unless the server is set to refuse them.
+    #[tokio::test]
+    async fn answers_that_may_lack_series_count_or_are_refused() {
+        let (_directory, engine) = with_lost_segment().await;
+        let monitor: Arc<Monitor> = Arc::default();
+        let queries = Queries::new(engine, 1, Limits::default(), Arc::clone(&monitor));
+        let refusing = queries
+            .clone()
+            .with_incomplete_answers(IncompleteAnswers::Refuse);
+        let commands: [(&str, &[&str], bool); 6] = [
+            ("TS.GET", &[r#"mem{host="a"}"#], false),
+            ("TS.INFO", &[r#"mem{host="a"}"#], false),
+            ("TS.RANGE", &[r#"mem{host="a"}"#, "-", "+"], false),
+            ("TS.MGET", &["FILTER", "host=a"], true),
+            ("TS.MRANGE", &["-", "+", "FILTER", "host=a"], true),
+            ("TS.MRANGE", &["9", "8", "FILTER", "host=a"], true),
+        ];
+        for (number, (name, arguments, is_search)) in commands.into_iter().enumerate() {
+            let command = || {
+                let command = timeseries::parse(name, arguments).unwrap();
+                let Ok(Prepared::Read(command)) = Prepared::new(command) else {
+                    unreachable!()
+                };
+                command
+            };
+            let before = monitor.metrics.incomplete_answers.get();
+            let answer = read(command(), &queries, Version::Two).await;
+            let refusal = read(command(), &refusing, Version::Two).await.err();
+            let counted = monitor.metrics.incomplete_answers.get() - before;
+            if number == 5 {
+                // No point can be in this range.
+                assert!(answer.is_ok() && refusal.is_none());
+                assert_eq!(counted, 0);
+                continue;
+            }
+            match answer {
+                Ok(_) => assert!(is_search, "{name}"),
+                Err(refusal) => assert_eq!((refusal.code, is_search), ("ERR", false), "{name}"),
+            }
+            assert_eq!(refusal.unwrap().code, "INCOMPLETE", "{name}");
+            assert_eq!(counted, 2, "{name}");
+        }
+    }
 
     /// The newest block of a series is damaged, and a later point was written within its time, so only a query can
     /// tell which point is the newest, and it can't read them all. A server that doesn't give such answers refuses

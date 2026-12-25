@@ -154,6 +154,8 @@ struct State {
     by_label: BTreeMap<String, DescribedLabel>,
     /// The shortest limit of any.
     shortest: Retention,
+    /// The longest limit of any, if one has a limit of its own.
+    longest: Option<Retention>,
     /// Roughly how much memory all of them use.
     bytes: usize,
 }
@@ -336,6 +338,10 @@ impl Descriptions {
 
     pub fn shortest(&self) -> Retention {
         self.read().shortest
+    }
+
+    pub fn longest(&self) -> Option<Retention> {
+        self.read().longest
     }
 
     pub fn len(&self) -> usize {
@@ -532,6 +538,7 @@ impl State {
         self.shortest = description
             .retention
             .map_or(self.shortest, |limit| limit.min(self.shortest));
+        self.longest = self.longest.max(description.retention);
         let same_metric = self.by_metric.entry(series.metric.clone());
         same_metric.or_default().push(Arc::clone(&series));
         // The index only knows the labels of series that have points.

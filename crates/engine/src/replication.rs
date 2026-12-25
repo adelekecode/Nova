@@ -192,6 +192,39 @@ impl Default for Following {
 }
 
 impl Shared {
+    /// Makes everything in the log durable, and returns the position after it. With `close`, closes writes first.
+    ///
+    /// Some systems drop what they failed to write, and then report success. So a log that a failure may have cost
+    /// something is replaced, and the position is returned only once its points are in segments. Until then, a loss
+    /// of power could take changes that a primary counts as stored here.
+    fn trusted_position(&self, close: bool) -> Result<Option<u64>, EngineError> {
+        let mut log = self.lock_log();
+        log.is_closed |= close;
+        if log.is_suspect {
+            self.leave_suspect_log(&mut log)?;
+        } else {
+            self.sync_contents(&mut log)?;
+        }
+        let position = log.position.map(|position| position + log.changes);
+        let doubted_before = log.doubted_before;
+        drop(log);
+        if self.lock_files().store.first_log() < doubted_before {
+            self.signals.request();
+            self.wait_until_saved(
+                doubted_before,
+                || Ok(()),
+                |failure| {
+                    WalError::Io(std::io::Error::other(format!(
+                        "a failure may have cost the log changes, and their points can't be moved from memory to \
+                         disk: {failure}"
+                    )))
+                    .into()
+                },
+            )?;
+        }
+        Ok(position)
+    }
+
     /// Returns how many terms this engine began since it opened.
     pub fn terms_begun(&self) -> u64 {
         self.following.terms_begun.load(Relaxed)
@@ -208,6 +241,7 @@ impl Shared {
             return;
         };
         for rule in self.rules.get().rollups().active() {
+            rule.times.set_followed(true);
             rule.times.show_until(rule.period(newest).saturating_sub(1));
         }
     }
@@ -505,9 +539,8 @@ impl Engine {
                 return Err(error);
             }
         }
-        shared.sync_contents(&mut log)?;
-        let position = log.position.map_or(0, |position| position + log.changes);
         drop(log);
+        let position = shared.trusted_position(false)?.unwrap_or(0);
         if shared.is_following() {
             shared.show_followed_values();
         }
@@ -520,9 +553,7 @@ impl Engine {
     ///
     /// Returns an error if the log can't be synchronized.
     pub fn durable_position(&self) -> Result<Option<u64>, EngineError> {
-        let mut log = self.shared.lock_log();
-        self.shared.sync_contents(&mut log)?;
-        Ok(log.position.map(|position| position + log.changes))
+        self.shared.trusted_position(false)
     }
 
     /// Begins a new term: a new log starts, which says so. Returns the position at which it begins.
@@ -556,10 +587,7 @@ impl Engine {
         if self.shared.replication.get().is_none() {
             return Err(WalError::Corrupt("replication is off").into());
         }
-        let mut log = self.shared.lock_log();
-        log.is_closed = true;
-        self.shared.sync_contents(&mut log)?;
-        Ok(log.position.map_or(0, |position| position + log.changes))
+        Ok(self.shared.trusted_position(true)?.unwrap_or(0))
     }
 
     /// Accepts writes again after [`Engine::close_writes`].

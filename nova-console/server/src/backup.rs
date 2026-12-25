@@ -3,13 +3,17 @@
 //! Each database stops for the seconds it takes to copy its folder, so that the copy is whole. The copy is packed,
 //! compressed, and encrypted here, so the storage only ever holds what nobody can read without the key. This server
 //! never deletes a backup: rules of the bucket keep each one for a week, and delete it afterwards.
+//!
+//! Those rules only know how old a backup is, and not whether it is any good. So the backups of a database that is
+//! damaged or doesn't start say so in their names, and until it is whole again, the last one from before that is stored
+//! again and again before it gets too old.
 
 use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -27,8 +31,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    App,
-    instances::SYSTEM,
+    App, damage,
+    instances::{SYSTEM, State},
     time::{self, DAY, HOUR},
 };
 
@@ -42,6 +46,12 @@ const TAG: usize = 16;
 const NONCE: usize = 19;
 /// Large databases take a while to send.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How old the last good backup gets before it is stored again, in days. The bucket keeps each for 8, so the storage can
+/// be away for a few nights.
+const STORED_AGAIN_AFTER: i64 = 3;
+/// How long a database can take to start after its folder was copied, until its backup counts as one that doesn't.
+const STARTS_WITHIN: Duration = Duration::from_secs(30);
 
 pub struct Backups {
     /// Such as `https://<account>.r2.cloudflarestorage.com`.
@@ -49,9 +59,9 @@ pub struct Backups {
     bucket: String,
     access_key_id: String,
     secret_access_key: String,
-    key: [u8; 32],
+    pub key: [u8; 32],
     /// Of the day, in UTC.
-    hour: i64,
+    pub hour: i64,
 }
 
 impl Backups {
@@ -95,55 +105,204 @@ impl Backups {
         }))
     }
 
-    fn name(database: Uuid, stamp: &str) -> String {
-        format!("backups/{database}/{stamp}.nbk")
+    pub fn name(database: Uuid, stamp: &str) -> String {
+        format!("{}{stamp}.nbk", Self::folder(database))
+    }
+
+    fn folder(database: Uuid) -> String {
+        format!("backups/{database}/")
     }
 }
 
 /// Backs up every database each night, one after the other.
 pub async fn keep(app: Arc<App>) {
     let Some(backups) = &app.config.backups else {
-        info!("nothing is backed up: BACKUP_URL is not set");
         return;
     };
+    if let Err(error) = expect_nights(&app).await {
+        warn!(
+            error = format!("{error:#}"),
+            "it wasn't noted since when there should be backups"
+        );
+    }
     loop {
-        let wait = until(backups.hour, time::now());
+        let wait = until(backups.hour, time::now(), day());
         tokio::time::sleep(Duration::from_millis(wait.unsigned_abs())).await;
         let databases = app.cache.databases();
-        let (mut done, mut failed) = (0, 0);
+        let (mut done, mut failed) = (0_i32, 0_i32);
         for database in databases.into_iter().filter(|id| *id != SYSTEM) {
+            let mut made = None;
             match back_up(&app, backups, database).await {
-                Ok(Some(bytes)) => {
+                Ok(Some(stored)) => {
                     done += 1;
-                    info!(%database, bytes, "backed up");
+                    info!(%database, name = stored.name, bytes = stored.bytes, "backed up");
+                    let (damaged, whole): (&[Uuid], &[Uuid]) = match stored.kind {
+                        Kind::Damaged => (&[database], &[]),
+                        Kind::Whole => (&[], &[database]),
+                        Kind::Broken | Kind::Unchecked => (&[], &[]),
+                    };
+                    if let Err(error) = damage::note(&app, damaged, whole).await {
+                        warn!(%database, error = format!("{error:#}"), "it wasn't noted whether a database is damaged");
+                    }
+                    made = Some(stored);
                 }
                 Ok(None) => {}
                 Err(error) => {
                     failed += 1;
-                    warn!(%database, error = format!("{error:#}"), "a database wasn't backed up");
+                    let error = format!("{error:#}");
+                    warn!(%database, error, "a database wasn't backed up");
+                    let what = "It wasn't backed up";
+                    app.instances.reports.add(database, what, &error);
                 }
+            }
+            let good = match made {
+                Some(made) if made.kind == Kind::Whole => Ok(Some(made.at)),
+                // Also if there is none from tonight at all: the older ones get older all the same.
+                _ => keep_last_good(&app.http, backups, database).await,
+            };
+            let good = good.map_err(|error| {
+                let error = format!("{error:#}");
+                warn!(%database, error, "the last good backup can't be looked after, and is tried again next night");
+                let what = "Its last good backup couldn't be looked after";
+                app.instances.reports.add(database, what, &error);
+                error
+            });
+            if let Err(error) = note_good(&app, database, good).await {
+                warn!(%database, error = format!("{error:#}"), "the time of the last good backup wasn't noted");
             }
         }
         info!(done, failed, "the backups of tonight are finished");
+        if let Err(error) = note_night(&app, done, failed).await {
+            warn!(
+                error = format!("{error:#}"),
+                "the end of the night wasn't noted"
+            );
+        }
     }
 }
 
 /// Milliseconds until `hour` o'clock in UTC, always ahead.
-fn until(hour: i64, now: i64) -> i64 {
-    let today = now.div_euclid(DAY) * DAY + hour * HOUR;
+fn until(hour: i64, now: i64, day: i64) -> i64 {
+    let today = now.div_euclid(day) * day + hour * day / 24;
     if today > now {
         today - now
     } else {
-        today + DAY - now
+        today + day - now
     }
 }
 
-/// Returns the size of the backup, or `None` for a database without files yet.
-async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result<Option<u64>> {
+/// How long a day is.
+fn day() -> i64 {
+    // For tests, which can't wait for many nights. A program that is built for use doesn't have it.
+    #[cfg(debug_assertions)]
+    if let Some(day) = std::env::var("TEST_DAY_MS")
+        .ok()
+        .and_then(|day| day.parse().ok())
+    {
+        return day;
+    }
+    DAY
+}
+
+/// Stores the last good backup of a database again if the bucket would delete it soon. Returns when it was made, or
+/// `None` if there isn't any.
+async fn keep_last_good(
+    http: &reqwest::Client,
+    backups: &Backups,
+    database: Uuid,
+) -> anyhow::Result<Option<i64>> {
+    let all = list(http, backups, database).await;
+    let all = all.map_err(|trouble| anyhow::anyhow!("{trouble}"))?;
+    let Some(good) = last_good(&all) else {
+        return Ok(None);
+    };
+    let now = time::now();
+    if now - good.stored_at >= STORED_AGAIN_AFTER * day() {
+        let again = good.again(now);
+        copy(http, backups, database, &good.name, &again).await?;
+        info!(%database, name = again, "the last good backup is stored again, so that it isn't deleted");
+    }
+    Ok(Some(good.at))
+}
+
+/// The newest backup of a whole database. If it was stored more than once, the one that stays the longest.
+fn last_good(all: &[Stored]) -> Option<&Stored> {
+    all.iter()
+        .filter(|stored| stored.kind == Kind::Whole)
+        .max_by_key(|stored| (stored.at, stored.stored_at))
+}
+
+/// Remembers when the last good backup was made, or why nobody knows whether it is still there.
+async fn note_good(
+    app: &App,
+    database: Uuid,
+    good: Result<Option<i64>, String>,
+) -> anyhow::Result<()> {
+    let client = app.postgres.get().await?;
+    match good {
+        Ok(good) => {
+            let query = "UPDATE databases SET good_backup_at = to_timestamp($2::bigint / 1000.0),
+                                kept_problem = NULL, kept_problem_since = NULL
+                         WHERE id = $1";
+            client.execute(query, &[&database, &good]).await?;
+        }
+        Err(problem) => {
+            let query = "UPDATE databases SET kept_problem = $2,
+                                kept_problem_since = coalesce(kept_problem_since, now())
+                         WHERE id = $1";
+            client.execute(query, &[&database, &problem]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Remembers from when on there should be backups, unless that is known already.
+async fn expect_nights(app: &App) -> anyhow::Result<()> {
+    let client = app.postgres.get().await?;
+    let query = "INSERT INTO backup_night DEFAULT VALUES ON CONFLICT DO NOTHING";
+    client.execute(query, &[]).await?;
+    Ok(())
+}
+
+async fn note_night(app: &App, done: i32, failed: i32) -> anyhow::Result<()> {
+    let client = app.postgres.get().await?;
+    let query = "INSERT INTO backup_night (ended_at, done, failed) VALUES (now(), $1, $2)
+                 ON CONFLICT (is_only) DO UPDATE SET ended_at = now(), done = $1, failed = $2";
+    client.execute(query, &[&done, &failed]).await?;
+    Ok(())
+}
+
+/// Tells what a folder that was just copied is worth. Whatever is wrong with its files shows when Nova opens them,
+/// which it does right after they are copied, and not before.
+async fn judge(app: &App, database: Uuid, was_running: bool) -> Kind {
+    let until = Instant::now() + STARTS_WITHIN;
+    loop {
+        if let Some(instance) = app.instances.get(database)
+            && let Ok(status) = instance.client.info().await
+        {
+            return match damage::is_in(&status) {
+                Some(true) => Kind::Damaged,
+                Some(false) => Kind::Whole,
+                None => Kind::Unchecked,
+            };
+        }
+        match app.instances.state(database) {
+            State::Stopped => return Kind::Unchecked,
+            // One that ran a moment ago can have failed for another reason, and is tried again.
+            State::Failed { .. } if !was_running || Instant::now() > until => return Kind::Broken,
+            _ if Instant::now() > until => return Kind::Unchecked,
+            _ => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// Returns the backup, or `None` for a database without files yet.
+async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result<Option<Stored>> {
     let staging = app.instances.root().join(".backups");
     let copy = staging.join(database.to_string());
     let packed = staging.join(format!("{database}.nbk"));
     let result = async {
+        let was_running = app.instances.get(database).is_some();
         let target = copy.clone();
         let copied = app
             .instances
@@ -163,17 +322,9 @@ async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result
         if !copied {
             return Ok(None);
         }
-        let (from, to, key) = (copy.clone(), packed.clone(), backups.key);
-        blocking(move || pack(&from, &to, &key)).await?;
-        let stamp = stamp(time::now());
-        let bytes = upload(
-            &app.http,
-            backups,
-            &Backups::name(database, &stamp),
-            &packed,
-        )
-        .await?;
-        Ok(Some(bytes))
+        let kind = judge(app, database, was_running).await;
+        let sent = send(&app.http, backups, database, &copy, &packed, kind).await;
+        Ok(Some(sent?))
     }
     .await;
     // Whatever happened, the copies don't stay.
@@ -186,13 +337,67 @@ async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result
     result
 }
 
-async fn blocking<T: Send + 'static>(
+/// Packs a folder that nothing changes, and sends it.
+async fn send(
+    http: &reqwest::Client,
+    backups: &Backups,
+    database: Uuid,
+    folder: &Path,
+    packed: &Path,
+    kind: Kind,
+) -> anyhow::Result<Stored> {
+    let (from, to, key) = (folder.to_owned(), packed.to_owned(), backups.key);
+    blocking(move || pack(&from, &to, &key)).await?;
+    let at = time::now();
+    let name = format!("{}{}", stamp(at), kind.mark());
+    let bytes = upload(http, backups, &Backups::name(database, &name), packed).await?;
+    Ok(Stored {
+        name,
+        at,
+        stored_at: at,
+        kind,
+        bytes,
+    })
+}
+
+/// `nova-console backup <database>`: backs up one database now. The console has to be stopped.
+pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
+    let [database] = arguments else {
+        bail!(
+            "use: nova-console backup <database>, such as \
+             nova-console backup 1d3514ef-09fc-45b2-b5ed-5194dcc86139"
+        );
+    };
+    let database: Uuid = database
+        .parse()
+        .context("the database is named by its id")?;
+    let config = crate::config::Config::load()?;
+    let backups = config.backups.as_ref().context("BACKUP_URL is not set")?;
+    let folder = config.data_dir.join(database.to_string());
+    if !folder.is_dir() {
+        bail!("there is no database in {}", folder.display());
+    }
+    let staging = config.data_dir.join(".backups");
+    fs::create_dir_all(&staging)?;
+    let packed = staging.join(format!("{database}.nbk"));
+    let http = reqwest::Client::builder()
+        .user_agent("nova-console")
+        .build()?;
+    // Nothing opens the database here, so nobody knows whether it is whole.
+    let sent = send(&http, backups, database, &folder, &packed, Kind::Unchecked).await;
+    remove(&packed)?;
+    let Stored { name, bytes, .. } = sent?;
+    println!("Backed up {bytes} bytes as {name}");
+    Ok(())
+}
+
+pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
     tokio::task::spawn_blocking(work).await?
 }
 
-fn remove(path: &Path) -> anyhow::Result<()> {
+pub fn remove(path: &Path) -> anyhow::Result<()> {
     let removed = if path.is_dir() {
         fs::remove_dir_all(path)
     } else {
@@ -244,7 +449,30 @@ fn pack(folder: &Path, to: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
 }
 
 /// Unpacks what `pack` made into a folder that doesn't exist yet.
-fn unpack(from: &Path, folder: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
+pub fn unpack(from: &Path, folder: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
+    let mut archive = open(from, key)?;
+    fs::create_dir(folder)?;
+    // It refuses names that would leave the folder.
+    archive.unpack(folder)?;
+    Ok(())
+}
+
+/// Reads a whole backup without keeping any of it, and returns how many bytes its files have. It fails if anything in
+/// it was changed or is missing.
+pub fn check(from: &Path, key: &[u8; 32]) -> anyhow::Result<u64> {
+    let mut archive = open(from, key)?;
+    let mut bytes = 0;
+    for entry in archive.entries()? {
+        bytes += io::copy(&mut entry?, &mut io::sink())?;
+    }
+    // What follows the last file is part of what was encrypted, too.
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    Ok(bytes)
+}
+
+type Archive = tar::Archive<GzDecoder<Opening<BufReader<File>>>>;
+
+fn open(from: &Path, key: &[u8; 32]) -> anyhow::Result<Archive> {
     let mut file = BufReader::new(File::open(from)?);
     let mut magic = [0; MAGIC.len()];
     let mut nonce = [0; NONCE];
@@ -261,10 +489,7 @@ fn unpack(from: &Path, folder: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
         at: 0,
         ahead: None,
     };
-    fs::create_dir(folder)?;
-    // It refuses names that would leave the folder.
-    tar::Archive::new(GzDecoder::new(opening)).unpack(folder)?;
-    Ok(())
+    Ok(tar::Archive::new(GzDecoder::new(opening)))
 }
 
 /// Encrypts what is written to it, part by part.
@@ -396,7 +621,7 @@ async fn upload(
 ) -> anyhow::Result<u64> {
     let bytes = tokio::fs::metadata(file).await?.len();
     let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::open(file).await?);
-    let (url, headers) = sign(backups, &Method::PUT, name, time::now())?;
+    let (url, headers) = sign(backups, &Method::PUT, Some(name), &[], time::now())?;
     let response = http
         .put(url)
         .headers(headers)
@@ -406,42 +631,254 @@ async fn upload(
         .send()
         .await?;
     if !response.status().is_success() {
-        let status = response.status();
-        bail!(
-            "the storage answered {status}: {}",
-            response.text().await.unwrap_or_default()
-        );
+        // Not all that it says, as that can name keys.
+        bail!("{}", Trouble::from(response).await);
     }
     Ok(bytes)
 }
 
-async fn download(
+/// Why a backup can't be had.
+#[derive(Debug)]
+pub enum Trouble {
+    /// That passes by itself, such as when the network or the storage is down.
+    Unreachable(String),
+    /// Somebody has to change a setting: the storage doesn't accept the login, or has no such bucket.
+    Refused(String),
+    /// The storage answers, but doesn't have this one.
+    Missing,
+}
+
+impl Trouble {
+    async fn from(response: reqwest::Response) -> Self {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        // Such as `<Error><Code>NoSuchBucket</Code>`. The rest can name keys.
+        let code = between(&text, "<Code>", "</Code>").next().unwrap_or("");
+        let text = format!("the storage answered {status} {code}")
+            .trim_end()
+            .to_owned();
+        match status.as_u16() {
+            408 | 429 | 500.. => Self::Unreachable(text),
+            404 if code != "NoSuchBucket" => Self::Missing,
+            _ if code == "RequestTimeTooSkewed" => {
+                Self::Refused(format!("{text}: the clock of this machine is wrong"))
+            }
+            _ => Self::Refused(text),
+        }
+    }
+}
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(text) | Self::Refused(text) => f.write_str(text),
+            Self::Missing => f.write_str("the storage doesn't have it"),
+        }
+    }
+}
+
+impl From<reqwest::Error> for Trouble {
+    fn from(error: reqwest::Error) -> Self {
+        // The address names the bucket and the database, which the log has anyway.
+        let mut text = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(error) = source {
+            text = format!("{text}: {error}");
+            source = error.source();
+        }
+        Self::Unreachable(text)
+    }
+}
+
+/// What is known about the database in a backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// It started and missed nothing. Also those from before there were marks, so that none of them is lost too early.
+    Whole,
+    /// It started, but points can be missing.
+    Damaged,
+    /// It didn't start.
+    Broken,
+    /// It was stopped, so nobody knows.
+    Unchecked,
+}
+
+impl Kind {
+    /// What follows the time in the name of a backup. Servers from before there were marks only see whole ones.
+    fn mark(self) -> &'static str {
+        match self {
+            Self::Whole => "",
+            Self::Damaged => ".damaged",
+            Self::Broken => ".broken",
+            Self::Unchecked => ".unchecked",
+        }
+    }
+}
+
+/// Before the time at which a good backup was stored again.
+const AGAIN: &str = ".again-";
+
+/// A backup in the storage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stored {
+    /// Such as `2026-12-15T03-00-00Z`, or `2026-12-15T03-00-00Z.damaged`.
+    pub name: String,
+    /// When it was made.
+    pub at: i64,
+    /// When it was stored last. The bucket deletes it some days after that.
+    pub stored_at: i64,
+    pub kind: Kind,
+    pub bytes: u64,
+}
+
+impl Stored {
+    /// Reads the name of a backup. Returns `None` for any other name.
+    pub fn read(name: &str, bytes: u64) -> Option<Self> {
+        let (time, mark) = name.split_at_checked(name.find('.').unwrap_or(name.len()))?;
+        let at = read_stamp(time)?;
+        let kinds = [Kind::Whole, Kind::Damaged, Kind::Broken, Kind::Unchecked];
+        let (kind, stored_at) = match mark.strip_prefix(AGAIN) {
+            Some(again) => (Kind::Whole, read_stamp(again)?),
+            None => (kinds.into_iter().find(|kind| kind.mark() == mark)?, at),
+        };
+        Some(Self {
+            name: name.to_owned(),
+            at,
+            stored_at,
+            kind,
+            bytes,
+        })
+    }
+
+    /// The name for another copy of it.
+    fn again(&self, now: i64) -> String {
+        format!("{}{AGAIN}{}", stamp(self.at), stamp(now))
+    }
+}
+
+/// Every backup of a database in the order in which they are worth restoring: the newest first, but those of a database
+/// that didn't start after all others.
+pub async fn list(
+    http: &reqwest::Client,
+    backups: &Backups,
+    database: Uuid,
+) -> Result<Vec<Stored>, Trouble> {
+    let folder = Backups::folder(database);
+    let mut found: Vec<Stored> = Vec::new();
+    let mut after = String::new();
+    loop {
+        // In the order of their names, as the signature needs them.
+        let mut query = vec![("list-type", "2"), ("prefix", folder.as_str())];
+        if !after.is_empty() {
+            query.push(("start-after", after.as_str()));
+        }
+        let (url, headers) = sign(backups, &Method::GET, None, &query, time::now())
+            .map_err(|error| Trouble::Refused(format!("{error:#}")))?;
+        let request = http.get(url).headers(headers);
+        let response = request.timeout(ANSWER_TIMEOUT).send().await?;
+        if !response.status().is_success() {
+            return Err(match Trouble::from(response).await {
+                // A list can't be missing, so the address is wrong.
+                Trouble::Missing => Trouble::Refused("the storage has no such bucket".to_owned()),
+                trouble => trouble,
+            });
+        }
+        let page = response.text().await?;
+        if !page.contains("<ListBucketResult") {
+            let text = "what answers at BACKUP_URL isn't a storage that speaks S3";
+            return Err(Trouble::Refused(text.to_owned()));
+        }
+        found.extend(
+            between(&page, "<Contents>", "</Contents>").filter_map(|entry| {
+                let name = between(entry, "<Key>", "</Key>").next()?;
+                let name = name.strip_prefix(&folder)?.strip_suffix(".nbk")?;
+                let bytes = between(entry, "<Size>", "</Size>").next()?.parse().ok()?;
+                Stored::read(name, bytes)
+            }),
+        );
+        let last = between(&page, "<Key>", "</Key>").last().unwrap_or("");
+        if !page.contains("<IsTruncated>true</IsTruncated>") || last <= after.as_str() {
+            break;
+        }
+        after = last.to_owned();
+    }
+    sort(&mut found);
+    Ok(found)
+}
+
+fn sort(backups: &mut [Stored]) {
+    backups.sort_by_key(|stored| {
+        std::cmp::Reverse((stored.kind != Kind::Broken, stored.at, stored.stored_at))
+    });
+}
+
+/// Stores a backup under another name as well, without sending it again.
+async fn copy(
+    http: &reqwest::Client,
+    backups: &Backups,
+    database: Uuid,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<()> {
+    let source = format!("/{}/{}", backups.bucket, Backups::name(database, from));
+    let to = Backups::name(database, to);
+    let (url, headers) = sign_copy(
+        backups,
+        &Method::PUT,
+        Some(&to),
+        &[],
+        time::now(),
+        Some(&source),
+    )?;
+    let request = http.put(url).headers(headers).header(CONTENT_LENGTH, 0);
+    let response = request.timeout(TRANSFER_TIMEOUT).send().await?;
+    if !response.status().is_success() {
+        bail!("{}", Trouble::from(response).await);
+    }
+    // A storage can begin with a good answer, and only then notice that it didn't work.
+    let answer = response.text().await?;
+    if !answer.contains("<CopyObjectResult") {
+        let code = between(&answer, "<Code>", "</Code>").next();
+        bail!(
+            "the storage didn't copy it: {}",
+            code.unwrap_or("it doesn't say why")
+        );
+    }
+    Ok(())
+}
+
+/// Every text between two marks. The names of backups need no more of XML than that.
+fn between<'a>(text: &'a str, start: &'a str, end: &'a str) -> impl Iterator<Item = &'a str> {
+    text.split(start)
+        .skip(1)
+        .filter_map(move |rest| Some(rest.split_once(end)?.0))
+}
+
+/// Writes a backup to a file while it arrives, so that its size doesn't matter for the memory.
+pub async fn download(
     http: &reqwest::Client,
     backups: &Backups,
     name: &str,
     file: &Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Result<(), Trouble>> {
     use tokio::io::AsyncWriteExt;
-    let (url, headers) = sign(backups, &Method::GET, name, time::now())?;
-    let mut response = http
-        .get(url)
-        .headers(headers)
-        .timeout(TRANSFER_TIMEOUT)
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        bail!(
-            "the storage answered {status} for {name}: {}",
-            response.text().await.unwrap_or_default()
-        );
-    }
+    let (url, headers) = sign(backups, &Method::GET, Some(name), &[], time::now())?;
+    let request = http.get(url).headers(headers).timeout(TRANSFER_TIMEOUT);
+    let mut response = match request.send().await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => return Ok(Err(Trouble::from(response).await)),
+        Err(error) => return Ok(Err(error.into())),
+    };
     let mut out = tokio::fs::File::create(file).await?;
-    while let Some(chunk) = response.chunk().await? {
-        out.write_all(&chunk).await?;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => out.write_all(&chunk).await?,
+            Ok(None) => break,
+            Err(error) => return Ok(Err(error.into())),
+        }
     }
     out.sync_all().await?;
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Signs a request as S3 expects it, with AWS's signature version 4. R2's region is always `auto`. The content is
@@ -449,20 +886,49 @@ async fn download(
 fn sign(
     backups: &Backups,
     method: &Method,
-    name: &str,
+    name: Option<&str>,
+    query: &[(&str, &str)],
     now: i64,
+) -> anyhow::Result<(Url, reqwest::header::HeaderMap)> {
+    sign_copy(backups, method, name, query, now, None)
+}
+
+/// The same for a request that copies `source`, which the signature has to name.
+fn sign_copy(
+    backups: &Backups,
+    method: &Method,
+    name: Option<&str>,
+    query: &[(&str, &str)],
+    now: i64,
+    source: Option<&str>,
 ) -> anyhow::Result<(Url, reqwest::header::HeaderMap)> {
     let host = match (backups.url.host_str(), backups.url.port()) {
         (Some(host), Some(port)) => format!("{host}:{port}"),
         (Some(host), None) => host.to_owned(),
         (None, _) => bail!("BACKUP_URL has no host"),
     };
-    let path = format!("/{}/{name}", backups.bucket);
-    let url = backups.url.join(&path)?;
+    let path = match name {
+        Some(name) => format!("/{}/{name}", backups.bucket),
+        None => format!("/{}", backups.bucket),
+    };
+    let query: Vec<_> = query
+        .iter()
+        .map(|(name, value)| format!("{name}={}", escaped(value)))
+        .collect();
+    let query = query.join("&");
+    let mut url = backups.url.join(&path)?;
+    url.set_query(Some(query.as_str()).filter(|query| !query.is_empty()));
     let (date, day) = (amz_date(now), &amz_date(now)[..8]);
+    let (copied, signed) = match source {
+        Some(source) => (
+            format!("x-amz-copy-source:{source}\n"),
+            "host;x-amz-content-sha256;x-amz-copy-source;x-amz-date",
+        ),
+        None => (String::new(), "host;x-amz-content-sha256;x-amz-date"),
+    };
     let canonical = format!(
-        "{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:{date}\n\n\
-         host;x-amz-content-sha256;x-amz-date\nUNSIGNED-PAYLOAD"
+        "{method}\n{path}\n{query}\nhost:{host}\nx-amz-content-sha256:UNSIGNED-PAYLOAD\n{copied}x-amz-date:{date}\n\n\
+         {signed}\nUNSIGNED-PAYLOAD"
     );
     let scope = format!("{day}/auto/s3/aws4_request");
     let to_sign = format!(
@@ -475,15 +941,30 @@ fn sign(
     }
     let signature = hex(&hmac(&key, &to_sign)?);
     let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, \
          Signature={signature}",
         backups.access_key_id
     );
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-amz-date", date.parse()?);
     headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse()?);
+    if let Some(source) = source {
+        headers.insert("x-amz-copy-source", source.parse()?);
+    }
     headers.insert(reqwest::header::AUTHORIZATION, authorization.parse()?);
     Ok((url, headers))
+}
+
+/// As the signature needs a value in an address: everything but the plainest letters as `%` and two digits.
+fn escaped(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 fn hmac(key: &[u8], text: &str) -> anyhow::Result<Vec<u8>> {
@@ -530,63 +1011,40 @@ fn amz_date(ms: i64) -> String {
 }
 
 /// Such as `2026-12-15T03-00-00Z`, which sorts by time and needs no escaping in an address.
-fn stamp(ms: i64) -> String {
+pub fn stamp(ms: i64) -> String {
     let [year, month, day, hour, minute, second] = utc(ms);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}-{minute:02}-{second:02}Z")
 }
 
-/// `nova-console restore <database> <backup>`: puts a backup in place of a database. The console has to be stopped,
-/// and keeps the database as it was next to it.
-pub async fn restore(arguments: &[String]) -> anyhow::Result<()> {
-    let [database, backup] = arguments else {
-        bail!(
-            "use: nova-console restore <database> <backup>, such as \
-             nova-console restore 1d3514ef-09fc-45b2-b5ed-5194dcc86139 2026-12-15T03-00-00Z"
-        );
-    };
-    let database: Uuid = database
-        .parse()
-        .context("the database is named by its id")?;
-    let config = crate::config::Config::load()?;
-    let backups = config
-        .backups
-        .as_ref()
-        .context("BACKUP_URL is not set, so there are no backups")?;
-    let stamp = backup
-        .trim_end_matches(".nbk")
-        .rsplit('/')
-        .next()
-        .unwrap_or(backup);
-    let name = Backups::name(database, stamp);
-    let root = &config.data_dir;
-    let staging = root.join(".backups");
-    fs::create_dir_all(&staging)?;
-    let packed = staging.join(format!("{database}.restore.nbk"));
-    let unpacked = staging.join(format!("{database}.restore"));
-    remove(&unpacked)?;
-    let http = reqwest::Client::builder()
-        .user_agent("nova-console")
-        .build()?;
-    println!("Downloading {name}");
-    download(&http, backups, &name, &packed).await?;
-    println!("Decrypting and unpacking");
-    let (from, to, key) = (packed.clone(), unpacked.clone(), backups.key);
-    let unpacked_result = blocking(move || unpack(&from, &to, &key)).await;
-    remove(&packed)?;
-    unpacked_result?;
-    let target: PathBuf = root.join(database.to_string());
-    if target.exists() {
-        let kept = root.join(format!("{database}.before-{}", self::stamp(time::now())));
-        fs::rename(&target, &kept)?;
-        println!("The database as it was is in {}", kept.display());
+/// The time in the name of a backup, or `None` for any other name.
+pub fn read_stamp(text: &str) -> Option<i64> {
+    if text.len() != 20 {
+        return None;
     }
-    fs::rename(&unpacked, &target)?;
-    println!("Restored. Start the console again.");
-    Ok(())
+    let parts: Vec<i64> = text
+        .strip_suffix('Z')?
+        .split(['-', 'T'])
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    let [year, month, day, hour, minute, second] = parts.try_into().ok()?;
+    if !(1..=12).contains(&month) || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    // Howard Hinnant's `days_from_civil`.
+    let shifted = if month > 2 { year } else { year - 1 };
+    let era = shifted.div_euclid(400);
+    let of_era = shifted - era * 400;
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    let ms = days * DAY + hour * HOUR + (minute * 60 + second) * 1000;
+    // Written again, it is only the same if every part was possible.
+    (stamp(ms) == text).then_some(ms)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
@@ -623,7 +1081,10 @@ mod tests {
         let name = format!("checks/server-test-{}.nbk", Uuid::new_v4());
         let http = reqwest::Client::new();
         let bytes = upload(&http, &backups, &name, &packed).await.unwrap();
-        download(&http, &backups, &name, &fetched).await.unwrap();
+        let answer = download(&http, &backups, &name, &fetched).await.unwrap();
+        answer.unwrap();
+        // The list needs another signature. This one is of a database that doesn't exist.
+        assert_eq!(list(&http, &backups, Uuid::new_v4()).await.unwrap(), []);
         assert_eq!(fs::read(&fetched).unwrap(), fs::read(&packed).unwrap());
         unpack(&fetched, &back, &backups.key).unwrap();
         assert_eq!(fs::read(back.join("segment")).unwrap(), large);
@@ -635,16 +1096,75 @@ mod tests {
     #[test]
     fn times_are_written_in_utc() {
         assert_eq!(stamp(1_797_287_400_000), "2026-12-14T22-30-00Z");
+        for ms in [0, 951_782_400_000, 1_709_164_799_000, 1_797_287_400_000] {
+            assert_eq!(read_stamp(&stamp(ms)), Some(ms));
+        }
+        for wrong in [
+            "2026-02-30T00-00-00Z",
+            "2026-13-01T00-00-00Z",
+            "2026-12-14T24-00-00Z",
+            "2026-12-14 22-30-00Z",
+            "2026-12-14T22-30-00",
+            "",
+        ] {
+            assert_eq!(read_stamp(wrong), None, "{wrong}");
+        }
         assert_eq!(amz_date(0), "19700101T000000Z");
         assert_eq!(amz_date(951_782_400_000), "20000229T000000Z");
     }
 
     #[test]
+    fn names_say_what_a_backup_is_worth() {
+        let read = |name: &str| Stored::read(name, 1).unwrap();
+        let [monday, tuesday, friday] = [14, 15, 18].map(|day| format!("2026-12-{day}T03-00-00Z"));
+        // Servers from before there were marks only wrote names like this one.
+        assert_eq!(read(&monday).kind, Kind::Whole);
+        for kind in [Kind::Whole, Kind::Damaged, Kind::Broken, Kind::Unchecked] {
+            let stored = read(&format!("{tuesday}{}", kind.mark()));
+            assert_eq!((stored.kind, stored.at), (kind, stored.stored_at));
+        }
+        let again = read(&read(&monday).again(read_stamp(&friday).unwrap()));
+        assert_eq!(again.name, format!("{monday}.again-{friday}"));
+        assert_eq!((again.kind, again.at), (Kind::Whole, read(&monday).at));
+        assert_eq!(again.stored_at, read(&friday).at);
+        // Stored once more, the name doesn't grow.
+        assert_eq!(again.again(again.stored_at).len(), again.name.len());
+        for wrong in [
+            "",
+            ".",
+            ".damaged",
+            "2026-12-15",
+            "2026-12-15T03-00-00Z.",
+            "2026-12-15T03-00-00Z.again-x",
+        ] {
+            assert_eq!(Stored::read(wrong, 1), None, "{wrong}");
+        }
+
+        let names = [
+            format!("{friday}.broken"),
+            monday.clone(),
+            again.name.clone(),
+            format!("{tuesday}.damaged"),
+            format!("{tuesday}.unchecked"),
+        ];
+        let mut all: Vec<Stored> = names.iter().map(|name| read(name)).collect();
+        assert_eq!(last_good(&all).unwrap().name, again.name);
+        sort(&mut all);
+        let sorted: Vec<&str> = all.iter().map(|stored| stored.name.as_str()).collect();
+        // Those of a database that didn't start are the last resort, and what is as old stays as it was listed.
+        assert_eq!(
+            sorted,
+            [&names[3], &names[4], &names[2], &names[1], &names[0]]
+        );
+        assert_eq!(last_good(&[read(&names[0]), read(&names[3])]), None);
+    }
+
+    #[test]
     fn the_next_backup_is_always_ahead() {
         let three = 3 * HOUR;
-        assert_eq!(until(3, 0), three);
-        assert_eq!(until(3, three), DAY);
-        assert_eq!(until(3, three + 1), DAY - 1);
+        assert_eq!(until(3, 0, DAY), three);
+        assert_eq!(until(3, three, DAY), DAY);
+        assert_eq!(until(3, three + 1, DAY), DAY - 1);
     }
 
     #[test]
@@ -661,17 +1181,20 @@ mod tests {
         let (packed, back) = (work.join("packed.nbk"), work.join("back"));
         let key = [7; 32];
         pack(&source, &packed, &key).unwrap();
+        assert!(check(&packed, &key).unwrap() > 0);
         unpack(&packed, &back, &key).unwrap();
         assert_eq!(fs::read(back.join("segments/one")).unwrap(), large);
         assert!(back.join("RULES").exists());
 
         // Another key, or a changed byte, opens nothing.
         assert!(unpack(&packed, &work.join("wrong-key"), &[8; 32]).is_err());
+        assert!(check(&packed, &[8; 32]).is_err());
         let mut changed = fs::read(&packed).unwrap();
         let middle = changed.len() / 2;
         changed[middle] ^= 1;
         fs::write(&packed, &changed).unwrap();
         assert!(unpack(&packed, &work.join("changed"), &key).is_err());
+        assert!(check(&packed, &key).is_err());
         let _ = fs::remove_dir_all(source);
         let _ = fs::remove_dir_all(work);
     }

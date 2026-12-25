@@ -436,6 +436,10 @@ pub struct FailoverReport {
     lease_until: Option<Millis>,
     /// Voters that this one heard from within a lease, itself included.
     pub reachable: usize,
+    /// How long a lease of the primary lasts from when it gets one.
+    pub lease: Duration,
+    /// How old the data of a replica may be that takes over.
+    pub max_lag: Duration,
     /// Elections that this server won.
     pub wins: u64,
     /// Messages for other voters that were dropped because their connection was too slow or remade.
@@ -530,6 +534,8 @@ impl Voting {
             mode: plan.mode,
             voters: plan.voters.len(),
             reachable: 1,
+            lease: Duration::from_millis(plan.timing.lease_ms),
+            max_lag: Duration::from_millis(plan.max_lag_ms),
             ..FailoverReport::default()
         };
         Self {
@@ -1221,7 +1227,8 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
     // stop its beats and answers, and hold up a handover.
     // The role first, since the term is stored before it. A term older than the one being stored is still true of the
     // data: a replica stores a new term before it takes changes of that term, and a new primary confirms nothing before
-    // its term is stored, so the older term hides no confirmed change from the voters.
+    // its term is stored, so the older term hides no confirmed change from the voters. The position is what the engine
+    // has, which is never less than what this server confirmed as stored, so it hides nothing either.
     let role = hub.role();
     let term = hub.last_term();
     let position = Position::new(hub.engine.replication_position().unwrap_or(0));
@@ -1241,8 +1248,6 @@ fn history_of(hub: &Hub, plan: &Plan, witness: bool) -> (History, bool) {
     (History { term, position }, may_stand)
 }
 
-/// Does what the voter returned, in order. Stops at the first `VOTES` that can't be stored, so that nothing after it
-/// leaves.
 /// Takes what only the voter task uses, once.
 fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
@@ -1256,6 +1261,8 @@ struct Voter<'a> {
     standing: &'a mut Option<Stand>,
 }
 
+/// Does what the voter returned, in order. Stops at the first `VOTES` that can't be stored, so that nothing after it
+/// leaves.
 async fn carry_out(
     hub: &Arc<Hub>,
     task: &mut Voter<'_>,

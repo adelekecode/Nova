@@ -43,6 +43,12 @@ pub struct Preview {
     pub returning_points: u64,
     /// Rollups whose values would be deleted or calculated again.
     pub rollups: u64,
+    /// Periods of these rollups that a deletion covers whole, and whose values would go, counted once for each rollup.
+    /// Only those between the earliest and the latest point of the database are counted, but not all need to have
+    /// values.
+    pub periods_removed: u64,
+    /// Periods that a deletion covers in part, whose values would be calculated again from the points that are left.
+    pub periods_recalculated: u64,
     /// Blocks that can't be read. Their points aren't counted.
     pub blocks_lost: u64,
 }
@@ -167,8 +173,11 @@ impl Engine {
         let lost = self.count(target.metric(), &cutoffs, &mut counting, |key| {
             target.includes(key).then_some(range)
         })?;
+        let (periods_removed, periods_recalculated) = values.periods(shared.read_memory().span());
         Ok(Preview {
             rollups: values.rollups() as u64,
+            periods_removed,
+            periods_recalculated,
             ..lost
         })
     }

@@ -11,7 +11,7 @@ use nova_protocol::timeseries::{
 };
 use nova_types::{LabelFilter, Retention};
 
-const COMMANDS: [&str; 7] = [
+const COMMANDS: [&str; 10] = [
     "TS.CREATE",
     "TS.ADD",
     "TS.MADD",
@@ -19,6 +19,9 @@ const COMMANDS: [&str; 7] = [
     "TS.RANGE",
     "TS.MGET",
     "TS.MRANGE",
+    "TS.INFO",
+    "TS.CREATERULE",
+    "TS.DELETERULE",
 ];
 
 /// Words that mean something in these commands. Random text almost never spells one.
@@ -82,9 +85,11 @@ const WORDS: [&str; 56] = [
 ];
 
 /// Options with their values, since words rarely follow each other in an order that makes sense.
-const OPTIONS: [&str; 12] = [
+const OPTIONS: [&str; 14] = [
     "cpu 1 2",
     "- +",
+    "cpu avg1",
+    "AGGREGATION max 60000 0",
     "RETENTION 5000",
     "ON_DUPLICATE LAST",
     "LABELS host a",
@@ -137,11 +142,12 @@ fn check(command: &TimeSeriesCommand, arguments: &[String]) {
     match command {
         TimeSeriesCommand::AddMany(points) => assert_eq!(points.len() * 3, arguments.len()),
         TimeSeriesCommand::Range(_, range) => check_range(range),
-        TimeSeriesCommand::GetMany(search) => check_search(search, arguments),
+        TimeSeriesCommand::GetMany(search, _) => check_search(search, arguments),
         TimeSeriesCommand::RangeMany(search, range) => {
             check_range(range);
             check_search(search, arguments);
         }
+        TimeSeriesCommand::CreateRule(rule) => assert!(rule.width_ms > 0),
         _ => {}
     }
 }
@@ -185,7 +191,7 @@ fn check_list(values: &[String]) {
         format!("host=({})", quoted.join(" , ")),
     ];
     match parse("TS.MGET", &words) {
-        Ok(TimeSeriesCommand::GetMany(search)) => {
+        Ok(TimeSeriesCommand::GetMany(search, _)) => {
             assert!(search.filters[0].values.iter().eq(values), "{words:?}");
         }
         other => panic!("{words:?}: {other:?}"),
@@ -225,23 +231,49 @@ fn write(command: &TimeSeriesCommand) -> Option<Vec<String>> {
                 add(&point.value);
             }
         }
-        TimeSeriesCommand::Get(series) => {
+        TimeSeriesCommand::Get(series, latest) => {
             add(&"TS.GET");
             add(series);
+            if *latest {
+                add(&"LATEST");
+            }
         }
         TimeSeriesCommand::Range(series, range) => {
             add(&"TS.RANGE");
             add(series);
             words.extend(range_options(range));
         }
-        TimeSeriesCommand::GetMany(search) => {
+        TimeSeriesCommand::GetMany(search, latest) => {
             add(&"TS.MGET");
+            if *latest {
+                add(&"LATEST");
+            }
             words.extend(search_options(search)?);
         }
         TimeSeriesCommand::RangeMany(search, range) => {
             add(&"TS.MRANGE");
             words.extend(range_options(range));
             words.extend(search_options(search)?);
+        }
+        TimeSeriesCommand::Info(series) => {
+            add(&"TS.INFO");
+            add(series);
+        }
+        TimeSeriesCommand::CreateRule(rule) => {
+            add(&"TS.CREATERULE");
+            add(&rule.source);
+            add(&rule.destination);
+            add(&"AGGREGATION");
+            add(&format!("{:?}", rule.function));
+            add(&rule.width_ms);
+        }
+        TimeSeriesCommand::DeleteRule {
+            source,
+            destination,
+        } => {
+            add(&"TS.DELETERULE");
+            add(source);
+            add(destination);
         }
     }
     Some(words)
@@ -265,6 +297,9 @@ fn create_options(options: &CreateOptions) -> Vec<String> {
 fn range_options(range: &RangeOptions) -> Vec<String> {
     let mut words = vec![range.start.to_string(), range.end.to_string()];
     let mut add = |word: &dyn ToString| words.push(word.to_string());
+    if range.latest {
+        add(&"LATEST");
+    }
     if let Some(count) = range.count {
         add(&"COUNT");
         add(&count);

@@ -73,21 +73,28 @@ LIMITS = {
     "file_count": 8.0,
     "series": 50.0,
 }
+# What the allocator says about the memory, on builds that have jemalloc. They are fitted as the others but not judged:
+# the bytes in use growing are a leak, and only the bytes it holds growing are the allocator keeping freed pages.
+SHOWN = ["allocated_mib", "allocator_resident_mib"]
 COLUMNS = [
-    "seconds", "process", "uptime", "resident_mib", "open_files", "disk_mib", "file_count", "series",
+    "seconds", "process", "uptime", "resident_mib", *SHOWN, "open_files", "disk_mib", "file_count", "series",
     "nova_memory_mib", "points_expired", "merges_waiting", "merge_waiting_mib", "failing", "unusable_segments",
     "damaged_logs", "confirmed_batches", "p99_ms", "slowest_ms",
 ]
 METRICS = [
     "nova_memory_bytes", "nova_points_expired_total", "nova_series", "nova_merges_waiting", "nova_merge_waiting_bytes",
-    "nova_failing", "nova_unusable_segments", "nova_damaged_logs",
+    "nova_failing", "nova_unusable_segments", "nova_damaged_logs", "nova_allocator_allocated_bytes",
+    "nova_allocator_resident_bytes",
 ]
 
 
-def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def free_ports(count):
+    """Returns ports that nothing uses. All are held until the last is found, so that none comes twice."""
+    listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(count)]
+    ports = [listener.getsockname()[1] for listener in listeners]
+    for listener in listeners:
+        listener.close()
+    return ports
 
 
 def now_ms():
@@ -177,8 +184,9 @@ class Nova:
         self.program, self.work, self.options = program, work, options
         self.data = work / "data"
         self.backups = work / "backups"
-        self.address = ("127.0.0.1", free_port())
-        self.status = f"127.0.0.1:{free_port()}"
+        port, status_port = free_ports(2)
+        self.address = ("127.0.0.1", port)
+        self.status = f"127.0.0.1:{status_port}"
         self.process = None
         self.starts = []
         self.started_at = time.monotonic()
@@ -593,7 +601,8 @@ def judge_growth(samples, settle_seconds, restart_settle_seconds, limits):
     """Fits a line through the samples of each stretch without a restart, after the first expiry and a while after each
     restart, with one slope for all stretches. Returns a row for each measure: its slope per hour, the standard error of
     the slope, the limit, the smallest leak that the samples could show, and the verdict, which is "pass", "fail", or
-    "not judged". A slope fails if it is above the limit and more than three standard errors above zero."""
+    "not judged". A slope fails if it is above the limit and more than three standard errors above zero. A measure
+    without a limit is only shown."""
     rows = []
     for key, limit in limits.items():
         by_process = collections.defaultdict(list)
@@ -623,6 +632,9 @@ def judge_growth(samples, settle_seconds, restart_settle_seconds, limits):
         residuals = sum((y - mean_y - slope * (t - mean_t)) ** 2
                         for points, (mean_t, mean_y) in zip(stretches, means) for t, y in points)
         error = math.sqrt(residuals / freedom / sxx)
+        if limit is None:
+            rows.append(row | {"slope": slope, "error": error, "verdict": "shown"})
+            continue
         failed = slope > limit and slope > 3 * error
         # A leak of this size would be above the limit and three standard errors, with two more to spare.
         smallest = max(limit, 3 * error) + 2 * error
@@ -632,7 +644,7 @@ def judge_growth(samples, settle_seconds, restart_settle_seconds, limits):
 
 
 def overall(rows):
-    verdicts = {row["verdict"] for row in rows}
+    verdicts = {row["verdict"] for row in rows if row["limit"] is not None}
     if "fail" in verdicts:
         return "fail"
     if "not judged" in verdicts:
@@ -680,15 +692,23 @@ def self_check():
         slope = "-" if row["slope"] is None else f"{row['slope']:+.2f} ± {row['error']:.2f} MiB/h"
         print(f"{'ok' if verdict == expected else 'WRONG':5} {name}: {verdict} ({slope}), expected {expected}")
         right &= verdict == expected
+    # A measure that is only shown never decides, however it grows.
+    samples = [sample | {"allocated_mib": sample["resident_mib"]} for sample in made_up(5, 200, 4, seed=4)]
+    rows = judge_growth(samples, settle, restart_settle, {"allocated_mib": None})
+    verdict, expected = overall(rows), "pass"
+    print(f"{'ok' if verdict == expected else 'WRONG':5} a leak in a measure that is only shown: {verdict} "
+          f"({rows[0]['slope']:+.2f} MiB/h, {rows[0]['verdict']}), expected {expected}")
+    right &= verdict == expected
     return right
 
 
 def table(rows):
-    lines = [f"{'measure':<16}{'samples':>8}{'slope per hour':>22}{'limit':>9}{'smallest leak seen':>20}  verdict"]
+    lines = [f"{'measure':<24}{'samples':>8}{'slope per hour':>22}{'limit':>9}{'smallest leak seen':>20}  verdict"]
     for row in rows:
         slope = "-" if row["slope"] is None else f"{row['slope']:+.3f} ± {row['error']:.3f}"
         smallest = "-" if row["smallest"] is None else f"{row['smallest']:.3f}"
-        lines.append(f"{row['measure']:<16}{row['samples']:>8}{slope:>22}{row['limit']:>9g}{smallest:>20}  "
+        limit = "-" if row["limit"] is None else f"{row['limit']:g}"
+        lines.append(f"{row['measure']:<24}{row['samples']:>8}{slope:>22}{limit:>9}{smallest:>20}  "
                      f"{row['verdict']}")
     return "\n".join(lines)
 
@@ -713,6 +733,8 @@ def sample_now(nova, load, started):
         "disk_mib": round(size / MIB, 2),
         "file_count": count,
         "series": found["nova_series"],
+        "allocated_mib": mib("nova_allocator_allocated_bytes"),
+        "allocator_resident_mib": mib("nova_allocator_resident_bytes"),
         "nova_memory_mib": mib("nova_memory_bytes"),
         "points_expired": found["nova_points_expired_total"],
         "merges_waiting": found["nova_merges_waiting"],
@@ -884,7 +906,8 @@ def main():
     if len(nova.starts) > 2 and nova.starts[-1] > nova.starts[0] * 3 + 2:
         failures.append(f"Nova started in {nova.starts[-1]:.1f} s at last, against {nova.starts[0]:.1f} s at first")
     failures += faults(samples, settle_seconds)
-    rows = judge_growth(samples, settle_seconds, 60 * options.restart_settle_minutes, limits)
+    shown = dict.fromkeys(SHOWN)
+    rows = judge_growth(samples, settle_seconds, 60 * options.restart_settle_minutes, limits | shown)
     print(f"\nGrowth after {settle_seconds / 60:.0f} minutes, per hour:\n{table(rows)}")
     verdict = overall(rows)
     if verdict == "fail":

@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Link,
   NavLink,
   Outlet,
+  useLocation,
   useNavigate,
   useOutletContext,
   useParams,
@@ -15,14 +16,18 @@ import {
   type Metric,
   type User,
 } from "../lib/api.ts";
+import { moment } from "../lib/format.ts";
+import { say } from "../lib/say.ts";
 import { useResource, useTheme, type Resource } from "../lib/hooks.ts";
 import {
   Button,
+  Dialog,
   IconButton,
   Menu,
   menuItem,
   Problem,
   StateLabel,
+  states,
 } from "../ui/basics.tsx";
 import { Icon, Logo, Wordmark, type IconName } from "../ui/icons.tsx";
 import { NotFound } from "../pages/not-found.tsx";
@@ -41,6 +46,7 @@ export const PAGES: [path: string, name: string, icon: IconName][] = [
   ["data", "Data", "data"],
   ["query", "Query", "query"],
   ["connect", "Connect", "connect"],
+  ["activity", "Activity", "clock"],
   ["settings", "Settings", "settings"],
 ];
 
@@ -69,6 +75,28 @@ export function Shell({ user }: { user: User }) {
     return () => removeEventListener("keydown", press);
   }, []);
 
+  // On a phone, the pages are a row that is wider than the screen. The one that is open should be in it.
+  const pages = useRef<HTMLElement>(null);
+  const { pathname } = useLocation();
+  const isLoaded = Boolean(current);
+  useEffect(() => {
+    const row = pages.current, open = row?.querySelector<HTMLElement>("[aria-current=page]");
+    if (row && open) row.scrollLeft = open.offsetLeft - row.offsetLeft - (row.clientWidth - open.offsetWidth) / 2;
+  }, [pathname, isLoaded]);
+
+  // Another page comes without the browser loading one, so that nothing says it.
+  const last = useRef(pathname);
+  useEffect(() => {
+    if (last.current === pathname) return;
+    last.current = pathname;
+    const timer = setTimeout(() => say(document.title), 300);
+    return () => clearTimeout(timer);
+  }, [pathname]);
+
+  const switchTheme = () => {
+    toggleTheme();
+    say(theme === "dark" ? "Light colors" : "Dark colors");
+  };
   const openNew = () => setNewOpen(true);
   const signOut = async () => {
     if (
@@ -83,8 +111,14 @@ export function Shell({ user }: { user: User }) {
 
   return (
     <TourGuide>
+      <a
+        href="#content"
+        className="sr-only z-40 rounded-md bg-button text-on-button focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:px-4 focus:py-2"
+      >
+        Skip to the page
+      </a>
       <div className="min-h-svh lg:grid lg:grid-cols-[15.5rem_minmax(0,1fr)]">
-        <aside className="z-20 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 border-b border-line bg-surface px-3 pt-2.5 lg:sticky lg:top-0 lg:h-svh lg:grid-cols-[minmax(0,1fr)_auto] lg:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] lg:gap-y-3 lg:border-r lg:border-b-0 lg:pt-4">
+        <aside aria-label="Console" className="z-20 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 border-b border-line bg-surface px-3 pt-2.5 lg:sticky lg:top-0 lg:h-svh lg:grid-cols-[minmax(0,1fr)_auto] lg:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] lg:gap-y-3 lg:border-r lg:border-b-0 lg:pt-4">
           <Link
             to="/app"
             aria-label="All databases"
@@ -103,7 +137,7 @@ export function Shell({ user }: { user: User }) {
               button={
                 <span className="flex h-10 items-center gap-2.5 rounded-md border border-line-strong px-3 hover:bg-sunken lg:h-11">
                   <span
-                    className={`size-2 shrink-0 rounded-full ${current ? { running: "bg-good", starting: "bg-warning breathing", stopped: "bg-faint", failed: "bg-danger" }[current.state] : "bg-line-strong"}`}
+                    className={`size-2 shrink-0 rounded-full ${current ? { running: "bg-good", starting: "bg-warning breathing", restoring: "bg-warning breathing", stopped: "bg-faint", failed: "bg-danger" }[current.state] : "bg-line-strong"}`}
                   />
                   <span className="min-w-0 flex-1 truncate text-sm font-semibold">
                     {current?.name ?? "All databases"}
@@ -155,7 +189,7 @@ export function Shell({ user }: { user: User }) {
               <Account
                 user={user}
                 theme={theme}
-                toggleTheme={toggleTheme}
+                toggleTheme={switchTheme}
                 signOut={signOut}
                 side="below"
               />
@@ -163,6 +197,7 @@ export function Shell({ user }: { user: User }) {
           </div>
 
           <nav
+            ref={pages}
             aria-label="Database"
             className="scroll-x col-span-full flex min-h-2.5 gap-0.5 py-2 lg:row-start-3 lg:flex-col lg:self-start lg:py-0"
           >
@@ -194,14 +229,14 @@ export function Shell({ user }: { user: User }) {
             <Account
               user={user}
               theme={theme}
-              toggleTheme={toggleTheme}
+              toggleTheme={switchTheme}
               signOut={signOut}
               side="above"
             />
           </div>
         </aside>
 
-        <main className="min-w-0">
+        <main id="content" tabIndex={-1} className="min-w-0 outline-none">
           {Boolean(databases.error) && databases.data && (
             <div className="px-5 pt-5 sm:px-8">
               <Problem>
@@ -222,7 +257,7 @@ export function Shell({ user }: { user: User }) {
           databases={databases.data ?? []}
           current={current}
           openNew={openNew}
-          toggleTheme={toggleTheme}
+          toggleTheme={switchTheme}
         />
       </div>
     </TourGuide>
@@ -363,8 +398,87 @@ function Loaded({
   useEffect(() => {
     if (count) metrics.reload();
   }, [count, metrics.reload]);
+  const state = useRef(database.state);
+  useEffect(() => {
+    if (state.current === database.state) return;
+    state.current = database.state;
+    say(`${database.name}: ${states[database.state][0]}`);
+  }, [database.name, database.state]);
   return (
-    <Outlet context={{ ...shell, database, metrics } satisfies FrameContext} />
+    <>
+      {database.loss && database.state !== "restoring" && (
+        <LossNote database={database} onClosed={shell.databases.reload} />
+      )}
+      <Outlet
+        context={{ ...shell, database, metrics } satisfies FrameContext}
+      />
+    </>
+  );
+}
+
+/** Says once that points are missing, until its owner closes it. */
+function LossNote({
+  database: { id, loss },
+  onClosed,
+}: {
+  database: Database;
+  onClosed: () => void;
+}) {
+  const [error, setError] = useState<unknown>();
+  const close = () =>
+    call("POST", `/databases/${id}/loss-seen`).then(() => (say("Closed"), onClosed()), setError);
+  return (
+    <div className="mx-auto max-w-[1180px] px-5 pt-5 sm:px-8">
+      <div
+        role="status"
+        className="flex items-start gap-3 rounded-md border border-line bg-surface px-4 py-3 text-sm"
+      >
+        <Icon name="warning" className="mt-0.5 shrink-0 text-warning" />
+        <p className="min-w-0 flex-1">
+          The server lost the data of this database, and noticed it on{" "}
+          {moment(loss!.at)}.{" "}
+          {loss!.restored_from === null
+            ? "It started again without its old points. New ones are stored as always."
+            : `It was restored from its backup of ${moment(loss!.restored_from)}. Points that were written after that are missing, and those that were deleted after it are back.`}
+          {Boolean(error) && ` ${messageOf(error)}`}
+        </p>
+        <button
+          type="button"
+          className="shrink-0 font-semibold underline underline-offset-2"
+          onClick={close}
+        >
+          Close
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** What can be said about the backup from before something went wrong. Nobody but the people who run it can restore it. */
+const keptBackup = (at: number) =>
+  `Its backup of ${moment(at)}, from before that, is kept until the database is whole again. The people who run this console can put it back, but everything written after it would be gone then.`;
+
+/** Says that points of a running database can be missing, for as long as that is so. */
+export function DamageNote({ database: { damage, kept_backup } }: { database: Database }) {
+  if (!damage) return null;
+  return (
+    <section
+      aria-labelledby="damage"
+      className="mb-6 max-w-3xl rounded-xl border border-line bg-surface p-5 text-sm sm:p-6"
+    >
+      <h2 id="damage" className="title flex items-center gap-2.5 text-base">
+        <Icon name="warning" className="shrink-0 text-warning" />
+        Points may be missing
+      </h2>
+      <p className="mt-2 text-muted">
+        Some of what this database stored can't be read anymore. That was
+        noticed on {moment(damage.since)}. Programs can write and ask as
+        always, and answers have every point that is left.
+      </p>
+      {kept_backup !== null && (
+        <p className="mt-2 text-muted">{keptBackup(kept_backup)}</p>
+      )}
+    </section>
   );
 }
 
@@ -438,6 +552,82 @@ export const ChartSpace = ({ height }: { height: number }) => (
   </div>
 );
 
+/** Its files are missing, and it waits for its backup. */
+function Restoring({
+  database,
+  onStarted,
+}: {
+  database: Database;
+  onStarted: () => void;
+}) {
+  const [isAsking, setAsking] = useState(false);
+  const [isBusy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>();
+  const startEmpty = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await call("POST", `/databases/${database.id}/start-empty`);
+      setAsking(false);
+    } catch (error) {
+      setError(error);
+    }
+    onStarted();
+    setBusy(false);
+  };
+  return (
+    <section className="max-w-xl rounded-xl border border-line bg-surface p-7">
+      <StateLabel state={database.state} />
+      <h2 className="title mt-3 text-xl">
+        {database.problem
+          ? "The database waits for its backup"
+          : "The database is being restored"}
+      </h2>
+      <p className="mt-2 text-muted">
+        The server lost its data, so its last backup is put in its place.
+        Programs can't write or ask until then.
+      </p>
+      <p className="mt-2 text-muted">
+        {database.problem ?? "It starts by itself as soon as that is done."}
+      </p>
+      {database.problem && (
+        <Button look="quiet" className="mt-6" onClick={() => setAsking(true)}>
+          Start empty…
+        </Button>
+      )}
+      <Dialog
+        title="Start without the old data?"
+        isOpen={isAsking}
+        onClose={() => setAsking(false)}
+      >
+        <p className="text-muted">
+          <b className="text-ink">{database.name}</b> starts at once, without
+          any of its old points. Programs can write and ask again.
+        </p>
+        <p className="mt-3 text-muted">
+          The console stops waiting for the backup. It isn't deleted now, but
+          backups are only kept for about a week. The people who run this
+          console can put it back until then, and it would replace what you
+          write from now on.
+        </p>
+        {Boolean(error) && (
+          <div className="mt-4">
+            <Problem>{messageOf(error)}</Problem>
+          </div>
+        )}
+        <div className="mt-6 flex justify-end gap-2">
+          <Button look="quiet" onClick={() => setAsking(false)}>
+            Keep waiting
+          </Button>
+          <Button isBusy={isBusy} onClick={startEmpty}>
+            {isBusy ? "Starting…" : "Start empty"}
+          </Button>
+        </div>
+      </Dialog>
+    </section>
+  );
+}
+
 /** Shown instead of a page that needs a running database. */
 export function NotRunning({
   database,
@@ -449,6 +639,8 @@ export function NotRunning({
   const [isBusy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
   const navigate = useNavigate();
+  if (database.state === "restoring")
+    return <Restoring database={database} onStarted={onStarted} />;
   const start = async () => {
     setBusy(true);
     setError(undefined);
@@ -467,7 +659,7 @@ export function NotRunning({
         {database.state === "starting"
           ? "The database is starting"
           : database.state === "failed"
-            ? "The database has stopped working"
+            ? "The database isn't running"
             : "The database is stopped"}
       </h2>
       <p className="mt-2 text-muted">
@@ -476,6 +668,17 @@ export function NotRunning({
           : (database.problem ??
             "Its data is kept. Programs can't write or ask until it is started again.")}
       </p>
+      {database.state === "failed" && (
+        <p className="mt-2 text-muted">
+          {database.failed_since !== null &&
+            `It hasn't worked since ${moment(database.failed_since)}. `}
+          Programs get an error until it runs again. What they send meanwhile
+          isn't kept, so they have to send it again.
+        </p>
+      )}
+      {database.state === "failed" && database.kept_backup !== null && (
+        <p className="mt-2 text-muted">{keptBackup(database.kept_backup)}</p>
+      )}
       {Boolean(error) && (
         <div className="mt-4">
           <Problem>{messageOf(error)}</Problem>
@@ -484,7 +687,11 @@ export function NotRunning({
       {database.state !== "starting" && (
         <div className="mt-6 flex gap-2">
           <Button icon="play" isBusy={isBusy} onClick={start}>
-            {isBusy ? "Starting…" : "Start it"}
+            {isBusy
+              ? "Starting…"
+              : database.state === "failed"
+                ? "Try now"
+                : "Start it"}
           </Button>
           <Button
             look="quiet"

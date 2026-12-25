@@ -154,6 +154,12 @@ function Card({
             {database.has_sample ? "Sample data · " : ""}Created{" "}
             {ago(database.created_at)}
           </p>
+          {database.damage && (
+            <p className="mt-1 flex items-center gap-1.5 text-[13px]">
+              <Icon name="warning" size={14} className="shrink-0 text-warning" />
+              Points may be missing
+            </p>
+          )}
         </div>
         <StateLabel state={database.state} />
       </div>
@@ -208,8 +214,12 @@ function Card({
               <p className="flex h-[52px] items-center text-[13px] text-muted">
                 {database.state === "starting"
                   ? "Ready in a moment."
-                  : database.state === "failed"
-                    ? "It stopped working. Open it to see why."
+                  : database.state === "restoring"
+                    ? database.problem
+                      ? "It waits for its backup. Open it to see why."
+                      : "Its backup is on the way."
+                    : database.state === "failed"
+                    ? "It isn't running. The server keeps trying to start it."
                     : !isRunning
                       ? "Stopped. Open it to start it."
                       : "Reading its metrics…"}

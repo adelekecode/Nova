@@ -1,10 +1,9 @@
 # RFC 0026: Automatic failover
 
 - Status: built, and off by default, but **not ready to be relied on yet**: the weekly test that cuts the network
-  between real processes has passed once, and an old primary follows the new one by itself only since December 2026,
-  which that test doesn't check yet. It builds on
-  [RFC 0021](0021-replication.md). The owner hasn't answered the [questions](#questions-for-the-owner) at the end yet, and
-  the code follows their recommendations
+  between real processes has only passed on 2026-12-22 and 2026-12-24. Only the second of these runs checked that an
+  old primary follows the new one by itself. It builds on [RFC 0021](0021-replication.md). The owner hasn't answered
+  the [questions](#questions-for-the-owner) at the end yet, and the code follows their recommendations
 - Roadmap: Milestone 11, "Automated failover design and failure model" and "Split-brain prevention", and Milestone 12,
   "Evaluate Raft or another consensus mechanism for metadata and failover coordination" (issue N-45)
 
@@ -407,6 +406,8 @@ be refused only when no such safe subset exists.
 | --- | --- |
 | `nova_failover_term` | The highest term that this voter knows |
 | `nova_failover_lease_seconds` | On the primary, how long its lease lasts still. 0 means that it refuses writes |
+| `nova_failover_lease_limit_seconds` | How long a lease lasts from when the primary gets one, from `failover_lease_ms` |
+| `nova_max_failover_lag_seconds` | How old a replica's data may be for it to take over by itself, from `max_failover_lag_ms`. A witness doesn't have it |
 | `nova_failover_voters_reachable` | How many voters answered in the last 4 s, this one included |
 | `nova_failovers_total` | Elections that this server won |
 | `nova_failover_messages_dropped_total` | Messages for other voters that were dropped, since their connection was too slow. A primary that gave up its lease repeats its `RELEASE` with every beat, so one lost message doesn't hold up a planned promotion |

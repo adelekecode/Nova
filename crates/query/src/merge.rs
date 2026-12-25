@@ -453,15 +453,18 @@ fn leave_out<'a>(columns: Columns<'a>, hidden: &[TimeRange]) -> Columns<'a> {
     if hidden.is_empty() {
         return columns;
     }
-    let is_visible = |timestamp: i64| {
-        let range = hidden.partition_point(|range| range.end() < timestamp);
-        hidden
-            .get(range)
-            .is_none_or(|range| !range.contains(timestamp))
-    };
-    let points = columns.timestamps.iter().zip(columns.values.iter());
-    let visible = points.filter(|(timestamp, _)| is_visible(**timestamp));
-    let (timestamps, values): (Vec<i64>, Vec<f64>) = visible.unzip();
+    let (mut timestamps, mut values) = (Vec::new(), Vec::new());
+    let (mut later, mut later_values) = (&*columns.timestamps, &*columns.values);
+    for range in hidden {
+        let visible = count_before(later, range.start());
+        timestamps.extend_from_slice(&later[..visible]);
+        values.extend_from_slice(&later_values[..visible]);
+        let after = range.end().checked_add(1);
+        let after = after.map_or(later.len(), |after| count_before(later, after));
+        (later, later_values) = (&later[after..], &later_values[after..]);
+    }
+    timestamps.extend_from_slice(later);
+    values.extend_from_slice(later_values);
     Columns {
         timestamps: timestamps.into(),
         values: values.into(),
@@ -482,7 +485,7 @@ fn verify<C>(info: &ChunkInfo<C>, columns: &Columns) -> Result<(), &'static str>
     {
         return Err("chunk covers a different time span than its description");
     }
-    if !timestamps.is_sorted_by(|a, b| a < b) {
+    if !nova_types::is_strictly_ascending(timestamps) {
         return Err("chunk timestamps are not strictly ascending");
     }
     Ok(())

@@ -8,7 +8,7 @@ use std::{
 };
 
 use nova_storage::{BackupFile, SegmentStore, copy_segment};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 use crate::layout::{
     self, NEWEST, PLAIN, SMALLEST, Series, VERSIONS, assert_holds, key, sample, write_segment,
@@ -18,6 +18,16 @@ const SEGMENT: &str = "00000000000000000001.seg";
 
 fn golden_directory(version: u32) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/golden/v{version}"))
+}
+
+/// Returns a copy of a golden store, since opening a store writes files into it.
+fn copy_of_golden_store(version: u32) -> TempDir {
+    let copy = tempdir().unwrap();
+    for entry in fs::read_dir(golden_directory(version)).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+    }
+    copy
 }
 
 #[test]
@@ -38,7 +48,8 @@ fn golden_files_match_the_documented_layout() {
 #[test]
 fn golden_stores_are_readable() {
     for version in VERSIONS {
-        let store = SegmentStore::open(golden_directory(version)).unwrap();
+        let directory = copy_of_golden_store(version);
+        let store = SegmentStore::open(directory.path()).unwrap();
 
         assert_eq!((store.generation(), store.first_log()), (7, 42));
         assert!(store.orphans().is_empty());
@@ -54,7 +65,8 @@ fn golden_stores_are_readable() {
 fn backups_have_the_same_bytes_as_golden_files() {
     for version in VERSIONS {
         let golden = golden_directory(version);
-        let store = SegmentStore::open(&golden).unwrap();
+        let directory = copy_of_golden_store(version);
+        let store = SegmentStore::open(directory.path()).unwrap();
         let backup = tempdir().unwrap();
         fs::create_dir(backup.path().join("segments")).unwrap();
         let copied = copy_segment(&store.segments()[0], backup.path(), |_| i64::MIN, |_| true);

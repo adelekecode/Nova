@@ -191,9 +191,7 @@ export function Prompt({
             autoComplete="off"
             aria-label="Command"
             placeholder="QUERY temperature -1h now AVG EVERY 5m"
-            role="combobox"
-            aria-expanded={isOffering}
-            aria-controls="offers"
+            aria-controls={isOffering ? "offers" : undefined}
             aria-autocomplete="list"
             aria-activedescendant={
               isOffering && chosen >= 0 ? `offer-${active}` : undefined

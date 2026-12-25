@@ -9,7 +9,8 @@ use std::{
 };
 
 use nova_index::{IndexLimits, SeriesIndex};
-use nova_storage::{Gap, Segment as DiskSegment, SegmentStore, WalRecord};
+use nova_query::{Incomplete, TimeRange};
+use nova_storage::{Gap, Segment as DiskSegment, SegmentStore, SegmentTimes, WalRecord};
 use nova_types::{IdMap, Point, SeriesId, SeriesKey, is_stale_marker};
 use tracing::warn;
 
@@ -94,10 +95,10 @@ pub struct Memory {
     /// What was deleted, but may still be in some of the segments. Kept here so that whoever locks the memory sees
     /// segments and deletions that belong together.
     deletions: Arc<Deletions>,
-    /// Live segments that can't be read, oldest first.
-    unusable: Arc<Vec<Unusable>>,
-    /// What segments had that this database never got.
-    left_out: Arc<LeftOut>,
+    /// How far each rollup is with the segments on disk. Kept here for the same reason.
+    rollups: Arc<Vec<RollupPlace>>,
+    /// Points of whole segments that can't be read, or that this database never got.
+    lost: Lost,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
     /// add theirs while others read, which is why this has a lock of its own.
     storing: Mutex<Vec<SeriesId>>,
@@ -109,6 +110,35 @@ pub struct Memory {
     /// When the log last said that there are nearly too many series.
     warned_of_series: Option<Instant>,
     limits: MemoryLimits,
+}
+
+/// How far a rollup is with the segments on disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RollupPlace {
+    /// The number of the rollup.
+    pub number: u64,
+    /// How many of the segments, from the oldest on, have no points that it lacks.
+    pub done: usize,
+    /// Until when its values can't be calculated again, because some of the points may be gone.
+    pub frozen: i64,
+}
+
+impl RollupPlace {
+    /// That of a rollup that isn't known yet.
+    const fn new(number: u64) -> Self {
+        Self {
+            number,
+            done: 0,
+            frozen: i64::MIN,
+        }
+    }
+
+    /// Finds that of a rollup.
+    pub fn find(places: &[Self], number: u64) -> Self {
+        let mut places = places.iter();
+        let place = places.find(|place| place.number == number);
+        place.copied().unwrap_or(Self::new(number))
+    }
 }
 
 /// What fills the memory when a write is refused, in bytes.
@@ -179,11 +209,16 @@ pub struct Unusable {
     number: u64,
     /// The copy of its index, if that can be read.
     index: Option<Arc<DiskSegment>>,
+    /// When its points are and how many it has, if that is known.
+    times: Option<SegmentTimes>,
+    /// Whether its file was deleted on purpose, since all of its points have expired.
+    is_released: bool,
 }
 
 impl Unusable {
     /// Returns the time in which it may have points of a series within a range, and how many at most, if that is
-    /// known. Without the copy of its index, that is the whole range.
+    /// known. Without the copy of its index, that is the part of the range in which it has points of any series, or all
+    /// of it if that isn't known either.
     pub fn missing(
         &self,
         key: &SeriesKey,
@@ -191,7 +226,11 @@ impl Unusable {
         end: i64,
     ) -> Option<((i64, i64), Option<u64>)> {
         let Some(index) = &self.index else {
-            return Some(((start, end), None));
+            let Some(times) = self.times else {
+                return Some(((start, end), None));
+            };
+            let (start, end) = (times.first.max(start), times.last.min(end));
+            return (start <= end).then_some(((start, end), Some(times.points)));
         };
         let blocks = index.get(key)?.blocks(start, end);
         let (mut first, mut last, mut points) = (i64::MAX, i64::MIN, 0_u64);
@@ -209,9 +248,91 @@ impl Unusable {
 /// Only notes in `GAPS` say what they were. Reads look them up by series, and in a short list for notes of every
 /// series, since a query reads many series.
 #[derive(Default)]
-pub struct LeftOut {
-    series: HashMap<SeriesKey, TimeRanges>,
+struct LeftOut {
+    series: HashMap<Arc<SeriesKey>, TimeRanges>,
     every: TimeRanges,
+}
+
+/// All that is known about points that can't be read because their whole segment can't, or isn't there.
+#[derive(Clone, Default)]
+pub struct Lost {
+    unusable: Arc<Vec<Unusable>>,
+    left_out: Arc<LeftOut>,
+}
+
+impl Lost {
+    /// Returns the times within a range in which a series may lack points, and how many at most, if that is known. The
+    /// series doesn't have to be in the index.
+    pub fn of(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> impl Iterator<Item = ((i64, i64), Option<u64>)> + '_ {
+        let unusable: Vec<_> = self
+            .unusable
+            .iter()
+            .filter_map(|segment| segment.missing(key, start, end))
+            .collect();
+        unusable
+            .into_iter()
+            .chain(self.left_out.missing(key, start, end))
+    }
+
+    /// Returns what [`Lost::of`] does, in the form in which answers have it.
+    pub fn of_series(
+        &self,
+        key: &SeriesKey,
+        start: i64,
+        end: i64,
+    ) -> impl Iterator<Item = Incomplete> + '_ {
+        let series = key.clone();
+        self.of(key, start, end)
+            .filter_map(move |((start, end), points)| {
+                Some(Incomplete {
+                    series: series.clone(),
+                    range: TimeRange::new(start, end).ok()?,
+                    points,
+                })
+            })
+    }
+
+    /// Returns whether a series is known to lack points, so that the index needs it even if it has no others. A segment
+    /// that was deleted on purpose has only points that expired.
+    fn names(&self, key: &SeriesKey) -> bool {
+        let mut needed = self.unusable.iter().filter(|segment| !segment.is_released);
+        self.left_out.series.contains_key(key)
+            || needed.any(|segment| {
+                let index = segment.index.as_ref();
+                index.is_some_and(|index| index.get(key).is_some())
+            })
+    }
+
+    /// Returns whether nothing is lost.
+    pub fn is_empty(&self) -> bool {
+        self.unusable.is_empty()
+            && self.left_out.series.is_empty()
+            && self.left_out.every.0.is_empty()
+    }
+
+    /// Returns the times within a range in which there may be points of series that aren't in the index, because
+    /// nothing says which ones they are, and how many at most, if that is known.
+    pub fn of_unknown_series(&self, start: i64, end: i64) -> Vec<((i64, i64), Option<u64>)> {
+        let unlisted = self.unusable.iter();
+        let unlisted = unlisted.filter(|segment| segment.index.is_none());
+        let ranges = unlisted.map(|segment| {
+            let times = segment.times?;
+            Some((times.first, times.last, Some(times.points)))
+        });
+        let Some(mut ranges) = ranges.collect::<Option<Vec<_>>>() else {
+            return vec![((start, end), None)];
+        };
+        if ranges.is_empty() {
+            return self.left_out.every.within(start, end).collect();
+        }
+        ranges.extend_from_slice(&self.left_out.every.0);
+        TimeRanges::new(ranges).within(start, end).collect()
+    }
 }
 
 /// Times in which points may be missing, sorted, without overlaps, and with how many at most, if that is known.
@@ -245,12 +366,8 @@ impl TimeRanges {
 }
 
 impl LeftOut {
-    /// Learns the notes of whole segments, or of all points of a series in a segment. Their numbers stay unused, so
-    /// that the notes never apply to a segment of this database.
-    pub fn new(notes: Vec<Gap>, store: &mut SegmentStore) -> Self {
-        if let Some(highest) = notes.iter().map(|note| note.segment).max() {
-            store.skip_segments_before(highest.saturating_add(1));
-        }
+    /// Learns the notes of whole segments, or of all points of a series in a segment.
+    fn new(notes: Vec<Gap>, mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>) -> Self {
         let mut series: HashMap<SeriesKey, Vec<_>> = HashMap::new();
         let mut every = Vec::new();
         for note in notes {
@@ -264,14 +381,14 @@ impl LeftOut {
         Self {
             series: series
                 .into_iter()
-                .map(|(key, ranges)| (key, TimeRanges::new(ranges)))
+                .map(|(key, ranges)| (share(key), TimeRanges::new(ranges)))
                 .collect(),
             every: TimeRanges::new(every),
         }
     }
 
     /// Returns the times in which a series may lack points within a range, and how many at most, if that is known.
-    pub fn missing(
+    fn missing(
         &self,
         key: &SeriesKey,
         start: i64,
@@ -299,8 +416,8 @@ impl Memory {
             refuses_series: false,
             description_bytes: 0,
             deletions: Arc::default(),
-            unusable: Arc::default(),
-            left_out: Arc::default(),
+            rollups: Arc::default(),
+            lost: Lost::default(),
             storing: Mutex::default(),
             warned: None,
             limits_series: false,
@@ -315,38 +432,56 @@ impl Memory {
         let unusable = store.unusable().iter().map(|segment| Unusable {
             number: segment.number,
             index: segment.index.clone(),
+            times: segment.times,
+            is_released: segment.is_released,
         });
-        self.unusable = Arc::new(unusable.collect());
-    }
-
-    /// Returns the live segments that can't be read.
-    pub fn unusable(&self) -> Arc<Vec<Unusable>> {
-        Arc::clone(&self.unusable)
+        self.lost.unusable = Arc::new(unusable.collect());
     }
 
     /// Learns what the store has at a start: the segments on disk, those that can't be read, and what notes say that
-    /// segments had which this database never got.
+    /// segments had which this database never got. The index gets the series in those notes too, as it does those of
+    /// segments that can't be read, so that reads find them and say what they lack. The numbers of those segments stay
+    /// unused, so that the notes never apply to a segment of this database.
     pub fn learn_store(&mut self, store: &mut SegmentStore, left_out: Vec<Gap>) {
+        if let Some(highest) = left_out.iter().map(|note| note.segment).max() {
+            store.skip_segments_before(highest.saturating_add(1));
+        }
         for segment in store.segments() {
             self.add_disk_segment(Arc::clone(segment));
         }
         self.set_unusable(store);
-        self.left_out = Arc::new(LeftOut::new(left_out, store));
+        self.set_left_out(left_out);
     }
 
-    /// Returns what segments had that this database never got.
-    pub fn left_out(&self) -> Arc<LeftOut> {
-        Arc::clone(&self.left_out)
+    /// Learns the notes about segments that this database never got, in place of those before.
+    pub fn set_left_out(&mut self, notes: Vec<Gap>) {
+        let left_out = LeftOut::new(notes, |key| self.index.share(key));
+        self.lost.left_out = Arc::new(left_out);
+    }
+
+    /// Returns what is known about points of whole segments that can't be read, or that this database never got.
+    pub const fn lost(&self) -> &Lost {
+        &self.lost
     }
 
     /// Returns whether a live segment can't be read.
     pub fn is_unusable(&self, number: u64) -> bool {
-        self.unusable.iter().any(|segment| segment.number == number)
+        let mut unusable = self.lost.unusable.iter();
+        unusable.any(|segment| segment.number == number)
     }
 
     /// Returns how many live segments can't be read.
     pub fn unusable_count(&self) -> usize {
-        self.unusable.len()
+        self.lost.unusable.len()
+    }
+
+    /// Returns how many live segments can't be read although their points are still needed, and of how many of them
+    /// the series aren't known either.
+    pub fn missing_segments(&self) -> (usize, usize) {
+        let missing = self.lost.unusable.iter();
+        let missing = missing.filter(|segment| !segment.is_released);
+        let unlisted = missing.clone().filter(|segment| segment.index.is_none());
+        (missing.count(), unlisted.count())
     }
 
     /// Adds a segment on disk that could be read again, in the same place as in the store.
@@ -369,6 +504,24 @@ impl Memory {
 
     pub fn set_deletions(&mut self, deletions: Arc<Deletions>) {
         self.deletions = deletions;
+    }
+
+    /// Returns how far each rollup is with the segments on disk.
+    pub const fn rollups(&self) -> &Arc<Vec<RollupPlace>> {
+        &self.rollups
+    }
+
+    pub fn set_rollups(&mut self, places: Vec<RollupPlace>) {
+        self.rollups = Arc::new(places);
+    }
+
+    /// Returns whether a segment that a rollup isn't done with has a point before some time, of any series.
+    pub fn has_late_points(&self, rollup: u64, time: i64) -> bool {
+        let done = RollupPlace::find(&self.rollups, rollup).done;
+        let mut on_disk = self.disk.iter().skip(done);
+        let mut in_memory = self.segments();
+        in_memory.any(|segment| segment.oldest.is_some_and(|oldest| oldest < time))
+            || on_disk.any(|segment| segment.span().is_some_and(|(oldest, _)| oldest < time))
     }
 
     /// Records which log the next points are from. There must be none yet that aren't sealed.
@@ -581,7 +734,8 @@ impl Memory {
     }
 
     /// Removes those of some series from the index that have no points in memory. The caller has made
-    /// sure that they have none on disk. Returns how many were removed.
+    /// sure that they have none on disk. Series that are known to lack points stay, since reads wouldn't say so without
+    /// them. Returns how many were removed.
     pub fn remove_unused(&mut self, series: &[&SeriesKey]) -> u64 {
         let storing: HashSet<_> = self.storing_mut().iter().copied().collect();
         let mut removed = 0;
@@ -592,7 +746,7 @@ impl Memory {
             let has_points = self
                 .segments()
                 .any(|segment| segment.series.contains_key(&id));
-            if !has_points && !storing.contains(&id) {
+            if !has_points && !storing.contains(&id) && !self.lost.names(key) {
                 self.index.remove(id);
                 removed += 1;
             }
@@ -802,6 +956,18 @@ impl Memory {
         on_disk.map(|(_, last)| last).chain(in_memory).max()
     }
 
+    /// Returns the earliest and the latest timestamp of any point, also of those that are deleted or have expired but
+    /// are still in a segment.
+    pub fn span(&self) -> Option<(i64, i64)> {
+        let on_disk = self.disk.iter().filter_map(|segment| segment.span());
+        let in_memory = self
+            .segments()
+            .filter_map(|segment| Some((segment.oldest?, segment.newest?)));
+        on_disk
+            .chain(in_memory)
+            .reduce(|(oldest, newest), (first, last)| (oldest.min(first), newest.max(last)))
+    }
+
     /// Returns the number of points in all segments, including those on disk.
     pub fn points(&self) -> usize {
         self.disk_points + self.segments().map(|segment| segment.points).sum::<usize>()
@@ -886,6 +1052,8 @@ pub struct Segment {
     buffer_bytes: usize,
     /// The latest timestamp of any point.
     newest: Option<i64>,
+    /// The earliest timestamp of any point.
+    oldest: Option<i64>,
     /// The number of the log that all points are from.
     log: u64,
     /// When the first point arrived.
@@ -937,6 +1105,10 @@ impl Segment {
         }
         self.buffer_bytes += buffer.bytes() - bytes_before;
         self.newest = self.newest.max(Some(point.timestamp));
+        self.oldest = Some(
+            self.oldest
+                .map_or(point.timestamp, |oldest| oldest.min(point.timestamp)),
+        );
     }
 
     pub fn is_empty(&self) -> bool {
@@ -975,6 +1147,33 @@ impl Segment {
         buffer.map_or_else(btree_map::Range::default, |buffer| {
             buffer.late.range(start..=end)
         })
+    }
+
+    /// Calls `found` with the start of each period between `start` and `end` in which a series has points, in order.
+    /// `period` returns the first and the last timestamp of a period. Stops at the first error.
+    pub fn periods<E>(
+        &self,
+        id: SeriesId,
+        (start, end): (i64, i64),
+        period: impl Fn(i64) -> (i64, i64),
+        mut found: impl FnMut(i64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (mut in_order, _) = self.in_order(id, start, end);
+        let mut from = start;
+        while from <= end {
+            let late = self.late(id, from, end).next().map(|(&time, _)| time);
+            let Some(next) = in_order.first().copied().into_iter().chain(late).min() else {
+                return Ok(());
+            };
+            let (first, last) = period(next);
+            found(first)?;
+            in_order = &in_order[in_order.partition_point(|&time| time <= last)..];
+            let Some(after) = last.checked_add(1) else {
+                return Ok(());
+            };
+            from = after;
+        }
+        Ok(())
     }
 
     /// Copies the points of one series from `start` to `end` out of another segment. Only the `last`

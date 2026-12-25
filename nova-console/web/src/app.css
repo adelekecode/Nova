@@ -123,6 +123,11 @@
 @utility display-small { font-family: "Inter Variable", var(--font-sans); font-weight: 500; letter-spacing: -0.048em; line-height: 1.1; text-wrap: balance; }
 @utility title { font-stretch: 108%; font-weight: 650; letter-spacing: -0.015em; line-height: 1.2; }
 @utility figures { font-variant-numeric: tabular-nums; }
+/* Phones zoom into a field with smaller text, and stay there. */
+@media (pointer: coarse) {
+  :is(input, textarea, select):is(.text-sm, .text-\[13px\], .text-\[14px\], .text-\[15px\]) { font-size: 16px; }
+}
+
 @utility scroll-x { overflow-x: auto; scrollbar-width: thin; }
 
 /* A choice inside a sentence: an underlined word that opens a list. */

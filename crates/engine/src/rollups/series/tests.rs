@@ -422,6 +422,23 @@ fn with_deletable_values(engine: &Engine, setup: &Setup) {
     );
 }
 
+/// Returns how many rollups, and periods of them, `EXPLAIN` says that a deletion of points of `cpu` changes.
+fn previewed(engine: &Engine, start: i64, end: i64) -> Result<(u64, u64, u64), String> {
+    let preview = engine.preview_delete_series(
+        key("cpu"),
+        start,
+        end,
+        &Limits::default(),
+        &Cancellation::new(),
+    );
+    let preview = preview.map_err(|error| format!("{} {error}", error.code()))?;
+    Ok((
+        preview.rollups,
+        preview.periods_removed,
+        preview.periods_recalculated,
+    ))
+}
+
 /// Deleting points of the source deletes the values of whole periods at once, and calculates the others again, but
 /// leaves the points of the destination from before the rule.
 #[test]
@@ -430,6 +447,22 @@ fn deleting_points_of_the_source_reaches_the_destination() {
     let setup = forever();
     let engine = setup.open(directory.path());
     with_deletable_values(&engine, &setup);
+    // The first period is calculated again, and the two after it go. Nothing reads a point for this.
+    assert_eq!(
+        previewed(&engine, START + MINUTE + 20_000, START + 4 * MINUTE - 1),
+        Ok((1, 2, 1))
+    );
+    // Only periods after the rule, until the newest point of the database, which is an hour later. Most have no values.
+    assert_eq!(previewed(&engine, i64::MIN, i64::MAX), Ok((1, 60, 0)));
+    assert_eq!(
+        previewed(&engine, START + 5 * MINUTE, START + 5 * MINUTE),
+        Ok((1, 0, 1))
+    );
+    assert_eq!(
+        previewed(&engine, i64::MIN, START + MINUTE - 1),
+        Ok((0, 0, 0)),
+        "before the rule"
+    );
     engine
         .delete_series(key("cpu"), START + MINUTE + 20_000, START + 4 * MINUTE - 1)
         .unwrap();
@@ -460,20 +493,23 @@ fn deleting_points_of_the_source_reaches_the_destination() {
     // The point from before the rule is there at once, and the values once the rule has caught up.
     let engine = setup.open(directory.path());
     assert_eq!(values(&engine, "cpu_min").first(), Some(&(START, 9.0)));
-    // A read as clients of Redis do it has all of them at once.
-    let range = TimeRange::new(i64::MIN, i64::MAX).unwrap();
-    let read = engine.query_destination(
-        &key("cpu_min"),
-        range,
-        &Operation::Points,
-        false,
-        &Limits::default(),
-        &Cancellation::new(),
-    );
-    let read = read.unwrap().unwrap();
-    let points = read.series.iter().flat_map(|series| &series.points);
-    let points: Vec<_> = points.map(|point| (point.timestamp, point.value)).collect();
-    assert_eq!(points, expected);
+    // A read as clients of Redis do it has all of them at once. The source has no point after the last period, so that
+    // one hasn't ended, and only shows with `LATEST`.
+    for (latest, expected) in [(false, &expected[..1]), (true, &expected[..])] {
+        let range = TimeRange::new(i64::MIN, i64::MAX).unwrap();
+        let read = engine.query_destination(
+            &key("cpu_min"),
+            range,
+            &Operation::Points,
+            latest,
+            &Limits::default(),
+            &Cancellation::new(),
+        );
+        let read = read.unwrap().unwrap();
+        let points = read.series.iter().flat_map(|series| &series.points);
+        let points: Vec<_> = points.map(|point| (point.timestamp, point.value)).collect();
+        assert_eq!(points, expected, "{latest}");
+    }
     roll(&engine);
     assert_eq!(values(&engine, "cpu_min"), expected);
 }
@@ -504,6 +540,11 @@ fn a_deletion_that_cuts_a_period_without_points_is_refused() {
             .iter()
             .all(|rollup| rollup.frozen.is_some())
     });
+    let previewed = previewed(&engine, START + MINUTE + 20_000, START + 2 * MINUTE);
+    assert_eq!(
+        previewed.unwrap_err().split(' ').next(),
+        Some("ROLLUP_FROZEN")
+    );
     let refused = engine.delete_series(key("cpu"), START + MINUTE + 20_000, START + 2 * MINUTE);
     assert_eq!(refusal(refused).split(' ').next(), Some("ROLLUP_FROZEN"));
     assert_eq!(values(&engine, "cpu_min"), [(START + MINUTE, 3.0)]);

@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use nova_storage::{Segment, SegmentSeries};
+use nova_storage::{ListedSegment, Segment, SegmentSeries, SegmentTimes};
 use nova_types::SeriesKey;
 
 use crate::{
@@ -35,6 +35,13 @@ pub const MAX_OVERDUE_MS: i64 = 24 * 60 * 60 * 1000;
 ///
 /// Deleted points don't need this. One that is still in an older segment stays hidden, because its deletion
 /// is kept until it is gone from every segment.
+///
+/// # Segments that can't be read
+///
+/// One of these stays as it is until it can be read again, or everything in it has expired or was deleted. Its points
+/// count for the order like those of any other, so newer segments keep what may be a later value of a point in it, and
+/// the deletions that apply to it are kept. The copy of its index says what it has. If that can't be read either, it may
+/// have points of any series in its time, or at any time if that isn't known. All other segments go on as usual.
 pub struct Plan {
     /// Not set if nothing can be removed now because it expired.
     cutoffs: Option<Cutoffs>,
@@ -101,13 +108,20 @@ impl Plan {
 
     /// Returns the positions of all segments that can be deleted without reading them, if that happens
     /// in one step. `segments` are in order, with the oldest first, and must have been measured.
-    pub fn whole(&self, segments: &[Arc<Segment>]) -> Vec<usize> {
+    pub fn whole(&self, segments: &[ListedSegment]) -> Vec<usize> {
         let mut whole = Vec::new();
         // Those that stay for now.
         let mut kept = Vec::new();
         for (position, segment) in segments.iter().enumerate() {
-            let holds_back = |older: &&Arc<Segment>| self.holds_back(older, segment);
-            let can_go = self.share(segment).is_whole() && !self.is_busy(segment);
+            let holds_back = |older: &&ListedSegment| self.holds_back(older, segment);
+            let can_go = match segment {
+                ListedSegment::Readable(segment) | ListedSegment::Indexed(segment) => {
+                    self.share(segment).is_whole() && !self.is_busy(segment)
+                }
+                ListedSegment::Unlisted { times, .. } => {
+                    times.is_some_and(|times| self.has_expired(times))
+                }
+            };
             if can_go && !kept.iter().any(holds_back) {
                 whole.push(position);
             } else {
@@ -115,6 +129,14 @@ impl Plan {
             }
         }
         whole
+    }
+
+    /// Returns whether all points of a segment have expired, whatever their series are. A rollup may need them, and
+    /// nobody knows which.
+    fn has_expired(&self, times: SegmentTimes) -> bool {
+        self.cutoffs
+            .as_ref()
+            .is_some_and(|cutoffs| cutoffs.rollups().is_empty() && times.last < cutoffs.earliest())
     }
 
     /// Returns how many points of a segment that can be deleted as a whole had expired, and how many were deleted.
@@ -127,12 +149,15 @@ impl Plan {
     /// that isn't worthwhile or possible for any. This doesn't depend on older segments.
     pub fn next_deletion(
         &self,
-        segments: &[Arc<Segment>],
+        segments: &[ListedSegment],
         blocked: &HashSet<PathBuf>,
     ) -> Option<usize> {
         // Room is needed for other deletions.
         let are_many = self.deletions.len() >= MAX_DELETIONS / 2;
         segments.iter().position(|segment| {
+            let Some(segment) = segment.readable() else {
+                return false;
+            };
             let share = self.share(segment);
             let is_worthwhile = share.is_deletion_due
                 || (share.deleted_bytes > 0
@@ -144,11 +169,19 @@ impl Plan {
 
     /// Returns the deletions that don't matter anymore, because every point that they apply to is gone from all
     /// files. `first_log` is the first log that still has points which may be missing from the segments.
-    pub fn finished_deletions(&self, segments: &[Arc<Segment>], first_log: u64) -> HashSet<u64> {
-        let is_gone = |segment: &Arc<Segment>, deletion: &Deletion| {
-            let share = self.shares.get(segment.path());
-            !deletion.concerns(segment)
-                || share.is_some_and(|share| !share.deletions.contains(&deletion.id()))
+    pub fn finished_deletions(&self, segments: &[ListedSegment], first_log: u64) -> HashSet<u64> {
+        let is_gone = |segment: &ListedSegment, deletion: &Deletion| match segment {
+            ListedSegment::Readable(segment) | ListedSegment::Indexed(segment) => {
+                let share = self.shares.get(segment.path());
+                !deletion.concerns(segment)
+                    || share.is_some_and(|share| !share.deletions.contains(&deletion.id()))
+            }
+            ListedSegment::Unlisted { number, times } => {
+                let is_elsewhere = |times: SegmentTimes| {
+                    times.last < deletion.start() || deletion.end() < times.first
+                };
+                !deletion.concerns_number(*number) || times.is_some_and(is_elsewhere)
+            }
         };
         let deletions = self.deletions.iter().filter(|deletion| {
             !deletion.concerns_logs_from(first_log)
@@ -163,11 +196,12 @@ impl Plan {
     /// segments that can be deleted.
     pub fn next_rewrite(
         &self,
-        segments: &[Arc<Segment>],
+        segments: &[ListedSegment],
         blocked: &HashSet<PathBuf>,
     ) -> Option<usize> {
         for (position, segment) in segments.iter().enumerate() {
-            if !self.share(segment).is_worthwhile() {
+            let is_worthwhile = |segment: &Arc<Segment>| self.share(segment).is_worthwhile();
+            if !segment.readable().is_some_and(is_worthwhile) {
                 continue;
             }
             // This one and all older ones that have to come first, directly or because of another.
@@ -178,14 +212,18 @@ impl Plan {
                     group.push(older);
                 }
             }
-            let mut members = group.iter().map(|&member| &segments[member]);
-            let is_possible = members.clone().all(|member| {
+            // One that can't be read has to wait, and so have all that follow it here.
+            let members = group.iter().map(|&member| segments[member].readable());
+            let Some(members) = members.collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            let is_possible = members.iter().all(|member| {
                 let can_write = || !blocked.contains(member.path());
                 !self.is_busy(member) && (self.share(member).is_whole() || can_write())
             });
-            let total = members.try_fold(Share::default(), |total, member| {
-                Some(total.plus(&self.share(member)))
-            })?;
+            let total = members.iter().fold(Share::default(), |total, member| {
+                total.plus(&self.share(member))
+            });
             if is_possible && total.is_worthwhile() {
                 return group.last().copied();
             }
@@ -255,8 +293,40 @@ impl Plan {
     }
 
     /// Returns whether an older segment holds points that could be earlier values of expired points in a
-    /// newer one.
-    fn holds_back(&self, older: &Segment, newer: &Segment) -> bool {
+    /// newer one. One that nobody knows the series of can hold those of any.
+    fn holds_back(&self, older: &ListedSegment, newer: &ListedSegment) -> bool {
+        use ListedSegment::{Indexed, Readable, Unlisted};
+        match (older, newer) {
+            (Readable(older) | Indexed(older), Readable(newer) | Indexed(newer)) => {
+                self.holds_back_series(older, newer)
+            }
+            (Unlisted { times, .. }, Readable(newer) | Indexed(newer)) => {
+                let (first, last) =
+                    times.map_or((i64::MIN, i64::MAX), |times| (times.first, times.last));
+                let mut series = newer.series();
+                series.any(|series| {
+                    let last_expired = self.cutoff_of(series.key(), newer).saturating_sub(1);
+                    let last = last.min(last_expired);
+                    first <= last && series.blocks(first, last).len() > 0
+                })
+            }
+            // All of its points have expired, or it wouldn't be asked about.
+            (Readable(older) | Indexed(older), Unlisted { times, .. }) => {
+                let (first, last) =
+                    times.map_or((i64::MIN, i64::MAX), |times| (times.first, times.last));
+                let mut series = older.series();
+                series.any(|series| series.blocks(first, last).len() > 0)
+            }
+            (Unlisted { times: older, .. }, Unlisted { times: newer, .. }) => {
+                let are_apart = |(older, newer): (SegmentTimes, SegmentTimes)| {
+                    older.last < newer.first || newer.last < older.first
+                };
+                !older.zip(*newer).is_some_and(are_apart)
+            }
+        }
+    }
+
+    fn holds_back_series(&self, older: &Segment, newer: &Segment) -> bool {
         let (Some((older_first, older_last)), Some((newer_first, newer_last))) =
             (older.span(), newer.span())
         else {

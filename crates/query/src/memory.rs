@@ -1,30 +1,33 @@
-//! A source with points of one series that were calculated for a query, such as the latest periods of a rollup, after
-//! those that another source has.
+//! A source with points of one series that were calculated for a query, such as periods of a rollup, next to those that
+//! another source has.
 
 use std::borrow::Cow;
 
 use nova_types::{Point, SeriesKey};
 
-use crate::{ChunkInfo, Columns, Contents, Selection, Source, SourceError, TimeRange};
+use crate::{ChunkInfo, Columns, Contents, Incomplete, Selection, Source, SourceError, TimeRange};
 
-/// Another source, and points of one series that come after the points that it shows of it. Those are read as usual,
-/// chunk by chunk, so a query needs no more memory than without the added points. Points of the other source after
+/// Another source, and points of one series that it lacks or that replace some that it has. Those that it has are read as
+/// usual, chunk by chunk, so a query needs no more memory than without the added points. Points of the other source after
 /// its visible range stay left out.
 pub struct WithPoints<'a, S> {
     inner: &'a S,
     key: SeriesKey,
     timestamps: Vec<i64>,
     values: Vec<f64>,
+    /// Where the points of the other source don't count, in order and without overlaps.
+    replaced: Vec<TimeRange>,
 }
 
 impl<'a, S: Source> WithPoints<'a, S> {
-    /// Adds points of a series, in ascending order of their timestamps, each timestamp once, all after those that the
-    /// other source shows of it.
+    /// Adds points of a series, in ascending order of their timestamps, each timestamp once. What the other source has
+    /// of the series in the `replaced` ranges is left out. These are in order and don't overlap.
     #[must_use]
-    pub fn new(inner: &'a S, key: SeriesKey, points: &[Point]) -> Self {
+    pub fn new(inner: &'a S, key: SeriesKey, points: &[Point], replaced: Vec<TimeRange>) -> Self {
         Self {
             inner,
             key,
+            replaced,
             timestamps: points.iter().map(|point| point.timestamp).collect(),
             values: points.iter().map(|point| point.value).collect(),
         }
@@ -35,9 +38,11 @@ impl<'a, S: Source> WithPoints<'a, S> {
     }
 }
 
-/// A series of a [`WithPoints`]: that of the other source, if it has it, and whether the points are added to it.
+/// A series of a [`WithPoints`]: that of the other source, if it has it, whether it is the one with the added points,
+/// and whether there are any.
 pub struct WithSeries<T> {
     inner: Option<T>,
+    is_changed: bool,
     added: bool,
 }
 
@@ -62,12 +67,13 @@ impl<S: Source> Source for WithPoints<'_, S> {
         let mut found: Vec<_> = found
             .into_iter()
             .map(|(key, series)| {
-                let added = key == self.key && self.has_points();
+                let is_changed = key == self.key;
                 (
                     key,
                     WithSeries {
                         inner: Some(series),
-                        added,
+                        is_changed,
+                        added: is_changed && self.has_points(),
                     },
                 )
             })
@@ -76,6 +82,7 @@ impl<S: Source> Source for WithPoints<'_, S> {
         if !has_key && is_selected && self.has_points() && found.len() < limit {
             let series = WithSeries {
                 inner: None,
+                is_changed: true,
                 added: true,
             };
             found.push((self.key.clone(), series));
@@ -89,7 +96,7 @@ impl<S: Source> Source for WithPoints<'_, S> {
         };
         let visible = self.inner.visible_range(inner, range);
         if series.added {
-            // The added points come after it.
+            // The added points can come after it.
             TimeRange::new(visible.start(), range.end()).unwrap_or(visible)
         } else {
             visible
@@ -101,6 +108,10 @@ impl<S: Source> Source for WithPoints<'_, S> {
         inner.map_or_else(Vec::new, |inner| self.inner.missing(inner, range))
     }
 
+    fn lost_series(&self, selection: &Selection, range: TimeRange) -> Vec<Incomplete> {
+        self.inner.lost_series(selection, range)
+    }
+
     fn chunks(
         &self,
         series: &Self::Series,
@@ -110,19 +121,19 @@ impl<S: Source> Source for WithPoints<'_, S> {
         if let Some(inner) = &series.inner {
             let visible_end = self.inner.visible_range(inner, range).end();
             for chunk in self.inner.chunks(inner, range)? {
+                let mut left_out = Vec::new();
+                if series.is_changed
+                    && let Ok(span) = TimeRange::new(chunk.first_timestamp, chunk.last_timestamp)
+                {
+                    left_out.extend_from_slice(touching(&self.replaced, span));
+                }
                 // Since the visible range is wider now, what came after it has to be left out in another way.
-                let hidden = (series.added && chunk.last_timestamp > visible_end).then(|| {
-                    let mut hidden: Vec<_> = self
-                        .inner
-                        .hidden(&chunk.chunk)
-                        .iter()
-                        .filter(|hidden| hidden.start() <= visible_end)
-                        .filter_map(|hidden| {
-                            TimeRange::new(hidden.start(), hidden.end().min(visible_end)).ok()
-                        })
-                        .collect();
-                    hidden.extend(TimeRange::new(visible_end.saturating_add(1), i64::MAX).ok());
-                    hidden
+                if series.added && chunk.last_timestamp > visible_end {
+                    left_out.extend(TimeRange::new(visible_end.saturating_add(1), i64::MAX).ok());
+                }
+                let hidden = (!left_out.is_empty()).then(|| {
+                    left_out.extend_from_slice(self.inner.hidden(&chunk.chunk));
+                    joined(left_out)
                 });
                 chunks.push(ChunkInfo {
                     chunk: WithChunk::Inner(chunk.chunk, hidden),
@@ -180,6 +191,30 @@ impl<S: Source> Source for WithPoints<'_, S> {
     }
 }
 
+/// Returns those ranges that share a timestamp with another one. They are in order and don't overlap.
+pub fn touching(ranges: &[TimeRange], other: TimeRange) -> &[TimeRange] {
+    let first = ranges.partition_point(|range| range.end() < other.start());
+    let ranges = &ranges[first..];
+    &ranges[..ranges.partition_point(|range| range.start() <= other.end())]
+}
+
+/// Returns the same ranges in order and without overlaps.
+pub fn joined(mut ranges: Vec<TimeRange>) -> Vec<TimeRange> {
+    ranges.sort_unstable_by_key(|range| range.start());
+    let mut joined: Vec<TimeRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match joined.last_mut() {
+            Some(last) if range.start() <= last.end() => {
+                if let Ok(both) = TimeRange::new(last.start(), last.end().max(range.end())) {
+                    *last = both;
+                }
+            }
+            _ => joined.push(range),
+        }
+    }
+    joined
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +267,14 @@ mod tests {
                 values: Cow::Borrowed(&self.values),
             })
         }
+
+        fn read_runs(&self, (): &()) -> Result<Contents<'_>, SourceError> {
+            self.read(&()).map(Contents::Columns)
+        }
+
+        fn recycle(&self, columns: Columns<'_>) {
+            drop(columns);
+        }
     }
 
     fn run(source: &impl Source, key: &SeriesKey, operation: Operation) -> Vec<(i64, f64)> {
@@ -254,7 +297,7 @@ mod tests {
             visible_end: 29,
         };
         let added = [(30, 7.0), (40, 9.0)].map(|(time, value)| Point::new(time, value));
-        let source = WithPoints::new(&stored, key.clone(), &added);
+        let source = WithPoints::new(&stored, key.clone(), &added, Vec::new());
         assert_eq!(
             run(&source, &key, Operation::Points),
             [(0, 1.0), (10, 3.0), (20, 5.0), (30, 7.0), (40, 9.0)]
@@ -273,7 +316,7 @@ mod tests {
             key: "other".parse().unwrap(),
             ..stored
         };
-        let source = WithPoints::new(&empty, key.clone(), &added);
+        let source = WithPoints::new(&empty, key.clone(), &added, Vec::new());
         assert_eq!(
             run(&source, &key, Operation::Points),
             [(30, 7.0), (40, 9.0)]
@@ -282,10 +325,42 @@ mod tests {
             key: key.clone(),
             ..empty
         };
-        let source = WithPoints::new(&stored, key.clone(), &[]);
+        let source = WithPoints::new(&stored, key.clone(), &[], Vec::new());
         assert_eq!(
             run(&source, &key, Operation::Points),
             [(0, 1.0), (10, 3.0), (20, 5.0)]
         );
+    }
+
+    /// Added points replace stored ones or lie between them, and a replaced range can be left without any.
+    #[test]
+    fn added_points_can_replace_stored_ones() {
+        let key: SeriesKey = "cpu".parse().unwrap();
+        let stored = Stored {
+            key: key.clone(),
+            timestamps: vec![0, 10, 20, 30, 40],
+            values: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            visible_end: 39,
+        };
+        let range = |start, end| TimeRange::new(start, end).unwrap();
+        let added = [(10, 20.0), (15, 7.0)].map(|(time, value)| Point::new(time, value));
+        let source = WithPoints::new(
+            &stored,
+            key.clone(),
+            &added,
+            vec![range(10, 15), range(30, 30)],
+        );
+        assert_eq!(
+            run(&source, &key, Operation::Points),
+            [(0, 1.0), (10, 20.0), (15, 7.0), (20, 3.0)]
+        );
+        assert_eq!(run(&source, &key, Operation::Last(1)), [(20, 3.0)]);
+        // Without added points.
+        let source = WithPoints::new(&stored, key.clone(), &[], vec![range(20, 30)]);
+        assert_eq!(run(&source, &key, Operation::Points), [(0, 1.0), (10, 2.0)]);
+        // Another series keeps its points.
+        let other: SeriesKey = "other".parse().unwrap();
+        let source = WithPoints::new(&stored, other, &added, vec![range(0, 99)]);
+        assert_eq!(run(&source, &key, Operation::Points).len(), 4);
     }
 }

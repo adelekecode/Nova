@@ -144,6 +144,7 @@ fn the_formats_that_this_build_writes() {
         ("DESCRIPTIONS", 1),
         ("GAPS", 1),
         ("BACKUP", 2),
+        ("TIMES", 1),
         ("log", 2),
         ("marker of the newest kind of record", 0xF8),
         ("command record", 1),

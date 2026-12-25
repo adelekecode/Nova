@@ -11,19 +11,19 @@ use std::{
 use nova_index::{IndexError, Patterns};
 use nova_metrics::Counter;
 use nova_query::{
-    ChunkInfo, Columns, Contents, Execution, Operation, Query, QueryError, Runs, Selection, Source,
-    SourceError, Statistics, TimeRange,
+    ChunkInfo, Columns, Contents, Execution, Incomplete, Operation, Query, QueryError, Runs,
+    Selection, Source, SourceError, Statistics, TimeRange,
 };
 use nova_storage::{
     BlockPoints, MAX_BLOCK_POINTS, OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError,
 };
-use nova_types::{Selector, SeriesId, SeriesKey};
+use nova_types::{LabelSet, MetricName, Selector, SeriesId, SeriesKey};
 
 use crate::{
     deletions::{Deletion, Deletions, Hidden},
     gaps::{self, GapBook},
     is_hidden,
-    memory::{LeftOut, Memory, Segment, Unusable},
+    memory::{Lost, Memory, RollupPlace, Segment},
     retention::Cutoffs,
 };
 
@@ -39,12 +39,16 @@ pub struct View {
     series: Vec<VisibleSeries>,
     /// Oldest first.
     disk: Arc<Vec<Arc<DiskSegment>>>,
-    /// Live segments that can't be read.
-    unusable: Arc<Vec<Unusable>>,
-    /// What segments had that this database never got.
-    left_out: Arc<LeftOut>,
+    /// Points of whole segments that can't be read, or that this database never got.
+    lost: Lost,
+    /// Points like those of series that aren't in the index, but that a query asks for.
+    lost_series: Vec<Incomplete>,
     /// Oldest first, and later than those on disk.
     memory: Vec<Arc<Segment>>,
+    /// How far each rollup is with the segments on disk.
+    rollups: Arc<Vec<RollupPlace>>,
+    /// What was deleted by then.
+    deletions: Arc<Deletions>,
 }
 
 /// A series with the first timestamp that the query can see.
@@ -56,6 +60,16 @@ pub struct VisibleSeries {
     end: i64,
     /// What was deleted from it.
     deletions: Vec<Arc<Deletion>>,
+}
+
+impl VisibleSeries {
+    pub fn key(&self) -> &SeriesKey {
+        &self.key
+    }
+
+    pub const fn id(&self) -> SeriesId {
+        self.id
+    }
 }
 
 /// Which points of a series a query can see.
@@ -201,10 +215,108 @@ impl View {
         Ok(Self {
             series,
             disk: memory.disk(),
-            unusable: memory.unusable(),
-            left_out: memory.left_out(),
+            lost: memory.lost().clone(),
+            lost_series: Vec::new(),
             memory: segments,
+            rollups: Arc::clone(memory.rollups()),
+            deletions,
         })
+    }
+
+    /// Notes for the answer where points can be missing of series that a query selects, but that aren't in the index. The
+    /// segments that had them can't be read, so without this, it would be as if they had never existed.
+    ///
+    /// Nothing says what the series of some segments were. Whatever a selector finds may lack such series, which then
+    /// go by the name of the metric alone.
+    pub fn note_lost(&mut self, query: &Query, cutoffs: &Cutoffs) {
+        let range = query.range();
+        match query.selection() {
+            Selection::Matching(selector) => {
+                self.note_unknown_series(&selector.metric, range, Some(cutoffs));
+            }
+            Selection::Series(keys) => {
+                let visible = |key| (cutoffs.of(key), cutoffs.last_visible(key));
+                self.note_lost_series(keys.iter().map(|key| (key, range, visible(key))));
+            }
+        }
+    }
+
+    /// Does what [`View::note_lost`] does for a selector of a metric. Without cutoffs, points of any age count.
+    pub fn note_unknown_series(
+        &mut self,
+        metric: &MetricName,
+        range: TimeRange,
+        cutoffs: Option<&Cutoffs>,
+    ) {
+        let key = SeriesKey::new(metric.clone(), LabelSet::default());
+        let (mut start, mut end) = (range.start(), range.end());
+        if let Some(cutoffs) = cutoffs {
+            start = start.max(cutoffs.of_all(metric));
+            if cutoffs.rollups().with_output(metric).is_some() {
+                end = end.min(cutoffs.last_visible(&key));
+            }
+        }
+        // A series without labels that was found says so itself.
+        if start > end || self.series.iter().any(|series| *series.key == key) {
+            return;
+        }
+        for ((start, end), points) in self.lost.of_unknown_series(start, end) {
+            if let Ok(range) = TimeRange::new(start, end) {
+                self.lost_series.push(Incomplete {
+                    series: key.clone(),
+                    range,
+                    points,
+                });
+            }
+        }
+    }
+
+    /// Does what [`View::note_lost`] does for some series, each with the times that are needed and that can be seen.
+    pub fn note_lost_series<'k>(
+        &mut self,
+        wanted: impl Iterator<Item = (&'k SeriesKey, TimeRange, (i64, i64))>,
+    ) {
+        if self.lost.is_empty() {
+            return;
+        }
+        let found: HashSet<&SeriesKey> = self.series.iter().map(|series| &*series.key).collect();
+        for (key, range, (first, last)) in wanted {
+            let (start, end) = (range.start().max(first), range.end().min(last));
+            if start <= end && !found.contains(key) {
+                self.lost_series
+                    .extend(self.lost.of_series(key, start, end));
+            }
+        }
+    }
+
+    /// Returns how far a rollup is.
+    pub fn place(&self, rollup: u64) -> RollupPlace {
+        RollupPlace::find(&self.rollups, rollup)
+    }
+
+    /// Returns the segments on disk after the first ones, and those in memory.
+    pub fn segments_after(&self, done: usize) -> (&[Arc<DiskSegment>], &[Arc<Segment>]) {
+        (self.disk.get(done..).unwrap_or_default(), &self.memory)
+    }
+
+    pub fn deletions(&self) -> &Deletions {
+        &self.deletions
+    }
+
+    /// Returns what is known about points that no segment here has, although they may have existed.
+    pub const fn lost(&self) -> &Lost {
+        &self.lost
+    }
+
+    /// Returns what was noted since the last call.
+    pub fn take_lost(&mut self) -> Vec<Incomplete> {
+        std::mem::take(&mut self.lost_series)
+    }
+
+    /// Returns whether there may be series with points in a range that nobody knows.
+    pub fn lacks_series(&self, range: TimeRange) -> bool {
+        let unknown = self.lost.of_unknown_series(range.start(), range.end());
+        !unknown.is_empty()
     }
 
     /// Returns the series, in the order in which they were found.
@@ -339,10 +451,18 @@ impl<'a> Source for Reader<'a> {
     /// Lists the series that the view was opened for, whatever the selection.
     fn find_series(
         &self,
-        _selection: &Selection,
+        selection: &Selection,
         limit: usize,
     ) -> Result<Vec<(SeriesKey, Self::Series)>, SourceError> {
-        let series = self.view.series.iter().take(limit);
+        // The view was opened for a query and has what that selects. For a rule from one series into another, it has
+        // both series, or only one if the other has no points, and each query reads one of them.
+        let only = match selection {
+            Selection::Series(keys) => <&[SeriesKey; 1]>::try_from(&**keys).ok(),
+            Selection::Matching(_) => None,
+        };
+        let series = self.view.series.iter();
+        let series = series.filter(|series| only.is_none_or(|[only]| *series.key == *only));
+        let series = series.take(limit);
         Ok(series
             .map(|series| (SeriesKey::clone(&series.key), series))
             .collect())
@@ -357,12 +477,24 @@ impl<'a> Source for Reader<'a> {
 
     fn missing(&self, series: &Self::Series, range: TimeRange) -> Vec<(TimeRange, Option<u64>)> {
         let (start, end) = (range.start(), range.end());
-        let unusable = self.view.unusable.iter();
-        let missing = unusable.filter_map(|segment| segment.missing(&series.key, start, end));
-        let missing = missing.chain(self.view.left_out.missing(&series.key, start, end));
+        let missing = self.view.lost.of(&series.key, start, end);
         let ranges = missing
             .filter_map(|((start, end), points)| Some((TimeRange::new(start, end).ok()?, points)));
         ranges.collect()
+    }
+
+    /// Lists what was noted for the query that the view was opened for, whatever the selection.
+    fn lost_series(&self, _selection: &Selection, range: TimeRange) -> Vec<Incomplete> {
+        let lost = self.view.lost_series.iter();
+        let within = lost.filter_map(|lost| {
+            let start = lost.range.start().max(range.start());
+            let end = lost.range.end().min(range.end());
+            Some(Incomplete {
+                range: TimeRange::new(start, end).ok()?,
+                ..lost.clone()
+            })
+        });
+        within.collect()
     }
 
     fn chunks(
@@ -517,7 +649,7 @@ pub fn index_error(error: IndexError) -> SourceError {
     SourceError::new(error.code(), error)
 }
 
-fn storage_error(error: StorageError) -> SourceError {
+pub fn storage_error(error: StorageError) -> SourceError {
     SourceError::new(error.code(), error)
 }
 

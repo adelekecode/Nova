@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { useLocation } from "react-router";
-import { Button } from "./basics.tsx";
+import { Button, useModal } from "./basics.tsx";
 import { Icon } from "./icons.tsx";
 
 /** One stop of a tour. Without a place, or when the place isn't on the page, it stands in the middle. */
@@ -236,7 +236,9 @@ const PAD = 6,
 function Walk({ stops, onEnd }: { stops: Stop[]; onEnd: () => void }) {
   const [index, setIndex] = useState(0);
   const [box, setBox] = useState<Box>();
+  const over = useRef<HTMLDialogElement>(null);
   const card = useRef<HTMLDivElement>(null);
+  useModal(over, true);
   const stop = stops[index]!;
   const isLast = index === stops.length - 1;
   const go = (by: number) =>
@@ -271,8 +273,7 @@ function Walk({ stops, onEnd }: { stops: Stop[]; onEnd: () => void }) {
   useEffect(() => card.current?.focus(), [index]);
   useEffect(() => {
     const press = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onEnd();
-      else if (event.key === "ArrowRight") go(1);
+      if (event.key === "ArrowRight") go(1);
       else if (event.key === "ArrowLeft") go(-1);
     };
     addEventListener("keydown", press);
@@ -310,7 +311,12 @@ function Walk({ stops, onEnd }: { stops: Stop[]; onEnd: () => void }) {
   }
 
   return (
-    <div className="fixed inset-0 z-[100]" aria-live="polite">
+    <dialog
+      ref={over}
+      onClose={onEnd}
+      aria-labelledby="tour-title"
+      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none overflow-hidden bg-transparent p-0 backdrop:bg-transparent"
+    >
       {/* Clicks outside the card end the tour, as nothing else can be used meanwhile. */}
       <div className="absolute inset-0" onClick={onEnd} />
       <div
@@ -334,8 +340,9 @@ function Walk({ stops, onEnd }: { stops: Stop[]; onEnd: () => void }) {
       />
       <div
         ref={card}
-        role="dialog"
+        role="group"
         aria-labelledby="tour-title"
+        aria-describedby="tour-text"
         tabIndex={-1}
         style={{ ...place, width }}
         className="arrive absolute rounded-xl border border-line bg-surface p-5 shadow-float outline-none"
@@ -349,7 +356,9 @@ function Walk({ stops, onEnd }: { stops: Stop[]; onEnd: () => void }) {
         <h2 id="tour-title" className="title text-[17px]">
           {stop.title}
         </h2>
-        <p className="mt-1.5 text-sm text-muted">{stop.text}</p>
+        <p id="tour-text" className="mt-1.5 text-sm text-muted">
+          {stop.text}
+        </p>
         <div className="mt-5 flex items-center gap-2">
           <div className="mr-auto flex gap-1" aria-hidden>
             {stops.map((_, at) => (
@@ -374,7 +383,7 @@ function Walk({ stops, onEnd }: { stops: Stop[]; onEnd: () => void }) {
           </Button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
 

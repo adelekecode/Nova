@@ -28,12 +28,29 @@ In JSON, a quote inside of text needs a backslash: `"QUERY temperature{room=\"ki
 | `LIST SERIES temperature` | Every series of a metric | `names` |
 | `TOP METRICS` | The metrics with the most series | `counts` |
 | `TOP LABELS` | The labels with the most series, and how many values each has | `counts` |
+| `TOP VALUES room` | The values of a label with the most series | `counts` |
 | `MEMORY temperature` | How much memory these series use | `facts` |
 | `EXPLAIN QUERY temperature -1h now AVG` | What a question costs, in place of its answer | `facts` |
 | `INFO` | The state of the database | `facts` |
+| `RETENTION` | How long points are kept | `text` |
 | `PING` | `PONG`, if the database runs | `text` |
 
-[All commands](commands) has every detail. Over HTTP, commands can only read. To write, use [`/v1/write`](write). On the **Query** page of the console, `WRITE` and `BATCH` work too. How long points are kept can't be changed in the console yet. `EXPLAIN` in front of any other command than `QUERY`, `AUDIT`, and `HELLO` need [a Nova of your own](run).
+[All commands](commands) has every detail. Over HTTP, commands can only read. To write, use [`/v1/write`](write). On the **Query** page of the console, `WRITE` and `BATCH` work too.
+
+## What needs a Nova of your own
+
+Databases in the console refuse these commands. A [Nova that you run yourself](run) has them:
+
+| Command | What it does there |
+| --- | --- |
+| `DELETE`, `EXPLAIN DELETE` | [Delete points](deleting), and show before what would go |
+| `RETENTION SET`, `RETENTION REMOVE` | Change [how long points are kept](retention) |
+| `ROLLUP` | Keep [a value per minute or hour](rollups) for longer than the points |
+| `AUDIT` | Show [who deleted something](operate#see-who-deleted-something), or changed a rule |
+| `HELLO` | Show [what the server can do](commands#asking-what-a-server-can-do) |
+| `TS.ADD`, `TS.CREATERULE`, and others of Redis | Work with a [Redis client](redis) |
+
+Users with rights and limits of their own are for such a server too. In the console, each program has [a key](keys).
 
 ## Times
 
