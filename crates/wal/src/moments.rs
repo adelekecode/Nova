@@ -111,7 +111,7 @@ mod tests {
     fn a_log_gives_its_position_writes_and_marks_in_order() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("log.wal");
-        let mut wal = Wal::create_at(&path, Some(&POSITION)).unwrap();
+        let mut wal = Wal::create_at(&path, Some(&POSITION), None).unwrap();
         wal.append_frames(&[write(1), write(2)]).unwrap();
         // The next append begins with a mark.
         wal.append_frames(&[write(3)]).unwrap();

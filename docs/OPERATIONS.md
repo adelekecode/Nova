@@ -843,8 +843,9 @@ can be further apart, and so are the places where a restore can stop. That is wh
 - **What it restores reaches up to the first mark after the moment,** so it can have writes from a little after it, as
   far as the distance of the marks. The line "To be sure" names the place in front of the last mark before the moment:
   `--until-position` there has nothing from after it.
-- **The first change in a new log has no mark in front of it** yet, so a restore can't tell on which side of a moment
-  it is until the next mark. A mark at the beginning of each log, which is being built, will close this.
+- **A new log begins with a mark,** written before any change goes into it, so a restore tells on which side of a
+  moment its first change is. A log that begins after a failed synchronization of the one before has none: its first
+  change has no mark in front of it, and a restore can't tell on which side of a moment it is until the next mark.
 - **If the clock went back or jumped,** the first mark later than the moment still ends it, but that can be well before
   the moment, so it may restore less. The restore warns when marks after the place where it stopped went back or jumped
   by more than a minute.

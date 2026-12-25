@@ -79,9 +79,9 @@ pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{
     Change, DamagedRange, IntactWrite, LogEnd, LogPosition, LogRepair, LogReport, LogStart,
-    LogSync, Mark, Moment, MomentsEnd, RepairOptions, UNFINISHED_LOG_SUFFIX, UnclearStart,
-    UnknownRecords, Wal, WalError, WalFrame, WalRecord, cut, inspect, read_changes, read_for_start,
-    read_moments, repair, sync,
+    LogSync, Mark, Moment, MomentsEnd, Previous, RepairOptions, UNFINISHED_LOG_SUFFIX,
+    UnclearStart, UnknownRecords, Wal, WalError, WalFrame, WalRecord, cut, inspect, read_changes,
+    read_for_start, read_moments, repair, sync,
 };
 pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LossNotes, LostBlock,

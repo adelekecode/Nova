@@ -117,6 +117,9 @@ pub enum Stage {
     LogCreating,
     /// A new log exists, but the old one is still in use.
     LogCreated,
+    /// The oldest sealed points are about to go to a segment. Nothing has changed yet.
+    #[cfg(test)]
+    SegmentBegins,
     /// A segment is written under its temporary name.
     SegmentWritten,
     /// A segment has its final name, and reads use it instead of memory.
@@ -144,6 +147,8 @@ pub enum Stage {
     DeletionsRetired,
     /// Acknowledged writes are about to be synchronized.
     LogSync,
+    /// The log before the one that takes writes is about to be synchronized through its end.
+    PreviousLogSync,
     /// Everything that a backup needs is before the active log.
     BackupCut,
     /// A backup knows which segments, rules, deletions, and descriptions it has.
@@ -1161,6 +1166,18 @@ impl Checkpointer {
             let Some(sealed) = self.shared.read_memory().oldest_sealed() else {
                 return Ok(());
             };
+            #[cfg(test)]
+            self.shared.reach(Stage::SegmentBegins)?;
+            // Sealed points go to a segment only once their log is durable through its end, so that a start never finds
+            // them in a segment while it removes a later log after a torn one (RFC 0012). A switch during the loop
+            // leaves another log before. If a synchronization of it failed, nothing else makes its points durable, so
+            // they go to a segment at once, and no later log is confirmed until the manifest no longer needs it.
+            match self.shared.sync_previous(None) {
+                Ok(Some(number)) => self.shared.mark_previous_unless_busy(number),
+                Ok(None) => {}
+                Err(_) if self.shared.has_failed_previous() => {}
+                Err(error) => return Err(error.into()),
+            }
             let Some(Written { segment, empty }) = self.write_segment(&sealed)? else {
                 return Ok(());
             };
@@ -1282,6 +1299,7 @@ impl Checkpointer {
             self.shared.rollup_signals.request();
             self.shared.reach(Stage::ManifestCommitted)?;
         }
+        self.shared.release_failed_previous(first_log);
         while self.oldest_log < first_log {
             let keep = self.shared.replication.get();
             let keep = keep.map(|replication| replication.options.keep_log_bytes);
@@ -2337,7 +2355,7 @@ pub mod tests {
                 // Nothing has happened yet that isn't in an earlier image.
                 if matches!(
                     stage,
-                    Stage::Append | Stage::SpaceNeeded | Stage::LogCreating
+                    Stage::Append | Stage::SpaceNeeded | Stage::LogCreating | Stage::SegmentBegins
                 ) {
                     return Ok(());
                 }
@@ -2368,8 +2386,9 @@ pub mod tests {
 
         let images = std::mem::take(&mut *images.lock().unwrap());
         let stages: HashSet<_> = images.iter().map(|image| image.stage).collect();
-        // Before a new log starts, the mark at the end of the old one is synchronized.
-        let expected = STAGES.into_iter().chain([Stage::LogSync]).collect();
+        // The old log is synchronized through its end after a new log starts. Each write synchronizes the new one by
+        // itself.
+        let expected = STAGES.into_iter().chain([Stage::PreviousLogSync]).collect();
         assert_eq!(stages, expected);
         let mut nested_stages = HashSet::new();
         let (mut kinds, mut nested_kinds) = (HashSet::new(), HashSet::new());
@@ -2776,7 +2795,7 @@ pub mod tests {
         let directory = tempdir().unwrap();
         // A new log needs the old one synchronized with its end, as any disk that can take writes does.
         let fail = hook(|stage| match stage {
-            Stage::Append | Stage::Describe | Stage::LogSync => Ok(()),
+            Stage::Append | Stage::Describe | Stage::LogSync | Stage::PreviousLogSync => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();
@@ -2798,7 +2817,8 @@ pub mod tests {
             | Stage::SpaceNeeded
             | Stage::Append
             | Stage::Describe
-            | Stage::LogSync => Ok(()),
+            | Stage::LogSync
+            | Stage::PreviousLogSync => Ok(()),
             _ => Err(Error::other("injected failure")),
         });
         let engine = Engine::open_with_hook(directory.path(), limits(4), fail).unwrap();

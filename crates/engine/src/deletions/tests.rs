@@ -1769,7 +1769,7 @@ proptest! {
                 // An engine can't be opened while its log can't be synchronized. Space is needed several times in a row
                 // without any progress, so if every second time failed, a deletion would never succeed. The same goes
                 // for the moment before a new log is created, which `LogCreated` stands for here.
-                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::SpaceNeeded | Stage::LogCreating)
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::PreviousLogSync | Stage::Append | Stage::SpaceNeeded | Stage::LogCreating)
                     && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
             })
@@ -1916,7 +1916,7 @@ proptest! {
             };
             let calls = AtomicUsize::new(0);
             let engine = setup.open_with(directory.path(), move |stage| {
-                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::SpaceNeeded | Stage::LogCreating)
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::PreviousLogSync | Stage::Append | Stage::SpaceNeeded | Stage::LogCreating)
                     && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing {
                     return Err(io::Error::other("planned"));

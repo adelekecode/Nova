@@ -37,6 +37,15 @@ pub(crate) const POSITION_VERSION: u8 = 1;
 /// Kinds of marks. Later ones are from a newer version.
 const MORE_CAN_FOLLOW: u8 = 1;
 const LOG_IS_COMPLETE: u8 = 2;
+/// As [`MORE_CAN_FOLLOW`], and names the log before, which is durable through its end.
+const PREVIOUS_IS_DURABLE: u8 = 3;
+/// As [`MORE_CAN_FOLLOW`], in the start of a new log: names the log before, which may not be durable through its end
+/// yet.
+const FOLLOWS: u8 = 4;
+/// The newest kind of mark. Earlier versions stop at a later one with [`crate::WalError::UnsupportedRecord`].
+pub(crate) const NEWEST_MARK: u8 = FOLLOWS;
+/// A mark of either kind: the number, salt and length of the log before follow.
+pub const PREVIOUS_MARK_BYTES: usize = MARK_BYTES + 8 + 4 + 8;
 
 const ENDS_EARLY: WalError = WalError::Corrupt("payload too short");
 const MISPLACED_MARKER: WalError = WalError::Corrupt("a marker where Nova never writes it");
@@ -195,15 +204,32 @@ fn encode_record(
 
 /// Encodes a mark.
 pub fn encode_mark(mark: Mark) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(MARK_BYTES);
+    let mut payload = Vec::with_capacity(PREVIOUS_MARK_BYTES);
     payload.extend_from_slice(&MARK_MARKER);
-    payload.push(if mark.is_last {
-        LOG_IS_COMPLETE
-    } else {
-        MORE_CAN_FOLLOW
+    // The mark at the start of a log names the one it follows, a later one the log before once it is durable, and the
+    // mark that ends a log names none.
+    debug_assert!(
+        mark.previous.is_none() || mark.follows.is_none(),
+        "a mark names one log"
+    );
+    debug_assert!(
+        !mark.is_last || (mark.previous.is_none() && mark.follows.is_none()),
+        "the mark that ends a log names none"
+    );
+    let named = mark.previous.or(mark.follows);
+    payload.push(match (mark.is_last, mark.previous, mark.follows) {
+        (true, ..) => LOG_IS_COMPLETE,
+        (false, Some(_), _) => PREVIOUS_IS_DURABLE,
+        (false, None, Some(_)) => FOLLOWS,
+        (false, None, None) => MORE_CAN_FOLLOW,
     });
     payload.extend_from_slice(&mark.synced.to_le_bytes());
     payload.extend_from_slice(&mark.time_ms.to_le_bytes());
+    if let (false, Some(previous)) = (mark.is_last, named) {
+        payload.extend_from_slice(&previous.number.to_le_bytes());
+        payload.extend_from_slice(&previous.salt.to_le_bytes());
+        payload.extend_from_slice(&previous.len.to_le_bytes());
+    }
     payload
 }
 
@@ -217,13 +243,27 @@ pub fn decode_mark(payload: &[u8]) -> Result<Mark, WalError> {
     let mut rest = payload.get(MARK_MARKER.len()..).ok_or(ENDS_EARLY)?;
     let [kind] = take_array(&mut rest)?;
     let is_last = match kind {
-        MORE_CAN_FOLLOW => false,
+        MORE_CAN_FOLLOW | PREVIOUS_IS_DURABLE | FOLLOWS => false,
         LOG_IS_COMPLETE => true,
         0 => return Err(WalError::Corrupt("invalid kind of mark")),
         _ => return Err(WalError::UnsupportedRecord),
     };
     let synced = u64::from_le_bytes(take_array(&mut rest)?);
     let time_ms = i64::from_le_bytes(take_array(&mut rest)?);
+    let named = if matches!(kind, PREVIOUS_IS_DURABLE | FOLLOWS) {
+        Some(crate::Previous {
+            number: u64::from_le_bytes(take_array(&mut rest)?),
+            salt: u32::from_le_bytes(take_array(&mut rest)?),
+            len: u64::from_le_bytes(take_array(&mut rest)?),
+        })
+    } else {
+        None
+    };
+    let (previous, follows) = if kind == FOLLOWS {
+        (None, named)
+    } else {
+        (named, None)
+    };
     if !rest.is_empty() {
         return Err(WalError::Corrupt("invalid payload length"));
     }
@@ -231,6 +271,8 @@ pub fn decode_mark(payload: &[u8]) -> Result<Mark, WalError> {
         synced,
         time_ms,
         is_last,
+        previous,
+        follows,
     })
 }
 

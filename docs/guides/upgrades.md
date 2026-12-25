@@ -179,6 +179,7 @@ Read the last lines of the log first. With a service, `journalctl -u nova-server
 | --- | --- |
 | `this database needs Nova … or later` | This version is older than the one that last wrote the database. Perhaps the old program is still in the path. Install the version that the message names, or a later one |
 | A file that is named as damaged | Stop the server, and run `nova-server repair --data-dir <dir>` with the new version. It shows what is damaged and changes nothing. [Repairing damaged segments](../OPERATIONS.md#repairing-damaged-segments) says what to do next |
+| `the log has records from a newer version of Nova` | This version is older than the one that wrote the log. Each release reads the logs of every release before it, but not those of a later one. Install the version that wrote the log again, or a later one, or [restore the backup](#before-10-restore-the-backup) |
 | `already in use by another Nova instance` | The old server still runs, with the same data directory. Stop it |
 | `DISK_FULL` when clients write | The server runs, but the disk is below `min_free_disk_bytes`. [Make room](full-disk.md) |
 

@@ -172,6 +172,10 @@ struct Shared {
     /// Locked for the whole of a commit, so points become visible in log order. Never locked by the
     /// thread that moves points to disk, since writers can wait for that while they hold it.
     log: Mutex<ActiveLog>,
+    /// The log before the active one, until it is durable through its end and the active one has a mark that says so
+    /// (RFC 0012). Until then nothing in the active log counts as synchronized. Locked after the log, and briefly, so
+    /// that the thread that moves points to disk can make that log durable without the log.
+    previous: Mutex<Option<PendingLog>>,
     /// Locked before the memory, and after the log. Never locked while a segment is written, so that deleting doesn't
     /// wait for that.
     files: Mutex<Files>,
@@ -232,6 +236,61 @@ struct ActiveLog {
     doubted_before: u64,
 }
 
+/// A log that a new one replaced before it was durable through its end.
+struct PendingLog {
+    number: u64,
+    syncer: nova_storage::LogSync,
+    salt: u32,
+    /// Its length, with the mark that ends it.
+    len: u64,
+    /// Whether a synchronization of it failed. A later success proves nothing, so it never gets the mark: its points
+    /// go to a segment instead, and it is let go once the manifest no longer needs it.
+    failed: bool,
+    /// Whether every such failure was for lack of space, so that writes are refused as on a full disk until then.
+    failed_full: bool,
+}
+
+impl PendingLog {
+    /// Notes a failed synchronization. A client hears of a full disk only if freeing space is all that is needed.
+    fn note_failure(&mut self, is_full: bool) {
+        self.failed_full = (!self.failed || self.failed_full) && is_full;
+        self.failed = true;
+    }
+
+    /// Returns what readers of replication need of a log before.
+    fn of(previous: Option<&Self>) -> Option<(u64, nova_storage::LogSync)> {
+        previous.map(|previous| (previous.number, previous.syncer.clone()))
+    }
+
+    /// Returns the log before the one that takes writes, if a start found it whole but without the mark that says so
+    /// in the newer one. The start makes it durable, and adds the mark, before it confirms anything.
+    ///
+    /// The start can also open a later log, after a log whose start is damaged, after a deletion that needs a newer
+    /// log, or when a later log is empty. The process may have ended before the whole log was on the disk, so it is
+    /// made durable now, and needs no mark.
+    fn unmarked(
+        directory: &Path,
+        unmarked: Option<nova_storage::Previous>,
+        active: u64,
+    ) -> Result<Option<Self>, EngineError> {
+        let Some(previous) = unmarked else {
+            return Ok(None);
+        };
+        if previous.number + 1 != active {
+            Wal::make_durable(logs::path(directory, previous.number))?;
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            number: previous.number,
+            syncer: Wal::open(logs::path(directory, previous.number))?.syncer(),
+            salt: previous.salt,
+            len: previous.len,
+            failed: false,
+            failed_full: false,
+        }))
+    }
+}
+
 impl ActiveLog {
     const fn new(
         number: u64,
@@ -281,6 +340,12 @@ struct AfterUnfinished {
 /// Lets tests observe or fail the steps of a checkpoint.
 #[derive(Default)]
 struct Hook {
+    /// Counts the switches to a new log that had to make the old one durable at once, after a failure.
+    #[cfg(test)]
+    synced_switches: std::sync::atomic::AtomicUsize,
+    /// Counts the starts that removed newer logs after a torn one.
+    #[cfg(test)]
+    removed_newer_logs: std::sync::atomic::AtomicUsize,
     /// Opens a directory that a restore is still writing, to carry out the changes after its backup.
     is_restoring: bool,
     /// Replaces the time until a log gets a mark while no writes follow.
@@ -1039,14 +1104,15 @@ impl Engine {
         gaps.settle_stored(directory, &store);
         memory.learn_store(&mut store, gaps.wide());
         let first_log = store.first_log();
-        let (logs, number, wal, missing) = open_active_log(directory, first_log, last_deletion)?;
+        let ((logs, number, wal, missing), previous) =
+            open_logs(directory, first_log, last_deletion, &hook)?;
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
         let disk = watch_disk(directory, disk_limits, &signals, &mut hook)?;
 
         let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
-        let replicating = Replication::lock_for(replication, &active);
+        let replicating = Replication::lock_for(replication, &active, previous.as_ref());
         let shared = Arc::new(Shared {
             memory: RwLock::new(memory),
             limits,
@@ -1058,6 +1124,7 @@ impl Engine {
             expiry_delay,
             opened: Instant::now(),
             log: Mutex::new(active),
+            previous: Mutex::new(previous),
             files: Mutex::new(Files::new(store)),
             unsynced: Mutex::default(),
             busy: Busy::default(),
@@ -2105,7 +2172,11 @@ impl Drop for Engine {
             let _ = thread.map(JoinHandle::join);
         }
         // So that a start knows how far the log was synchronized. Without it, a start is only more careful.
-        self.shared.mark_log(&mut self.shared.lock_log());
+        let mut log = self.shared.lock_log();
+        if let Err(error) = self.shared.finish_previous(&mut log) {
+            warn!(%error, "failed to synchronize the log before the last one");
+        }
+        self.shared.mark_log(&mut log);
     }
 }
 
@@ -2352,8 +2423,12 @@ impl Shared {
             return Err(io::Error::other(error).into());
         }
         let started = Instant::now();
-        let before = log.wal.bytes();
         let is_fast = self.durability == Durability::Fast;
+        // A write that is synchronized now is confirmed, so the log before has to be durable through its end first.
+        if !is_fast {
+            self.finish_previous(log)?;
+        }
+        let before = log.wal.bytes();
         let mut append = || {
             #[cfg(test)]
             self.reach(Stage::Append)?;
@@ -2451,15 +2526,51 @@ impl Shared {
     /// Does the same as [`Shared::replace_log`], and returns why it failed.
     fn try_replace_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let number = log.number + 1;
-        // The mark says that nothing follows. A new log proves that the old one was durable, so its mark has to be too.
+        // At most one log is ahead of those that are durable through their end.
+        self.finish_previous(log)?;
+        // The thread that synchronizes makes it durable, while writes go to the new log. A mark in the new log says
+        // when that is done. After a failure it is synchronized now, and nothing names it: a failure can have cost it
+        // a part, and a start cuts it there, while a mark would say that it is whole through its end. The new log then
+        // doesn't say that it follows this one either, so a start keeps it. Without salt there are no marks.
+        let is_synced = log.is_suspect || log.wal.salt().is_none();
+        // The mark says that nothing follows. It is no write, and the synchronization of the log before covers it,
+        // unless that happens now.
         if !log.is_suspect {
             let waiting = self.busy.on_disk();
             let ended = log.wal.end();
             drop(waiting);
             ended.inspect_err(|_| self.suspect_unsynced(log))?;
-            self.add_unsynced(Instant::now());
+            if is_synced {
+                self.add_unsynced(Instant::now());
+            }
         }
-        self.sync_contents(log)?;
+        if is_synced {
+            self.sync_contents(log)?;
+            #[cfg(test)]
+            self.hook
+                .synced_switches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let previous = log
+            .wal
+            .salt()
+            .filter(|_| !is_synced)
+            .map(|salt| PendingLog {
+                number: log.number,
+                syncer: log.wal.syncer(),
+                salt,
+                len: log.wal.bytes(),
+                failed: false,
+                failed_full: false,
+            });
+        // The new log says from its start that it takes writes before this one is durable. Only such a log can a start
+        // remove after a torn one: earlier versions, and a switch that synchronized at once, confirm writes in a new
+        // log without a mark.
+        let follows = previous.as_ref().map(|previous| nova_storage::Previous {
+            number: previous.number,
+            salt: previous.salt,
+            len: previous.len,
+        });
         let position = self
             .replication
             .get()
@@ -2469,7 +2580,7 @@ impl Shared {
             let _waiting = self.busy.on_disk();
             #[cfg(test)]
             self.reach(Stage::LogCreating)?;
-            Ok(Wal::create_at(&path, position.as_ref())?)
+            Ok(Wal::create_at(&path, position.as_ref(), follows)?)
         })?;
         self.reach(Stage::LogCreated)?;
         let waiting = self.busy.on_disk();
@@ -2489,8 +2600,10 @@ impl Shared {
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
         (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
         log.doubted_before = doubted_before;
+        let pending = PendingLog::of(previous.as_ref());
+        *self.lock_previous() = previous;
         if let Some(replication) = self.replication.get() {
-            replication.note_new_log(log);
+            replication.note_new_log(log, pending);
         }
         self.write_memory().seal(Some(number), Some(closed));
         self.signals.request();
@@ -2725,6 +2838,10 @@ impl Shared {
 
     // A poisoned lock is safe to reuse. The log rolls back an unfinished append before the next
     // one, and points reach memory only once they are stored.
+
+    fn lock_previous(&self) -> MutexGuard<'_, Option<PendingLog>> {
+        self.previous.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn lock_log(&self) -> LockedLog<'_> {
         LockedLog::new(self.log.lock().unwrap_or_else(PoisonError::into_inner))
@@ -3015,13 +3132,36 @@ fn heal_small_files(directory: &Path) -> Result<u64, EngineError> {
     Ok(healed.len() as u64)
 }
 
+/// The logs to read at the start, the number of the one that new writes go to and that log, and the numbers of logs
+/// that are missing.
+type ActiveLogs = (Vec<logs::LiveLog>, u64, Wal, Vec<u64>);
+
+/// Settles what a switch to a new log left (RFC 0012), then opens the logs as [`open_active_log`] does. Also returns
+/// the log before the active one if it is whole, but the active one lacks the mark that says so.
+fn open_logs(
+    directory: &Path,
+    first_log: u64,
+    last_deletion: Option<u64>,
+    #[cfg_attr(not(test), expect(unused_variables, reason = "only tests count"))] hook: &Hook,
+) -> Result<(ActiveLogs, Option<PendingLog>), EngineError> {
+    let settled = logs::settle_switch(directory, first_log)?;
+    #[cfg(test)]
+    hook.removed_newer_logs.fetch_add(
+        usize::from(settled.removed_newer),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let opened = open_active_log(directory, first_log, last_deletion)?;
+    let previous = PendingLog::unmarked(directory, settled.unmarked, opened.1)?;
+    Ok((opened, previous))
+}
+
 /// Opens the log that new writes go to, or creates it. Also returns the logs to read at the start, and those that are
 /// missing among them.
 fn open_active_log(
     directory: &Path,
     first_log: u64,
     last_deletion: Option<u64>,
-) -> Result<(Vec<logs::LiveLog>, u64, Wal, Vec<u64>), EngineError> {
+) -> Result<ActiveLogs, EngineError> {
     let (logs, mut missing) = logs::live(directory, first_log)?;
     // New writes have to go to a log that counts as newer than the last deletion. A log that a checkpoint left as
     // the first one must exist too.
