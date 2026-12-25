@@ -362,6 +362,46 @@ enum Received {
     Done,
 }
 
+/// How many bytes of a copy that comes from the primary are written, and how many it has in all: 0 while none comes.
+#[derive(Debug, Default)]
+pub struct Progress {
+    written: std::sync::atomic::AtomicU64,
+    all: std::sync::atomic::AtomicU64,
+}
+
+impl Progress {
+    /// Returns the bytes written and the bytes in all, while a copy comes.
+    pub fn get(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let all = self.all.load(Relaxed);
+        (all > 0).then(|| (self.written.load(Relaxed).min(all), all))
+    }
+
+    fn add(&self, bytes: u64) {
+        self.written
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Says that a copy comes until it is dropped.
+struct Coming<'a>(&'a Progress);
+
+impl<'a> Coming<'a> {
+    fn new(progress: &'a Progress, all: u64) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        progress.written.store(0, Relaxed);
+        // At least one byte, so that a copy without bytes also shows that it comes.
+        progress.all.store(all.max(1), Relaxed);
+        Self(progress)
+    }
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        self.0.all.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Receives a copy that begins with [`Message::Copy`], and makes it durable in [`INCOMING_NAME`]. The replica
 /// puts it in place at its next start.
 ///
@@ -410,6 +450,7 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     let checks_notes =
         hub.asks_for_lost() && !hub.wants_copy.load(std::sync::atomic::Ordering::Relaxed);
     hub.note_copy(&about);
+    let _coming = Coming::new(&hub.copy_progress, files.iter().map(|file| file.len).sum());
     info!(
         position = %about.position,
         files = files.len(),
@@ -652,6 +693,7 @@ fn write_copy(
         }
         opened.write_all(&bytes)?;
         *written += bytes.len() as u64;
+        hub.copy_progress.add(bytes.len() as u64);
     }
     if let Some((_, done, _)) = open {
         done.sync_all()?;

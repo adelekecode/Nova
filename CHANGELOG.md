@@ -127,8 +127,11 @@ Nova has not had a release yet.
   names, and the record of administrative commands names them. A replica holds off, since its primary may still have
   the points, and a promoted one still waits a day. A replica asks its primary for a new copy once a segment has failed
   for an hour, at most once a day, keeps its own data until the copy is complete, and can be promoted meanwhile. It
-  drops a copy whose notes say that it lacks points which the replica still has, and then asks again after a week. `give_up_lost_files_days` changes the number of days, and 0 never gives up. `/metrics` has
-  `nova_segments_given_up_total`, `nova_segments_to_give_up`, and `nova_give_up_hours_left`.
+  drops a copy whose notes say that it lacks points which the replica still has, and then asks again after a week.
+  `give_up_lost_files_days` changes the number of days, and 0 never gives up. `/metrics` has
+  `nova_segments_given_up_total`, `nova_segments_to_give_up`, and `nova_give_up_hours_left`. While a copy comes,
+  `REPLICA` and `/status` leave out `behind_changes` and show the copy's bytes so far and in all, as `/metrics` does
+  with `nova_replication_copy_received_bytes` and `nova_replication_copy_bytes`.
 - **`nova-server repair --accept-loss <segment>` gives up points that are lost for good,** so that answers no longer
   say that they may be missing. `repair` lists what is lost, with the numbers. It refuses a segment whose points may be
   intact, says first if a new copy from the primary has them, and keeps what is left of the files.

@@ -580,6 +580,8 @@ pub struct Hub {
     wants_copy: AtomicBool,
     /// Whether this replica asks for a copy because a segment can't be read, and when it may ask again.
     lost_copy: Mutex<lost::LostCopy>,
+    /// How far a copy from the primary that comes now is.
+    copy_progress: copy::Progress,
     /// Closed while a person promotes this replica with its old data: a copy from the primary that completes meanwhile
     /// isn't put in place. Whoever renames the copy or makes the server the primary holds it.
     copy_gate: Mutex<bool>,
@@ -676,7 +678,6 @@ impl Hub {
             wants_copy,
             lost_copy,
         } = prepared;
-        let (durable, _) = watch::channel(());
         // A server that doesn't accept writes doesn't calculate rollups either, since that writes.
         engine.set_following(!state.role.accepts_writes());
         let (promotions, promotion_requests) = mpsc::channel(1);
@@ -686,7 +687,7 @@ impl Hub {
             read_only: AtomicBool::new(!state.role.accepts_writes()),
             state: StateCell::new(state),
             keep_log_bytes,
-            durable,
+            durable: watch::channel(()).0,
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
             replicas: Mutex::default(),
             following: Mutex::default(),
@@ -704,6 +705,7 @@ impl Hub {
             connect,
             wants_copy: AtomicBool::new(wants_copy),
             lost_copy: Mutex::new(lost_copy),
+            copy_progress: copy::Progress::default(),
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
             copying_from: Mutex::default(),

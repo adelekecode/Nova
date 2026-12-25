@@ -5877,6 +5877,30 @@ async fn a_replica_that_cant_read_a_segment_gets_a_new_copy() {
     })
     .await;
     assert_eq!(replica.timestamps("cpu"), kept);
+    // A copy that comes takes the place of the data, so how many changes the replica is behind says nothing then.
+    let answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(
+        answer.contains(" copy_received_bytes=0 copy_bytes=")
+            && !answer.contains(" behind_changes="),
+        "{answer}"
+    );
+    let status = hub.report().describe();
+    assert!(
+        status
+            .iter()
+            .any(|(name, value)| name == "copy_receiving" && value.starts_with("0 of "))
+            && !status.iter().any(|(name, _)| name == "behind_changes"),
+        "{status:?}"
+    );
+    let metrics = replica.monitor.exposition();
+    assert!(
+        metrics.contains("nova_replication_copy_received_bytes 0")
+            && metrics.contains("nova_replication_copy_bytes ")
+            && !metrics
+                .lines()
+                .any(|line| line.starts_with("nova_replica_lag_changes")),
+        "{metrics}"
+    );
     hub.copy_held_at.store(0, Ordering::Relaxed);
     wait_until("the copy is ready", || hub.has_copy()).await;
     drop(hub);
@@ -5906,6 +5930,11 @@ async fn a_replica_that_cant_read_a_segment_gets_a_new_copy() {
         replica.timestamps("cpu").len() == 9
     })
     .await;
+    let answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(
+        answer.contains(" behind_changes=") && !answer.contains(" copy_bytes="),
+        "{answer}"
+    );
     replica.stop().await;
     primary.stop().await;
 }
