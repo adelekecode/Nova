@@ -26,7 +26,7 @@ smaller machine, see [running a server](../OPERATIONS.md#when-memory-gets-short)
 | Each series, with its name and labels | About 600 bytes with 3 short labels, and about 1,350 with 8 labels such as Kubernetes adds |
 | Points that aren't on disk yet | At most 32 bytes each. A segment moves to disk after 1,000,000 points, 64 MiB, or 10 seconds, so this is at most about 32 MiB while the disk keeps up |
 | Writing a segment, or merging segments | About 400 bytes for each series in it, while it runs |
-| The index of each segment on disk | A few dozen bytes for each series in it, less once segments are merged **(to be measured)** |
+| The index of each segment on disk | About 110 bytes for each series in it, while the segment has fewer than 4,096 points of the series, as most do, and 80 more for each further 4,096. Merging makes one segment of several, so the sum falls |
 | Queries | Up to `max_query_memory_bytes`, 256 MiB, for each query that runs at once. Only while they run, and not counted in `max_memory_bytes` |
 
 The bytes for each series come from the index's own estimate, which counts every name once, however many series share
@@ -51,7 +51,7 @@ seconds for 500,000, see [RFC 0025](../rfcs/0025-store-the-index.md).
 | --- | --- |
 | Each point in segments | 1.4 to 2 bytes for its time and value, measured with the three kinds of data of `nova-bench`. Values that change little take less, and values with full precision about 6 bytes |
 | Names and indexes | Each name once in each segment file, and an index of its blocks. Merging puts many points under one name. A database with 2,000 series and a day of points every 20 seconds took 34 MB, 3.9 bytes for each point with everything |
-| The log | Points that aren't in a segment yet, each with the name of its series **(to be measured)**. A log is deleted once its points are in segments |
+| The log | Points that aren't in a segment yet, each with the name of its series: about 70 bytes for a point with 3 short labels, and 210 with 8. A log is deleted once its points are in segments |
 | Logs for replicas | With `replication`, up to `replication_log_bytes` more: 4 GiB by default |
 
 Multiply: points per second × seconds of retention × bytes per point. Use 2 bytes per point for many points in each

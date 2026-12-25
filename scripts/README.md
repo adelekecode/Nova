@@ -155,6 +155,15 @@ answered. Reads of all points may be refused with `MEMORY_LIMIT` while memory is
 groups version 2 and root, and runs in CI. `--trial` tries the script on any system, without the limit and the other
 program.
 
+## Capacity
+
+`python3 scripts/capacity.py target/release/nova-server --series 1000000 --memory-gib 4 --work /var/tmp/capacity` fills
+a server once with series of 8 labels, writes 10,000 and then 66,667 points per second for five minutes each, lets the
+points go to disk and the merges finish, and restarts it. It notes resident memory, processor time, what jemalloc counts,
+`nova_memory_bytes`, and the parts that `MEMORY` lists, and prints a table with the sentence of the
+[capacity guide](../docs/guides/capacity.md) next to each number, and whether it holds. It changes no document. The
+workflow `capacity.yml`, started by hand, runs it with 250,000, 500,000 and 1,000,000 series under 1, 2 and 4 GiB.
+
 ## Hours and days
 
 `python3 scripts/soak.py target/release/nova-server --hours 5 --work /var/tmp/soak` writes and reads for as long as it
