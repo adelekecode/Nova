@@ -176,6 +176,9 @@ struct Shared {
     /// (RFC 0012). Until then nothing in the active log counts as synchronized. Locked after the log, and briefly, so
     /// that the thread that moves points to disk can make that log durable without the log.
     previous: Mutex<Option<PendingLog>>,
+    /// One more than the number of the log whose points the thread that moves points to disk wants moved, or 0. It
+    /// notes that when a write holds the log at the time, and the next write that holds the log moves them.
+    move_wanted: AtomicU64,
     /// Locked before the memory, and after the log. Never locked while a segment is written, so that deleting doesn't
     /// wait for that.
     files: Mutex<Files>,
@@ -1125,6 +1128,7 @@ impl Engine {
             opened: Instant::now(),
             log: Mutex::new(active),
             previous: Mutex::new(previous),
+            move_wanted: AtomicU64::new(0),
             files: Mutex::new(Files::new(store)),
             unsynced: Mutex::default(),
             busy: Busy::default(),
@@ -1276,6 +1280,7 @@ impl Engine {
         // starts a new log, so a write after it in this one would count as being before it.
         let is_ready = !log.is_closed
             && !log.is_waiting()
+            && !shared.is_move_wanted(&log)
             && !shared.is_sync_due(&log)
             && shared.disk_shortage().is_none()
             && log.wal.takes_writes()
@@ -1454,7 +1459,9 @@ impl Shared {
         }
 
         let is_full = shared.store(log, &frames, accepted, created)?;
-        if is_full {
+        // Taken away first, so that only this write tries if a new log can't be started. The next look notes it again.
+        let is_wanted = shared.take_move_wanted(log);
+        if is_full || is_wanted {
             shared.replace_log(log);
         }
         Ok(results)
@@ -2845,6 +2852,23 @@ impl Shared {
 
     fn lock_log(&self) -> LockedLog<'_> {
         LockedLog::new(self.log.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Asks the next write that holds the log numbered `number` to move its points to disk.
+    fn want_move(&self, number: u64) {
+        self.move_wanted.store(number + 1, Relaxed);
+    }
+
+    /// Returns whether the points of `log` are to move to disk after the next write. A new log ends that.
+    fn is_move_wanted(&self, log: &ActiveLog) -> bool {
+        self.move_wanted.load(Relaxed) == log.number + 1
+    }
+
+    /// Does the same as [`Shared::is_move_wanted`], and takes the wish away if so.
+    fn take_move_wanted(&self, log: &ActiveLog) -> bool {
+        self.move_wanted
+            .compare_exchange(log.number + 1, 0, Relaxed, Relaxed)
+            .is_ok()
     }
 
     /// Returns `None` if another thread holds the log.
