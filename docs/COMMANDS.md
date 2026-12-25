@@ -363,10 +363,12 @@ doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
   point, but not the `LABELS` and `RETENTION` that come with it.
 - If the answer is `IO`, nothing is deleted. In rare cases, the deletion takes effect after all when the server starts
   the next time. Send it again if the points should be gone, or restart the server and look at them if they shouldn't.
-- Two deletions run at once, for all clients together, and the others wait for their turn, however long that takes. If
-  the server stops meanwhile, they get `IO` and nothing is deleted.
+- While some deletions are carried out, those of all other clients wait, however long that takes. Then all that wait are
+  carried out together, and each client gets its own answer: one that is refused doesn't affect the others, but if
+  storing them fails, all of them get `IO`. If the server stops while one waits, it gets `IO` and nothing is deleted.
 - At most 10,000 deletions can wait to be carried out, 1,000 of them with `MATCHING`. Further ones are refused with
-  `DELETION_LIMIT`. One deletion of a long range is faster than many of single points, because each waits for the disk.
+  `DELETION_LIMIT`. One deletion of a long range is faster than many of single points that a client sends one by one,
+  because it waits for the disk each time.
 
 ## Seeing what a command would remove
 
