@@ -565,6 +565,12 @@ Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `c
 disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
 full can't follow by itself after such a takeover.
 
+**A copy is checked before it takes the place of the data**, at the start that puts it in place. One that fails the
+check, for example because the replica's disk damaged it after it arrived, is deleted, and the replica keeps its data
+and its place in the stream, answers reads, and gets a new copy from its primary. It waits a minute before it joins
+again, then two, up to an hour for each copy in a row that failed, and the log says why each one failed. A copy that is
+put in place ends the count.
+
 If its logs no longer have all of its own writes, it can't keep them, and it stays replaced: `REPLICA` shows
 `rejoin_failing=CHANGES_LOST`, and `/status` says why. Keep its data directory if the writes matter, and start a
 replica with an empty one. `/status` counts the files in `replaced/` as `replaced_changes`; `replaced_restored` counts

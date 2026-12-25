@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use nova_types::{Point, SeriesKey};
 use tempfile::tempdir;
 
-use super::{COPIES_DIRECTORY_NAME, MOVING_FILE_NAME, install_copy, remove_copies};
+use super::{COPIES_DIRECTORY_NAME, MOVING_FILE_NAME, check_copy, install_copy, remove_copies};
 use crate::{Engine, EngineOptions, ReplicationOptions, restore::restore};
 
 const STREAM: [u8; 16] = [6; 16];
@@ -114,6 +114,56 @@ fn an_interrupted_installation_is_finished_by_the_next_one() {
     fs::rename(first.path(), replica.join(first.file_name())).unwrap();
     install_copy(replica, &incoming, &[]).unwrap();
     assert!(!replica.join(MOVING_FILE_NAME).exists());
+    let replica = Engine::open_with_options(replica, options(copy.position)).unwrap();
+    assert_eq!(timestamps(&replica), [1]);
+}
+
+/// A copy that was damaged after it arrived fails its check before anything of the database changes, and leaves
+/// nothing behind but itself.
+#[test]
+fn a_damaged_copy_fails_its_check_and_changes_nothing() {
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let primary = Engine::open_with_options(primary_directory.path(), options(0)).unwrap();
+    primary.write(key("cpu"), &Point::new(1, 1.0)).unwrap();
+    let copy = primary.make_copy().unwrap();
+    let replica = replica_directory.path();
+    let incoming = replica.join("incoming").join("copy");
+    receive(&copy, &incoming);
+    fs::write(replica.join("OLD"), b"old data").unwrap();
+    let segment = copy
+        .files
+        .iter()
+        .find(|file| {
+            Path::new(&file.path)
+                .extension()
+                .is_some_and(|kind| kind == "seg")
+        })
+        .unwrap();
+    let path = incoming.join(&segment.path);
+    let mut bytes = fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+
+    for error in [
+        check_copy(replica, &incoming).unwrap_err(),
+        install_copy(replica, &incoming, &[]).unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("doesn't match its checksum"),
+            "{error}"
+        );
+    }
+    assert!(!replica.join(super::INSTALLING_DIRECTORY_NAME).exists());
+    assert_eq!(fs::read(replica.join("OLD")).unwrap(), b"old data");
+
+    // Intact again, it is checked once, and put in place.
+    bytes[last] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    check_copy(replica, &incoming).unwrap();
+    assert!(replica.join(super::INSTALLING_DIRECTORY_NAME).exists());
+    install_copy(replica, &incoming, &[]).unwrap();
+    assert!(!replica.join("OLD").exists());
     let replica = Engine::open_with_options(replica, options(copy.position)).unwrap();
     assert_eq!(timestamps(&replica), [1]);
 }

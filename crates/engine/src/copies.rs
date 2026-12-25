@@ -210,6 +210,55 @@ pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
     }
 }
 
+/// Checks the copy in `copy`, which has to be in `directory`, by restoring it next to the database, where
+/// [`install_copy`] takes it from. Nothing of the database changes. A copy that was checked before isn't checked again.
+///
+/// # Errors
+///
+/// Returns an error if the copy is damaged or can't be restored, for example because there is too little space. What
+/// was restored of it is deleted then.
+pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
+    name_in(directory, copy)?;
+    let installing = directory.join(INSTALLING_DIRECTORY_NAME);
+    let restored = installing.exists() && !installing.join(MARKER_FILE_NAME).exists();
+    let is_empty = fs::read_dir(&installing).is_ok_and(|mut entries| entries.next().is_none());
+    if restored && !is_empty {
+        return Ok(());
+    }
+    remove_restored(&installing)?;
+    let options = RestoreOptions {
+        keep_expired: true,
+        ..RestoreOptions::default()
+    };
+    match restore(copy, &installing, options) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // The error says what is wrong. A part that stays would only take space until the next copy.
+            let _ = remove_restored(&installing);
+            Err(error)
+        }
+    }
+}
+
+fn remove_restored(installing: &Path) -> Result<(), EngineError> {
+    match fs::remove_dir_all(installing) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(at(installing, error)),
+        _ => Ok(()),
+    }
+}
+
+/// Returns the name of the entry in `directory` that `copy` is in.
+fn name_in(directory: &Path, copy: &Path) -> Result<std::ffi::OsString, EngineError> {
+    let name = copy
+        .strip_prefix(directory)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .map(|first| first.as_os_str().to_owned());
+    Ok(name.ok_or(StorageError::InvalidInput(
+        "a copy has to be in the data directory",
+    ))?)
+}
+
 /// Puts the copy in `copy` in place of the database in `directory`. Everything in `directory` is deleted except the
 /// names in `keep` and `copy` itself, which has to be in it. If this is interrupted, calling it again finishes it. No
 /// engine may have the directory open.
@@ -220,30 +269,9 @@ pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
 pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), EngineError> {
     let installing = directory.join(INSTALLING_DIRECTORY_NAME);
     let moving = directory.join(MOVING_FILE_NAME);
-    let copy_name = copy
-        .strip_prefix(directory)
-        .ok()
-        .and_then(|relative| relative.components().next())
-        .map(|first| first.as_os_str().to_owned())
-        .ok_or(StorageError::InvalidInput(
-            "a copy has to be in the data directory",
-        ))?;
+    let copy_name = name_in(directory, copy)?;
     if !moving.exists() {
-        let restored = installing.exists() && !installing.join(MARKER_FILE_NAME).exists();
-        let is_empty = fs::read_dir(&installing).is_ok_and(|mut entries| entries.next().is_none());
-        if !restored || is_empty {
-            match fs::remove_dir_all(&installing) {
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err(at(&installing, error));
-                }
-                _ => {}
-            }
-            let options = RestoreOptions {
-                keep_expired: true,
-                ..RestoreOptions::default()
-            };
-            restore(copy, &installing, options)?;
-        }
+        check_copy(directory, copy)?;
         // The old data goes first, so that nothing of it is mixed with the new.
         for entry in fs::read_dir(directory).map_err(|error| at(directory, error))? {
             let entry = entry.map_err(|error| at(directory, error))?;

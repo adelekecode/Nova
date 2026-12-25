@@ -99,7 +99,8 @@ impl About {
     ///
     /// Returns an error if it is damaged or can't be read.
     pub fn read(path: &Path) -> anyhow::Result<Option<Self>> {
-        match fs::read(path) {
+        // Far more than the terms of any stream take.
+        match nova_engine::read_whole(path, 16 << 20) {
             Ok(bytes) => Self::decode(&bytes)
                 .map(Some)
                 .with_context(|| format!("{} is damaged", path.display())),
@@ -156,6 +157,29 @@ pub fn install(
             incoming.display()
         );
     }
+    // Checked first, so that a copy that fails changes nothing of the data or the state. Restoring it can fail because it
+    // was damaged after it arrived, or because this server can't take it: either way, a new copy is the way on.
+    if let Err(error) = nova_engine::check_copy(directory, &incoming.join(FILES_NAME)) {
+        remove_all(&incoming)?;
+        let wait_s = match super::bad_copy::BadCopies::count_another(directory) {
+            Ok(bad) => bad.wait_ms / 1000,
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "can't count the copy that failed its check"
+                );
+                0
+            }
+        };
+        warn!(
+            error = %error,
+            code = error.code(),
+            wait_s,
+            "the copy from the primary fails its check, so it is deleted. This replica keeps its data, and joins the \
+             primary for a new copy after the wait"
+        );
+        return Ok(None);
+    }
     // First, so that a crash after the old data is gone leaves a replica that knows where it is.
     write_durably(&directory.join(COPIED_NAME), &about.encode())?;
     state.stream = about.stream;
@@ -190,7 +214,7 @@ fn remove_all(path: &Path) -> anyhow::Result<()> {
 pub(super) fn write_durably(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let temporary = path.with_extension("new");
     let write = || -> io::Result<()> {
-        let mut file = File::create(&temporary)?;
+        let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
@@ -752,7 +776,7 @@ fn finish_copy(
             Ok(found) => found,
             // An empty file has no parts.
             Err(error) if error.kind() == io::ErrorKind::NotFound && file.len == 0 => {
-                File::create(&path)?.sync_all()?;
+                nova_engine::create_replacing(&path)?.sync_all()?;
                 (0, crc32fast::hash(&[]))
             }
             Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
@@ -896,5 +920,39 @@ mod tests {
         let error = install(directory, &state_path, &mut state).unwrap_err();
         assert!(error.to_string().contains("another stream"), "{error}");
         assert!(incoming.join(ABOUT_NAME).exists());
+    }
+
+    /// A copy that fails its check changes nothing, is deleted, and makes the replica wait longer before each next one.
+    #[test]
+    fn a_copy_that_fails_its_check_is_deleted_and_changes_nothing() {
+        let directory = tempdir().unwrap();
+        let directory = directory.path();
+        let state_path = directory.join(nova_replication::STATE_FILE_NAME);
+        let mut state = ReplicationState::new_primary().unwrap();
+        state.role = Role::Replica;
+        let before = state.clone();
+        let about = About {
+            stream: state.stream,
+            terms: state.terms.clone(),
+            position: Position::new(3),
+            checksum: 0,
+        };
+        let incoming = directory.join(INCOMING_NAME);
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            // Not a copy that can be restored: its list of files is damaged.
+            fs::create_dir_all(incoming.join(FILES_NAME)).unwrap();
+            fs::write(incoming.join(FILES_NAME).join("BACKUP"), b"damaged").unwrap();
+            write_durably(&incoming.join(ABOUT_NAME), &about.encode()).unwrap();
+            assert_eq!(install(directory, &state_path, &mut state).unwrap(), None);
+            assert!(!incoming.exists());
+            assert!(!directory.join(COPIED_NAME).exists());
+            assert!(!state_path.exists());
+            assert_eq!(state, before);
+            let bad = super::super::bad_copy::BadCopies::read(directory).unwrap();
+            waits.push((bad.copies, bad.wait_ms));
+        }
+        assert_eq!(waits[0].0, 1);
+        assert_eq!(waits[1], (2, waits[0].1 * 2));
     }
 }

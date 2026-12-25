@@ -8,6 +8,7 @@
 //! that a client writes waits for any of them.
 
 pub mod aside;
+mod bad_copy;
 mod clock;
 mod copy;
 mod failover;
@@ -125,6 +126,7 @@ pub struct Prepared {
     /// The primary that the settings name, which counts only for an empty data directory.
     replica_of: Option<String>,
     lost_copy: lost::LostCopy,
+    bad_copies: bad_copy::BadCopies,
 }
 
 /// Makes the settings for following the primary at an address, from the settings of this server.
@@ -255,6 +257,7 @@ pub fn prepare(
     };
     let wants_copy = rejoin::wants_copy(directory, state.role)?;
     let lost_copy = lost::at_start(directory, state.role, installed)?;
+    let bad_copies = bad_copy::at_start(directory, state.role);
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
     let follow = (state.role == Role::Replica)
         .then(|| client_options(&state.address, settings))
@@ -267,6 +270,7 @@ pub fn prepare(
         connect,
         wants_copy,
         lost_copy,
+        bad_copies,
         keep_log_bytes: settings
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory))
@@ -323,7 +327,7 @@ fn archive_options(
         // seem to reach back across that gap, so the stream ends here. The archived logs stay: a setting can be lost
         // by accident, and they carry the ID of their stream, so they are never taken for a later one. They go when
         // space runs short, or when a new archive reaches its limit.
-        if let Ok(bytes) = fs::read(&path)
+        if let Ok(bytes) = nova_engine::read_whole(&path, MAX_STATE_BYTES)
             && ReplicationState::decode(&bytes).is_ok_and(|state| state.role == Role::Off)
         {
             fs::remove_file(&path)
@@ -697,6 +701,8 @@ pub struct Hub {
     wants_copy: AtomicBool,
     /// Whether this replica asks for a copy because a segment can't be read, and when it may ask again.
     lost_copy: Mutex<lost::LostCopy>,
+    /// The copies in a row that failed their check at a start, and when this replica joins its primary again.
+    bad_copies: bad_copy::BadCopies,
     /// How far a copy from the primary that comes now is.
     copy_progress: copy::Progress,
     /// Closed while a person promotes this replica with its old data: a copy from the primary that completes meanwhile
@@ -795,6 +801,7 @@ impl Hub {
             wants_copy,
             replica_of,
             lost_copy,
+            bad_copies,
         } = prepared;
         let (promotions, promotion_requests) = mpsc::channel(1);
         let hub = Arc::new(Self {
@@ -822,6 +829,7 @@ impl Hub {
             wants_copy: AtomicBool::new(wants_copy),
             replica_of,
             lost_copy: Mutex::new(lost_copy),
+            bad_copies,
             copy_progress: copy::Progress::default(),
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),

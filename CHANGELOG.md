@@ -483,6 +483,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
+  until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
+  deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies
+  keep failing. [How copies work](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
 - **Lengths and counts in files are checked before memory is taken for them.** A file is read whole only once it is
   known to be a regular file of a length that it can have, and a number that Nova never writes makes a file count as
   damaged, or as one that isn't Nova's, which is left alone. Temporary files take the place of whatever has their name,

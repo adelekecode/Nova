@@ -14,7 +14,7 @@
 //! A file of its own says whether a copy is asked for, and when the next one may be. A copy keeps it, so that the day
 //! counts across the copy. An older build ignores the file.
 
-use std::{fs, io, path::Path, sync::PoisonError};
+use std::{io, path::Path, sync::PoisonError};
 
 use anyhow::Context;
 use nova_replication::Role;
@@ -114,9 +114,14 @@ impl LostCopy {
     /// Returns an error if the file is there, but can't be read.
     pub fn read(directory: &Path) -> anyhow::Result<Self> {
         let path = directory.join(LOST_COPY_NAME);
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(Self::decode(&text).unwrap_or_default()),
+        // The file has three numbers.
+        match nova_engine::read_whole(&path, 1024) {
+            Ok(bytes) => Ok(std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(Self::decode)
+                .unwrap_or_default()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
         }
     }
@@ -314,7 +319,7 @@ mod tests {
                 .unwrap()
                 .is_asked
         );
-        fs::write(directory.path().join(LOST_COPY_NAME), "2\nx\n").unwrap();
+        std::fs::write(directory.path().join(LOST_COPY_NAME), "2\nx\n").unwrap();
         assert_eq!(
             LostCopy::read(directory.path()).unwrap(),
             LostCopy::default()
