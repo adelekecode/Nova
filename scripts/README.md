@@ -173,7 +173,8 @@ They come from the first runs on GitHub. The
 table at the end gives each slope with its uncertainty and the smallest leak that the run could have seen. On Linux it
 also judges the bytes that jemalloc counts in use, at 1 MiB per hour, and those it holds, at 2 MiB, from a run of five
 hours without restarts: the first growing is a leak, and only the second growing is the allocator keeping freed pages.
-Builds without jemalloc don't have them, which doesn't stop a pass. A run too
+Builds without jemalloc don't have them, which doesn't stop a pass, unless `--expect-allocator` says that the build
+must have them, as the weekly workflow does: then a renamed metric fails the run instead of going unjudged. A run too
 short to judge exits with 2. It also fails if a write or a chore was refused, no write was confirmed for 30 seconds,
 merges waited during the whole last half, or Nova reported a fault or an unusable segment. The samples stay in the file
 also when it fails or is interrupted.
