@@ -15,6 +15,7 @@ mod files;
 mod gaps;
 #[cfg(test)]
 mod give_up_tests;
+mod last_change;
 mod latest;
 mod logs;
 pub use logs::{KEPT_DIRECTORY_NAME, kept_bytes as kept_log_bytes};
@@ -78,6 +79,7 @@ use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
 pub use files::Bytes;
 use gaps::GapBook;
+use last_change::{ClosedLogs, Place};
 pub use latest::{Latest, LatestRead};
 pub use losses::{Loss, Losses, WaitingSegment, find_losses};
 use memory::{Memory, Segment};
@@ -207,6 +209,8 @@ struct Shared {
     hook: Hook,
     /// Set if changes have positions for replication.
     replication: OnceLock<Replication>,
+    /// With it: where the last changes of the logs are that aren't written anymore.
+    closed_logs: Arc<ClosedLogs>,
     /// What replication needs to know about the primary, and about changes of limits.
     following: Following,
     /// Held for its lock, and declared last so the log closes before the lock is released.
@@ -230,6 +234,8 @@ struct ActiveLog {
     position: Option<u64>,
     /// How many changes were added to the log, as far as this engine knows. Only counts with replication.
     changes: u64,
+    /// Where the last of them is, if there are any.
+    last_change: Option<Place>,
     /// The number and ID of the term that new logs belong to. Only counts with replication.
     term: (u64, [u8; 16]),
     /// A command that is in the log, but whose file couldn't be stored. It is carried out again before anything
@@ -319,6 +325,7 @@ impl ActiveLog {
             is_suspect: false,
             position,
             changes: 0,
+            last_change: None,
             term,
             unfinished: None,
             after_unfinished: AfterUnfinished {
@@ -1128,7 +1135,8 @@ impl Engine {
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
-        let disk = watch_disk(directory, disk_limits, &signals, &mut hook)?;
+        let closed_logs = Arc::new(ClosedLogs::default());
+        let disk = watch_disk(directory, disk_limits, &signals, &closed_logs, &mut hook)?;
 
         let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
         let replicating = Replication::lock_for(replication, &active, previous.as_ref());
@@ -1162,6 +1170,7 @@ impl Engine {
             failures: Mutex::default(),
             hook,
             replication: replicating,
+            closed_logs,
             following: Following::new(is_following),
             _directory_lock: directory_lock,
         });
@@ -2516,7 +2525,12 @@ impl Shared {
             } else if let Some(replication) = self.replication.get() {
                 replication.notify();
             }
-            log.changes += frames.len() as u64;
+            let changes = frames.len() as u64;
+            log.changes += changes;
+            log.last_change = Some(Place {
+                offset: before,
+                changes,
+            });
             self.note_end(log);
             metrics.log_append_seconds.record(started.elapsed());
             metrics.log_append_writes.record(frames.len());
@@ -2661,12 +2675,16 @@ impl Shared {
         } else {
             log.doubted_before
         };
+        let (closed_number, last_change) = (log.number, log.last_change);
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
         (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
         log.doubted_before = doubted_before;
         let pending = PendingLog::of(previous.as_ref());
         *self.lock_previous() = previous;
         if let Some(replication) = self.replication.get() {
+            if let (Some(place), Some(position)) = (last_change, position) {
+                self.closed_logs.add(closed_number, place, position);
+            }
             replication.note_new_log(log, pending);
         }
         self.write_memory()
@@ -2766,7 +2784,11 @@ impl Shared {
             if let Some(call) = &self.hook.room_from_write {
                 call();
             }
-            let freed = make_room(&self.directory, disk.room_needed().unwrap_or(1));
+            let freed = make_room(
+                &self.directory,
+                &self.closed_logs,
+                disk.room_needed().unwrap_or(1),
+            );
             disk.add_freed(freed);
             return disk.shortage();
         }
@@ -3333,6 +3355,7 @@ fn watch_disk(
     directory: &Path,
     limits: DiskLimits,
     signals: &Arc<Signals>,
+    closed_logs: &Arc<ClosedLogs>,
     hook: &mut Hook,
 ) -> Result<Option<DiskWatch>, EngineError> {
     let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
@@ -3344,9 +3367,9 @@ fn watch_disk(
     let _ = hook;
     #[cfg(test)]
     let look = hook.disk.take().unwrap_or(look);
-    let kept = directory.to_owned();
+    let (kept, closed) = (directory.to_owned(), Arc::clone(closed_logs));
     let room: Box<dyn Fn(u64) -> u64 + Send + Sync> =
-        Box::new(move |needed| make_room(&kept, needed));
+        Box::new(move |needed| make_room(&kept, &closed, needed));
     #[cfg(test)]
     let room = hook.room_from_thread.take().unwrap_or(room);
     let woken = Arc::clone(signals);
@@ -3355,8 +3378,8 @@ fn watch_disk(
 
 /// Deletes the oldest kept logs, for restores to a moment and for replicas, until `needed` bytes are free. The oldest
 /// go first: replicas that are behind need the newest. A replica that is reading one of them gets a copy instead.
-fn make_room(directory: &Path, needed: u64) -> u64 {
-    match logs::delete_oldest_kept(directory, needed) {
+fn make_room(directory: &Path, closed: &ClosedLogs, needed: u64) -> u64 {
+    match logs::delete_oldest_kept(directory, closed, needed) {
         Ok((0, _)) => 0,
         Ok((freed, logs)) => {
             warn!(

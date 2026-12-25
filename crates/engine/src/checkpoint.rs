@@ -1339,8 +1339,7 @@ impl Checkpointer {
         }
         self.shared.release_failed_previous(first_log);
         while self.oldest_log < first_log {
-            let keep = self.shared.replication.get();
-            let keep = keep.map(|replication| replication.options.keep_log_bytes);
+            let keep = self.shared.keep_logs();
             let remove = || logs::retire(&self.shared.directory, self.oldest_log, keep);
             self.shared.with_reserve(|| Ok(remove()?))?;
             self.oldest_log += 1;

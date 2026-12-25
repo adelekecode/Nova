@@ -269,9 +269,20 @@ After `JOIN`, the primary decides:
 | Has the checksum 0 | As above, without comparing checksums |
 | Belongs to another stream | `REFUSED` with `OTHER_STREAM` |
 
-A replica whose last change is in none of its logs, such as the last change of a copy, or of a server whose logs were
-deleted, sends 0 as its checksum. It still sends the term and position: without them, the primary would take it for a
-new replica, and its own changes would go without being set aside.
+Before a server deletes logs that it kept for replicas, it notes the checksum of the last change in them in the file
+`LAST_CHANGE`: the letters `NOVALAST`, the stream, the position, the checksum, and a CRC-32 of all that. A replica that
+has exactly this change can go on from the logs that are left, and a quiet server can have no other. The file is
+replaced by a new one, which is durable before the logs go. The note counts only for its stream and position, on a
+replica that joins and on a primary that is asked. No copy or backup includes it, and a copy that is put in place
+removes it. The same holds for logs that go early because the disk is short of space, and only one thread at a time
+deletes logs, so that the note is always about the change right before the oldest log that is left. If the note can't be
+written, as on a full disk, the logs go nevertheless, and it is written again in the room that they leave. If that fails
+too, the servers go on without it. To find the change, only the end of a log is read, since logs can go while the disk
+is busy. A server knows where it is for the logs that it closed since its last start, and reads an older one as a whole.
+
+A replica that has its last change neither in a log nor in a note, and not from a copy either, sends 0 as its checksum.
+It still sends the term and position: without them, the primary would take it for a new replica, and its own changes
+would go without being set aside.
 
 The primary sends nothing for 10 seconds, or the replica confirms nothing for 30: the connection is closed. The replica
 tries again after one second, and after at most 10.

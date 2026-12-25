@@ -20,7 +20,8 @@ use tracing::{debug, warn};
 
 use super::{RollupRule, round::Halt};
 use crate::{
-    ActiveLog, EngineError, Shared, commands::Command, deletions::Files, logs, retention::Cutoffs,
+    ActiveLog, EngineError, Shared, commands::Command, deletions::Files, last_change::Place, logs,
+    retention::Cutoffs,
 };
 
 /// How far a rollup is on the server that calculates it.
@@ -354,25 +355,30 @@ impl Shared {
     }
 
     /// Finds the records in the logs that a start replays, since what they said is lost otherwise until the next ones.
-    /// Returns how many changes the last log has.
+    /// Returns how many changes the last log has, and where the last one is.
     ///
     /// The last log must belong to a stream. In others, positions mean something else.
-    pub fn note_logged_rounds(&self, last_log: u64, stream: [u8; 16]) -> Result<u64, EngineError> {
+    pub fn note_logged_rounds(
+        &self,
+        last_log: u64,
+        stream: [u8; 16],
+    ) -> Result<(u64, Option<Place>), EngineError> {
         let has_rollups = self.rules.get().rollups().has_any();
         let first = if has_rollups {
             self.lock_files().store.first_log()
         } else {
             last_log
         };
-        let mut changes = 0;
+        let (mut changes, mut last_change) = (0, None);
         for number in first..=last_log {
             let path = logs::path(&self.directory, number);
             if number < last_log && !path.exists() {
                 continue;
             }
             let (mut position, mut rounds) = (None, Vec::new());
-            changes = 0;
-            let read = read_changes(&path, 0, u64::MAX, |_, change| {
+            (changes, last_change) = (0, None);
+            let mut offset = 0;
+            let read = read_changes(&path, 0, u64::MAX, |after, change| {
                 match change {
                     Change::Position(at) => {
                         position = Some(at.position).filter(|_| at.stream == stream);
@@ -385,8 +391,10 @@ impl Shared {
                             rounds.push((round, changes));
                         }
                         changes += 1;
+                        last_change = Some(Place { offset, changes: 1 });
                     }
                 }
+                offset = after;
                 true
             });
             match read {
@@ -401,7 +409,7 @@ impl Shared {
                 }
             }
         }
-        Ok(changes)
+        Ok((changes, last_change))
     }
 
     /// Does what the records said, as far as that is possible now: records which segments the rollups are done with, and

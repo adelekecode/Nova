@@ -18,6 +18,7 @@ use tracing::info;
 use crate::{
     ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared,
     commands::{Command, Record},
+    last_change::LastChange,
     logs,
     rollups::Rounds,
 };
@@ -229,6 +230,14 @@ impl Following {
 }
 
 impl Shared {
+    /// Returns how to keep logs for replicas, with replication.
+    pub fn keep_logs(&self) -> Option<logs::Keep<'_>> {
+        self.replication.get().map(|replication| logs::Keep {
+            bytes: replication.options.keep_log_bytes,
+            closed: &self.closed_logs,
+        })
+    }
+
     /// Makes everything in the log durable, and returns the position after it. With `close`, closes writes first.
     ///
     /// Some systems drop what they failed to write, and then report success. So a log that a failure may have cost
@@ -350,7 +359,7 @@ impl Shared {
         log.term = options.term;
         if let Some(at) = at {
             log.position = Some(at.position);
-            log.changes = self.note_logged_rounds(log.number, options.stream)?;
+            (log.changes, log.last_change) = self.note_logged_rounds(log.number, options.stream)?;
             if at.term_number == options.term.0 && at.term_id == options.term.1 {
                 self.note_end(&log);
                 self.note_opened(&log);
@@ -556,12 +565,31 @@ impl Engine {
     }
 
     /// Returns the CRC-32 of the payload of the change at `position`, the last one of the first `position` changes, if
-    /// the logs still have it.
+    /// the logs still have it, or it is the last one of the newest log that was deleted.
     ///
     /// # Errors
     ///
     /// Returns an error if a log can't be read.
     pub fn change_checksum(&self, position: u64) -> Result<Option<u32>, EngineError> {
+        if let Some(checksum) = self.logged_checksum(position)? {
+            return Ok(Some(checksum));
+        }
+        let Some(replication) = self.shared.replication.get() else {
+            return Ok(None);
+        };
+        // Read each time, since it is only needed when servers connect, and changes rarely.
+        let last = nova_storage::on_disk(|| LastChange::read(&self.shared.directory));
+        let fits = last.filter(|last| {
+            last.stream == replication.options.stream
+                && last.position == position
+                && self
+                    .replication_position()
+                    .is_some_and(|end| position <= end)
+        });
+        Ok(fits.map(|last| last.checksum))
+    }
+
+    fn logged_checksum(&self, position: u64) -> Result<Option<u32>, EngineError> {
         let Some(after) = position.checked_sub(1) else {
             return Ok(None);
         };

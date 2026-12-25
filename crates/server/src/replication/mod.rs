@@ -1277,8 +1277,8 @@ impl Hub {
         Ok(match decision {
             Decision::Continue { after, check } => {
                 // The terms agree already. The checksum is a second check, which needs the change on both sides: a
-                // replica sends 0 when its data began with a copy whose last change it doesn't know, and a primary
-                // that kept no logs for replicas doesn't have it either.
+                // replica sends 0 when it doesn't know its last change, and a primary doesn't have it if it couldn't be
+                // noted before its log was deleted.
                 let checksum = match check {
                     Some(sent) if sent != 0 => engine.change_checksum(after.get())?,
                     _ => None,
@@ -1340,10 +1340,10 @@ impl Hub {
                 let checksum = if position == 0 {
                     0
                 } else {
-                    // The last change of a copy is in no log of this replica, and logs can be deleted. Without the
-                    // change it sends 0, and the primary compares only the terms. It still says where it is: without
-                    // that, the primary would take it for an empty replica, and send a copy in place of changes
-                    // that only this server has.
+                    // The last change of a copy is in no log of this replica. If its checksum isn't known, it sends
+                    // 0, and the primary compares only the terms. It still says where it is: without that, the
+                    // primary would take it for an empty replica, and send a copy in place of changes that only
+                    // this server has.
                     self.engine
                         .change_checksum(position)?
                         .or_else(|| {

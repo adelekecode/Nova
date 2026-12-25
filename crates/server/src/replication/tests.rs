@@ -14,7 +14,7 @@ use std::{
 
 use nova_engine::{Engine, EngineOptions};
 use nova_replication::{Role, TermId};
-use nova_types::{Retention, SeriesKey};
+use nova_types::{Point, Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -3477,9 +3477,9 @@ async fn start_without_last_change(directory: &Path, settings: &ReplicationSetti
     let server = Server::start_with(directory, settings, small_segments()).await;
     wait_until("the last change is in no log", || {
         // The server moves and deletes old logs meanwhile. The engine looks again for one that went right before it
-        // was read, and one that is gone for good is a gap, which counts as no log here.
+        // was read.
         let last = server.engine.durable_position().unwrap().unwrap();
-        server.engine.change_checksum(last).unwrap().is_none()
+        server.engine.find_change(last - 1).unwrap().is_none()
     })
     .await;
     server
@@ -3526,6 +3526,186 @@ async fn replica_of_refuses_with_changes_lost_when_the_last_change_left_the_logs
     }
     primary.stop().await;
     replica.stop().await;
+}
+
+/// A replica with a change of its own at a position of its primary is refused, also if it keeps no logs for replicas and
+/// the change is in none of its logs anymore. In the same term, only the checksum of the last change shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_with_a_change_of_its_own_is_refused_without_its_logs() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let settings = ReplicationSettings {
+        log_bytes: Some(0),
+        ..replica_settings(&primary)
+    };
+    let replica = Server::start_with(replica_directory.path(), &settings, small_segments()).await;
+    write(primary.address, "cpu", 1..=3).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    replica.stop().await;
+
+    let open = || {
+        let prepared = prepare(replica_directory.path(), &settings)
+            .unwrap()
+            .unwrap();
+        let mut options = small_segments();
+        prepared.set_options(&mut options);
+        let engine = Engine::open_with_options(replica_directory.path(), options).unwrap();
+        (engine, prepared)
+    };
+    let (engine, prepared) = open();
+    engine
+        .write("cpu".parse().unwrap(), &Point::new(100, 1.5))
+        .unwrap();
+    assert_eq!(engine.durable_position().unwrap(), Some(4));
+    drop((engine, prepared));
+    // A start moves what the logs have to segments.
+    let (engine, prepared) = open();
+    wait_until("the change is in no log", || {
+        engine.find_change(3).unwrap().is_none()
+    })
+    .await;
+    assert_eq!(engine.durable_position().unwrap(), Some(4));
+    drop((engine, prepared));
+
+    write(primary.address, "cpu", 4..=5).await;
+    let replica = Server::start_with(replica_directory.path(), &settings, small_segments()).await;
+    wait_until("the primary refuses it", || {
+        primary_failure(&replica).is_some_and(|failure| failure.contains("DIVERGED"))
+    })
+    .await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 100]);
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// How the primary of [`a_replica_right_before_the_oldest_log`] loses the log with the replica's last change.
+#[derive(Clone, Copy, PartialEq)]
+enum Loses {
+    /// It keeps no logs for replicas, and starts again.
+    AtItsStart,
+    /// It keeps the newest ones up to a limit, as it does without a setting, and goes over it.
+    AtItsLimit,
+}
+
+/// A replica that stopped right before the oldest log of its primary goes on from there if its last change is the
+/// primary's, and is refused if it is one of its own. The primary has that change in no log anymore, but later ones.
+async fn a_replica_right_before_the_oldest_log(loses: Loses, has_its_own: bool) {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let at_start = without_logs();
+    // Room for a few of the logs that two points fill. The default is this limit too, only larger.
+    let at_limit = ReplicationSettings {
+        log_bytes: Some(1_000),
+        ..primary_settings()
+    };
+    let primary_settings = match loses {
+        Loses::AtItsStart => &at_start,
+        Loses::AtItsLimit => &at_limit,
+    };
+    let primary =
+        Server::start_with(primary_directory.path(), primary_settings, small_segments()).await;
+    let address = primary.address;
+    let settings = replica_settings(&primary);
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    write(address, "cpu", 1..=3).await;
+    if !has_its_own {
+        write(address, "cpu", 4..=4).await;
+    }
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu") == primary.timestamps("cpu")
+    })
+    .await;
+    replica.stop().await;
+    if has_its_own {
+        write(address, "cpu", 4..=4).await;
+        let prepared = prepare(replica_directory.path(), &settings)
+            .unwrap()
+            .unwrap();
+        let mut options = EngineOptions::default();
+        prepared.set_options(&mut options);
+        let engine = Engine::open_with_options(replica_directory.path(), options).unwrap();
+        let own = Point::new(100, 1.5);
+        engine.write("cpu".parse().unwrap(), &own).unwrap();
+        assert_eq!(engine.durable_position().unwrap(), Some(4));
+        drop((engine, prepared));
+    }
+
+    let mut last = 4;
+    let primary = match loses {
+        Loses::AtItsStart => {
+            primary.stop().await;
+            let primary =
+                start_without_last_change(primary_directory.path(), primary_settings).await;
+            primary.stop().await;
+            // On the address that the replica knows.
+            let listener = bind_again(address).await;
+            Server::start_on(
+                listener,
+                primary_directory.path(),
+                primary_settings,
+                EngineOptions::default(),
+            )
+        }
+        Loses::AtItsLimit => {
+            // Two points fill a log. Each one goes before the next comes, so that only the oldest is deleted.
+            while primary.engine.find_change(3).unwrap().is_some() {
+                assert!(last < 1_000, "the primary deletes no logs");
+                let segments = primary.engine.disk_segment_count();
+                write(address, "cpu", last + 1..=last + 2).await;
+                last += 2;
+                let started = Instant::now();
+                while primary.engine.disk_segment_count() == segments
+                    && started.elapsed() < Duration::from_millis(200)
+                {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }
+            primary
+        }
+    };
+    last += 1;
+    write(address, "cpu", last..=last).await;
+    assert!(primary.engine.find_change(3).unwrap().is_none());
+    assert!(primary.engine.find_change(4).unwrap().is_some());
+
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    if has_its_own {
+        wait_until("the primary refuses it", || {
+            primary_failure(&replica).is_some_and(|failure| failure.contains("DIVERGED"))
+        })
+        .await;
+        assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 100]);
+    } else {
+        wait_until("it goes on from where it was", || {
+            replica.timestamps("cpu") == (1..=last).collect::<Vec<_>>()
+        })
+        .await;
+        assert!(!replica.hub.as_ref().unwrap().has_copy());
+    }
+    replica.stop().await;
+    primary.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_right_before_the_oldest_log_goes_on() {
+    a_replica_right_before_the_oldest_log(Loses::AtItsStart, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_with_its_own_change_right_before_the_oldest_log_is_refused() {
+    a_replica_right_before_the_oldest_log(Loses::AtItsStart, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_right_before_the_oldest_log_within_the_limit_goes_on() {
+    a_replica_right_before_the_oldest_log(Loses::AtItsLimit, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_with_its_own_change_right_before_the_oldest_log_within_the_limit_is_refused() {
+    a_replica_right_before_the_oldest_log(Loses::AtItsLimit, true).await;
 }
 
 /// After a planned promotion, an old primary whose last change is in none of its logs follows the new one: from where

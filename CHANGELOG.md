@@ -486,6 +486,10 @@ Nova has not had a release yet.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
+- **Servers with different changes notice it also when a log is gone.** When a replica connects, the primary compares
+  the last change of both. If either had deleted the log with that change, as with a small `replication_log_bytes`, it
+  compared only how many changes both had, and the replica went on although its data was different. Now a server notes
+  the checksum of that change before the log goes.
 - **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
