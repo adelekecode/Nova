@@ -436,6 +436,10 @@ pub struct FailoverReport {
     lease_until: Option<Millis>,
     /// Voters that this one heard from within a lease, itself included.
     pub reachable: usize,
+    /// How long a lease of the primary lasts from when it gets one.
+    pub lease: Duration,
+    /// How old the data of a replica may be that takes over.
+    pub max_lag: Duration,
     /// Elections that this server won.
     pub wins: u64,
     /// Messages for other voters that were dropped because their connection was too slow or remade.
@@ -530,6 +534,8 @@ impl Voting {
             mode: plan.mode,
             voters: plan.voters.len(),
             reachable: 1,
+            lease: Duration::from_millis(plan.timing.lease_ms),
+            max_lag: Duration::from_millis(plan.max_lag_ms),
             ..FailoverReport::default()
         };
         Self {

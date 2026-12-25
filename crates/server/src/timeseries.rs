@@ -22,6 +22,7 @@ use crate::{
     monitor::RequestKind,
     queries::{Answered, Queries, QueryRunner, REPLY_POINT_BYTES},
     rollups::RuleCommand,
+    waiting::Asked,
     writer::Parts,
 };
 
@@ -271,6 +272,15 @@ pub async fn create(
         .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
+impl Asked for Read {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::One(series, _) | Self::Info(series) => series.heap_bytes(),
+            Self::Many(search, _) => search.heap_bytes(),
+        }
+    }
+}
+
 /// Carries out a command that only reads.
 pub async fn read(
     command: Read,
@@ -280,11 +290,15 @@ pub async fn read(
     // A read of one series is short, so it is done here, without the cost of handing it to another thread.
     if matches!(command, Read::One(..) | Read::Info(_)) {
         return queries
-            .run_here(move |runner| answer(runner, &command, version))
+            .run_here(command, move |runner, command| {
+                answer(runner, command, version)
+            })
             .await;
     }
     queries
-        .run(move |runner| answer(runner, &command, version))
+        .run(command, move |runner, command| {
+            answer(runner, &command, version)
+        })
         .await
 }
 

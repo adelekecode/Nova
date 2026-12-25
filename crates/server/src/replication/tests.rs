@@ -1345,6 +1345,7 @@ async fn both_sides_report_how_far_the_replica_is_behind() {
         "nova_replicas 1",
         "nova_replica_lag_changes{replica=\"test\"} 0",
         "nova_replication_position 5",
+        "nova_replication_log_limit_bytes ",
     ] {
         assert!(metrics.contains(line), "{line} in:\n{metrics}");
     }
@@ -1704,7 +1705,9 @@ async fn check_witness(witness: &Server) {
     let metrics = witness.monitor.exposition();
     assert!(!metrics.contains("\nnova_replicas "), "{metrics}");
     assert!(
-        metrics.contains("\nnova_failover_voters_reachable "),
+        metrics.contains("\nnova_failover_voters_reachable ")
+            && metrics.contains("\nnova_failover_lease_limit_seconds ")
+            && !metrics.contains("nova_max_failover_lag_seconds"),
         "{metrics}"
     );
 }
@@ -3811,6 +3814,7 @@ async fn an_up_to_date_replica_takes_over_once_the_witness_is_back() {
     for line in [
         "\nnova_failovers_total 1\n",
         "\nnova_failover_messages_dropped_total ",
+        "\nnova_max_failover_lag_seconds ",
         "\nnova_replicas 0\n",
     ] {
         assert!(metrics.contains(line), "{line} in:\n{metrics}");
