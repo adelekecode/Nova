@@ -36,7 +36,13 @@ fn setup() -> Setup {
 /// `mem{host="a"}`, at 12 and 13. Returns the paths of the segments, as the closed database lists them.
 pub(crate) fn create(setup: &Setup, count: usize) -> (TempDir, Vec<PathBuf>) {
     let directory = tempdir().unwrap();
-    fill(&setup.open(directory.path()), count);
+    // These tests need every segment, and a merge can come before the engine closes.
+    let engine = setup.open_with(directory.path(), |stage| match stage {
+        Stage::Merging | Stage::MergeWritten => Err(io::Error::other("nothing is merged here")),
+        _ => Ok(()),
+    });
+    fill(&engine, count);
+    drop(engine);
     let paths = readable_segments(directory.path());
     assert_eq!(
         paths.len(),

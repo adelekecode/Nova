@@ -491,6 +491,9 @@ fn a_step_is_durable_once_its_log_and_the_one_before_are_whatever_the_order() {
     assert_eq!(inner.progress.durable, 1);
 }
 
+/// The name of log 0.
+const FIRST_LOG: &str = "nova.wal";
+
 /// Returns where the last frame of a salted log with these contents ends that isn't a mark: before the marks that end
 /// it. The file can have more by now, such as a mark that the log got since the contents were read.
 fn writes_end(path: &Path, bytes: &[u8]) -> usize {
@@ -714,11 +717,13 @@ impl Disk {
             .filter_map(|(path, node)| {
                 let Node::File(file) = *node else { return None };
                 let name = path.file_name()?.to_str()?;
-                let is_log = name.starts_with("nova-")
+                let is_log = (name == FIRST_LOG || name.starts_with("nova-"))
                     && path.extension().is_some_and(|extension| extension == "wal");
                 is_log.then(|| (path.clone(), file, state.files[file].now.len()))
             })
             .collect();
+        // Names sort by age, but for that of the first log, which has no number.
+        logs.sort_by_key(|(path, ..)| !path.ends_with(FIRST_LOG));
         // The engine goes on in the meantime, and can write to a log or delete it, so this reads copies of what was read
         // above.
         let copies = tempdir().unwrap();
