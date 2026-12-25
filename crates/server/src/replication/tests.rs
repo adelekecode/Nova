@@ -3383,6 +3383,79 @@ async fn replica_of_sets_aside_what_only_an_old_primary_had() {
     replica.stop().await;
 }
 
+/// The other way around: the primary of the newer term is told to follow the old one. What only it has is set aside, as
+/// for an old primary, and the answer says how much.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_of_sets_aside_what_only_the_primary_of_a_newer_term_had() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=2).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica is up to date", || {
+        replica.timestamps("cpu").len() == 2
+    })
+    .await;
+    let settings = replica_settings(&primary);
+    replica.stop().await;
+    write(primary.address, "cpu", 3..=5).await;
+    primary.stop().await;
+    let newer = Server::start(replica_directory.path(), &settings).await;
+    let answer = &ask(newer.address, &["REPLICA PROMOTE FORCE"]).await[0];
+    assert!(answer.starts_with("OK "), "{answer}");
+    write(newer.address, "cpu", 10..=11).await;
+    let older = Server::start(primary_directory.path(), &primary_settings()).await;
+    assert_eq!(older.timestamps("cpu"), [1, 2, 3, 4, 5]);
+    assert_eq!(older.hub.as_ref().unwrap().role(), Role::Primary);
+
+    let answers = ask(
+        newer.address,
+        &[&format!("REPLICA OF {}", older.address), "WRITE cpu 12 1.5"],
+    )
+    .await;
+    assert!(
+        answers[0].starts_with("OK this server had 2 changes with 2 points from "),
+        "{answers:?}"
+    );
+    assert!(answers[0].contains(" after position 2 "), "{answers:?}");
+    assert!(answers[1].starts_with("ERR READ_ONLY "), "{answers:?}");
+    let hub = Arc::clone(newer.hub.as_ref().unwrap());
+    assert_eq!(hub.role(), Role::Replica);
+    let replaced = replica_directory
+        .path()
+        .join(super::aside::REPLACED_DIRECTORY);
+    let files: Vec<_> = std::fs::read_dir(&replaced)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let mut listed = Vec::new();
+    super::aside::print_changes(&files[0], &mut listed).unwrap();
+    let commands: Vec<_> = String::from_utf8(listed)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(commands, ["WRITE cpu 10 1.5", "WRITE cpu 11 1.5"]);
+
+    // It takes the data of the older term at its next start, and keeps the file.
+    wait_until("the server of the newer term received a copy", || {
+        hub.has_copy()
+    })
+    .await;
+    drop(hub);
+    newer.stop().await;
+    let newer = Server::start(replica_directory.path(), &settings).await;
+    assert_eq!(newer.hub.as_ref().unwrap().role(), Role::Replica);
+    assert_eq!(std::fs::read_dir(&replaced).unwrap().count(), 1);
+    wait_until("it has the data of the older term", || {
+        newer.timestamps("cpu") == [1, 2, 3, 4, 5]
+    })
+    .await;
+    newer.stop().await;
+    older.stop().await;
+}
+
 /// Settings of a primary that keeps no logs for replicas.
 fn without_logs() -> ReplicationSettings {
     ReplicationSettings {
