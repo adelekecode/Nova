@@ -34,7 +34,8 @@ follows again the stream has one server with data fewer. `/ready` on the replica
    primary. It goes on by itself: it writes those changes to a file of their own in `replaced/` of its data directory,
    gets a new copy, and follows again once the copy is in place. The line names the file; `nova-server changes <file>`
    prints its changes as commands, so that you can decide which to send to the primary again. It does so at most once a
-   day: if the primary refuses it again within a day, the line says when it tries again. If its logs lack some of those
+   day: if the primary refuses it again within a day, the line says when it tries again. It first stores how often it
+   did so; if it can't, as on a full disk, it sets nothing aside and the line says why. If its logs lack some of those
    changes, the line says `CHANGES_LOST`, and the replica keeps its data as it is: keep its directory if they matter,
    and start a new replica with an empty one.
 6. **It belongs to another database:** the line says `OTHER_STREAM`. The replica changes nothing, and stays refused

@@ -723,8 +723,8 @@ fn write_copy(
 }
 
 /// Sets aside the points of this replica that a copy lacks, by its notes, unless the replica says that it lacks them
-/// too: in place of the replica's data, the copy would take them. They go to a file in `replaced`, which is complete
-/// and on the disk before the copy is renamed, so before it goes in place. The copy is kept, since the replica needs it
+/// too. They go to a file in `replaced`, which is complete and on the disk before the copy is renamed, so before it
+/// goes in place. The copy is kept, since the replica needs it
 /// to follow. If the disk has no room for the file beside the copy and what `min_free_disk_bytes` keeps free, the copy
 /// is dropped, and the replica asks for it again once the disk has room for both.
 fn keep_what_the_copy_lacks(

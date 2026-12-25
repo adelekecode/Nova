@@ -897,6 +897,10 @@ fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::D
     if report.restored.0 > 0 {
         field("replaced_restored", &report.restored.0);
     }
+    // What the file holds is in /status, since only the last field of this answer has spaces.
+    if let Some((name, _)) = &report.lacked {
+        field("copy_lacked", &format!("replaced/{name}"));
+    }
 }
 
 /// What a promotion that tests crash fails with.

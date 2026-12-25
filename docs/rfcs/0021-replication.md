@@ -274,7 +274,9 @@ writes the changes after the history that both share to a file of their own in `
 for a new copy with the file `COPY_WANTED`, and follows again once the copy is in place. It does so at most once a day
 for the same primary, so that a primary whose history keeps changing doesn't cost a copy each time: the file
 **`DIVERGED`**, which the copy keeps too, counts the times and says when the next may be, never later than a day from
-now if the clock was ahead when it was set. `REPLICA` and `/status` say that it happened, and name the file, while the
+now if the clock was ahead when it was set. The count is stored before anything is set aside: while it can't be, as on
+a full disk, nothing is set aside, no copy is asked for, and the line says why, so that the limit holds also across the
+copy and a restart. `REPLICA` and `/status` say that it happened, and name the file, while the
 copy isn't in place or the primary refuses it again. If its logs lack some of those changes, it stays refused with
 `CHANGES_LOST` and keeps its data as it is. A replica of another database is refused with `OTHER_STREAM`, and stays
 refused with its data untouched. Redis answers a replica whose history doesn't fit with a full copy, which discards what
@@ -378,7 +380,7 @@ The files first go to the directory `incoming`. Once all are there and durable, 
 steps again.
 
 **Points that a copy lacks are set aside first.** A copy has the primary's notes of points that it can't read
-([RFC 0020](0020-backup-and-restore.md)), and the replica may still have some of them. Once all files of a copy that it
+([RFC 0020](0020-backup-and-restore.md)), and the replica may have some of them. Once all files of a copy that it
 needs are written, the replica compares the copy's notes with its own, by series and time, and reads the points that
 the copy lacks and it doesn't: those series in those times, or every series in that time for a note about all series.
 They go to `replaced/copy-<time>.changes`, as `WRITE` commands in the format of [changes that were set
