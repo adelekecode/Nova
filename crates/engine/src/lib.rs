@@ -243,6 +243,8 @@ struct PendingLog {
     /// Whether a synchronization of it failed. A later success proves nothing, so it never gets the mark: its points
     /// go to a segment instead, and it is let go once the manifest no longer needs it.
     failed: bool,
+    /// Whether that was for lack of space, so that writes are refused as on a full disk until then.
+    failed_full: bool,
 }
 
 impl PendingLog {
@@ -267,6 +269,7 @@ impl PendingLog {
             salt: previous.salt,
             len: previous.len,
             failed: false,
+            failed_full: false,
         }))
     }
 }
@@ -2483,6 +2486,7 @@ impl Shared {
                 salt,
                 len: log.wal.bytes(),
                 failed: false,
+                failed_full: false,
             });
         // The new log says from its start that it takes writes before this one is durable. Only such a log can a start
         // remove after a torn one: earlier versions, and a switch that synchronized at once, confirm writes in a new

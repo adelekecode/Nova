@@ -1019,7 +1019,16 @@ impl Test {
         disk.lock().progress.started = number + 1;
         while let Err(error) = self.steps[number].apply(engine) {
             disk.collect("the next attempt");
-            assert!(error.is_disk_full() && disk.make_room(), "{error}");
+            assert!(error.is_disk_full(), "{error}");
+            // After a failed synchronization of the log before, writes are refused until its points are in segments,
+            // which the background thread does once there is room. It can be done by now.
+            if !disk.make_room() {
+                let is_previous = error
+                    .to_string()
+                    .contains("synchronization of the log before failed");
+                assert!(is_previous, "{error}");
+                thread::sleep(Duration::from_millis(1));
+            }
         }
         let mut disk = disk.lock();
         disk.progress.confirmed = number + 1;

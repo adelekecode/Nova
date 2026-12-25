@@ -433,9 +433,12 @@ impl Shared {
         let Some(previous) = previous.as_mut() else {
             return Ok(None);
         };
-        previous.failed |= previous.syncer.has_failed();
+        if previous.syncer.has_failed() {
+            previous.failed = true;
+            previous.failed_full |= previous.syncer.has_failed_for_space();
+        }
         if previous.failed {
-            return Err(previous_failed());
+            return Err(previous_failed(previous.failed_full));
         }
         Ok(Some((previous.number, previous.syncer.clone())))
     }
@@ -453,13 +456,14 @@ impl Shared {
         number: u64,
         result: Result<(), WalError>,
     ) -> Result<(), WalError> {
-        if result.is_err()
+        if let Err(error) = &result
             && let Some(previous) = self
                 .lock_previous()
                 .as_mut()
                 .filter(|previous| previous.number == number)
         {
             previous.failed = true;
+            previous.failed_full |= error.code() == "DISK_FULL";
         }
         result
     }
@@ -504,8 +508,8 @@ impl Shared {
             return Ok(());
         }
         // A synchronization from another thread may have failed meanwhile.
-        if pending.as_ref().is_some_and(|previous| previous.failed) {
-            return Err(previous_failed());
+        if let Some(previous) = pending.as_ref().filter(|previous| previous.failed) {
+            return Err(previous_failed(previous.failed_full));
         }
         let Some(previous) = pending.take() else {
             return Ok(());
@@ -658,14 +662,21 @@ impl Shared {
 /// Returns an error if a synchronization of the log before ever failed: a later success proves nothing.
 fn check_previous(syncer: &nova_storage::LogSync) -> Result<(), WalError> {
     if syncer.has_failed() {
-        return Err(previous_failed());
+        return Err(previous_failed(syncer.has_failed_for_space()));
     }
     Ok(())
 }
 
-/// Why nothing is confirmed while the log before is in doubt.
-fn previous_failed() -> WalError {
-    io::Error::other(
+/// Why nothing is confirmed while the log before is in doubt. If that is for lack of space, writes are refused as on
+/// a full disk: a client that frees space and tries again succeeds once the points are in segments.
+fn previous_failed(is_full: bool) -> WalError {
+    let kind = if is_full {
+        io::ErrorKind::StorageFull
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(
+        kind,
         "a synchronization of the log before failed, so writes are confirmed again only once its points are in segments",
     )
     .into()

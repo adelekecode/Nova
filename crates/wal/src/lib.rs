@@ -72,17 +72,44 @@ struct Synced {
     len: AtomicU64,
     /// Whether a write or a sync failed. Then it's unclear what is durable, so no marks follow anymore.
     has_failed: AtomicBool,
+    /// Whether such a failure was for lack of space.
+    has_failed_for_space: AtomicBool,
 }
 
 impl Synced {
     /// Notes what a write or a sync did, which made everything before `len` durable if it worked.
-    fn update<T, E>(&self, result: Result<T, E>, len: u64) -> Result<T, E> {
-        if result.is_ok() {
-            self.len.fetch_max(len, Ordering::Relaxed);
-        } else {
-            self.has_failed.store(true, Ordering::Relaxed);
+    fn update<T, E: Failure>(&self, result: Result<T, E>, len: u64) -> Result<T, E> {
+        match &result {
+            Ok(_) => {
+                self.len.fetch_max(len, Ordering::Relaxed);
+            }
+            Err(error) => {
+                // Before the failure itself, so that whoever sees it also sees why.
+                if error.is_for_space() {
+                    self.has_failed_for_space.store(true, Ordering::Relaxed);
+                }
+                self.has_failed.store(true, Ordering::Release);
+            }
         }
         result
+    }
+}
+
+/// An error that [`Synced::update`] notes.
+trait Failure {
+    /// Whether the disk had no space.
+    fn is_for_space(&self) -> bool;
+}
+
+impl Failure for io::Error {
+    fn is_for_space(&self) -> bool {
+        is_disk_full(self)
+    }
+}
+
+impl Failure for WalError {
+    fn is_for_space(&self) -> bool {
+        matches!(self, Self::Io(error) if is_disk_full(error))
     }
 }
 
@@ -164,7 +191,13 @@ impl LogSync {
     /// Returns whether a write or a synchronization of the log failed, so that writes may be missing from it.
     #[must_use]
     pub fn has_failed(&self) -> bool {
-        self.synced.has_failed.load(Ordering::Relaxed)
+        self.synced.has_failed.load(Ordering::Acquire)
+    }
+
+    /// Returns whether such a failure was for lack of space.
+    #[must_use]
+    pub fn has_failed_for_space(&self) -> bool {
+        self.synced.has_failed_for_space.load(Ordering::Relaxed)
     }
 }
 
@@ -447,6 +480,7 @@ impl Wal {
             synced: Arc::new(Synced {
                 len: AtomicU64::new(synced),
                 has_failed: AtomicBool::new(false),
+                has_failed_for_space: AtomicBool::new(false),
             }),
             marked: synced,
             is_kept: false,
