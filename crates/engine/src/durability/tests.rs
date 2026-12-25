@@ -329,6 +329,31 @@ fn nothing_follows_a_mark_that_a_failed_write_can_have_lost() {
 }
 
 #[test]
+fn only_one_write_tries_to_move_points_to_disk_that_were_due_while_the_log_was_busy() {
+    let directory = tempdir().unwrap();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&tries);
+    let fail = hook(move |stage| {
+        if stage == Stage::LogCreating {
+            counted.fetch_add(1, SeqCst);
+            return Err(Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    let options = options(Durability::Group, 100, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    let number = engine.shared.lock_log().number;
+    engine.shared.want_move(number);
+    for timestamp in 1..6 {
+        write(&engine, timestamp).unwrap();
+    }
+    assert_eq!(tries.load(SeqCst), 1);
+    assert!(!engine.shared.is_move_wanted(&engine.shared.lock_log()));
+    assert_eq!(timestamps(&engine), [0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
 fn closing_makes_writes_durable_and_opening_does_so_after_a_crash() {
     let directory = tempdir().unwrap();
     let syncs = Arc::new(AtomicUsize::new(0));
