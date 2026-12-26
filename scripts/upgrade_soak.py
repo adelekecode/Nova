@@ -663,10 +663,12 @@ class Pair:
         on_replica = replica.points(POINTS, first, last + 1)
         wanted = confirmed.between(first, last)
         missing = {timestamp: number for timestamp, number in wanted.items() if on_primary.get(timestamp) != number}
-        if missing and self.promote_killed:
-            named = {}
+        # After a kill during a promotion, what the old primary confirmed and the new one lacks is in replaced/.
+        named = {}
+        if self.promote_killed:
             for server in (primary, replica):
                 named.update(server.set_aside(program))
+        if missing and self.promote_killed:
             excused = {timestamp for timestamp, number in missing.items() if named.get((POINTS, timestamp)) == number}
             self.excused = len(excused)
             missing = {timestamp: number for timestamp, number in missing.items() if timestamp not in excused}
@@ -711,7 +713,11 @@ class Pair:
             if old:
                 raise Failure(f"{server.name} still has {len(old)} points that expired, the first at {min(old)}")
             young = expiring.between(max(first, kept_from), last)
-            lost = [timestamp for timestamp, number in young.items() if found.get(timestamp) != number]
+            lost = [
+                timestamp
+                for timestamp, number in young.items()
+                if found.get(timestamp) != number and named.get((EXPIRING, timestamp)) != number
+            ]
             if lost:
                 raise Failure(
                     f"{server.name} lacks {len(lost)} confirmed points younger than the retention, the first at "
