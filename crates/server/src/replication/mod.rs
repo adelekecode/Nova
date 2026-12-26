@@ -56,7 +56,7 @@ pub use failover::{
 pub use primary::serve_replica;
 pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
-pub use report::{Report, measure, redis_info, redis_role};
+pub use report::{Report, measure, redis_info, redis_role, two_primaries_text};
 pub use successor::announce;
 
 /// The lowest and the highest version of the protocol that this server speaks. The two sides send messages in the
@@ -728,6 +728,10 @@ pub struct Hub {
     /// The handover that runs in this process, if one does. A server that started as handing over has none: what it
     /// waits for is in its state.
     handover: Mutex<Option<RunningHandover>>,
+    /// The old primary that still accepts writes, as it answered this new primary's `SUCCESSOR`.
+    old_primary_writes: Mutex<Option<String>>,
+    /// Whether this primary refused a `SUCCESSOR` already in this process, which it logs once.
+    successor_refused: AtomicBool,
     /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
     #[cfg(test)]
     pub(super) copy_held_at: std::sync::atomic::AtomicU8,
@@ -843,6 +847,8 @@ impl Hub {
             rejoin_to: watch::Sender::new(None),
             rejoin_failing: Mutex::default(),
             handover: Mutex::default(),
+            old_primary_writes: Mutex::default(),
+            successor_refused: AtomicBool::new(false),
             #[cfg(test)]
             copy_held_at: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
@@ -1271,6 +1277,25 @@ impl Hub {
         Ok(())
     }
 
+    /// Notes the address of the old primary that still accepts writes, or that none does.
+    fn note_old_primary_writes(&self, address: Option<String>) {
+        *self
+            .old_primary_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = address;
+    }
+
+    /// Returns the address of the old primary that still accepts writes beside this one, if it said so.
+    pub fn old_primary_writes(&self) -> Option<String> {
+        if self.role() != Role::Primary {
+            return None;
+        }
+        self.old_primary_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Notes that a handover began in this process, or that none runs anymore.
     fn note_handover(&self, handover: Option<RunningHandover>) {
         *self.handover.lock().unwrap_or_else(PoisonError::into_inner) = handover;
@@ -1635,10 +1660,16 @@ pub(super) struct TestHooks {
     /// For how many milliseconds the primary holds the state while it notes that it hands over, as a slow disk would.
     pub save_delay_ms: AtomicU64,
     /// Where a primary's handover ends, as if the server crashed there: 1 before the role is stored, 2 after it, 3 once
-    /// the last position was sent, 4 once the replica said that it took over, before this server stores it.
+    /// the last position was sent, 4 once the replica said that it took over, before this server stores it, and 5 at the
+    /// next beat to a replica, whatever the connection does then.
     pub handover_crashes_at: AtomicU8,
     /// Whether tests keep a new primary from telling the old one that it took over.
     pub announce_held: AtomicBool,
+    /// For how many milliseconds a replica that takes over holds the state before it stores its new term, as a slow
+    /// disk would.
+    pub promotion_save_delay_ms: AtomicU64,
+    /// The longest pause between a new primary's calls to the old one, if tests make it shorter.
+    pub call_pause_ms: AtomicU64,
 }
 
 /// What tests make a server speak, as a build of another version.

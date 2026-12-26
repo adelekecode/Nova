@@ -52,6 +52,8 @@ problems! {
     Certificate => "certificate",
     /// A replica hasn't followed its primary for a while.
     ReplicaNotFollowing => "replica-not-following",
+    /// The old primary still accepts writes beside a new one, which took over without it.
+    TwoPrimaries => "two-primaries",
     /// Changed passwords, users, or certificates can't be used.
     ReloadFailed => "reload-failed",
     RollupFailed => "rollup-failed",

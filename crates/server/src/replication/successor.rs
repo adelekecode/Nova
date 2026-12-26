@@ -1,17 +1,19 @@
 //! How a server that became the primary tells the one that it followed before, which may not know.
 //!
 //! A replica that takes over tells its primary with `REPLACED`, on the connection over which it asked. If that
-//! connection breaks first, or the replica was promoted with `FORCE` while the primary was away, the old primary doesn't
-//! know. It may then accept writes, if it never began to hand over, or wait without end, if it did. So the new primary
-//! calls it once a second with `SUCCESSOR` until it knows, and only then forgets its address. With automatic failover
-//! on, the voters tell it instead.
+//! connection breaks first, the old primary can't know whether the replica took over: it waits, closed for writes, also
+//! after a restart. So the new primary calls it with `SUCCESSOR` until it answers, and only then forgets its address.
+//! The call only ends a wait: a primary that never began to hand over refuses it and goes on writing, since a copy of a
+//! replica's disk promoted elsewhere has the same stream and fitting terms. The new primary then says that two servers
+//! accept writes, and calls on, at most once a minute, until a person sent `REPLICA OF` to one of them. With automatic
+//! failover on, the voters decide.
 
 use std::{sync::Arc, time::Duration};
 
 use nova_replication::{Message, Refusal, Role, StreamId, Terms};
 use tokio::{
     sync::watch,
-    time::{Instant, sleep, timeout},
+    time::{sleep, timeout},
 };
 use tracing::{debug, info, warn};
 
@@ -20,11 +22,10 @@ use super::{
     frames::{Messages, send},
 };
 
-/// How long a new primary waits between two calls to the old one.
-const CALL_PAUSE: Duration = Duration::from_secs(1);
-/// How often a call that fails is logged as a warning at most, after the first. An old server that is gone for good
-/// is called on, as it may be started again any time, but says so only once an hour.
-const WARN_PAUSE: Duration = Duration::from_secs(60 * 60);
+/// How long a new primary waits after its first call to the old one. The pause doubles up to [`MAX_PAUSE`], and starts
+/// again at a start of the server or a new takeover.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const MAX_PAUSE: Duration = Duration::from_secs(60);
 /// The first version of the protocol that has `SUCCESSOR`.
 pub(super) const SUCCESSOR_VERSION: u32 = 2;
 
@@ -45,16 +46,19 @@ pub(super) enum Called {
     Knows(String),
     /// It can't answer now. The next call may get through.
     Again(String),
+    /// It is the primary and accepts writes, since it never began to hand over. A person decides.
+    StillPrimary(String),
     /// It can't learn it this way: it is an older build, or its history doesn't fit. A person decides.
     Stop(String),
 }
 
-/// Calls the server that this primary followed before it took over, until that one knows, or until the server shuts
-/// down.
+/// Calls the server that this primary followed before it took over, until that one answers for good, or until the
+/// server shuts down.
 pub async fn announce(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
-    // The takeover for which calls stopped in this process, since only a person can go on. The next start tries again.
-    let mut stopped = None;
-    let mut warned: Option<Instant> = None;
+    // The takeover that the calls are for, and whether they ended for it in this process. The next start calls again.
+    let mut current: Option<(u64, String)> = None;
+    let mut ended = false;
+    let mut pause = FIRST_PAUSE;
     loop {
         // The state's lock is held while the state is written, so it isn't waited for on this thread.
         let predecessor = if hub.role() == Role::Primary && !hub.failover_promotes() {
@@ -66,60 +70,111 @@ pub async fn announce(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         } else {
             None
         };
-        if let Some(predecessor) = predecessor
-            && stopped.as_ref() != Some(&(predecessor.term, predecessor.address.clone()))
-        {
-            let (term, address) = (&predecessor.term, &predecessor.address);
-            match call(&hub, &predecessor).await {
+        let takeover = predecessor
+            .as_ref()
+            .map(|predecessor| (predecessor.term, predecessor.address.clone()));
+        if takeover != current {
+            // A new takeover, or none: the calls begin afresh.
+            current = takeover;
+            ended = false;
+            pause = FIRST_PAUSE;
+            hub.note_old_primary_writes(None);
+        }
+        // Calls that the old primary can't answer yet come with pauses that grow.
+        let mut wait = FIRST_PAUSE;
+        if let Some(predecessor) = predecessor.filter(|_| !ended) {
+            let address = predecessor.address.as_str();
+            let again = match call(&hub, &predecessor).await {
                 Called::Knows(answer) => {
                     info!(
                         old_primary = address,
                         answer, "the old primary knows that this server took over"
                     );
-                    let forgetting = Arc::clone(&hub);
-                    let term = *term;
-                    match tokio::task::spawn_blocking(move || forgetting.forget_predecessor(term))
-                        .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => warn!(
-                            error = format!("{error:#}"),
-                            "can't store that the old primary knows"
-                        ),
-                        Err(error) => warn!(%error, "can't store that the old primary knows"),
-                    }
-                    warned = None;
+                    forget(&hub, predecessor.term).await;
+                    ended = true;
+                    false
                 }
                 Called::Again(why) => {
-                    if warned.is_none_or(|at| at.elapsed() >= WARN_PAUSE) {
+                    // One line for a takeover, not one for each call.
+                    if pause == FIRST_PAUSE {
                         warn!(
                             old_primary = address,
-                            why, "can't tell the old primary that this server took over yet"
+                            why,
+                            "can't tell the old primary that this server took over yet. It calls again, with pauses \
+                             that grow to a minute"
                         );
-                        warned = Some(Instant::now());
                     } else {
                         debug!(
                             old_primary = address,
                             why, "the old primary doesn't know yet"
                         );
                     }
+                    true
+                }
+                Called::StillPrimary(why) => {
+                    // Said once. It calls on only to notice when a person ended it.
+                    if hub.old_primary_writes().is_none() {
+                        warn!(
+                            old_primary = address,
+                            why,
+                            "the old primary still accepts writes, since it never began to hand over: two servers \
+                             accept writes. REPLICA OF there, naming this server, ends that"
+                        );
+                        hub.note_old_primary_writes(Some(predecessor.address.clone()));
+                    }
+                    true
                 }
                 Called::Stop(why) => {
                     warn!(
                         old_primary = address,
                         why,
                         "can't tell the old primary that this server took over. Until a person makes it follow this \
-                         one with REPLICA OF, it may refuse writes, or accept writes that this server lacks"
+                         one with REPLICA OF, it refuses writes"
                     );
-                    stopped = Some((predecessor.term, predecessor.address.clone()));
+                    ended = true;
+                    false
                 }
+            };
+            if again {
+                wait = pause;
+                pause = next_pause(&hub, pause);
             }
         }
         tokio::select! {
-            () = sleep(CALL_PAUSE) => {}
+            () = sleep(wait) => {}
             _ = shutdown.changed() => return,
         }
     }
+}
+
+/// Stores that the old primary knows that this server took over in `term`, so that it isn't called again.
+async fn forget(hub: &Arc<Hub>, term: u64) {
+    let forgetting = Arc::clone(hub);
+    match tokio::task::spawn_blocking(move || forgetting.forget_predecessor(term)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!(
+            error = format!("{error:#}"),
+            "can't store that the old primary knows"
+        ),
+        Err(error) => warn!(%error, "can't store that the old primary knows"),
+    }
+    hub.note_old_primary_writes(None);
+}
+
+/// The pause after `pause`: twice as long, up to [`MAX_PAUSE`].
+fn next_pause(hub: &Hub, pause: Duration) -> Duration {
+    #[cfg(test)]
+    let most = match hub
+        .test
+        .call_pause_ms
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        0 => MAX_PAUSE,
+        ms => Duration::from_millis(ms),
+    };
+    #[cfg(not(test))]
+    let (most, _) = (MAX_PAUSE, hub);
+    (pause * 2).min(most)
 }
 
 /// Tells the old primary once that this server took over.
@@ -161,6 +216,7 @@ pub(super) async fn call(hub: &Arc<Hub>, predecessor: &Predecessor) -> Called {
             Refusal::Diverged | Refusal::OtherStream => {
                 Called::Stop(format!("{}: {text}", refusal.code()))
             }
+            Refusal::StillPrimary => Called::StillPrimary(text),
             _ => Called::Again(format!("{}: {text}", refusal.code())),
         },
         Ok(Ok(Some(_))) => Called::Again("it answered with an unexpected message".to_owned()),

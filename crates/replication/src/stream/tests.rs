@@ -83,6 +83,10 @@ fn every_kind() -> Vec<Message> {
             text: "the histories split after 48,210".to_owned(),
         },
         Message::Refused {
+            refusal: Refusal::StillPrimary,
+            text: "this server is the primary".to_owned(),
+        },
+        Message::Refused {
             refusal: Refusal::Other(200),
             text: String::new(),
         },

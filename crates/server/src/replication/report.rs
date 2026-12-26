@@ -62,6 +62,8 @@ pub struct Report {
     pub replica_of: Option<String>,
     /// What a server that hands over waits for.
     pub handover: Option<HandoverReport>,
+    /// The address of the old primary that still accepts writes beside this new one, as it answered.
+    pub old_primary_writes: Option<String>,
 }
 
 /// A server that hands over, and what it waits for.
@@ -76,6 +78,15 @@ pub struct HandoverReport {
     pub running_s: Option<u64>,
     /// Whether the voters of automatic failover decide, rather than the replica or a successor.
     pub voters_decide: bool,
+}
+
+/// Says that the old primary at `old` accepts writes beside this new one, and what a person can do.
+#[must_use]
+pub fn two_primaries_text(old: &str) -> String {
+    format!(
+        "the old primary {old} still accepts writes, since it never began to hand over before this server took over: two \
+         servers accept writes. REPLICA OF on it, naming this server, makes it follow and sets aside what only it has"
+    )
 }
 
 impl HandoverReport {
@@ -326,6 +337,7 @@ impl Hub {
             restored,
             replica_of: self.replica_of_differs(role),
             handover: (role == Role::HandingOver).then(|| self.handover_report()),
+            old_primary_writes: self.old_primary_writes(),
         }
     }
 
@@ -520,6 +532,9 @@ impl Report {
         }
         if let Some(handover) = &self.handover {
             line("handover", handover.describe());
+        }
+        if let Some(old) = &self.old_primary_writes {
+            line("old_primary_writes", two_primaries_text(old));
         }
         self.describe_rejoin(&mut line);
         if let Some(failover) = &self.failover {

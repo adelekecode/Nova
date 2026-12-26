@@ -15,8 +15,9 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, time::sleep};
 
 use super::{
-    Server, Voters, ask, bind_again, data_directory, primary_settings, replica_settings, try_write,
-    voters_ready_to_promote, voters_settings, wait_for_write, wait_until, write,
+    ReplicationSettings, Server, Voters, ask, bind_again, data_directory, primary_settings,
+    replica_settings, try_write, voters_ready_to_promote, voters_settings, wait_for_write,
+    wait_until, write,
 };
 
 /// Where a handover ends, as `TestHooks::handover_crashes_at` says.
@@ -34,9 +35,11 @@ struct Crashed {
     old: TempDir,
     address: SocketAddr,
     replica: Server,
-    _replica_directory: TempDir,
+    replica_directory: TempDir,
     /// Whether the replica is the primary now.
     took_over: bool,
+    /// Whether the old primary stored that it hands over, before it crashed.
+    stored: bool,
 }
 
 /// Writes points 1 to 5, lets the replica ask to take over, and crashes the primary at `crash`. What it stored stays.
@@ -85,8 +88,9 @@ async fn crash_during_handover(crash: Crash, force: bool) -> Crashed {
         old,
         address,
         replica,
-        _replica_directory: replica_directory,
+        replica_directory,
         took_over,
+        stored: expected_role == Role::HandingOver,
     }
 }
 
@@ -101,31 +105,136 @@ async fn start_again(directory: &Path, address: SocketAddr) -> Server {
     )
 }
 
-/// The old primary goes on if the replica didn't take over, and steps aside if it did. Never both accept writes.
-async fn ends_well(crashed: Crashed) {
+/// Starts the replica again, which names the old primary in its settings.
+async fn start_replica_again(directory: &Path, old: SocketAddr) -> Server {
+    let settings = ReplicationSettings {
+        replica_of: Some(old.to_string()),
+        replica_name: Some("test".to_owned()),
+        ..ReplicationSettings::default()
+    };
+    Server::start(directory, &settings).await
+}
+
+/// Starts the old primary again on its address as a replica of `new`, as the server does once it has a copy.
+async fn start_following(directory: &Path, address: SocketAddr, new: SocketAddr) -> Server {
+    let settings = ReplicationSettings {
+        replica_of: Some(new.to_string()),
+        replica_name: Some("old".to_owned()),
+        ..ReplicationSettings::default()
+    };
+    Server::start_on(
+        bind_again(address).await,
+        directory,
+        &settings,
+        EngineOptions::default(),
+    )
+}
+
+/// In which order the two servers come back after the crash.
+#[derive(Clone, Copy, Debug)]
+enum Back {
+    /// The replica runs on, and the old primary starts again.
+    OldOnly,
+    /// Both were off: the old primary starts first.
+    OldFirst,
+    /// Both were off: the replica starts first.
+    ReplicaFirst,
+}
+
+/// How many of the servers accept writes now. It doesn't wait for a state that is being written.
+fn writers(servers: &[Option<&Server>]) -> usize {
+    servers
+        .iter()
+        .flatten()
+        .filter(|server| {
+            let hub = server.hub.as_ref().unwrap();
+            !hub.read_only.load(Ordering::Relaxed) && hub.lease_refusal().is_none()
+        })
+        .count()
+}
+
+/// Waits until `is_done`, and checks meanwhile that at most `most` servers accept writes.
+async fn watch_until(
+    what: &str,
+    servers: &[Option<&Server>],
+    most: usize,
+    mut is_done: impl FnMut() -> bool,
+) {
+    let started = tokio::time::Instant::now();
+    loop {
+        let count = writers(servers);
+        assert!(
+            count <= most,
+            "{count} servers accept writes, while: {what}"
+        );
+        if is_done() {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for: {what}"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The old primary goes on if the replica didn't take over, and steps aside if it did, in whichever order they come
+/// back. Never both accept writes, but for one case: a primary that never stored that it hands over, whose replica was
+/// forced. Both are primaries then until a person sends `REPLICA OF`, and the new one says so.
+async fn ends_well(crashed: Crashed, back: Back) -> TempDir {
     let Crashed {
         old,
         address,
         replica,
-        _replica_directory,
+        replica_directory,
         took_over,
+        stored,
     } = crashed;
-    let primary = start_again(old.path(), address).await;
+    let (primary, replica) = match back {
+        Back::OldOnly => (start_again(old.path(), address).await, replica),
+        Back::OldFirst => {
+            replica.stop().await;
+            let primary = start_again(old.path(), address).await;
+            // A while alone: it waits, or it never stored that it hands over and is the primary.
+            watch_until("the old primary runs alone", &[Some(&primary)], 1, || true).await;
+            sleep(Duration::from_millis(300)).await;
+            if stored {
+                assert_eq!(writers(&[Some(&primary)]), 0, "{back:?}");
+            }
+            (
+                primary,
+                start_replica_again(replica_directory.path(), address).await,
+            )
+        }
+        Back::ReplicaFirst => {
+            replica.stop().await;
+            let replica = start_replica_again(replica_directory.path(), address).await;
+            sleep(Duration::from_millis(300)).await;
+            (start_again(old.path(), address).await, replica)
+        }
+    };
+    if took_over && !stored {
+        return two_primaries_until_replica_of(primary, replica, old, address, back).await;
+    }
+    let servers = [Some(&primary), Some(&replica)];
     let (old_hub, new_hub) = (
         Arc::clone(primary.hub.as_ref().unwrap()),
         Arc::clone(replica.hub.as_ref().unwrap()),
     );
     if took_over {
-        wait_until("the old primary hears that the replica took over", || {
-            old_hub.role() == Role::Replaced
-        })
+        watch_until(
+            "the old primary hears that the replica took over",
+            &servers,
+            1,
+            || old_hub.role() == Role::Replaced,
+        )
         .await;
         let answer = try_write(primary.address, "cpu", 6).await;
         assert!(answer.starts_with("ERR REPLACED "), "{answer}");
         write(replica.address, "cpu", 6..=6).await;
         assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5, 6]);
         // It calls no more once the old one knows.
-        wait_until("the new primary forgets the old one", || {
+        watch_until("the new primary forgets the old one", &servers, 1, || {
             new_hub.lock_state().address.is_empty()
         })
         .await;
@@ -135,9 +244,12 @@ async fn ends_well(crashed: Crashed) {
             "both agree on the terms"
         );
     } else {
+        watch_until("the old primary goes on", &servers, 1, || {
+            old_hub.role() == Role::Primary
+        })
+        .await;
         wait_for_write(primary.address, "cpu", 6).await;
-        assert_eq!(old_hub.role(), Role::Primary);
-        wait_until("the replica follows again", || {
+        watch_until("the replica follows again", &servers, 1, || {
             replica.timestamps("cpu") == [1, 2, 3, 4, 5, 6]
         })
         .await;
@@ -145,55 +257,220 @@ async fn ends_well(crashed: Crashed) {
         assert!(answer.starts_with("ERR READ_ONLY "), "{answer}");
         assert_eq!(old_hub.lock_state().terms.last().number, 1);
     }
+    assert!(writers(&servers) <= 1, "{back:?}");
     drop((old_hub, new_hub));
     primary.stop().await;
     replica.stop().await;
+    old
+}
+
+/// The old primary never began to hand over: it refuses the call of the replica, which was forced, and goes on
+/// writing. The new primary says so, until a person sends `REPLICA OF` to the old one.
+async fn two_primaries_until_replica_of(
+    primary: Server,
+    replica: Server,
+    old: TempDir,
+    address: SocketAddr,
+    back: Back,
+) -> TempDir {
+    let servers = [Some(&primary), Some(&replica)];
+    let (old_hub, new_hub) = (
+        Arc::clone(primary.hub.as_ref().unwrap()),
+        Arc::clone(replica.hub.as_ref().unwrap()),
+    );
+    // The old primary never began to hand over: it refuses the new one's call and goes on writing. The calls go on,
+    // with pauses that grow, here only to a second.
+    new_hub.test.call_pause_ms.store(1_000, Ordering::Relaxed);
+    watch_until(
+        "the new primary hears that the old one writes",
+        &servers,
+        2,
+        || new_hub.old_primary_writes() == Some(address.to_string()),
+    )
+    .await;
+    assert_eq!(old_hub.role(), Role::Primary, "{back:?}");
+    wait_for_write(primary.address, "cpu", 6).await;
+    let shown = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(
+        shown.contains(&format!(" old_primary_writes={address}")),
+        "{shown}"
+    );
+    // A person ends it.
+    let answer = ask(
+        primary.address,
+        &[&format!("REPLICA OF {}", replica.address)],
+    )
+    .await
+    .remove(0);
+    assert!(answer.starts_with("OK"), "{answer}");
+    assert_eq!(old_hub.role(), Role::Replica);
+    drop(old_hub);
+    // It has writes of its own, which it sets aside, and it may need a copy, after which the process starts again.
+    let started = tokio::time::Instant::now();
+    let mut primary = primary;
+    while new_hub.old_primary_writes().is_some() {
+        assert!(writers(&[Some(&primary), Some(&replica)]) <= 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the new primary still says that the old one writes"
+        );
+        if primary.hub.as_ref().unwrap().has_copy() {
+            primary.stop().await;
+            primary = start_following(old.path(), address, replica.address).await;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let answer = try_write(primary.address, "cpu", 7).await;
+    assert!(answer.starts_with("ERR READ_ONLY "), "{answer}");
+    drop(new_hub);
+    primary.stop().await;
+    replica.stop().await;
+    old
+}
+
+/// Crashes the primary at `crash`, forces the replica if `force` is set, and lets both come back in each order.
+async fn in_each_order(crash: Crash, force: bool, took_over: Option<bool>) {
+    for back in [Back::OldOnly, Back::OldFirst, Back::ReplicaFirst] {
+        let crashed = crash_during_handover(crash, force).await;
+        if let Some(took_over) = took_over {
+            assert_eq!(crashed.took_over, took_over, "{crash:?} {back:?}");
+        }
+        ends_well(crashed, back).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_that_crashes_before_it_stored_the_handover_goes_on() {
-    let crashed = crash_during_handover(Crash::BeforeTheRoleIsStored, false).await;
-    assert!(!crashed.took_over);
-    ends_well(crashed).await;
+    in_each_order(Crash::BeforeTheRoleIsStored, false, Some(false)).await;
 }
 
-/// A primary that never stored that it hands over accepts writes after a restart. A replica that a person forced
-/// meanwhile tells it, and it steps aside.
+/// A primary that never stored that it hands over accepts writes after a restart, also beside a replica that a person
+/// forced meanwhile: the new primary says so, and `REPLICA OF` ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_primary_that_crashes_before_it_stored_the_handover_steps_aside_for_a_forced_replica() {
-    let crashed = crash_during_handover(Crash::BeforeTheRoleIsStored, true).await;
-    assert!(crashed.took_over);
-    ends_well(crashed).await;
+async fn a_primary_that_crashes_before_it_stored_the_handover_stays_the_primary_beside_a_forced_replica()
+ {
+    in_each_order(Crash::BeforeTheRoleIsStored, true, Some(true)).await;
 }
 
 /// The replica that asked to take over follows again in the same term, so it didn't take over, and the old primary
 /// accepts writes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_restarted_while_handing_over_goes_on_once_its_replica_follows_again() {
-    let crashed = crash_during_handover(Crash::AfterTheRoleIsStored, false).await;
-    assert!(!crashed.took_over);
-    ends_well(crashed).await;
+    in_each_order(Crash::AfterTheRoleIsStored, false, Some(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_restarted_while_handing_over_steps_aside_for_a_forced_replica() {
-    let crashed = crash_during_handover(Crash::AfterTheRoleIsStored, true).await;
-    assert!(crashed.took_over);
-    ends_well(crashed).await;
+    in_each_order(Crash::AfterTheRoleIsStored, true, Some(true)).await;
 }
 
 /// Once the last position was sent, the replica may take over or not, as the connection ends. Either ends well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_that_crashes_once_it_sent_its_last_position_has_no_rival() {
-    ends_well(crash_during_handover(Crash::AfterTheLastPosition, false).await).await;
-    ends_well(crash_during_handover(Crash::AfterTheLastPosition, true).await).await;
+    in_each_order(Crash::AfterTheLastPosition, false, None).await;
+    in_each_order(Crash::AfterTheLastPosition, true, Some(true)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_that_crashes_once_its_replica_stored_its_term_steps_aside() {
-    let crashed = crash_during_handover(Crash::AfterTheReplicasTerm, false).await;
-    assert!(crashed.took_over);
-    ends_well(crashed).await;
+    in_each_order(Crash::AfterTheReplicasTerm, false, Some(true)).await;
+}
+
+/// A replica that has the last change stores its new term even if the connection ends meanwhile, and joins again only
+/// once that attempt is over: its handover lives in the task that follows the primary, which takes over before it
+/// connects again. So the old primary, which starts again meanwhile, waits, and never goes on while the replica can
+/// still become the primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_stores_its_term_slowly_never_has_a_rival() {
+    let (old, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(old.path(), &primary_settings()).await;
+    write(primary.address, "cpu", 1..=5).await;
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let new_hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica hears that it is up to date", || {
+        new_hub
+            .report()
+            .primary
+            .is_some_and(|primary| primary.behind_changes == Some(0))
+    })
+    .await;
+    new_hub
+        .test
+        .promotion_save_delay_ms
+        .store(10_000, Ordering::Relaxed);
+    let replica_address = replica.address;
+    let promotion =
+        tokio::spawn(async move { ask(replica_address, &["REPLICA PROMOTE"]).await.remove(0) });
+    wait_until("the replica has the last change and stands", || {
+        new_hub
+            .test
+            .steps
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, step)| step.contains("the last change is stored, so it stands"))
+    })
+    .await;
+    // The old primary ends now, while the replica stores its term: first the connection, as in a crash, then the rest.
+    let address = primary.address;
+    let ending = Arc::clone(primary.hub.as_ref().unwrap());
+    ending.test.handover_crashes_at.store(5, Ordering::Relaxed);
+    wait_until("the connection to the replica ends", || {
+        ending.replicas().is_empty()
+    })
+    .await;
+    drop(ending);
+    primary.stop().await;
+    let primary = start_again(old.path(), address).await;
+    let old_hub = Arc::clone(primary.hub.as_ref().unwrap());
+    assert_eq!(old_hub.role(), Role::HandingOver);
+    let servers = [Some(&primary), Some(&replica)];
+    // While the replica stores its term, it doesn't join, and the old primary waits.
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < until {
+        assert_eq!(writers(&servers), 0);
+        assert_eq!(old_hub.role(), Role::HandingOver);
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        new_hub.role(),
+        Role::Replica,
+        "the term is still being stored"
+    );
+    watch_until("the replica is the primary", &servers, 1, || {
+        new_hub.role() == Role::Primary
+    })
+    .await;
+    assert_eq!(promotion.await.unwrap(), "OK");
+    watch_until("the old primary hears it", &servers, 1, || {
+        old_hub.role() == Role::Replaced
+    })
+    .await;
+    write(replica.address, "cpu", 6..=6).await;
+    drop((old_hub, new_hub));
+    primary.stop().await;
+    replica.stop().await;
+}
+
+/// The file is written in its second version only while the server hands over to a known replica, and in the first
+/// again after each way out: the replica followed again, a successor called, or a person decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_file_is_in_its_first_version_again_after_each_way_out_of_a_handover() {
+    let version = |directory: &Path| {
+        let bytes = std::fs::read(directory.join(nova_replication::STATE_FILE_NAME)).unwrap();
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap())
+    };
+    // The replica follows again.
+    let crashed = crash_during_handover(Crash::AfterTheRoleIsStored, false).await;
+    assert_eq!(version(crashed.old.path()), 2);
+    let old = ends_well(crashed, Back::OldOnly).await;
+    assert_eq!(version(old.path()), 1);
+    // A successor calls.
+    let crashed = crash_during_handover(Crash::AfterTheRoleIsStored, true).await;
+    assert_eq!(version(crashed.old.path()), 2);
+    let old = ends_well(crashed, Back::OldOnly).await;
+    assert_eq!(version(old.path()), 1);
+    // A person decides, with REPLICA OF: see the test of a primary that waits.
 }
 
 /// A server that started as handing over waits: it accepts no writes, however long, says what it waits for, and a
@@ -206,8 +483,9 @@ async fn a_primary_that_waits_after_a_handover_accepts_no_writes_until_someone_d
         old,
         address,
         replica,
-        _replica_directory,
+        replica_directory: _replica_directory,
         took_over: _,
+        stored: _,
     } = crashed;
     let new_hub = Arc::clone(replica.hub.as_ref().unwrap());
     // The new primary can't reach it, as if a network kept them apart.
@@ -246,6 +524,8 @@ async fn a_primary_that_waits_after_a_handover_accepts_no_writes_until_someone_d
     .await;
     assert_eq!(answer, ["OK"]);
     assert_eq!(old_hub.role(), Role::Replica);
+    let file = std::fs::read(old.path().join(nova_replication::STATE_FILE_NAME)).unwrap();
+    assert_eq!(file[4..8], 1_u32.to_le_bytes(), "the first version again");
     wait_until("the old primary has the new writes", || {
         primary.timestamps("cpu") == [1, 2, 3, 4, 5, 6, 7]
     })

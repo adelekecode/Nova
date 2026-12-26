@@ -489,10 +489,12 @@ Nova has not had a release yet.
 
 - **A primary that stopped while a replica took over no longer waits forever.** Before, it came back refusing writes and
   `REPLICA OF`, and only `REPLICA PROMOTE FORCE` helped. Now it goes on as the primary once that replica follows it again
-  in the same term, and steps aside once the replica calls it as the new primary, which a new primary now does every
-  second until the old one knows, also when the old one never began to hand over, as after `REPLICA PROMOTE FORCE`. A
-  person can also make it follow the new primary with `REPLICA OF`. It never accepts writes only because time has
-  passed, and `REPLICA` and `/status` say what it waits for. With automatic failover, the voters decide, as before.
+  in the same term, and steps aside once the replica calls it as the new primary, which a new primary now does until the
+  old one answers, with pauses that grow from a second to a minute. A person can also make it follow the new primary
+  with `REPLICA OF`. It never accepts writes only because time has passed, and `REPLICA` and `/status` say what it waits
+  for. A primary that never began to hand over refuses that call and goes on accepting writes; the new primary then
+  says in `/status`, `REPLICA` and as a problem that two servers accept writes, until a person sends `REPLICA OF` to the
+  old one. With automatic failover, the voters decide, as before.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

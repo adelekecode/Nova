@@ -226,6 +226,8 @@ async fn beat_once(
     position: Position,
     writer: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<Instant> {
+    #[cfg(test)]
+    crash_at(hub, 5)?;
     let clock_ms = now_ms();
     lag.note(clock_ms, position);
     let noted_at = Instant::now();

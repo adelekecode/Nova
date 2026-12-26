@@ -568,6 +568,12 @@ impl Hub {
         if state.role != Role::Replica {
             promoted.address = String::new();
         }
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_millis(
+            self.test
+                .promotion_save_delay_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ));
         // From here on, it has been promoted: the file says so before anything is written in the new term.
         save(&self.path, &promoted)?;
         *state = promoted;
@@ -757,13 +763,14 @@ impl Hub {
 }
 
 impl Hub {
-    /// Stops accepting writes because the server `name` says that it took over in a newer term, with `SUCCESSOR`: its
-    /// terms are those of this server and one or more after them. Returns this server's last change, or why it refuses.
-    /// Writes files, so it runs on a thread for blocking work.
+    /// Stores "replaced" because the server `name` says that it took over in a newer term, with `SUCCESSOR`: its terms
+    /// are those of this server and one or more after them. Returns this server's last change, or why it refuses. Writes
+    /// files, so it runs on a thread for blocking work.
     ///
-    /// The terms decide, as nothing else can: a server that began a newer term on this server's history is the newer
-    /// primary, also if a person forced it while this one was away. What this one wrote after that term began stays
-    /// in its log, and `REPLICA OF` sets it aside.
+    /// It counts only for a server that handed over and waits, which accepts no writes already: the call can only end
+    /// the wait. A primary refuses it and goes on writing. A copy of a replica's disk promoted with `FORCE` on another
+    /// machine has the same stream and fitting terms, and must not stop the real primary; only a person can tell the
+    /// two apart, with `REPLICA OF`.
     ///
     /// # Errors
     ///
@@ -787,8 +794,25 @@ impl Hub {
                 "this server belongs to another stream".to_owned(),
             )));
         }
-        let waits = state.role == Role::HandingOver && self.handover_running().is_none();
-        if state.role != Role::Primary && !waits {
+        if state.role == Role::Primary {
+            let text = format!(
+                "this server is the primary of term {} and accepts writes, since it never began to hand over. Only \
+                 REPLICA OF on it makes it follow {name}",
+                state.terms.last().number
+            );
+            if !self
+                .successor_refused
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                warn!(
+                    successor = name,
+                    "a server says that it took over, but this one never began to hand over, so it goes on accepting \
+                     writes: two servers accept writes. REPLICA OF on one of them ends that"
+                );
+            }
+            return Ok(Err((WireRefusal::StillPrimary, text)));
+        }
+        if state.role != Role::HandingOver || self.handover_running().is_some() {
             return Ok(Err((
                 WireRefusal::NotPrimary,
                 format!("this server is {}", state.role.name()),
@@ -799,12 +823,11 @@ impl Hub {
             return Ok(Err((
                 WireRefusal::Diverged,
                 format!(
-                    "the terms of {name} don't follow those of this server, which is the primary of term {}",
+                    "the terms of {name} don't follow those of this server, whose last term is {}",
                     state.terms.last().number
                 ),
             )));
         }
-        self.set_read_only(true);
         let mut replaced = state.clone();
         replaced.role = Role::Replaced;
         replaced.terms = terms;
@@ -819,7 +842,7 @@ impl Hub {
         warn!(
             primary = name,
             position = last,
-            "another server says that it took over in a newer term, so this server refuses writes"
+            "the replica that this server handed over to called as the new primary, so this server is replaced"
         );
         Ok(Ok(Position::new(last)))
     }
@@ -987,6 +1010,9 @@ fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::D
             field("failover_refused", &refused.join(","));
         }
     }
+    if let Some(old) = &report.old_primary_writes {
+        field("old_primary_writes", old);
+    }
     if let Some(handover) = &report.handover {
         let state = if handover.running_s.is_some() {
             "running"
@@ -1120,6 +1146,7 @@ mod tests {
             failover: Some(failover),
             rejoin_failing: None,
             handover: None,
+            old_primary_writes: None,
             set_aside: (0, 0),
             restored: (0, 0),
             replica_of: None,

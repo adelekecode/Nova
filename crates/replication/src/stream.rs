@@ -80,6 +80,8 @@ pub enum Refusal {
     TooOld,
     /// The primary can't go on, for example because a disk failed.
     Failed,
+    /// The answer to `SUCCESSOR` of a primary that never began to hand over: it goes on accepting writes.
+    StillPrimary,
     /// A code that a newer version sent.
     Other(u8),
 }
@@ -92,6 +94,7 @@ impl Refusal {
             Self::NotPrimary => 3,
             Self::TooOld => 4,
             Self::Failed => 5,
+            Self::StillPrimary => 6,
             Self::Other(code) => code,
         }
     }
@@ -103,6 +106,7 @@ impl Refusal {
             3 => Self::NotPrimary,
             4 => Self::TooOld,
             5 => Self::Failed,
+            6 => Self::StillPrimary,
             code => Self::Other(code),
         }
     }
@@ -116,6 +120,7 @@ impl Refusal {
             Self::NotPrimary => "NOT_PRIMARY",
             Self::TooOld => "REPLICA_TOO_OLD",
             Self::Failed => "FAILED",
+            Self::StillPrimary => "STILL_PRIMARY",
             Self::Other(_) => "REFUSED",
         }
     }

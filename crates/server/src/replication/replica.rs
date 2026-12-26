@@ -721,6 +721,10 @@ async fn follow_once(
     match next {
         Ok(Next::TakeOver(handover)) => {
             all_stored?;
+            // This runs to its end before this replica can join a primary again: following is one loop, and the next
+            // JOIN only comes once this function returned. So an old primary that restarted while this one stores its
+            // term never sees it follow again in the old term while it can still become the primary, and a JOIN in the
+            // old term proves that it didn't.
             take_over(hub, handover.answer, control, &mut sender).await
         }
         Ok(Next::Promote(promotion)) => {
