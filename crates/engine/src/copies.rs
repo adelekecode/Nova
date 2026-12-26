@@ -21,7 +21,7 @@ use crate::{
     backup::{left_out_notes, name_at},
     files::at,
     logs,
-    restore::{MARKER_FILE_NAME, restore},
+    restore::MARKER_FILE_NAME,
 };
 
 /// Where a primary makes copies for replicas, in its data directory.
@@ -398,7 +398,7 @@ pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
         keep_expired: true,
         ..RestoreOptions::default()
     };
-    match restore(copy, &installing, options) {
+    match crate::restore::restore_copy(copy, &installing, options) {
         Ok(_) => Ok(()),
         Err(error) => {
             // The error says what is wrong. A part that stays would only take space until the next copy.

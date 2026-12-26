@@ -40,9 +40,19 @@ pub struct RestoreWriter {
     rewritten: Option<u64>,
     next_number: u64,
     buffer: Vec<u8>,
+    /// Whether segments that are checked become links to the backup's files, which needs no room for their data.
+    links: bool,
 }
 
 impl RestoreWriter {
+    /// Lets segments that are as the list of the backup says become links to the backup's files, where the file system
+    /// can do that, instead of copies. Only for a backup that is in the same file system, that nothing changes, and that
+    /// is deleted once the database is in place, such as a copy from a primary: a backup of a person's has to stay
+    /// apart from the database.
+    pub fn link_checked_segments(&mut self) {
+        self.links = true;
+    }
+
     /// Starts to restore a backup for which [`check_backup`](crate::check_backup) found no faults, in a directory
     /// that exists and has no database. New segments get at least the number `next_segment`.
     ///
@@ -71,6 +81,7 @@ impl RestoreWriter {
             rewritten: None,
             next_number: next_number.max(next_segment),
             buffer: vec![0; PART_BYTES],
+            links: false,
         })
     }
 
@@ -135,6 +146,10 @@ impl RestoreWriter {
             ));
         }
         let from = entry.file.path(&self.backup);
+        let is_segment = matches!(entry.file, BackupFile::Segment(_));
+        if self.links && is_checked && is_segment && self.link(entry, &from)? {
+            return Ok(());
+        }
         let on_error = |error| StorageError::io(&from, error);
         let mut input = crate::files::open_regular_or_damaged(&from, u64::MAX)?.0;
         let mut output = UnpublishedFile::create(entry.file.path(&self.directory))?;
@@ -165,6 +180,39 @@ impl RestoreWriter {
             files::copy(&copied, &copies::second(&copied))?;
         }
         Ok(())
+    }
+
+    /// Makes a segment a link to the backup's file, once all of that has been read and is as the list says. Returns
+    /// `false` if the file system can't link it, so that it is copied instead.
+    fn link(&mut self, entry: &BackupEntry, from: &Path) -> Result<bool, StorageError> {
+        let on_error = |error| StorageError::io(from, error);
+        let mut input = crate::files::open_regular_or_damaged(from, u64::MAX)?.0;
+        let mut hasher = crc32fast::Hasher::new();
+        loop {
+            match input.read(&mut self.buffer) {
+                Ok(0) => break,
+                Ok(count) => hasher.update(&self.buffer[..count]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(on_error(error)),
+            }
+        }
+        if hasher.finalize() != entry.checksum {
+            return Err(StorageError::damaged(
+                from,
+                "it isn't the same as a moment ago",
+            ));
+        }
+        // What the backup received is durable, as it is complete. Only the new name has to be made so.
+        let to = entry.file.path(&self.directory);
+        if files::hard_link(from, &to).is_err() {
+            return Ok(false);
+        }
+        files::sync_parent(&to)?;
+        if let BackupFile::Segment(number) = entry.file {
+            self.segments.push(number);
+            self.sources.push(number);
+        }
+        Ok(true)
     }
 
     /// Starts to write a segment of the backup again, to leave out some of its points. See [`SegmentMerge::step`].

@@ -106,7 +106,7 @@ use nova_storage::{
     StoredRules, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
     store_rules, sync,
 };
-pub use nova_storage::{read_whole, sync::create_replacing};
+pub use nova_storage::{can_link_in, read_whole, sync::create_replacing};
 use nova_types::{
     InvalidLabels, LabelFilter, MetricName, Point, Retention, Selector, SeriesId, SeriesKey,
     is_stale_marker,

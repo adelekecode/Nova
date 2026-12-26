@@ -534,3 +534,50 @@ proptest! {
         }
     }
 }
+
+/// A restore that may link segments links only those that are still as the list says, once it has read them through,
+/// and copies the small files. A segment that changed since the backup was checked is refused, and nothing of it is
+/// in the new database.
+#[test]
+fn a_restore_links_only_segments_that_are_as_the_list_says() {
+    let (directory, backup) = backup();
+    let target = tempdir().unwrap();
+    let mut writer = RestoreWriter::start(directory.path(), target.path(), 0).unwrap();
+    writer.link_checked_segments();
+    let is_segment = |entry: &&BackupEntry| matches!(entry.file, BackupFile::Segment(_));
+    let segments: Vec<_> = backup.files.iter().filter(is_segment).collect();
+    let (changed, intact) = segments.split_first().unwrap();
+    let path = changed.file.path(directory.path());
+    let mut bytes = fs::read(&path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let error = writer.copy(changed).unwrap_err();
+    assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
+    assert!(!changed.file.path(target.path()).exists());
+
+    let same_file = |entry: &BackupEntry| {
+        let (from, to) = (
+            fs::metadata(entry.file.path(directory.path())).unwrap(),
+            fs::metadata(entry.file.path(target.path())).unwrap(),
+        );
+        assert_eq!(from.len(), to.len());
+        #[cfg(unix)]
+        return std::os::unix::fs::MetadataExt::ino(&from)
+            == std::os::unix::fs::MetadataExt::ino(&to);
+        #[cfg(not(unix))]
+        return true;
+    };
+    for entry in intact {
+        writer.copy(entry).unwrap();
+        assert!(same_file(entry), "{}", entry.file);
+    }
+    for entry in &backup.files {
+        if !is_segment(&entry) && entry.file != BackupFile::Manifest {
+            writer.copy(entry).unwrap();
+            if cfg!(unix) {
+                assert!(!same_file(entry), "{}", entry.file);
+            }
+        }
+    }
+}

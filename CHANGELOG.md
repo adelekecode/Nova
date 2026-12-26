@@ -503,8 +503,10 @@ Nova has not had a release yet.
 - **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
   until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
   deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies
-  keep failing, and `REPLICA`, `/status` and a metric say how many failed, why, and when it asks again. A copy that
-  can't be checked only because the disk is full is asked for again once the disk has room for it and its check.
+  keep failing, and `REPLICA`, `/status` and a metric say how many failed, why, and when it asks again. The check
+  needs room only for the copy's small files, since its segments are restored as second names of the copy's files
+  where the file system has hard links. A copy that can't be checked only because the disk is full is asked for again
+  once the disk has room for it and a check without links.
   [How copies work](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
 - **Lengths and counts in files are checked before memory is taken for them.** A file is read whole only once it is
   known to be a regular file of a length that it can have, and a number that Nova never writes makes a file count as

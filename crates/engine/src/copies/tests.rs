@@ -168,6 +168,129 @@ fn a_damaged_copy_fails_its_check_and_changes_nothing() {
     assert_eq!(timestamps(&replica), [1]);
 }
 
+/// Returns the segments under a directory, with how many names each has, on systems that tell.
+fn segment_names(directory: &Path) -> Vec<(std::ffi::OsString, u64)> {
+    let mut found: Vec<_> = fs::read_dir(directory.join("segments"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "seg"))
+        .map(|entry| {
+            #[cfg(unix)]
+            let names = std::os::unix::fs::MetadataExt::nlink(&entry.metadata().unwrap());
+            #[cfg(not(unix))]
+            let names = 1;
+            (entry.file_name(), names)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Makes a replica directory with a copy of a primary's three points in it, as it arrives.
+fn replica_with_copy() -> (tempfile::TempDir, std::path::PathBuf, u64) {
+    let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let primary = Engine::open_with_options(primary_directory.path(), options(0)).unwrap();
+    for timestamp in 1..=3 {
+        primary
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    let copy = primary.make_copy().unwrap();
+    let incoming = replica_directory.path().join("incoming").join("copy");
+    receive(&copy, &incoming);
+    (replica_directory, incoming, copy.position)
+}
+
+/// Where the file system can, the check of a copy restores its segments as links to the copy's, so that it needs no
+/// room for them. Once in place, the copy is gone, and each segment has one name.
+#[test]
+fn a_checked_copy_lends_its_segments() {
+    let (replica_directory, incoming, position) = replica_with_copy();
+    let replica = replica_directory.path();
+    check_copy(replica, &incoming).unwrap();
+    let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
+    let restored = segment_names(&installing);
+    assert!(!restored.is_empty());
+    if cfg!(unix) {
+        assert!(
+            restored.iter().all(|(_, names)| *names == 2),
+            "{restored:?}"
+        );
+    }
+    install_copy(replica, &incoming, &[]).unwrap();
+    assert!(!replica.join("incoming").exists());
+    let names = segment_names(replica);
+    assert!(names.iter().all(|(_, names)| *names == 1), "{names:?}");
+    let replica = Engine::open_with_options(replica, options(position)).unwrap();
+    assert_eq!(timestamps(&replica), [1, 2, 3]);
+}
+
+/// A file system without links gets copies of the segments.
+#[test]
+fn without_links_a_checked_copy_is_copied() {
+    let (replica_directory, incoming, position) = replica_with_copy();
+    let replica = replica_directory.path();
+    nova_storage::pretend_no_links(true);
+    let checked = check_copy(replica, &incoming);
+    nova_storage::pretend_no_links(false);
+    checked.unwrap();
+    let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
+    let restored = segment_names(&installing);
+    assert!(!restored.is_empty());
+    assert!(
+        restored.iter().all(|(_, names)| *names == 1),
+        "{restored:?}"
+    );
+    for (name, _) in &restored {
+        let segments = |root: &Path| fs::read(root.join("segments").join(name)).unwrap();
+        assert_eq!(segments(&installing), segments(&incoming));
+    }
+    install_copy(replica, &incoming, &[]).unwrap();
+    let replica = Engine::open_with_options(replica, options(position)).unwrap();
+    assert_eq!(timestamps(&replica), [1, 2, 3]);
+}
+
+/// A check that stopped after some links is done again, and an installation that stopped while it moved linked
+/// segments is finished. The copy's files stay as they arrived until it is in place.
+#[test]
+fn an_interruption_after_the_links_changes_nothing_of_the_copy() {
+    for stops_moving in [false, true] {
+        let (replica_directory, incoming, position) = replica_with_copy();
+        let replica = replica_directory.path();
+        let received =
+            |name: &std::ffi::OsString| fs::read(incoming.join("segments").join(name)).unwrap();
+        let before: Vec<_> = segment_names(&incoming)
+            .iter()
+            .map(|(name, _)| (name.clone(), received(name)))
+            .collect();
+        check_copy(replica, &incoming).unwrap();
+        let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
+        if stops_moving {
+            // The old data was gone, and some of the restored copy in place.
+            fs::write(replica.join(MOVING_FILE_NAME), b"").unwrap();
+            let first = fs::read_dir(&installing).unwrap().next().unwrap().unwrap();
+            fs::rename(first.path(), replica.join(first.file_name())).unwrap();
+        } else {
+            // As if the restore had stopped after the links, before its end.
+            fs::write(installing.join(crate::restore::MARKER_FILE_NAME), b"").unwrap();
+            let (name, _) = &segment_names(&installing)[0];
+            fs::remove_file(installing.join("segments").join(name)).unwrap();
+            check_copy(replica, &incoming).unwrap();
+            assert!(!installing.join(crate::restore::MARKER_FILE_NAME).exists());
+            assert_eq!(segment_names(&installing).len(), before.len());
+        }
+        for (name, bytes) in &before {
+            assert_eq!(&received(name), bytes);
+        }
+        install_copy(replica, &incoming, &[]).unwrap();
+        assert!(!replica.join(MOVING_FILE_NAME).exists());
+        let names = segment_names(replica);
+        assert!(names.iter().all(|(_, names)| *names == 1), "{names:?}");
+        let replica = Engine::open_with_options(replica, options(position)).unwrap();
+        assert_eq!(timestamps(&replica), [1, 2, 3], "{stops_moving}");
+    }
+}
+
 #[test]
 fn a_copy_needs_replication_and_a_place_in_the_data_directory() {
     let directory = tempdir().unwrap();

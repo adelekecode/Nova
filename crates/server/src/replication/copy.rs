@@ -42,6 +42,9 @@ const FILES_NAME: &str = "copy";
 const ABOUT_NAME: &str = "ABOUT";
 /// The same, in the data directory, once the copy is in place. A replica tells its primary from it where it is.
 pub const COPIED_NAME: &str = "COPIED";
+/// Exists after a copy failed its check because the disk was full: the next one needs the room to check it without
+/// links. It goes with the data when a copy is in place.
+pub const ROOM_FAILED_NAME: &str = "COPY-ROOM-FAILED";
 /// How many bytes one message of a copy has at most.
 const PART_BYTES: usize = 64 * 1024;
 /// How many parts wait to be sent or written.
@@ -164,7 +167,9 @@ pub fn install(
         remove_all(&incoming)?;
         if error.code() == "DISK_FULL" {
             // Nothing is wrong with the copy. The next one waits until the disk has room for it and its check, and comes
-            // as soon as it has.
+            // as soon as it has. Its check may not count on links, which may be what failed, so that the same copy
+            // doesn't come again and again.
+            write_durably(&directory.join(ROOM_FAILED_NAME), b"")?;
             warn!(
                 error = %error,
                 "the disk is too full to check the copy from the primary, so it is deleted. This replica keeps its data, \
@@ -588,8 +593,7 @@ impl std::fmt::Display for NoRoom {
         write!(
             formatter,
             "DISK_FULL the copy from the primary needs {} bytes with what min_free_disk_bytes keeps free, and the disk \
-             has {} bytes free. The data, the copy, and the copy restored to check it are on the disk at once until it is in \
-             place",
+             has {} bytes free. The data and the copy are on the disk at once until it is in place",
             self.needed, self.free
         )
     }
@@ -613,7 +617,7 @@ impl Hub {
     }
 
     /// Returns how many bytes the disk keeps free for deleting and moving data: `min_free_disk_bytes`.
-    fn min_free_bytes(&self) -> u64 {
+    pub(super) fn min_free_bytes(&self) -> u64 {
         self.engine
             .status()
             .disk
@@ -634,12 +638,26 @@ impl Hub {
         .into()
     }
 
-    /// Fails with [`NoRoom`] unless the disk has room for a copy of `bytes`. The copy is checked by restoring it next to
-    /// the data before it takes the data's place, so it takes that room twice.
+    /// Fails with [`NoRoom`] unless the disk has room for a copy of `files`, and for its check, which restores it next
+    /// to the data before it takes the data's place. Restored segments are links to those of the copy where the file
+    /// system can do that, so only the small files take room twice. Without links, or after a copy failed its check
+    /// because the disk was full, all of it does.
+    fn check_copy_room(&self, files: &[CopiedFile]) -> anyhow::Result<()> {
+        let total = total_bytes(files)?;
+        let links = !self.directory().join(ROOM_FAILED_NAME).exists()
+            && nova_engine::can_link_in(self.directory());
+        let checked = if links {
+            let small = files.iter().filter(|file| !is_segment(&file.path));
+            small.map(|file| file.len).fold(0, u64::saturating_add)
+        } else {
+            total
+        };
+        self.check_room(total.saturating_add(checked))
+    }
+
+    /// Fails with [`NoRoom`] unless the disk has room for `bytes` more.
     fn check_room(&self, bytes: u64) -> anyhow::Result<()> {
-        let needed = bytes
-            .saturating_mul(2)
-            .saturating_add(self.min_free_bytes());
+        let needed = bytes.saturating_add(self.min_free_bytes());
         let free = self
             .free_bytes()
             .context("failed to find out how much room the disk has")?;
@@ -653,6 +671,17 @@ impl Hub {
         }
         Ok(())
     }
+}
+
+/// Returns whether a path of a copy is that of a segment.
+fn is_segment(path: &str) -> bool {
+    // Nova names its segments itself, always in small letters.
+    path.strip_prefix("segments/").is_some_and(|name| {
+        !name.contains('/')
+            && Path::new(name)
+                .extension()
+                .is_some_and(|kind| kind == "seg")
+    })
 }
 
 /// Returns how many bytes the files of a copy have together, which no disk has room for if the sum is too large.
@@ -690,7 +719,7 @@ fn write_copy(
     remove_all(&partial)?;
     remove_all(&directory.join(INCOMING_NAME))?;
     // Once what an earlier copy left is gone, the copy beside the data must fit, before anything is written.
-    hub.check_room(total_bytes(files)?)?;
+    hub.check_copy_room(files)?;
     hub.note_following(|following| following.room = None);
     let root = partial.join(FILES_NAME);
     fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;

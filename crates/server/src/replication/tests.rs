@@ -5631,6 +5631,96 @@ async fn a_copy_waits_for_room_on_the_disk() {
     witness.stop().await;
 }
 
+/// Returns the bytes of the files of a copy that arrived, and those of its segments.
+fn copy_bytes(directory: &Path) -> (u64, u64) {
+    let (mut all, mut segments) = (0, 0);
+    let mut directories = vec![directory.join(super::copy::INCOMING_NAME).join("copy")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                directories.push(entry.path());
+                continue;
+            }
+            all += metadata.len();
+            if entry.path().extension().is_some_and(|kind| kind == "seg") {
+                segments += metadata.len();
+            }
+        }
+    }
+    (all, segments)
+}
+
+/// A copy whose segments its check restores as links needs room for itself and for its small files once more, not for
+/// two copies, and gets in place on a disk with no more room than that. After a copy failed its check because the disk
+/// was full, the next one needs room for two, so that the same copy doesn't come again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_needs_room_for_its_segments_only_once() {
+    for room_failed in [false, true] {
+        let Comeback {
+            old,
+            new,
+            witness,
+            places,
+        } = comeback(6, None, EngineOptions::default).await;
+        // Enough series that the segments, and not the small files, are most of the copy.
+        let requests: Vec<_> = (0..500)
+            .map(|series| format!("WRITE s{series} 1 {series}.5"))
+            .collect();
+        let requests: Vec<_> = requests.iter().map(String::as_str).collect();
+        assert!(
+            ask(new.address, &requests)
+                .await
+                .iter()
+                .all(|answer| answer == "OK")
+        );
+        let hub = Arc::clone(old.hub.as_ref().unwrap());
+        let failed = places.directory(0).join(super::copy::ROOM_FAILED_NAME);
+        if room_failed {
+            std::fs::write(&failed, b"").unwrap();
+        }
+        *hub.free_bytes.lock().unwrap() = Some(1);
+        let_rejoin(&old);
+        let mut needed = 0;
+        wait_until("the copy waits for room", || {
+            let room = hub.report().primary.and_then(|primary| primary.room);
+            room.is_some_and(|room| {
+                needed = room.needed;
+                room.free == 1
+            })
+        })
+        .await;
+        // Just the room that it says.
+        *hub.free_bytes.lock().unwrap() = Some(needed);
+        wait_until("the copy is complete", || hub.has_copy()).await;
+        let (all, segments) = copy_bytes(places.directory(0));
+        let min_free = hub.min_free_bytes();
+        let small = all - segments;
+        assert!(segments > small, "{segments} {small}");
+        if room_failed {
+            assert_eq!(needed, 2 * all + min_free);
+        } else {
+            assert_eq!(needed, all + small + min_free, "{all} {small} {min_free}");
+            // A disk with room for 1.3 copies is enough.
+            assert!(10 * (all + small) <= 13 * all, "{all} {small}");
+        }
+        drop(hub);
+        let old = places.restart(old, 0).await;
+        check_follows_new_primary(&places, &old, &new).await;
+        assert!(!failed.exists());
+        assert!(
+            !places
+                .directory(0)
+                .join(super::copy::INCOMING_NAME)
+                .exists()
+        );
+        old.stop().await;
+        new.stop().await;
+        witness.stop().await;
+    }
+}
+
 /// The new primary dies while the old one gets a copy from it. Nobody can take over by itself, since the old primary
 /// lacks data, but a person can promote the old primary with its own data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

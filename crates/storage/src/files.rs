@@ -238,6 +238,44 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
     output.publish()
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static NO_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes hard links fail on this thread while `no_links` is set, as on a file system that has none.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn pretend_no_links(no_links: bool) {
+    NO_LINKS.with(|cell| cell.set(no_links));
+}
+
+/// Gives a file a second name, as a hard link.
+pub(crate) fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if NO_LINKS.with(std::cell::Cell::get) {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    on_disk(|| fs::hard_link(from, to))
+}
+
+/// The name of the file that [`can_link_in`] tries a link with.
+pub const LINK_TEST_NAME: &str = "LINK-TEST";
+
+/// Returns whether the file system of a directory gives a file a second name, as a hard link. Tries it with an empty
+/// file, which it deletes again.
+#[must_use]
+pub fn can_link_in(directory: &Path) -> bool {
+    let file = directory.join(LINK_TEST_NAME);
+    let link = with_suffix(&file, ".2");
+    // What a crash in the middle left.
+    let _ = fs::remove_file(&link);
+    let linked = on_disk(|| sync::create_replacing(&file)).and_then(|_| hard_link(&file, &link));
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_file(&file);
+    linked.is_ok()
+}
+
 /// Makes new names in a file's directory durable.
 pub fn sync_parent(path: &Path) -> Result<(), StorageError> {
     on_disk(|| sync::parent(path)).map_err(|error| StorageError::io(path, error))
