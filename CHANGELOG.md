@@ -552,7 +552,8 @@ Nova has not had a release yet.
   expired points until the rollup has them, unless its disk is almost full.
 - **A replica no longer answers with the value of a part of a period.** Such a value is stored when a rollup is
   calculated before its last period has ended. A replica took it for complete once newer points arrived, until its
-  primary sent the next one. Now it calculates such periods from its points, as its primary does.
+  primary sent the next one. Now it calculates such periods from its points, as its primary does. Once this
+  version has opened a database with replication and rollups, an earlier build can't open it reliably anymore.
 - **A rollup no longer lacks a period after a break.** If nothing was written for longer than points are kept, the last
   period from before could be missing from queries by the name of a rollup and from the destination of
   `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the
