@@ -3,7 +3,7 @@ use std::{
     io,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -17,7 +17,7 @@ use nova_types::{Point, Retention, SeriesKey};
 use tempfile::tempdir;
 
 use crate::{
-    Description, Engine,
+    Description, Engine, Shared,
     checkpoint::Stage,
     retention::tests::{
         DAY, HOUR, START, Setup, key, key_selector, let_it_run, read, wait_until, write,
@@ -25,6 +25,7 @@ use crate::{
     rollups::{
         RollupFunctions,
         destination::boundary,
+        read::ATTEMPTS_BETWEEN_ROUNDS as ATTEMPTS,
         tests::{MINUTE, forever, roll, rollup, settle, write_values},
     },
 };
@@ -854,6 +855,241 @@ fn a_read_starts_again_if_points_go_before_it_has_them() {
         });
         assert_eq!(attempts.load(Ordering::SeqCst), 2, "{name}");
     }
+}
+
+/// The first values of a series are in series of their own, which a read by the name of a rollup finds before it looks
+/// at points that the rollup lacks. A round that writes them and records them in between leaves the read without either,
+/// so it has to start again. A series gets new value series if it had none, or if all its values were deleted. One that
+/// has values already gets new ones in the same round.
+#[test]
+fn a_read_starts_again_if_a_round_records_new_values_meanwhile() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let is_held = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let hold = {
+        let (is_held, attempts) = (Arc::clone(&is_held), Arc::clone(&attempts));
+        move |stage| {
+            if stage == Stage::RollupRead {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                while is_held.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), hold);
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    let series = |n: &str| format!(r#"cpu{{n="{n}"}}"#);
+    let sum = |n: &str, value: f64| {
+        let labels = key(&series(n)).labels;
+        format!("{labels:?} {:?}", [Point::new(START, value)])
+    };
+    write_values(&engine, &series("0"), [(START, 1.0)]);
+    write_values(&engine, &series("2"), [(START, 3.0)]);
+    // The period ends with the first point after it.
+    write(&engine, "other", [START + HOUR]);
+    setup.clock.advance(2 * HOUR);
+    settle(&setup, &engine);
+    let sums = |engine: &Engine| aggregate(engine, "cpu:1h", Function::Sum, HOUR);
+    assert_eq!(sums(&engine), [sum("0", 1.0), sum("2", 3.0)]);
+    engine
+        .delete_series(key(&series("2")), i64::MIN, i64::MAX)
+        .unwrap();
+    let values = key(r#"cpu:1h:sum{n="2"}"#);
+    wait_until("the values to go", || {
+        settle(&setup, &engine);
+        engine.shared.read_memory().index.id(&values).is_none()
+    });
+    assert_eq!(sums(&engine), [sum("0", 1.0)]);
+    // Late points in a period that the rollup is done with.
+    write_values(&engine, &series("0"), [(START + MINUTE, 4.0)]);
+    write_values(&engine, &series("1"), [(START + MINUTE, 2.0)]);
+    write_values(&engine, &series("2"), [(START + MINUTE, 6.0)]);
+    let expected = vec![sum("0", 5.0), sum("1", 2.0), sum("2", 6.0)];
+
+    attempts.store(0, Ordering::SeqCst);
+    is_held.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let _held = Held(Arc::clone(&is_held));
+        let reader = scope.spawn(|| sums(&engine));
+        wait_until("the read", || attempts.load(Ordering::SeqCst) == 1);
+        // A round writes the first values of two series and records that it is done with their points.
+        wait_until("the round", || {
+            setup.clock.advance(HOUR);
+            settle(&setup, &engine);
+            let memory = engine.shared.read_memory();
+            memory.index.id(&key(r#"cpu:1h:sum{n="1"}"#)).is_some()
+        });
+        is_held.store(false, Ordering::SeqCst);
+        assert_eq!(reader.join().unwrap(), expected, "during the round");
+    });
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(sums(&engine), expected, "after the round");
+}
+
+/// A deletion that cuts a period removes its values, and the series with them if there are no others. The rollup
+/// calculates them again afterwards, as a round would. A read that finds the series with values before that, and looks
+/// at what waits for the rollup only afterwards, has to start again.
+#[test]
+fn a_read_starts_again_if_values_are_calculated_again_meanwhile() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let is_held = Arc::new(AtomicBool::new(false));
+    let is_recalculation_held = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let hold = {
+        let (is_held, attempts) = (Arc::clone(&is_held), Arc::clone(&attempts));
+        let is_recalculation_held = Arc::clone(&is_recalculation_held);
+        move |stage| {
+            let held = match stage {
+                Stage::RollupRead => {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    &is_held
+                }
+                Stage::RollupRecalculation => &is_recalculation_held,
+                _ => return Ok(()),
+            };
+            while held.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), hold);
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    let series = |n: &str| format!(r#"cpu{{n="{n}"}}"#);
+    let sum = |n: &str, value: f64| {
+        let labels = key(&series(n)).labels;
+        format!("{labels:?} {:?}", [Point::new(START, value)])
+    };
+    write_values(&engine, &series("0"), [(START, 1.0)]);
+    write_values(
+        &engine,
+        &series("1"),
+        [(START, 2.0), (START + 30 * MINUTE, 3.0)],
+    );
+    // The period ends with the first point after it.
+    write(&engine, "other", [START + HOUR]);
+    setup.clock.advance(2 * HOUR);
+    settle(&setup, &engine);
+    let sums = |engine: &Engine| aggregate(engine, "cpu:1h", Function::Sum, HOUR);
+    assert_eq!(sums(&engine), [sum("0", 1.0), sum("1", 5.0)]);
+
+    let _recalculation_held = Held(Arc::clone(&is_recalculation_held));
+    is_recalculation_held.store(true, Ordering::SeqCst);
+    engine
+        .delete_series(key(&series("1")), START, START + MINUTE)
+        .unwrap();
+    let values = key(r#"cpu:1h:sum{n="1"}"#);
+    let has_values = |engine: &Engine| engine.shared.read_memory().index.id(&values).is_some();
+    wait_until("the values to go", || {
+        setup.clock.advance(10 * MINUTE);
+        let_it_run(&engine);
+        !has_values(&engine)
+    });
+    let expected = vec![sum("0", 1.0), sum("1", 3.0)];
+
+    attempts.store(0, Ordering::SeqCst);
+    is_held.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let _held = Held(Arc::clone(&is_held));
+        let reader = scope.spawn(|| sums(&engine));
+        wait_until("the read", || attempts.load(Ordering::SeqCst) == 1);
+        is_recalculation_held.store(false, Ordering::SeqCst);
+        wait_until("the values again", || {
+            let deletions = engine.shared.deletions();
+            has_values(&engine) && deletions.waiting().next().is_none()
+        });
+        is_held.store(false, Ordering::SeqCst);
+        assert_eq!(reader.join().unwrap(), expected, "during the recalculation");
+    });
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(sums(&engine), expected, "afterwards");
+}
+
+/// A read that had to start again a few times because rounds were recorded meanwhile keeps the next one from being
+/// recorded until it has found its series. The round waits for it, with the files locked, and goes on afterwards, also
+/// while the background thread wants the files.
+#[test]
+fn a_read_keeps_rounds_from_being_recorded_after_a_few_attempts() {
+    type Waiting = Mutex<Vec<thread::JoinHandle<()>>>;
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let shared: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let waiting: Arc<Waiting> = Arc::default();
+    let hold = {
+        let (shared, is_armed) = (Arc::clone(&shared), Arc::clone(&is_armed));
+        let (attempts, waiting) = (Arc::clone(&attempts), Arc::clone(&waiting));
+        move |stage| {
+            if stage != Stage::RollupRead || !is_armed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            let shared = shared.get().and_then(Weak::upgrade).unwrap();
+            let number = shared.rules.get().rollups().active().next().unwrap().number;
+            // As a round records how far it is.
+            let record = thread::spawn(move || {
+                let files = shared.lock_files();
+                let recording = shared.round_records.write().unwrap();
+                shared.write_memory().count_round(number);
+                drop(recording);
+                drop(files);
+            });
+            if attempt <= ATTEMPTS {
+                record.join().unwrap();
+            } else {
+                // It can't be recorded before the read has its view.
+                thread::sleep(Duration::from_millis(100));
+                assert!(!record.is_finished(), "recorded during attempt {attempt}");
+                waiting.lock().unwrap().push(record);
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), hold);
+    shared.set(Arc::downgrade(&engine.shared)).unwrap();
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    write_values(&engine, "cpu", [(START, 1.0)]);
+    write(&engine, "other", [START + HOUR]);
+    setup.clock.advance(2 * HOUR);
+    settle(&setup, &engine);
+    let sums = |engine: &Engine| aggregate(engine, "cpu:1h", Function::Sum, HOUR);
+    let expected = [format!(
+        "{:?} {:?}",
+        key("cpu").labels,
+        [Point::new(START, 1.0)]
+    )];
+    assert_eq!(sums(&engine), expected);
+    let rounds = |engine: &Engine| {
+        let memory = engine.shared.read_memory();
+        memory.recorded_rounds().values().sum::<u64>()
+    };
+    let before = rounds(&engine);
+
+    is_armed.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| sums(&engine));
+        wait_until("the last attempt", || {
+            attempts.load(Ordering::SeqCst) == ATTEMPTS + 1
+        });
+        // The background thread wants the files that the round holds while it waits.
+        let checkpoint = scope.spawn(|| drop(engine.shared.lock_files()));
+        engine.shared.signals.request();
+        assert_eq!(reader.join().unwrap(), expected);
+        checkpoint.join().unwrap();
+    });
+    is_armed.store(false, Ordering::SeqCst);
+    for record in waiting.lock().unwrap().drain(..) {
+        record.join().unwrap();
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), ATTEMPTS + 1);
+    assert_eq!(rounds(&engine), before + ATTEMPTS as u64 + 1);
+    let_it_run(&engine);
+    assert_eq!(sums(&engine), expected, "afterwards");
 }
 
 /// A replica removes points by itself, so it has to show their values by itself too.

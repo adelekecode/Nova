@@ -488,6 +488,12 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A query by the name of a rollup no longer leaves out a series while the rollup stores new values.** A series that
+  had no values in the rollup yet, or whose values had all been deleted, could be missing from one answer if its points
+  came late, into a period the rollup had already stored, and the rollup took them in during the query. The same could
+  happen while the rollup calculated a period again after a deletion that cut it. The query now starts again in these
+  cases. After a few attempts it keeps the rollup from noting such values until it has found its
+  series, so a busy rollup can't keep it trying.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

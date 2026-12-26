@@ -10,7 +10,7 @@ use std::{
     fmt,
     ops::RangeInclusive,
     path::Path,
-    sync::{Arc, MutexGuard},
+    sync::{Arc, MutexGuard, PoisonError},
 };
 
 use nova_index::Matcher;
@@ -793,13 +793,25 @@ impl Shared {
         &self,
         files: &mut Files,
         id: u64,
-        rollup: &str,
+        (rollup, number): (&str, Option<u64>),
     ) -> Result<(), EngineError> {
         let deletions = Arc::new(self.deletions().recalculated(id, rollup)?);
         // It doesn't matter if a restart does it again.
         self.store_deletions(&deletions)?;
         files.is_uncertain = false;
-        self.write_memory().set_deletions(deletions);
+        // The values may be the first of a series again, as after a round. Not while a read that waits for no round
+        // finds the series with values.
+        let recording = self
+            .round_records
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut memory = self.write_memory();
+        memory.set_deletions(deletions);
+        if let Some(number) = number {
+            memory.count_round(number);
+        }
+        drop(memory);
+        drop(recording);
         Ok(())
     }
 

@@ -190,6 +190,9 @@ pub enum Stage {
     /// A read of a rollup knows which values it can use, and is about to keep the points for the others.
     #[cfg(test)]
     RollupRead,
+    /// A rollup is about to calculate again the periods that a deletion cut.
+    #[cfg(test)]
+    RollupRecalculation,
 }
 
 /// What writers and the background thread tell each other.
