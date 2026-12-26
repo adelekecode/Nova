@@ -296,28 +296,28 @@ mod tests {
 
     const SHORT: &[Duration] = &[Duration::ZERO, Duration::from_millis(1)];
 
-    /// Names have the time in milliseconds, so two files of the same name can come within one. Every name of the
-    /// next second at least is taken here, so that this happens every time.
+    /// Names have the time in milliseconds, so two files of the same name can come within one. Every name of two seconds
+    /// is taken here, so that this happens every time.
     #[test]
     fn two_files_within_one_millisecond_keep_both() {
         let data = tempdir().unwrap();
         let directory = damaged_directory(data.path());
         fs::create_dir_all(&directory).unwrap();
-        let millis = || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        };
-        // Taking the names can be slow on a busy machine. If they were all used up meanwhile, more are taken.
-        let mut end = millis();
-        while millis() + 1_000 > end {
-            let start = end.max(millis());
-            end = start + 2_000;
-            for taken in start..end {
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        // Taking the names can be slower than the time that they are for, so they are for a moment ahead. If that has
+        // passed meanwhile, others are taken for one that is further ahead.
+        let mut ahead = Duration::from_secs(1);
+        let start = loop {
+            let start = now() + ahead;
+            for taken in start.as_millis()..(start + Duration::from_secs(2)).as_millis() {
                 fs::write(directory.join(format!("block.{taken}")), b"").unwrap();
             }
-        }
+            if now() < start {
+                break start;
+            }
+            ahead *= 2;
+        };
+        std::thread::sleep((start + Duration::from_millis(1)).saturating_sub(now()));
         let first = put_bytes_aside(data.path(), "block", b"first").unwrap();
         let second = put_bytes_aside(data.path(), "block", b"second").unwrap();
         let name =

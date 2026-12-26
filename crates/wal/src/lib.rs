@@ -3,19 +3,21 @@
 mod changes;
 mod format;
 mod frames;
+mod moments;
 mod payload;
 mod repair;
 pub mod sync;
 
 /// The formats that this build writes into logs, with their newest versions: of the log itself, the first byte of the
-/// marker of the newest kind of record (a new kind gets a lower one), and the versions of commands and positions. See
-/// `nova_storage::WRITTEN_FORMATS`, which says what a change of one of them asks for.
-pub const WRITTEN_FORMATS: [(&str, u32); 4] = [
+/// marker of the newest kind of record (a new kind gets a lower one), the newest kind of mark, and the versions of
+/// commands and positions. See `nova_storage::WRITTEN_FORMATS`, which says what a change of one of them asks for.
+pub const WRITTEN_FORMATS: [(&str, u32); 5] = [
     ("log", format::VERSION as u32),
     (
         "marker of the newest kind of record",
         payload::NEWEST_MARKER[0] as u32,
     ),
+    ("newest kind of mark", payload::NEWEST_MARK as u32),
     ("command record", payload::COMMAND_VERSION as u32),
     ("position record", payload::POSITION_VERSION as u32),
 ];
@@ -37,6 +39,7 @@ use thiserror::Error;
 pub use changes::{Change, read_changes};
 use format::{Format, START_BYTES, Start, recognize};
 use frames::{Frame, FrameReader, parse};
+pub use moments::{Moment, MomentsEnd, read_moments};
 pub use repair::{
     DamagedRange, IntactWrite, LogRepair, LogReport, LogStart, RepairOptions, UnclearStart,
     UnknownRecords, inspect, read_for_start, repair,
@@ -60,6 +63,10 @@ pub struct Wal {
     synced: Arc<Synced>,
     /// The position in the last mark.
     marked: u64,
+    /// Whether the log ends with a mark that no write followed, such as one written while no writes came. The next
+    /// write then gets a mark of its own, from just before it, so that a restore to a moment can tell it from what came
+    /// before that mark.
+    ends_with_mark: bool,
     /// See [`Wal::refuse_writes`].
     is_kept: bool,
 }
@@ -71,17 +78,56 @@ struct Synced {
     len: AtomicU64,
     /// Whether a write or a sync failed. Then it's unclear what is durable, so no marks follow anymore.
     has_failed: AtomicBool,
+    /// Whether such a failure was for lack of space, and whether one was for another reason.
+    has_failed_for_space: AtomicBool,
+    has_failed_otherwise: AtomicBool,
 }
 
 impl Synced {
     /// Notes what a write or a sync did, which made everything before `len` durable if it worked.
-    fn update<T, E>(&self, result: Result<T, E>, len: u64) -> Result<T, E> {
-        if result.is_ok() {
-            self.len.fetch_max(len, Ordering::Relaxed);
-        } else {
-            self.has_failed.store(true, Ordering::Relaxed);
+    fn update<T, E: Failure>(&self, result: Result<T, E>, len: u64) -> Result<T, E> {
+        match &result {
+            Ok(_) => {
+                self.len.fetch_max(len, Ordering::Relaxed);
+            }
+            Err(error) => {
+                // Before the failure itself, so that whoever sees it also sees why.
+                let reason = if error.is_for_space() {
+                    &self.has_failed_for_space
+                } else {
+                    &self.has_failed_otherwise
+                };
+                reason.store(true, Ordering::Relaxed);
+                self.has_failed.store(true, Ordering::Release);
+            }
         }
         result
+    }
+}
+
+impl Synced {
+    /// Whether a write or a sync failed, and every time for lack of space.
+    fn has_failed_only_for_space(&self) -> bool {
+        self.has_failed_for_space.load(Ordering::Relaxed)
+            && !self.has_failed_otherwise.load(Ordering::Relaxed)
+    }
+}
+
+/// An error that [`Synced::update`] notes.
+trait Failure {
+    /// Whether the disk had no space.
+    fn is_for_space(&self) -> bool;
+}
+
+impl Failure for io::Error {
+    fn is_for_space(&self) -> bool {
+        is_disk_full(self)
+    }
+}
+
+impl Failure for WalError {
+    fn is_for_space(&self) -> bool {
+        matches!(self, Self::Io(error) if is_disk_full(error))
     }
 }
 
@@ -96,9 +142,28 @@ pub struct Mark {
     pub time_ms: i64,
     /// Whether the log was complete, and a new one was about to replace it.
     pub is_last: bool,
+    /// The log before this one, once it was durable through its end. See [`Wal::note_previous`].
+    pub previous: Option<Previous>,
+    /// The log before this one, in the start of a log that took writes before that one was durable through its end. Only
+    /// a log with this mark can have come before the end of the log before. See [`Wal::create_at`].
+    pub follows: Option<Previous>,
+}
+
+/// The log before, as a mark names it once that log is durable through its end. Writes before the mark may have come
+/// before that. A start that finds no such mark can't know that the log before is whole, since the system may have
+/// written this log's pages first (RFC 0012).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Previous {
+    /// Its number.
+    pub number: u64,
+    /// Its salt, so that another log with the same number isn't taken for it.
+    pub salt: u32,
+    /// Its length in bytes, up to and including the mark that ends it.
+    pub len: u64,
 }
 
 /// Synchronizes a log while it takes more writes. See [`Wal::write_frames`].
+#[derive(Clone)]
 pub struct LogSync {
     file: Arc<File>,
     synced: Arc<Synced>,
@@ -144,7 +209,13 @@ impl LogSync {
     /// Returns whether a write or a synchronization of the log failed, so that writes may be missing from it.
     #[must_use]
     pub fn has_failed(&self) -> bool {
-        self.synced.has_failed.load(Ordering::Relaxed)
+        self.synced.has_failed.load(Ordering::Acquire)
+    }
+
+    /// Returns whether every such failure was for lack of space.
+    #[must_use]
+    pub fn has_failed_for_space(&self) -> bool {
+        self.synced.has_failed_only_for_space()
     }
 }
 
@@ -411,7 +482,10 @@ impl Wal {
         let file = OpenOptions::new().append(true).read(true).open(path)?;
         let format = FrameReader::new(&file).begin()?;
         let len = file.metadata()?.len();
-        Ok(Self::with(file, format, len))
+        let mut wal = Self::with(file, format, len);
+        // Its last mark can be from long before this start, so the first write gets one of its own.
+        wal.ends_with_mark = len > START_BYTES as u64;
+        Ok(wal)
     }
 
     fn with(file: File, format: Format, len: u64) -> Self {
@@ -427,8 +501,11 @@ impl Wal {
             synced: Arc::new(Synced {
                 len: AtomicU64::new(synced),
                 has_failed: AtomicBool::new(false),
+                has_failed_for_space: AtomicBool::new(false),
+                has_failed_otherwise: AtomicBool::new(false),
             }),
             marked: synced,
+            ends_with_mark: false,
             is_kept: false,
         }
     }
@@ -442,10 +519,12 @@ impl Wal {
     ///
     /// Returns [`WalError::Io`] when the file cannot be created, can have writes, or isn't a regular file.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, WalError> {
-        Self::create_at(path, None)
+        Self::create_at(path, None, None)
     }
 
     /// Creates a WAL file as [`Wal::create`] does. With a position, that is its first frame, and durable with its start.
+    /// With `follows`, a mark that names the log before comes next, also durable with the start: this log takes writes
+    /// before that one is durable through its end.
     ///
     /// # Errors
     ///
@@ -453,6 +532,7 @@ impl Wal {
     pub fn create_at(
         path: impl AsRef<Path>,
         position: Option<&LogPosition>,
+        follows: Option<Previous>,
     ) -> Result<Self, WalError> {
         let path = path.as_ref();
         if file_len(path)?.is_some() && Self::has_writes(path)? {
@@ -475,6 +555,23 @@ impl Wal {
             start.extend_from_slice(&header);
             start.extend_from_slice(&payload);
         }
+        if let Some(follows) = follows {
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let payload = payload::encode_mark(Mark {
+                synced: start.len() as u64,
+                time_ms: i64::try_from(time.as_millis()).unwrap_or(i64::MAX),
+                is_last: false,
+                previous: None,
+                follows: Some(follows),
+            });
+            #[expect(clippy::cast_possible_truncation, reason = "a mark has 39 bytes")]
+            let header =
+                Format::Salted(salt).header(payload.len() as u32, crc32fast::hash(&payload));
+            start.extend_from_slice(&header);
+            start.extend_from_slice(&payload);
+        }
         let mut file = File::create(&unfinished)?;
         file.write_all(&start)?;
         sync::file(&file)?;
@@ -486,6 +583,7 @@ impl Wal {
         wal.len = start.len() as u64;
         wal.synced.len.store(wal.len, Ordering::Relaxed);
         wal.marked = wal.len;
+        wal.ends_with_mark = follows.is_some();
         Ok(wal)
     }
 
@@ -550,6 +648,33 @@ impl Wal {
             };
             reader.advance(len);
         }
+    }
+
+    /// Returns the salt, or `None` for a plain log.
+    #[must_use]
+    pub const fn salt(&self) -> Option<u32> {
+        match self.format {
+            Format::Salted(salt) => Some(salt),
+            Format::Plain => None,
+        }
+    }
+
+    /// Adds a mark that says that the log before is durable through its end, without synchronizing this one. Writes that
+    /// follow came after that. Nova synchronizes the log before through its end first, and confirms no write in this one
+    /// until this mark is durable too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mark can't be written, or this log can't have marks anymore.
+    pub fn note_previous(&mut self, previous: Previous) -> Result<(), WalError> {
+        let Some(mark) = self.next_mark(false) else {
+            return Err(io::Error::other("the log can't have marks anymore").into());
+        };
+        let mark = Mark {
+            previous: Some(previous),
+            ..mark
+        };
+        self.write_mark(mark)
     }
 
     /// Returns whether writes can be added. If not, an earlier version of Nova wrote the log, or a start keeps it as
@@ -633,6 +758,34 @@ impl Wal {
         Ok(!is_salted || window.len() > START_BYTES)
     }
 
+    /// Returns whether a log has frames other than marks, which say only how far it and the log before are durable. An
+    /// unfinished or damaged frame counts as one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError::Io`] when the file cannot be read.
+    pub fn has_frames_besides_marks(path: impl AsRef<Path>) -> Result<bool, WalError> {
+        let path = path.as_ref();
+        if !Self::has_frames(path)? {
+            return Ok(false);
+        }
+        let mut reader = FrameReader::new(File::open(path)?);
+        let Ok(format @ Format::Salted(_)) = reader.begin() else {
+            return Ok(true);
+        };
+        loop {
+            let offset = reader.offset();
+            let window = reader.window()?;
+            if window.is_empty() {
+                return Ok(false);
+            }
+            let Frame::Mark { len, .. } = parse(format, window, offset, false) else {
+                return Ok(true);
+            };
+            reader.advance(len);
+        }
+    }
+
     /// Returns whether creating a log again would lose anything: whether it holds more than an intact start and the
     /// intact position that it begins with. An attempt to create it can fail after it has its name, and the next one
     /// has to be able to replace it. An unfinished or damaged frame counts as a write.
@@ -644,11 +797,20 @@ impl Wal {
         let Ok(format @ Format::Salted(_)) = reader.begin() else {
             return Ok(true);
         };
-        let offset = reader.offset();
-        let Frame::Position { len, .. } = parse(format, reader.window()?, offset, false) else {
-            return Ok(true);
-        };
-        reader.advance(len);
+        // A position, and a mark that names the log before, are part of the start.
+        for is_first in [true, false] {
+            let offset = reader.offset();
+            let window = reader.window()?;
+            if window.is_empty() {
+                return Ok(false);
+            }
+            let len = match parse(format, window, offset, false) {
+                Frame::Position { len, .. } if is_first => len,
+                Frame::Mark { mark, len, .. } if mark.follows.is_some() => len,
+                _ => return Ok(true),
+            };
+            reader.advance(len);
+        }
         Ok(!reader.window()?.is_empty())
     }
 
@@ -758,15 +920,17 @@ impl Wal {
         if bytes.is_empty() {
             return Ok(());
         }
-        // Only a sync since the last mark is news.
+        // Only a sync since the last mark is news, or the time just before this write after a mark that none followed.
         let mark = self
             .next_mark(false)
-            .filter(|mark| mark.synced > self.marked);
+            .filter(|mark| mark.synced > self.marked || self.ends_with_mark);
         let bytes = match mark {
             Some(mark) => [self.encode_mark(mark), bytes].concat(),
             None => bytes,
         };
-        self.write(&bytes, mark, sync)
+        self.write(&bytes, mark, sync)?;
+        self.ends_with_mark = false;
+        Ok(())
     }
 
     /// Adds a mark if the log was synchronized since the last one, without synchronizing it. Nova does this when no
@@ -780,7 +944,7 @@ impl Wal {
             .next_mark(false)
             .filter(|mark| mark.synced > self.marked)
         {
-            self.write(&self.encode_mark(mark), Some(mark), false)?;
+            self.write_mark(mark)?;
         }
         Ok(())
     }
@@ -797,7 +961,7 @@ impl Wal {
             return Ok(());
         }
         if let Some(mark) = self.next_mark(true) {
-            self.write(&self.encode_mark(mark), Some(mark), false)?;
+            self.write_mark(mark)?;
         }
         Ok(())
     }
@@ -813,17 +977,23 @@ impl Wal {
             synced,
             time_ms: i64::try_from(time.as_millis()).unwrap_or(i64::MAX),
             is_last,
+            previous: None,
+            follows: None,
         })
     }
 
     fn encode_mark(&self, mark: Mark) -> Vec<u8> {
         let payload = payload::encode_mark(mark);
         let checksum = crc32fast::hash(&payload);
-        #[expect(clippy::cast_possible_truncation, reason = "a mark has 19 bytes")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a mark has at most 39 bytes"
+        )]
         let header = self.format.header(payload.len() as u32, checksum);
         [&header[..], &payload].concat()
     }
 
+    /// Writes bytes. `mark` is the mark among them.
     fn write(&mut self, bytes: &[u8], mark: Option<Mark>, sync: bool) -> Result<(), WalError> {
         let len = self.len + bytes.len() as u64;
         self.synced
@@ -832,6 +1002,13 @@ impl Wal {
         if let Some(mark) = mark {
             self.marked = mark.synced;
         }
+        Ok(())
+    }
+
+    /// Writes a mark that no write follows yet.
+    fn write_mark(&mut self, mark: Mark) -> Result<(), WalError> {
+        self.write(&self.encode_mark(mark), Some(mark), false)?;
+        self.ends_with_mark = true;
         Ok(())
     }
 
@@ -1304,6 +1481,23 @@ mod tests {
 
         log.append(&frame(400), true).unwrap();
         assert_eq!(replayed_timestamps(&path), vec![100, 400]);
+    }
+
+    #[test]
+    fn a_log_tells_whether_it_failed_only_for_lack_of_space() {
+        let failure = |kind: io::ErrorKind| Err::<(), _>(io::Error::from(kind));
+        let synced = super::Synced::default();
+        assert!(!synced.has_failed_only_for_space());
+        synced
+            .update(failure(io::ErrorKind::StorageFull), 0)
+            .unwrap_err();
+        assert!(synced.has_failed_only_for_space());
+        synced.update(Ok::<(), io::Error>(()), 10).unwrap();
+        assert!(synced.has_failed_only_for_space());
+        // Freeing space wouldn't be enough anymore.
+        synced.update(failure(io::ErrorKind::Other), 0).unwrap_err();
+        assert!(!synced.has_failed_only_for_space());
+        assert!(synced.has_failed.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

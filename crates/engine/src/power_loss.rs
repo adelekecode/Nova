@@ -10,7 +10,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io, mem,
+    io::{self, Write as _},
+    mem,
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -282,8 +283,9 @@ impl State {
             match node {
                 Node::Directory => fs::create_dir(path).unwrap(),
                 Node::File(file) => {
-                    fs::write(&path, &self.files[*file].now).unwrap();
-                    let opened = File::open(path).unwrap();
+                    // Opened once, since creating files is most of what a test of an image does.
+                    let mut opened = File::create_new(path).unwrap();
+                    opened.write_all(&self.files[*file].now).unwrap();
                     numbers.insert(opened.metadata().unwrap().ino(), *file);
                     open.push(opened);
                 }
@@ -324,6 +326,13 @@ impl Contents {
     /// A log is only ever added to.
     fn after(&self, unsynced: Unsynced, is_log: bool) -> Vec<u8> {
         let added = self.now.strip_prefix(&self.durable[..]);
+        // The mark that says the log before is durable follows a sync of that log that never failed, so a start finds
+        // that log whole whether the mark is there, torn or gone, and keeps this one. Only its writes after the mark
+        // would matter, and they make the mark durable too. So one fate stands for all, which keeps the images of a
+        // switch to a new log from multiplying with every step of the checkpoint while the mark waits for a sync.
+        if is_log && added.is_some_and(is_lone_previous_mark) {
+            return self.durable.clone();
+        }
         match (unsynced, added) {
             (Unsynced::Pages(mix), _) => self.pages(mix),
             (Unsynced::Kept, _) => self.now.clone(),
@@ -365,6 +374,153 @@ impl Contents {
         contents.truncate(size);
         contents
     }
+}
+
+#[test]
+fn a_lone_mark_for_the_log_before_is_told_from_other_marks() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("nova.wal");
+    let mut wal = nova_storage::Wal::create(&path).unwrap();
+    let before = fs::read(&path).unwrap().len();
+    let previous = nova_storage::Previous {
+        number: 1,
+        salt: 2,
+        len: 3,
+    };
+    wal.note_previous(previous).unwrap();
+    let after = fs::read(&path).unwrap();
+    assert!(is_lone_previous_mark(&after[before..]));
+    wal.syncer().sync().unwrap();
+    wal.mark().unwrap();
+    let marked = fs::read(&path).unwrap();
+    assert!(marked.len() > after.len());
+    assert!(!is_lone_previous_mark(&marked[after.len()..]));
+}
+
+#[test]
+fn the_writes_of_a_log_end_before_the_marks_that_end_it() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("nova.wal");
+    let mut wal = nova_storage::Wal::create(&path).unwrap();
+    let series: SeriesKey = "cpu".parse().unwrap();
+    wal.append(&series, &Point::new(1, 1.0)).unwrap();
+    wal.syncer().sync().unwrap();
+    wal.mark().unwrap();
+    wal.append(&series, &Point::new(2, 1.0)).unwrap();
+    let written = fs::read(&path).unwrap();
+    assert_eq!(writes_end(&path, &written), written.len());
+    wal.syncer().sync().unwrap();
+    wal.mark().unwrap();
+    wal.end().unwrap();
+    let ended = fs::read(&path).unwrap();
+    assert!(ended.len() > written.len());
+    assert_eq!(writes_end(&path, &ended), written.len());
+}
+
+/// A write in a new log is durable only once that log and the one before it are, in whichever order they are
+/// synchronized: a start removes the new log if the end of the one before is torn, and a synchronization of the log
+/// before doesn't cover the newer one.
+#[test]
+fn a_step_is_durable_once_its_log_and_the_one_before_are_whatever_the_order() {
+    let logs = [
+        "nova-00000000000000000001.wal",
+        "nova-00000000000000000002.wal",
+    ]
+    .map(PathBuf::from);
+    let state = State {
+        files: vec![
+            Contents {
+                now: vec![1; 100],
+                durable: vec![1; 60],
+                dropped: None,
+            },
+            Contents {
+                now: vec![2; 50],
+                durable: vec![2; 10],
+                dropped: None,
+            },
+        ],
+        now: logs
+            .iter()
+            .cloned()
+            .zip([Node::File(0), Node::File(1)])
+            .collect(),
+        durable: logs
+            .iter()
+            .cloned()
+            .zip([Node::File(0), Node::File(1)])
+            .collect(),
+        mixes: 0,
+    };
+    for new_first in [true, false] {
+        let (disk, _watch) = Disk::new(state.clone(), Progress::default(), false, Space::Plenty);
+        let mut inner = disk.lock();
+        // The write of the step ends at 40 in the new log, and the log before ends at 100.
+        inner
+            .step_logs
+            .insert(0, vec![(logs[0].clone(), 0, 100), (logs[1].clone(), 1, 40)]);
+        let order = if new_first { [1, 0] } else { [0, 1] };
+        inner.advance_durable();
+        assert_eq!(inner.progress.durable, 0);
+        inner.state.files[order[0]].sync();
+        inner.advance_durable();
+        assert_eq!(
+            inner.progress.durable,
+            0,
+            "only log {} is durable",
+            order[0] + 1
+        );
+        inner.state.files[order[1]].sync();
+        inner.advance_durable();
+        assert_eq!(inner.progress.durable, 1);
+    }
+
+    // A log whose name isn't durable is lost with its writes, and one that is gone had them moved to segments.
+    let (disk, _watch) = Disk::new(state, Progress::default(), false, Space::Plenty);
+    let mut inner = disk.lock();
+    inner
+        .step_logs
+        .insert(0, vec![(logs[0].clone(), 0, 100), (logs[1].clone(), 1, 40)]);
+    inner.state.files[1].sync();
+    inner.state.durable.remove(&logs[1]);
+    inner.state.now.remove(&logs[0]);
+    inner.advance_durable();
+    assert_eq!(inner.progress.durable, 0);
+    inner.state.durable.insert(logs[1].clone(), Node::File(1));
+    inner.advance_durable();
+    assert_eq!(inner.progress.durable, 1);
+}
+
+/// The name of log 0.
+const FIRST_LOG: &str = "nova.wal";
+
+/// Returns where the last frame of a salted log with these contents ends that isn't a mark: before the marks that end
+/// it. The file can have more by now, such as a mark that the log got since the contents were read.
+fn writes_end(path: &Path, bytes: &[u8]) -> usize {
+    let report = inspect(path, LogEnd::Open, UnclearStart::Refuse).unwrap();
+    let mut end = bytes.len();
+    let marks = report
+        .marks
+        .iter()
+        .map(|&(offset, _)| usize::try_from(offset).unwrap());
+    for offset in marks.rev().skip_while(|&offset| offset >= bytes.len()) {
+        // A salted frame begins with the length of its payload, after which a header of 12 bytes comes.
+        let Some(payload) = bytes.get(offset..offset + 4) else {
+            break;
+        };
+        let payload = u32::from_le_bytes(payload.try_into().unwrap());
+        if offset + 12 + usize::try_from(payload).unwrap() != end {
+            break;
+        }
+        end = offset;
+    }
+    end
+}
+
+/// Returns whether bytes are one mark that names the log before as durable, and nothing else: a frame header of 12
+/// bytes, then the mark of 39 bytes, which begins with its marker and kind 3. See `nova_wal::Mark`.
+fn is_lone_previous_mark(bytes: &[u8]) -> bool {
+    bytes.len() == 12 + 39 && bytes[12..15] == [0xFA, 0xFF, 3]
 }
 
 /// The `SplitMix64` generator, so that each mix is the same every time.
@@ -417,8 +573,9 @@ struct Inner {
     /// Whether to collect images.
     images: Option<Images>,
     space: Space,
-    /// How often a log was synchronized while images were collected.
-    log_syncs: usize,
+    /// For each step that was confirmed on this disk, the logs that must be durable for it, with their files and how
+    /// much of each. See [`Disk::confirm`].
+    step_logs: BTreeMap<usize, Vec<(PathBuf, usize, usize)>>,
     /// The files of segments when the disk became [`Space::FullUntilFreed`].
     segments_when_full: Vec<PathBuf>,
     /// How often deleting one of those made room.
@@ -463,7 +620,7 @@ impl Disk {
                 progress,
                 images: collect.then(Images::default),
                 space,
-                log_syncs: 0,
+                step_logs: BTreeMap::new(),
                 segments_when_full: Vec::new(),
                 freed: 0,
             }),
@@ -536,19 +693,59 @@ impl Disk {
                         return Some(Err(io::ErrorKind::StorageFull.into()));
                     }
                     contents.sync();
-                    let is_log = inner.state.now.iter().any(|(path, node)| {
-                        *node == Node::File(file)
-                            && path.extension().is_some_and(|extension| extension == "wal")
-                    });
-                    if is_log {
-                        // Every confirmed step was in the file when it was read above.
-                        inner.progress.durable = inner.progress.confirmed;
-                        inner.log_syncs += 1;
-                    }
                 }
             }
         }
+        inner.advance_durable();
         Some(Ok(()))
+    }
+
+    /// Notes that a step was confirmed, and what must be durable for it with [`Durability::Fast`]: its write is in the
+    /// newest log that has a frame besides marks, and is durable once that log is durable through its last such frame,
+    /// and every log before it through its end. A start removes a log whose log before is torn, and a synchronization
+    /// of the log before doesn't cover a write in the newer one. Marks are no writes, so the end mark of the step's own
+    /// log, or a newer log that a switch began after the write, doesn't matter: a start removes such a log if that end is
+    /// torn, and it holds nothing of this step.
+    fn confirm(&self, number: usize) {
+        let mut inner = self.lock();
+        inner.update(self.directory.path());
+        inner.progress.confirmed = number + 1;
+        let state = &inner.state;
+        let mut logs: Vec<_> = state
+            .now
+            .iter()
+            .filter_map(|(path, node)| {
+                let Node::File(file) = *node else { return None };
+                let name = path.file_name()?.to_str()?;
+                let is_log = (name == FIRST_LOG || name.starts_with("nova-"))
+                    && path.extension().is_some_and(|extension| extension == "wal");
+                is_log.then(|| (path.clone(), file, state.files[file].now.len()))
+            })
+            .collect();
+        // Names sort by age, but for that of the first log, which has no number.
+        logs.sort_by_key(|(path, ..)| !path.ends_with(FIRST_LOG));
+        // The engine goes on in the meantime, and can write to a log or delete it, so this reads copies of what was read
+        // above.
+        let copies = tempdir().unwrap();
+        let copy = |file: usize| {
+            let path = copies.path().join(format!("{file}.wal"));
+            fs::write(&path, &state.files[file].now).unwrap();
+            path
+        };
+        // What is left of log 0 once its points are in segments is a marker without writes.
+        logs.retain(|&(_, file, _)| !nova_storage::Wal::is_moved(copy(file)).unwrap());
+        let own = logs.iter().rposition(|&(_, file, _)| {
+            nova_storage::Wal::has_frames_besides_marks(copy(file)).unwrap()
+        });
+        if let Some(own) = own {
+            logs.truncate(own + 1);
+            let (_, file, len) = &mut logs[own];
+            *len = writes_end(&copy(*file), &state.files[*file].now);
+        } else {
+            logs.clear();
+        }
+        inner.step_logs.insert(number, logs);
+        inner.advance_durable();
     }
 
     /// Returns whether a file is in the directory. Every synchronization of every test asks this, so it doesn't look at
@@ -575,6 +772,50 @@ impl Disk {
 }
 
 impl Inner {
+    /// Counts the steps that a loss of power can't take anymore, with [`Durability::Fast`]: those whose logs, as
+    /// [`Disk::confirm`] noted them, are durable as far as needed under names that are durable too, or are gone. A log
+    /// is deleted only once its points are in segments.
+    fn advance_durable(&mut self) {
+        let state = &self.state;
+        let is_durable = |(path, file, len): &(PathBuf, usize, usize)| {
+            let contents = &state.files[*file];
+            let is_gone = state.now.get(path) != Some(&Node::File(*file));
+            let is_named = state.durable.get(path) == Some(&Node::File(*file));
+            is_gone || is_named && contents.durable.get(..*len) == contents.now.get(..*len)
+        };
+        while let Some(logs) = self.step_logs.get(&self.progress.durable) {
+            if !logs.iter().all(is_durable) {
+                break;
+            }
+            self.progress.durable += 1;
+        }
+    }
+
+    /// Says which logs keep the first step that isn't durable from being so.
+    fn not_durable(&self) -> String {
+        let step = self.progress.durable;
+        let Some(logs) = self.step_logs.get(&step) else {
+            return format!("step {step} wasn't confirmed on this disk");
+        };
+        let state = &self.state;
+        let described: Vec<_> = logs
+            .iter()
+            .map(|(path, file, len)| {
+                let contents = &state.files[*file];
+                format!(
+                    "{}: now {:?}, named {}, durable {} of {} needed, now {}",
+                    path.display(),
+                    state.now.get(path),
+                    state.durable.get(path) == Some(&Node::File(*file)),
+                    contents.durable.len(),
+                    len,
+                    contents.now.len()
+                )
+            })
+            .collect();
+        format!("step {step}: {described:#?}")
+    }
+
     fn use_space(&mut self, reserve: &Path) {
         let has_reserve = reserve.exists();
         self.space = match self.space {
@@ -723,6 +964,8 @@ fn at_one_moment<T>(mut look: impl FnMut() -> io::Result<T>) -> T {
 #[derive(Clone, Debug)]
 enum Step {
     Write(Vec<(&'static str, i64, f64)>),
+    /// Starts a new log, and writes to it at once, before the log before is durable through its end.
+    SwitchThenWrite(Vec<(&'static str, i64, f64)>),
     /// Creates a series with a label.
     Describe(&'static str, &'static str),
     /// Sets a limit for a series. Its length is never reached.
@@ -814,6 +1057,12 @@ fn few_steps() -> Vec<Step> {
 impl Step {
     fn apply(&self, engine: &Engine) -> Result<(), EngineError> {
         match self {
+            Self::SwitchThenWrite(points) => {
+                engine
+                    .shared
+                    .try_replace_log(&mut engine.shared.lock_log())?;
+                Self::Write(points.clone()).apply(engine)
+            }
             Self::Write(points) => {
                 let points = points.iter();
                 let points =
@@ -843,7 +1092,7 @@ impl Step {
 
     fn expect(&self, seen: &mut Seen) {
         match self {
-            Self::Write(points) => {
+            Self::Write(points) | Self::SwitchThenWrite(points) => {
                 for &(name, time, value) in points {
                     let points = seen.points.entry(name.to_owned()).or_default();
                     points.insert(time, value);
@@ -943,6 +1192,10 @@ struct Test {
     leaves_all_readable: bool,
     /// How often a merged segment was given up for room.
     given_up: Arc<AtomicUsize>,
+    /// How often a switch to a new log had to make the old one durable at once, after a failure.
+    synced_switches: Arc<AtomicUsize>,
+    /// How often a start removed newer logs after a torn one.
+    removed_newer_logs: AtomicUsize,
     /// How often the log gets a mark while no writes follow, if it isn't the usual period.
     mark_period: Option<Duration>,
 }
@@ -966,6 +1219,8 @@ impl Test {
             expected,
             leaves_all_readable: false,
             given_up: Arc::default(),
+            synced_switches: Arc::default(),
+            removed_newer_logs: AtomicUsize::new(0),
             mark_period: None,
         }
     }
@@ -989,6 +1244,10 @@ impl Test {
             ..Hook::default()
         };
         let opened = Engine::open_with_hook(&disk.database(), self.options, hook);
+        if let Ok(engine) = &opened {
+            let removed = engine.shared.hook.removed_newer_logs.load(SeqCst);
+            self.removed_newer_logs.fetch_add(removed, SeqCst);
+        }
         opened.map_err(|error| {
             error
                 .to_string()
@@ -1001,11 +1260,22 @@ impl Test {
         disk.lock().progress.started = number + 1;
         while let Err(error) = self.steps[number].apply(engine) {
             disk.collect("the next attempt");
-            assert!(error.is_disk_full() && disk.make_room(), "{error}");
+            assert!(error.is_disk_full(), "{error}");
+            // After a failed synchronization of the log before, writes are refused until its points are in segments,
+            // which the background thread does once there is room. It can be done by now.
+            if !disk.make_room() {
+                let is_previous = error
+                    .to_string()
+                    .contains("synchronization of the log before failed");
+                assert!(is_previous, "{error}");
+                thread::sleep(Duration::from_millis(1));
+            }
         }
-        let mut disk = disk.lock();
-        disk.progress.confirmed = number + 1;
-        if self.options.durability != Durability::Fast {
+        if self.options.durability == Durability::Fast {
+            disk.confirm(number);
+        } else {
+            let mut disk = disk.lock();
+            disk.progress.confirmed = number + 1;
             disk.progress.durable = number + 1;
         }
     }
@@ -1072,8 +1342,8 @@ impl Test {
         }
         (0_u32..1 << later.len()).any(|kept| {
             let is_kept = |index: usize| kept & (1 << index) != 0;
-            let mut writes =
-                (0..later.len()).filter(|&index| matches!(later[index], Step::Write(_)));
+            let mut writes = (0..later.len())
+                .filter(|&index| matches!(later[index], Step::Write(_) | Step::SwitchThenWrite(_)));
             let kept_writes = writes.clone().take_while(|&index| is_kept(index)).count();
             if writes.nth(kept_writes).is_some() && writes.any(is_kept) {
                 return false;
@@ -1229,7 +1499,7 @@ fn fill_up(
     test: &Test,
     synced: usize,
     has_reserve: bool,
-    counts: &mut [u64; 2],
+    counts: &mut [u64; 3],
 ) -> Option<Vec<Image>> {
     let space = Space::UntilSynced(synced);
     let (disk, watch) = Disk::new(State::default(), Progress::default(), true, space);
@@ -1257,6 +1527,7 @@ fn fill_up(
     assert_eq!(look(&engine), test.expected[test.steps.len()]);
     counts[0] += engine.metrics().checkpoint_failures.get();
     counts[1] += u64::from(has_reserve && !reserve.exists());
+    counts[2] += engine.shared.hook.synced_switches.load(SeqCst) as u64;
     drop(engine);
     drop(watch);
     let images = disk.lock().images.take().unwrap();
@@ -1268,7 +1539,7 @@ fn fill_up(
 fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
     let test = Test::new(few_steps());
     let (mut images, mut seen) = (Vec::new(), HashSet::new());
-    let mut counts = [0; 2];
+    let mut counts = [0; 3];
     // A disk that is full after any number of synchronizations, or after every fifth.
     let every = if is_long() { 1 } else { 5 };
     for has_reserve in [false, true] {
@@ -1285,7 +1556,12 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
         }
     }
     let least = if is_long() { 10 } else { 2 };
-    assert!(counts.iter().all(|&count| count > least), "{counts:?}");
+    assert!(counts[..2].iter().all(|&count| count > least), "{counts:?}");
+    // A switch after a failed write has to make the old log durable at once, and mark the new one at once.
+    assert!(
+        counts[2] > 0,
+        "no switch synchronized the old log at once: {counts:?}"
+    );
     println!("{} images, {counts:?}", images.len());
     assert!(
         images.len() > if is_long() { 500 } else { 100 },
@@ -1345,6 +1621,8 @@ fn fill_up_until_freed(test: &Test, synced: usize, freed: &mut usize) -> Option<
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(look(&engine), test.expected[test.steps.len()]);
+    let switches = engine.shared.hook.synced_switches.load(SeqCst);
+    test.synced_switches.fetch_add(switches, SeqCst);
     drop(engine);
     drop(watch);
     let images = disk.lock().images.take().unwrap();
@@ -1364,31 +1642,255 @@ fn merged_expiry_steps() -> Vec<Step> {
 /// Without the space that Nova keeps, the files of segments whose points have all expired make room for the manifest
 /// that no longer lists them. Losing power before or after it must leave a database that starts, removes what is left
 /// by itself, and keeps everything else.
-#[test]
-fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room() {
+///
+/// Each of four tests runs every fourth number of synchronizations after which the disk becomes full, and recovers the
+/// images of its runs, so that they run side by side and none takes long. Different runs hardly ever leave the same
+/// image.
+fn expired_segments_make_room(part: Option<usize>) -> Runs {
+    let part = part.map(|part| (part, 4));
     // The log gets its marks at once, and not only if the test happens to be slow. A mark isn't synchronized by itself. If
     // the disk is full for the write after it, the system can drop the mark too, and what is confirmed later must not
     // end up behind the hole.
-    room_is_made_with_the_power(expiry_steps(), Some(Duration::from_millis(1)));
+    room_is_made_with_the_power(&expiry_steps(), Some(Duration::from_millis(1)), part)
+}
+
+/// Checks what no part sees on its own: deleting files makes room in some of the runs.
+#[test]
+fn files_of_expired_segments_make_room_in_some_runs() {
+    assert!(expired_segments_make_room(None).freed > 0);
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_1() {
+    expired_segments_make_room(Some(0));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_2() {
+    expired_segments_make_room(Some(1));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_3() {
+    expired_segments_make_room(Some(2));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_files_of_expired_segments_make_room_4() {
+    expired_segments_make_room(Some(3));
 }
 
 /// A merged segment that the manifest can't list takes the room that it needs. Giving it up makes room again, also when
-/// power is lost before, after, or between the two copies of the manifest.
-#[test]
-fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up() {
-    let given_up = room_is_made_with_the_power(merged_expiry_steps(), None);
-    assert!(given_up > 0);
+/// power is lost before, after, or between the two copies of the manifest. Split as above, in eight, since giving up
+/// a segment leaves about twice as many images, most of them in the last runs, which eight parts share.
+fn merged_segment_is_given_up(part: Option<usize>) -> Runs {
+    let part = part.map(|part| (part, 8));
+    room_is_made_with_the_power(&merged_expiry_steps(), None, part)
 }
 
-/// Returns how often a merged segment was given up.
-fn room_is_made_with_the_power(steps: Vec<Step>, mark_period: Option<Duration>) -> usize {
-    let mut test = Test::new(steps);
-    test.mark_period = mark_period;
-    test.options.expiry_delay = Duration::ZERO;
-    test.leaves_all_readable = true;
+/// Giving up a segment whose file stays missing takes three steps, each durable before the next: its notes, a second
+/// name for what is left of its files, and a manifest without it. Losing power at any moment must leave the segment in
+/// the manifest, or its notes and its files under their second names, and the database must start.
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_lost_file_is_given_up() {
+    use crate::{
+        give_up_tests::{Loss, create, lose, number},
+        retention::tests::Setup,
+    };
+    let made = Setup {
+        retention: "forever",
+        give_up_hours: Some(1),
+        ..Setup::default()
+    };
+    let (directory, paths) = create(&made, 2);
+    let lost = number(&paths[0]);
+    lose(&paths[0], Loss::File);
+    let mut tree = Tree::from([
+        (PathBuf::from("new"), None),
+        (PathBuf::from(DATABASE), None),
+    ]);
+    let mut directories = vec![PathBuf::new()];
+    while let Some(inner) = directories.pop() {
+        for entry in fs::read_dir(directory.path().join(&inner)).unwrap() {
+            let entry = entry.unwrap();
+            let path = inner.join(entry.file_name());
+            if entry.file_name() == RESERVE {
+                continue;
+            }
+            let contents = if entry.metadata().unwrap().is_dir() {
+                directories.push(path.clone());
+                None
+            } else {
+                Some(fs::read(entry.path()).unwrap())
+            };
+            tree.insert(Path::new(DATABASE).join(path), contents);
+        }
+    }
+    let (disk, watch) = Disk::new(State::of(&tree), Progress::default(), true, Space::Plenty);
+    let engine = made.open(&disk.database());
+    made.clock.advance(60 * 60 * 1_000);
+    let started = Instant::now();
+    while engine.status().given_up_segments.is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "never given up"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(engine);
+    drop(watch);
+    let images = disk.lock().images.take().unwrap().after_losing_power;
+
+    let next = AtomicUsize::new(0);
+    let (problems, given_up) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(image) = images.get(next.fetch_add(1, SeqCst)) {
+                    match check_given_up(image, lost) {
+                        Ok(true) => _ = given_up.fetch_add(1, SeqCst),
+                        Ok(false) => {}
+                        Err(problem) => {
+                            let problem = format!("{}: {problem}", image.context);
+                            problems.lock().unwrap().push(problem);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let problems = problems.into_inner().unwrap();
+    let given_up = given_up.into_inner();
+    println!(
+        "{} images, {given_up} with the segment given up",
+        images.len()
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+    assert!(given_up > 0 && given_up < images.len());
+}
+
+/// Starts a database that losing power left while a segment was given up. Returns whether it was given up, or what is
+/// wrong.
+fn check_given_up(image: &Image, lost: u64) -> Result<bool, String> {
+    use crate::{
+        give_up_tests::notes_of,
+        retention::tests::{Setup, read},
+    };
+    let (disk, watch) = Disk::new(image.state.clone(), image.progress, false, Space::Plenty);
+    let database = disk.database();
+    let setup = Setup {
+        retention: "forever",
+        give_up_hours: None,
+        ..Setup::default()
+    };
+    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = setup.open(&database);
+        let status = engine.status();
+        let segments = fs::read_dir(database.join("segments")).unwrap();
+        let names: Vec<_> = segments
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let is_kept = names.iter().any(|name| name.contains(".lost-"));
+        let has_notes = !notes_of(&database, lost).is_empty();
+        let is_listed = status.unusable_segments == 1;
+        let is_given_up = is_kept && has_notes && status.missing_points > 0;
+        (
+            is_listed,
+            is_given_up,
+            read(&engine, "cpu") == [20, 21, 22, 23],
+        )
+    }));
+    drop(watch);
+    match opened {
+        Err(_) => Err("doesn't start".to_owned()),
+        Ok((false, false, _)) => Err("neither listed nor noted and kept".to_owned()),
+        Ok((_, _, false)) => Err("lacks points of other segments".to_owned()),
+        Ok((is_listed, _, true)) => Ok(!is_listed),
+    }
+}
+
+/// Checks what no part sees on its own: some of the runs give up a merged segment, and deleting files makes room.
+#[test]
+fn a_merged_segment_is_given_up_in_some_runs() {
+    let runs = merged_segment_is_given_up(None);
+    assert!(runs.given_up > 0 && runs.freed > 0, "{runs:?}");
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_1() {
+    merged_segment_is_given_up(Some(0));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_2() {
+    merged_segment_is_given_up(Some(1));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_3() {
+    merged_segment_is_given_up(Some(2));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_4() {
+    merged_segment_is_given_up(Some(3));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_5() {
+    merged_segment_is_given_up(Some(4));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_6() {
+    merged_segment_is_given_up(Some(5));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_7() {
+    merged_segment_is_given_up(Some(6));
+}
+
+#[test]
+fn nothing_kept_is_lost_with_the_power_when_a_merged_segment_is_given_up_8() {
+    merged_segment_is_given_up(Some(7));
+}
+
+/// What the runs of a test that makes room did.
+#[derive(Debug)]
+struct Runs {
+    /// How often deleting a file made room.
+    freed: usize,
+    /// How often a merged segment was given up.
+    given_up: usize,
+}
+
+/// How many runs the test that checks what all of them did has going at the same time. Each mostly waits for the
+/// disk.
+const RUNS_AT_ONCE: usize = 8;
+
+/// Runs the steps once for each number of synchronizations after which the disk becomes full, until it never does.
+/// With a part and the number of parts, only the numbers that leave the part when divided by the number of parts, and
+/// then recovers every image that differs from the others. Without one, all of them, several at once and without recovering.
+fn room_is_made_with_the_power(
+    steps: &[Step],
+    mark_period: Option<Duration>,
+    part: Option<(usize, usize)>,
+) -> Runs {
+    let new_test = || {
+        let mut test = Test::new(steps.to_vec());
+        test.mark_period = mark_period;
+        test.options.expiry_delay = Duration::ZERO;
+        test.leaves_all_readable = true;
+        test
+    };
+    let Some((part, parts)) = part else {
+        return all_runs(&new_test);
+    };
+    let test = new_test();
     let (mut images, mut seen) = (Vec::new(), HashSet::new());
     let mut freed = 0;
-    for synced in 0.. {
+    for synced in (part..).step_by(parts) {
         let Some(found) = fill_up_until_freed(&test, synced, &mut freed) else {
             // Otherwise, this would not test everything.
             assert!(synced > 10, "only {synced}");
@@ -1400,14 +1902,50 @@ fn room_is_made_with_the_power(steps: Vec<Step>, mark_period: Option<Duration>) 
         }));
     }
     let given_up = test.given_up.load(SeqCst);
+    let switches = test.synced_switches.load(SeqCst);
     println!(
-        "{} images, made room {freed} times, gave up {given_up} merged segments",
+        "{} images, made room {freed} times, gave up {given_up} merged segments, {switches} switches synchronized the \
+         old log at once",
         images.len()
     );
-    assert!(freed > 0);
     let (problems, _) = test.recover_all(&images, false);
     assert!(problems.is_empty(), "{problems:#?}");
-    given_up
+    Runs { freed, given_up }
+}
+
+/// Counts what all runs did, up to the first that never fills the disk. Each run has a test of its own, so that runs
+/// after that one, which only ran because they were started at the same time, count for nothing.
+fn all_runs(new_test: &(dyn Fn() -> Test + Sync)) -> Runs {
+    let mut runs = Runs {
+        freed: 0,
+        given_up: 0,
+    };
+    for first in (0..).step_by(RUNS_AT_ONCE) {
+        let batch: Vec<_> = thread::scope(|scope| {
+            let started: Vec<_> = (first..first + RUNS_AT_ONCE)
+                .map(|synced| {
+                    scope.spawn(move || {
+                        let test = new_test();
+                        let mut freed = 0;
+                        let filled = fill_up_until_freed(&test, synced, &mut freed).is_some();
+                        (synced, filled, freed, test.given_up.load(SeqCst))
+                    })
+                })
+                .collect();
+            started.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        for (synced, filled, freed, given_up) in batch {
+            if !filled {
+                // Otherwise, this would not test everything.
+                assert!(synced > 10, "only {synced}");
+                println!("{runs:?}");
+                return runs;
+            }
+            runs.freed += freed;
+            runs.given_up += given_up;
+        }
+    }
+    unreachable!("the runs end once one never fills the disk")
 }
 
 /// Writes that are larger than a page, so that what wasn't synchronized can be in several of them.
@@ -1422,6 +1960,9 @@ fn large_steps() -> Vec<Step> {
     steps.insert(7, large("mem.used", 1_000));
     steps.insert(13, large(SERIES[2], 2_000));
     steps.push(large("cpu", 3_000));
+    // So that a loss of power can take the end of a log while the next one has writes.
+    steps.insert(4, Step::SwitchThenWrite(vec![("cpu", 4_000, 1.5)]));
+    steps.push(Step::SwitchThenWrite(vec![("mem.used", 4_001, 2.5)]));
     steps
 }
 
@@ -1442,16 +1983,20 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     let (disk, watch) = Disk::new(state, Progress::default(), true, Space::Plenty);
     let engine = test.open(&disk).unwrap();
     for number in 0..test.steps.len() {
-        let synced = disk.lock().log_syncs;
         test.step(&engine, &disk, number);
-        // Only a synchronization of the log makes a write durable. Without one, losing power could take everything, and
-        // this would test nothing. It comes within max_unsynced, which is short, so the long limit doesn't depend on
+        // Only synchronizations of the logs make a write durable. Without them, losing power could take everything, and
+        // this would test nothing. They come within max_unsynced, which is short, so the long limit doesn't depend on
         // the speed of the machine.
         let started = Instant::now();
-        while matches!(test.steps[number], Step::Write(_)) && disk.lock().log_syncs == synced {
+        while matches!(
+            test.steps[number],
+            Step::Write(_) | Step::SwitchThenWrite(_)
+        ) && disk.lock().progress.durable <= number
+        {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
-                "the log was never synchronized"
+                "the logs never became durable: {}",
+                disk.lock().not_durable()
             );
             thread::sleep(Duration::from_millis(1));
         }
@@ -1463,23 +2008,31 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     drop(engine);
     drop(watch);
     let images = disk.lock().images.take().unwrap();
+    let removed = test.removed_newer_logs.load(SeqCst);
     let (problems, _) = test.recover_all(&images.after_losing_power, false);
+    let removed = test.removed_newer_logs.load(SeqCst) - removed;
     println!(
-        "{durability}: {} images, {} problems",
+        "{durability}: {} images, {} problems, newer logs removed {removed} times",
         images.after_losing_power.len(),
-        problems.values().sum::<usize>()
+        problems.values().sum::<usize>(),
     );
+    // Otherwise, a torn log with writes in the next one would not be tested. With fast, the background makes the log
+    // before durable only after the write that follows the switch.
+    if durability == Durability::Fast {
+        assert!(removed > 0);
+    }
     problems
 }
 
 #[test]
-fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept() {
-    let mut problems = BTreeMap::new();
-    for durability in [Durability::Group, Durability::Fast] {
-        for (problem, count) in lose_pages(durability) {
-            problems.insert(format!("{durability}: {problem}"), count);
-        }
-    }
+fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept_in_group_mode() {
+    let problems = lose_pages(Durability::Group);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept_in_fast_mode() {
+    let problems = lose_pages(Durability::Fast);
     assert!(problems.is_empty(), "{problems:#?}");
 }
 

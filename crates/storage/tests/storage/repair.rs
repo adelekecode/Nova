@@ -360,10 +360,12 @@ fn an_interrupted_repair_can_be_repeated() {
         name.push(format!(".damaged-{backup}"));
         PathBuf::from(name)
     };
-    assert_eq!(backups, [&name(1, 2), &name(2, 1)]);
-    for backup in [name(1, 1), name(1, 2), name(2, 1)] {
+    // The second name that the first attempt gave is the same file, so it is used again rather than adding another.
+    assert_eq!(backups, [&name(1, 1), &name(2, 1)]);
+    for backup in [name(1, 1), name(2, 1)] {
         assert_eq!(fs::read(backup).unwrap(), contents);
     }
+    assert!(!name(1, 2).exists());
     assert!(SegmentStore::open(directory).unwrap().orphans().is_empty());
 }
 

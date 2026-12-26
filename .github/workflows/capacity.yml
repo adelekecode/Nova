@@ -1,0 +1,54 @@
+# Fills a server with 250,000, 500,000 and 1,000,000 series and reads the numbers that docs/guides/capacity.md gives.
+# Started by hand only. Each size is a job of its own, so that one that fails leaves the others. The runners are shared
+# machines, so processor time and speeds vary from run to run; scripts/capacity.py names the machine in its table.
+name: Capacity
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long each rate of writes runs, in seconds
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: ${{ matrix.series }} series under ${{ matrix.memory }} GiB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - series: 250000
+            memory: 1
+          - series: 500000
+            memory: 2
+          - series: 1000000
+            memory: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      # On Linux, the release build has jemalloc, as the published one.
+      - run: cargo build --release --locked -p nova-server
+      - name: Measure
+        env:
+          CAPACITY_MACHINE: GitHub ubuntu-24.04 runner, shared
+        run: |
+          python3 scripts/capacity.py target/release/nova-server --series ${{ matrix.series }} \
+            --memory-gib ${{ matrix.memory }} --seconds "${{ inputs.seconds }}" --work "$RUNNER_TEMP/capacity"
+      - name: Keep the table, the samples and the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacity-${{ matrix.series }}
+          path: |
+            ${{ runner.temp }}/capacity/table.md
+            ${{ runner.temp }}/capacity/samples.csv
+            ${{ runner.temp }}/capacity/phases.json
+            ${{ runner.temp }}/capacity/nova.log

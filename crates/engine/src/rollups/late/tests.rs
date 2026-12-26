@@ -1,12 +1,13 @@
 use std::{
     collections::BTreeMap,
+    io,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nova_query::{
@@ -18,9 +19,12 @@ use tempfile::tempdir;
 use crate::{
     Description, Engine,
     checkpoint::Stage,
-    retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, wait_until, write},
+    retention::tests::{
+        DAY, HOUR, START, Setup, key, key_selector, let_it_run, read, wait_until, write,
+    },
     rollups::{
         RollupFunctions,
+        destination::boundary,
         tests::{MINUTE, forever, roll, rollup, settle, write_values},
     },
 };
@@ -33,6 +37,14 @@ fn create(engine: &Engine, series: &str) {
         labels: Vec::new(),
     };
     engine.create_series(key(series), description).unwrap();
+}
+
+/// Returns whether a read of a rule looks for old points in all of its source.
+fn looks_for_old_points(engine: &Engine, series: &str) -> bool {
+    let rules = engine.shared.rules.get();
+    let rule = rules.rollups().output_of(&key(series)).unwrap();
+    assert!(rule.times.last_visible() > i64::MIN);
+    engine.shared.may_have_late(rule, boundary(rule))
 }
 
 /// Reads the destination of a rule as `TS.RANGE` does.
@@ -335,6 +347,38 @@ fn a_damaged_block_leaves_a_stored_value_as_it_is() {
     assert_eq!(gaps.collect::<Vec<_>>(), [START]);
 }
 
+/// Other reads show what the rollup has stored, as `docs/COMMANDS.md` says.
+#[test]
+fn only_reads_of_a_destination_calculate_what_the_rollup_lacks() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let engine = setup.open(directory.path());
+    for series in ["a", "b"] {
+        create(&engine, series);
+    }
+    engine
+        .create_rule(&key("a"), &key("b"), RollupFunctions::SUM, MINUTE)
+        .unwrap();
+    let range = |engine: &Engine| {
+        let points = engine.range(&key("b"), i64::MIN, i64::MAX).unwrap();
+        let points = points.iter().map(|point| (point.timestamp, point.value));
+        points.collect::<Vec<_>>()
+    };
+    let points = [(START, 1.0), (START + 1, 2.0), (START + MINUTE, 4.0)];
+    write_values(&engine, "a", points);
+    assert_eq!(destination(&engine, "b", false), [(START, 3.0)]);
+    assert!(range(&engine).is_empty());
+    settle(&setup, &engine);
+    assert_eq!(destination(&engine, "b", false), [(START, 3.0)]);
+    assert_eq!(range(&engine), [(START, 3.0)]);
+
+    write_values(&engine, "a", [(START + 2, 10.0)]);
+    assert_eq!(destination(&engine, "b", false), [(START, 13.0)]);
+    assert_eq!(range(&engine), [(START, 3.0)]);
+    settle(&setup, &engine);
+    assert_eq!(range(&engine), [(START, 13.0)]);
+}
+
 type Summary = fn(&[f64]) -> f64;
 
 /// Compares every way to read a rule from `cpu{n="0"}` into `d` and the rollup `r` with series of `cpu` that have some
@@ -522,15 +566,26 @@ fn check_last_period(engine: &Engine, expected: &[(i64, f64)], when: &str) {
 /// The first point after a while without any.
 const NEWER: (i64, f64) = (START + 7 * HOUR, 8.0);
 
-/// Reads all the time until points from before `NEWER` are gone.
+/// Reads all the time until points from before `NEWER` are gone. A wait of more than 20 seconds shows once a second what
+/// keeps the points, so that a test that stops there says why.
 fn let_points_go(engine: &Engine, expected: &[(i64, f64)]) {
     engine.shared.signals.request();
+    let started = Instant::now();
+    let mut shown = started + Duration::from_secs(20);
     wait_until("the points to be removed", || {
         let rollups = engine.rollups();
-        let mut rollups = rollups.iter().filter(|rollup| rollup.rollup.name != "d");
+        let mut kept = rollups.iter().filter(|rollup| rollup.rollup.name != "d");
         let has_removed =
-            rollups.all(|rollup| rollup.frozen.is_some_and(|frozen| frozen > START - HOUR));
+            kept.all(|rollup| rollup.frozen.is_some_and(|frozen| frozen > START - HOUR));
         check_last_period(engine, expected, "while points are removed");
+        if !has_removed && Instant::now() >= shown {
+            shown = Instant::now() + Duration::from_secs(1);
+            eprintln!(
+                "after {:?}: {}",
+                started.elapsed(),
+                describe_removal(engine)
+            );
+        }
         has_removed
     });
     let_it_run(engine);
@@ -541,27 +596,86 @@ fn let_points_go(engine: &Engine, expected: &[(i64, f64)]) {
     }
 }
 
+/// What decides whether old points are removed: the background thread, failed merges, a round of a rollup that holds
+/// segments, how far each rollup is, and the points that are left.
+fn describe_removal(engine: &Engine) -> String {
+    let in_round = engine.shared.lock_files().notes.in_round().len();
+    let rollups: Vec<_> = engine
+        .rollups()
+        .iter()
+        .map(|rollup| {
+            format!(
+                "{} complete {:?} frozen {:?} waiting {}",
+                rollup.rollup.name, rollup.complete, rollup.frozen, rollup.waiting_segments
+            )
+        })
+        .collect();
+    let left = ["a", "cpu"].map(|series| read(engine, series).len());
+    format!(
+        "{}; failed merges {} ({:?}); segments in a round {in_round} of {} on disk; {}; points that reads show in a and cpu {left:?}",
+        engine.shared.signals.describe(),
+        engine.metrics().merge_failures.get(),
+        engine.status().merge_failure,
+        engine.disk_segment_count(),
+        rollups.join("; "),
+    )
+}
+
+/// A disk that is full until the file of a segment is gone.
+#[derive(Default)]
+struct FullDisk {
+    is_full: AtomicBool,
+    /// How many files went before the manifest changed, to make room for it.
+    released: AtomicUsize,
+    /// Keeps the manifest from changing after that, so that a test can look.
+    is_held: Arc<AtomicBool>,
+    /// Whether it is kept from that now.
+    is_waiting: AtomicBool,
+}
+
+impl FullDisk {
+    fn call(&self, stage: Stage) -> io::Result<()> {
+        if stage == Stage::FileReleased {
+            self.is_full.store(false, Ordering::SeqCst);
+            self.released.fetch_add(1, Ordering::SeqCst);
+        }
+        if stage == Stage::SpaceNeeded {
+            if self.is_full.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            while self.is_held.load(Ordering::SeqCst) {
+                self.is_waiting.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Starts the engine again after a while without writes, for longer than points are kept, and writes a point. So the old
-/// ones can go at once, while the rollups are held up and show no more values.
+/// ones can go at once, while the rollups are held up and show no more values. The disk is full by then if `fills_up`.
 fn go_on_after_a_while(
     setup: &Setup,
     directory: &Path,
     engine: Engine,
     expected: &[(i64, f64)],
+    fills_up: bool,
 ) -> (Engine, Vec<(i64, f64)>) {
     drop(engine);
+    let disk = Arc::new(FullDisk::default());
     let (is_held, has_stopped) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
     let hold = {
         let (is_held, has_stopped) = (Arc::clone(&is_held), Arc::clone(&has_stopped));
+        let disk = Arc::clone(&disk);
         move |stage| {
             while stage == Stage::RollupWritten && is_held.load(Ordering::SeqCst) {
                 has_stopped.store(true, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(1));
             }
-            Ok(())
+            disk.call(stage)
         }
     };
     let engine = setup.open_with(directory, hold);
@@ -577,16 +691,41 @@ fn go_on_after_a_while(
     wait_until("a round of the other rule", || {
         has_stopped.load(Ordering::SeqCst)
     });
+    // Without the space that is kept for this, only deleting a file makes room.
+    assert!(!directory.join("RESERVE").exists());
+    let _held = Held(Arc::clone(&disk.is_held));
+    // In this order, so that nothing waits before a file is gone.
+    disk.is_full.store(fills_up, Ordering::SeqCst);
+    disk.is_held.store(fills_up, Ordering::SeqCst);
     let batch = ["a", "cpu"].map(|series| (key(series), Point::new(NEWER.0, NEWER.1)));
     engine.write_batch(batch.to_vec()).unwrap();
     let mut expected = expected.to_vec();
     expected.push(NEWER);
+    if fills_up {
+        engine.shared.signals.request();
+        wait_until("only the file to be gone", || {
+            disk.is_waiting.load(Ordering::SeqCst)
+        });
+        check_last_period(&engine, &expected, "with only the file gone");
+        disk.is_held.store(false, Ordering::SeqCst);
+    }
     let_points_go(&engine, &expected);
+    assert_eq!(disk.released.load(Ordering::SeqCst), usize::from(fills_up));
     (engine, expected)
 }
 
 #[test]
 fn the_last_period_stays_if_its_points_expire_while_nothing_is_written() {
+    the_last_period_stays(false);
+}
+
+/// On a disk without room for the manifest, the file of the points goes first.
+#[test]
+fn the_last_period_stays_if_the_file_of_its_points_makes_room_on_a_full_disk() {
+    the_last_period_stays(true);
+}
+
+fn the_last_period_stays(on_a_full_disk: bool) {
     let directory = tempdir().unwrap();
     let setup = with_short_retention();
     let engine = setup.open(directory.path());
@@ -596,7 +735,8 @@ fn the_last_period_stays_if_its_points_expire_while_nothing_is_written() {
     setup.clock.advance(HOUR);
     settle(&setup, &engine);
     check_last_period(&engine, &all, "stored");
-    let (mut engine, expected) = go_on_after_a_while(&setup, directory.path(), engine, &all);
+    let (mut engine, expected) =
+        go_on_after_a_while(&setup, directory.path(), engine, &all, on_a_full_disk);
     assert_eq!(destination(&engine, "b", false), all);
     for _ in 0..2 {
         drop(engine);
@@ -641,7 +781,8 @@ fn deletions_of_the_last_points_count_after_the_others_have_expired() {
             settle(&setup, &engine);
             check_last_period(&engine, &expected, "calculated again");
         }
-        let (engine, expected) = go_on_after_a_while(&setup, directory.path(), engine, &expected);
+        let (engine, expected) =
+            go_on_after_a_while(&setup, directory.path(), engine, &expected, false);
         settle(&setup, &engine);
         check_last_period(&engine, &expected, "after the next round");
         drop(engine);
@@ -921,4 +1062,140 @@ fn many_separate_old_points_in_memory_share_the_limits_of_a_query() {
 #[test]
 fn many_separate_old_points_on_disk_share_the_limits_of_a_query() {
     many_separate_old_points_share_the_limits(true);
+}
+
+/// The values of a round are older than the time up to which they are complete, and stay in memory for a while. Neither
+/// they nor the old points of other series make a read of a rule go through all of its source.
+#[test]
+fn a_rule_looks_only_for_old_points_of_its_source() {
+    let directory = tempdir().unwrap();
+    let mut setup = forever();
+    setup.segment_points = 1_000;
+    let engine = setup.open(directory.path());
+    for series in ["a", "b"] {
+        create(&engine, series);
+    }
+    engine
+        .create_rule(&key("a"), &key("b"), RollupFunctions::SUM, MINUTE)
+        .unwrap();
+    let mut model = Model::default();
+    let points = (0..20).map(|index| (START + i64::from(index) * 30_000, f64::from(index)));
+    model.write(&engine, "a", &points.collect::<Vec<_>>());
+    write(&engine, "other", [START + 10 * MINUTE]);
+    settle(&setup, &engine);
+
+    // Something must be there that would mislead a read that looks at whole segments.
+    let has_values = |engine: &Engine| {
+        let rules = engine.shared.rules.get();
+        let rule = rules.rollups().output_of(&key("b")).unwrap();
+        let memory = engine.shared.read_memory();
+        memory.has_late_points(rule.number, boundary(rule), None)
+    };
+    assert!(has_values(&engine));
+    assert!(!looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "after a round");
+
+    write(&engine, "other", [START]);
+    assert!(!looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "with an old point of another series");
+
+    model.write(&engine, "a", &[(START + 1, 100.0)]);
+    assert!(looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "with an old point");
+}
+
+/// Points that come after many newer ones are kept apart from the others of their series.
+#[test]
+fn a_rule_finds_an_old_point_after_many_newer_ones_in_memory() {
+    let directory = tempdir().unwrap();
+    let mut setup = forever();
+    setup.segment_points = 1_000;
+    let engine = setup.open(directory.path());
+    for series in ["a", "b"] {
+        create(&engine, series);
+    }
+    engine
+        .create_rule(&key("a"), &key("b"), RollupFunctions::SUM, MINUTE)
+        .unwrap();
+    let mut model = Model::default();
+    model.write(&engine, "a", &[(START, 1.0), (START + MINUTE, 2.0)]);
+    write(&engine, "other", [START + 10 * MINUTE]);
+    settle(&setup, &engine);
+
+    let newer = (0..100).map(|index| (START + 11 * MINUTE + index, 1.0));
+    model.write(&engine, "a", &newer.collect::<Vec<_>>());
+    assert!(!looks_for_old_points(&engine, "b"));
+    model.write(&engine, "a", &[(START + 1, 100.0)]);
+    {
+        let memory = engine.shared.read_memory();
+        let id = memory.index.id(&key("a")).unwrap();
+        let (in_order, _) = memory.active().in_order(id, i64::MIN, i64::MAX);
+        assert_eq!(in_order.len(), 100);
+        assert_eq!(memory.active().late(id, i64::MIN, i64::MAX).count(), 1);
+    }
+    assert!(looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "with one old point");
+}
+
+#[test]
+fn a_rule_finds_an_old_point_that_is_only_on_disk() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let (is_held, has_stopped) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let hold = {
+        let (is_held, has_stopped) = (Arc::clone(&is_held), Arc::clone(&has_stopped));
+        move |stage| {
+            while stage == Stage::RollupWritten && is_held.load(Ordering::SeqCst) {
+                has_stopped.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), hold);
+    for (source, destination) in [("a", "b"), ("c", "d")] {
+        create(&engine, source);
+        create(&engine, destination);
+        engine
+            .create_rule(
+                &key(source),
+                &key(destination),
+                RollupFunctions::SUM,
+                MINUTE,
+            )
+            .unwrap();
+    }
+    let mut model = Model::default();
+    let points = (0..8).map(|index| (START + i64::from(index) * MINUTE, f64::from(index)));
+    model.write(&engine, "a", &points.collect::<Vec<_>>());
+    write(&engine, "other", [START + 10 * MINUTE]);
+    settle(&setup, &engine);
+
+    // The thread stops with the values of the other rule, so this one doesn't get the old points.
+    let _held = Held(Arc::clone(&is_held));
+    is_held.store(true, Ordering::SeqCst);
+    setup.clock.advance(2 * MINUTE);
+    let others = START + 12 * MINUTE;
+    write(&engine, "c", others..others + 4);
+    wait_until("a round of the other rule", || {
+        has_stopped.load(Ordering::SeqCst)
+    });
+    assert!(!looks_for_old_points(&engine, "b"));
+    let old = [1, 2, 3, 4].map(|index| (START + index, 100.0));
+    model.write(&engine, "a", &old);
+    wait_until("the old points on disk", || {
+        let memory = engine.shared.read_memory();
+        let id = memory.index.id(&key("a")).unwrap();
+        let is_in = |segment: &crate::memory::Segment| {
+            let mut points = Vec::new();
+            segment.read(id, i64::MIN, i64::MAX, &mut points);
+            !points.is_empty()
+        };
+        !is_in(memory.active()) && !memory.sealed().iter().any(|segment| is_in(segment))
+    });
+    assert!(looks_for_old_points(&engine, "b"));
+    model.check(&engine, "b", MINUTE, "with old points on disk");
 }

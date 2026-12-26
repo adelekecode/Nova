@@ -4,11 +4,14 @@
     python3 scripts/prometheus.py path/to/prometheus
 
 Nova is stopped, killed, and runs out of disk space meanwhile. In the end, both must have the same samples, except for
-the series that Nova can't store.
+the series that Nova can't store. Then Prometheus sends as a user that may only use some metrics: Nova must have the
+samples of those, and refuse the others.
 """
 
 import argparse
 import base64
+import hashlib
+import os
 import http.client
 import http.server
 import json
@@ -141,8 +144,10 @@ def series(name, labels, value):
 class Listener:
     """Reads every request on its way from Prometheus to Nova, since neither shows the notes that a series ended."""
 
-    def __init__(self, nova_port):
+    def __init__(self, nova_port, fits=can_be_stored):
+        """`fits` says whether Nova stores a series, from its labels."""
         self.nova_port = nova_port
+        self.fits = fits
         self.lock = threading.Lock()
         self.ended = set()
         self.statuses = {}
@@ -176,7 +181,7 @@ class Listener:
         message = read_message(expand(body))
         samples = sum(len(samples) for _, samples in message)
         stored = answer.getheader(WRITTEN)
-        fitting = sum(len(samples) for labels, samples in message if can_be_stored(labels))
+        fitting = sum(len(samples) for labels, samples in message if self.fits(labels))
         if stored is None or int(stored) != fitting:
             self.problems.append(f"{stored} of {samples} samples were stored instead of {fitting}: {text}")
             return
@@ -302,7 +307,9 @@ def free_port():
 
 
 class Nova:
-    def __init__(self, program, folder):
+    def __init__(self, program, folder, users=""):
+        """`users` is what the users file has, besides `default` of the password file. Without any, there is no such
+        file, since Nova refuses one without users."""
         self.program = program
         self.folder = folder
         self.port = free_port()
@@ -310,12 +317,16 @@ class Nova:
         self.process = None
         (folder / "password").write_text(PASSWORD)
         (folder / "password").chmod(0o600)
+        self.environment = dict(os.environ)
+        if users:
+            (folder / "users.toml").write_text(users)
+            self.environment["NOVA_USERS_FILE"] = str(folder / "users.toml")
 
     def start(self, *options):
         command = [self.program, "--listen", "127.0.0.1:0", "--http-listen", f"127.0.0.1:{self.port}", "--no-banner"]
         command += ["--data-dir", self.folder / "nova", "--password-file", self.folder / "password", *options]
-        self.process = subprocess.Popen(command, stdout=self.log, stderr=self.log)
-        wait_for(f"http://127.0.0.1:{self.port}/ready", self.process)
+        self.process = subprocess.Popen(command, stdout=self.log, stderr=self.log, env=self.environment)
+        wait_for(f"http://127.0.0.1:{self.port}/ready", self.process, self.folder / "nova.log")
 
     def stop(self, how=signal.SIGTERM):
         self.process.send_signal(how)
@@ -333,10 +344,11 @@ class Nova:
         }
 
 
-def wait_for(address, process):
+def wait_for(address, process, log):
     for _ in range(300):
         if process.poll() is not None:
-            sys.exit(f"{process.args[0]} ended with {process.returncode}")
+            said = "\n".join(log.read_text().splitlines()[-20:])
+            sys.exit(f"{process.args[0]} ended with {process.returncode}:\n{said}")
         try:
             with urllib.request.urlopen(address, timeout=5):
                 return
@@ -346,7 +358,9 @@ def wait_for(address, process):
 
 
 class Prometheus:
-    def __init__(self, program, folder, target_port, nova_port):
+    def __init__(self, program, folder, target_port, nova_port, user="default"):
+        """Sends as `user`, whose password is in the file of that name in `folder`, or in `password`."""
+        password = folder / (user if user != "default" else "password")
         (folder / "prometheus.yml").write_text(f"""
 global:
   scrape_interval: 1s
@@ -358,8 +372,8 @@ scrape_configs:
 remote_write:
   - url: http://127.0.0.1:{nova_port}{PATH}
     basic_auth:
-      username: default
-      password_file: {folder / "password"}
+      username: {user}
+      password_file: {password}
     queue_config:
       batch_send_deadline: 1s
     metadata_config:
@@ -370,7 +384,7 @@ remote_write:
         command.append(f"--web.listen-address={self.address.removeprefix('http://')}")
         with open(folder / "prometheus.log", "w") as log:
             self.process = subprocess.Popen(command, stdout=log, stderr=log)
-        wait_for(f"{self.address}/-/ready", self.process)
+        wait_for(f"{self.address}/-/ready", self.process, folder / "prometheus.log")
 
     def samples(self):
         """Returns everything that it has."""
@@ -464,6 +478,121 @@ def check(arguments, folder):
         nova.stop(signal.SIGKILL)
 
 
+# What the user `team` may use, of what the target has.
+ALLOWED = ("test_wave", "test_seconds_bucket", "test_seconds_sum", "test_seconds_count")
+
+
+def check_limited(arguments, folder):
+    """Prometheus sends as a user that may only use some metrics."""
+    target = Target()
+    kind = [("Content-Type", "text/plain; version=1.0.0; escaping=allow-utf-8; charset=utf-8")]
+    target_port = serve(lambda body, headers: (200, kind, target.metrics().encode()))
+    target.added = {"instance": f"127.0.0.1:{target_port}", "job": "test"}
+    team_password = "only-for-the-team"
+    (folder / "team").write_text(team_password)
+    users = (
+        '[users.team]\nrights = ["read", "write"]\n'
+        f'password_sha256 = ["{hashlib.sha256(team_password.encode()).hexdigest()}"]\n'
+        'metrics = ["test_wave", "test_seconds_*"]\n'
+    )
+    nova = Nova(arguments.nova, folder, users)
+    listener = Listener(nova.port, lambda labels: can_be_stored(labels) and labels.get("__name__") in ALLOWED)
+    nova.start()
+    prometheus = Prometheus(arguments.prometheus, folder, target_port, serve(listener.forward), "team")
+    try:
+        step("Prometheus sends as a user that may only use some metrics", 10)
+        until = int(time.time() * 1000)
+        problems = []
+        for _ in range(30):
+            time.sleep(2)
+            expected = {
+                name: {at: bits(value) for at, value in samples.items() if at <= until}
+                for name, samples in prometheus.samples().items()
+                if dict(name)["__name__"] in ALLOWED
+            }
+            found = {}
+            for metric in ALLOWED:
+                found.update(nova.samples(metric))
+            found = {name: {at: bits(value) for at, value in samples.items() if at <= until} for name, samples in found.items()}
+            problems = [
+                f"{dict(name)}: missing {sorted(expected[name].items() - found.get(name, {}).items())[:3]}"
+                for name in expected
+                if not expected[name].items() <= found.get(name, {}).items()
+            ]
+            failed = prometheus.counter("prometheus_remote_storage_samples_failed_total")
+            if not problems and expected and failed == listener.refused > 0:
+                break
+        print(f"{sum(map(len, expected.values()))} samples of {len(expected)} series of the user's metrics")
+        print(f"{listener.refused} samples of other metrics were refused, and {failed:.0f} for Prometheus")
+        problems += listener.problems[:5]
+        if not expected:
+            problems.append("Prometheus has none of the user's metrics")
+        if failed != listener.refused or failed == 0:
+            problems.append("the samples of other metrics weren't refused as Prometheus counts them")
+        for other in ("test_many", "test_wave_other", "up", "scrape_duration_seconds"):
+            if nova.samples(other):
+                problems.append(f"{other} was stored, though the user may not use it")
+        team = "Basic " + base64.b64encode(f"team:{team_password}".encode()).decode()
+        problems += ask_as_grafana(nova.port, team, until)
+        return problems
+    finally:
+        prometheus.process.kill()
+        prometheus.process.wait()
+        nova.stop(signal.SIGKILL)
+
+
+# The labels of the user's metrics. The others have more.
+ALLOWED_LABELS = {"__name__", "instance", "job", "le"}
+
+
+def ask_as_grafana(port, login, until):
+    """Asks what the Prometheus data source of Grafana asks for a dashboard and its query editor, and returns what is
+    wrong: each answer may only have the user's metrics and their labels."""
+    base = f"http://127.0.0.1:{port}/prometheus/api/v1/"
+    start, end = until / 1000 - 600, until / 1000
+
+    def call(path, parameters=(), post=False):
+        body = urllib.parse.urlencode(list(parameters)).encode()
+        headers = {"Authorization": login}
+        if post:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            request = urllib.request.Request(base + path, body, headers)
+        else:
+            request = urllib.request.Request(f"{base}{path}?{body.decode()}", headers=headers)
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            found = json.load(answer)
+        if found.get("status") != "success":
+            raise ValueError(f"{path}: {found}")
+        return found["data"]
+
+    span = [("start", start), ("end", end)]
+    names = set()
+    problems = []
+    call("status/buildinfo")
+    names |= set(call("metadata"))
+    names |= set(call("label/__name__/values", span))
+    labels = set(call("labels", span))
+    every = [("match[]", '{__name__=~".+"}'), *span]
+    for series in call("series", every):
+        names.add(series["__name__"])
+        labels |= series.keys()
+    queries = ['count by (__name__) ({__name__=~".+"})', "up", "test_many", "scrape_duration_seconds"]
+    for query in queries:
+        for one in call("query", [("query", query), ("time", end)], post=True)["result"]:
+            names.add(one["metric"].get("__name__", ""))
+    waves = call("query_range", [("query", "test_wave"), ("step", 1), *span], post=True)["result"]
+    if not waves or not waves[0]["values"]:
+        problems.append("Grafana would show no values of test_wave")
+    rate = 'sum by (le) (rate(test_seconds_bucket[1m]))'
+    call("query_range", [("query", rate), ("step", 15), *span], post=True)
+    names.discard("")
+    if not names <= set(ALLOWED) or not set(ALLOWED) & names:
+        problems.append(f"Grafana would show the user these metrics: {sorted(names)[:10]}")
+    if not labels <= ALLOWED_LABELS:
+        problems.append(f"Grafana would show the user labels of other metrics: {sorted(labels - ALLOWED_LABELS)[:10]}")
+    return problems
+
+
 def step(what, seconds):
     print(f"{what}, for {seconds} seconds", flush=True)
     time.sleep(seconds)
@@ -474,12 +603,15 @@ def main():
     parser.add_argument("prometheus", type=pathlib.Path, help="the program")
     parser.add_argument("--nova", type=pathlib.Path, default=ROOT / "target/debug/nova-server", help="Nova's server")
     arguments = parser.parse_args()
-    with tempfile.TemporaryDirectory() as folder:
-        folder = pathlib.Path(folder)
-        problems = check(arguments, folder)
-        if problems:
-            for log in ("prometheus.log", "nova.log"):
-                print(f"--- the end of {log}", *(folder / log).read_text().splitlines()[-40:], sep="\n")
+    problems = []
+    for run in (check, check_limited):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = pathlib.Path(folder)
+            found = run(arguments, folder)
+            if found:
+                for log in ("prometheus.log", "nova.log"):
+                    print(f"--- the end of {log}", *(folder / log).read_text().splitlines()[-40:], sep="\n")
+            problems += found
     if problems:
         sys.exit("\n".join(["--- problems", *problems]))
     print("everything arrived")

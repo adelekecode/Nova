@@ -474,3 +474,65 @@ proptest! {
         }
     }
 }
+
+/// For a user that may only use some metrics, the others are as if they weren't there, also for limits.
+#[test]
+fn lists_and_counts_of_some_metrics_leave_out_the_others() {
+    let (engine, _directory) = engine();
+    for series in ["mine_a{x=\"1\"}", "mine_a{x=\"2\"}", "mine_b{y=\"1\"}"] {
+        engine.write(key(series), &Point::new(1, 1.0)).unwrap();
+    }
+    // More of others, so that a limit would be reached by them first.
+    for value in 0..5 {
+        let series = format!("other{{x=\"{value}\",secret=\"s\"}}");
+        engine.write(key(&series), &Point::new(1, 1.0)).unwrap();
+    }
+    engine
+        .create_series(key("mine_c"), describe(&[("x", "9")]))
+        .unwrap();
+    let mine: &dyn Fn(&str) -> bool = &|metric: &str| metric.starts_with("mine_");
+    let (limits, cancellation) = (Limits::default(), Cancellation::new());
+    let list = |listed: &Listed| {
+        let names = engine.list_of(listed, None, 10, &limits, &cancellation, mine);
+        names.unwrap().names
+    };
+    assert_eq!(list(&Listed::Metrics), ["mine_a", "mine_b", "mine_c"]);
+    assert_eq!(list(&Listed::Labels(None)), ["x", "y"]);
+    let values = Listed::Values {
+        label: "x".to_owned(),
+        selector: None,
+    };
+    assert_eq!(list(&values), ["1", "2", "9"]);
+    let values = Listed::Values {
+        label: "x".to_owned(),
+        selector: Some(selector("other")),
+    };
+    assert!(list(&values).is_empty());
+
+    let largest = |kind: &NameKind| {
+        let counted = engine.largest_of(kind, 10, &limits, &cancellation, mine);
+        let counted = counted.unwrap().into_iter();
+        counted
+            .map(|Counted { name, series, .. }| (name, series))
+            .collect::<Vec<_>>()
+    };
+    let expected = [("mine_a".to_owned(), 2), ("mine_b".to_owned(), 1)];
+    assert_eq!(largest(&NameKind::Metric)[..2], expected);
+    assert!(
+        largest(&NameKind::Label)
+            .iter()
+            .all(|(name, _)| name != "secret")
+    );
+    assert_eq!(largest(&NameKind::ValueOf("x".to_owned())).len(), 3);
+
+    // Only the series of those metrics count for the limit of how many may be found.
+    let filter = crate::LabelFilter {
+        name: "x".to_owned(),
+        values: (0..10).map(|value| value.to_string()).collect(),
+        is_negated: false,
+    };
+    let found = engine.find_series_of(&[filter], 3, mine);
+    let mut found: Vec<_> = found.iter().map(ToString::to_string).collect();
+    found.sort();
+    assert_eq!(found, ["mine_a{x=\"1\"}", "mine_a{x=\"2\"}", "mine_c"]);
+}

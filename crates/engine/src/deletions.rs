@@ -807,7 +807,8 @@ impl Shared {
     pub fn start_empty_log(&self, log: &mut ActiveLog) -> Result<(), EngineError> {
         let path = logs::path(&self.directory, log.number);
         // The log can have writes that memory lacks, if it was replayed or if undoing a failed write failed.
-        let is_unused = self.read_memory().active().is_empty() && !Wal::has_frames(path)?;
+        let is_unused =
+            self.read_memory().active().is_empty() && !Wal::has_frames_besides_marks(path)?;
         if is_unused {
             return Ok(());
         }
