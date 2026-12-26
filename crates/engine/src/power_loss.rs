@@ -1984,15 +1984,33 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     let engine = test.open(&disk).unwrap();
     for number in 0..test.steps.len() {
         test.step(&engine, &disk, number);
+        let is_write = matches!(
+            test.steps[number],
+            Step::Write(_) | Step::SwitchThenWrite(_)
+        );
+        // Once Nova counts a write as durable, as the promise of max_unsynced, replicas, and the answer after a change
+        // to a durable mode rely on, the disk must have it: its log, and every log before it through its end.
+        if durability == Durability::Fast && is_write {
+            let started = Instant::now();
+            while engine.shared.unsynced_for() > Duration::ZERO {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "Nova never counted step {number} as durable"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let disk = disk.lock();
+            assert!(
+                disk.progress.durable > number,
+                "Nova counts step {number} as durable, but the disk doesn't have it: {}",
+                disk.not_durable()
+            );
+        }
         // Only synchronizations of the logs make a write durable. Without them, losing power could take everything, and
         // this would test nothing. They come within max_unsynced, which is short, so the long limit doesn't depend on
         // the speed of the machine.
         let started = Instant::now();
-        while matches!(
-            test.steps[number],
-            Step::Write(_) | Step::SwitchThenWrite(_)
-        ) && disk.lock().progress.durable <= number
-        {
+        while is_write && disk.lock().progress.durable <= number {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "the logs never became durable: {}",
