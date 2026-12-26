@@ -43,7 +43,7 @@ pub fn read_moments(
     path: impl AsRef<Path>,
     mut each: impl FnMut(u64, Moment) -> bool,
 ) -> Result<MomentsEnd, WalError> {
-    let mut file = File::open(path)?;
+    let mut file = crate::sync::open_regular(File::options().read(true), path)?;
     let format = FrameReader::new(&file).begin()?;
     if format == Format::Plain {
         return Err(WalError::Corrupt("a plain log has no positions"));

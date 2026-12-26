@@ -38,7 +38,7 @@ pub fn read_changes(
     until: u64,
     mut each: impl FnMut(u64, Change<'_>) -> bool,
 ) -> Result<u64, WalError> {
-    let mut file = File::open(path)?;
+    let mut file = crate::sync::open_regular(File::options().read(true), path)?;
     let format = FrameReader::new(&file).begin()?;
     if format == Format::Plain {
         return Err(WalError::Corrupt("a plain log has no positions"));

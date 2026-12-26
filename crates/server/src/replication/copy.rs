@@ -169,7 +169,7 @@ pub fn install(
             // Nothing is wrong with the copy. The next one waits until the disk has room for it and its check, and comes
             // as soon as it has. Its check may not count on links, which may be what failed, so that the same copy
             // doesn't come again and again.
-            write_durably(&directory.join(ROOM_FAILED_NAME), b"")?;
+            note_room_failed(directory);
             warn!(
                 error = %error,
                 "the disk is too full to check the copy from the primary, so it is deleted. This replica keeps its data, \
@@ -673,6 +673,20 @@ impl Hub {
     }
 }
 
+/// Notes that a copy failed its check because the disk was full, so that the next one needs the room to check it
+/// without links. The note only saves a copy that would fail again: on a disk that was just full, a note that can't be
+/// written is worth a warning, and the replica goes on without it.
+fn note_room_failed(directory: &Path) {
+    let path = directory.join(ROOM_FAILED_NAME);
+    if let Err(error) = write_durably(&path, b"") {
+        warn!(
+            error = format!("{error:#}"),
+            "can't note that the copy failed its check because the disk was full, so the next copy may come with too \
+             little room for its check, and fail the same way"
+        );
+    }
+}
+
 /// Returns whether a path of a copy is that of a segment.
 fn is_segment(path: &str) -> bool {
     // Nova names its segments itself, always in small letters.
@@ -967,6 +981,34 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    /// The note that a copy failed for room only saves work: a note that can't be written doesn't stop the server.
+    #[test]
+    fn a_note_of_a_full_disk_that_cant_be_written_is_only_a_warning() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(ROOM_FAILED_NAME);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), b"").unwrap();
+        note_room_failed(directory.path());
+        assert!(path.is_dir());
+        fs::remove_dir_all(&path).unwrap();
+        note_room_failed(directory.path());
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn only_segments_of_a_copy_count_as_segments() {
+        assert!(is_segment("segments/00000000000000000001.seg"));
+        for path in [
+            "segments/MANIFEST",
+            "RULES",
+            "segments/x/1.seg",
+            "1.seg",
+            "segments/1.index",
+        ] {
+            assert!(!is_segment(path), "{path}");
+        }
+    }
 
     #[test]
     fn the_files_of_a_copy_are_added_up_without_wrapping_around() {
