@@ -97,6 +97,8 @@ pub struct Memory {
     deletions: Arc<Deletions>,
     /// How far each rollup is with the segments on disk. Kept here for the same reason.
     rollups: Arc<Vec<RollupPlace>>,
+    /// How many rounds of each rollup recorded how far it is, so that a read can tell whether one did meanwhile.
+    recorded_rounds: Arc<BTreeMap<u64, u64>>,
     /// Points of whole segments that can't be read, or that this database never got.
     lost: Lost,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
@@ -417,6 +419,7 @@ impl Memory {
             description_bytes: 0,
             deletions: Arc::default(),
             rollups: Arc::default(),
+            recorded_rounds: Arc::default(),
             lost: Lost::default(),
             storing: Mutex::default(),
             warned: None,
@@ -513,6 +516,20 @@ impl Memory {
 
     pub fn set_rollups(&mut self, places: Vec<RollupPlace>) {
         self.rollups = Arc::new(places);
+    }
+
+    /// Records how far the rollups are after a round of one of them, which may have written the first values of some
+    /// series.
+    pub fn note_recorded_round(&mut self, rollup: u64, places: Vec<RollupPlace>) {
+        self.set_rollups(places);
+        *Arc::make_mut(&mut self.recorded_rounds)
+            .entry(rollup)
+            .or_default() += 1;
+    }
+
+    /// Returns how many rounds of each rollup recorded how far it is.
+    pub const fn recorded_rounds(&self) -> &Arc<BTreeMap<u64, u64>> {
+        &self.recorded_rounds
     }
 
     /// Returns whether a segment that a rollup isn't done with has a point before some time, of its only source, or of

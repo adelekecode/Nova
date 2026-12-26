@@ -3,7 +3,10 @@
 //! The periods that the rollup has are read from its values. The later ones are calculated from the points, and so are
 //! those that got points since, so that nothing is missing or late. All of it is read from one view.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, PoisonError},
+};
 
 use nova_index::Patterns;
 use nova_query::{
@@ -20,6 +23,10 @@ use crate::{
 };
 
 /// The functions that a query can read, with those that a rollup keeps.
+/// How many times a read by the name of a rollup starts again because rounds of it were recorded, before it keeps them
+/// from that.
+const ATTEMPTS_BETWEEN_ROUNDS: usize = 3;
+
 const KEPT: [(Function, RollupFunctions); 4] = [
     (Function::Min, RollupFunctions::MIN),
     (Function::Max, RollupFunctions::MAX),
@@ -39,24 +46,39 @@ impl Engine {
     ) -> Result<QueryResult, QueryError> {
         // An attempt counts towards the limits from its start, so that a query isn't refused for another one. There is
         // hardly ever a second one, since values have to become visible during the first.
-        loop {
+        for attempt in 0.. {
+            // A read of many series takes long enough for rounds to be recorded during each attempt. After a few, it
+            // keeps them from being recorded while it finds its series, which is short next to a round.
+            let waits = attempt >= ATTEMPTS_BETWEEN_ROUNDS;
             if let Some(result) =
-                self.try_query_rollup(rule, selector, query, limits, cancellation)?
+                self.try_query_rollup(rule, selector, query, (limits, cancellation), waits)?
             {
                 return Ok(result);
             }
         }
+        unreachable!("there is no last attempt")
     }
 
-    /// Returns `None` if points were removed in the meantime that this would have needed.
+    /// Returns `None` if points were removed in the meantime that this would have needed, or if a round of the rollup
+    /// recorded values that this may not have found. If `waits`, no round of it is recorded while it finds them.
     fn try_query_rollup(
         &self,
         rule: &RollupRule,
         selector: &Selector,
         query: &Query,
-        limits: &Limits,
-        cancellation: &Cancellation,
+        (limits, cancellation): (&Limits, &Cancellation),
+        waits: bool,
     ) -> Result<Option<QueryResult>, QueryError> {
+        // The series with the values are found first, and what the rollup lacks only later. A round can write the first
+        // values of a series in between and record that it is done with its points. Then this has neither.
+        let recording = waits.then(|| {
+            self.shared
+                .round_records
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
+        let rounds = Arc::clone(self.shared.read_memory().recorded_rounds());
+        let rounds = rounds.get(&rule.number).copied().unwrap_or(0);
         let width = rule.rollup.width_ms;
         let kept = KEPT
             .iter()
@@ -124,7 +146,8 @@ impl Engine {
         }
         let is_points = |key: &SeriesKey| key.metric == read.points;
         let mut view = self.capture_for_rollup(rule, wanted, is_points, &mut execution)?;
-        if lacks_points(&view, rule, last_visible) {
+        drop(recording);
+        if lacks_points(&view, rule, last_visible) || view.recorded_rounds(rule.number) != rounds {
             return Ok(None);
         }
         // The rollup keeps its values for another time than the points, so this doesn't look at what has expired.

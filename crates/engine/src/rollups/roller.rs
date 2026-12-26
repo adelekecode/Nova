@@ -601,7 +601,13 @@ impl Shared {
             let files = &mut *files;
             self.with_reserve(|| Ok(files.store.finish_rollup_round(number, &segments)?))?;
             let places = Self::rollup_places(files, self.read_memory().disk_segments());
-            self.write_memory().set_rollups(places);
+            // Not while a read that waits for no round finds the series with values.
+            let recording = self
+                .round_records
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.write_memory().note_recorded_round(number, places);
+            drop(recording);
             self.reach(Stage::RollupRecorded)?;
         }
         Ok(!is_held)

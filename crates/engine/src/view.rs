@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, HashSet, btree_map},
+    collections::{BTreeMap, HashMap, HashSet, btree_map},
     path::PathBuf,
     sync::{Arc, RwLockReadGuard},
 };
@@ -47,6 +47,8 @@ pub struct View {
     memory: Vec<Arc<Segment>>,
     /// How far each rollup is with the segments on disk.
     rollups: Arc<Vec<RollupPlace>>,
+    /// How many rounds of each rollup had recorded how far it is, see [`Memory::recorded_rounds`].
+    recorded_rounds: Arc<BTreeMap<u64, u64>>,
     /// What was deleted by then.
     deletions: Arc<Deletions>,
 }
@@ -219,6 +221,7 @@ impl View {
             lost_series: Vec::new(),
             memory: segments,
             rollups: Arc::clone(memory.rollups()),
+            recorded_rounds: Arc::clone(memory.recorded_rounds()),
             deletions,
         })
     }
@@ -292,6 +295,11 @@ impl View {
     /// Returns how far a rollup is.
     pub fn place(&self, rollup: u64) -> RollupPlace {
         RollupPlace::find(&self.rollups, rollup)
+    }
+
+    /// Returns how many rounds of a rollup had recorded how far it is when this was captured.
+    pub fn recorded_rounds(&self, rollup: u64) -> u64 {
+        self.recorded_rounds.get(&rollup).copied().unwrap_or(0)
     }
 
     /// Returns the segments on disk after the first ones, and those in memory.
