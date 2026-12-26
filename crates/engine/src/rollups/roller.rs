@@ -266,7 +266,7 @@ impl Roller {
         shared.use_told_rounds()?;
         if shared.is_following() {
             // The values come from the primary, as writes, and only once it has calculated them.
-            shared.show_followed_values();
+            shared.show_complete_values();
             return Ok(false);
         }
         self.recalculate()?;
@@ -478,7 +478,6 @@ impl Work {
             return Ok(());
         };
         self.complete = self.complete.max(complete);
-        rule.times.set_followed(false);
         if let Some(newest) = shared.newest() {
             rule.show_complete(self.complete, newest);
         }
@@ -506,18 +505,23 @@ impl Shared {
     /// Until then, values whose points have expired would be missing, since they can't be calculated.
     fn show_stored_values(&self) {
         self.show_frozen_values(self.lock_files().store.rollups());
-        if self.is_following() {
-            self.show_followed_values();
-            return;
-        }
+        self.show_complete_values();
+    }
+
+    /// Shows the values of the periods that ended before each rollup was complete, as the manifest has it. On a replica,
+    /// that is what its primary said last. Later periods can have values too, but maybe only of a part of their points,
+    /// since a round also stores the period that hasn't ended.
+    fn show_complete_values(&self) {
         let Some(newest) = self.newest() else {
             return;
         };
-        for rule in self.rules.get().rollups().active() {
-            let complete = self.complete_time(rule.number);
+        let rules = self.rules.get();
+        for progress in self.lock_files().store.rollups() {
             // A new rollup has caught up with nothing yet.
-            if complete > i64::MIN {
-                rule.show_complete(complete, newest);
+            if progress.complete > i64::MIN
+                && let Some(rule) = rules.rollups().get(progress.number)
+            {
+                rule.show_complete(progress.complete, newest);
             }
         }
     }

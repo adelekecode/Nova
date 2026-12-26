@@ -523,6 +523,9 @@ Nova has not had a release yet.
   the source decide which period has ended, as in Redis. A replica does the same: after each round, its primary tells
   it which points the values have. So a replica that becomes the primary doesn't calculate them all again, and it keeps
   expired points until the rollup has them, unless its disk is almost full.
+- **A replica no longer answers with the value of a part of a period.** Such a value is stored when a rollup is
+  calculated before its last period has ended. A replica took it for complete once newer points arrived, until its
+  primary sent the next one. Now it calculates such periods from its points, as its primary does.
 - **A rollup no longer lacks a period after a break.** If nothing was written for longer than points are kept, the last
   period from before could be missing from queries by the name of a rollup and from the destination of
   `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the

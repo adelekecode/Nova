@@ -96,15 +96,16 @@ fn open_replica(setup: &Setup, directory: &Path) -> Engine {
     replica
 }
 
-/// Returns with how many segments each rollup is done, and whether reads know which points its values have.
+/// Returns with how many segments each rollup is done, and whether a record of the primary said so.
 fn places(engine: &Engine) -> Vec<(u64, bool)> {
     let rules = engine.shared.rules.get();
     let files = engine.shared.lock_files();
+    let told = engine.shared.following.rounds.in_use();
     let place = |rule: &Arc<RollupRule>| {
         let mut progress = files.store.rollups().iter();
         let progress = progress.find(|progress| progress.number == rule.number);
         let done = progress.map_or(0, |progress| progress.done_segments);
-        (done, !rule.times.is_followed())
+        (done, told.contains(&rule.number))
     };
     rules.rollups().active().map(place).collect()
 }
@@ -456,6 +457,88 @@ fn a_replica_keeps_expired_points_until_the_rollup_has_them() {
     assert_eq!(count(&replica, "cpu"), 0);
     let sums = replica.range(&key("cpu:1m:sum"), START + 3 * HOUR, START + 3 * HOUR);
     assert_eq!(sums.unwrap()[0].value.to_bits(), 3.0_f64.to_bits());
+}
+
+/// A round also stores values of the last period, which hasn't ended, and the next one corrects them. Until its primary
+/// says how far that one is, a server that follows it must not take them for complete, however it became a replica.
+#[test]
+fn a_value_of_a_part_of_a_period_is_never_shown_on_a_replica() {
+    for way in ["copy", "copy that starts again", "switch"] {
+        let directories = (tempdir().unwrap(), tempdir().unwrap());
+        let setup = forever();
+        let first = setup.open_replicated(directories.0.path());
+        first.set_rollup(rollup("cpu", HOUR)).unwrap();
+        write_days(&first, 0..2);
+        // The round comes while this hour goes on.
+        let hour = START + 5 * HOUR;
+        assert_eq!(hour % HOUR, 0);
+        setup.clock.advance(hour + MINUTE - setup.clock.now().wall);
+        write_values(&first, "cpu", [(hour, 1.0), (hour + 1, 2.0)]);
+        settle(&setup, &first);
+        let part = [(hour, 3.0)];
+        assert_eq!(sums_in_log(&first, hour), part, "{way}");
+
+        let second = join(&setup, &first, directories.1.path());
+        let (primary, mut replica) = if way == "switch" {
+            second.set_following(false);
+            first.set_following(true);
+            (second, first)
+        } else {
+            (first, second)
+        };
+        if way == "copy that starts again" {
+            drop(replica);
+            replica = setup.open_following(directories.1.path());
+        }
+        // The rest of the hour, and then the next one. No round has these.
+        let next = hour + HOUR;
+        for points in [
+            [(hour + 2, 4.0), (hour + 3, 8.0)],
+            [(next, 1.0), (next + 1, 1.0)],
+        ] {
+            write_values(&primary, "cpu", points);
+            let after = replica.replication_position().unwrap();
+            let changes = changes_after(&primary, after);
+            assert!(records(&changes).is_empty(), "{way}");
+            replica.apply_changes(&changes).unwrap();
+            roll(&replica);
+            for (engine, name) in [(&primary, "primary"), (&replica, "replica")] {
+                check_name(engine, "cpu:1h", HOUR, &format!("{name}, {way}"));
+                // The values themselves are hidden until they are complete.
+                let shown = engine.range(&key("cpu:1h:sum"), hour, i64::MAX).unwrap();
+                assert!(shown.is_empty(), "{name}, {way}: {shown:?}");
+            }
+        }
+
+        setup.clock.advance(HOUR);
+        settle(&setup, &primary);
+        let changes = changes_after(&primary, replica.replication_position().unwrap());
+        replica.apply_changes(&changes).unwrap();
+        settle(&setup, &replica);
+        for engine in [&primary, &replica] {
+            check_name(engine, "cpu:1h", HOUR, way);
+            let shown = engine.range(&key("cpu:1h:sum"), hour, i64::MAX).unwrap();
+            let shown: Vec<_> = shown
+                .iter()
+                .map(|point| (point.timestamp, point.value))
+                .collect();
+            assert_eq!(shown, [(hour, 15.0)], "{way}");
+        }
+    }
+}
+
+/// Returns the sums of `cpu:1h` from a time on that the log has, also those that reads don't show yet.
+fn sums_in_log(engine: &Engine, from: i64) -> Vec<(i64, f64)> {
+    let sum = key("cpu:1h:sum");
+    let changes = changes_after(engine, 0);
+    let frames = changes
+        .iter()
+        .map(|payload| WalFrame::from_payload(payload).unwrap());
+    let records = frames.filter(|frame| frame.command().is_none());
+    let records = records.flat_map(|frame| frame.records().unwrap());
+    let sums = records.filter(|record| record.series == sum && record.point.timestamp >= from);
+    sums.map(|record| (record.point.timestamp, record.point.value))
+        .collect()
 }
 
 /// Before the first record, nobody would ever say that they can go.

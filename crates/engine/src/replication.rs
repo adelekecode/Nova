@@ -280,18 +280,6 @@ impl Shared {
         self.following.is_on.load(Relaxed)
     }
 
-    /// Shows the values of rollups that a follower has, as its primary does: up to the period of the newest point,
-    /// since nobody knows whether that one has ended.
-    pub fn show_followed_values(&self) {
-        let Some(newest) = self.newest() else {
-            return;
-        };
-        for rule in self.rules.get().rollups().active() {
-            self.following.rounds.follow(rule);
-            rule.times.show_until(rule.period(newest).saturating_sub(1));
-        }
-    }
-
     /// Notes that the log has a command that changes which points are kept.
     pub fn note_limit_change(&self, log: &ActiveLog) {
         let after = log.position.map_or(0, |position| position + log.changes);
@@ -637,9 +625,6 @@ impl Engine {
         }
         drop(log);
         let position = shared.trusted_position(false)?.unwrap_or(0);
-        if shared.is_following() {
-            shared.show_followed_values();
-        }
         Ok(position)
     }
 

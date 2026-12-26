@@ -239,9 +239,14 @@ A replica that becomes the primary goes on from there, and calculates only what 
   that gets no writes writes none. A command or a new log before that drops it, because it is about the time before.
 - **Only servers with replication** write them, and note positions in `RULES`. If a rollup is older than that, neither
   the primary nor its replica knows its position, and the name is enough: a record always comes before a later change.
-- **Until the first record**, after the start of a replica or from an older primary, a replica reads the stored values
-  of all periods before that of its newest point. Those that haven't arrived yet are missing then. A start finds the
-  records in the logs that it replays, so that it rarely comes to that.
+- **Until the first record**, after a start, with a new copy, or when a primary has become a replica, a replica goes by
+  its manifest. That says with which segments the rollup was done when the last record came, the copy was made, or the
+  server was the primary itself. What came later is calculated from the points. A replica must not take a stored value
+  for complete because newer points have arrived: a round also stores the period that hasn't ended, which then has only
+  a part of its points. A start also finds the records in the logs that it replays.
+- **An older primary writes no records.** Queries of the rollup are still right on its replicas, but calculate more and
+  more from the points, and the values of single functions, such as `cpu:1m:max`, stay hidden from the last period that
+  is known to be complete on.
 - **After a deletion**, the last field says that the primary has calculated the values again that it removed, and that
   they came before the record.
 

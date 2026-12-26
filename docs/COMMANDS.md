@@ -280,9 +280,7 @@ return, except for these:
   comes late, or that is older than the newest ones of other series, counts at once too. The values of each function,
   such as `cpu:1m:max`, get it with the next round, within a period and a few minutes. If points of its period are
   gone already, the value stays as it is. The same holds for the destination of `TS.CREATERULE`. A replica
-  answers the same way. Only after it starts, or if its primary has an older version, it can take until the primary's
-  next round: until then, it has late points, and the periods before that of its newest point, only once the primary
-  has calculated and sent them.
+  answers the same way.
 - The values stay after their points have expired.
 - If a stored sum or count can't be read, an average leaves out the periods of both, and says what it lacks.
 

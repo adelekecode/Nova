@@ -49,7 +49,7 @@ struct Told {
     /// The number of the log in which the last record was that said that no deletion waits. A deletion begins a log, so
     /// those of this log and of earlier ones came before the record.
     settled: Option<u64>,
-    /// Whether the manifest and the reads know which points the values have.
+    /// Whether the manifest knows what the record said.
     is_in_use: bool,
     /// When the last record came, on the clock that never jumps.
     at: Duration,
@@ -95,13 +95,6 @@ impl Rounds {
         let told = self.lock();
         let in_use = told.iter().filter(|(_, told)| told.is_in_use);
         in_use.map(|(&number, _)| number).collect()
-    }
-
-    /// Lets reads take the stored values of a rollup as they are, unless a record said which points they have.
-    pub fn follow(&self, rule: &RollupRule) {
-        let told = self.lock();
-        let is_known = told.get(&rule.number).is_some_and(|told| told.is_in_use);
-        rule.times.set_followed(!is_known);
     }
 }
 
@@ -493,7 +486,6 @@ impl Shared {
         let mut rounds = self.following.rounds.lock();
         if let Some(told) = rounds.get_mut(&number) {
             told.is_in_use = true;
-            rule.times.set_followed(false);
         }
         Ok(())
     }
