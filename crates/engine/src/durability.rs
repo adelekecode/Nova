@@ -406,6 +406,11 @@ impl Shared {
     /// disk calls it, and writes can wait for that thread while they hold the log. Returns the number of the log that
     /// is durable now. The mark follows from a thread that holds the log. The wait counts as `waiter`'s, if that is
     /// given.
+    ///
+    /// A switch wakes the thread that moves points to disk, which usually calls this before the thread that
+    /// synchronizes gets to it. So the call there and the one in [`Shared::sync_contents`] both keep writes in the new
+    /// log from counting as durable before the log before is, and the power-loss tests only fail once both are gone.
+    /// Neither is redundant.
     pub fn sync_previous(&self, waiter: Option<Waiter>) -> Result<Option<u64>, WalError> {
         let Some((number, syncer)) = self.previous_to_sync()? else {
             return Ok(None);
