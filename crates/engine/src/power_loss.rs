@@ -9,15 +9,16 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs::{self, File},
-    io::{self, Write as _},
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Read as _, Seek as _, Write as _},
     mem,
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicUsize, Ordering::Relaxed, Ordering::SeqCst},
     },
     thread,
     time::{Duration, Instant},
@@ -159,6 +160,7 @@ impl State {
         } else {
             self.fates()
         };
+        let ending = self.logs_that_only_end();
         let combinations = kept
             .iter()
             .flat_map(|kept| fates.iter().map(move |fates| (kept, fates)));
@@ -174,9 +176,62 @@ impl State {
                     let fate = Unsynced::ALL[turn % Unsynced::ALL.len()];
                     fates.entry(file).or_insert(fate);
                 }
+                for &file in &ending {
+                    fates.insert(file, Unsynced::Lost);
+                }
                 self.tree(&kept, &fates)
             })
             .collect()
+    }
+
+    /// Returns the logs that lack only the mark that ends them while no newer log has a write, which can have one fate
+    /// for all.
+    ///
+    /// A switch ends a log with a mark before the next one begins, and the log before is synchronized after that. If
+    /// power is lost before, the mark can be there, torn or gone. Whole, the log is complete and the newer one is kept.
+    /// Torn or gone, the log is shorter than the newer one says, so a start cuts it where the mark began and removes
+    /// the newer one. That one holds only marks, so nothing is lost either way, and the points are the same: the mark
+    /// is no write. This keeps the images of a switch from multiplying with every step of the checkpoint while the
+    /// mark waits for the sync. Once the newer log has a write, the fates differ, since a start removes it after a torn
+    /// end, and each of them is tested.
+    ///
+    /// With `NOVA_TEST_EVERY_END_MARK_FATE` set, there are none, so that runs with and without it count the images
+    /// that this saves.
+    fn logs_that_only_end(&self) -> BTreeSet<usize> {
+        if env::var_os("NOVA_TEST_EVERY_END_MARK_FATE").is_some() {
+            return BTreeSet::new();
+        }
+        let mut logs: Vec<_> = self
+            .now
+            .iter()
+            .filter_map(|(path, node)| {
+                let Node::File(file) = *node else { return None };
+                let name = path.file_name()?.to_str()?;
+                let is_log = (name == FIRST_LOG || name.starts_with("nova-"))
+                    && path.extension().is_some_and(|extension| extension == "wal");
+                is_log.then_some((path, file))
+            })
+            .collect();
+        // Names sort by age, but for that of the first log, which has no number.
+        logs.sort_by_key(|(path, _)| !path.ends_with(FIRST_LOG));
+        let mut ending = BTreeSet::new();
+        for (index, &(_, file)) in logs.iter().enumerate() {
+            let contents = &self.files[file];
+            let added = contents.now.strip_prefix(&contents.durable[..]);
+            if !added.is_some_and(is_lone_end_mark) {
+                continue;
+            }
+            let copies = tempdir().unwrap();
+            let has_writes = |&(_, file): &(&PathBuf, usize)| {
+                let path = copies.path().join(format!("{file}.wal"));
+                fs::write(&path, &self.files[file].now).unwrap();
+                nova_storage::Wal::has_frames_besides_marks(&path).unwrap()
+            };
+            if !logs[index + 1..].iter().any(has_writes) {
+                ending.insert(file);
+            }
+        }
+        ending
     }
 
     /// Returns the files whose contents aren't all durable: either those that matter or those that don't, see
@@ -275,24 +330,113 @@ impl State {
         tree
     }
 
-    /// Returns which file has which number, and all of them opened. See [`Inner::open`].
+    /// Makes the directory hold exactly this state. Returns which file has which number, and all of them opened. See
+    /// [`Inner::open`]. In a directory of an image before, files that are the same stay, since creating and deleting
+    /// files is most of what a test of an image costs.
     fn write(&self, directory: &Path) -> (HashMap<u64, usize>, Vec<File>) {
+        let mut found = BTreeMap::new();
+        all_in(directory, Path::new(""), &mut found);
+        // Those inside first, so a directory is empty once it goes.
+        for (path, is_directory) in found.iter().rev() {
+            let is_kept = match self.now.get(path) {
+                Some(Node::Directory) => *is_directory,
+                Some(Node::File(_)) => !is_directory,
+                None => false,
+            };
+            if !is_kept {
+                let path = directory.join(path);
+                if *is_directory {
+                    fs::remove_dir_all(path).unwrap();
+                } else {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+        }
         let (mut numbers, mut open) = (HashMap::new(), Vec::new());
         for (path, node) in &self.now {
+            let is_there = found.contains_key(path);
             let path = directory.join(path);
             match node {
+                Node::Directory if is_there => {}
                 Node::Directory => fs::create_dir(path).unwrap(),
                 Node::File(file) => {
-                    // Opened once, since creating files is most of what a test of an image does.
-                    let mut opened = File::create_new(path).unwrap();
-                    opened.write_all(&self.files[*file].now).unwrap();
+                    let contents = &self.files[*file].now;
+                    let opened = is_there.then(|| same_file(&path, contents)).flatten();
+                    let opened = opened.unwrap_or_else(|| {
+                        if is_there {
+                            fs::remove_file(&path).unwrap();
+                        }
+                        // Opened once, since creating files is most of what a test of an image does.
+                        let mut created = File::create_new(&path).unwrap();
+                        created.write_all(contents).unwrap();
+                        created
+                    });
                     numbers.insert(opened.metadata().unwrap().ino(), *file);
                     open.push(opened);
                 }
             }
         }
+        // Now and then, nothing of the image before is left.
+        if WRITTEN.fetch_add(1, Relaxed).is_multiple_of(32) {
+            let mut found = BTreeMap::new();
+            all_in(directory, Path::new(""), &mut found);
+            let wanted = self
+                .now
+                .iter()
+                .map(|(path, node)| (path.clone(), *node == Node::Directory));
+            assert!(
+                found.into_iter().eq(wanted),
+                "the directory isn't the image"
+            );
+            for (path, node) in &self.now {
+                if let Node::File(file) = node {
+                    let contents = fs::read(directory.join(path)).unwrap();
+                    assert!(
+                        contents == self.files[*file].now,
+                        "{} differs",
+                        path.display()
+                    );
+                }
+            }
+        }
         (numbers, open)
     }
+}
+
+/// How often a state was written, to check now and then that nothing of the one before is left.
+static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Adds what is in the directory, and whether each is a directory, also the reserve.
+fn all_in(root: &Path, directory: &Path, found: &mut BTreeMap<PathBuf, bool>) {
+    for entry in fs::read_dir(root.join(directory)).unwrap() {
+        let entry = entry.unwrap();
+        let path = directory.join(entry.file_name());
+        let is_directory = entry.file_type().unwrap().is_dir();
+        found.insert(path.clone(), is_directory);
+        if is_directory {
+            all_in(root, &path, found);
+        }
+    }
+}
+
+/// Returns the file opened, after writing the contents unless it has them already, if nothing else is the same file.
+fn same_file(path: &Path, contents: &[u8]) -> Option<File> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return None;
+    }
+    let is_same = metadata.len() == contents.len() as u64 && {
+        let mut now = Vec::with_capacity(contents.len());
+        file.read_to_end(&mut now).ok()?;
+        now == contents
+    };
+    if !is_same {
+        file.set_len(0).ok()?;
+        file.rewind().ok()?;
+        file.write_all(contents).ok()?;
+    }
+    Some(file)
 }
 
 impl Contents {
@@ -417,6 +561,81 @@ fn the_writes_of_a_log_end_before_the_marks_that_end_it() {
     assert_eq!(writes_end(&path, &ended), written.len());
 }
 
+/// A disk that a panic left locked doesn't answer for what isn't on it, so the tests of other disks go on.
+#[test]
+fn a_disk_that_a_panic_left_locked_doesnt_stop_others() {
+    let (disk, _watch) = Disk::new(State::default(), Progress::default(), true, Space::Plenty);
+    let panicked = Arc::clone(&disk);
+    let _ = thread::spawn(move || {
+        let _inner = panicked.lock();
+        panic!("a test that failed");
+    })
+    .join();
+    assert!(disk.inner.is_poisoned());
+    let other = tempdir().unwrap();
+    assert!(disk.sync(Synced::Directory(other.path())).is_none());
+    let file = File::create(other.path().join("file")).unwrap();
+    assert!(disk.sync(Synced::File(&file)).is_none());
+}
+
+/// A log that lacks only the mark that ends it has one fate while the next one holds only marks, and all of them once
+/// that one has a write.
+#[test]
+fn a_log_that_lacks_only_its_end_has_one_fate_until_the_next_has_writes() {
+    let directory = tempdir().unwrap();
+    let paths = [
+        "nova-00000000000000000001.wal",
+        "nova-00000000000000000002.wal",
+    ]
+    .map(PathBuf::from);
+    let series: SeriesKey = "cpu".parse().unwrap();
+    let mut wal = nova_storage::Wal::create(directory.path().join(&paths[0])).unwrap();
+    wal.append(&series, &Point::new(1, 1.0)).unwrap();
+    wal.syncer().sync().unwrap();
+    let durable = fs::read(directory.path().join(&paths[0])).unwrap();
+    wal.end().unwrap();
+    let ended = fs::read(directory.path().join(&paths[0])).unwrap();
+    assert!(is_lone_end_mark(&ended[durable.len()..]));
+    assert!(!is_lone_previous_mark(&ended[durable.len()..]));
+    let follows = nova_storage::Previous {
+        number: 1,
+        salt: wal.salt().unwrap(),
+        len: ended.len() as u64,
+    };
+    let next_path = directory.path().join(&paths[1]);
+    let mut next = nova_storage::Wal::create_at(&next_path, None, Some(follows)).unwrap();
+    let marks = fs::read(&next_path).unwrap();
+    next.append(&series, &Point::new(2, 1.0)).unwrap();
+    let written = fs::read(&next_path).unwrap();
+    let nodes: BTreeMap<_, _> = paths
+        .iter()
+        .cloned()
+        .zip([Node::File(0), Node::File(1)])
+        .collect();
+    let state = |next: &[u8]| State {
+        files: vec![
+            Contents {
+                now: ended.clone(),
+                durable: durable.clone(),
+                dropped: None,
+            },
+            Contents {
+                now: next.to_vec(),
+                durable: next.to_vec(),
+                dropped: None,
+            },
+        ],
+        now: nodes.clone(),
+        durable: nodes.clone(),
+        mixes: 0,
+    };
+    assert_eq!(state(&marks).logs_that_only_end(), BTreeSet::from([0]));
+    assert_eq!(state(&written).logs_that_only_end(), BTreeSet::new());
+    // The first one has a single image then, and otherwise one for each fate of its end.
+    assert_eq!(state(&marks).after_losing_power().len(), 1);
+    assert!(state(&written).after_losing_power().len() > 1);
+}
+
 /// A write in a new log is durable only once that log and the one before it are, in whichever order they are
 /// synchronized: a start removes the new log if the end of the one before is torn, and a synchronization of the log
 /// before doesn't cover the newer one.
@@ -523,6 +742,12 @@ fn is_lone_previous_mark(bytes: &[u8]) -> bool {
     bytes.len() == 12 + 39 && bytes[12..15] == [0xFA, 0xFF, 3]
 }
 
+/// Returns whether bytes are one mark that ends a log, and nothing else: a frame header of 12 bytes, then the mark of 19
+/// bytes, which begins with its marker and kind 2. See `nova_wal::Mark`.
+fn is_lone_end_mark(bytes: &[u8]) -> bool {
+    bytes.len() == 12 + 19 && bytes[12..15] == [0xFA, 0xFF, 2]
+}
+
 /// The `SplitMix64` generator, so that each mix is the same every time.
 struct Random(u64);
 
@@ -556,7 +781,8 @@ struct Image {
 
 /// Takes the place of a disk for one directory.
 struct Disk {
-    directory: TempDir,
+    /// Always there, until it is taken for the next image.
+    directory: Option<TempDir>,
     /// The path of the directory without symbolic links.
     root: PathBuf,
     inner: Mutex<Inner>,
@@ -608,11 +834,22 @@ struct Images {
 
 impl Disk {
     fn new(state: State, progress: Progress, collect: bool, space: Space) -> (Arc<Self>, Watch) {
-        let directory = tempdir().unwrap();
+        Self::new_in(None, state, progress, collect, space)
+    }
+
+    /// Does the same as [`Disk::new`], in the directory of a disk before if there is one.
+    fn new_in(
+        directory: Option<TempDir>,
+        state: State,
+        progress: Progress,
+        collect: bool,
+        space: Space,
+    ) -> (Arc<Self>, Watch) {
+        let directory = directory.unwrap_or_else(|| tempdir().unwrap());
         let (numbers, open) = state.write(directory.path());
         let disk = Arc::new(Self {
             root: directory.path().canonicalize().unwrap(),
-            directory,
+            directory: Some(directory),
             inner: Mutex::new(Inner {
                 state,
                 numbers,
@@ -630,8 +867,12 @@ impl Disk {
         (disk, watch)
     }
 
+    fn path(&self) -> &Path {
+        self.directory.as_ref().unwrap().path()
+    }
+
     fn database(&self) -> PathBuf {
-        self.directory.path().join(DATABASE)
+        self.path().join(DATABASE)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -640,16 +881,20 @@ impl Disk {
 
     /// Returns how it went if this was about something on this disk.
     fn sync(&self, synced: Synced<'_>) -> Option<io::Result<()>> {
-        let root = self.directory.path();
+        let root = self.path();
         let is_mine = match synced {
             Synced::Directory(path) => path.starts_with(root),
             // Other tests run at the same time, and some need a synchronization to fail.
             Synced::File(file) => self.has(file),
         };
+        // Every synchronization of every test asks every disk. One that a panic left locked must not take others along.
+        if !is_mine {
+            return None;
+        }
         let mut inner = self.lock();
         // Without images, nobody asks what is durable.
-        if !is_mine || inner.images.is_none() {
-            return is_mine.then_some(Ok(()));
+        if inner.images.is_none() {
+            return Some(Ok(()));
         }
         inner.update(root);
         let event = match synced {
@@ -708,7 +953,7 @@ impl Disk {
     /// torn, and it holds nothing of this step.
     fn confirm(&self, number: usize) {
         let mut inner = self.lock();
-        inner.update(self.directory.path());
+        inner.update(self.path());
         inner.progress.confirmed = number + 1;
         let state = &inner.state;
         let mut logs: Vec<_> = state
@@ -766,7 +1011,7 @@ impl Disk {
 
     fn collect(&self, event: &str) {
         let mut inner = self.lock();
-        inner.update(self.directory.path());
+        inner.update(self.path());
         inner.collect(event);
     }
 }
@@ -1248,11 +1493,7 @@ impl Test {
             let removed = engine.shared.hook.removed_newer_logs.load(SeqCst);
             self.removed_newer_logs.fetch_add(removed, SeqCst);
         }
-        opened.map_err(|error| {
-            error
-                .to_string()
-                .replace(disk.directory.path().to_str().unwrap(), "")
-        })
+        opened.map_err(|error| error.to_string().replace(disk.path().to_str().unwrap(), ""))
     }
 
     /// Does one step, which only counts as stored once it is confirmed.
@@ -1282,8 +1523,15 @@ impl Test {
 
     /// Opens a database in some state, and checks that everything confirmed is there. Then goes on
     /// with the next step. Returns what went wrong, and further images of what can go wrong until then.
-    fn recover(&self, image: &Image, collect: bool) -> (Option<String>, Images) {
-        let (disk, watch) = Disk::new(image.state.clone(), image.progress, collect, Space::Plenty);
+    /// Uses the directory of an image before if there is one, and returns that of this one if it can be used again.
+    fn recover(
+        &self,
+        image: &Image,
+        collect: bool,
+        directory: Option<TempDir>,
+    ) -> (Option<String>, Images, Option<TempDir>) {
+        let state = image.state.clone();
+        let (disk, watch) = Disk::new_in(directory, state, image.progress, collect, Space::Plenty);
         let result = check_marks(&disk.database()).and_then(|()| self.open(&disk));
         let result = result.and_then(|engine| {
             let seen = look(&engine);
@@ -1329,7 +1577,9 @@ impl Test {
         let problem = result.err();
         let problem = problem.map(|problem| format!("{}: {problem}", image.context));
         let images = disk.lock().images.take();
-        (problem, images.unwrap_or_default())
+        // Unless something still holds it, such as an engine that wouldn't close.
+        let directory = Arc::into_inner(disk).and_then(|mut disk| disk.directory.take());
+        (problem, images.unwrap_or_default(), directory)
     }
 
     /// Returns whether some changes after the last synchronization of the log are there, and others not. With
@@ -1372,8 +1622,10 @@ impl Test {
             // Most of the time, each waits for the background thread of its database.
             for _ in 0..8 {
                 scope.spawn(|| {
+                    let mut directory = None;
                     while let Some(image) = images.get(next.fetch_add(1, SeqCst)) {
-                        let (problem, found) = self.recover(image, collect);
+                        let (problem, found, left) = self.recover(image, collect, directory);
+                        directory = left;
                         let mut results = results.lock().unwrap();
                         let (problems, images, seen) = &mut *results;
                         if let Some(problem) = problem {
@@ -1480,7 +1732,7 @@ fn of_each_kind(images: Vec<Image>) -> Vec<Image> {
 fn a_disk_only_answers_for_its_own_files() {
     let new = || Disk::new(State::default(), Progress::default(), false, Space::Plenty);
     let ((mine, _mine), (other, _other)) = (new(), new());
-    let path = mine.directory.path().join("file");
+    let path = mine.path().join("file");
     let file = File::create(&path).unwrap();
     assert!(mine.has(&file) && !other.has(&file));
     let renamed = path.with_file_name("renamed");
@@ -1488,7 +1740,7 @@ fn a_disk_only_answers_for_its_own_files() {
     assert!(mine.has(&file) && !other.has(&file));
     fs::remove_file(&renamed).unwrap();
     assert!(!mine.has(&file) && !other.has(&file));
-    let reserve = File::create(mine.directory.path().join(RESERVE)).unwrap();
+    let reserve = File::create(mine.path().join(RESERVE)).unwrap();
     assert!(!mine.has(&reserve) && !other.has(&reserve));
 }
 
@@ -1984,15 +2236,33 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     let engine = test.open(&disk).unwrap();
     for number in 0..test.steps.len() {
         test.step(&engine, &disk, number);
+        let is_write = matches!(
+            test.steps[number],
+            Step::Write(_) | Step::SwitchThenWrite(_)
+        );
+        // Once Nova counts a write as durable, as the promise of max_unsynced, replicas, and the answer after a change
+        // to a durable mode rely on, the disk must have it: its log, and every log before it through its end.
+        if durability == Durability::Fast && is_write {
+            let started = Instant::now();
+            while engine.shared.unsynced_for() > Duration::ZERO {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "Nova never counted step {number} as durable"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let disk = disk.lock();
+            assert!(
+                disk.progress.durable > number,
+                "Nova counts step {number} as durable, but the disk doesn't have it: {}",
+                disk.not_durable()
+            );
+        }
         // Only synchronizations of the logs make a write durable. Without them, losing power could take everything, and
         // this would test nothing. They come within max_unsynced, which is short, so the long limit doesn't depend on
         // the speed of the machine.
         let started = Instant::now();
-        while matches!(
-            test.steps[number],
-            Step::Write(_) | Step::SwitchThenWrite(_)
-        ) && disk.lock().progress.durable <= number
-        {
+        while is_write && disk.lock().progress.durable <= number {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "the logs never became durable: {}",

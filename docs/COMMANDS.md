@@ -372,10 +372,17 @@ doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
   point, but not the `LABELS` and `RETENTION` that come with it.
 - If the answer is `IO`, nothing is deleted. In rare cases, the deletion takes effect after all when the server starts
   the next time. Send it again if the points should be gone, or restart the server and look at them if they shouldn't.
-- Two deletions run at once, for all clients together, and the others wait for their turn, however long that takes. If
-  the server stops meanwhile, they get `IO` and nothing is deleted.
-- At most 10,000 deletions can wait to be carried out, 1,000 of them with `MATCHING`. Further ones are refused with
-  `DELETION_LIMIT`. One deletion of a long range is faster than many of single points, because each waits for the disk.
+- While some deletions are carried out, those of all other clients wait, however long that takes. Then all that wait are
+  carried out together, and each client gets its own answer: one that is refused doesn't affect the others, but if
+  storing them fails, all of them get `IO`. If the server stops while one waits, it gets `IO` and nothing is deleted.
+- At most 10,000 deletions can wait until their points are gone from the files, 1,000 of them with `MATCHING`, and with
+  at most 100 regular expressions in all of them. Further ones are refused with `DELETION_LIMIT`. Once half of any limit
+  is reached, Nova makes room by writing the files again, and the answer says after about how many seconds to try again.
+- One deletion of a long range is faster than many of single points that a client sends one by one, because it waits for
+  the disk each time.
+- If points can't be moved from memory to disk, deletions that have to wait for that are refused with
+  `CHECKPOINT_FAILED`. Nova keeps trying, so the same deletion works once
+  [the disk does](guides/problems/checkpoint-failed.md).
 
 ## Seeing what a command would remove
 
@@ -849,7 +856,8 @@ identifier that a client can match on without parsing the human-readable message
 | `NOT_IN_ROLLUP` | A query by the name of a [rollup](#rollups) asks for something that can't be calculated from what it keeps |
 | `ROLLUP_OUTPUT` | Only Nova writes the values of a [rollup](#rollups); nothing was changed |
 | `ROLLUP_FROZEN` | A deletion would split a period of a [rollup](#rollups) whose points are partly gone already |
-| `DELETION_LIMIT` | Too many deletions wait for their points to be removed, or points can't be moved to disk, for example because it is failing; nothing was deleted |
+| `DELETION_LIMIT` | Too many deletions wait for their points to be removed from the files; nothing was deleted. Nova is making room, and the message says after about how many seconds to try again |
+| `CHECKPOINT_FAILED` | [Points can't be moved from memory to disk](guides/problems/checkpoint-failed.md), and the deletion has to wait for that; nothing was deleted. Nova keeps trying, so try again later |
 | `BATCH_TOO_LARGE` | A `BATCH` didn't fit in one WAL frame; nothing was written, so split it and retry |
 | `SERIES_EXISTS` | A series that should be created exists already |
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |

@@ -32,10 +32,10 @@ answers, set [`incomplete_answers = "refuse"`](../../OPERATIONS.md#configuration
    after a restart.
 3. If the file is damaged or gone, look for a file with the same name in the directory `segments` of your backups, the
    newest one first. Check that backup with `nova-server check-backup`, as [restoring a
-   backup](../../OPERATIONS.md#restoring-a-backup) shows. Then stop the server, move the damaged file elsewhere, and
-   also the file with the same number that ends in `.index`. Copy the segment of the backup to its place, and start the
-   server. It writes the `.index` file again if there is none, but wouldn't notice that an old one is damaged. Nothing
-   else changes, so later writes stay.
+   backup](../../OPERATIONS.md#restoring-a-backup) shows. Then stop the server, move the damaged file elsewhere, copy
+   the file of the same number from the backup to its place, and start the server. Nothing else changes, so later
+   writes stay. Take care with the number: Nova would read the file of another segment without an error, and write the
+   copy of the index again from it, which may be the last record of the points that are missing.
 4. If no backup has a file with this name, an older backup may still have the points in other files. Restore it to a new
    data directory, and get from there what is missing. Without any backup, the points are lost.
 5. If nothing has the points anymore, [accept the loss](../../OPERATIONS.md#accepting-a-loss). Answers then no longer
@@ -73,6 +73,9 @@ it again by itself, and the count ends. Restoring a backup to a new data directo
   answers reads until the copy is complete; then it starts again with it. Meanwhile it still stands in elections and
   can be promoted, with its own data. If the copy's notes say that it lacks points which the replica still has, the
   replica drops the copy before its segments come, keeps its data, warns, and asks again after a week at the earliest.
+  A copy that a replica needs, to follow at all, is kept: the points that it may lack and the replica has go to
+  `replaced/copy-<time>.changes` first. `nova-cli REPLICA` names the file as `copy_lacked`, and `nova-server changes`
+  prints its points as commands.
   The tries still count, but stay a day short of the limit, or at none for a limit of a day or less, and the line says
   so. A replica that is promoted therefore warns at its first try, and gives the segment up a day of tries later at
   the earliest, while the old primary may still have the points.

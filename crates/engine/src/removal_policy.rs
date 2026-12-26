@@ -11,7 +11,7 @@ use nova_storage::{ListedSegment, Segment, SegmentSeries, SegmentTimes};
 use nova_types::SeriesKey;
 
 use crate::{
-    deletions::{Deletion, Deletions, Hidden, MAX_DELETIONS},
+    deletions::{Deletion, Deletions, Hidden},
     is_hidden,
     retention::Cutoffs,
 };
@@ -23,7 +23,8 @@ pub const MAX_OVERDUE_MS: i64 = 24 * 60 * 60 * 1000;
 ///
 /// Deleting a segment costs nothing, but rewriting one does. So a segment is only rewritten if at least
 /// as much is removed as is kept, or if a point in it has been expired for [`MAX_OVERDUE_MS`]. Deleted points
-/// wait for at most [`DUE_AFTER_MS`](crate::deletions::DUE_AFTER_MS).
+/// wait for at most [`DUE_AFTER_MS`](crate::deletions::DUE_AFTER_MS), and less long if
+/// [many deletions](Deletions::are_many) wait.
 ///
 /// # Order
 ///
@@ -153,7 +154,7 @@ impl Plan {
         blocked: &HashSet<PathBuf>,
     ) -> Option<usize> {
         // Room is needed for other deletions.
-        let are_many = self.deletions.len() >= MAX_DELETIONS / 2;
+        let are_many = self.deletions.are_many();
         segments.iter().position(|segment| {
             let Some(segment) = segment.readable() else {
                 return false;

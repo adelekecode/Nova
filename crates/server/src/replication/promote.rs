@@ -526,6 +526,16 @@ impl Hub {
         Refusal::new("PRIMARY_UNREACHABLE", text)
     }
 
+    /// Holds a promotion before it stores the new term for as long as a test says, as a slow disk would.
+    #[cfg(test)]
+    fn hold_before_the_term_is_stored(&self) {
+        let ms = self
+            .test
+            .promotion_save_delay_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
     /// Makes this server the primary of a new term that begins at its last change, and accepts writes. The term is
     /// the next one, or the one that the voters `elected` it in. Synchronizes the log and writes files, so it runs on a
     /// thread for blocking work.
@@ -569,11 +579,7 @@ impl Hub {
             promoted.address = String::new();
         }
         #[cfg(test)]
-        std::thread::sleep(std::time::Duration::from_millis(
-            self.test
-                .promotion_save_delay_ms
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ));
+        self.hold_before_the_term_is_stored();
         // From here on, it has been promoted: the file says so before anything is written in the new term.
         save(&self.path, &promoted)?;
         *state = promoted;
@@ -616,6 +622,13 @@ impl Hub {
             self.end_lost_copy();
             *self.lock_copying_from() = None;
             // A change that it refused belongs to the old primary.
+            match super::diverged::Diverged::remove(self.directory()) {
+                Ok(()) => self.note_following(|following| following.diverged = None),
+                Err(error) => warn!(
+                    error = format!("{error:#}"),
+                    "can't delete the count of set-asides for a primary that refused this server. The next one does"
+                ),
+            }
             match super::refused::Refused::remove(self.directory()) {
                 Ok(()) => self.note_following(|following| following.refused = None),
                 Err(error) => warn!(
@@ -1037,6 +1050,10 @@ fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::D
     if report.restored.0 > 0 {
         field("replaced_restored", &report.restored.0);
     }
+    // What the file holds is in /status, since only the last field of this answer has spaces.
+    if let Some((name, _)) = &report.lacked {
+        field("copy_lacked", &format!("replaced/{name}"));
+    }
 }
 
 /// What a promotion that tests crash fails with.
@@ -1150,6 +1167,7 @@ mod tests {
             set_aside: (0, 0),
             restored: (0, 0),
             replica_of: None,
+            lacked: None,
         };
         let line = show(&report);
         assert!(

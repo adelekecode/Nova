@@ -398,8 +398,26 @@ mod tests {
     use nova_types::{LabelSet, MetricName, SeriesKey};
     use tempfile::tempdir;
 
-    use super::{FILE_NAME, Gap, GapFault, GapSummary, MAX_GAPS, load_gaps, store_gaps};
+    use super::{
+        FILE_NAME, Gap, GapFault, GapSummary, MAX_GAPS, MAX_GAPS_BYTES, load_gaps, store_gaps,
+    };
     use crate::StorageError;
+
+    #[test]
+    fn a_file_that_is_too_long_is_refused_without_reading_it() {
+        let directory = tempdir().unwrap();
+        let file = fs::File::create(directory.path().join(FILE_NAME)).unwrap();
+        file.set_len(MAX_GAPS_BYTES + 1).unwrap();
+        let error = load_gaps(directory.path()).unwrap_err().to_string();
+        assert!(error.contains("file is too long"), "{error}");
+    }
+
+    /// Logs and answers tell them apart by these.
+    #[test]
+    fn each_fault_has_a_word_of_its_own() {
+        let words = GapFault::ALL.map(GapFault::as_str);
+        assert_eq!(words, ["damaged", "unreadable", "missing", "unusable"]);
+    }
 
     fn gaps() -> Vec<Gap> {
         let labels = LabelSet::new([("host", "wéb 1"), ("dc", "east")]).unwrap();

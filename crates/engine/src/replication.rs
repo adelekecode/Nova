@@ -553,13 +553,29 @@ impl Engine {
     pub fn apply_changes(&self, payloads: &[Vec<u8>]) -> Result<u64, EngineError> {
         let shared = &self.shared;
         let mut log = shared.lock_log();
-        for payload in payloads {
+        let mut left = payloads;
+        while let Some((payload, later)) = left.split_first() {
+            left = later;
             let frame = WalFrame::from_payload(payload)?;
             if let Some(command) = frame.command() {
                 let command = Command::decode(command)?;
                 // A deletion waits for points to reach the disk, without the log.
                 drop(log);
-                shared.run(&command, Record::Given(payload))?;
+                if command.deletes() {
+                    // Those that follow it directly are stored together with it, whether the primary did that or not.
+                    let mut deletions = vec![(command, Record::Given(payload))];
+                    while let Some((payload, later)) = left.split_first()
+                        && let Some(command) = deletion_in(payload)
+                    {
+                        deletions.push((command, Record::Given(payload)));
+                        left = later;
+                    }
+                    let deletions = deletions.iter().map(|(command, record)| (command, *record));
+                    let results = shared.delete_many(&deletions.collect::<Vec<_>>());
+                    results.into_iter().collect::<Result<(), _>>()?;
+                } else {
+                    shared.run(&command, Record::Given(payload))?;
+                }
                 log = shared.lock_log();
                 continue;
             }
@@ -663,6 +679,13 @@ impl Engine {
     pub fn kept_log_bytes(&self) -> u64 {
         logs::kept_bytes(&self.shared.directory)
     }
+}
+
+/// Returns the deletion that a change is, or `None` if it is something else or can't be read.
+fn deletion_in(payload: &[u8]) -> Option<Command> {
+    let frame = WalFrame::from_payload(payload).ok()?;
+    let command = Command::decode(frame.command()?).ok()?;
+    command.deletes().then_some(command)
 }
 
 /// One line of what a change of the replication stream did: a command that a person can send again, or a note that

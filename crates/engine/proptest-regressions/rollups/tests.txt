@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc f2a03cabf626cfbb31d22ea06bbf0c7fbf1c9aa2fbcd95109a9087e293f04528 # failed on GitHub, where a round showed the last period only after its points were gone
+cc 28ea2f9797d4b8c5c91e59dbe505926a06c5e18df6a8a1ede8ad4e3fd40766ed # failed on macOS, where a read during a round after late points and a deletion lacked a series

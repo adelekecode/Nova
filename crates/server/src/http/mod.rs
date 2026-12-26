@@ -454,6 +454,7 @@ const STATUSES: [(StatusCode, &[&str]); 9] = [
             "DISK_FULL",
             "MEMORY_SHORT",
             "DELETION_LIMIT",
+            "CHECKPOINT_FAILED",
             "BACKUP_RUNNING",
             "BACKUP_DISK_FULL",
             "BACKUP_FAILED",
