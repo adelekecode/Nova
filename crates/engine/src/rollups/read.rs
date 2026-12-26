@@ -24,7 +24,7 @@ use crate::{
 
 /// How many times a read by the name of a rollup starts again because rounds of it were recorded, before it keeps them
 /// from that.
-const ATTEMPTS_BETWEEN_ROUNDS: usize = 3;
+pub(super) const ATTEMPTS_BETWEEN_ROUNDS: usize = 3;
 
 /// The functions that a query can read, with those that a rollup keeps.
 const KEPT: [(Function, RollupFunctions); 4] = [

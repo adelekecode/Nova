@@ -3,7 +3,7 @@ use std::{
     io,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -17,7 +17,7 @@ use nova_types::{Point, Retention, SeriesKey};
 use tempfile::tempdir;
 
 use crate::{
-    Description, Engine,
+    Description, Engine, Shared,
     checkpoint::Stage,
     retention::tests::{
         DAY, HOUR, START, Setup, key, key_selector, let_it_run, read, wait_until, write,
@@ -25,6 +25,7 @@ use crate::{
     rollups::{
         RollupFunctions,
         destination::boundary,
+        read::ATTEMPTS_BETWEEN_ROUNDS as ATTEMPTS,
         tests::{MINUTE, forever, roll, rollup, settle, write_values},
     },
 };
@@ -1005,6 +1006,89 @@ fn a_read_starts_again_if_values_are_calculated_again_meanwhile() {
         assert_eq!(reader.join().unwrap(), expected, "during the recalculation");
     });
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(sums(&engine), expected, "afterwards");
+}
+
+/// A read that had to start again a few times because rounds were recorded meanwhile keeps the next one from being
+/// recorded until it has found its series. The round waits for it, with the files locked, and goes on afterwards, also
+/// while the background thread wants the files.
+#[test]
+fn a_read_keeps_rounds_from_being_recorded_after_a_few_attempts() {
+    type Waiting = Mutex<Vec<thread::JoinHandle<()>>>;
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let shared: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let waiting: Arc<Waiting> = Arc::default();
+    let hold = {
+        let (shared, is_armed) = (Arc::clone(&shared), Arc::clone(&is_armed));
+        let (attempts, waiting) = (Arc::clone(&attempts), Arc::clone(&waiting));
+        move |stage| {
+            if stage != Stage::RollupRead || !is_armed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            let shared = shared.get().and_then(Weak::upgrade).unwrap();
+            let number = shared.rules.get().rollups().active().next().unwrap().number;
+            // As a round records how far it is.
+            let record = thread::spawn(move || {
+                let files = shared.lock_files();
+                let recording = shared.round_records.write().unwrap();
+                shared.write_memory().count_round(number);
+                drop(recording);
+                drop(files);
+            });
+            if attempt <= ATTEMPTS {
+                record.join().unwrap();
+            } else {
+                // It can't be recorded before the read has its view.
+                thread::sleep(Duration::from_millis(100));
+                assert!(!record.is_finished(), "recorded during attempt {attempt}");
+                waiting.lock().unwrap().push(record);
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), hold);
+    shared.set(Arc::downgrade(&engine.shared)).unwrap();
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    write_values(&engine, "cpu", [(START, 1.0)]);
+    write(&engine, "other", [START + HOUR]);
+    setup.clock.advance(2 * HOUR);
+    settle(&setup, &engine);
+    let sums = |engine: &Engine| aggregate(engine, "cpu:1h", Function::Sum, HOUR);
+    let expected = [format!(
+        "{:?} {:?}",
+        key("cpu").labels,
+        [Point::new(START, 1.0)]
+    )];
+    assert_eq!(sums(&engine), expected);
+    let rounds = |engine: &Engine| {
+        let memory = engine.shared.read_memory();
+        memory.recorded_rounds().values().sum::<u64>()
+    };
+    let before = rounds(&engine);
+
+    is_armed.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| sums(&engine));
+        wait_until("the last attempt", || {
+            attempts.load(Ordering::SeqCst) == ATTEMPTS + 1
+        });
+        // The background thread wants the files that the round holds while it waits.
+        let checkpoint = scope.spawn(|| drop(engine.shared.lock_files()));
+        engine.shared.signals.request();
+        assert_eq!(reader.join().unwrap(), expected);
+        checkpoint.join().unwrap();
+    });
+    is_armed.store(false, Ordering::SeqCst);
+    for record in waiting.lock().unwrap().drain(..) {
+        record.join().unwrap();
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), ATTEMPTS + 1);
+    assert_eq!(rounds(&engine), before + ATTEMPTS as u64 + 1);
+    let_it_run(&engine);
     assert_eq!(sums(&engine), expected, "afterwards");
 }
 
