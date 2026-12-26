@@ -566,6 +566,12 @@ If its logs no longer have all of its own writes, it can't keep them, and it sta
 replica with an empty one. `/status` counts the files in `replaced/` as `replaced_changes`; `replaced_restored` counts
 files whose changes are part of the data again, which nobody needs to send.
 
+Without automatic failover, a primary that stopped while a replica took over comes back refusing writes, with
+`handover=waiting` in `REPLICA`, since it can't know whether the replica did. It goes on as the primary once that
+replica follows it again, and steps aside once the replica, as the new primary, calls it, which a new primary does every
+second. If neither can happen, `/status` says what a person can do: `REPLICA OF <new primary>`, or `REPLICA PROMOTE
+FORCE` if no other server took over. It never accepts writes only because time has passed.
+
 ### Disk space
 
 Nova looks at the free space of its disk every second. Alert on `nova_disk_low`, which is 1 below a limit:

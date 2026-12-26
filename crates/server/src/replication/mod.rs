@@ -21,6 +21,7 @@ mod refused;
 mod rejoin;
 mod replica;
 mod report;
+mod successor;
 #[cfg(test)]
 mod tests;
 
@@ -32,7 +33,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -56,11 +57,13 @@ pub use primary::serve_replica;
 pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
 pub use report::{Report, measure, redis_info, redis_role};
+pub use successor::announce;
 
 /// The lowest and the highest version of the protocol that this server speaks. The two sides send messages in the
 /// highest version that both speak.
+/// Version 2 adds `SUCCESSOR`, with which a new primary tells the old one.
 const LOWEST_VERSION: u32 = 1;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// A primary sends to at most this many replicas at once.
 const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
@@ -653,6 +656,14 @@ impl Drop for StateGuard<'_> {
 }
 
 /// What every connection and task of replication shares.
+/// A handover that began in this process.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RunningHandover {
+    pub began: Instant,
+    /// Whether the replica that takes over is still connected. A handover that `REPLICA OF` began has none.
+    pub connected: bool,
+}
+
 pub struct Hub {
     /// The primary that the settings name. After the first start, the stored role counts.
     replica_of: Option<String>,
@@ -714,6 +725,9 @@ pub struct Hub {
     rejoin_to: watch::Sender<Option<(u64, String)>>,
     /// Why this replaced server can't follow that primary yet, and when it tries again.
     rejoin_failing: Mutex<Option<rejoin::Failing>>,
+    /// The handover that runs in this process, if one does. A server that started as handing over has none: what it
+    /// waits for is in its state.
+    handover: Mutex<Option<RunningHandover>>,
     /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
     #[cfg(test)]
     pub(super) copy_held_at: std::sync::atomic::AtomicU8,
@@ -828,6 +842,7 @@ impl Hub {
             copy_mark: Mutex::default(),
             rejoin_to: watch::Sender::new(None),
             rejoin_failing: Mutex::default(),
+            handover: Mutex::default(),
             #[cfg(test)]
             copy_held_at: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
@@ -1163,6 +1178,122 @@ impl Hub {
         self.lock_state().address.clone()
     }
 
+    /// Decides about a replica that wants to follow this server, which handed over and waits: the replica that asked to
+    /// take over ends the handover if it never took over, and anyone else is refused with what the server waits for.
+    /// Writes a file, so it runs on a thread for blocking work.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the state of replication can't be stored.
+    pub(super) fn resume_for(&self, join: &JoinRequest) -> anyhow::Result<Result<(), String>> {
+        if self.role() != Role::HandingOver {
+            return Ok(Ok(()));
+        }
+        if !self.is_taker_back(join) {
+            return Ok(Err(self.waits_for_text()));
+        }
+        self.end_handover()?;
+        info!(
+            replica = join.name,
+            "the replica that this server handed over to follows again in the same term, so it didn't take over"
+        );
+        Ok(Ok(()))
+    }
+
+    /// Returns whether a replica's `JOIN` shows that this server, which handed over to it and waits, can go on as the
+    /// primary: it is that replica, and it follows again with its last change in this server's term or an earlier one,
+    /// so it never wrote in a term of its own. A replica that took over doesn't follow this server anymore.
+    fn is_taker_back(&self, join: &JoinRequest) -> bool {
+        let state = self.lock_state();
+        let term = state.terms.last();
+        let in_term = join.last.is_some_and(|last| {
+            last.term < term.number || last.term == term.number && last.term_id == term.id
+        });
+        state.role == Role::HandingOver
+            && !self.failover_promotes()
+            && self.handover_running().is_none()
+            && join.stream == state.stream
+            && in_term
+            && state
+                .handing_over_to
+                .as_ref()
+                .is_some_and(|taker| taker.server == join.server)
+    }
+
+    /// What a server that handed over and waits answers other replicas, and why.
+    fn waits_for_text(&self) -> String {
+        let state = self.lock_state();
+        let name = state
+            .handing_over_to
+            .as_ref()
+            .map_or("a replica", |taker| taker.name.as_str());
+        format!(
+            "this server handed over to {name} and waits for it: it goes on only once that replica follows again in \
+             term {}, or a successor calls",
+            state.terms.last().number
+        )
+    }
+
+    /// Returns the primary that this one followed before it took over, while that one may not know: until it answered
+    /// `SUCCESSOR`. The voters tell it instead if they promote. Waits for the lock, so it runs on a thread for blocking
+    /// work.
+    fn predecessor(&self) -> Option<successor::Predecessor> {
+        #[cfg(test)]
+        if self.test.announce_held.load(Ordering::Relaxed) {
+            return None;
+        }
+        if self.role() != Role::Primary || self.failover_promotes() {
+            return None;
+        }
+        let state = self.lock_state();
+        (state.role == Role::Primary && !state.address.is_empty()).then(|| successor::Predecessor {
+            term: state.terms.last().number,
+            address: state.address.clone(),
+            stream: state.stream,
+            terms: state.terms.clone(),
+        })
+    }
+
+    /// Forgets the address of the old primary once it knows that this server took over in `term`. Writes a file, so it
+    /// runs on a thread for blocking work.
+    fn forget_predecessor(&self, term: u64) -> anyhow::Result<()> {
+        let mut state = self.lock_state();
+        if state.role != Role::Primary
+            || state.terms.last().number != term
+            || state.address.is_empty()
+        {
+            return Ok(());
+        }
+        let mut forgot = state.clone();
+        forgot.address.clear();
+        save(&self.path, &forgot)?;
+        *state = forgot;
+        Ok(())
+    }
+
+    /// Notes that a handover began in this process, or that none runs anymore.
+    fn note_handover(&self, handover: Option<RunningHandover>) {
+        *self.handover.lock().unwrap_or_else(PoisonError::into_inner) = handover;
+    }
+
+    /// Notes that the connection of the replica that takes over ended. The handover still counts as running until the
+    /// replica's time to take over is up.
+    fn note_handover_disconnected(&self) {
+        let mut handover = self.handover.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = handover.as_mut() {
+            running.connected = false;
+        }
+    }
+
+    /// Returns how long the handover that runs in this process can still take, or `None` if none runs: none began
+    /// since the start, or its replica's connection ended and its time to take over is up.
+    pub fn handover_running(&self) -> Option<Duration> {
+        let handover = self.handover.lock().unwrap_or_else(PoisonError::into_inner);
+        let running = handover.as_ref()?;
+        let left = promote::TAKE_OVER_TIME.saturating_sub(running.began.elapsed());
+        (running.connected || !left.is_zero()).then(|| left.max(Duration::from_secs(1)))
+    }
+
     /// Refuses a request that would change data, unless this server may.
     pub fn refuse_changes(&self) -> Option<Refusal> {
         if !self.read_only.load(Ordering::Relaxed) {
@@ -1213,7 +1344,12 @@ impl Hub {
             ));
         }
         let state = self.lock_state();
-        if state.role != Role::Primary {
+        // A server that handed over and waits lets replicas in, so that the one it waited for can say that it didn't
+        // take over, and a new primary that it took over. Their first message decides.
+        let waits = state.role == Role::HandingOver
+            && !self.failover_promotes()
+            && self.handover_running().is_none();
+        if state.role != Role::Primary && !waits {
             let message = if state.address.is_empty() {
                 format!("this server is {}", state.role.name())
             } else {
@@ -1498,6 +1634,11 @@ pub(super) struct TestHooks {
     pub steps: Mutex<Vec<(std::time::Instant, String)>>,
     /// For how many milliseconds the primary holds the state while it notes that it hands over, as a slow disk would.
     pub save_delay_ms: AtomicU64,
+    /// Where a primary's handover ends, as if the server crashed there: 1 before the role is stored, 2 after it, 3 once
+    /// the last position was sent, 4 once the replica said that it took over, before this server stores it.
+    pub handover_crashes_at: AtomicU8,
+    /// Whether tests keep a new primary from telling the old one that it took over.
+    pub announce_held: AtomicBool,
 }
 
 /// What tests make a server speak, as a build of another version.

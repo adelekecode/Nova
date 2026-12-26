@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use nova_engine::ChangeCursor;
 use nova_replication::{
-    MAX_CHANGES_BYTES, Message, Position, Refusal, ServerId, StreamState, Terms,
+    MAX_CHANGES_BYTES, Message, Position, Refusal, Role, ServerId, StreamState, Taker, Terms,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -95,7 +95,7 @@ pub async fn serve_replica(
                     }
                     Some(Message::TakeOver) if handed_over.is_none() => {
                         hub.note_step(|| format!("primary: TAKEOVER from {name}"));
-                        let Some(last) = begin_handover(&hub).await? else {
+                        let Some(last) = begin_handover(&hub, server, &name).await? else {
                             let text = "this server isn't the primary anymore, or hands over to another replica";
                             return refuse(&mut writer, Refusal::NotPrimary, text).await;
                         };
@@ -109,6 +109,8 @@ pub async fn serve_replica(
                         send(&mut writer, &Message::Last(last)).await?;
                         hub.note_step(|| format!("primary: LAST {last} sent, {confirmed} confirmed"));
                         handed_over = Some(last);
+                        #[cfg(test)]
+                        crash_at(&hub, 3)?;
                         // It confirms no more writes, so the voters needn't wait for its lease to end, once the replica
                         // has everything.
                         if confirmed >= last {
@@ -137,17 +139,41 @@ pub async fn serve_replica(
         }
     }
     .await;
-    // With failover on, a replica that left can't have been elected while this server holds its lease.
-    if handed_over.is_some() && hub.failover_promotes() {
+    if handed_over.is_some() {
+        left_during_handover(&hub, released, &name).await?;
+    }
+    served
+}
+
+/// Notes that the replica `name` left during its handover. Without failover, the handover runs until the replica's time
+/// to take over is up, and then waits for it, or for a person. With failover on, a replica that left can't have been
+/// elected while this server holds its lease.
+async fn left_during_handover(hub: &Arc<Hub>, released: bool, name: &str) -> anyhow::Result<()> {
+    hub.note_handover_disconnected();
+    if hub.failover_promotes() {
         warn!(
             replica = name,
             released,
             "the replica left during the handover, so this server goes on: at once while it holds its lease, and \
              otherwise once the voters can't elect the replica anymore"
         );
-        handover_failed(&hub, released).await?;
+        handover_failed(hub, released).await?;
     }
-    served
+    Ok(())
+}
+
+/// Ends the connection as if the server crashed at `point` of a handover, if tests ask for it.
+#[cfg(test)]
+fn crash_at(hub: &Hub, point: u8) -> anyhow::Result<()> {
+    if hub
+        .test
+        .handover_crashes_at
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == point
+    {
+        bail!(super::promote::CRASH);
+    }
+    Ok(())
 }
 
 /// Notes that the replica `name` took over, after `last` and with `terms`, as it says.
@@ -164,6 +190,8 @@ async fn note_replaced(
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    #[cfg(test)]
+    crash_at(hub, 4)?;
     let replaced = Arc::clone(hub);
     let name = name.to_owned();
     tokio::task::spawn_blocking(move || replaced.become_replaced(terms, last, &name)).await??;
@@ -229,12 +257,45 @@ async fn welcome<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> anyhow::Result<Option<Welcomed>> {
     let join = match timeout(PRIMARY_SILENCE, messages.next()).await {
         Ok(Ok(Some(Message::Join(join)))) => join,
+        Ok(Ok(Some(Message::Successor {
+            stream,
+            terms,
+            name,
+        }))) => {
+            let replacing = Arc::clone(hub);
+            let successor = name.clone();
+            let answer = tokio::task::spawn_blocking(move || {
+                replacing.become_replaced_by_successor(stream, terms, &successor)
+            })
+            .await??;
+            match answer {
+                Ok(last) => send(writer, &Message::Confirm(last)).await?,
+                Err((refusal, text)) => {
+                    warn!(
+                        primary = name,
+                        text, "refused a server that says it took over"
+                    );
+                    refuse(writer, refusal, &text).await?;
+                }
+            }
+            return Ok(None);
+        }
         Ok(Ok(None)) => return Ok(None),
         Ok(Err(error)) => return Err(error),
         Ok(Ok(Some(_))) => bail!("a replica began with another message than JOIN"),
         Err(_) => bail!("a replica sent no JOIN"),
     };
     let (server, name) = (join.server, join.name.clone());
+    if hub.role() == Role::HandingOver {
+        let (resuming, asked) = (Arc::clone(hub), join.clone());
+        let resumed = tokio::task::spawn_blocking(move || resuming.resume_for(&asked)).await??;
+        if let Err(text) = resumed {
+            warn!(replica = name, text, "refused a replica");
+            return refuse(writer, Refusal::NotPrimary, &text)
+                .await
+                .map(|()| None);
+        }
+    }
     match hub.decide(join).await? {
         Answer::Continue {
             stream,
@@ -284,10 +345,25 @@ async fn welcome<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
-/// Stops accepting writes, and returns the last change. Returns `None` if this server isn't the primary.
-async fn begin_handover(hub: &Arc<Hub>) -> anyhow::Result<Option<Position>> {
-    let hub = Arc::clone(hub);
-    tokio::task::spawn_blocking(move || hub.begin_handover()).await?
+/// Stops accepting writes to hand over to the replica `server`, named `name`, and returns the last change. Returns `None`
+/// if this server isn't the primary.
+async fn begin_handover(
+    hub: &Arc<Hub>,
+    server: ServerId,
+    name: &str,
+) -> anyhow::Result<Option<Position>> {
+    let to = Taker {
+        server,
+        name: name.to_owned(),
+    };
+    let handing_over = Arc::clone(hub);
+    let last =
+        tokio::task::spawn_blocking(move || handing_over.begin_handover_to(Some(to))).await??;
+    #[cfg(test)]
+    if last.is_some() {
+        crash_at(hub, 2)?;
+    }
+    Ok(last)
 }
 
 /// Returns how many milliseconds a replica that confirmed a position is behind. Up to date, it is behind by nothing.

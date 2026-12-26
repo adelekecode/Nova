@@ -13,7 +13,10 @@ use crate::{
 pub const STATE_FILE_NAME: &str = "REPLICATION";
 
 const MAGIC: [u8; 4] = *b"NVRP";
-pub(crate) const VERSION: u32 = 1;
+/// The newest version, which only a server that hands over to a known replica writes. Every other state is written as
+/// [`FIRST_VERSION`], so that an older build reads it.
+pub(crate) const VERSION: u32 = 2;
+const FIRST_VERSION: u32 = 1;
 const HEADER_BYTES: usize = 12;
 
 /// What a server is in its stream.
@@ -99,6 +102,17 @@ pub struct ReplicationState {
     /// The address of the primary that it follows, or of the server that replaced it. Empty if there is none.
     pub address: String,
     pub terms: Terms,
+    /// While it hands over: the replica that asked to take over, if one did. Once that replica follows again in the
+    /// same term, it didn't take over.
+    pub handing_over_to: Option<Taker>,
+}
+
+/// The replica that a primary hands over to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Taker {
+    pub server: ServerId,
+    /// As it named itself in its `JOIN`.
+    pub name: String,
 }
 
 impl ReplicationState {
@@ -115,6 +129,7 @@ impl ReplicationState {
             stream: StreamId::random()?,
             address: String::new(),
             terms: Terms::first(crate::TermId::random()?),
+            handing_over_to: None,
         })
     }
 
@@ -127,9 +142,18 @@ impl ReplicationState {
     /// Returns the file's bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        let taker = self
+            .handing_over_to
+            .as_ref()
+            .filter(|_| self.role == Role::HandingOver);
+        let version = if taker.is_some() {
+            VERSION
+        } else {
+            FIRST_VERSION
+        };
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
         let checksum = crc32fast::hash(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
         let mut out = Writer(&mut bytes);
@@ -143,6 +167,9 @@ impl ReplicationState {
             out.u64(term.number)
                 .bytes16(term.id.to_bytes())
                 .position(term.start);
+        }
+        if let Some(taker) = taker {
+            out.bytes16(taker.server.to_bytes()).text(&taker.name);
         }
         let checksum = crc32fast::hash(&bytes[HEADER_BYTES..]);
         bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -167,7 +194,7 @@ impl ReplicationState {
         if crc32fast::hash(&header[..8]) != fields.u32()? {
             return Err(Damaged("header checksum mismatch").into());
         }
-        if version != VERSION {
+        if !(FIRST_VERSION..=VERSION).contains(&version) {
             return Err(StateError::Newer(version));
         }
         let (body, checksum) = rest
@@ -191,6 +218,20 @@ impl ReplicationState {
                 start: input.position()?,
             });
         }
+        // Only a server that hands over writes the second version.
+        let handing_over_to = if version == VERSION {
+            if role != Role::HandingOver {
+                return Err(
+                    Damaged("a replica to hand over to, but the role isn't handing over").into(),
+                );
+            }
+            Some(Taker {
+                server: input.server()?,
+                name: input.text()?.to_owned(),
+            })
+        } else {
+            None
+        };
         input.finish()?;
         Ok(Self {
             role,
@@ -199,6 +240,7 @@ impl ReplicationState {
             stream,
             address,
             terms: Terms::new(terms).map_err(Damaged)?,
+            handing_over_to,
         })
     }
 
@@ -233,6 +275,19 @@ mod tests {
             stream: StreamId::from_bytes([4; 16]),
             address: "10.0.0.5:7422".to_owned(),
             terms,
+            handing_over_to: None,
+        }
+    }
+
+    fn handing_over() -> ReplicationState {
+        ReplicationState {
+            role: Role::HandingOver,
+            address: String::new(),
+            handing_over_to: Some(Taker {
+                server: ServerId::from_bytes([5; 16]),
+                name: "replica 1".to_owned(),
+            }),
+            ..state()
         }
     }
 
@@ -242,11 +297,49 @@ mod tests {
         assert_eq!(ReplicationState::decode(&state.encode()), Ok(state));
         let primary = ReplicationState::new_primary().unwrap();
         assert_eq!(ReplicationState::decode(&primary.encode()), Ok(primary));
+        let handing_over = handing_over();
+        assert_eq!(
+            ReplicationState::decode(&handing_over.encode()),
+            Ok(handing_over)
+        );
+    }
+
+    /// Only a server that hands over to a known replica writes the second version, so an older build reads every other
+    /// file, and refuses that one as newer rather than taking it for damaged.
+    #[test]
+    fn only_a_handover_to_a_known_replica_is_written_in_the_second_version() {
+        let version =
+            |state: &ReplicationState| u32::from_le_bytes(state.encode()[4..8].try_into().unwrap());
+        assert_eq!(version(&state()), 1);
+        assert_eq!(version(&handing_over()), 2);
+        let without = ReplicationState {
+            handing_over_to: None,
+            ..handing_over()
+        };
+        assert_eq!(version(&without), 1);
+        // Another role doesn't keep it.
+        let replica = ReplicationState {
+            role: Role::Replica,
+            ..handing_over()
+        };
+        assert_eq!(version(&replica), 1);
+        assert_eq!(
+            ReplicationState::decode(&replica.encode())
+                .unwrap()
+                .handing_over_to,
+            None
+        );
     }
 
     #[test]
     fn any_damaged_byte_is_noticed() {
-        let bytes = state().encode();
+        for bytes in [state().encode(), handing_over().encode()] {
+            any_damaged_byte_of(&bytes);
+        }
+    }
+
+    fn any_damaged_byte_of(bytes: &[u8]) {
+        let bytes = bytes.to_vec();
         for index in 0..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[index] ^= 0x01;
@@ -262,7 +355,13 @@ mod tests {
 
     #[test]
     fn a_changed_file_with_fitting_checksums_is_read_as_it_would_be_written_or_not_at_all() {
-        let bytes = state().encode();
+        for bytes in [state().encode(), handing_over().encode()] {
+            changed_with_fitting_checksums(&bytes);
+        }
+    }
+
+    fn changed_with_fitting_checksums(bytes: &[u8]) {
+        let bytes = bytes.to_vec();
         for index in HEADER_BYTES..bytes.len() - 4 {
             for mask in [0x01, 0x10, 0x80, 0xFF] {
                 let mut changed = bytes.clone();
@@ -280,9 +379,9 @@ mod tests {
     #[test]
     fn a_newer_version_is_told_from_damage() {
         let mut bytes = state().encode();
-        bytes[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
         let checksum = crc32fast::hash(&bytes[..8]);
         bytes[8..12].copy_from_slice(&checksum.to_le_bytes());
-        assert_eq!(ReplicationState::decode(&bytes), Err(StateError::Newer(2)));
+        assert_eq!(ReplicationState::decode(&bytes), Err(StateError::Newer(3)));
     }
 }

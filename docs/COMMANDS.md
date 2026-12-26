@@ -516,7 +516,9 @@ primary's by more than a minute, or its default `retention` from the primary's; 
 `replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. A replica whose copy from the
 primary doesn't fit on its disk adds `copy_needs_bytes`, `copy_free_bytes` and `copy_next_try_ms`, a Unix time in
 milliseconds. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
-`rejoin_next_try_ms` unless only a person can go on. `replaced_changes` and `replaced_restored` count the files in
+`rejoin_next_try_ms` unless only a person can go on. A server that hands over adds `handover=running` while a replica
+takes over, or `handover=waiting` once it can't know whether one did, with `handover_to`, the replica's name, and
+`handover_term`, the term in which that replica follows it again if it didn't take over. `replaced_changes` and `replaced_restored` count the files in
 `replaced/`. With [automatic failover](#automatic-failover), names that start with `failover` show its mode, the term, and
 the primary that the voters chose, `voters_reachable` how many of them answer, and `lease_ms` how much longer the lease
 of a primary lasts. The last failure, if any, comes at the end. It needs the right `admin`, and without the setting
@@ -596,14 +598,17 @@ does, the answer is `OK` followed by what differs, for example `OK its default l
 30d`. A replica that hasn't heard from its primary since it started says that it couldn't compare.
 
 `REPLICA PROMOTE FORCE` sent to a server that was replaced, or that stopped while handing over, makes it the primary
-again, in a new term. Without [automatic failover](#automatic-failover), other replicas don't follow the new primary by
+again, in a new term. A server that stopped while handing over also goes on by itself once the replica that asked
+follows it again in the same term, and steps aside once that replica calls it as the new primary. A server that took
+over calls the one that it followed every second until it knows, also after `FORCE`. Without [automatic failover](#automatic-failover), other replicas don't follow the new primary by
 themselves: send them `REPLICA OF`. Both
 commands need the right `admin`.
 
 ### Following another primary
 
 `REPLICA OF <address>` makes a replica follow another primary, and makes an old primary a replica of the new one, also
-one that still accepts writes because it never heard of the promotion. First it asks the other server whether it has
+one that still accepts writes because it never heard of the promotion, or one that stopped while handing over. While a
+handover runs, it answers `NOT_REPLICA` with the seconds to wait. First it asks the other server whether it has
 every change of this one. An old primary stops accepting writes before it asks, and accepts them again if the answer is
 an error.
 
