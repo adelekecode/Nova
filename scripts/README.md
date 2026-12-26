@@ -196,10 +196,12 @@ switches, restarts and kills.
 
 Each pair is checked in full, and deleted if everything was right: every confirmed point is on the primary, and only
 after a kill during `REPLICA PROMOTE` may one be named in `replaced/` instead; both servers hold the same points and
-nothing that wasn't sent; a rollup has the sum and count of each period; points of a metric with a retention of
+nothing that wasn't sent; a rollup has the sum and count of each period, after up to 30 seconds in a pair that ran the earlier build, and also
+on a replica that has just started again; points of a metric with a retention of
 minutes are gone once they are older, and there while they are younger. No write may wait longer than `--max-wait`
 seconds for a confirmation, or be refused for an unexpected reason; the table counts refusals by reason. A failed pair
-keeps its directories and logs. `--break` breaks one check on purpose, and the run must then fail. `--trial NOVA_SERVER`
+keeps its directories and logs. A pair during which the machine slept, as a laptop does, is dropped and shown as
+slept, since the script sees the wall clock go further than the steady clock. `--break` breaks one check on purpose, and the run must then fail. `--trial NOVA_SERVER`
 uses one build for both, to try the script.
 
 `scripts/previous_main.sh DIRECTORY` writes the source of the merge into main before the latest one into a new directory.

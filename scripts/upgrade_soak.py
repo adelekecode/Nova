@@ -36,11 +36,17 @@ The checks, for each pair:
   The table counts these.
 - Both servers hold the same points, and the primary none that wasn't sent.
 - A rollup of the numbered points has the sum and the count of each period, on both servers, as the points give them.
+  In a pair that ran the earlier build, it may take up to 30 seconds to agree, and the run prints how long it took.
+  Before half of the checks, the replica starts again.
 - A second metric has a retention of `--retention`, and the first none, so that a missing point and an expired one
   don't look the same: points of the second that are older than the retention by a margin are gone on both, and its
   confirmed points that are younger by a margin are there.
 - No write goes without a confirmation for longer than `--max-wait` seconds, and none is refused for a reason that isn't
   expected: a server that is stopped, hands over, was replaced, or is a replica. The table counts refusals by reason.
+
+A pair during which the machine slept is dropped, neither passed nor failed, since a server that sleeps keeps none of
+the times that the checks expect. The steady clock stops during a sleep and the wall clock doesn't, so the script notices
+it by itself. The table shows such pairs as slept, and a run in which every pair slept fails.
 
 `--break` breaks one check on purpose, such as deleting one confirmed point, to show that it notices: the run must
 fail. `--trial` runs both builds from one program, to try the script itself without a second build. It needs Python
@@ -64,6 +70,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
 POINTS = 'upgrade.points{client="writer"}'
 EXPIRING = 'upgrade.expiring{client="writer"}'
@@ -83,6 +90,10 @@ START_SECONDS = 120
 # a replica. Any other reason fails the run.
 EXPECTED_REFUSALS = {"no connection", "no answer", "READ_ONLY", "REPLACED", "SHUTTING_DOWN", "NOT_PRIMARY"}
 KILLS = ["catching up", "promoting", "promoted", "following"]
+# A pair is dropped if the wall clock went this much further than the steady clock: the machine slept, or the wall
+# clock was set.
+SLEEP_SECONDS = 2.0
+ROLLUP_SECONDS = 30
 BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal"]
 
 
@@ -101,6 +112,11 @@ def free_ports(count):
 
 def now_ms():
     return time.time_ns() // 1_000_000
+
+
+def clock_gap():
+    """How far the wall clock is ahead of the steady clock, in seconds. It grows by the length of each sleep."""
+    return time.time() - time.monotonic()
 
 
 class Connection:
@@ -277,6 +293,16 @@ class Server:
         values = words[4:4 + 2 * int(words[3])]
         return {int(values[i]): float(values[i + 1]) for i in range(0, len(values), 2)}
 
+    def rollup_status(self):
+        """How far the rollup is, as `/status` describes it."""
+        try:
+            with urllib.request.urlopen(f"http://{self.status}/status", timeout=5.0) as response:
+                text = response.read().decode()
+        except OSError as error:
+            return f"no status: {error}"
+        match = re.search(rf"{re.escape(ROLLUP)} (complete=\S+ frozen=\S+ waiting_segments=\S+)", text)
+        return match[1] if match else "no rollup in the status"
+
     def set_aside(self, program):
         """The points that files in `replaced/` name, by series and timestamp, as `nova-server changes` prints them."""
         named = {}
@@ -410,12 +436,12 @@ class Writer:
 class Pair:
     """Two servers in directories of their own, with a writer, and what happened to them."""
 
-    def __init__(self, run, name):
+    def __init__(self, run, name, directory):
         self.run = run
         self.options = run.options
         self.random = run.random
         self.name = name
-        self.directory = run.work / name
+        self.directory = run.work / directory
         self.a = Server("a", self.directory)
         self.b = Server("b", self.directory)
         self.primary, self.replica = self.a, self.b
@@ -425,7 +451,16 @@ class Pair:
         self.promote_killed = False
         self.old_replica = "-"
         self.excused = 0
+        self.rollup_waits = []
+        # Whether a server of the pair ran the earlier build.
+        self.ran_earlier = False
         self.started = time.monotonic()
+        self.gap = clock_gap()
+
+    def slept(self):
+        """The seconds that the machine slept, or the wall clock was set, since the pair began; 0 if hardly any."""
+        seconds = clock_gap() - self.gap
+        return seconds if abs(seconds) > SLEEP_SECONDS else 0.0
 
     def begin(self, program):
         retention = self.options.retention
@@ -542,6 +577,21 @@ class Pair:
             time.sleep(0.2)
         self.upgrade_replica(program, None)
 
+    def wrong_rollup(self, server, model, start, last):
+        """What is wrong with the rollup on a server, or None."""
+        sums, counts = server.periods("SUM", start, last), server.periods("COUNT", start, last)
+        if self.options.break_check == "rollup":
+            sums[next(iter(sums))] += 1
+        for period, (total, count) in sorted(model.items()):
+            if sums.get(period) != total or counts.get(period) != count:
+                return (
+                    f"the rollup on {server.name} has {sums.get(period)} and {counts.get(period)} for the period at "
+                    f"{period}, and its points {total:g} and {count}"
+                )
+        if set(sums) - set(model) or set(counts) - set(model):
+            return f"the rollup on {server.name} has periods without points"
+        return None
+
     def check(self, program):
         """The checks of the module's description. Returns how many points were confirmed."""
         options, writer = self.options, self.writer
@@ -561,6 +611,10 @@ class Pair:
             ok(primary.ask(f"WRITE {POINTS} {last + 1} 7"), "WRITE")
         if breaking == "kept":
             ok(primary.ask("RETENTION SET upgrade.expiring 1s"), "RETENTION SET")
+        if self.random.random() < 0.5:
+            self.kills["restart before the check"] += 1
+            replica.stop()
+            replica.start(replica.program, primary)
         # Once the writer has stopped, both servers come to the same position.
         wait_until(
             "both servers have the same position",
@@ -603,7 +657,8 @@ class Pair:
             differing = sorted(set(on_primary.items()) ^ set(on_replica.items()))
             raise Failure(f"{len(differing)} points differ between the servers, the first {differing[0]}")
 
-        # The rollup has the sum and the count of each period, as the points give them.
+        # The rollup has the sum and the count of each period, as the points give them. In a pair that ran the earlier
+        # build, it may take ROLLUP_SECONDS to agree, and the time it took is shown.
         model = collections.defaultdict(lambda: [0.0, 0])
         for timestamp, number in on_primary.items():
             period = model[timestamp - timestamp % ROLLUP_MS]
@@ -611,17 +666,19 @@ class Pair:
             period[1] += 1
         start = first - first % ROLLUP_MS
         for server in (primary, replica):
-            sums, counts = server.periods("SUM", start, last), server.periods("COUNT", start, last)
-            if breaking == "rollup":
-                sums[next(iter(sums))] += 1
-            for period, (total, count) in sorted(model.items()):
-                if sums.get(period) != total or counts.get(period) != count:
-                    raise Failure(
-                        f"the rollup on {server.name} has {sums.get(period)} and {counts.get(period)} for the period at "
-                        f"{period}, and its points {total:g} and {count}"
-                    )
-            if set(sums) - set(model) or set(counts) - set(model):
-                raise Failure(f"the rollup on {server.name} has periods without points")
+            began = time.monotonic()
+            while True:
+                wrong = self.wrong_rollup(server, model, start, last)
+                if wrong is None:
+                    break
+                if not self.ran_earlier or time.monotonic() - began > ROLLUP_SECONDS:
+                    waited = time.monotonic() - began
+                    raise Failure(f"{wrong}, after {waited:.0f} s; its status: {server.rollup_status()}")
+                time.sleep(1)
+            waited = time.monotonic() - began
+            if waited > 0.5:
+                print(f"{self.name}: the rollup on {server.name} agreed after {waited:.1f} s", file=sys.stderr)
+                self.rollup_waits.append(waited)
 
         # The points with a retention: the old ones are gone, the young ones there, on both.
         retention_ms = milliseconds(options.retention)
@@ -653,6 +710,7 @@ class Run:
         self.refusals = collections.Counter()
         self.longest_wait = 0.0
         self.pairs = []
+        self.slept = 0
 
     def kill_for_round(self):
         if self.random.random() < self.options.kill_chance:
@@ -660,13 +718,18 @@ class Run:
         return None
 
     def checked(self, pair, program, body):
-        """Runs a pair, checks it, and deletes it if everything was right. A failed pair keeps its directories."""
+        """Runs a pair, checks it, and deletes it if everything was right. A failed pair keeps its directories. A pair
+        during which the machine slept is deleted whatever its checks found."""
         self.pairs.append(pair)
         confirmed = None
         try:
             body()
             time.sleep(1)
             confirmed = pair.check(program)
+        except Failure as failure:
+            if not pair.slept():
+                raise
+            print(f"{pair.name}: dropped, the machine slept; it would have failed: {failure}", file=sys.stderr)
         finally:
             pair.stop()
             self.note(pair, confirmed)
@@ -675,14 +738,20 @@ class Run:
 
     def upgrade_round(self, number):
         options = self.options
-        pair = Pair(self, f"round {number}")
-        pair.directory = self.work / f"round-{number}"
+        pair = Pair(self, f"round {number}", f"round-{number}")
         pair.order = "replica first" if number % 2 else "primary first"
         kill = self.kill_for_round()
 
+        writing = options.round_seconds
+        if options.break_check == "gone" and number == 1:
+            # Long enough for points that the check expects to be gone, and that the servers still keep.
+            writing = max(writing, (milliseconds(options.retention) + GONE_MARGIN_MS) / 1000 + 5)
+
+        pair.ran_earlier = options.old != options.new
+
         def body():
             pair.begin(options.old)
-            time.sleep(options.round_seconds)
+            time.sleep(writing)
             if pair.order == "replica first":
                 pair.upgrade_replica(options.new, kill)
                 pair.switch(options.new, kill)
@@ -695,7 +764,7 @@ class Run:
     def long_pair(self, deadline):
         """One pair on today's build until the deadline, with switches, restarts and kills."""
         options = self.options
-        pair = Pair(self, "long")
+        pair = Pair(self, "long", "long")
         pair.order = "today's only"
         program = options.new
 
@@ -728,8 +797,12 @@ class Run:
             self.refusals.update(pair.writer.refusals)
             self.longest_wait = max(self.longest_wait, pair.writer.longest_wait)
         kills = ", ".join(f"{count} {kill}" for kill, count in sorted(pair.kills.items())) or "-"
+        slept = pair.slept()
+        if slept:
+            self.slept += 1
         self.rows.append(
-            (pair.name, pair.order, kills, pair.old_replica, pair.excused, time.monotonic() - pair.started, confirmed),
+            (pair.name, pair.order, kills, pair.old_replica, pair.excused, time.monotonic() - pair.started, confirmed,
+             slept),
         )
 
     def main(self):
@@ -748,13 +821,17 @@ class Run:
             directories = ", ".join(str(pair.directory) for pair in self.pairs)
             raise Failure(f"{failure}. Kept: {directories}") from None
         self.table()
+        if self.slept == len(self.rows):
+            raise Failure("the machine slept during every pair, so nothing was checked")
 
     def table(self):
-        print(f"{'pair':<9} {'order':<14} {'kills':<30} {'old replica':<11} {'set aside':>9} {'seconds':>8} "
+        print(f"{'pair':<9} {'order':<14} {'kills and restarts':<36} {'old replica':<11} {'set aside':>9} {'seconds':>8} "
               f"{'confirmed':>10}")
-        for name, order, kills, old_replica, excused, seconds, confirmed in self.rows:
-            shown = "failed" if confirmed is None else str(confirmed)
-            print(f"{name:<9} {order:<14} {kills:<30} {old_replica:<11} {excused:>9} {seconds:>8.1f} {shown:>10}")
+        for name, order, kills, old_replica, excused, seconds, confirmed, slept in self.rows:
+            shown = f"slept {slept:.0f} s" if slept else "failed" if confirmed is None else str(confirmed)
+            print(f"{name:<9} {order:<14} {kills:<36} {old_replica:<11} {excused:>9} {seconds:>8.1f} {shown:>10}")
+        if self.slept:
+            print(f"dropped because the machine slept: {self.slept} of {len(self.rows)} pairs")
         print(f"longest wait for a confirmed write: {self.longest_wait:.1f} s, of at most {self.options.max_wait:g} s")
         print("refused writes by reason:")
         for reason, count in sorted(self.refusals.items()):
