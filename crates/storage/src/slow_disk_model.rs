@@ -17,14 +17,15 @@
 //! its way, such as Linux's throttling of write-back. Linux decides with `scripts/slow_disk.sh`.
 //!
 //! Run it with `cargo test --release -p nova-storage --lib slow_disk_model -- --ignored --nocapture`.
-//! `NOVA_MODEL_SECONDS` sets the length of a run (20), and `NOVA_MODEL_ROUNDS` the rounds (3).
+//! `NOVA_MODEL_SECONDS` sets the length of a run (20), and `NOVA_MODEL_ROUNDS` the rounds (3). The normal tests only
+//! check with short runs that the model works.
 
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::Write,
-    os::unix::fs::MetadataExt,
-    path::Path,
+    os::unix::fs::{DirEntryExt, MetadataExt},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -50,6 +51,8 @@ enum Mode {
 
 /// One queue for all of the disk.
 struct Disk {
+    /// Files elsewhere aren't on this disk. They belong to tests that run at the same time.
+    directory: PathBuf,
     bytes_per_second: f64,
     operation: Duration,
     mode: Mode,
@@ -103,9 +106,19 @@ impl Disk {
         queued
     }
 
-    fn sync_file(&self, file: &File) {
-        let Ok(metadata) = file.metadata() else {
-            return;
+    /// Returns what the system knows about a file, if it is on this disk.
+    fn metadata(&self, file: &File) -> Option<Metadata> {
+        let metadata = file.metadata().ok()?;
+        let mut files = fs::read_dir(&self.directory).ok()?.flatten();
+        files
+            .any(|entry| entry.ino() == metadata.ino())
+            .then_some(metadata)
+    }
+
+    /// Returns whether the file is on this disk.
+    fn sync_file(&self, file: &File) -> bool {
+        let Some(metadata) = self.metadata(file) else {
+            return false;
         };
         let is_log = thread::current()
             .name()
@@ -128,21 +141,27 @@ impl Disk {
             done
         };
         wait_until(done);
+        true
     }
 
-    fn sync_directory(&self) {
+    /// Returns whether the directory is on this disk.
+    fn sync_directory(&self, directory: &Path) -> bool {
+        if directory != self.directory {
+            return false;
+        }
         let done = {
             let mut state = self.lock();
             self.queue(&mut state, 0, 1)
         };
         wait_until(done);
+        true
     }
 
     fn write_back(&self, file: &File, offset: u64, len: u64) {
         if self.mode == Mode::Parts {
             return;
         }
-        let Ok(metadata) = file.metadata() else {
+        let Some(metadata) = self.metadata(file) else {
             return;
         };
         let before = {
@@ -218,6 +237,9 @@ fn merge(directory: &Path, bytes_per_second: Option<f64>, stop: &AtomicBool) -> 
     written
 }
 
+/// The bytes and the operations per second of a disk.
+type Speed = (f64, f64);
+
 /// What one run measured.
 struct Measured {
     waits: Vec<Duration>,
@@ -227,16 +249,22 @@ struct Measured {
     merged: f64,
 }
 
-fn run(disk: Disk, merge_speed: Option<f64>, seconds: u64) -> Measured {
+fn run(speed: Speed, mode: Mode, merge_speed: Option<f64>, length: Duration) -> Measured {
     let directory = tempdir().unwrap();
-    let disk = Arc::new(disk);
+    let disk = Arc::new(Disk {
+        directory: directory.path().to_owned(),
+        bytes_per_second: speed.0,
+        operation: Duration::from_secs_f64(1.0 / speed.1),
+        mode,
+        state: Mutex::default(),
+    });
     let syncs = Arc::clone(&disk);
     let watch_syncs = watch(move |synced| {
-        match synced {
+        let is_here = match synced {
             Synced::File(file) => syncs.sync_file(file),
-            Synced::Directory(_) => syncs.sync_directory(),
-        }
-        Some(Ok(()))
+            Synced::Directory(directory) => syncs.sync_directory(directory),
+        };
+        is_here.then_some(Ok(()))
     });
     let pieces = Arc::clone(&disk);
     let watch_pieces =
@@ -276,7 +304,7 @@ fn run(disk: Disk, merge_speed: Option<f64>, seconds: u64) -> Measured {
                 .unwrap()
         })
         .collect();
-    thread::sleep(Duration::from_secs(seconds));
+    thread::sleep(length);
     stop.store(true, Ordering::Relaxed);
     let mut waits: Vec<_> = writers
         .into_iter()
@@ -299,34 +327,25 @@ fn run(disk: Disk, merge_speed: Option<f64>, seconds: u64) -> Measured {
     }
 }
 
-#[test]
-#[ignore = "takes minutes; run it by name"]
-fn a_synchronization_of_the_log_waits_behind_a_merge() {
-    let seconds =
-        std::env::var("NOVA_MODEL_SECONDS").map_or(20, |seconds| seconds.parse().unwrap());
-    let rounds = std::env::var("NOVA_MODEL_ROUNDS").map_or(3, |rounds| rounds.parse().unwrap());
+/// Measures each way of writing with each disk and each speed of the merge, and prints a line for each.
+fn compare(length: Duration, rounds: u32) -> Vec<Measured> {
     println!(
         "round  disk  merge  mode     writes: 50%, 99%, longest (ms)  log syncs in the queue: 99%, longest (ms)  \
          deepest queue  disk busy  merged"
     );
+    let mut all = Vec::new();
     for round in 1..=rounds {
-        for (bytes_per_second, operations_per_second) in [(20e6, 200.0), (125e6, 3_000.0)] {
+        for speed in [(20e6, 200.0), (125e6, 3_000.0)] {
             for merge_speed in [Some(40e6), None] {
                 // In turns, so that a machine that gets slower affects all alike.
                 for mode in [Mode::Parts, Mode::Started, Mode::Two] {
-                    let disk = Disk {
-                        bytes_per_second,
-                        operation: Duration::from_secs_f64(1.0 / operations_per_second),
-                        mode,
-                        state: Mutex::default(),
-                    };
-                    let measured = run(disk, merge_speed, seconds);
-                    let speed =
+                    let measured = run(speed, mode, merge_speed, length);
+                    let merge =
                         merge_speed.map_or("all".to_owned(), |speed| format!("{:.0}", speed / 1e6));
                     println!(
-                        "{round:>5}  {:>4}  {speed:>5}  {:<7}  {:>7.2} {:>7.2} {:>7.1}  {:>7.2} {:>7.1}  {:>5.1} MiB  \
+                        "{round:>5}  {:>4}  {merge:>5}  {:<7}  {:>7.2} {:>7.2} {:>7.1}  {:>7.2} {:>7.1}  {:>5.1} MiB  \
                          {:>4.0}%  {:>5.1} MB/s",
-                        bytes_per_second / 1e6,
+                        speed.0 / 1e6,
                         format!("{mode:?}").to_lowercase(),
                         milliseconds(percentile(&measured.waits, 0.5)),
                         milliseconds(percentile(&measured.waits, 0.99)),
@@ -337,8 +356,35 @@ fn a_synchronization_of_the_log_waits_behind_a_merge() {
                         measured.busy,
                         measured.merged,
                     );
+                    all.push(measured);
                 }
             }
         }
+    }
+    all
+}
+
+#[test]
+#[ignore = "takes minutes; run it by name"]
+fn a_synchronization_of_the_log_waits_behind_a_merge() {
+    let number = |name, default| std::env::var(name).map_or(default, |text| text.parse().unwrap());
+    let seconds = number("NOVA_MODEL_SECONDS", 20);
+    compare(
+        Duration::from_secs(seconds.into()),
+        number("NOVA_MODEL_ROUNDS", 3),
+    );
+}
+
+/// Such short runs say nothing about the disk, only that the model sees every write to the log and nothing of others.
+#[test]
+fn the_model_sees_every_write_to_the_log() {
+    let all = compare(Duration::from_millis(100), 1);
+    assert_eq!(all.len(), 12);
+    for measured in all {
+        assert_eq!(measured.log_syncs.len(), measured.waits.len());
+        assert!(measured.merged > 0.0);
+        // A write takes at least as long as its synchronization, and both are in order.
+        let mut pairs = measured.waits.iter().zip(&measured.log_syncs);
+        assert!(pairs.all(|(write, sync)| write >= sync));
     }
 }

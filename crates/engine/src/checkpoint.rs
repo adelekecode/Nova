@@ -2954,6 +2954,17 @@ pub mod tests {
         check(&engine, &model, "with the block back");
     }
 
+    /// Tests that wait for the background thread for too long show this.
+    #[test]
+    fn an_idle_background_thread_says_so() {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_limits(directory.path(), limits(4)).unwrap();
+        wait_until_idle(&engine);
+        let state = engine.shared.signals.describe();
+        assert!(state.starts_with("busy false, "), "{state}");
+        assert!(state.ends_with(", next merge in None"), "{state}");
+    }
+
     /// A read can find a block damaged in a segment that a merge replaces before the block is read again. Then nothing
     /// is left to note.
     #[test]
@@ -2963,14 +2974,12 @@ pub mod tests {
         let mut model = Model::new();
         let mut operations = operations().into_iter().cycle();
         let mut write_until = |is_done: &dyn Fn() -> bool| {
-            for operation in operations.by_ref().take(1000) {
+            let is_reached = operations.by_ref().take(1000).any(|operation| {
                 apply(&engine, &mut model, &operation);
                 wait_until_idle(&engine);
-                if is_done() {
-                    return;
-                }
-            }
-            panic!("too few segments");
+                is_done()
+            });
+            assert!(is_reached, "too few segments");
         };
         write_until(&|| engine.disk_segment_count() == 1);
         // Opened apart from the engine, which would keep the file for as long as a view has its own.
@@ -3255,13 +3264,11 @@ pub mod tests {
                 (1, 1)
             );
             for index in 0..SERIES.len() {
-                let [missing] = &incomplete(&engine, index, i64::MIN, i64::MAX)[..] else {
-                    panic!("{index}");
-                };
-                assert_eq!(
-                    (missing.range.start(), missing.range.end(), missing.points),
-                    (start, end, points)
-                );
+                let missing: Vec<_> = incomplete(&engine, index, i64::MIN, i64::MAX)
+                    .iter()
+                    .map(|missing| (missing.range.start(), missing.range.end(), missing.points))
+                    .collect();
+                assert_eq!(missing, [(start, end, points)], "{index}");
             }
             let after = incomplete(&engine, 0, span.1 + 1, i64::MAX);
             assert_eq!(after.is_empty(), start == span.0);
