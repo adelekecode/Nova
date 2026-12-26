@@ -561,6 +561,23 @@ fn the_writes_of_a_log_end_before_the_marks_that_end_it() {
     assert_eq!(writes_end(&path, &ended), written.len());
 }
 
+/// A disk that a panic left locked doesn't answer for what isn't on it, so the tests of other disks go on.
+#[test]
+fn a_disk_that_a_panic_left_locked_doesnt_stop_others() {
+    let (disk, _watch) = Disk::new(State::default(), Progress::default(), true, Space::Plenty);
+    let panicked = Arc::clone(&disk);
+    let _ = thread::spawn(move || {
+        let _inner = panicked.lock();
+        panic!("a test that failed");
+    })
+    .join();
+    assert!(disk.inner.is_poisoned());
+    let other = tempdir().unwrap();
+    assert!(disk.sync(Synced::Directory(other.path())).is_none());
+    let file = File::create(other.path().join("file")).unwrap();
+    assert!(disk.sync(Synced::File(&file)).is_none());
+}
+
 /// A log that lacks only the mark that ends it has one fate while the next one holds only marks, and all of them once
 /// that one has a write.
 #[test]
@@ -870,10 +887,14 @@ impl Disk {
             // Other tests run at the same time, and some need a synchronization to fail.
             Synced::File(file) => self.has(file),
         };
+        // Every synchronization of every test asks every disk. One that a panic left locked must not take others along.
+        if !is_mine {
+            return None;
+        }
         let mut inner = self.lock();
         // Without images, nobody asks what is durable.
-        if !is_mine || inner.images.is_none() {
-            return is_mine.then_some(Ok(()));
+        if inner.images.is_none() {
+            return Some(Ok(()));
         }
         inner.update(root);
         let event = match synced {
