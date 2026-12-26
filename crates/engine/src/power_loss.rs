@@ -9,15 +9,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs::{self, File},
-    io::{self, Write as _},
+    fs::{self, File, OpenOptions},
+    io::{self, Read as _, Seek as _, Write as _},
     mem,
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicUsize, Ordering::Relaxed, Ordering::SeqCst},
     },
     thread,
     time::{Duration, Instant},
@@ -275,24 +275,113 @@ impl State {
         tree
     }
 
-    /// Returns which file has which number, and all of them opened. See [`Inner::open`].
+    /// Makes the directory hold exactly this state. Returns which file has which number, and all of them opened. See
+    /// [`Inner::open`]. In a directory of an image before, files that are the same stay, since creating and deleting
+    /// files is most of what a test of an image costs.
     fn write(&self, directory: &Path) -> (HashMap<u64, usize>, Vec<File>) {
+        let mut found = BTreeMap::new();
+        all_in(directory, Path::new(""), &mut found);
+        // Those inside first, so a directory is empty once it goes.
+        for (path, is_directory) in found.iter().rev() {
+            let is_kept = match self.now.get(path) {
+                Some(Node::Directory) => *is_directory,
+                Some(Node::File(_)) => !is_directory,
+                None => false,
+            };
+            if !is_kept {
+                let path = directory.join(path);
+                if *is_directory {
+                    fs::remove_dir_all(path).unwrap();
+                } else {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+        }
         let (mut numbers, mut open) = (HashMap::new(), Vec::new());
         for (path, node) in &self.now {
+            let is_there = found.contains_key(path);
             let path = directory.join(path);
             match node {
+                Node::Directory if is_there => {}
                 Node::Directory => fs::create_dir(path).unwrap(),
                 Node::File(file) => {
-                    // Opened once, since creating files is most of what a test of an image does.
-                    let mut opened = File::create_new(path).unwrap();
-                    opened.write_all(&self.files[*file].now).unwrap();
+                    let contents = &self.files[*file].now;
+                    let opened = is_there.then(|| same_file(&path, contents)).flatten();
+                    let opened = opened.unwrap_or_else(|| {
+                        if is_there {
+                            fs::remove_file(&path).unwrap();
+                        }
+                        // Opened once, since creating files is most of what a test of an image does.
+                        let mut created = File::create_new(&path).unwrap();
+                        created.write_all(contents).unwrap();
+                        created
+                    });
                     numbers.insert(opened.metadata().unwrap().ino(), *file);
                     open.push(opened);
                 }
             }
         }
+        // Now and then, nothing of the image before is left.
+        if WRITTEN.fetch_add(1, Relaxed).is_multiple_of(32) {
+            let mut found = BTreeMap::new();
+            all_in(directory, Path::new(""), &mut found);
+            let wanted = self
+                .now
+                .iter()
+                .map(|(path, node)| (path.clone(), *node == Node::Directory));
+            assert!(
+                found.into_iter().eq(wanted),
+                "the directory isn't the image"
+            );
+            for (path, node) in &self.now {
+                if let Node::File(file) = node {
+                    let contents = fs::read(directory.join(path)).unwrap();
+                    assert!(
+                        contents == self.files[*file].now,
+                        "{} differs",
+                        path.display()
+                    );
+                }
+            }
+        }
         (numbers, open)
     }
+}
+
+/// How often a state was written, to check now and then that nothing of the one before is left.
+static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Adds what is in the directory, and whether each is a directory, also the reserve.
+fn all_in(root: &Path, directory: &Path, found: &mut BTreeMap<PathBuf, bool>) {
+    for entry in fs::read_dir(root.join(directory)).unwrap() {
+        let entry = entry.unwrap();
+        let path = directory.join(entry.file_name());
+        let is_directory = entry.file_type().unwrap().is_dir();
+        found.insert(path.clone(), is_directory);
+        if is_directory {
+            all_in(root, &path, found);
+        }
+    }
+}
+
+/// Returns the file opened, after writing the contents unless it has them already, if nothing else is the same file.
+fn same_file(path: &Path, contents: &[u8]) -> Option<File> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return None;
+    }
+    let is_same = metadata.len() == contents.len() as u64 && {
+        let mut now = Vec::with_capacity(contents.len());
+        file.read_to_end(&mut now).ok()?;
+        now == contents
+    };
+    if !is_same {
+        file.set_len(0).ok()?;
+        file.rewind().ok()?;
+        file.write_all(contents).ok()?;
+    }
+    Some(file)
 }
 
 impl Contents {
@@ -556,7 +645,8 @@ struct Image {
 
 /// Takes the place of a disk for one directory.
 struct Disk {
-    directory: TempDir,
+    /// Always there, until it is taken for the next image.
+    directory: Option<TempDir>,
     /// The path of the directory without symbolic links.
     root: PathBuf,
     inner: Mutex<Inner>,
@@ -608,11 +698,22 @@ struct Images {
 
 impl Disk {
     fn new(state: State, progress: Progress, collect: bool, space: Space) -> (Arc<Self>, Watch) {
-        let directory = tempdir().unwrap();
+        Self::new_in(None, state, progress, collect, space)
+    }
+
+    /// Does the same as [`Disk::new`], in the directory of a disk before if there is one.
+    fn new_in(
+        directory: Option<TempDir>,
+        state: State,
+        progress: Progress,
+        collect: bool,
+        space: Space,
+    ) -> (Arc<Self>, Watch) {
+        let directory = directory.unwrap_or_else(|| tempdir().unwrap());
         let (numbers, open) = state.write(directory.path());
         let disk = Arc::new(Self {
             root: directory.path().canonicalize().unwrap(),
-            directory,
+            directory: Some(directory),
             inner: Mutex::new(Inner {
                 state,
                 numbers,
@@ -630,8 +731,12 @@ impl Disk {
         (disk, watch)
     }
 
+    fn path(&self) -> &Path {
+        self.directory.as_ref().unwrap().path()
+    }
+
     fn database(&self) -> PathBuf {
-        self.directory.path().join(DATABASE)
+        self.path().join(DATABASE)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -640,7 +745,7 @@ impl Disk {
 
     /// Returns how it went if this was about something on this disk.
     fn sync(&self, synced: Synced<'_>) -> Option<io::Result<()>> {
-        let root = self.directory.path();
+        let root = self.path();
         let is_mine = match synced {
             Synced::Directory(path) => path.starts_with(root),
             // Other tests run at the same time, and some need a synchronization to fail.
@@ -708,7 +813,7 @@ impl Disk {
     /// torn, and it holds nothing of this step.
     fn confirm(&self, number: usize) {
         let mut inner = self.lock();
-        inner.update(self.directory.path());
+        inner.update(self.path());
         inner.progress.confirmed = number + 1;
         let state = &inner.state;
         let mut logs: Vec<_> = state
@@ -766,7 +871,7 @@ impl Disk {
 
     fn collect(&self, event: &str) {
         let mut inner = self.lock();
-        inner.update(self.directory.path());
+        inner.update(self.path());
         inner.collect(event);
     }
 }
@@ -1248,11 +1353,7 @@ impl Test {
             let removed = engine.shared.hook.removed_newer_logs.load(SeqCst);
             self.removed_newer_logs.fetch_add(removed, SeqCst);
         }
-        opened.map_err(|error| {
-            error
-                .to_string()
-                .replace(disk.directory.path().to_str().unwrap(), "")
-        })
+        opened.map_err(|error| error.to_string().replace(disk.path().to_str().unwrap(), ""))
     }
 
     /// Does one step, which only counts as stored once it is confirmed.
@@ -1282,8 +1383,15 @@ impl Test {
 
     /// Opens a database in some state, and checks that everything confirmed is there. Then goes on
     /// with the next step. Returns what went wrong, and further images of what can go wrong until then.
-    fn recover(&self, image: &Image, collect: bool) -> (Option<String>, Images) {
-        let (disk, watch) = Disk::new(image.state.clone(), image.progress, collect, Space::Plenty);
+    /// Uses the directory of an image before if there is one, and returns that of this one if it can be used again.
+    fn recover(
+        &self,
+        image: &Image,
+        collect: bool,
+        directory: Option<TempDir>,
+    ) -> (Option<String>, Images, Option<TempDir>) {
+        let state = image.state.clone();
+        let (disk, watch) = Disk::new_in(directory, state, image.progress, collect, Space::Plenty);
         let result = check_marks(&disk.database()).and_then(|()| self.open(&disk));
         let result = result.and_then(|engine| {
             let seen = look(&engine);
@@ -1329,7 +1437,9 @@ impl Test {
         let problem = result.err();
         let problem = problem.map(|problem| format!("{}: {problem}", image.context));
         let images = disk.lock().images.take();
-        (problem, images.unwrap_or_default())
+        // Unless something still holds it, such as an engine that wouldn't close.
+        let directory = Arc::into_inner(disk).and_then(|mut disk| disk.directory.take());
+        (problem, images.unwrap_or_default(), directory)
     }
 
     /// Returns whether some changes after the last synchronization of the log are there, and others not. With
@@ -1372,8 +1482,10 @@ impl Test {
             // Most of the time, each waits for the background thread of its database.
             for _ in 0..8 {
                 scope.spawn(|| {
+                    let mut directory = None;
                     while let Some(image) = images.get(next.fetch_add(1, SeqCst)) {
-                        let (problem, found) = self.recover(image, collect);
+                        let (problem, found, left) = self.recover(image, collect, directory);
+                        directory = left;
                         let mut results = results.lock().unwrap();
                         let (problems, images, seen) = &mut *results;
                         if let Some(problem) = problem {
@@ -1480,7 +1592,7 @@ fn of_each_kind(images: Vec<Image>) -> Vec<Image> {
 fn a_disk_only_answers_for_its_own_files() {
     let new = || Disk::new(State::default(), Progress::default(), false, Space::Plenty);
     let ((mine, _mine), (other, _other)) = (new(), new());
-    let path = mine.directory.path().join("file");
+    let path = mine.path().join("file");
     let file = File::create(&path).unwrap();
     assert!(mine.has(&file) && !other.has(&file));
     let renamed = path.with_file_name("renamed");
@@ -1488,7 +1600,7 @@ fn a_disk_only_answers_for_its_own_files() {
     assert!(mine.has(&file) && !other.has(&file));
     fs::remove_file(&renamed).unwrap();
     assert!(!mine.has(&file) && !other.has(&file));
-    let reserve = File::create(mine.directory.path().join(RESERVE)).unwrap();
+    let reserve = File::create(mine.path().join(RESERVE)).unwrap();
     assert!(!mine.has(&reserve) && !other.has(&reserve));
 }
 
