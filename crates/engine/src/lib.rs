@@ -374,6 +374,9 @@ struct Hook {
     /// Replaces the time after which a merge that found no room tries again, unless room returns before.
     #[cfg(test)]
     room_period: Option<Duration>,
+    /// Replaces the time after which the copy of an index that couldn't be written is tried again.
+    #[cfg(test)]
+    copies_retry: Option<Duration>,
     /// Replaces looking at the disk.
     #[cfg(test)]
     disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,

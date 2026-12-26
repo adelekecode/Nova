@@ -6,18 +6,18 @@
 //! RFC 0008 how points expire.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io, mem,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use nova_storage::{
-    Gap, Keep as KeptPoints, ListedSegment, RequiredFiles, Segment as DiskSegment, SegmentTimes,
-    StorageError, segment_number, store_gaps,
+    CopyCheck, CopyFault, CopyState, Gap, Keep as KeptPoints, ListedSegment, RequiredFiles,
+    Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError, segment_number, store_gaps,
 };
 use nova_types::SeriesKey;
 use tracing::{debug, info, warn};
@@ -73,8 +73,15 @@ const KEPT_PERIOD: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
-/// How many copies of indexes are written in one round, so that other work doesn't wait long.
-const COPIES_AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
+/// How long copies of indexes are checked in one round, so that other work doesn't wait long. In tests, each round ends
+/// after the first part of a copy.
+const COPIES_TIME: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 50 });
+/// When to try a copy again that couldn't be checked or written, or that a full disk has no room for.
+const COPIES_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(60 * 60)
+};
 /// How often the notes about damaged logs are read again while there are any, since people delete them by hand.
 const DAMAGED_LOGS_PERIOD: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
 /// How often notes about lost points are checked again.
@@ -601,8 +608,13 @@ pub struct Checkpointer {
     /// When a merged segment was given up since the last attempt to merge, because the disk had no room to list it.
     /// Merging then waits as after any failure, so that the same segment isn't written again at once.
     gave_up_for_room: Option<Instant>,
-    /// Segments whose index has no copy yet.
-    without_index_copy: Vec<Arc<DiskSegment>>,
+    /// Segments whose copies of the index weren't checked since the start, and how far the check of each has come. They
+    /// don't keep files that nothing else uses.
+    index_copies: VecDeque<(Weak<DiskSegment>, CopyCheck)>,
+    /// Those whose copy couldn't be checked or written, and when to try them again, the earliest first.
+    later_index_copies: VecDeque<(Instant, Weak<DiskSegment>)>,
+    /// When a warning last said that this failed.
+    index_copies_warned_at: Option<Instant>,
     /// When to try again to read segments that couldn't be read, if there are any.
     unusable_at: Option<Instant>,
     /// How often that was tried.
@@ -628,12 +640,33 @@ pub struct Checkpointer {
     refusals_seen: u64,
 }
 
+/// What became of the check of the copy of an index.
+enum Checked {
+    /// It is right, or was written again.
+    Done,
+    /// The time for it was over before.
+    Unfinished,
+    /// It has to be written again, but the disk has no room for it.
+    NoRoom,
+}
+
+/// Returns every live segment once, to check the copies of their indexes. Those that have none come first.
+fn copies_to_check(store: &mut SegmentStore) -> VecDeque<(Weak<DiskSegment>, CopyCheck)> {
+    let without = store.take_without_index_copy();
+    let is_without: HashSet<_> = without.iter().map(Arc::as_ptr).collect();
+    let others = store.segments().iter();
+    let others = others.filter(|segment| !is_without.contains(&Arc::as_ptr(segment)));
+    let all = without.iter().chain(others);
+    all.map(|segment| (Arc::downgrade(segment), CopyCheck::default()))
+        .collect()
+}
+
 impl Checkpointer {
     /// Starts the thread. The logs before the store's first log must have been removed.
     pub fn start(shared: Arc<Shared>) -> io::Result<JoinHandle<()>> {
         let mut files = shared.lock_files();
         let first_log = files.store.first_log();
-        let without_index_copy = files.store.take_without_index_copy();
+        let index_copies = copies_to_check(&mut files.store);
         for segment in files.store.segments() {
             if segment.uses_index_copy() {
                 warn!(path = %segment.path().display(), "the index of a segment is damaged, so its copy is used");
@@ -674,7 +707,9 @@ impl Checkpointer {
             expiry_at: Instant::now(),
             given_up: 0,
             gave_up_for_room: None,
-            without_index_copy,
+            index_copies,
+            later_index_copies: VecDeque::new(),
+            index_copies_warned_at: None,
             unusable_at,
             unusable_tries: 0,
             waiting: nova_storage::Waiting::default(),
@@ -727,7 +762,7 @@ impl Checkpointer {
             } else if is_removal_due {
                 self.try_removal();
             }
-            self.write_index_copies();
+            self.check_index_copies();
             // Only what nothing else could make room for.
             self.remove_kept_logs();
             self.read_damaged_logs();
@@ -748,22 +783,103 @@ impl Checkpointer {
         }
     }
 
-    /// Writes the copies of some indexes that have none, and asks for another round if there are more. A segment
-    /// whose copy can't be written gets it after the next start.
-    fn write_index_copies(&mut self) {
-        if self.is_failing() || self.without_index_copy.is_empty() {
+    /// Compares the copies of some indexes with their segments, writes those again that are missing or damaged, and
+    /// asks for another round if there are more. Each segment has its turn once after a start, those without a copy
+    /// first. The start doesn't wait for it.
+    fn check_index_copies(&mut self) {
+        if self.is_failing() {
             return;
         }
-        let start = self.without_index_copy.len().saturating_sub(COPIES_AT_ONCE);
-        for segment in self.without_index_copy.split_off(start) {
-            // If a merge replaced it already, the copy goes with it.
-            if let Err(error) = segment.write_index_copy() {
-                warn!(%error, "failed to write the copy of an index");
+        let started = Instant::now();
+        let later = &mut self.later_index_copies;
+        let due = later.partition_point(|(time, _)| *time <= started);
+        let due = later.drain(..due);
+        self.index_copies
+            .extend(due.map(|(_, segment)| (segment, CopyCheck::default())));
+        let is_over = || started.elapsed() >= COPIES_TIME;
+        while let Some((waiting, mut check)) = self.index_copies.pop_front() {
+            // It is gone if a merge replaced it. If that happens now, the copy goes with it.
+            let Some(segment) = waiting.upgrade() else {
+                continue;
+            };
+            match self.repair_index_copy(&segment, &mut check, is_over) {
+                Ok(Checked::Done) => {}
+                Ok(Checked::Unfinished) => self.index_copies.push_front((waiting, check)),
+                Ok(Checked::NoRoom) => {
+                    debug!(
+                        path = %segment.path().display(),
+                        "the disk has no room for the copy of a segment's index now"
+                    );
+                    self.check_index_copy_later(waiting);
+                }
+                // Damaged since the start. Then the copy is all there is, and nothing has touched it.
+                Err(error @ StorageError::Damaged { .. }) => {
+                    warn!(%error, "a segment is damaged, so the copy of its index stays as it is");
+                }
+                Err(error) => {
+                    // Often all fail for the same reason, and one warning is enough for that.
+                    let warned_at = self.index_copies_warned_at;
+                    if warned_at.is_none_or(|time| time.elapsed() >= COPIES_RETRY) {
+                        self.index_copies_warned_at = Some(Instant::now());
+                        warn!(
+                            %error,
+                            retry = ?COPIES_RETRY,
+                            "failed to check the copy of an index or to write it again"
+                        );
+                    } else {
+                        debug!(%error, "failed to check the copy of an index or to write it again");
+                    }
+                    self.check_index_copy_later(waiting);
+                }
+            }
+            if is_over() {
+                break;
             }
         }
-        if !self.without_index_copy.is_empty() {
+        if !self.index_copies.is_empty() {
             self.shared.signals.request();
         }
+    }
+
+    /// Tries the copy of a segment's index again after a while. The others don't wait for it.
+    fn check_index_copy_later(&mut self, segment: Weak<DiskSegment>) {
+        #[cfg(not(test))]
+        let retry = COPIES_RETRY;
+        #[cfg(test)]
+        let retry = self.shared.hook.copies_retry.unwrap_or(COPIES_RETRY);
+        self.later_index_copies
+            .push_back((Instant::now() + retry, segment));
+    }
+
+    /// Goes on with the check of the copy of a segment's index until the time is over, and writes the copy again if it is
+    /// missing or damaged. The segment is checked first.
+    fn repair_index_copy(
+        &self,
+        segment: &DiskSegment,
+        check: &mut CopyCheck,
+        is_over: impl FnMut() -> bool,
+    ) -> Result<Checked, StorageError> {
+        let fault = match segment.check_index_copy(check, is_over)? {
+            CopyState::Unfinished => return Ok(Checked::Unfinished),
+            CopyState::Intact => return Ok(Checked::Done),
+            CopyState::Faulty(fault) => fault,
+        };
+        // Writes, and what makes room for them, need the last space more.
+        let bytes = segment.index_copy_bytes();
+        if !self.shared.has_room_for_file(bytes, false) {
+            return Ok(Checked::NoRoom);
+        }
+        segment.write_index_copy()?;
+        // Older versions wrote none, which is no damage.
+        if fault != CopyFault::Missing {
+            self.shared.metrics.index_copies_repaired.increment();
+            warn!(
+                path = %segment.path().display(),
+                %fault,
+                "the copy of a segment's index was of no use, so it was written again from the segment"
+            );
+        }
+        Ok(Checked::Done)
     }
 
     /// Reads blocks that may be lost again when that is due, and writes notes about those that stay damaged. Once a
@@ -912,9 +1028,8 @@ impl Checkpointer {
         for segment in &opened {
             info!(path = %segment.path().display(), "a segment that couldn't be read can be read again");
             memory.insert_disk_segment(Arc::clone(segment), files.store.segments());
-            if !segment.has_index_copy() {
-                self.without_index_copy.push(Arc::clone(segment));
-            }
+            let segment = Arc::downgrade(segment);
+            self.index_copies.push_back((segment, CopyCheck::default()));
         }
         memory.set_unusable(&files.store);
         let places = Shared::rollup_places(&files, memory.disk_segments());
@@ -966,6 +1081,7 @@ impl Checkpointer {
             .into_iter()
             .chain(self.removal_at)
             .chain(self.unusable_at)
+            .chain(self.later_index_copies.front().map(|(time, _)| *time))
             .chain(self.kept_due())
             .chain(damaged_logs_at)
             .chain(gaps_at)
@@ -2100,6 +2216,8 @@ impl Drop for ReportStopped<'_> {
 }
 
 pub mod give_up;
+#[cfg(test)]
+mod index_copy_tests;
 #[cfg(test)]
 mod relief_tests;
 

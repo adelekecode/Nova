@@ -183,6 +183,8 @@ pub struct Setup {
     pub segment_points: usize,
     /// Replaces how long a merge that found no room waits, unless room returns before.
     pub room_period: Option<Duration>,
+    /// Replaces how long the copy of an index that couldn't be written waits.
+    pub copies_retry: Option<Duration>,
     /// See [`EngineOptions::give_up_hours`].
     pub give_up_hours: Option<u32>,
 }
@@ -196,6 +198,7 @@ impl Default for Setup {
             delay: Duration::ZERO,
             segment_points: 4,
             room_period: None,
+            copies_retry: None,
             give_up_hours: EngineOptions::default().give_up_hours,
         }
     }
@@ -262,6 +265,7 @@ impl Setup {
             clock: Some(Box::new(move || clock.now())),
             disk: Some(self.disk.look()),
             room_period: self.room_period,
+            copies_retry: self.copies_retry,
             ..hook(call)
         };
         Engine::open_with_hook(directory, options, hook).unwrap()
