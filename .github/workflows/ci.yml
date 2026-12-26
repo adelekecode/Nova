@@ -50,8 +50,8 @@ jobs:
       # All failures at once, instead of those of the first crate that has one. The tests of lost power make every image
       # of the disk themselves and don't depend on what the disk does, but creating and deleting the files of each image
       # is most of their time. So they run on a disk in memory, and all others on the real disk, which is part of what
-      # they test. The build is a step of its own, so that the tests of lost power also run after another test failed, but
-      # not after the build did.
+      # they test. The build is a step of its own, so that the tests of lost power also run after another test failed,
+      # but not after the build did.
       - name: Build the tests
         id: build
         run: cargo test --workspace --all-features --no-run
@@ -212,7 +212,9 @@ jobs:
       - name: Build the tests
         id: build
         run: cargo test --workspace --all-features --no-run
-      - run: cargo nextest run --workspace --all-features --profile ci -E 'not (package(nova-engine) & test(/^power_loss::/))'
+      - run: |
+          cargo nextest run --workspace --all-features --profile ci \
+            -E 'not (package(nova-engine) & test(/^power_loss::/))'
       - name: Test lost power on the disk in memory
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -508,26 +510,63 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      # As in the job above, the tests of lost power run on a disk in memory, after all others on the real disk. Both
+      # runs add to the same profiles, from programs built once, which cargo-llvm-cov's environment instruments.
+      - name: Build the tests
+        id: build
+        run: |
+          cargo llvm-cov show-env --export-prefix > "$RUNNER_TEMP/coverage-env"
+          . "$RUNNER_TEMP/coverage-env"
+          cargo llvm-cov clean --workspace
+          cargo test --workspace --all-features --lib --bins --tests --no-run
+      - name: Test
+        run: |
+          . "$RUNNER_TEMP/coverage-env"
+          cargo test --workspace --all-features --lib --bins --tests --no-fail-fast -- --skip 'power_loss::'
+      - name: Test lost power on a disk in memory
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          . "$RUNNER_TEMP/coverage-env"
+          scripts/peak_use.sh /dev/shm env TMPDIR=/dev/shm \
+            cargo test -p nova-engine --all-features --lib --bins --tests --no-fail-fast 'power_loss::'
+      # Listing runs the programs too, so what they write goes elsewhere than the profiles of the tests.
+      - name: Check that the two runs ran every test once
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          . "$RUNNER_TEMP/coverage-env"
+          export LLVM_PROFILE_FILE="$RUNNER_TEMP/listing-%p.profraw"
+          list() { cargo test --all-features --lib --bins --tests "$@" | grep ': test$'; }
+          diff <(list --workspace -- --list --format terse | sort) \
+            <({ list --workspace -- --list --format terse --skip 'power_loss::'
+                list -p nova-engine -- --list --format terse 'power_loss::'; } | sort)
       # Some tests kill a server, which can be while it writes what it ran, so a file that can't be read is left out.
       # That can only lower the figures below.
-      - run: >-
-          cargo llvm-cov --failure-mode all --workspace --all-features --no-fail-fast --lcov --output-path lcov.info
-      - name: Summarize
+      - name: Report
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
+          . "$RUNNER_TEMP/coverage-env"
+          cargo llvm-cov report --failure-mode all --lcov --output-path lcov.info
+      - name: Summarize
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          . "$RUNNER_TEMP/coverage-env"
           {
             echo '```text'
             cargo llvm-cov report --failure-mode all --summary-only
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           name: coverage
           path: lcov.info
           if-no-files-found: error
       # The least share of lines that tests have to run, where a mistake can lose data. The figures are
       # those of commit af034b3 from 2026-12-14, rounded down. Raise them when coverage improves. Unit
-      # tests in the same files count too.
+      # tests in the same files count too. If the run of the tests of lost power threw away the profiles of the run
+      # before, only those tests would count, the shares would fall far below these figures, and this check fails.
       - name: Check storage and recovery code
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           check() {
             awk -F: -v path="$1" -v least="$2" '
