@@ -263,7 +263,7 @@ mod tests {
     use super::*;
 
     /// Codes of Nova that nobody who asks the console can get, so one would mean that something is wrong here.
-    const NOT_FOR_CLIENTS: [&str; 44] = [
+    const NOT_FOR_CLIENTS: [&str; 45] = [
         "TLS_NEEDED",
         "INVALID_RULE",
         "PROTOCOL_VERSION",
@@ -296,6 +296,7 @@ mod tests {
         "TOO_MANY_CONNECTIONS",
         "USER_CONNECTION_LIMIT",
         "DELETION_LIMIT",
+        "CHECKPOINT_FAILED",
         "BACKUP_RUNNING",
         "BACKUP_DISK_FULL",
         "BACKUP_FAILED",

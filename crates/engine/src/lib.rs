@@ -67,7 +67,7 @@ pub use copies::{
     MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, checksum as file_checksum,
     install_copy, remove_copies,
 };
-pub use deletions::MAX_DELETIONS;
+pub use deletions::{DeleteRequest, MAX_DELETIONS};
 use deletions::{Deletions, Files, Hidden};
 pub use descriptions::Description;
 use descriptions::Descriptions;
@@ -237,9 +237,9 @@ struct ActiveLog {
     changes: u64,
     /// The number and ID of the term that new logs belong to. Only counts with replication.
     term: (u64, [u8; 16]),
-    /// A command that is in the log, but whose file couldn't be stored. It is carried out again before anything
-    /// else is written.
-    unfinished: Option<Command>,
+    /// The command that is in the log, but whose file couldn't be stored, or all deletions that failed together. They
+    /// are carried out again before anything else is written.
+    unfinished: Option<Vec<Command>>,
     /// What waits for [`ActiveLog::unfinished`].
     after_unfinished: AfterUnfinished,
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
@@ -843,15 +843,28 @@ pub enum EngineError {
     /// together can have the same error.
     #[error(transparent)]
     NotCreated(Arc<StorageError>),
+    /// Storing several changes together failed, so none of them was made. Each of them has this error.
+    #[error(transparent)]
+    Together(Arc<Self>),
     /// A stored description is malformed. The message says how.
     #[error("invalid description of a series: {0}")]
     StoredDescription(String),
-    /// Too many deletions are waiting for their points to be removed, or too many points for the disk. Nothing was
-    /// deleted.
+    /// Too many deletions are waiting for their points to be removed. Nothing was deleted.
     #[error(
-        "too many deletions are waiting for their points to be removed, or points can't be moved to disk"
+        "too many deletions are waiting for their points to be removed from the files, which Nova does in the \
+         background; try again in about {} s", .wait.as_secs()
     )]
-    DeletionLimit,
+    DeletionLimit {
+        /// About how long it takes until there is room for more, in whole seconds.
+        wait: Duration,
+    },
+    /// A deletion has to wait until points in memory are on the disk, and the last attempt to move them there failed.
+    /// Nothing was deleted.
+    #[error(
+        "points can't be moved from memory to disk, and a deletion has to wait for that; Nova keeps trying, so try \
+         again later"
+    )]
+    CheckpointFailed,
     /// The name of a series or a label in a deletion is malformed. Nothing was deleted.
     #[error("a name in the deletion is not valid")]
     InvalidDeletion,
@@ -957,8 +970,10 @@ impl EngineError {
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::DescriptionLimit => "SERIES_LIMIT",
             Self::NotCreated(error) => error.code(),
+            Self::Together(error) => error.code(),
             Self::StoredDescription(_) | Self::StoredDeletion(_) => "CORRUPT",
-            Self::DeletionLimit => "DELETION_LIMIT",
+            Self::DeletionLimit { .. } => "DELETION_LIMIT",
+            Self::CheckpointFailed => "CHECKPOINT_FAILED",
             Self::InvalidDeletion => "INVALID_DELETION",
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
             Self::NeedsNewerVersion(_) => "NEEDS_NEWER_VERSION",
@@ -990,7 +1005,10 @@ impl EngineError {
     /// that this server's settings set, deletions that wait for their points to be removed, and a change that this
     /// version can't read, which a copy from the same primary can't help with either.
     #[must_use]
-    pub const fn needs_copy(&self) -> bool {
+    pub fn needs_copy(&self) -> bool {
+        if let Self::Together(error) = self {
+            return error.needs_copy();
+        }
         matches!(
             self,
             Self::RuleLimit
@@ -1126,9 +1144,8 @@ impl Engine {
         memory.set_deletions(Arc::new(deletions));
         gaps.settle_stored(directory, &store);
         memory.learn_store(&mut store, gaps.wide());
-        let first_log = store.first_log();
         let ((logs, number, wal, missing), previous) =
-            open_logs(directory, first_log, last_deletion, &hook)?;
+            open_logs(directory, store.first_log(), last_deletion, &hook)?;
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
@@ -1833,7 +1850,7 @@ impl Engine {
                 .iter()
                 .any(|result| result.as_ref().is_err_and(EngineError::is_storage_failure))
         {
-            log.unfinished = Some(command);
+            log.unfinished = Some(vec![command]);
         }
         results
     }

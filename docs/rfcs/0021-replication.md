@@ -159,6 +159,10 @@ other way around. So there is a fixed order, in which **the log decides**:
 
 - **Deletions and limits** keep the log locked during steps 1 and 2, as deletions do today. So only the last record of
   the last log can ever lack its counterpart. Writes wait for that long, about 20 ms for each of these rare commands.
+- **Deletions that are carried out together** have a record each, one after the other at the start of a log, and all of
+  them take step 1 at once, and then step 2. `DELETIONS` has all of them or none, so if it lacks the last one, a start
+  carries out all deletions at the end of that log. A replica joins deletions that follow each other directly in the
+  stream, whether its primary did or not: both logs have the same records in the same order either way.
 - **If step 2 fails,** the file is first put back as it was, then the record is removed from the log. Until both worked,
   writes are refused with `IO`. Otherwise a later write could come after a change of which nobody knows whether it
   counts.

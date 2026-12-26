@@ -7,15 +7,14 @@ use std::{
 
 use nova_engine::{Engine, EngineError, PreparedWrite, PreviewError};
 use nova_protocol::{
-    BackupCommand, Command, DeleteCommand, DeleteTarget, ListCommand, ParseError, PreviewCommand,
-    QueryCommand, RetentionCommand, RetentionList, RollupCommand, TopCommand, resp::Reply,
+    BackupCommand, Command, DeleteCommand, ListCommand, ParseError, PreviewCommand, QueryCommand,
+    RetentionCommand, RetentionList, RollupCommand, TopCommand, resp::Reply,
     timeseries::TimeSeriesError, write_retention_list,
 };
 use nova_types::{Point, Selector, SeriesKey};
 
 use crate::{
     GIT_SHA, PROFILE, RUSTC_VERSION, Services, VERSION, backups,
-    changes::Kind,
     connection::Held,
     queries::{Answer, Queries},
     rollups,
@@ -313,7 +312,7 @@ async fn execute_retention(
         RetentionCommand::Remove { selector } => engine.remove_retention(selector),
     };
     let database = (engine, &*services.monitor);
-    let is_known = services.changes.run(Kind::Rule, command, database, work);
+    let is_known = services.changes.change_rule(command, database, work);
     if is_known.await?? {
         Ok(Reply::ok())
     } else {
@@ -331,15 +330,7 @@ pub fn unknown_rule() -> Refusal {
 
 /// Deletes points. The answer comes once they can't be read anymore, also after a crash.
 async fn delete(command: DeleteCommand, services: &Services) -> Result<Reply, Refusal> {
-    // Deletions are stored before they apply, which blocks on the disk.
-    let work = |engine: &Engine, DeleteCommand { target, start, end }| match target {
-        DeleteTarget::Series(series) => engine.delete_series(series, start, end),
-        DeleteTarget::Matching(selector) => engine.delete_matching(selector, start, end),
-    };
     let database = (&services.engine, &*services.monitor);
-    let deleted = services
-        .changes
-        .run(Kind::Deletion, command, database, work);
-    deleted.await??;
+    services.changes.delete(command, database).await?;
     Ok(Reply::ok())
 }
