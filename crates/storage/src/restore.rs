@@ -82,6 +82,23 @@ impl RestoreWriter {
         &self.manifest.segments
     }
 
+    /// Returns the first log that could have points which are missing in the segments of a backup, without writing
+    /// anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest of the backup can't be read.
+    pub fn first_log_of(backup: &Path) -> Result<u64, StorageError> {
+        let from = backup.join(SEGMENTS_DIRECTORY);
+        match Manifest::load(&from)? {
+            Some(manifest) => Ok(manifest.first_log),
+            None => Err(StorageError::io(
+                &from.join(manifest::FILE_NAME),
+                ErrorKind::NotFound.into(),
+            )),
+        }
+    }
+
     /// The first log that could have points which are missing in the segments of the backup.
     #[must_use]
     pub const fn first_log(&self) -> u64 {

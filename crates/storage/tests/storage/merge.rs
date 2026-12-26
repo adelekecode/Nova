@@ -693,3 +693,58 @@ proptest! {
         prop_assert_eq!(report.points, merged.points());
     }
 }
+
+/// The capacity guide gives the memory that the index of a segment on disk takes for each series in it:
+/// `docs/guides/capacity.md`, the table under "Memory". This is its number, for series with fewer points in the segment
+/// than a block holds, as most have.
+const GUIDE_SEGMENT_INDEX_BYTES: usize = 110;
+/// And what each further block of [`MAX_BLOCK_POINTS`] adds.
+const GUIDE_BLOCK_INDEX_BYTES: usize = 80;
+
+#[test]
+fn the_capacity_guide_gives_the_memory_of_a_segment_index() {
+    const SERIES: usize = 1_000;
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let names: Vec<_> = (0..SERIES)
+        .map(|series| format!("cpu{series:04}"))
+        .collect();
+    let segment = |start: i64| -> Vec<Series> {
+        let values: Vec<_> = (start..start + 4).map(|time| (time, 1.0)).collect();
+        names
+            .iter()
+            .map(|name| (key(name, &[]), vec![points(&values)]))
+            .collect()
+    };
+    let segments = [
+        commit(&mut store, &segment(0)),
+        commit(&mut store, &segment(100)),
+    ];
+    let merged = merge(&mut store, &segments).unwrap();
+    for each in [
+        segments[0].index_bytes(),
+        segments[1].index_bytes(),
+        merged.index_bytes(),
+    ]
+    .map(|bytes| bytes / SERIES)
+    {
+        assert!(
+            each.abs_diff(GUIDE_SEGMENT_INDEX_BYTES) * 20 <= GUIDE_SEGMENT_INDEX_BYTES,
+            "the index of a segment takes {each} bytes for each series, and the guide says {GUIDE_SEGMENT_INDEX_BYTES}"
+        );
+    }
+
+    let long: Vec<_> = (0..=i64::try_from(MAX_BLOCK_POINTS).unwrap())
+        .map(|time| (time, 1.0))
+        .collect();
+    let few: Vec<_> = names[..10]
+        .iter()
+        .map(|name| (key(name, &[]), vec![points(&long)]))
+        .collect();
+    let two_blocks = commit(&mut store, &few).index_bytes() / 10;
+    let block = two_blocks - segments[0].index_bytes() / SERIES;
+    assert!(
+        block.abs_diff(GUIDE_BLOCK_INDEX_BYTES) * 20 <= GUIDE_BLOCK_INDEX_BYTES,
+        "a further block takes {block} bytes in the index, and the guide says {GUIDE_BLOCK_INDEX_BYTES}"
+    );
+}

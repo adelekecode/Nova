@@ -297,10 +297,97 @@ fn allow_damage_restores_what_is_left() {
     );
     assert!(output.contains(name), "{output}");
     assert!(output.contains("RULES was missing or damaged"), "{output}");
+    assert!(
+        output
+            .contains("--allow-damage --without RULES: lacks 1 segment copied with damage, RULES"),
+        "{output}"
+    );
     let (code, output) = run(&["repair", "--data-dir", restored.to_str().unwrap()]);
     assert_eq!(code, Some(2), "{output}");
     let (_server, mut client) = places.serve(&restored);
     assert_eq!(client.send("RETENTION"), "RETENTION forever 0");
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_millis()).unwrap()
+}
+
+/// A DELETE by mistake is undone with a backup and the logs after it, up to the moment before it, as the guide says.
+#[test]
+fn a_restore_with_logs_goes_to_the_moment_before_a_mistake() {
+    let places = Places::new();
+    let data = places.data();
+    let archive = ["--log-archive-max-bytes", "1GiB"];
+    let backups = places.backups();
+    let arguments = [
+        &[
+            "--backup-dir",
+            backups.to_str().unwrap(),
+            "--min-free-disk-bytes",
+            "0",
+        ][..],
+        &archive,
+    ]
+    .concat();
+    let mut server = ServerProcess::spawn_with(&data, &arguments);
+    let mut client = Client::open(server.wait_until_ready());
+    for command in ["WRITE cpu 1 1", "WRITE cpu 2 2", "WRITE cpu 3 3"] {
+        assert_eq!(client.send(command), "OK");
+    }
+    assert!(client.send("BACKUP START a").starts_with("BACKUP a 3 "));
+    assert_eq!(client.send("WRITE cpu 4 4"), "OK");
+    // A whole second after the last write that is to stay, and a mark more than that before the mistake.
+    let moment = (now_ms() / 1000 + 2) * 1000;
+    thread::sleep(Duration::from_millis(
+        u64::try_from(moment + 1200 - now_ms()).unwrap(),
+    ));
+    for command in ["DELETE cpu ALL", "WRITE cpu 5 5"] {
+        assert_eq!(client.send(command), "OK");
+    }
+    server.kill();
+
+    let backup = backups.join("a");
+    let until = nova_engine::UtcTime::from_millis(moment).to_string();
+    let logs = data.to_str().unwrap();
+    let restored = places.0.path().join("restored");
+    let (code, output) = restore(&backup, &restored, &["--logs", logs, "--until", &until]);
+    assert_eq!(code, Some(0), "{output}");
+    for expected in [
+        "Carried out     1 change ",
+        "Stopped at      ",
+        "Between marks   ",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    assert!(
+        output.contains(&format!("--logs {logs} --until {until}")),
+        "{output}"
+    );
+    {
+        let (_server, mut client) = places.serve(&restored);
+        assert_eq!(client.send("RANGE cpu 0 10"), "POINTS 4 1 1;2 2;3 3;4 4");
+    }
+
+    // Without a moment, to the end.
+    let everything = places.0.path().join("everything");
+    let (code, output) = restore(&backup, &everything, &["--logs", logs]);
+    assert_eq!(code, Some(0), "{output}");
+    assert!(output.contains("the end of the logs"), "{output}");
+    let (_server, mut client) = places.serve(&everything);
+    assert_eq!(client.send("RANGE cpu 0 10"), "POINTS 1 5 5");
+
+    // A moment before the backup, and one in the future, are refused, and nothing is written.
+    let refused = places.0.path().join("refused");
+    for until in ["2000-01-01T00:00:00Z", "2999-01-01T00:00:00Z"] {
+        let (code, output) = restore(&backup, &refused, &["--logs", logs, "--until", until]);
+        assert_eq!(code, Some(1), "{output}");
+        assert!(!refused.exists());
+    }
+    let (code, output) = restore(&backup, &refused, &["--until", "2000-01-01T00:00:00Z"]);
+    assert_eq!(code, Some(2), "{output}");
 }
 
 /// A segment that can't be read isn't in a backup, and the script that deletes old ones must stop at it. So the backup
@@ -693,6 +780,82 @@ fn the_longest_names_survive_a_restart_and_a_backup() {
     assert_eq!(code, Some(0), "{output}");
     let (_server, mut client) = places.serve(&restored);
     assert_eq!(questions.map(|question| client.send(&question)), before);
+}
+
+/// A block that a read found damaged counts on no path. Many answers come from the totals that a segment keeps of each
+/// block, without reading it, and they say that points are missing as those that read it do, with and without buckets.
+/// Before anything read the block, nobody can know.
+#[test]
+fn a_damaged_block_counts_on_no_path_once_a_read_found_it() {
+    const CPU: &str = "cpu{host=\"a\"}";
+    let places = Places::new();
+    let (mut server, mut client) = places.serve(&places.data());
+    for timestamp in [10, 20, 30, 40] {
+        assert_eq!(client.send(&format!("WRITE {CPU} {timestamp} 2")), "OK");
+    }
+    // A backup moves the points to a segment first.
+    client.send("BACKUP START intact");
+    server.kill();
+    damage_first_block(&places.data().join("segments"));
+
+    let arguments = [
+        "--status-listen",
+        "127.0.0.1:0",
+        "--http-listen",
+        "127.0.0.1:0",
+        "--incomplete-answers",
+        "refuse",
+    ];
+    let mut server = ServerProcess::spawn_with(&places.data(), &arguments);
+    let http = server.wait_for_http_address();
+    let mut client = Client::open(server.wait_until_ready());
+    // Nothing has read the block, so the totals of its points stand.
+    assert_eq!(
+        client.send("QUERY cpu 0 100 COUNT"),
+        format!("SERIES 1 {CPU} 1 0 4")
+    );
+    let answer = client.send(&format!("RANGE {CPU} 0 100"));
+    assert!(answer.starts_with("ERR INCOMPLETE "), "{answer}");
+
+    let native = [
+        "QUERY cpu 0 100 COUNT",
+        "QUERY cpu 0 100 SUM",
+        "QUERY cpu 0 100 MIN",
+        "QUERY cpu 0 100 MAX",
+        "QUERY cpu 0 100 AVG",
+        "QUERY cpu 0 100 COUNT EVERY 1000",
+        "QUERY cpu 0 100 COUNT EVERY 5",
+        "QUERY cpu 0 100 COUNT COMBINED",
+        "QUERY cpu 0 100 LAST 1",
+    ];
+    for command in native {
+        let answer = client.send(command);
+        assert!(answer.starts_with("ERR INCOMPLETE "), "{command}: {answer}");
+    }
+    let mut redis_client = Client::open(client.0.get_ref().peer_addr().unwrap());
+    let redis = [
+        "TS.RANGE cpu{host=\"a\"} - + AGGREGATION count 1000",
+        "TS.RANGE cpu{host=\"a\"} - + AGGREGATION sum 1000",
+        "TS.RANGE cpu{host=\"a\"} - + AGGREGATION max 1000",
+        "TS.RANGE cpu{host=\"a\"} - + AGGREGATION count 5",
+        "TS.MRANGE - + AGGREGATION count 1000 FILTER host=a",
+        "TS.INFO cpu{host=\"a\"}",
+    ];
+    for command in redis {
+        let answer = ask_as_redis(&mut redis_client, command);
+        assert!(answer.starts_with("-INCOMPLETE "), "{command}: {answer}");
+    }
+    let paths = [
+        "/v1/query?q=cpu%200%20100%20COUNT",
+        "/prometheus/api/v1/query?query=count_over_time(cpu%5B1s%5D)&time=0.1",
+        "/prometheus/api/v1/query?query=sum_over_time(cpu%5B1s%5D)&time=0.1",
+        "/prometheus/api/v1/query_range?query=count_over_time(cpu%5B1s%5D)&start=0.1&end=0.2&step=0.1",
+    ];
+    for path in paths {
+        let answer = get_once(http, path);
+        assert!(!answer.starts_with("HTTP/1.1 200 "), "{path}: {answer}");
+        assert!(answer.contains("INCOMPLETE"), "{path}: {answer}");
+    }
 }
 
 fn get(address: SocketAddr, path: &str) -> String {

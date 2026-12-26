@@ -4,8 +4,8 @@ use std::{path::Path, process::ExitCode, time::Duration};
 
 use anyhow::{Context, bail};
 use nova_engine::{
-    AllowDamage, AppliedLimit, Backup, LimitFile, RestoreOptions, RestoreReport, StillExpired,
-    UtcTime, check_backup, restore as create_database,
+    AllowDamage, AppliedLimit, Backup, LimitFile, RestoreLogs, RestoreOptions, RestoreReport,
+    StillExpired, Stopped, UtcTime, check_backup, restore as create_database, restore_with_logs,
 };
 use nova_server::ServerConfig;
 use nova_types::Retention;
@@ -53,7 +53,8 @@ pub fn restore(
     config: &ServerConfig,
     keep_expired: bool,
     allow_damage: Option<AllowDamage>,
-) -> anyhow::Result<ExitCode> {
+    logs: Option<&RestoreLogs>,
+) -> anyhow::Result<(ExitCode, Vec<String>)> {
     let directory = &config.data_dir;
     println!(
         "Restoring {} to {}. This reads every byte of it twice.",
@@ -65,11 +66,17 @@ pub fn restore(
         disk: config.engine.disk,
         allow_damage,
     };
-    let report = create_database(path, directory, options)
-        .with_context(|| format!("failed to restore {}", path.display()))?;
+    let report = match logs {
+        Some(logs) => restore_with_logs(path, directory, options, logs),
+        None => create_database(path, directory, options),
+    };
+    let report = report.with_context(|| format!("failed to restore {}", path.display()))?;
     println!();
     print_backup(&report.backup);
     print_points(&report);
+    if let Some(stopped) = &report.logs {
+        print_stopped(stopped);
+    }
     print_damage(&report);
     println!();
     if report.gaps == 0 && report.damaged_segments.is_empty() {
@@ -83,20 +90,103 @@ pub fn restore(
     println!(
         "- Settings, passwords, and certificates aren't part of a backup. Check that you have them."
     );
-    println!(
-        "- Everything that was changed after the backup is as before. Points that were deleted since then are\n  \
-         back, and limits that were shortened have their old length. Repeat what has to last, such as\n  deletions \
-         that a law demands, before clients can connect."
-    );
+    if report.logs.is_none() {
+        println!(
+            "- Everything that was changed after the backup is as before. Points that were deleted since then are\n  \
+             back, and limits that were shortened have their old length. Repeat what has to last, such as\n  \
+             deletions that a law demands, before clients can connect."
+        );
+    } else {
+        println!(
+            "- Every change until the place above is there. What was changed after it is missing."
+        );
+    }
     let keep_expired = keep_expired || !report.without.is_empty();
     print_expired(&report, keep_expired, config.engine.expiry_delay);
     let code = warn_of_damage(&report.backup, report.segment_gaps);
     let is_damaged = !report.damaged_segments.is_empty() || !report.without.is_empty();
-    Ok(if is_damaged {
+    let code = if is_damaged {
         ExitCode::from(DAMAGED)
     } else {
         code
-    })
+    };
+    Ok((code, lost(&report)))
+}
+
+/// Says in a few words what a restore with `--allow-damage` accepted to lose, for the record of commands.
+fn lost(report: &RestoreReport) -> Vec<String> {
+    let mut lost = Vec::new();
+    if !report.damaged_segments.is_empty() {
+        let count = report.damaged_segments.len() as u64;
+        lost.push(format!("{} copied with damage", counted(count, "segment")));
+    }
+    if !report.left_out.is_empty() {
+        let count = report.left_out.len() as u64;
+        lost.push(format!("{} left out", counted(count, "segment")));
+    }
+    lost.extend(report.without.iter().map(ToString::to_string));
+    lost
+}
+
+/// Says where a restore with logs stopped, so that another one can stop at the same place.
+fn print_stopped(stopped: &Stopped) {
+    if stopped.is_unlocked {
+        println!(
+            "Not locked      the old data directory can't be written, so it was read without its lock. No server may \
+             run there"
+        );
+    }
+    println!(
+        "Carried out     {} from the logs, as a replica would",
+        counted(stopped.changes, "change")
+    );
+    let place = format!("{}:{}", stopped.log, stopped.byte);
+    if stopped.is_end {
+        let last = stopped.mark_before.map_or_else(
+            || "no write after the backup".to_owned(),
+            |ms| format!("the last write is from about {}", UtcTime::from_millis(ms)),
+        );
+        println!("Stopped at      the end of the logs, {place}: {last}");
+        return;
+    }
+    if !stopped.is_moment {
+        println!(
+            "Stopped at      {place}, the end of the logs that are there. The live log of the old data directory \
+             isn't\n                among them, so writes after it may be missing"
+        );
+        return;
+    }
+    println!("Stopped at      {place}, which --until-position {place} reaches again");
+    match (stopped.mark_before, stopped.mark_after) {
+        (Some(before), Some(after)) => println!(
+            "Between marks   {} and {}, {} ms apart. Writes between them may be from either side of the moment",
+            UtcTime::from_millis(before),
+            UtcTime::from_millis(after),
+            after - before
+        ),
+        (None, Some(after)) => println!(
+            "Before          the first mark, at {}",
+            UtcTime::from_millis(after)
+        ),
+        _ => {}
+    }
+    if let (Some(before), Some((log, byte))) = (stopped.mark_before, stopped.mark_before_at)
+        && (log, byte) != (stopped.log, stopped.byte)
+    {
+        println!(
+            "To be sure      that nothing after {} is in it, restore with --until-position {log}:{byte}, in front of \
+             that mark",
+            UtcTime::from_millis(before)
+        );
+    }
+    for (before, after) in &stopped.jumps {
+        println!(
+            "WARNING: after that place, the time of the marks goes from {} to {}. The clock was changed, or the log \
+             wasn't synchronized for a while, so moments around it may stop earlier than they seem to.",
+            UtcTime::from_millis(*before),
+            UtcTime::from_millis(*after)
+        );
+    }
 }
 
 fn print_backup(backup: &Backup) {
@@ -158,11 +248,17 @@ fn print_damage(report: &RestoreReport) {
     for file in &report.without {
         println!();
         let lost = match file {
-            LimitFile::Rules => "the limits that RETENTION SET gave, and the rollups",
-            LimitFile::Descriptions => "the limits and labels that series were created with",
+            LimitFile::Rules => {
+                "the limits that RETENTION SET gave, the rollups, and the rules from one series into another\n\
+                 (TS.CREATERULE) are lost. The values that they calculated stay as series, but nothing calculates\n\
+                 them anymore, and the default limit applies to them"
+            }
+            LimitFile::Descriptions => {
+                "the limits and labels that series were created with are lost"
+            }
         };
         println!(
-            "WARNING: {file} was missing or damaged, so the database has an empty one, and {lost} are lost.\n\
+            "WARNING: {file} was missing or damaged, so the database has an empty one, and {lost}.\n\
              No point was left out because it had expired, since those limits aren't known. Set them again before\n\
              the server deletes points by the default limit."
         );

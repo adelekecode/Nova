@@ -36,7 +36,7 @@ jobs:
           SETTLE_MINUTES: ${{ inputs.settle_minutes }}
         run: |
           python3 scripts/soak.py target/release/nova-server --hours 5 --work "$RUNNER_TEMP/soak" \
-            --restarts "$RESTARTS" ${SETTLE_MINUTES:+--settle-minutes "$SETTLE_MINUTES"}
+            --expect-allocator --restarts "$RESTARTS" ${SETTLE_MINUTES:+--settle-minutes "$SETTLE_MINUTES"}
       - name: Keep the log and the samples
         if: always()
         uses: actions/upload-artifact@v4
@@ -66,7 +66,8 @@ jobs:
             -p "IOWriteBandwidthMax=$disk 20M" -p "IOWriteIOPSMax=$disk 200" \
             python3 scripts/soak.py target/release/nova-server --minutes 30 --retention 5m --expiry-delay-ms 5000 \
             --settle-minutes 8 --restart-settle-minutes 3 --sample-seconds 20 --work "$disk/work" \
-            --limit-resident-mib 60 --limit-open-files 20 --limit-disk-mib 40 --limit-file-count 200 --limit-series 2000
+            --limit-resident-mib 60 --limit-open-files 20 --limit-disk-mib 40 --limit-file-count 200 --limit-series 2000 \
+            --expect-allocator
       - name: Keep the log and the samples
         if: always()
         uses: actions/upload-artifact@v4

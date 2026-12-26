@@ -329,6 +329,31 @@ fn nothing_follows_a_mark_that_a_failed_write_can_have_lost() {
 }
 
 #[test]
+fn only_one_write_tries_to_move_points_to_disk_that_were_due_while_the_log_was_busy() {
+    let directory = tempdir().unwrap();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&tries);
+    let fail = hook(move |stage| {
+        if stage == Stage::LogCreating {
+            counted.fetch_add(1, SeqCst);
+            return Err(Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    let options = options(Durability::Group, 100, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    let number = engine.shared.lock_log().number;
+    engine.shared.want_move(number);
+    for timestamp in 1..6 {
+        write(&engine, timestamp).unwrap();
+    }
+    assert_eq!(tries.load(SeqCst), 1);
+    assert!(!engine.shared.is_move_wanted(&engine.shared.lock_log()));
+    assert_eq!(timestamps(&engine), [0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
 fn closing_makes_writes_durable_and_opening_does_so_after_a_crash() {
     let directory = tempdir().unwrap();
     let syncs = Arc::new(AtomicUsize::new(0));
@@ -405,6 +430,13 @@ fn losing_power_at_any_stage_loses_only_the_last_writes() {
             written: stored.load(SeqCst),
             promised: synced.writes,
         });
+        if stage == Stage::PreviousLogSync {
+            // The log before the one in use, through its end. Log 0 comes first.
+            let mut logs: Vec<_> = log_sizes(&path).into_iter().collect();
+            logs.sort_by_key(|(log, _)| (!log.ends_with("nova.wal"), log.clone()));
+            let (log, size) = logs.into_iter().rev().nth(1).unwrap();
+            synced.sizes.insert(log.file_name().unwrap().into(), size);
+        }
         if stage == Stage::LogSync {
             // This succeeds before the next stage, and nothing is written in the meantime. It only
             // covers the log in use, which is the last one by name unless there is only log 0.
@@ -862,7 +894,8 @@ fn a_hung_disk_shows_while_a_new_log_is_created() {
     hung.store(false, SeqCst);
     drop(release);
     deleting.join().unwrap().unwrap();
-    assert!(engine.disk_waited().is_zero());
+    // The log before is synchronized in the background after the switch, which can take a moment.
+    wait_until("the end of the wait", || engine.disk_waited().is_zero());
     assert_eq!(timestamps(&engine), []);
 }
 
@@ -1063,9 +1096,11 @@ fn many_short_operations_dont_add_up() {
     let writing = Writing::start(&engine);
     let started = Instant::now();
     let mut most = Duration::ZERO;
-    // Until a write has waited for much longer than an operation lasts, however long it takes to fill the memory.
+    // Until a write has waited for much longer than an operation lasts, however long it takes to fill the memory. Alone,
+    // that happens while the first or second segment is written; on a busy machine, it can take ten or more, at two
+    // seconds each, so the limit only stops a test that hangs.
     while writing.current() < Duration::from_millis(600)
-        && started.elapsed() < Duration::from_secs(30)
+        && started.elapsed() < Duration::from_secs(120)
     {
         most = most.max(engine.disk_waited());
         thread::sleep(Duration::from_millis(1));
@@ -1140,4 +1175,296 @@ fn a_hang_while_a_replaced_log_is_removed_shows() {
     drop(release);
     writing.finish();
     wait_until("the end of the wait", || engine.disk_waited().is_zero());
+}
+
+/// Injects a failure at the stage in `failing`, if any. Only the thread of the test synchronizes the log, so that the
+/// log before stays as it is until the test makes it durable.
+/// Keeps the background from synchronizing the logs or moving points to segments, and fails the stage that is set on the
+/// test's own thread.
+fn failing_hook() -> (Hook, Arc<Mutex<Option<Stage>>>) {
+    let failing = Arc::new(Mutex::new(None));
+    let fails = Arc::clone(&failing);
+    let test = thread::current().id();
+    let fail = hook(move |stage| {
+        let is_sync = matches!(
+            stage,
+            Stage::LogSync | Stage::PreviousLogSync | Stage::SegmentBegins
+        );
+        let is_other = is_sync && thread::current().id() != test;
+        if is_other || *fails.lock().unwrap() == Some(stage) {
+            return Err(Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    (fail, failing)
+}
+
+/// A new log takes writes before the one before is durable through its end. A process that ends then leaves the log
+/// before torn or whole, and the start decides from that whether the newer log counts. Nothing in it was confirmed yet.
+#[test]
+fn a_log_that_came_after_a_torn_one_is_removed_and_one_after_a_whole_one_gets_its_mark() {
+    for is_torn in [false, true] {
+        let directory = tempdir().unwrap();
+        let (fail, _) = failing_hook();
+        let options = options(Durability::Fast, 100, NEVER);
+        let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+        write(&engine, 0).unwrap();
+        let before = engine.wal_path();
+        engine
+            .shared
+            .try_replace_log(&mut engine.shared.lock_log())
+            .unwrap();
+        let after = engine.wal_path();
+        assert!(engine.shared.lock_previous().is_some());
+        write(&engine, 1).unwrap();
+        let copy = copy_at_one_moment(directory.path());
+        drop(engine);
+
+        let path_in = |log: &Path| copy.path().join(log.file_name().unwrap());
+        if is_torn {
+            // The system wrote the newer log's pages, but not the end of the log before.
+            let file = OpenOptions::new()
+                .write(true)
+                .open(path_in(&before))
+                .unwrap();
+            let len = file.metadata().unwrap().len();
+            file.set_len(len - 3).unwrap();
+        }
+        let engine = Engine::open_with_limits(copy.path(), limits(100)).unwrap();
+        let expected: &[i64] = if is_torn { &[0] } else { &[0, 1] };
+        assert_eq!(timestamps(&engine), expected);
+        assert_eq!(path_in(&after).exists(), !is_torn);
+        if !is_torn {
+            // The start made the log before durable, and said so in the newer one.
+            assert!(engine.shared.lock_previous().is_none());
+            let report = inspect(&path_in(&after), LogEnd::Open, UnclearStart::Refuse).unwrap();
+            let names = |mark: &Mark| mark.previous.is_some_and(|previous| previous.number == 0);
+            assert!(report.marks.iter().any(|(_, mark)| names(mark)));
+        }
+    }
+}
+
+/// The mark that says that the log before is durable is written without a synchronization of its own. A failed write can
+/// cost the log that mark, and the system can report success for it anyway. Writes that are confirmed afterwards go to
+/// another log, whose own mark says that this one counts, so a start keeps them.
+#[test]
+fn writes_confirmed_after_a_failed_write_stay_when_the_mark_for_the_log_before_is_lost() {
+    for is_lost in [false, true] {
+        let directory = tempdir().unwrap();
+        let (fail, failing) = failing_hook();
+        let options = options(Durability::Fast, 100, NEVER);
+        let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+        write(&engine, 0).unwrap();
+        engine
+            .shared
+            .try_replace_log(&mut engine.shared.lock_log())
+            .unwrap();
+        let second = engine.wal_path();
+        let unmarked = fs::metadata(&second).unwrap().len();
+        engine
+            .shared
+            .finish_previous(&mut engine.shared.lock_log())
+            .unwrap();
+        assert!(fs::metadata(&second).unwrap().len() > unmarked);
+        assert!(engine.shared.lock_log().wal.has_unsynced_end());
+
+        *failing.lock().unwrap() = Some(Stage::Append);
+        assert_eq!(write(&engine, 1).unwrap_err().code(), "IO");
+        *failing.lock().unwrap() = None;
+        write(&engine, 2).unwrap();
+        engine.flush().unwrap();
+        assert_ne!(engine.wal_path(), second);
+        drop(engine);
+
+        if is_lost {
+            let file = OpenOptions::new().write(true).open(&second).unwrap();
+            file.set_len(unmarked).unwrap();
+        }
+        let engine = Engine::open_with_limits(directory.path(), limits(100)).unwrap();
+        assert_eq!(timestamps(&engine), [0, 2]);
+    }
+}
+
+/// A write that is confirmed as durable right after a switch, before the background made the log before durable, waits
+/// for that: the mark that says so comes before it in the new log. Otherwise a loss of power could take the end of the
+/// log before, and a start would remove the new log with the confirmed write.
+#[test]
+fn no_write_is_confirmed_in_a_new_log_before_the_mark_for_the_log_before() {
+    for durability in [Durability::Group, Durability::Fast] {
+        let directory = tempdir().unwrap();
+        let (fail, _) = failing_hook();
+        let options = options(durability, 100, NEVER);
+        let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+        write(&engine, 0).unwrap();
+        engine
+            .shared
+            .try_replace_log(&mut engine.shared.lock_log())
+            .unwrap();
+        let path = engine.wal_path();
+        let before_write = fs::metadata(&path).unwrap().len();
+        write(&engine, 1).unwrap();
+        if durability == Durability::Fast {
+            engine.flush().unwrap();
+        }
+        assert!(engine.shared.lock_previous().is_none(), "{durability}");
+        let report = inspect(&path, LogEnd::Open, UnclearStart::Refuse).unwrap();
+        let mark = report
+            .marks
+            .iter()
+            .find(|(_, mark)| mark.previous.is_some_and(|previous| previous.number == 0));
+        let (offset, _) = mark.unwrap_or_else(|| panic!("{durability}: no mark"));
+        // With group, the write waited for the mark, which came right before it. With fast, the write wasn't confirmed
+        // until the flush, which added the mark before it synchronized the new log.
+        if durability == Durability::Group {
+            assert_eq!(*offset, before_write);
+        }
+        drop(engine);
+    }
+}
+
+/// Earlier versions, and a switch that synchronizes the old log at once, confirm writes in a new log that has no mark,
+/// after a log that has no end. A start must keep that newer log: only a log that says from its start that it took
+/// writes before the log before was durable can have come before that log's end.
+#[test]
+fn a_start_keeps_a_newer_log_without_marks_after_a_log_without_an_end() {
+    let open = |directory: &Path| {
+        let options = options(Durability::Group, 100, NEVER);
+        Engine::open_with_options(directory, options).unwrap()
+    };
+    let (directory, other) = (tempdir().unwrap(), tempdir().unwrap());
+    let engine = open(directory.path());
+    write(&engine, 0).unwrap();
+    let first = engine.wal_path();
+    drop(engine);
+    let engine = open(other.path());
+    write(&engine, 1).unwrap();
+    let written = engine.wal_path();
+    drop(engine);
+    // What an earlier version left: the log ends without the mark that says that it is complete, and the next one has
+    // a confirmed write, but no mark that names the log before.
+    let report = inspect(&first, LogEnd::Open, UnclearStart::Refuse).unwrap();
+    assert!(!report.is_complete());
+    let second = crate::logs::path(directory.path(), 1);
+    fs::copy(written, &second).unwrap();
+    let report = inspect(&second, LogEnd::Open, UnclearStart::Refuse).unwrap();
+    assert!(report.marks.iter().all(|(_, mark)| mark.previous.is_none()));
+
+    let engine = open(directory.path());
+    assert!(second.exists());
+    assert_eq!(timestamps(&engine), [0, 1]);
+}
+
+/// With `fast`, writes don't wait for the log before. When the thread that synchronizes fails at it, the log that takes
+/// writes becomes suspect, and writes are refused from then on until the points of the log before are in a segment: a
+/// start could drop what they add, since the log before may be torn. Nothing confirmed is lost.
+#[test]
+fn fast_writes_are_refused_after_a_failed_synchronization_of_the_log_before() {
+    let directory = tempdir().unwrap();
+    let is_held = Arc::new(AtomicBool::new(true));
+    let held = Arc::clone(&is_held);
+    let fail = hook(move |stage| match stage {
+        Stage::PreviousLogSync | Stage::SegmentBegins if held.load(SeqCst) => {
+            Err(Error::other("injected failure"))
+        }
+        _ => Ok(()),
+    });
+    // No write makes room or starts a log. The thread that synchronizes runs every 10 ms.
+    let options = options(Durability::Fast, 1_000_000, Duration::from_millis(20));
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    engine.flush().unwrap();
+    engine
+        .shared
+        .try_replace_log(&mut engine.shared.lock_log())
+        .unwrap();
+    let mut confirmed = vec![0];
+    let mut timestamp = 1;
+    wait_until("a write was refused", || {
+        let result = write(&engine, timestamp);
+        if result.is_ok() {
+            confirmed.push(timestamp);
+        }
+        timestamp += 1;
+        result.is_err()
+    });
+    assert!(engine.shared.has_failed_previous());
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(5));
+        assert_eq!(write(&engine, timestamp).unwrap_err().code(), "IO");
+    }
+
+    is_held.store(false, SeqCst);
+    engine.shared.signals.request();
+    wait_until("the points of the log before were not stored", || {
+        engine.shared.lock_previous().is_none()
+    });
+    wait_until("writes were not taken again", || {
+        write(&engine, timestamp).is_ok()
+    });
+    confirmed.push(timestamp);
+    engine.flush().unwrap();
+    let copy = copy_at_one_moment(directory.path());
+    drop(engine);
+
+    let engine = Engine::open_with_limits(copy.path(), limits(100)).unwrap();
+    assert_eq!(timestamps(&engine), confirmed);
+}
+
+/// A synchronization of the log before can fail once and then report success, while the system dropped some of its
+/// pages. Nothing is confirmed on top of it then: its points go to a segment first, and only then are writes confirmed
+/// again. A loss of power afterwards keeps every confirmed write.
+#[test]
+fn a_failed_synchronization_of_the_log_before_holds_writes_until_its_points_are_in_a_segment() {
+    let directory = tempdir().unwrap();
+    let failing = Arc::new(Mutex::new(None));
+    let is_held = Arc::new(AtomicBool::new(true));
+    let (fails, held) = (Arc::clone(&failing), Arc::clone(&is_held));
+    let test = thread::current().id();
+    let fail = hook(move |stage| {
+        let is_background = matches!(
+            stage,
+            Stage::LogSync | Stage::PreviousLogSync | Stage::SegmentBegins
+        );
+        let is_held = is_background && thread::current().id() != test && held.load(SeqCst);
+        if is_held || *fails.lock().unwrap() == Some(stage) {
+            return Err(Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    let options = options(Durability::Fast, 100, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    engine.flush().unwrap();
+    let first = engine.wal_path();
+    let durable = fs::metadata(&first).unwrap().len();
+    write(&engine, 1).unwrap();
+    engine
+        .shared
+        .try_replace_log(&mut engine.shared.lock_log())
+        .unwrap();
+
+    *failing.lock().unwrap() = Some(Stage::PreviousLogSync);
+    assert!(engine.shared.sync_previous(None).is_err());
+    *failing.lock().unwrap() = None;
+    // The system dropped what it failed to write, and reports success from now on.
+    let file = OpenOptions::new().write(true).open(&first).unwrap();
+    file.set_len(durable).unwrap();
+    drop(file);
+    assert_eq!(engine.flush().unwrap_err().code(), "IO");
+    assert!(engine.shared.lock_previous().is_some());
+
+    is_held.store(false, SeqCst);
+    engine.shared.signals.request();
+    wait_until("the points of the log before were not stored", || {
+        engine.shared.lock_previous().is_none()
+    });
+    assert_eq!(engine.disk_segment_count(), 1);
+    engine.flush().unwrap();
+    write(&engine, 2).unwrap();
+    engine.flush().unwrap();
+    let copy = copy_at_one_moment(directory.path());
+    drop(engine);
+
+    let engine = Engine::open_with_limits(copy.path(), limits(100)).unwrap();
+    assert_eq!(timestamps(&engine), [0, 1, 2]);
 }

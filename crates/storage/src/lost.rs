@@ -48,12 +48,7 @@ pub fn find_unusable_segments(directory: &Path) -> Result<Vec<FoundUnusable>, St
             continue;
         };
         let index = Segment::open_index_copy(path.clone(), Arc::new);
-        let is_lost = match (&error, &index) {
-            (StorageError::MissingSegment(_), _) => true,
-            // With the copy of its index, blocks of a damaged segment can still be read.
-            (StorageError::Damaged { .. }, Err(error)) => is_gone(error),
-            _ => false,
-        };
+        let is_lost = is_lost_with(&error, index.as_ref().err());
         let index = index.ok().map(Arc::new);
         let times = match &index {
             Some(index) => SegmentTimes::of(index),
@@ -74,6 +69,27 @@ pub fn find_unusable_segments(directory: &Path) -> Result<Vec<FoundUnusable>, St
         });
     }
     Ok(found)
+}
+
+/// Returns whether waiting for a segment that a store can't read is of no use, as [`FoundUnusable::is_lost`] says.
+#[must_use]
+pub fn is_lost(segment: &UnusableSegment) -> bool {
+    if segment.index.is_some() {
+        return is_lost_with(&segment.error, None);
+    }
+    let index = Segment::open_index_copy(segment.path.clone(), Arc::new);
+    is_lost_with(&segment.error, index.err().as_ref())
+}
+
+/// Returns whether a segment that fails with `error` is lost, with the error of the copy of its index if that can't be
+/// read either.
+fn is_lost_with(error: &StorageError, index: Option<&StorageError>) -> bool {
+    match (error, index) {
+        (StorageError::MissingSegment(_), _) => true,
+        // With the copy of its index, blocks of a damaged segment can still be read.
+        (StorageError::Damaged { .. }, Some(error)) => is_gone(error),
+        _ => false,
+    }
 }
 
 /// Returns whether a file is missing or damaged, and not only out of reach.

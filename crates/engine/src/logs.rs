@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nova_storage::{LogEnd, UNFINISHED_LOG_SUFFIX, Wal, WalError, on_disk};
+use nova_storage::{
+    LogEnd, Previous, UNFINISHED_LOG_SUFFIX, UnclearStart, Wal, WalError, inspect, on_disk, sync,
+};
+use tracing::warn;
 
 use crate::{EngineError, recovery};
 
@@ -81,7 +84,7 @@ pub fn retire(directory: &Path, number: u64, keep: Option<u64>) -> Result<(), Wa
     Ok(())
 }
 
-/// Deletes the oldest logs that are kept for replicas until the rest take at most `keep` bytes.
+/// Deletes the oldest logs that are kept for replicas and restores until the rest take at most `keep` bytes.
 pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
     let kept = directory.join(KEPT_DIRECTORY_NAME);
     let numbers = match on_disk(|| list(&kept)) {
@@ -108,7 +111,35 @@ pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
     Ok(())
 }
 
+/// Deletes the oldest logs that are kept for replicas and restores until `needed` bytes are free, or none are left.
+/// Returns how many bytes and logs were deleted.
+pub fn delete_oldest_kept(directory: &Path, needed: u64) -> Result<(u64, usize), WalError> {
+    let kept = directory.join(KEPT_DIRECTORY_NAME);
+    let numbers = match on_disk(|| list(&kept)) {
+        Ok(numbers) => numbers,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error.into()),
+    };
+    let (mut freed, mut count) = (0, 0);
+    for number in numbers {
+        if freed >= needed {
+            break;
+        }
+        let path = kept_path(directory, number);
+        let len = on_disk(|| fs::metadata(&path)).map_or(0, |metadata| metadata.len());
+        match on_disk(|| fs::remove_file(&path)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+            _ => {
+                freed += len;
+                count += 1;
+            }
+        }
+    }
+    Ok((freed, count))
+}
+
 /// Returns how many bytes the logs that are kept for replicas take.
+#[must_use]
 pub fn kept_bytes(directory: &Path) -> u64 {
     let kept = directory.join(KEPT_DIRECTORY_NAME);
     let Ok(numbers) = list(&kept) else {
@@ -133,7 +164,7 @@ fn parse_name(name: &str) -> Option<u64> {
 }
 
 /// Returns the numbers of all logs in ascending order, including those that are no longer needed.
-fn list(directory: &Path) -> io::Result<Vec<u64>> {
+pub(crate) fn list(directory: &Path) -> io::Result<Vec<u64>> {
     let mut numbers = Vec::new();
     for entry in fs::read_dir(directory)? {
         numbers.extend(entry?.file_name().to_str().and_then(parse_name));
@@ -154,6 +185,114 @@ pub fn total_bytes(directory: &Path) -> io::Result<u64> {
         }
     }
     Ok(total)
+}
+
+/// What [`settle_switch`] found.
+#[derive(Debug, Default)]
+pub struct Settled {
+    /// The log before, if it is whole but the newer log lacks the mark for it.
+    pub unmarked: Option<Previous>,
+    /// Whether newer logs were removed after a torn one. The log says so, and tests count it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests count it"))]
+    pub removed_newer: bool,
+}
+
+/// Settles what a switch to a new log left, before a start reads the logs (RFC 0012). A new log takes writes before
+/// the one before is durable through its end, and gets a mark once it is. Only the last log with writes can lack that
+/// mark, since a switch to the next one waits for it.
+///
+/// Such a log says so from its start, which is durable before it has its name. Without the mark, the system may have
+/// written the newer log's pages but not the end of the one before. If that one ends torn, the newer log never counted: none of its writes was confirmed with `always` or `group`, and with `fast`
+/// they are within what may be lost. It is removed, and the directory synchronized, before anything cuts the log
+/// before. Damage before the last mark of the log before is damage as always, and then nothing is removed.
+///
+/// Returns the log before if it is whole but the mark is missing. The start synchronizes it then, and adds the mark,
+/// before it confirms anything.
+///
+/// # Errors
+///
+/// Returns an error if a log can't be read or removed.
+pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Settled, EngineError> {
+    let numbers: Vec<_> = list(directory)
+        .map_err(WalError::from)?
+        .into_iter()
+        .filter(|&number| number >= first_log)
+        .collect();
+    let mut newer = None;
+    for &number in numbers.iter().rev() {
+        if Wal::has_frames(path(directory, number))? {
+            newer = Some(number);
+            break;
+        }
+    }
+    let Some(newer) = newer.filter(|&newer| newer > first_log) else {
+        return Ok(Settled::default());
+    };
+    let before = newer - 1;
+    if numbers.binary_search(&before).is_err() {
+        return Ok(Settled::default());
+    }
+    let Ok(report) = inspect(&path(directory, newer), LogEnd::Open, UnclearStart::Either) else {
+        return Ok(Settled::default());
+    };
+    let names = |named: Option<Previous>| named.is_some_and(|it| it.number == before);
+    if report.marks.iter().any(|(_, mark)| names(mark.previous)) {
+        return Ok(Settled::default());
+    }
+    // Only a log that says from its start that it took writes before the log before was durable can have come before
+    // that log's end. Earlier versions, and a switch that synchronized the log before at once, confirmed writes in a
+    // new log without any mark, after a log without an end.
+    if !report.marks.iter().any(|(_, mark)| names(mark.follows)) {
+        return Ok(Settled::default());
+    }
+    let before_path = path(directory, before);
+    let report = inspect(&before_path, LogEnd::Open, UnclearStart::Either)?;
+    if !report.is_salted {
+        return Ok(Settled::default());
+    }
+    match recovery::decide(&report, LogEnd::Open) {
+        recovery::Decision::Intact if report.is_complete() => {
+            let wal = Wal::open(&before_path)?;
+            let unmarked = wal.salt().map(|salt| Previous {
+                number: before,
+                salt,
+                len: report.len,
+            });
+            Ok(Settled {
+                unmarked,
+                removed_newer: false,
+            })
+        }
+        recovery::Decision::Keep { .. } => Ok(Settled::default()),
+        decision @ (recovery::Decision::Intact | recovery::Decision::Cut { .. }) => {
+            // Where the log before ends. Without its end mark, it ends with its last intact write.
+            let torn_at = match decision {
+                recovery::Decision::Cut { at } => at,
+                _ => report.len,
+            };
+            let before_bytes = fs::metadata(&before_path).map_or(0, |metadata| metadata.len());
+            for &number in numbers.iter().filter(|&&number| number > before) {
+                let removed = path(directory, number);
+                let bytes = fs::metadata(&removed).map_or(0, |metadata| metadata.len());
+                warn!(
+                    log = %removed.display(),
+                    bytes,
+                    before = %before_path.display(),
+                    before_torn_at = torn_at,
+                    before_bytes,
+                    "removing a log that took writes before the log before was durable through its end: the power loss \
+                     took the end of the log before, so none of the removed writes was confirmed with `always` or \
+                     `group`, and with `fast` they are within what may be lost"
+                );
+                fs::remove_file(&removed).map_err(WalError::from)?;
+            }
+            sync::directory(directory).map_err(WalError::from)?;
+            Ok(Settled {
+                unmarked: None,
+                removed_newer: true,
+            })
+        }
+    }
 }
 
 /// Returns the logs from `first_log` on, in order, and the numbers of those that are missing although later ones are

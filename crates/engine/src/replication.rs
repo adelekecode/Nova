@@ -46,14 +46,24 @@ pub struct ChangeCursor {
 /// What a [`Shared`] keeps for replication.
 pub struct Replication {
     pub options: ReplicationOptions,
-    /// The log that takes writes, and how far it is durable. Readers look here without locking the log.
-    active: Mutex<(u64, LogSync)>,
+    /// The logs that readers look at without locking the log. Both change together, so that no reader sees the newer
+    /// log without the one before it.
+    logs: Mutex<DurableLogs>,
     /// Called whenever more may be durable.
     notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// The position after the last change in the log, or [`UNKNOWN`] while the stream has no position. Set with the
     /// log locked whenever that changes, so that it can be read while a write holds the log for as long as the disk
     /// takes.
     end: AtomicU64,
+}
+
+/// The logs that [`Replication::frontier`] reads.
+struct DurableLogs {
+    /// The log that takes writes, and how far it is durable.
+    active: (u64, LogSync),
+    /// The log before the one that takes writes, while it isn't durable through its end. Until then, readers go no
+    /// further than it is durable, and nothing of the newer log.
+    pending: Option<(u64, LogSync)>,
 }
 
 /// What [`Replication::end`] holds while the stream has no position.
@@ -69,10 +79,17 @@ fn end_of(log: &ActiveLog) -> u64 {
 const GAP: EngineError = EngineError::Wal(WalError::Corrupt("the logs for replication have a gap"));
 
 impl Replication {
-    pub fn new(options: ReplicationOptions, log: &ActiveLog) -> Self {
+    pub fn new(
+        options: ReplicationOptions,
+        log: &ActiveLog,
+        pending: Option<(u64, LogSync)>,
+    ) -> Self {
         Self {
             options,
-            active: Mutex::new((log.number, log.wal.syncer())),
+            logs: Mutex::new(DurableLogs {
+                active: (log.number, log.wal.syncer()),
+                pending,
+            }),
             notify: OnceLock::new(),
             end: AtomicU64::new(end_of(log)),
         }
@@ -91,10 +108,15 @@ impl Replication {
     }
 
     /// Returns what a [`Shared`] keeps: set with options, empty without.
-    pub fn lock_for(options: Option<ReplicationOptions>, log: &ActiveLog) -> OnceLock<Self> {
+    pub fn lock_for(
+        options: Option<ReplicationOptions>,
+        log: &ActiveLog,
+        previous: Option<&crate::PendingLog>,
+    ) -> OnceLock<Self> {
         let replication = OnceLock::new();
         if let Some(options) = options {
-            let _ = replication.set(Self::new(options, log));
+            let pending = crate::PendingLog::of(previous);
+            let _ = replication.set(Self::new(options, log, pending));
         }
         replication
     }
@@ -105,22 +127,33 @@ impl Replication {
         }
     }
 
-    pub fn note_new_log(&self, log: &ActiveLog) {
-        *self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = (log.number, log.wal.syncer());
+    /// Notes a new log, and the log before it while that isn't durable through its end. The caller holds the log.
+    pub fn note_new_log(&self, log: &ActiveLog, pending: Option<(u64, LogSync)>) {
+        *self.lock_logs() = DurableLogs {
+            active: (log.number, log.wal.syncer()),
+            pending,
+        };
         self.note_end(log);
         self.notify();
     }
 
+    /// Notes that the log before the one that takes writes is durable through its end, and the newer one has the mark.
+    pub fn note_previous_durable(&self) {
+        self.lock_logs().pending = None;
+        self.notify();
+    }
+
+    fn lock_logs(&self) -> std::sync::MutexGuard<'_, DurableLogs> {
+        self.logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Returns the number of the log that takes writes, and how much of it is durable.
     fn frontier(&self) -> (u64, u64) {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (active.0, active.1.synced_bytes())
+        let logs = self.lock_logs();
+        let (number, syncer) = logs.pending.as_ref().unwrap_or(&logs.active);
+        (*number, syncer.synced_bytes())
     }
 
     /// Returns what the first frame of a new log says.
@@ -325,10 +358,11 @@ impl Engine {
     pub fn start_replication(&self, options: ReplicationOptions) -> Result<(), EngineError> {
         {
             let log = self.shared.lock_log();
+            let pending = crate::PendingLog::of(self.shared.lock_previous().as_ref());
             if self
                 .shared
                 .replication
-                .set(Replication::new(options, &log))
+                .set(Replication::new(options, &log, pending))
                 .is_err()
             {
                 return Err(WalError::Corrupt("replication has begun already").into());

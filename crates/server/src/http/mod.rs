@@ -55,11 +55,11 @@ use crate::{
     commands::Refusal,
     connection::{Held, Unsent, user_connection_limit},
     hosts::is_fixed_host,
-    logins::{Fingerprint, LoginError, Logins, Seat},
+    logins::{Account, Entry, Fingerprint, LoginError, Logins, Seat, ViewStamp},
     monitor::RequestKind,
     queries::{Answered, JSON_POINT_BYTES, NO_ROOM, validate},
     slots::Slot,
-    users::{Right, Rights, right_needed},
+    users::{self, Right, Rights, View, metric_not_allowed, right_needed},
 };
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -232,6 +232,7 @@ pub async fn serve(
         })),
         known: Mutex::default(),
         seat: Mutex::default(),
+        view: Mutex::default(),
         wrong_passwords: AtomicU32::new(0),
         is_evicted: AtomicBool::new(false),
         progress: progress.clone(),
@@ -297,6 +298,8 @@ struct Session<'a> {
     known: Mutex<Option<(Fingerprint, Arc<str>)>>,
     /// Counts this connection for the `max_connections` of the user of the last request that was allowed.
     seat: Mutex<Option<Seat>>,
+    /// The view of the last request, and what it is of, so that it is made again only after a change.
+    view: Mutex<(ViewStamp, Option<Arc<View>>)>,
     wrong_passwords: AtomicU32,
     /// Set if another client got the place, so that this one can't go on.
     is_evicted: AtomicBool,
@@ -604,8 +607,8 @@ impl<'a> Session<'a> {
         body: &mut RequestBody,
     ) -> Result<Response<Answer>, Failure> {
         let metrics = &self.services.monitor.metrics;
-        let action = match self.route(head).await {
-            Ok(action) => action,
+        let (action, view) = match self.route(head).await {
+            Ok(routed) => routed,
             Err(failure) => {
                 let kind = match failure.refusal.code {
                     "NOAUTH" | "WRONGPASS" | "TOO_MANY_ATTEMPTS" => RequestKind::Auth,
@@ -633,11 +636,14 @@ impl<'a> Session<'a> {
         let request = metrics.request(kind);
         let _running = request.running.enter();
         let started = std::time::Instant::now();
-        let result = match action {
-            Action::Write => self.write(head, body).await,
-            Action::Prometheus => self.receive(head, body).await,
-            Action::Promql(endpoint) => self.ask_promql(head, body, endpoint).await,
-            _ => self.query(head, body).await,
+        let result = match (action, view) {
+            (Action::Write, view) => self.write(head, body, view.as_deref()).await,
+            (Action::Query, view) => self.query(head, body, view.as_ref()).await,
+            (Action::Prometheus, view) => self.receive(head, body, view.as_deref()).await,
+            (Action::Promql(endpoint), view) => {
+                self.ask_promql(head, body, endpoint, view.as_ref()).await
+            }
+            (Action::Health | Action::Ready, _) => unreachable!("answered before"),
         };
         // A primary confirms writes only while the voters still take it for the primary.
         let result = match result {
@@ -654,14 +660,14 @@ impl<'a> Session<'a> {
         result
     }
 
-    /// Returns what a request asks for, if it may.
-    async fn route(&self, head: &Parts) -> Result<Action, Failure> {
+    /// Returns what a request asks for, if it may, and the only metrics that its user may use, if there is a limit.
+    async fn route(&self, head: &Parts) -> Result<(Action, Option<Arc<View>>), Failure> {
         self.check_origin(head)?;
         let path = head.uri.path();
         let route = find_route(path);
         // Nobody finds out what there is without a login.
-        let rights = if route.as_ref().is_some_and(|route| route.right.is_none()) {
-            Rights::default()
+        let (rights, view) = if route.as_ref().is_some_and(|route| route.right.is_none()) {
+            (Rights::default(), None)
         } else {
             self.log_in(&head.headers).await?
         };
@@ -691,7 +697,23 @@ impl<'a> Session<'a> {
                 .refuse(client, route.path, refusal.code);
             return Err(refusal.into());
         }
-        Ok(route.action)
+        Ok((route.action, view))
+    }
+
+    /// Refuses a request of a user that may only use some metrics, and records that.
+    fn refuse_view(&self, head: &Parts, refusal: Refusal) -> Failure {
+        let user = self.known().as_ref().map(|(_, user)| Arc::clone(user));
+        let client = self.client(user);
+        let audit = &self.services.monitor.audit;
+        let path = find_route(head.uri.path()).map_or("HTTP", |route| route.path);
+        audit.refuse(client, path, refusal.code);
+        refusal.into()
+    }
+
+    /// Refuses a metric that a user may not use.
+    fn refuse_metric(&self, head: &Parts, view: &View, metric: &str) -> Option<Failure> {
+        let refused = !view.allows(metric);
+        refused.then(|| self.refuse_view(head, metric_not_allowed(metric)))
     }
 
     /// Refuses what a web page makes the browser of its visitor send.
@@ -722,15 +744,16 @@ impl<'a> Session<'a> {
         self.guest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Checks who sends a request, if the server has a password, and returns what they may do.
-    async fn log_in(&self, headers: &HeaderMap) -> Result<Rights, Failure> {
+    /// Checks who sends a request, if the server has a password, and returns what they may do, and the only metrics
+    /// that they may use if there is a limit.
+    async fn log_in(&self, headers: &HeaderMap) -> Result<(Rights, Option<Arc<View>>), Failure> {
         let header = headers.get(header::AUTHORIZATION);
         let Some(logins) = &self.services.logins else {
             if header.is_some() {
                 let message = "the request has a password, but this server has none";
                 return Err(Refusal::new("NO_PASSWORD_SET", message).into());
             }
-            return Ok(Rights::ALL);
+            return Ok((Rights::ALL, None));
         };
         let Some(header) = header else {
             let message = "a password is needed, in the header `Authorization: Basic`";
@@ -743,15 +766,24 @@ impl<'a> Session<'a> {
         let fingerprint = logins.fingerprint(&login);
         let known = self.known().as_ref().map(|(known, _)| *known);
         let is_known = known == Some(fingerprint);
-        // The user can be gone since then.
-        if let Some(rights) = logins.rights(fingerprint).filter(|_| is_known) {
-            self.take_seat(logins, fingerprint)?;
-            return Ok(rights);
+        // The view is the one that the users file has now, for the account that the connection is counted for, so that
+        // its limits and its metrics are of the same reading of that file.
+        let view = |account: &Account| {
+            // Only this connection takes it.
+            let mut known = self.view.lock().unwrap_or_else(PoisonError::into_inner);
+            let (stamp, view) = &mut *known;
+            account.keep_view(&self.services.engine, stamp, view);
+            view.clone()
+        };
+        // The user can be gone since then. Rights and account are of one reading of the users file.
+        if let Some(entry) = logins.entry(fingerprint).filter(|_| is_known) {
+            self.take_seat(&entry.account)?;
+            return Ok((entry.rights, view(&entry.account)));
         }
-        let rights = self.check_login(logins, &login).await?;
-        self.take_seat(logins, fingerprint)?;
+        let entry = self.check_login(logins, &login).await?;
+        self.take_seat(&entry.account)?;
         *self.known() = Some((fingerprint, login.user.as_str().into()));
-        Ok(rights)
+        Ok((entry.rights, view(&entry.account)))
     }
 
     /// Says for the record who this is.
@@ -769,16 +801,13 @@ impl<'a> Session<'a> {
             .map(|seat| Arc::clone(seat.account().waiting()))
     }
 
-    /// Counts the connection for the user of a login, unless it is counted for that one already. Fails if the user has
-    /// as many connections as it may.
-    fn take_seat(&self, logins: &Logins, fingerprint: Fingerprint) -> Result<(), Refusal> {
-        let Some(account) = logins.account(fingerprint) else {
-            return Ok(());
-        };
+    /// Counts the connection for this account, unless it is counted for that one already. Fails if the user has as
+    /// many connections as it may.
+    fn take_seat(&self, account: &Arc<Account>) -> Result<(), Refusal> {
         let mut seat = self.seat.lock().unwrap_or_else(PoisonError::into_inner);
         if seat
             .as_ref()
-            .is_some_and(|seat| Arc::ptr_eq(seat.account(), &account))
+            .is_some_and(|seat| Arc::ptr_eq(seat.account(), account))
         {
             return Ok(());
         }
@@ -788,7 +817,7 @@ impl<'a> Session<'a> {
                 Ok(())
             }
             Err(max) => {
-                let refusal = user_connection_limit(&account, max);
+                let refusal = user_connection_limit(account, max);
                 let client = self.client(Some(account.name().into()));
                 self.services
                     .monitor
@@ -807,16 +836,16 @@ impl<'a> Session<'a> {
         &self,
         logins: &Logins,
         login: &nova_protocol::Login,
-    ) -> Result<Rights, Failure> {
+    ) -> Result<Entry, Failure> {
         let started = Instant::now();
         let result = logins.check(self.slot.origin(), login).await;
         let mut guest = self.guest();
         match result {
-            Ok(rights) => {
+            Ok(entry) => {
                 if guest.take().is_some() && !self.slot.leave_guests() {
                     self.is_evicted.store(true, Ordering::Relaxed);
                 }
-                Ok(rights)
+                Ok(entry)
             }
             Err(error) => {
                 if let Some(guest) = &mut *guest {
@@ -881,6 +910,7 @@ impl<'a> Session<'a> {
         &self,
         head: &Parts,
         body: &mut RequestBody,
+        view: Option<&View>,
     ) -> Result<Response<Answer>, Failure> {
         refuse_parameters(head)?;
         let (text, received) = self.read(head, body, self.http.max_body_bytes).await?;
@@ -915,6 +945,12 @@ impl<'a> Session<'a> {
             failure.line = Some(line);
             failure
         })?;
+        // As a batch, they are refused together.
+        if let Some(view) = view
+            && let Some(metric) = points.metrics().find(|metric| !view.allows(metric))
+        {
+            return Err(self.refuse_view(head, metric_not_allowed(metric)));
+        }
         let writer = Writer::new(self.services);
         let Outcome {
             stored,
@@ -922,7 +958,7 @@ impl<'a> Session<'a> {
             failure,
         } = writer.store(&mut points.stored()).await;
         if let Some(refusal) = failure.or(limit) {
-            let mut failure = Failure::from(refusal);
+            let mut failure = Failure::from(users::as_seen_with(refusal, view));
             failure.points = Some(stored);
             return Err(failure);
         }
@@ -933,6 +969,7 @@ impl<'a> Session<'a> {
         &self,
         head: &Parts,
         body: &mut RequestBody,
+        view: Option<&Arc<View>>,
     ) -> Result<Response<Answer>, Failure> {
         let max_bytes = self.limits.max_request_bytes;
         let (text, received) = if head.method == Method::GET {
@@ -950,21 +987,24 @@ impl<'a> Session<'a> {
             return Err(Refusal::new("INVALID_ARGUMENT", message).into());
         }
         let now = now();
-        let read = move |text: &str| {
-            let command = parse_query(text.trim_ascii(), now).map_err(Refusal::from)?;
-            validate(command)
-        };
+        let read = move |text: &str| parse_query(text.trim_ascii(), now).map_err(Refusal::from);
         // What is wrong is said at once, but only the text is kept until it is this query's turn.
-        read(&text)?;
+        let command = read(&text)?;
+        if let Some(view) = view
+            && let Some(failure) = self.refuse_metric(head, view, command.selector.metric.as_str())
+        {
+            return Err(failure);
+        }
+        validate(command)?;
         let read = move || {
-            let query = read(&text);
+            let query = read(&text).and_then(validate);
             // Once the text is gone, its memory is free for others.
             drop(text);
             drop(received);
             query
         };
         let user = self.user_waiting();
-        let queries = self.services.queries.for_user(user.as_ref());
+        let queries = self.services.queries.for_user(user.as_ref(), view);
         let answered = queries
             .answer_later(read, JSON_POINT_BYTES, |result, _| {
                 json::write_result(&result.series, &result.incomplete)
@@ -1025,6 +1065,7 @@ mod tests {
     };
     use crate::{
         Access, Addresses, HttpAddress, Monitor, ServerLimits, SharedEngine, Users, serve,
+        users::Right,
     };
 
     /// Documented codes that mean that something is wrong in the server.
@@ -1071,6 +1112,11 @@ mod tests {
 
         /// All bodies together can take 8 MiB.
         async fn start_with(limits: ServerLimits) -> Self {
+            Self::start_for(limits, Access::new(&Users::default()).unwrap()).await
+        }
+
+        /// Does the same with these users.
+        async fn start_for(limits: ServerLimits, access: Access) -> Self {
             let directory = tempdir().unwrap();
             let engine = Arc::new(Engine::open(directory.path()).unwrap());
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1095,7 +1141,7 @@ mod tests {
                 addresses,
                 Arc::clone(&engine),
                 limits,
-                Access::new(&Users::default()).unwrap(),
+                access,
                 Arc::clone(&monitor),
                 future::pending(),
             ));
@@ -1358,6 +1404,73 @@ mod tests {
             assert!(answer.contains("[1,1"), "{answer}");
         }
         assert_eq!(held(), 0);
+    }
+
+    /// A query of a user that may only use some metrics keeps the metrics with which it arrived while it waits for its
+    /// turn, in both of its readings, also if the users file is read again with others meanwhile. The next one has the
+    /// new ones.
+    #[tokio::test]
+    async fn a_query_that_waits_keeps_the_metrics_with_which_it_arrived() {
+        const ADMIN: &str = "Authorization: Basic YWRtaW46dGhlLXBhc3N3b3JkLW9mLWFkbWlu\r\n";
+        const TEAM: &str = "Authorization: Basic dGVhbTp0aGUtcGFzc3dvcmQtb2YtdGVhbQ==\r\n";
+        let directory = tempdir().unwrap();
+        let users = |team: &str| {
+            let user = |name: &str, rights: &[Right], settings: &str| {
+                let password = crate::Password::new(format!("the-password-of-{name}")).unwrap();
+                crate::users::describe_user(name, rights, &password).unwrap() + settings
+            };
+            let file = directory.path().join("users.toml");
+            let all = [Right::Read, Right::Write, Right::Admin];
+            let text = user("admin", &all, "") + &user("team", &[Right::Read], team);
+            std::fs::write(&file, text).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let access = Access::new(&users("metrics = [\"team_*\"]\n")).unwrap();
+        let limits = ServerLimits {
+            max_concurrent_queries: Some(1),
+            ..ServerLimits::default()
+        };
+        let server = Server::start_for(limits, access.clone()).await;
+        let started = Instant::now();
+        let ask = async |path: &str, login: &str, body: &str| {
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{login}\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = TcpStream::connect(server.address).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream
+        };
+        let (written, _) = rest(
+            &mut ask("/v1/write", ADMIN, "team_cpu 1 1\n").await,
+            started,
+        )
+        .await;
+        assert!(written.starts_with("HTTP/1.1 200 "), "{written}");
+        let turns = Arc::clone(server.monitor.turns.get().unwrap());
+        let turn = turns.acquire().await.unwrap();
+        let (text, form) = ("team_cpu 0 10", "query=team_cpu&time=0.005");
+        let query = ask("/v1/query", TEAM, text).await;
+        let promql = ask("/prometheus/api/v1/query", TEAM, form).await;
+        // Both wait for the turn, with their text.
+        let waiting = async {
+            while reserved(&server) < text.len() + form.len() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(20), waiting).await.unwrap();
+        access.replace(&users("metrics = [\"other_*\"]\n")).unwrap();
+        drop(turn);
+        for (mut stream, expected) in [(query, "[1,1"), (promql, "\"1\"")] {
+            let (answer, _) = rest(&mut stream, started).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 200 ") && answer.contains(expected),
+                "{answer}"
+            );
+        }
+        let (answer, _) = rest(&mut ask("/v1/query", TEAM, "team_cpu 0 10").await, started).await;
+        assert!(answer.contains("NOPERM"), "{answer}");
     }
 
     /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are.

@@ -14,6 +14,7 @@ mod failover;
 mod fit;
 mod frames;
 mod lag;
+mod lost;
 mod primary;
 mod promote;
 mod refused;
@@ -90,6 +91,9 @@ pub struct ReplicationSettings {
     pub enabled: bool,
     /// How many bytes of logs to keep for replicas that were away. See [`DEFAULT_LOG_BYTES`].
     pub log_bytes: Option<u64>,
+    /// How many bytes of logs to keep for restores to a chosen moment, once their points are in segments. 0 keeps
+    /// none. See [`archive_options`].
+    pub archive_bytes: u64,
     /// The primary that a server with an empty data directory follows.
     pub replica_of: Option<String>,
     /// How the primary shows this replica.
@@ -118,10 +122,57 @@ pub struct Prepared {
     failover: Option<failover::Plan>,
     connect: Connect,
     wants_copy: bool,
+    /// The primary that the settings name, which counts only for an empty data directory.
+    replica_of: Option<String>,
+    lost_copy: lost::LostCopy,
 }
 
 /// Makes the settings for following the primary at an address, from the settings of this server.
 type Connect = Arc<dyn Fn(&str) -> anyhow::Result<nova_client::Options> + Send + Sync>;
+
+/// Reads the file `REPLICATION`, if there is one.
+fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(
+            ReplicationState::decode(&bytes)
+                .with_context(|| format!("{} is damaged", path.display()))?,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context(format!("failed to read {}", path.display())),
+    }
+}
+
+/// Returns the state of a server with data that starts replication, as a replica or a primary, or `None` if it
+/// doesn't. A primary goes on with the stream of an archive of logs.
+fn new_state(
+    directory: &Path,
+    settings: &ReplicationSettings,
+    archived: Option<(StreamId, Terms)>,
+) -> anyhow::Result<Option<ReplicationState>> {
+    if let Some(address) = &settings.replica_of {
+        if has_data(directory)? {
+            bail!(
+                "replica_of only counts for an empty data directory, and {} has data. A replica gets all its data \
+                 from its primary, so give it a directory of its own",
+                directory.display()
+            );
+        }
+        let mut state = ReplicationState::new_primary()?;
+        state.role = Role::Replica;
+        state.stream = StreamId::NONE;
+        address.clone_into(&mut state.address);
+        return Ok(Some(state));
+    }
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let mut state = ReplicationState::new_primary()?;
+    if let Some((stream, terms)) = archived {
+        state.stream = stream;
+        state.terms = terms;
+    }
+    Ok(Some(state))
+}
 
 /// Reads or creates the file `REPLICATION` of a data directory, before the engine opens it. Returns `None` if
 /// replication is off for this server. A replica puts a copy that it received from its primary in place of its data
@@ -138,6 +189,12 @@ pub fn prepare(
     let path = directory.join(STATE_FILE_NAME);
     let stored = read_state(&path)?;
     let witness = settings.failover.witness;
+    // The file of a server that only archives logs. If replication starts, its stream goes on.
+    let archived = stored
+        .as_ref()
+        .filter(|state| state.role == Role::Off)
+        .map(|state| (state.stream, state.terms.clone()));
+    let stored = stored.filter(|state| state.role != Role::Off);
     let mut state = match stored {
         Some(state) if (state.role == Role::Witness) != witness => {
             if witness {
@@ -167,22 +224,8 @@ pub fn prepare(
             state.stream = StreamId::NONE;
             state
         }
-        None => match &settings.replica_of {
-            Some(address) => {
-                if has_data(directory)? {
-                    bail!(
-                        "replica_of only counts for an empty data directory, and {} has data. A replica gets all its \
-                         data from its primary, so give it a directory of its own",
-                        directory.display()
-                    );
-                }
-                let mut state = ReplicationState::new_primary()?;
-                state.role = Role::Replica;
-                state.stream = StreamId::NONE;
-                address.clone_into(&mut state.address);
-                state
-            }
-            None if settings.enabled => ReplicationState::new_primary()?,
+        None => match new_state(directory, settings, archived)? {
+            Some(state) => state,
             None => return off(settings),
         },
     };
@@ -198,18 +241,21 @@ pub fn prepare(
     // Also true if an earlier start ended before the first log with positions, as its files are there.
     let had_data = state.role == Role::Primary && has_data(directory)?;
     save_in(directory, &path, &state)?;
-    if state.role == Role::Replica {
-        copy::install(directory, &path, &mut state)?;
-    } else if state.role != Role::Witness {
-        nova_engine::remove_copies(directory).context("failed to delete copies for replicas")?;
-    }
-    let wants_copy = rejoin::wants_copy(directory, state.role)?;
-    let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
-    let follow = if state.role == Role::Replica {
-        Some(client_options(&state.address, settings)?)
+    let installed = if state.role == Role::Replica {
+        copy::install(directory, &path, &mut state)?.is_some()
     } else {
-        None
+        if state.role != Role::Witness {
+            nova_engine::remove_copies(directory)
+                .context("failed to delete copies for replicas")?;
+        }
+        false
     };
+    let wants_copy = rejoin::wants_copy(directory, state.role)?;
+    let lost_copy = lost::at_start(directory, state.role, installed)?;
+    let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
+    let follow = (state.role == Role::Replica)
+        .then(|| client_options(&state.address, settings))
+        .transpose()?;
     let connect: Connect = {
         let settings = settings.clone();
         Arc::new(move |address: &str| client_options(address, &settings))
@@ -217,9 +263,11 @@ pub fn prepare(
     Ok(Some(Prepared {
         connect,
         wants_copy,
+        lost_copy,
         keep_log_bytes: settings
             .log_bytes
-            .unwrap_or_else(|| default_log_bytes(directory)),
+            .unwrap_or_else(|| default_log_bytes(directory))
+            .max(settings.archive_bytes),
         path,
         state,
         follow,
@@ -228,7 +276,86 @@ pub fn prepare(
         had_data,
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
+        replica_of: settings.replica_of.clone(),
     }))
+}
+
+/// Sets what an engine has to know before it opens: with replication, what `prepared` says, and without it, how
+/// archived logs get positions.
+///
+/// # Errors
+///
+/// Returns an error if the state of replication is damaged or can't be written.
+pub fn set_engine_options(
+    prepared: Option<&Prepared>,
+    directory: &Path,
+    settings: &ReplicationSettings,
+    options: &mut EngineOptions,
+) -> anyhow::Result<()> {
+    if let Some(prepared) = prepared {
+        prepared.set_options(options);
+    } else {
+        options.replication = archive_options(directory, settings)?;
+    }
+    Ok(())
+}
+
+/// Returns how the engine gives changes positions on a server without replication that archives logs, or `None` if
+/// it doesn't. Call it only when [`prepare`] returned `None`.
+///
+/// Archived logs need positions, so that a restore can tell the logs of one history from those of another. The server
+/// gets a stream in the file `REPLICATION`, with the role `off`: nothing of replication starts, and if it starts
+/// later, the stream goes on.
+///
+/// # Errors
+///
+/// Returns an error if the file is damaged or can't be written.
+fn archive_options(
+    directory: &Path,
+    settings: &ReplicationSettings,
+) -> anyhow::Result<Option<ReplicationOptions>> {
+    let path = directory.join(STATE_FILE_NAME);
+    if settings.archive_bytes == 0 {
+        // Logs written from now on have no positions. If the archive came back with the same stream, its logs would
+        // seem to reach back across that gap, so the stream ends here. The archived logs stay: a setting can be lost
+        // by accident, and they carry the ID of their stream, so they are never taken for a later one. They go when
+        // space runs short, or when a new archive reaches its limit.
+        if let Ok(bytes) = fs::read(&path)
+            && ReplicationState::decode(&bytes).is_ok_and(|state| state.role == Role::Off)
+        {
+            fs::remove_file(&path)
+                .with_context(|| format!("failed to delete {}", path.display()))?;
+            info!("log_archive_max_bytes is 0, so logs written from now on aren't archived");
+        }
+        let kept = nova_engine::kept_log_bytes(directory);
+        if kept > 0 {
+            info!(
+                bytes = kept,
+                "kept-logs has logs of an earlier archive, for restores with a backup of that time. They go when space \
+                 runs short, or when a new archive reaches log_archive_max_bytes"
+            );
+        }
+        return Ok(None);
+    }
+    // Data from before counts as the first change, which no log has, as for a primary. A restore can then tell that
+    // only a backup made from now on fits the archive, and a new replica gets a copy.
+    let had_data = has_data(directory)?;
+    let state = if let Some(state) = read_state(&path)? {
+        state
+    } else {
+        let mut state = ReplicationState::new_primary()?;
+        state.role = Role::Off;
+        fs::create_dir_all(directory)
+            .with_context(|| format!("failed to create {}", directory.display()))?;
+        save(&path, &state)?;
+        state
+    };
+    if state.stream.is_none() {
+        return Ok(None);
+    }
+    let mut options = options_for(state.stream, &state.terms, settings.archive_bytes);
+    options.start = u64::from(had_data);
+    Ok(Some(options))
 }
 
 /// Returns the address of the primary that a data directory follows, or `None` if it isn't one of a replica. Nothing is
@@ -241,19 +368,6 @@ pub fn primary_of(directory: &Path) -> anyhow::Result<Option<String>> {
     let state = read_state(&directory.join(STATE_FILE_NAME))?;
     let replica = state.filter(|state| state.role == Role::Replica);
     Ok(replica.map(|state| state.address))
-}
-
-fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let state = ReplicationState::decode(&bytes);
-            Ok(Some(state.with_context(|| {
-                format!("{} is damaged", path.display())
-            })?))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).context(format!("failed to read {}", path.display())),
-    }
 }
 
 /// Replication is off, which failover needs.
@@ -540,6 +654,8 @@ impl Drop for StateGuard<'_> {
 
 /// What every connection and task of replication shares.
 pub struct Hub {
+    /// The primary that the settings name. After the first start, the stored role counts.
+    replica_of: Option<String>,
     engine: SharedEngine,
     path: PathBuf,
     state: StateCell,
@@ -576,6 +692,10 @@ pub struct Hub {
     connect: Connect,
     /// Set once this replica's own changes were set aside, until it has a new copy.
     wants_copy: AtomicBool,
+    /// Whether this replica asks for a copy because a segment can't be read, and when it may ask again.
+    lost_copy: Mutex<lost::LostCopy>,
+    /// How far a copy from the primary that comes now is.
+    copy_progress: copy::Progress,
     /// Closed while a person promotes this replica with its old data: a copy from the primary that completes meanwhile
     /// isn't put in place. Whoever renames the copy or makes the server the primary holds it.
     copy_gate: Mutex<bool>,
@@ -670,8 +790,9 @@ impl Hub {
             failover,
             connect,
             wants_copy,
+            replica_of,
+            lost_copy,
         } = prepared;
-        let (durable, _) = watch::channel(());
         let (promotions, promotion_requests) = mpsc::channel(1);
         let hub = Arc::new(Self {
             engine: Arc::clone(engine),
@@ -679,7 +800,7 @@ impl Hub {
             read_only: AtomicBool::new(!state.role.accepts_writes()),
             state: StateCell::new(state),
             keep_log_bytes,
-            durable,
+            durable: watch::channel(()).0,
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
             replicas: Mutex::default(),
             following: Mutex::default(),
@@ -696,6 +817,9 @@ impl Hub {
             voting: failover.map(failover::Voting::new),
             connect,
             wants_copy: AtomicBool::new(wants_copy),
+            replica_of,
+            lost_copy: Mutex::new(lost_copy),
+            copy_progress: copy::Progress::default(),
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
             copying_from: Mutex::default(),
@@ -743,20 +867,23 @@ impl Hub {
             #[cfg(test)]
             replicas_words: AtomicU64::new(0),
         });
-        let notified = Arc::downgrade(&hub);
-        engine.on_durable_changes(Box::new(move || {
+        hub.hear_of_durable_changes();
+        info!(
+            role = hub.role().name(),
+            position = engine.replication_position(),
+            "replication is on"
+        );
+        hub
+    }
+
+    /// Has the engine tell the tasks of replicas when more changes may be durable.
+    fn hear_of_durable_changes(self: &Arc<Self>) {
+        let notified = Arc::downgrade(self);
+        self.engine.on_durable_changes(Box::new(move || {
             if let Some(hub) = notified.upgrade() {
                 hub.durable.send_replace(());
             }
         }));
-        let state = hub.lock_state();
-        info!(
-            role = state.role.name(),
-            position = engine.replication_position(),
-            "replication is on"
-        );
-        drop(state);
-        hub
     }
 
     fn lock_state(&self) -> StateGuard<'_> {
@@ -1243,7 +1370,7 @@ impl Hub {
             stream,
             last,
             newest_record: self.newest_record(),
-            wants_copy: self.wants_copy.load(Ordering::Relaxed),
+            wants_copy: self.wants_copy.load(Ordering::Relaxed) || self.asks_for_lost(),
         })
     }
 

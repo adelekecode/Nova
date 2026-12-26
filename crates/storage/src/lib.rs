@@ -23,6 +23,7 @@ mod lost;
 mod manifest;
 mod merge;
 pub mod needs;
+pub mod position;
 mod repair;
 mod restore;
 mod rollups;
@@ -30,8 +31,11 @@ mod rules;
 mod segment;
 mod segment_copy;
 mod segment_writer;
+#[cfg(all(test, unix))]
+mod slow_disk_model;
 mod store;
 mod times;
+mod waiting;
 mod watch;
 
 /// Every file that this build writes into a data directory or a backup, with the newest version of its format.
@@ -41,7 +45,7 @@ mod watch;
 /// `docs/COMPATIBILITY.md`. Before the first release, nothing has to rise, since that release reads its own formats.
 /// The formats of logs are in `nova_wal::WRITTEN_FORMATS`, the kinds of commands in logs in the engine, and the files of
 /// replication in its crate.
-pub const WRITTEN_FORMATS: [(&str, u32); 9] = [
+pub const WRITTEN_FORMATS: [(&str, u32); 11] = [
     ("segment", segment::NEWEST_VERSION),
     ("copy of the index of a segment", index_copy::VERSION),
     ("MANIFEST", manifest::NEWEST_VERSION),
@@ -50,7 +54,9 @@ pub const WRITTEN_FORMATS: [(&str, u32); 9] = [
     ("DESCRIPTIONS", descriptions::VERSION),
     ("GAPS", gaps::VERSION),
     ("BACKUP", backup::NEWEST_VERSION),
+    ("POSITION", position::VERSION),
     ("TIMES", times::VERSION),
+    ("WAITING", waiting::VERSION),
 ];
 
 pub use backup::{Backup, BackupEntry, BackupFile};
@@ -66,17 +72,20 @@ pub use descriptions::{
 pub use error::{BlockFault, DamagedBlock, StorageError};
 pub use files::{DiskSpace, disk_space};
 pub use gaps::{
-    Covered, GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS, MAX_GAPS_BYTES, gaps_path,
-    load_gaps, repeats_blocks, store_gaps,
+    Covered, FILE_NAME as GAPS_FILE_NAME, GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS,
+    MAX_GAPS_BYTES, gaps_path, load_gaps, repeats_blocks, store_gaps, uncovered,
 };
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
-pub use lost::{FoundUnusable, find_unusable_segments, keep_lost_files, remove_lost_segments};
+pub use lost::{
+    FoundUnusable, find_unusable_segments, is_lost, keep_lost_files, remove_lost_segments,
+};
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{
     Change, DamagedRange, IntactWrite, LogEnd, LogPosition, LogRepair, LogReport, LogStart,
-    LogSync, Mark, RepairOptions, UNFINISHED_LOG_SUFFIX, UnclearStart, UnknownRecords, Wal,
-    WalError, WalFrame, WalRecord, cut, inspect, read_changes, read_for_start, repair, sync,
+    LogSync, Mark, Moment, MomentsEnd, Previous, RepairOptions, UNFINISHED_LOG_SUFFIX,
+    UnclearStart, UnknownRecords, Wal, WalError, WalFrame, WalRecord, cut, inspect, read_changes,
+    read_for_start, read_moments, repair, sync,
 };
 pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LossNotes, LostBlock,
@@ -96,4 +105,5 @@ pub use store::{
     ListedSegment, SegmentStore, UnusableSegment, live_segment_numbers, segment_number,
 };
 pub use times::{SegmentTimes, backup_times};
+pub use waiting::{Tried, Waiting};
 pub use watch::{OperationWatch, on_disk, watch_thread};

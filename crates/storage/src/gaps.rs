@@ -197,25 +197,54 @@ impl Covered {
         let Some(key) = &note.series else {
             return false;
         };
-        let Some(spans) = self.0.get(&(note.segment, key.clone())) else {
-            return false;
-        };
-        // The first time that nothing covers yet.
-        let mut next = note.start;
-        for &(start, end) in spans {
-            if start > next {
-                break;
-            }
-            match end.checked_add(1) {
-                Some(after) => next = next.max(after),
-                None => return true,
-            }
-            if next > note.end {
-                return true;
-            }
-        }
-        next > note.end
+        self.0
+            .get(&(note.segment, key.clone()))
+            .is_some_and(|spans| spans_cover(spans, note.start, note.end))
     }
+}
+
+/// Returns whether spans of time, in ascending order of their starts, cover all of `start..=end`.
+fn spans_cover(spans: &[(i64, i64)], start: i64, end: i64) -> bool {
+    // The first time that nothing covers yet.
+    let mut next = start;
+    for &(from, to) in spans {
+        if from > next {
+            break;
+        }
+        match to.checked_add(1) {
+            Some(after) => next = next.max(after),
+            None => return true,
+        }
+        if next > end {
+            return true;
+        }
+    }
+    next > end
+}
+
+/// Returns the notes of `notes` that say that points are lacking which `own` doesn't say are lacking, by series and
+/// time, whatever the segments: two databases with the same points keep them in segments of their own. A note about one
+/// series is covered by notes about it or about all series, and a note about all series only by notes about all series.
+/// Notes of another database, as those of a copy, can be compared with a database's own this way.
+#[must_use]
+pub fn uncovered<'a>(notes: &'a [Gap], own: &[Gap]) -> Vec<&'a Gap> {
+    let mut times: HashMap<Option<&SeriesKey>, Vec<(i64, i64)>> = HashMap::new();
+    for note in own {
+        let entry = times.entry(note.series.as_ref()).or_default();
+        entry.push((note.start, note.end));
+    }
+    let all = times.remove(&None).unwrap_or_default();
+    notes
+        .iter()
+        .filter(|note| {
+            let mut spans = all.clone();
+            if let Some(key) = &note.series {
+                spans.extend(times.get(&Some(key)).into_iter().flatten());
+            }
+            spans.sort_unstable();
+            !spans_cover(&spans, note.start, note.end)
+        })
+        .collect()
 }
 
 /// Returns whether a note without a block only repeats what notes of blocks say, so that it can go: its segment can be
@@ -369,8 +398,26 @@ mod tests {
     use nova_types::{LabelSet, MetricName, SeriesKey};
     use tempfile::tempdir;
 
-    use super::{FILE_NAME, Gap, GapFault, GapSummary, MAX_GAPS, load_gaps, store_gaps};
+    use super::{
+        FILE_NAME, Gap, GapFault, GapSummary, MAX_GAPS, MAX_GAPS_BYTES, load_gaps, store_gaps,
+    };
     use crate::StorageError;
+
+    #[test]
+    fn a_file_that_is_too_long_is_refused_without_reading_it() {
+        let directory = tempdir().unwrap();
+        let file = fs::File::create(directory.path().join(FILE_NAME)).unwrap();
+        file.set_len(MAX_GAPS_BYTES + 1).unwrap();
+        let error = load_gaps(directory.path()).unwrap_err().to_string();
+        assert!(error.contains("file is too long"), "{error}");
+    }
+
+    /// Logs and answers tell them apart by these.
+    #[test]
+    fn each_fault_has_a_word_of_its_own() {
+        let words = GapFault::ALL.map(GapFault::as_str);
+        assert_eq!(words, ["damaged", "unreadable", "missing", "unusable"]);
+    }
 
     fn gaps() -> Vec<Gap> {
         let labels = LabelSet::new([("host", "wéb 1"), ("dc", "east")]).unwrap();
@@ -405,6 +452,58 @@ mod tests {
                 summary: None,
             },
         ]
+    }
+
+    /// Notes of another database count as covered by series and time, whatever the segments.
+    #[test]
+    fn notes_of_another_database_are_compared_by_series_and_time() {
+        let key = |name: &str| SeriesKey::new(MetricName::new(name).unwrap(), LabelSet::default());
+        let note = |segment, series: Option<&str>, start, end| Gap {
+            segment,
+            block: None,
+            fault: GapFault::Unusable,
+            series: series.map(key),
+            start,
+            end,
+            points: 1,
+            noticed_ms: 0,
+            summary: None,
+        };
+        let own = [
+            note(1, Some("cpu"), 10, 19),
+            note(2, Some("cpu"), 20, 29),
+            note(3, None, 100, 199),
+        ];
+        let theirs = [
+            // Two notes of other segments here cover it together.
+            note(40, Some("cpu"), 12, 25),
+            // Beyond them.
+            note(41, Some("cpu"), 25, 30),
+            // Another series, but notes about all series cover it.
+            note(42, Some("mem"), 100, 150),
+            note(43, Some("mem"), 50, 60),
+            note(44, None, 120, 199),
+            // Notes about one series never cover all of them.
+            note(45, None, 10, 19),
+        ];
+        let lacking: Vec<_> = super::uncovered(&theirs, &own)
+            .into_iter()
+            .map(|note| note.segment)
+            .collect();
+        assert_eq!(lacking, [41, 43, 45]);
+        assert!(super::uncovered(&theirs, &[note(9, None, i64::MIN, i64::MAX)]).is_empty());
+        assert_eq!(super::uncovered(&theirs, &[]).len(), theirs.len());
+        // A note about all series in all of time, as for a segment that nothing is known about, is covered only by such a
+        // note: when in doubt, the comparison decides for keeping.
+        let everything = [note(50, None, i64::MIN, i64::MAX)];
+        let partly = [
+            note(1, Some("cpu"), i64::MIN, i64::MAX),
+            note(2, None, i64::MIN, -1),
+            note(3, None, 1, i64::MAX),
+        ];
+        assert_eq!(super::uncovered(&everything, &partly).len(), 1);
+        let all = [note(4, None, i64::MIN, 0), note(5, None, 1, i64::MAX)];
+        assert!(super::uncovered(&everything, &all).is_empty());
     }
 
     #[test]

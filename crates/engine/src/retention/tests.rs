@@ -181,6 +181,10 @@ pub struct Setup {
     pub retention: &'static str,
     pub delay: Duration,
     pub segment_points: usize,
+    /// Replaces how long a merge that found no room waits, unless room returns before.
+    pub room_period: Option<Duration>,
+    /// See [`EngineOptions::give_up_hours`].
+    pub give_up_hours: Option<u32>,
 }
 
 impl Default for Setup {
@@ -191,6 +195,8 @@ impl Default for Setup {
             retention: "1d",
             delay: Duration::ZERO,
             segment_points: 4,
+            room_period: None,
+            give_up_hours: EngineOptions::default().give_up_hours,
         }
     }
 }
@@ -248,12 +254,14 @@ impl Setup {
             disk: LIMITS,
             replication,
             is_following,
+            give_up_hours: self.give_up_hours,
             ..EngineOptions::default()
         };
         let clock = self.clock.clone();
         let hook = Hook {
             clock: Some(Box::new(move || clock.now())),
             disk: Some(self.disk.look()),
+            room_period: self.room_period,
             ..hook(call)
         };
         Engine::open_with_hook(directory, options, hook).unwrap()
@@ -280,11 +288,13 @@ pub fn read(engine: &Engine, series: &str) -> Vec<i64> {
     points.iter().map(|point| point.timestamp).collect()
 }
 
+/// Waits until something has happened. The limit only stops a test that hangs: on a busy machine, the background thread
+/// can need far more than 20 seconds for work that takes a second on an idle one.
 pub fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_done() {
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < Duration::from_secs(120),
             "waited for: {what}"
         );
         thread::sleep(Duration::from_millis(1));
@@ -1197,7 +1207,7 @@ fn a_failed_checkpoint_is_repeated_before_merging() {
                 at.store(5, Ordering::SeqCst);
                 return Err(io::Error::other("disk full"));
             }
-            (5, stage) if stage != Stage::SpaceNeeded => {
+            (5, stage) if !matches!(stage, Stage::SpaceNeeded | Stage::SegmentBegins) => {
                 seen.lock().unwrap().get_or_insert(stage);
             }
             _ => {}
@@ -1399,6 +1409,16 @@ fn writes_race_with_the_removal_of_their_series() {
         assert_eq!(read(&engine, name).last(), Some(&now));
     }
     // More than 1,200 points were written, and at most the last few of each series are still needed.
+    // Writes don't wait for a new log to be durable, so on a slow disk the points of many logs can wait to move to
+    // disk once the writes are done.
+    let started = Instant::now();
+    while engine.shared.read_memory().oldest_sealed().is_some() {
+        assert!(
+            started.elapsed() < Duration::from_secs(300),
+            "the points never moved to disk"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
     wait_until("the removal to catch up", || engine.point_count() < 50);
     for name in names {
         assert_eq!(read(&engine, name).last(), Some(&now));
@@ -1459,7 +1479,7 @@ proptest! {
                     return disk.allocate(&reserve);
                 }
                 // An engine can't be opened while its log can't be synchronized.
-                let is_failing = !matches!(stage, Stage::LogSync | Stage::Append | Stage::Describe | Stage::LogCreating) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
+                let is_failing = !matches!(stage, Stage::LogSync | Stage::PreviousLogSync | Stage::Append | Stage::Describe | Stage::LogCreating) && calls.fetch_add(1, Ordering::Relaxed) % failures == failures - 1;
                 if is_failing { Err(io::Error::other("planned")) } else { Ok(()) }
             })
         };

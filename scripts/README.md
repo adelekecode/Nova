@@ -155,6 +155,15 @@ answered. Reads of all points may be refused with `MEMORY_LIMIT` while memory is
 groups version 2 and root, and runs in CI. `--trial` tries the script on any system, without the limit and the other
 program.
 
+## Capacity
+
+`python3 scripts/capacity.py target/release/nova-server --series 1000000 --memory-gib 4 --work /var/tmp/capacity` fills
+a server once with series of 8 labels, writes 10,000 and then 66,667 points per second for five minutes each, lets the
+points go to disk and the merges finish, and restarts it. It notes resident memory, processor time, what jemalloc counts,
+`nova_memory_bytes`, and the parts that `MEMORY` lists, and prints a table with the sentence of the
+[capacity guide](../docs/guides/capacity.md) next to each number, and whether it holds. It changes no document. The
+workflow `capacity.yml`, started by hand, runs it with 250,000, 500,000 and 1,000,000 series under 1, 2 and 4 GiB.
+
 ## Hours and days
 
 `python3 scripts/soak.py target/release/nova-server --hours 5 --work /var/tmp/soak` writes and reads for as long as it
@@ -171,8 +180,10 @@ stretch without a restart, and fails if the slope per hour is clearly above zero
 one open file, 4 MiB on disk, eight files, and 50 series per hour, each with an option such as `--limit-resident-mib`.
 They come from the first runs on GitHub. The
 table at the end gives each slope with its uncertainty and the smallest leak that the run could have seen. On Linux it
-also shows, without judging them, the slopes of the bytes that jemalloc counts in use and of those it holds: the first
-growing is a leak, and only the second growing is the allocator keeping freed pages. A run too
+also judges the bytes that jemalloc counts in use, at 1 MiB per hour, and those it holds, at 2 MiB, from a run of five
+hours without restarts: the first growing is a leak, and only the second growing is the allocator keeping freed pages.
+Builds without jemalloc don't have them, which doesn't stop a pass, unless `--expect-allocator` says that the build
+must have them, as the weekly workflow does: then a renamed metric fails the run instead of going unjudged. A run too
 short to judge exits with 2. It also fails if a write or a chore was refused, no write was confirmed for 30 seconds,
 merges waited during the whole last half, or Nova reported a fault or an unusable segment. The samples stay in the file
 also when it fails or is interrupted.
@@ -200,8 +211,11 @@ its copies no extra disk space where the file system can share it, as with APFS 
 ## Prometheus
 
 `prometheus.py` starts a real Prometheus that sends its data to Nova. Nova is killed, stopped, and seems to have a full
-disk meanwhile. In the end, both must have the same samples, except for the series that Nova can't store. It takes about
-two minutes, and runs [every night](../.github/workflows/prometheus.yml).
+disk meanwhile. In the end, both must have the same samples, except for the series that Nova can't store. Then
+Prometheus sends as a user that may only use some metrics: Nova must have all samples of those, refuse the others as
+Prometheus counts them, and show that user no other metric or label in what the Prometheus data source of Grafana asks:
+metadata, names, labels, series, and queries. It takes about two and a half minutes, and runs
+[every night](../.github/workflows/prometheus.yml).
 
 ```bash
 cargo build -p nova-server
@@ -227,7 +241,10 @@ scripts/slow_disk.sh /mnt/data 20M 200
 
 The databases are created in the given directory, and are deleted again. They need up to 6 GB. Results are saved in
 `target/slow-disk`: latencies, the longest wait of every second, the server's metrics, and its log with the time of every
-segment. The last lines of `results.txt` have the middle one of the runs for each server.
+segment. A `.disk` file per run has, for every second, the size of the folder of segments and how much the disk read
+and wrote. The last lines of `results.txt` have the middle one of the runs for each server. A second table there
+compares the longest write right after a merge removed its inputs, and in the seconds in which the disk read more than
+it wrote, with the longest in the other seconds. The reads come from `/proc/diskstats`, so only Linux has them.
 
 With a speed, the script first checks that the limit works. It stops with an error if it doesn't, or if the machine is
 so slow that writing takes more than twice as long as the limit allows. `README.txt` next to the results says so.

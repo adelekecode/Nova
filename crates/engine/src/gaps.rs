@@ -6,12 +6,13 @@
 //! are checked again after each start and once a day, and a block that can be read again is back.
 //!
 //! Other notes are about whole segments that this database never got, because the backup or copy that it came from
-//! lacked them. They end once nobody could see the points anymore if they were there: see [`left_of`].
+//! lacked them. They end once nobody could see the points anymore if they were there.
 
 use std::{
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -31,7 +32,6 @@ use crate::EngineError;
 mod end;
 mod fit;
 
-pub use end::{Left, left_of};
 pub use fit::{MAX_WIDE, fit, fit_apart};
 
 /// When the background thread reads a block that may be lost again, after it was found and after the last attempt.
@@ -65,6 +65,40 @@ struct State {
     wide: Vec<Gap>,
     /// Blocks that were found damaged, but have no note yet.
     suspects: Vec<Suspect>,
+    /// Where the blocks of `notes` and `suspects` start. Queries take it once, and it changes in place while none
+    /// holds it.
+    places: Arc<Places>,
+}
+
+/// Where blocks start: the offsets in the file of each segment, by its number.
+type Places = HashMap<u64, HashSet<u64>>;
+
+/// The blocks that reads had found damaged when a query started, which it looks up without the lock of the book.
+#[derive(Clone, Default)]
+pub struct Found(Option<Arc<Places>>);
+
+impl Found {
+    /// Returns whether a read found a block damaged, whether it has a note yet or not. Before one did, nobody can know.
+    pub fn has(&self, block: &SegmentBlock<'_>) -> bool {
+        self.offsets(block.segment())
+            .is_some_and(|offsets| offsets.contains(&block.file_range().start))
+    }
+
+    /// Returns the number of a segment if a read found any of its blocks damaged.
+    pub fn damaged_number(&self, segment: &DiskSegment) -> Option<u64> {
+        let number = segment_number(segment)?;
+        self.0.as_ref()?.contains_key(&number).then_some(number)
+    }
+
+    /// Returns whether a read found the block that starts at an offset of a segment damaged.
+    pub fn has_at(&self, segment: u64, offset: u64) -> bool {
+        let offsets = self.0.as_ref().and_then(|places| places.get(&segment));
+        offsets.is_some_and(|offsets| offsets.contains(&offset))
+    }
+
+    fn offsets(&self, segment: &DiskSegment) -> Option<&HashSet<u64>> {
+        self.0.as_ref()?.get(&segment_number(segment)?)
+    }
 }
 
 /// A block that a read found damaged, and that may still be read again.
@@ -89,14 +123,19 @@ impl GapBook {
     /// Reads the notes of a database.
     pub fn load(directory: &Path) -> Result<Self, EngineError> {
         let (generation, notes) = load_gaps(directory)?;
-        let (notes, wide) = notes.into_iter().partition(|note| note.block.is_some());
+        let (notes, wide): (Vec<Gap>, _) = notes.into_iter().partition(|note| note.block.is_some());
         let book = Self::default();
         book.generation.store(generation, Ordering::Relaxed);
-        book.count.store(Vec::len(&notes), Ordering::Relaxed);
+        book.count.store(notes.len(), Ordering::Relaxed);
+        let mut places = Places::new();
+        for (segment, offset) in notes.iter().filter_map(place_of) {
+            places.entry(segment).or_default().insert(offset);
+        }
         *book.lock() = State {
             notes,
             wide,
             suspects: Vec::new(),
+            places: Arc::new(places),
         };
         Ok(book)
     }
@@ -151,14 +190,13 @@ impl GapBook {
         self.count.load(Ordering::Relaxed) > 0
     }
 
-    /// Returns whether the points of a block are lost, for now or for good.
-    pub fn is_lost(&self, segment: u64, offset: u64) -> bool {
+    /// Returns the blocks whose points are lost now, for now or for good, for a query to look up. Without any, it takes
+    /// no lock.
+    pub fn found(&self) -> Found {
         if self.count.load(Ordering::Relaxed) == 0 {
-            return false;
+            return Found(None);
         }
-        let state = self.lock();
-        let is = |gap: &Gap| gap.segment == segment && gap.block == Some(offset);
-        state.notes.iter().any(is) || state.suspects.iter().any(|suspect| is(&suspect.gap))
+        Found(Some(Arc::clone(&self.lock().places)))
     }
 
     /// Notes that a block is lost until the background thread finds out more. Returns whether it is new.
@@ -166,12 +204,11 @@ impl GapBook {
         let Some(gap) = gap_of(block, fault, noticed_ms) else {
             return false;
         };
+        let Some(place) = place_of(&gap) else {
+            return false;
+        };
         let mut state = self.lock();
-        let place = (gap.segment, gap.block);
-        let is_known = |gap: &Gap| (gap.segment, gap.block) == place;
-        if state.notes.iter().any(is_known)
-            || state.suspects.iter().any(|suspect| is_known(&suspect.gap))
-        {
+        if !add_place(&mut state.places, place) {
             return false;
         }
         state.suspects.push(Suspect {
@@ -205,6 +242,15 @@ impl GapBook {
         state.notes.retain(|gap| !is(gap));
         state.suspects.retain(|suspect| !is(&suspect.gap));
         let removed = notes + suspects - state.notes.len() - state.suspects.len();
+        if removed > 0 {
+            let places = Arc::make_mut(&mut state.places);
+            if let Some(offsets) = places.get_mut(&segment) {
+                offsets.remove(&offset);
+                if offsets.is_empty() {
+                    places.remove(&segment);
+                }
+            }
+        }
         self.count.fetch_sub(removed, Ordering::Relaxed);
         state.notes.len() < notes
     }
@@ -300,41 +346,38 @@ impl State {
     }
 }
 
+/// Where a block starts, if the note is about one.
+fn place_of(gap: &Gap) -> Option<(u64, u64)> {
+    gap.block.map(|offset| (gap.segment, offset))
+}
+
+/// Adds where a block starts, and returns whether it is new. Copies the places only if a query still holds them.
+fn add_place(places: &mut Arc<Places>, (segment, offset): (u64, u64)) -> bool {
+    let places = Arc::make_mut(places);
+    places.entry(segment).or_default().insert(offset)
+}
+
 /// Reads a block for a query into the memory of other columns, and reads it once more if it looks damaged. Returns
 /// `None` if its points are lost, for now or for good. Other errors say nothing about the data, and fail the read.
 pub fn read_block<'a>(
-    gaps: &GapBook,
-    repeated: &Counter,
+    lost: &Lost<'_>,
     files: &mut OpenFiles<'a>,
     block: &SegmentBlock<'a>,
-    noticed_ms: i64,
     spare: Columns,
 ) -> Result<Option<Columns>, StorageError> {
-    let lost = Lost {
-        gaps,
-        repeated,
-        noticed_ms,
-    };
     let read =
         |block: &SegmentBlock<'a>, files: &mut OpenFiles<'a>| block.read_columns_into(files, spare);
-    read_with(&lost, files, block, read, |columns| columns)
+    read_with(lost, files, block, read, |columns| columns)
 }
 
 /// Like [`read_block`], but returns runs where the block stores them, as [`SegmentBlock::read_points`] does.
 pub fn read_points<'a>(
-    gaps: &GapBook,
-    repeated: &Counter,
+    lost: &Lost<'_>,
     files: &mut OpenFiles<'a>,
     block: &SegmentBlock<'a>,
-    noticed_ms: i64,
 ) -> Result<Option<BlockPoints>, StorageError> {
-    let lost = Lost {
-        gaps,
-        repeated,
-        noticed_ms,
-    };
     read_with(
-        &lost,
+        lost,
         files,
         block,
         SegmentBlock::read_points,
@@ -342,11 +385,42 @@ pub fn read_points<'a>(
     )
 }
 
-/// Where a read for a query notes blocks that can't be read.
-struct Lost<'a> {
+/// What a query needs to go on without blocks that can't be read, and where it notes those that it finds.
+pub struct Lost<'a> {
     gaps: &'a GapBook,
+    /// What reads had found when the query started.
+    found: Found,
+    /// Counts blocks that were read again.
     repeated: &'a Counter,
+    /// When the query started, in Unix milliseconds.
     noticed_ms: i64,
+}
+
+impl<'a> Lost<'a> {
+    /// Takes what reads found until now, once for the whole query.
+    pub fn new(gaps: &'a GapBook, repeated: &'a Counter, noticed_ms: i64) -> Self {
+        Self {
+            gaps,
+            found: gaps.found(),
+            repeated,
+            noticed_ms,
+        }
+    }
+
+    /// Returns whether a read found a block damaged before the query started.
+    pub fn has(&self, block: &SegmentBlock<'_>) -> bool {
+        self.found.has(block)
+    }
+
+    /// Returns the number of a segment if a read found any of its blocks damaged before the query started.
+    pub fn damaged_number(&self, segment: &DiskSegment) -> Option<u64> {
+        self.found.damaged_number(segment)
+    }
+
+    /// Returns whether a read found the block that starts at an offset of a segment damaged before the query started.
+    pub fn has_at(&self, segment: u64, offset: u64) -> bool {
+        self.found.has_at(segment, offset)
+    }
 }
 
 /// Reads a block with `read`, and with [`SegmentBlock::read_columns_again`] if it looks damaged.
@@ -361,10 +435,9 @@ fn read_with<'a, T>(
         gaps,
         repeated,
         noticed_ms,
+        ..
     } = *lost;
-    let segment = segment_number(block.segment());
-    let offset = block.file_range().start;
-    if segment.is_some_and(|segment| gaps.is_lost(segment, offset)) {
+    if lost.has(block) {
         return Ok(None);
     }
     let error = match read(block, files) {

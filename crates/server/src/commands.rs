@@ -20,6 +20,7 @@ use crate::{
     queries::{Answer, Queries},
     rollups,
     timeseries::{WriteAnswer, Writes},
+    users::View,
     writer::{CommitError, Parts},
 };
 
@@ -205,8 +206,18 @@ pub async fn execute(
         Read::Range { series, start, end } => queries.range(series, start, end).await?,
         Read::Query(query, answer) => queries.answer(query, answer).await?,
         Read::Preview(command) => queries.preview(command).await?,
-        Read::Retention(command) => return Ok((execute_retention(command, services).await?, None)),
-        Read::Rollup(command) => return Ok((rollups::execute(command, services).await?, None)),
+        Read::Retention(command) => {
+            return Ok((
+                execute_retention(command, services, queries.view()).await?,
+                None,
+            ));
+        }
+        Read::Rollup(command) => {
+            return Ok((
+                rollups::execute(command, services, queries.view()).await?,
+                None,
+            ));
+        }
         Read::List(list) => queries.list(list).await?,
         Read::Top(top) => queries.top(top).await?,
         Read::Memory(selector) => queries.memory(selector).await?,
@@ -217,12 +228,36 @@ pub async fn execute(
             return Ok((Reply::Bulk(monitor.audit.show(count)), None));
         }
         Read::Info => {
-            let facts = info(engine);
-            let facts = facts.map(|(name, value)| format!(" {name}={value}"));
-            return Ok((Reply::Bulk(format!("INFO{}", facts.concat())), None));
+            let facts = info_for(engine, queries.view().is_some());
+            let facts = facts
+                .into_iter()
+                .map(|(name, value)| format!(" {name}={value}"));
+            return Ok((
+                Reply::Bulk(format!("INFO{}", facts.collect::<String>())),
+                None,
+            ));
         }
     };
     Ok((Reply::Bulk(answered.answer), Some(answered.room)))
+}
+
+/// The facts of `INFO` that are about the server, and not about series. Only these are shown to a user that may only
+/// use some metrics, so that a count that is added later is left out for it until it is put here.
+const ABOUT_THE_SERVER: [&str; 6] = [
+    "version",
+    "git",
+    "rustc",
+    "profile",
+    "durability",
+    "retention",
+];
+
+/// Returns what [`info`] returns, with only the facts about the server if the user may only use some metrics.
+pub fn info_for(engine: &Engine, limited: bool) -> Vec<(&'static str, String)> {
+    let facts = info(engine).into_iter();
+    facts
+        .filter(|(name, _)| !limited || ABOUT_THE_SERVER.contains(name))
+        .collect()
 }
 
 /// Returns what is known about the server and its database.
@@ -255,10 +290,14 @@ pub fn info(engine: &Engine) -> [(&'static str, String); 16] {
 async fn execute_retention(
     command: RetentionCommand,
     services: &Services,
+    view: Option<&View>,
 ) -> Result<Reply, Refusal> {
     let engine = &services.engine;
     if command == RetentionCommand::List {
         let rules = engine.retention_rules().into_iter();
+        // A user that may only use some metrics sees the rules of those. Each selector has one metric.
+        let rules =
+            rules.filter(|rule| view.is_none_or(|view| view.allows(rule.selector.metric.as_str())));
         return Ok(Reply::Bulk(write_retention_list(&RetentionList {
             default: engine.default_retention(),
             rules: rules.map(|rule| (rule.selector, rule.retention)).collect(),

@@ -248,9 +248,13 @@ pub async fn create(
     };
     app.cache.add_key(secret::hash(&key), first);
     app.activity.tell(id, Some(&user), Event::Created);
-    let instance = app.instances.start_new(id).await?;
+    // It exists from here on, and this answer is the only one with its key. If it doesn't start, its state says so, the
+    // log says why, and it is tried again.
+    let _ = app.instances.start_new(id).await;
     if new.with_sample {
-        app.samples.start(id, instance);
+        let instances = Arc::clone(&app.instances);
+        app.samples
+            .start(id, async move { instances.wait_for(id).await });
     }
     let database = describe(&app, &row).await;
     Ok((
@@ -403,7 +407,7 @@ pub async fn add_sample(
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let instance = find_running(&app, &user, id).await?;
-    app.samples.start(id, instance);
+    app.samples.start(id, async { instance });
     app.activity.tell(id, Some(&user), Event::SampleAdded);
     Ok(StatusCode::ACCEPTED)
 }
