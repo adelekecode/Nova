@@ -144,8 +144,9 @@ def read(address, series, seconds, number, results):
             key = f"{kind} {client.send(query).split(' ', 1)[0]}"
             answers[key] = answers.get(key, 0) + 1
     finally:
+        # Also after a failure, which the exit code tells: whoever waits for the answers would wait forever.
+        results.put(answers)
         client.close()
-    results.put(answers)
 
 
 def run_readers(address, series, readers, seconds):
