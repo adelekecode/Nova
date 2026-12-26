@@ -1300,15 +1300,16 @@ async fn a_replica_promoted_after_a_copy_is_ready_as_the_primary() {
         monitor,
     )
     .await;
-    // Its points came with the copy. It can hand over only once it is connected to the primary again.
-    let started = Instant::now();
-    while !ask(replica.address, &["REPLICA"]).await[0].contains(" connected=true ") {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "waited for: the replica is connected"
-        );
-        sleep(Duration::from_millis(5)).await;
-    }
+    // Its points came with the copy. It can hand over only once it is connected to the primary again, and it promotes
+    // without a warning only once the primary's first STATE told it how far behind it is.
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica heard the primary's state", || {
+        hub.report()
+            .primary
+            .is_some_and(|primary| primary.behind_changes.is_some())
+    })
+    .await;
+    drop(hub);
 
     // A load balancer sends writes to the new primary once it says that it is ready to be one.
     assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
