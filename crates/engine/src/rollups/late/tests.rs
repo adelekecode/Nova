@@ -13,14 +13,17 @@ use std::{
 use nova_query::{
     Aggregation, Cancellation, Function, Limits, Operation, Query, QueryError, TimeRange,
 };
+use nova_storage::Segment;
 use nova_types::{Point, Retention, SeriesKey};
 use tempfile::tempdir;
 
 use crate::{
     Description, Engine,
     checkpoint::Stage,
+    removal_policy::MAX_OVERDUE_MS,
     retention::tests::{
-        DAY, HOUR, START, Setup, key, key_selector, let_it_run, read, wait_until, write,
+        DAY, HOUR, START, Setup, key, key_selector, let_it_run, read, stored_before, wait_until,
+        write,
     },
     rollups::{
         RollupFunctions,
@@ -569,14 +572,32 @@ const NEWER: (i64, f64) = (START + 7 * HOUR, 8.0);
 /// Reads all the time until points from before `NEWER` are gone. A wait of more than 20 seconds shows once a second what
 /// keeps the points, so that a test that stops there says why.
 fn let_points_go(engine: &Engine, expected: &[(i64, f64)]) {
+    let_points_go_or_wait_a_day(engine, expected, None);
+}
+
+/// Does the same, but if the points share a segment with others that stay, lets as much time pass as a server would
+/// wait before it writes such a segment again, and then writes a point of another series. That depends on whether a
+/// merge joined them, which happens or doesn't depending on how fast the background thread is. The points of `NEWER`
+/// expire then too.
+fn let_points_go_or_wait_a_day(engine: &Engine, expected: &[(i64, f64)], setup: Option<&Setup>) {
     engine.shared.signals.request();
     let started = Instant::now();
     let mut shown = started + Duration::from_secs(20);
+    let mut has_waited = false;
     wait_until("the points to be removed", || {
         let rollups = engine.rollups();
         let mut kept = rollups.iter().filter(|rollup| rollup.rollup.name != "d");
         let has_removed =
             kept.all(|rollup| rollup.frozen.is_some_and(|frozen| frozen > START - HOUR));
+        if let Some(setup) = setup.filter(|_| !has_removed && !has_waited)
+            && shares_a_segment(engine)
+        {
+            has_waited = true;
+            eprintln!("The old points share a segment with others that stay: a day passes.");
+            setup.clock.advance(MAX_OVERDUE_MS + HOUR);
+            write(engine, "other", [setup.clock.now().wall]);
+            engine.shared.signals.request();
+        }
         check_last_period(engine, expected, "while points are removed");
         if !has_removed && Instant::now() >= shown {
             shown = Instant::now() + Duration::from_secs(1);
@@ -591,15 +612,52 @@ fn let_points_go(engine: &Engine, expected: &[(i64, f64)]) {
     let_it_run(engine);
     check_last_period(engine, expected, "without the points");
     for series in ["a", "cpu"] {
+        assert_eq!(stored_before(engine, series, NEWER.0), 0, "{series}");
         let left = engine.range(&key(series), i64::MIN, i64::MAX).unwrap();
-        assert_eq!(left.len(), 1, "{series}");
+        assert_eq!(left.len(), usize::from(!has_waited), "{series}");
     }
+}
+
+/// Returns whether points of `a` or `cpu` from before `NEWER` are in a segment with points that never expire. Taking
+/// them out isn't worthwhile then until they are long overdue.
+fn shares_a_segment(engine: &Engine) -> bool {
+    let files = engine.shared.lock_files();
+    let is_old = |segment: &Segment, series: &str| {
+        let found = segment.get(&key(series));
+        found.is_some_and(|found| found.blocks(i64::MIN, NEWER.0 - 1).next().is_some())
+    };
+    let stays = |segment: &Segment| {
+        let mut series = segment.series();
+        series.any(|series| engine.retention_of(series.key()) == Retention::FOREVER)
+    };
+    let mut segments = files.store.segments().iter();
+    segments.any(|segment| (is_old(segment, "a") || is_old(segment, "cpu")) && stays(segment))
 }
 
 /// What decides whether old points are removed: the background thread, failed merges, a round of a rollup that holds
 /// segments, how far each rollup is, and the points that are left.
 fn describe_removal(engine: &Engine) -> String {
-    let in_round = engine.shared.lock_files().notes.in_round().len();
+    let files = engine.shared.lock_files();
+    let in_round = files.notes.in_round().len();
+    // Which segment has which series, and how many of them each rollup is done with.
+    let segments: Vec<_> = files
+        .store
+        .segments()
+        .iter()
+        .map(|segment| {
+            let series = segment.series().map(|series| series.key().to_string());
+            let series: Vec<_> = series.collect();
+            let number = nova_storage::segment_number(segment);
+            format!("{number:?} {}", series.join(" "))
+        })
+        .collect();
+    let done: Vec<_> = files
+        .store
+        .rollups()
+        .iter()
+        .map(|progress| format!("{} done {}", progress.number, progress.done_segments))
+        .collect();
+    drop(files);
     let rollups: Vec<_> = engine
         .rollups()
         .iter()
@@ -612,12 +670,14 @@ fn describe_removal(engine: &Engine) -> String {
         .collect();
     let left = ["a", "cpu"].map(|series| read(engine, series).len());
     format!(
-        "{}; failed merges {} ({:?}); segments in a round {in_round} of {} on disk; {}; points that reads show in a and cpu {left:?}",
+        "{}; failed merges {} ({:?}); segments in a round {in_round} of {} on disk; {}; points that reads show in a and cpu {left:?}; segments [{}]; rollups by number [{}]",
         engine.shared.signals.describe(),
         engine.metrics().merge_failures.get(),
         engine.status().merge_failure,
         engine.disk_segment_count(),
         rollups.join("; "),
+        segments.join(", "),
+        done.join(", "),
     )
 }
 
@@ -709,7 +769,7 @@ fn go_on_after_a_while(
         check_last_period(&engine, &expected, "with only the file gone");
         disk.is_held.store(false, Ordering::SeqCst);
     }
-    let_points_go(&engine, &expected);
+    let_points_go_or_wait_a_day(&engine, &expected, Some(setup));
     assert_eq!(disk.released.load(Ordering::SeqCst), usize::from(fills_up));
     (engine, expected)
 }
