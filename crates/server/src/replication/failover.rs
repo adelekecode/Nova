@@ -910,7 +910,7 @@ fn tidy(message: VoterMessage) -> VoterMessage {
 }
 
 /// Votes until the server stops. Starts once the server knows its stream, which a new replica learns from its first
-/// copy.
+/// copy or from the first changes of its primary.
 pub async fn vote(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
     let Some(voting) = hub.voting.as_ref() else {
         return;
@@ -1069,12 +1069,17 @@ fn note_gap(node: &mut Node, ran_at: &mut Millis, now: Millis) {
 
 /// Waits until the server knows its stream, and returns its state and whether it is a witness, or nothing if it stops
 /// first.
-async fn wait_for_stream(
+pub(super) async fn wait_for_stream(
     hub: &Hub,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Option<(ReplicationState, bool)> {
+    // Every lease that a voter counts begins once it votes, so it starts as soon as the stream is known. The check once
+    // a second is there in case a wake-up is missed.
     let mut wait = interval(Duration::from_secs(1));
     loop {
+        let known = hub.stream_known();
+        tokio::pin!(known);
+        known.as_mut().enable();
         let state = hub.lock_state().clone();
         let witness = state.role == Role::Witness;
         if witness || !state.stream.is_none() && !hub.has_copy() {
@@ -1082,6 +1087,7 @@ async fn wait_for_stream(
         }
         tokio::select! {
             _ = wait.tick() => {}
+            () = known => {}
             _ = shutdown.changed() => return None,
         }
     }

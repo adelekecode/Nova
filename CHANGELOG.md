@@ -541,6 +541,9 @@ Nova has not had a release yet.
   [Alerts for a pair](docs/guides/pairs.md#on-three-machines)
 - **Only a primary shows `nova_replicas`.** A witness and a server that was replaced showed 0, which looked like a
   primary that has no copy of its writes.
+- **A new replica votes as soon as it knows the primary's history.** Its voter looked for that once a second, so a takeover
+  right after a pair was set up could take up to a second longer. It begins at once now, and counts the lease from then.
+  [Run two servers that take over from each other](docs/guides/pairs.md#when-the-primary-is-gone)
 - **A planned promotion no longer waits for the old primary's lease when its disk is slow.** While a server wrote its
   `REPLICATION` file, its voter waited for it too: it sent no rounds and read no messages, and after more than two
   seconds it took the pause for a clock that jumped and voted for nobody for a lease. The voter now reads what it needs

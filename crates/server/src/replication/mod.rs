@@ -42,7 +42,7 @@ use nova_replication::{
     StreamState, Terms, decide_join,
     failover::{Age, DataAge},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, futures::Notified, mpsc, watch};
 use tracing::{info, warn};
 
 use crate::{SharedEngine, admin::Audit, commands::Refusal};
@@ -606,6 +606,8 @@ struct StateCell {
     role: AtomicU8,
     has_stream: AtomicBool,
     term: AtomicU64,
+    /// Wakes those that wait for the server to know its stream, once it does.
+    stream_known: Notify,
 }
 
 impl StateCell {
@@ -614,6 +616,7 @@ impl StateCell {
             role: AtomicU8::new(state.role.to_byte()),
             has_stream: AtomicBool::new(!state.stream.is_none()),
             term: AtomicU64::new(state.terms.last().number),
+            stream_known: Notify::new(),
             state: Mutex::new(state),
         }
     }
@@ -647,8 +650,10 @@ impl Drop for StateGuard<'_> {
             .store(self.state.terms.last().number, Ordering::Release);
         cell.role
             .store(self.state.role.to_byte(), Ordering::Release);
-        cell.has_stream
-            .store(!self.state.stream.is_none(), Ordering::Release);
+        let has_stream = !self.state.stream.is_none();
+        if !cell.has_stream.swap(has_stream, Ordering::AcqRel) && has_stream {
+            cell.stream_known.notify_waiters();
+        }
     }
 }
 
@@ -1128,6 +1133,12 @@ impl Hub {
         !self.state.has_stream.load(Ordering::Acquire)
             || self.has_copy()
             || self.wants_copy.load(Ordering::Relaxed)
+    }
+
+    /// Returns what completes once the server learns its stream, from its first copy or from the first changes of its
+    /// primary. Only those that wait already are woken, so it has to be created, and enabled, before the state is read.
+    pub(crate) fn stream_known(&self) -> Notified<'_> {
+        self.state.stream_known.notified()
     }
 
     /// Waits until a copy from the primary waits to be put in place.

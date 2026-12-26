@@ -13,7 +13,7 @@ use std::{
 };
 
 use nova_engine::{Engine, EngineOptions};
-use nova_replication::{Role, TermId};
+use nova_replication::{Role, StreamId, TermId};
 use nova_types::{Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
 use tokio::{
@@ -2000,6 +2000,43 @@ impl Timeline {
         self.done.store(true, Ordering::Relaxed);
         self.thread.join().unwrap()
     }
+}
+
+/// A replica's voter starts as soon as the replica knows its stream, and not at the next check once a second, since every
+/// lease that it counts begins then.
+#[tokio::test]
+async fn a_voter_starts_as_soon_as_the_replica_knows_its_stream() {
+    let listeners = [bind_voter().await, bind_voter().await, bind_voter().await];
+    let addresses = listeners
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap());
+    let directory = data_directory();
+    let settings = voters_settings(super::FailoverMode::On, true, &addresses, 1);
+    let prepared = prepare(directory.path(), &settings).unwrap().unwrap();
+    let mut options = EngineOptions::default();
+    set_engine_options(Some(&prepared), directory.path(), &settings, &mut options).unwrap();
+    let engine = Arc::new(Engine::open_with_options(directory.path(), options).unwrap());
+    let hub = Hub::start(prepared, &engine);
+    let (_stop, mut shutdown) = tokio::sync::watch::channel(false);
+    let waiting = tokio::spawn({
+        let hub = Arc::clone(&hub);
+        async move {
+            super::failover::wait_for_stream(&hub, &mut shutdown)
+                .await
+                .is_some()
+        }
+    });
+    // Past the first check, which comes at once.
+    sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "the voter started without a stream");
+    hub.lock_state().stream = StreamId::from_bytes([7; 16]);
+    let started = tokio::time::timeout(Duration::from_millis(500), waiting).await;
+    assert!(
+        started
+            .expect("the voter waited for its next check")
+            .unwrap(),
+        "the voter stopped"
+    );
 }
 
 async fn wait_for_write(address: SocketAddr, series: &str, timestamp: i64) -> Duration {
