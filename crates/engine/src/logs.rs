@@ -7,7 +7,8 @@ use std::{
 };
 
 use nova_storage::{
-    LogEnd, Previous, UNFINISHED_LOG_SUFFIX, UnclearStart, Wal, WalError, inspect, on_disk, sync,
+    LogEnd, LogReport, Previous, UNFINISHED_LOG_SUFFIX, UnclearStart, Wal, WalError, inspect,
+    on_disk, sync,
 };
 use tracing::warn;
 
@@ -214,14 +215,10 @@ pub struct Settled {
 /// Returns an error if a log can't be read or removed.
 pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Settled, EngineError> {
     let numbers = numbers_from(directory, first_log)?;
-    let Some(before) = unsettled(directory, &numbers, first_log)? else {
+    let Some((before, report)) = unsettled(directory, &numbers, first_log)? else {
         return Ok(Settled::default());
     };
     let before_path = path(directory, before);
-    let report = inspect(&before_path, LogEnd::Open, UnclearStart::Either)?;
-    if !report.is_salted {
-        return Ok(Settled::default());
-    }
     match recovery::decide(&report, LogEnd::Open) {
         recovery::Decision::Intact if report.is_complete() => {
             let wal = Wal::open(&before_path)?;
@@ -276,9 +273,13 @@ fn numbers_from(directory: &Path, first_log: u64) -> Result<Vec<u64>, EngineErro
         .collect())
 }
 
-/// Returns the number of the log before the last one with writes, if that one took writes before the log before was
-/// durable through its end and still lacks the mark that says it is. The log before can then end torn, and
-/// [`settle_switch`] decides at a start what that means.
+/// Returns the number of the log before the last one with writes, and what is in it, if that one took writes before
+/// the log before was durable through its end and still lacks the mark that says it is. The log before can then end
+/// torn, and [`settle_switch`] decides at a start what that means. Checks and repairs read its end as open then, so
+/// all of them must find the same log here.
+///
+/// Only a log with salt is named so, but one whose start is damaged can be read as one without. Its end is read as
+/// closed then, and damage there is damage as always.
 ///
 /// # Errors
 ///
@@ -287,7 +288,7 @@ pub fn unsettled(
     directory: &Path,
     numbers: &[u64],
     first_log: u64,
-) -> Result<Option<u64>, EngineError> {
+) -> Result<Option<(u64, LogReport)>, EngineError> {
     let mut newer = None;
     for &number in numbers.iter().rev() {
         if Wal::has_frames(path(directory, number))? {
@@ -315,7 +316,8 @@ pub fn unsettled(
     if !report.marks.iter().any(|(_, mark)| names(mark.follows)) {
         return Ok(None);
     }
-    Ok(Some(before))
+    let report = inspect(&path(directory, before), LogEnd::Open, UnclearStart::Either)?;
+    Ok(report.is_salted.then_some((before, report)))
 }
 
 /// Returns the logs from `first_log` on, in order, and the numbers of those that are missing although later ones are

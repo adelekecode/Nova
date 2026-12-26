@@ -3181,7 +3181,7 @@ fn lock_existing_logs(data_directory: &Path) -> Result<(Vec<logs::LiveLog>, File
     // After a loss of power during a switch, the log before can end torn while the newer one has writes. That isn't
     // damage: a start settles it by itself (RFC 0012). So that log's end is read as open, as the start reads it.
     let numbers: Vec<_> = live.iter().map(|log| log.number).collect();
-    if let Some(before) = logs::unsettled(data_directory, &numbers, first_log)? {
+    if let Some((before, _)) = logs::unsettled(data_directory, &numbers, first_log)? {
         for log in live.iter_mut().filter(|log| log.number == before) {
             log.end = LogEnd::Open;
         }
