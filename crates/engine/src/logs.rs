@@ -213,38 +213,10 @@ pub struct Settled {
 ///
 /// Returns an error if a log can't be read or removed.
 pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Settled, EngineError> {
-    let numbers: Vec<_> = list(directory)
-        .map_err(WalError::from)?
-        .into_iter()
-        .filter(|&number| number >= first_log)
-        .collect();
-    let mut newer = None;
-    for &number in numbers.iter().rev() {
-        if Wal::has_frames(path(directory, number))? {
-            newer = Some(number);
-            break;
-        }
-    }
-    let Some(newer) = newer.filter(|&newer| newer > first_log) else {
+    let numbers = numbers_from(directory, first_log)?;
+    let Some(before) = unsettled(directory, &numbers, first_log)? else {
         return Ok(Settled::default());
     };
-    let before = newer - 1;
-    if numbers.binary_search(&before).is_err() {
-        return Ok(Settled::default());
-    }
-    let Ok(report) = inspect(&path(directory, newer), LogEnd::Open, UnclearStart::Either) else {
-        return Ok(Settled::default());
-    };
-    let names = |named: Option<Previous>| named.is_some_and(|it| it.number == before);
-    if report.marks.iter().any(|(_, mark)| names(mark.previous)) {
-        return Ok(Settled::default());
-    }
-    // Only a log that says from its start that it took writes before the log before was durable can have come before
-    // that log's end. Earlier versions, and a switch that synchronized the log before at once, confirmed writes in a
-    // new log without any mark, after a log without an end.
-    if !report.marks.iter().any(|(_, mark)| names(mark.follows)) {
-        return Ok(Settled::default());
-    }
     let before_path = path(directory, before);
     let report = inspect(&before_path, LogEnd::Open, UnclearStart::Either)?;
     if !report.is_salted {
@@ -293,6 +265,57 @@ pub fn settle_switch(directory: &Path, first_log: u64) -> Result<Settled, Engine
             })
         }
     }
+}
+
+/// Returns the numbers of the logs from `first_log` on, in order.
+fn numbers_from(directory: &Path, first_log: u64) -> Result<Vec<u64>, EngineError> {
+    let numbers = list(directory).map_err(WalError::from)?;
+    Ok(numbers
+        .into_iter()
+        .filter(|&number| number >= first_log)
+        .collect())
+}
+
+/// Returns the number of the log before the last one with writes, if that one took writes before the log before was
+/// durable through its end and still lacks the mark that says it is. The log before can then end torn, and
+/// [`settle_switch`] decides at a start what that means.
+///
+/// # Errors
+///
+/// Returns an error if a log can't be read.
+pub fn unsettled(
+    directory: &Path,
+    numbers: &[u64],
+    first_log: u64,
+) -> Result<Option<u64>, EngineError> {
+    let mut newer = None;
+    for &number in numbers.iter().rev() {
+        if Wal::has_frames(path(directory, number))? {
+            newer = Some(number);
+            break;
+        }
+    }
+    let Some(newer) = newer.filter(|&newer| newer > first_log) else {
+        return Ok(None);
+    };
+    let before = newer - 1;
+    if numbers.binary_search(&before).is_err() {
+        return Ok(None);
+    }
+    let Ok(report) = inspect(&path(directory, newer), LogEnd::Open, UnclearStart::Either) else {
+        return Ok(None);
+    };
+    let names = |named: Option<Previous>| named.is_some_and(|it| it.number == before);
+    if report.marks.iter().any(|(_, mark)| names(mark.previous)) {
+        return Ok(None);
+    }
+    // Only a log that says from its start that it took writes before the log before was durable can have come before
+    // that log's end. Earlier versions, and a switch that synchronized the log before at once, confirmed writes in a
+    // new log without any mark, after a log without an end.
+    if !report.marks.iter().any(|(_, mark)| names(mark.follows)) {
+        return Ok(None);
+    }
+    Ok(Some(before))
 }
 
 /// Returns the logs from `first_log` on, in order, and the numbers of those that are missing although later ones are

@@ -3177,7 +3177,16 @@ fn lock_existing_logs(data_directory: &Path) -> Result<(Vec<logs::LiveLog>, File
     fs::metadata(logs::path(data_directory, 0)).map_err(WalError::from)?;
     let lock = lock_data_directory(data_directory)?;
     let first_log = SegmentStore::read_first_log(&data_directory.join(SEGMENTS_DIRECTORY_NAME))?;
-    Ok((logs::live(data_directory, first_log)?.0, lock))
+    let (mut live, _) = logs::live(data_directory, first_log)?;
+    // After a loss of power during a switch, the log before can end torn while the newer one has writes. That isn't
+    // damage: a start settles it by itself (RFC 0012). So that log's end is read as open, as the start reads it.
+    let numbers: Vec<_> = live.iter().map(|log| log.number).collect();
+    if let Some(before) = logs::unsettled(data_directory, &numbers, first_log)? {
+        for log in live.iter_mut().filter(|log| log.number == before) {
+            log.end = LogEnd::Open;
+        }
+    }
+    Ok((live, lock))
 }
 
 /// Writes copies of small files again that are missing, damaged, or older than the other copy, and says so. Returns how

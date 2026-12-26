@@ -1230,6 +1230,15 @@ fn a_log_that_came_after_a_torn_one_is_removed_and_one_after_a_whole_one_gets_it
             let len = file.metadata().unwrap().len();
             file.set_len(len - 3).unwrap();
         }
+        // Neither a check nor a repair calls a torn end of the log before damage, since a start settles it by itself.
+        let found = crate::inspect_logs(copy.path(), UnclearStart::Refuse).unwrap();
+        assert!(
+            found.iter().all(|(_, report)| report.damage.is_empty()),
+            "{found:?}"
+        );
+        let repaired =
+            crate::repair_logs(copy.path(), nova_storage::RepairOptions::default()).unwrap();
+        assert!(repaired.iter().all(|(_, repair)| repair.backup.is_none()));
         let engine = Engine::open_with_limits(copy.path(), limits(100)).unwrap();
         let expected: &[i64] = if is_torn { &[0] } else { &[0, 1] };
         assert_eq!(timestamps(&engine), expected);
