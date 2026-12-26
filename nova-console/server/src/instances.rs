@@ -1184,9 +1184,9 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = folder.join("databases");
         let instances = Instances::new(&program, &root).await.unwrap();
-        // Something else is in the way of its folder.
+        // A link to nowhere: no folder can be made there, and it is certain that there is none.
         std::fs::remove_dir(&root).unwrap();
-        std::fs::write(&root, "").unwrap();
+        std::os::unix::fs::symlink(folder.join("nowhere"), &root).unwrap();
         let id = Uuid::new_v4();
         let why = || match instances.state(id) {
             State::Failed { why, .. } => why,
