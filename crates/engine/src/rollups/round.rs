@@ -49,7 +49,7 @@ const LIMITS: Limits = Limits {
 pub enum Halt {
     /// The engine closes.
     Stopped,
-    /// The rollup was removed.
+    /// The rollup was removed, or this server follows a primary now, which calculates the values.
     Changed,
     Failed(String),
 }
@@ -425,6 +425,9 @@ impl<'a> Round<'a> {
             self.check()?;
             let written = {
                 let mut log = self.shared.lock_log();
+                if self.shared.is_following() {
+                    return Err(Halt::Changed);
+                }
                 // No deletion is accepted while the log is locked.
                 let deletions = self.shared.deletions();
                 let metric = &self.rule.rollup.selector.metric;

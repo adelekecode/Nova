@@ -206,6 +206,16 @@ fn encode_record(
 pub fn encode_mark(mark: Mark) -> Vec<u8> {
     let mut payload = Vec::with_capacity(PREVIOUS_MARK_BYTES);
     payload.extend_from_slice(&MARK_MARKER);
+    // The mark at the start of a log names the one it follows, a later one the log before once it is durable, and the
+    // mark that ends a log names none.
+    debug_assert!(
+        mark.previous.is_none() || mark.follows.is_none(),
+        "a mark names one log"
+    );
+    debug_assert!(
+        !mark.is_last || (mark.previous.is_none() && mark.follows.is_none()),
+        "the mark that ends a log names none"
+    );
     let named = mark.previous.or(mark.follows);
     payload.push(match (mark.is_last, mark.previous, mark.follows) {
         (true, ..) => LOG_IS_COMPLETE,
@@ -796,6 +806,57 @@ mod tests {
             let payload = encode_point(&series, &Point::new(1, 1.0)).unwrap();
             assert_eq!(check_point(&series).unwrap(), payload.len(), "{labels:?}");
             assert_eq!(crate::WalFrame::check_record(&series).ok(), Some(()));
+        }
+    }
+
+    /// The capacity guide gives the bytes that each point takes in the log, for a series with 3 short labels and for one
+    /// with 8 labels such as Kubernetes adds: `docs/guides/capacity.md`, the table under "Disk". These are its numbers.
+    const GUIDE_LOG_BYTES: [(&str, f64); 2] = [
+        (
+            r#"cpu.usage{host="web-01",region="eu-west",service="api"}"#,
+            70.0,
+        ),
+        (
+            concat!(
+                r#"container_cpu_usage_seconds_total{cluster="prod-eu-1",namespace="payments","#,
+                r#"pod="api-7f9c6d5b8-x2k4q",container="api",node="ip-10-0-12-34","#,
+                r#"instance="10.0.12.34:9100",job="kubernetes-pods",zone="eu-west-1b"}"#
+            ),
+            210.0,
+        ),
+    ];
+
+    #[test]
+    fn the_capacity_guide_gives_the_bytes_of_a_point_in_the_log() {
+        // A frame has a header of its own, and a batch the marker and its count. Clients send many points at once.
+        const POINTS: usize = 100;
+        for (name, guide) in GUIDE_LOG_BYTES {
+            let series: SeriesKey = name.parse().unwrap();
+            let records = vec![
+                WalRecord {
+                    series: series.clone(),
+                    point: Point::new(1_766_000_000_000, 0.5),
+                };
+                POINTS
+            ];
+            let frame = crate::HEADER_BYTES + encode_batch(&records).unwrap().len();
+            #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+            let each = frame as f64 / POINTS as f64;
+            // Each point has its timestamp and value, the name of its metric with its length, and each label with the
+            // lengths of its name and value.
+            let labels: usize = series
+                .labels
+                .iter()
+                .map(|(name, value)| 2 + name.len() + value.len())
+                .sum();
+            assert_eq!(
+                check_point(&series).unwrap(),
+                2 + series.metric.as_str().len() + 16 + 1 + labels + 4
+            );
+            assert!(
+                (each - guide).abs() <= guide * 0.05,
+                "a point of {name} takes {each:.1} bytes in the log, and the guide says {guide}"
+            );
         }
     }
 }

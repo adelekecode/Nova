@@ -320,6 +320,13 @@ impl Points {
         &self.names[start..self.series[number].end]
     }
 
+    /// Returns the metric of each series, as often as there are series.
+    pub fn metrics(&self) -> impl Iterator<Item = &str> {
+        let numbers = 0..u32::try_from(self.series.len()).unwrap_or(u32::MAX);
+        // Nova writes a name with its metric first, which has no braces.
+        numbers.map(|number| self.name(number).split('{').next().unwrap_or_default())
+    }
+
     /// Returns what [`parse_lines`] could have read these from.
     pub fn to_lines(&self) -> Vec<String> {
         let all = self.all.iter().map(|(series, point)| {

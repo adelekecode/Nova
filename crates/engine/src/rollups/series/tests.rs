@@ -558,8 +558,7 @@ fn a_follower_gets_a_deletion_of_points_of_the_source() {
     let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
     let setup = forever();
     let primary = setup.open_replicated(primary_directory.path());
-    let replica = setup.open_replicated(replica_directory.path());
-    replica.set_following(true);
+    let replica = setup.open_following(replica_directory.path());
     with_deletable_values(&primary, &setup);
     replica.apply_changes(&changes_after(&primary, 0)).unwrap();
     roll(&replica);

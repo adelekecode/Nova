@@ -18,7 +18,9 @@ follows again the stream has one server with data fewer. `/ready` on the replica
 ## What to do
 
 1. Read the reason in the line. On the replica, `nova-cli REPLICA` shows the same as `failure=`, and `/status` as
-   `primary_failure`.
+   `primary_failure`. While a copy from the primary comes, `REPLICA` shows `copy_received_bytes` and `copy_bytes` in
+   place of `behind_changes`, `/status` shows `copy_receiving`, and `connected=true` then means that the copy moves on,
+   not that the replica is up to date.
 2. **It can't connect to the primary:** check that the primary runs, that the address in the line is right, and that
    the network between the two lets it through. With a password on the primary, the replica's `primary_password_file`
    has to hold it.

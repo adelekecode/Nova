@@ -247,6 +247,9 @@ impl Hub {
             Some(held) => Some(held),
             None if force => Some(self.hold_old_data()?),
             None if self.lacks_data() => return Err(self.copy_incomplete_without_force()),
+            // It goes on with its own data, which lacks only the segment that it can't read, and what the primary
+            // confirmed since this replica asked for the copy.
+            None if self.asks_for_lost() => Some(self.hold_old_data()?),
             None => None,
         };
         let old_data = held.is_some();
@@ -596,6 +599,7 @@ impl Hub {
             drop(mark);
             self.wants_copy
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.end_lost_copy();
             *self.lock_copying_from() = None;
             // A change that it refused belongs to the old primary.
             match super::refused::Refused::remove(self.directory()) {
@@ -786,8 +790,10 @@ pub fn show(report: &Report) -> String {
         if let Some(position) = primary.position {
             field("primary_position", &position);
         }
-        if let (Some(changes), Some(ms)) = (primary.behind_changes, primary.behind_ms) {
-            field("behind_changes", &changes);
+        if let Some(ms) = primary.behind_ms {
+            if let Some(changes) = primary.behind_changes {
+                field("behind_changes", &changes);
+            }
             field("behind_ms", &ms);
         }
         field("copies", &report.copies);
@@ -797,15 +803,36 @@ pub fn show(report: &Report) -> String {
         if primary.unfit.is_some() {
             field("fits_primary", &false);
         }
-        if let Some(room) = &primary.room {
-            field("copy_needs_bytes", &room.needed);
-            field("copy_free_bytes", &room.free);
-            if let Some(next) = room.next_try_ms {
-                field("copy_next_try_ms", &next);
-            }
-        }
+        copy_fields(primary, &mut field);
         failure = primary.failure.as_deref();
     }
+    replica_fields(report, &mut field);
+    if let Some(failure) = failure {
+        field("failure", &failure.replace(['\r', '\n'], " "));
+    }
+    text
+}
+
+/// The fields of `REPLICA` about a copy from the primary: one that comes, and one that waits for room.
+fn copy_fields(
+    primary: &super::report::PrimaryReport,
+    field: &mut impl FnMut(&str, &dyn std::fmt::Display),
+) {
+    if let Some((written, all)) = primary.copy {
+        field("copy_received_bytes", &written);
+        field("copy_bytes", &all);
+    }
+    if let Some(room) = &primary.room {
+        field("copy_needs_bytes", &room.needed);
+        field("copy_free_bytes", &room.free);
+        if let Some(next) = room.next_try_ms {
+            field("copy_next_try_ms", &next);
+        }
+    }
+}
+
+/// The fields of `REPLICA` about the replicas, failover, and changes that were set aside.
+fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::Display)) {
     for replica in &report.replicas {
         let name: String = replica
             .name
@@ -863,10 +890,6 @@ pub fn show(report: &Report) -> String {
     if report.restored.0 > 0 {
         field("replaced_restored", &report.restored.0);
     }
-    if let Some(failure) = failure {
-        field("failure", &failure.replace(['\r', '\n'], " "));
-    }
-    text
 }
 
 /// What a promotion that tests crash fails with.
@@ -977,6 +1000,7 @@ mod tests {
             rejoin_failing: None,
             set_aside: (0, 0),
             restored: (0, 0),
+            replica_of: None,
         };
         let line = show(&report);
         assert!(

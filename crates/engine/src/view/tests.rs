@@ -404,7 +404,12 @@ fn a_view_does_not_change_while_points_are_written_moved_and_merged() {
 
     let query = query("cpu{host}", (0, 100), Operation::Points);
     let before = run(&engine, &query);
-    let (limits, cancellation) = (Limits::default(), Cancellation::new());
+    // The query's time runs from here, through all the writes below, which take long on a busy machine.
+    let limits = Limits {
+        timeout: Duration::from_secs(3600),
+        ..Limits::default()
+    };
+    let cancellation = Cancellation::new();
     let mut execution = Execution::new(&limits, &SystemClock, &cancellation);
     let view = View::open(
         &query,
@@ -721,13 +726,21 @@ fn damage_leaves_out_only_the_damaged_block_where_it_is_needed() {
         (result.explain.chunks_lost, result.incomplete.len()),
         (1, 1)
     );
-    // Statistics of the block answer these.
-    for (function, expected) in [(Function::Count, 20_100.0), (Function::Sum, 40_300.0)] {
+    let missing = result.incomplete[0].points.unwrap();
+    // The statistics of the block don't answer for it anymore once a read found it damaged, and its points count as
+    // missing. Each of them on disk has the value 2.
+    #[expect(clippy::cast_precision_loss, reason = "a block has few points")]
+    let gone = missing as f64;
+    for (function, expected) in [
+        (Function::Count, 20_100.0 - gone),
+        (Function::Sum, 40_300.0 - 2.0 * gone),
+    ] {
         let query = query("cpu", all, aggregation(function, None, &[]));
         let result = engine
             .query(&query, &Limits::default(), &Cancellation::new())
             .unwrap();
-        assert_eq!(result.incomplete, []);
+        assert_eq!(result.incomplete.len(), 1, "{function:?}");
+        assert_eq!(result.incomplete[0].points, Some(missing));
         assert_eq!(result.series[0].points, [Point::new(0, expected)]);
     }
     let last = query("cpu", all, Operation::Last(200));

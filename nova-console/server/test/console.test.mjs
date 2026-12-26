@@ -48,6 +48,13 @@ async function startConsole() {
   }).catch((error) => assert.fail(`${error.message}\n${log}`));
 }
 
+/** Fails with what the console wrote to its log about a mistake of its own. The answer never says what it was. */
+async function explain(what) {
+  await sleep(200); // The line can still be on its way.
+  const lines = log.split("\n").filter((line) => /WARN|ERROR/.test(line));
+  assert.fail(`${what}\n${lines.slice(-20).join("\n")}`);
+}
+
 async function stopConsole() {
   if (!server || server.exitCode !== null || server.signalCode) return;
   server.kill("SIGTERM");
@@ -108,6 +115,7 @@ async function signIn(account) {
       body: body && (body instanceof Uint8Array ? body : JSON.stringify(body)),
     });
     const text = await answer.text();
+    if (answer.status === 500) await explain(`${method} ${path}: ${text}`);
     return { status: answer.status, body: text && JSON.parse(text) };
   };
   return Object.assign(ask, { back, signingIn, cookie });
@@ -122,6 +130,7 @@ async function api(path, key, body) {
     },
     body: JSON.stringify(body),
   });
+  if (answer.status === 500) await explain(`${path}: ${await answer.text()}`);
   return { status: answer.status, body: await answer.json() };
 }
 
@@ -667,7 +676,10 @@ test("a database can be filled with sample data", async () => {
   );
   const overview = async () =>
     (await ada("GET", `/databases/${shop.id}/overview?range=1h`)).body;
-  for (let tries = 0; tries < 40 && !(await overview()).written.length; tries++)
+  const total = ({ written }) =>
+    written.reduce((sum, [, value]) => sum + value, 0);
+  // They are counted every few seconds, and those of earlier tests can be there already.
+  for (let tries = 0; tries < 40 && total(await overview()) <= 15_000; tries++)
     await sleep(250);
   const {
     written,
@@ -829,6 +841,8 @@ test("there is a limit on databases, also for requests at the same time", async 
     answers.map((answer) => answer.status).sort(),
     [201, 201, 201, 409, 409],
   );
+  const states = answers.flatMap(({ body }) => body.database?.state ?? []);
+  if (states.some((state) => state !== "running")) await explain(`${states}`);
 });
 
 test("requests that come too fast are slowed down", async () => {

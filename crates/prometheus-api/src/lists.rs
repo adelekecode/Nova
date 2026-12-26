@@ -114,10 +114,25 @@ fn stored_names(
             engine,
             limits,
             cancellation,
+            metrics,
             ..
         } = context;
+        let found = match metrics {
+            // Also those of series that were only created, which takes as long as listing the series.
+            Some(metrics) => {
+                let listed = match kind {
+                    NameKind::Metric => nova_types::Listed::Metrics,
+                    NameKind::Label => nova_types::Listed::Labels(None),
+                    NameKind::ValueOf(label) => nova_types::Listed::Values {
+                        label: label.clone(),
+                        selector: None,
+                    },
+                };
+                engine.list_of(&listed, None, limit, limits, cancellation, *metrics)?
+            }
+            None => engine.stored_names(kind, limit, limits, cancellation)?,
+        };
         // One of them can be empty, which means the same as a missing one.
-        let found = engine.stored_names(kind, limit, limits, cancellation)?;
         Ok::<_, Failure>(found.names.into_iter().filter(|name| !name.is_empty()))
     };
     let more = limit.saturating_add(2);
@@ -175,7 +190,7 @@ fn visit(
 ) -> Result<(), Failure> {
     let execution = Execution::new(context.limits, &SystemClock, context.cancellation);
     let selectors: Vec<_> = selectors.iter().collect();
-    Ok(with_filters(&selectors, |filters| {
+    Ok(with_filters(&selectors, context.metrics, |filters| {
         let mut filters = filters.iter();
         filters.try_for_each(|filter| {
             let engine = context.engine;

@@ -329,6 +329,31 @@ fn nothing_follows_a_mark_that_a_failed_write_can_have_lost() {
 }
 
 #[test]
+fn only_one_write_tries_to_move_points_to_disk_that_were_due_while_the_log_was_busy() {
+    let directory = tempdir().unwrap();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&tries);
+    let fail = hook(move |stage| {
+        if stage == Stage::LogCreating {
+            counted.fetch_add(1, SeqCst);
+            return Err(Error::other("injected failure"));
+        }
+        Ok(())
+    });
+    let options = options(Durability::Group, 100, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    let number = engine.shared.lock_log().number;
+    engine.shared.want_move(number);
+    for timestamp in 1..6 {
+        write(&engine, timestamp).unwrap();
+    }
+    assert_eq!(tries.load(SeqCst), 1);
+    assert!(!engine.shared.is_move_wanted(&engine.shared.lock_log()));
+    assert_eq!(timestamps(&engine), [0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
 fn closing_makes_writes_durable_and_opening_does_so_after_a_crash() {
     let directory = tempdir().unwrap();
     let syncs = Arc::new(AtomicUsize::new(0));
@@ -869,7 +894,8 @@ fn a_hung_disk_shows_while_a_new_log_is_created() {
     hung.store(false, SeqCst);
     drop(release);
     deleting.join().unwrap().unwrap();
-    assert!(engine.disk_waited().is_zero());
+    // The log before is synchronized in the background after the switch, which can take a moment.
+    wait_until("the end of the wait", || engine.disk_waited().is_zero());
     assert_eq!(timestamps(&engine), []);
 }
 
@@ -1326,6 +1352,62 @@ fn a_start_keeps_a_newer_log_without_marks_after_a_log_without_an_end() {
     let engine = open(directory.path());
     assert!(second.exists());
     assert_eq!(timestamps(&engine), [0, 1]);
+}
+
+/// With `fast`, writes don't wait for the log before. When the thread that synchronizes fails at it, the log that takes
+/// writes becomes suspect, and writes are refused from then on until the points of the log before are in a segment: a
+/// start could drop what they add, since the log before may be torn. Nothing confirmed is lost.
+#[test]
+fn fast_writes_are_refused_after_a_failed_synchronization_of_the_log_before() {
+    let directory = tempdir().unwrap();
+    let is_held = Arc::new(AtomicBool::new(true));
+    let held = Arc::clone(&is_held);
+    let fail = hook(move |stage| match stage {
+        Stage::PreviousLogSync | Stage::SegmentBegins if held.load(SeqCst) => {
+            Err(Error::other("injected failure"))
+        }
+        _ => Ok(()),
+    });
+    // No write makes room or starts a log. The thread that synchronizes runs every 10 ms.
+    let options = options(Durability::Fast, 1_000_000, Duration::from_millis(20));
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    engine.flush().unwrap();
+    engine
+        .shared
+        .try_replace_log(&mut engine.shared.lock_log())
+        .unwrap();
+    let mut confirmed = vec![0];
+    let mut timestamp = 1;
+    wait_until("a write was refused", || {
+        let result = write(&engine, timestamp);
+        if result.is_ok() {
+            confirmed.push(timestamp);
+        }
+        timestamp += 1;
+        result.is_err()
+    });
+    assert!(engine.shared.has_failed_previous());
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(5));
+        assert_eq!(write(&engine, timestamp).unwrap_err().code(), "IO");
+    }
+
+    is_held.store(false, SeqCst);
+    engine.shared.signals.request();
+    wait_until("the points of the log before were not stored", || {
+        engine.shared.lock_previous().is_none()
+    });
+    wait_until("writes were not taken again", || {
+        write(&engine, timestamp).is_ok()
+    });
+    confirmed.push(timestamp);
+    engine.flush().unwrap();
+    let copy = copy_at_one_moment(directory.path());
+    drop(engine);
+
+    let engine = Engine::open_with_limits(copy.path(), limits(100)).unwrap();
+    assert_eq!(timestamps(&engine), confirmed);
 }
 
 /// A synchronization of the log before can fail once and then report success, while the system dropped some of its

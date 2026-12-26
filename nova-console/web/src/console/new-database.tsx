@@ -64,7 +64,10 @@ export function NewDatabaseForm({
           <b className="font-semibold break-words text-ink">
             {created.database.name}
           </b>{" "}
-          is running. This is its key. A program needs it to write and to ask.
+          {created.database.state === "running"
+            ? "is running."
+            : "isn't running yet. The server keeps trying to start it, so you don't have to do anything."}{" "}
+          This is its key. A program needs it to write and to ask.
         </p>
         <NewKey value={created.key} />
         {withSample ? (

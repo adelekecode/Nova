@@ -18,7 +18,7 @@ use crate::{
     files::{TEMPORARY_SUFFIX, sync_parent},
     gaps,
     manifest::{self, Manifest, RequiredFiles},
-    needs, rules, store, store_deletions, store_gaps, store_no_descriptions, store_rules,
+    needs, position, rules, store, store_deletions, store_gaps, store_no_descriptions, store_rules,
     times::{self, SegmentTimes, Times},
 };
 
@@ -156,6 +156,17 @@ impl BackupWriter {
         needs::note(&self.partial, needed)
             .map_err(|error| StorageError::io(&self.partial, error))?;
         Ok(())
+    }
+
+    /// Notes where the first log after the backup begins in the history of the database, for restores to a chosen
+    /// moment. Like the note above, it isn't in the list of files: earlier builds ignore it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it can't be written.
+    pub fn add_position(&mut self, start: &position::LogStart) -> Result<(), StorageError> {
+        position::write(&self.partial, start)
+            .map_err(|error| StorageError::io(&self.partial, error))
     }
 
     /// Stores the limits that operators have set. A database that requires its file of limits needs this even if there
@@ -399,7 +410,10 @@ fn remove_partial(partial: &Path) -> io::Result<bool> {
                 descriptions::FILE_NAME,
                 gaps::FILE_NAME,
                 needs::FILE_NAME,
+                position::FILE_NAME,
             ];
+            // The notes are written under another name first.
+            let name = name.strip_suffix(".new").unwrap_or(name);
             name == backup::FILE_NAME || others.contains(&name)
         })? {
             files.push(entry.path());

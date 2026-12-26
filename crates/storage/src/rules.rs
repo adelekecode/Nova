@@ -457,4 +457,33 @@ mod tests {
         assert_eq!(healed[0].path, second(&path));
         assert_eq!(fs::read(&path).unwrap(), fs::read(second(&path)).unwrap());
     }
+
+    /// A rule from one series into another fits version 2: it is stored as a rollup, and differs from one with named
+    /// output only in the byte of the output. Builds from before such rules took any other value of that byte, as of
+    /// functions they didn't know, for a newer version, and refused the file instead of reading it wrongly.
+    #[test]
+    fn a_rule_between_series_differs_only_in_a_byte_that_earlier_builds_refuse() {
+        let encoded = |output| {
+            let rollup = StoredRollup {
+                functions: RollupFunctions::MIN,
+                output,
+                ..rollup(1)
+            };
+            let rules = StoredRules {
+                rollups: vec![rollup],
+                next_rollup: 2,
+                ..StoredRules::default()
+            };
+            super::encode(&rules).unwrap()
+        };
+        let named = encoded(RollupOutput::Named);
+        let series = encoded(RollupOutput::Series);
+        assert_eq!(named.len(), series.len());
+        assert_eq!(named[..HEADER_BYTES], series[..HEADER_BYTES]);
+        let body = named.len() - 4;
+        let differ: Vec<_> = (0..body).filter(|&at| named[at] != series[at]).collect();
+        assert_eq!(differ.len(), 1);
+        // Earlier builds wrote 0 there and took nothing else.
+        assert_eq!((named[differ[0]], series[differ[0]]), (0, 1));
+    }
 }

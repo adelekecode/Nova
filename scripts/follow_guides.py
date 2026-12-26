@@ -168,9 +168,9 @@ class Guide:
                 stdout=log, stderr=log,
             )  # fmt: skip
         for _ in range(TIMEOUT * 10):
-            # A witness refuses PING, but answers.
+            # A witness refuses PING, but answers, and so does a server that needs a password.
             output, _ = self.run(f"nova-cli -p {own[0]} PING")
-            if output == "PONG\n" or output.startswith("ERR "):
+            if output == "PONG\n" or output.startswith(("ERR ", "Error: the server needs a password")):
                 return
             assert server.poll() is None, (self.directory / "server.log").read_text()
             time.sleep(0.1)

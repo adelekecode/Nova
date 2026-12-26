@@ -244,6 +244,8 @@ test("other answers", () => {
   ]);
   // Later versions can say more.
   strictEqual(readRollups("ROLLUPS 1 a:1s a 1s SUM 1d - - 0 more")[0]!.name, "a:1s");
+  // A user that may only use some metrics isn't told about the files of all of them.
+  strictEqual(readRollups("ROLLUPS 1 a:1s a 1s SUM 1d - - -")[0]!.waitingSegments, undefined);
   strictEqual(readBackup("BACKUP first 10 2048 1 0 more").damagedBlocks, 1);
   deepStrictEqual(readBackupStatus("BACKUPS running=none last_result=IO message=no room: 0 bytes free"), {
     running: "none", last_result: "IO", message: "no room: 0 bytes free",

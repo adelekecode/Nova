@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Fills a server once with many series and reads the numbers that the capacity guide gives, next to its sentences.
+
+    cargo build --release -p nova-server
+    python3 scripts/capacity.py target/release/nova-server --series 1000000 --memory-gib 4 --work /var/tmp/capacity
+
+The series have 8 labels, as Kubernetes adds them. The run goes through these steps, each named in `samples.csv`:
+
+1. `fill`: every series gets one point, as fast as the writers go.
+2. `rate-10000`, `rate-66667`: writers send that many points per second for `--seconds` each, going round the series.
+   With 1,000,000 series, 66,667 points per second is a point of each every 15 seconds, as in the guide's example.
+3. `settle`: nothing is written. The points go to disk, and merges run until none waits and the number of segments
+   hasn't changed for `--quiet-seconds`.
+4. `restart`: Nova stops with SIGTERM and starts again. The time from its start until it takes connections is what
+   rebuilding the index and reading the short log took.
+
+Every `--sample-seconds`, and four times as often while it settles, it notes the process's resident memory and
+processor time, what the allocator says (with jemalloc, as the release build on Linux has it), `nova_memory_bytes`, and
+the parts that `MEMORY` lists. The memory for writing and merging segments is `nova_memory_bytes` minus those parts; the
+table gives its highest sample during `settle`, for each series.
+
+At the end it prints a table: each number, the sentence of `docs/guides/capacity.md` that it checks, and whether the
+sentence holds. It changes no document. It exits with 0 if every sentence holds, 1 if one doesn't, and 2 if the run
+itself failed. Speeds and processor time depend on the machine, and on a shared one vary from run to run: the table
+names the machine.
+"""
+
+import argparse
+import contextlib
+import csv
+import json
+import multiprocessing
+import os
+import pathlib
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from soak import Client, Nova, now_ms  # noqa: E402
+
+GIB = 1 << 30
+MIB = 1 << 20
+METRICS = [
+    "nova_memory_bytes", "nova_memory_limit_bytes", "nova_series", "nova_segments", "nova_segments_waiting",
+    "nova_merges_waiting", "nova_log_written_bytes_total", "nova_points_written_total", "nova_allocator_allocated_bytes",
+    "nova_allocator_resident_bytes",
+]
+COLUMNS = [
+    "seconds", "phase", "resident_mib", "cpu_seconds", "allocated_mib", "allocator_resident_mib", "memory_mib",
+    "listed_mib", "working_mib", "index_mib", "point_mib", "segment_index_mib", "series", "segments", "merges_waiting",
+    "log_written_mib", "points_written",
+]
+METRIC_NAMES = [
+    "container_cpu_usage_seconds_total", "container_memory_working_set_bytes", "container_network_receive_bytes_total",
+    "container_fs_reads_total", "kube_pod_container_status_restarts_total", "http_requests_total",
+    "http_request_duration_seconds_sum", "process_open_fds", "go_goroutines", "node_cpu_seconds_total",
+]
+# Points in each request. A batch may take at most 32 KiB in the log, and a point with 8 labels about 210 bytes.
+BATCH_POINTS = 120
+
+
+def series_name(number):
+    """A series with 8 labels such as Kubernetes adds. The pod makes each one different."""
+    high, low = (number >> 8) % 256, number % 256
+    return (
+        f'{METRIC_NAMES[number % len(METRIC_NAMES)]}{{cluster="prod-eu-{number % 3}",'
+        f'namespace="team-{(number // 1000) % 50}",pod="api-{(number * 2654435761) % 16**9:09x}-{number:06x}",'
+        f'container="app",node="ip-10-0-{high}-{low}",instance="10.0.{high}.{low}:9100",job="kubernetes-pods",'
+        f'zone="eu-west-1{"abc"[number % 3]}"}}'
+    )
+
+
+def write(address, first, last, rate, seconds, results):
+    """Writes to the series from `first` to `last`, once each if `rate` is None, or else at `rate` points per second for
+    `seconds`, going round them. Puts the points confirmed and refused, and the answers that weren't OK, in `results`."""
+    names = [series_name(number) + " " for number in range(first, last)]
+    client = Client(address, timeout=300)
+    confirmed = refused = 0
+    answers = {}
+    position = 0
+    started = time.monotonic()
+    due = started
+    interval = BATCH_POINTS / rate if rate else 0
+    try:
+        while True:
+            if rate is None:
+                if position >= len(names):
+                    break
+                part = names[position:position + BATCH_POINTS]
+                position += len(part)
+            else:
+                if time.monotonic() - started >= seconds:
+                    break
+                pause = due - time.monotonic()
+                if pause > 0:
+                    time.sleep(pause)
+                due += interval
+                part = [names[(position + index) % len(names)] for index in range(BATCH_POINTS)]
+                position = (position + BATCH_POINTS) % len(names)
+            stamp = now_ms()
+            answer = client.send("BATCH " + " ".join(f"{name}{stamp} 1" for name in part))
+            if answer == "OK":
+                confirmed += len(part)
+            else:
+                refused += len(part)
+                kind = " ".join(answer.split(" ", 2)[:2])
+                answers[kind] = answers.get(kind, 0) + 1
+                time.sleep(0.05)
+    finally:
+        client.close()
+    results.put((confirmed, refused, answers))
+
+
+def run_writers(address, series, writers, rate, seconds):
+    """Runs `writers` processes over the series, and returns the points confirmed and refused, and other answers."""
+    context = multiprocessing.get_context("spawn")
+    results = context.Queue()
+    bounds = [series * index // writers for index in range(writers + 1)]
+    processes = [
+        context.Process(
+            target=write,
+            args=(address, bounds[index], bounds[index + 1], rate and rate / writers, seconds, results),
+        )
+        for index in range(writers)
+    ]
+    for process in processes:
+        process.start()
+    totals = [0, 0, {}]
+    for _ in processes:
+        confirmed, refused, answers = results.get()
+        totals[0] += confirmed
+        totals[1] += refused
+        for kind, count in answers.items():
+            totals[2][kind] = totals[2].get(kind, 0) + count
+    for process in processes:
+        process.join()
+        if process.exitcode != 0:
+            raise RuntimeError(f"a writer ended with {process.exitcode}")
+    return totals
+
+
+def cpu_seconds(pid):
+    """The processor time that a process used so far, in seconds."""
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            fields = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        return None
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        text = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        days, _, text = text.rpartition("-")
+        parts = [float(part) for part in text.split(":")]
+        seconds = sum(part * 60**index for index, part in enumerate(reversed(parts)))
+        return seconds + (int(days) * 86_400 if days else 0)
+    return None
+
+
+def metrics(nova):
+    found = dict.fromkeys(METRICS)
+    with contextlib.suppress(OSError, ValueError):
+        with urllib.request.urlopen(f"http://{nova.status}/metrics", timeout=10) as response:
+            for line in response.read().decode().splitlines():
+                name, _, number = line.partition(" ")
+                if name in found:
+                    found[name] = float(number)
+    return found
+
+
+def memory_parts(client):
+    """The parts of the memory that `MEMORY` lists, in bytes."""
+    answer = client.send("MEMORY")
+    return {name: int(number) for name, number in re.findall(r"(\w+)=(\d+)", answer)}
+
+
+class Sampler:
+    """Takes samples in a thread of its own, faster while the run settles."""
+
+    def __init__(self, nova, interval, path):
+        self.nova, self.interval, self.path = nova, interval, path
+        self.phase = "start"
+        self.fast = False
+        self.rows = []
+        self.started = time.monotonic()
+        self.stopped = threading.Event()
+        self.thread = None
+        self.client = None
+
+    def sample(self):
+        if self.client is None:
+            self.client = Client(self.nova.address, timeout=60)
+        try:
+            parts = memory_parts(self.client)
+        except OSError:
+            self.client.close()
+            self.client = None
+            return None
+        found = metrics(self.nova)
+        pid = self.nova.process.pid
+        resident, used = self.nova.resident_bytes(), cpu_seconds(pid)
+
+        def mib(value):
+            return None if value is None else round(value / MIB, 2)
+
+        listed = sum(parts.get(name, 0) for name in ("index_bytes", "point_bytes", "segment_index_bytes",
+                                                     "description_bytes"))
+        memory = found["nova_memory_bytes"]
+        row = {
+            "seconds": round(time.monotonic() - self.started, 2),
+            "phase": self.phase,
+            "resident_mib": mib(resident),
+            "cpu_seconds": used,
+            "allocated_mib": mib(found["nova_allocator_allocated_bytes"]),
+            "allocator_resident_mib": mib(found["nova_allocator_resident_bytes"]),
+            "memory_mib": mib(memory),
+            "listed_mib": mib(listed),
+            "working_mib": None if memory is None else mib(max(memory - listed, 0)),
+            "index_mib": mib(parts.get("index_bytes")),
+            "point_mib": mib(parts.get("point_bytes")),
+            "segment_index_mib": mib(parts.get("segment_index_bytes")),
+            "series": found["nova_series"],
+            "segments": found["nova_segments"],
+            "merges_waiting": found["nova_merges_waiting"],
+            "log_written_mib": mib(found["nova_log_written_bytes_total"]),
+            "points_written": found["nova_points_written_total"],
+            "_parts": parts,
+            "_found": found,
+        }
+        self.rows.append(row)
+        return row
+
+    def loop(self):
+        while not self.stopped.is_set():
+            self.sample()
+            self.stopped.wait(self.interval / 4 if self.fast else self.interval)
+
+    def start(self):
+        self.stopped.clear()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+        if self.thread:
+            self.thread.join()
+        if self.client:
+            self.client.close()
+            self.client = None
+
+    def save(self):
+        with open(self.path, "w", newline="") as file:
+            out = csv.DictWriter(file, COLUMNS, extrasaction="ignore")
+            out.writeheader()
+            out.writerows(self.rows)
+
+    def of(self, phase):
+        return [row for row in self.rows if row["phase"] == phase]
+
+
+def highest(rows, column):
+    values = [row[column] for row in rows if row[column] is not None]
+    return max(values) if values else None
+
+
+def machine():
+    """What the numbers were measured on."""
+    memory = None
+    with contextlib.suppress(OSError, ValueError):
+        for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                memory = int(line.split()[1]) * 1024
+    if memory is None and sys.platform == "darwin":
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            memory = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
+                                        check=True).stdout)
+    name = os.environ.get("CAPACITY_MACHINE") or platform.node()
+    size = f", {memory / GIB:.0f} GiB" if memory else ""
+    return f"{name}: {platform.system()} {platform.release()}, {os.cpu_count()} processors{size}"
+
+
+def judge(value, low, high):
+    """Adds a row to the table, and says whether the measured value is within what the sentence allows."""
+    if value is None:
+        verdict = "not measured"
+    elif (low is None or value >= low) and (high is None or value <= high):
+        verdict = "holds"
+    else:
+        verdict = "**wrong**"
+    return verdict
+
+
+def report(options, sampler, nova, phases):
+    series = options.series
+    limit = options.memory_gib * GIB
+    rows = []
+
+    def add(what, measured, sentence, verdict):
+        rows.append((what, measured, sentence, verdict))
+
+    index = phases.get("fill", {}).get("memory", {}).get("index_bytes")
+    each = index / series if index else None
+    add("Memory for each series, 8 labels", f"{each:,.0f} bytes" if each else "-",
+        "About 1,350 with 8 labels such as Kubernetes adds", judge(each, 1_350 * 0.8, 1_350 * 1.2))
+
+    settle = sampler.of("settle")
+    working = highest(settle, "working_mib")
+    each = working * MIB / series if working is not None else None
+    interval = options.sample_seconds / 4
+    add(f"Writing or merging segments, highest of samples every {interval:g} s",
+        f"{each:,.0f} bytes for each series" if each is not None else "-",
+        "About 400 bytes for each series in it, while it runs", judge(each, None, 400 * 1.25))
+
+    # Once the points are on disk: the first sample without points in memory, or else the first of all.
+    on_disk = [row for row in settle if not row["_found"]["nova_segments_waiting"]
+               and row["_parts"].get("point_bytes", 0) < MIB]
+    before = on_disk[:1] or settle[:1]
+    after = settle[-1:]
+    for name, sample in (("written to disk", before), ("merged", after)):
+        if sample:
+            found = sample[0]["_parts"].get("segment_index_bytes", 0)
+            segments = sample[0]["segments"]
+            add(f"Index of the segments on disk, once {name}",
+                f"{found / series:,.0f} bytes for each series, in {segments:.0f} segments",
+                "About 110 bytes for each series in each segment; a test of nova-storage checks the number",
+                "shown")
+
+    peak = highest(sampler.rows, "resident_mib")
+    ratio = peak * MIB / limit if peak is not None else None
+    add(f"Highest resident memory, with max_memory_bytes {options.memory_gib} GiB",
+        f"{peak:,.0f} MiB, {ratio:.2f} times the limit" if peak is not None else "-",
+        "Plan for twice max_memory_bytes", judge(ratio, None, 2.0))
+    allocated = highest(sampler.rows, "allocated_mib")
+    if allocated is not None:
+        add("Highest memory that the allocator handed out", f"{allocated:,.0f} MiB", "(shown, no sentence)", "shown")
+    if series == 1_000_000 and options.memory_gib == 4:
+        add("The example with 1,000,000 series", f"{peak:,.0f} MiB" if peak is not None else "-",
+            "Twice 4 GiB is 8 GiB of memory", judge(peak, None, 8 * 1024))
+
+    refused = sum(phase.get("refused", 0) for phase in phases.values())
+    if index:
+        rule = index * 2.7 <= limit
+        add("Series refused, with the limit at least 2.7 times what the series take" if rule else
+            "Series refused (the limit is less than 2.7 times what the series take)",
+            f"{refused:,} points", "Set max_memory_bytes to at least 2.7 times what the series take",
+            judge(refused, None, 0) if rule else "shown")
+
+    for rate, sentence, low, high in (
+        (10_000, "10,000 points per second take a few percent of one core", None, 0.10),
+        (66_667, "About a quarter of one core for writing (66,667 points per second)", 0.15, 0.35),
+    ):
+        phase = phases.get(f"rate-{rate}")
+        if not phase:
+            continue
+        reached = phase["confirmed"] / phase["seconds"]
+        cores = phase["cpu"] / phase["seconds"] if phase["cpu"] is not None else None
+        verdict = judge(cores, low, high)
+        if reached < rate * 0.95:
+            verdict = f"rate not reached ({verdict})"
+        add(f"Processor time at {rate:,} points per second, on a shared machine",
+            f"{cores:.3f} cores at {reached:,.0f} points per second" if cores is not None else "-", sentence, verdict)
+        if phase.get("log_bytes") is not None:
+            each = phase["log_bytes"]
+            add(f"Log for each point, 8 labels, at {rate:,} per second", f"{each:,.0f} bytes",
+                "About 210 with 8 (labels); a test of nova-wal checks the number", judge(each, 210 * 0.9, 210 * 1.1))
+
+    start = nova.starts[-1] if len(nova.starts) > 1 else None
+    # The guide's two numbers, 0.35 s for 100,000 and 3.6 s for 500,000, on a line.
+    expected = max(0.35 + (series - 100_000) * (3.6 - 0.35) / 400_000, 0.35)
+    add("Start after a clean stop, until it takes connections", f"{start:.2f} s" if start is not None else "-",
+        f"About 0.35 s for 100,000 series and 3.6 s for 500,000; for {series:,} series, at most {expected:.2f} s",
+        judge(start, None, expected * 1.5))
+
+    lines = [
+        f"### {series:,} series with 8 labels, max_memory_bytes {options.memory_gib} GiB",
+        "",
+        f"Measured on {machine()}. Allocator: {'jemalloc' if allocated is not None else 'the system one'}.",
+        "",
+        "| Number | Measured | The guide says | |",
+        "| --- | --- | --- | --- |",
+        *(f"| {what} | {measured} | {sentence} | {verdict} |" for what, measured, sentence, verdict in rows),
+    ]
+    for name, phase in phases.items():
+        answers = ", ".join(f"{kind} {count}" for kind, count in phase["answers"].items()) or "none"
+        lines.append("")
+        lines.append(f"- `{name}`: {phase['confirmed']:,} points confirmed and {phase.get('refused', 0):,} refused in "
+                     f"{phase['seconds']:.1f} s; other answers: {answers}")
+    return lines, any("wrong" in row[3] for row in rows)
+
+
+def parse_arguments():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("nova_server", type=pathlib.Path)
+    parser.add_argument("--series", type=int, default=250_000)
+    parser.add_argument("--memory-gib", type=float, default=1, help="max_memory_bytes, in GiB")
+    parser.add_argument("--seconds", type=float, default=300, help="how long each rate runs")
+    parser.add_argument("--rates", default="10000,66667", help="points per second, one after the other")
+    parser.add_argument("--writers", type=int, default=4, help="processes that write")
+    parser.add_argument("--sample-seconds", type=float, default=2.0)
+    parser.add_argument("--quiet-seconds", type=float, default=30,
+                        help="how long nothing may change before the run counts as settled")
+    parser.add_argument("--settle-limit-seconds", type=float, default=1800)
+    parser.add_argument("--work", type=pathlib.Path, help="an empty directory for the data, the log, and the samples")
+    return parser.parse_args()
+
+
+def settle(sampler, options):
+    """Waits until the points are on disk, no merge waits, and the segments stay the same for a while."""
+    deadline = time.monotonic() + options.settle_limit_seconds
+    last, since = None, time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(options.sample_seconds / 4)
+        rows = sampler.of("settle")
+        if not rows:
+            continue
+        row = rows[-1]
+        found = row["_found"]
+        state = (row["segments"], found["nova_segments_waiting"], row["merges_waiting"], row["_parts"].get("point_bytes"))
+        if state != last:
+            last, since = state, time.monotonic()
+        elif not found["nova_segments_waiting"] and not row["merges_waiting"]:
+            if time.monotonic() - since >= options.quiet_seconds:
+                return True
+    return False
+
+
+def main():
+    options = parse_arguments()
+    rates = [int(rate) for rate in options.rates.split(",") if rate]
+    work = options.work or pathlib.Path(tempfile.mkdtemp(prefix="nova-capacity-"))
+    work.mkdir(parents=True, exist_ok=True)
+    if any(work.iterdir()):
+        sys.exit(f"{work} isn't empty")
+    limit = int(options.memory_gib * GIB)
+    arguments = [
+        "--max-memory-bytes", str(limit), "--max-series", str(max(options.series * 2, 1_000_000)),
+        "--max-series-per-metric", str(options.series), "--max-values-per-label", str(options.series),
+    ]
+    nova = Nova(options.nova_server, work, types.SimpleNamespace(
+        retention="87600h", expiry_delay_ms=60_000, nova_arguments=arguments))
+    sampler = Sampler(nova, options.sample_seconds, work / "samples.csv")
+    phases = {}
+    failed = None
+    try:
+        nova.start()
+        sampler.start()
+
+        def phase(name, rate, seconds=None):
+            sampler.phase = name
+            used, began = cpu_seconds(nova.process.pid), time.monotonic()
+            first = metrics(nova)
+            confirmed, refused, answers = run_writers(nova.address, options.series, options.writers, rate, seconds)
+            took = time.monotonic() - began
+            used_after, last = cpu_seconds(nova.process.pid), metrics(nova)
+            log_bytes = None
+            points = (last["nova_points_written_total"] or 0) - (first["nova_points_written_total"] or 0)
+            if points > 0 and last["nova_log_written_bytes_total"] is not None:
+                log_bytes = (last["nova_log_written_bytes_total"] - first["nova_log_written_bytes_total"]) / points
+            with contextlib.closing(Client(nova.address, timeout=60)) as client:
+                memory = memory_parts(client)
+            phases[name] = {
+                "memory": memory, "confirmed": confirmed, "refused": refused, "answers": answers, "seconds": took,
+                "cpu": None if used is None or used_after is None else used_after - used, "log_bytes": log_bytes,
+            }
+            print(f"{name}: {confirmed:,} points confirmed, {refused:,} refused, in {took:.1f} s", flush=True)
+
+        phase("fill", None)
+        for rate in rates:
+            phase(f"rate-{rate}", rate, options.seconds)
+        sampler.phase = "settle"
+        sampler.fast = True
+        if not settle(sampler, options):
+            failed = f"the run didn't settle within {options.settle_limit_seconds:g} seconds"
+        sampler.fast = False
+        sampler.stop()
+        sampler.phase = "restart"
+        nova.stop()
+        nova.start()
+        print(f"restart: Nova took connections after {nova.starts[-1]:.2f} s", flush=True)
+        sampler.start()
+        time.sleep(options.sample_seconds * 2)
+    except Exception as error:  # noqa: BLE001 - the table shows what was measured until then
+        failed = f"{type(error).__name__}: {error}"
+    finally:
+        sampler.stop()
+        nova.stop()
+        sampler.save()
+    lines, wrong = report(options, sampler, nova, phases)
+    if failed:
+        lines += ["", f"**The run failed:** {failed}"]
+    text = "\n".join(lines) + "\n"
+    print(text)
+    (work / "table.md").write_text(text)
+    (work / "phases.json").write_text(json.dumps(phases, indent=2))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as file:
+            file.write(text)
+    if options.work is None and not failed:
+        shutil.rmtree(work, ignore_errors=True)
+    return 2 if failed else 1 if wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

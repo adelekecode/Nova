@@ -28,7 +28,10 @@ use super::{
     refuse_parameters,
     store::{Outcome, Piece, Source, Writer},
 };
-use crate::commands::Refusal;
+use crate::{
+    commands::Refusal,
+    users::{View, as_seen_with},
+};
 
 /// What the header `Accept` says if a request has another type.
 const ACCEPTED: &str = "application/x-protobuf;proto=prometheus.WriteRequest";
@@ -39,11 +42,13 @@ const GUIDE: &str = "https://github.com/adelekecode/Nova/blob/main/docs/PROMETHE
 
 impl Session<'_> {
     /// Stores what Prometheus sends. Series that Nova can't store are left out, and the answer says so, since nobody
-    /// would send the others again.
+    /// would send the others again. A user that may only use some metrics stores the series of those, and the others
+    /// are refused with a reason of their own.
     pub(super) async fn receive(
         &self,
         head: &Parts,
         body: &mut RequestBody,
+        view: Option<&View>,
     ) -> Result<Response<Answer>, Failure> {
         let counted = &self.services.monitor.metrics.prometheus;
         counted.begin();
@@ -100,7 +105,7 @@ impl Session<'_> {
         };
         let request = request.map_err(refuse_body)?;
 
-        let mut samples = Unstored::new(&request);
+        let mut samples = Unstored::new(&request, view);
         let writer = Writer::new(self.services);
         let outcome = writer.store(&mut samples).await;
         let Outcome {
@@ -109,7 +114,7 @@ impl Session<'_> {
         counted.stored.add(stored as u64);
         if let Some(refusal) = failure {
             // All of it comes again, and what was refused is only counted then.
-            return Err(refusal.into());
+            return Err(as_seen_with(refusal, view).into());
         }
         let refused = samples.refused;
         counted.refuse(&refused);
@@ -246,10 +251,12 @@ struct Place<'a> {
     /// The series that was begun.
     current: Option<(Series<'a>, Samples<'a>)>,
     rest: SeriesList<'a>,
+    /// The only metrics that may be stored, if there is a limit.
+    view: Option<&'a View>,
 }
 
 impl<'a> Unstored<'a> {
-    fn new(request: &'a WriteRequest<'_>) -> Self {
+    fn new(request: &'a WriteRequest<'_>, view: Option<&'a View>) -> Self {
         let mut refused = Refused::default();
         let totals = request.totals();
         if totals.histograms + totals.exemplars > 0 {
@@ -263,6 +270,7 @@ impl<'a> Unstored<'a> {
             place: Place {
                 current: None,
                 rest: request.series(),
+                view,
             },
             refused,
         }
@@ -295,6 +303,12 @@ impl<'a> Place<'a> {
             Ok(key) => key,
             Err(reason) => return Some(Err((series, reason))),
         };
+        if self
+            .view
+            .is_some_and(|view| !view.allows(key.metric.as_str()))
+        {
+            return Some(Err((series, Reason::NotAllowed)));
+        }
         let size = PreparedWrite::point_size(&key);
         if size > PreparedWrite::MAX_BATCH_BYTES {
             return Some(Err((series, Reason::TooLong)));
@@ -351,7 +365,9 @@ impl<'a> Source for Unstored<'a> {
     }
 
     fn refuse(&mut self, part: &Part<'a>, points: usize) {
-        let Place { current, mut rest } = part.start.clone();
+        let Place {
+            current, mut rest, ..
+        } = part.start.clone();
         let series = current.map(|(series, _)| series).or_else(|| rest.next());
         let metric = series.and_then(|series| series.metric());
         self.refused.add(Reason::SeriesLimit, metric, points);
@@ -381,7 +397,10 @@ mod tests {
         Metrics, Unstored,
         write::{Message, field, number, series},
     };
-    use crate::http::store::{Piece, Source};
+    use crate::{
+        http::store::{Piece, Source},
+        users::View,
+    };
 
     #[test]
     fn every_sample_is_in_one_part() {
@@ -403,7 +422,7 @@ mod tests {
         message.extend(field(1, &histogram.concat()));
 
         let request = WriteRequest::read(&message).unwrap();
-        let mut unstored = Unstored::new(&request);
+        let mut unstored = Unstored::new(&request, None);
         let names_of = |pieces: &[Piece<_>]| -> Vec<String> {
             let writes = pieces.iter().map(|piece| piece.write.as_ref().unwrap());
             let series = writes.flat_map(PreparedWrite::series);
@@ -426,6 +445,29 @@ mod tests {
         assert_eq!(stored.iter().filter(|name| *name == "long").count(), 2_000);
         let refused: Vec<_> = unstored.refused.counts().collect();
         assert_eq!(refused, [(Reason::MetricName, 7), (Reason::Histogram, 1)]);
+    }
+
+    #[test]
+    fn samples_of_others_metrics_are_refused_and_the_rest_stored() {
+        let samples = vec![(1, 1.0), (2, 2.0)];
+        let all = vec![
+            series("team_cpu", &[], samples.clone()),
+            series("other_cpu", &[], samples.clone()),
+            series("team_mem", &[("a", "b")], samples),
+        ];
+        let message = Message(all).encode();
+        let request = WriteRequest::read(&message).unwrap();
+        let view = View::of(&["team_*"]);
+        let mut unstored = Unstored::new(&request, Some(&view));
+        let mut stored = Vec::new();
+        while let Some(piece) = unstored.next() {
+            let series = piece.write.as_ref().unwrap().series();
+            stored.extend(series.map(ToString::to_string));
+        }
+        stored.dedup();
+        assert_eq!(stored, ["team_cpu", r#"team_mem{a="b"}"#]);
+        let refused: Vec<_> = unstored.refused.counts().collect();
+        assert_eq!(refused, [(Reason::NotAllowed, 2)]);
     }
 
     #[test]

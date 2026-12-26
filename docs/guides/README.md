@@ -16,6 +16,7 @@ every detail: [commands](../COMMANDS.md), [running a server](../OPERATIONS.md), 
 | [Problems that `/status` shows](problems/README.md) | For each one: whether data is at risk, what to do, and when it is over |
 | [Run two servers that take over from each other](pairs.md) | How to set up a primary, a replica, and a witness, hand over, and update them |
 | [Use Nova from a Redis client](redis.md) | How to write and read points with the commands of Redis |
+| [Share a server between teams](teams.md) | How each team gets a user for its own metrics, and what it sees and doesn't |
 
 For programs, there are guides for [Python, TypeScript, Go, and Java](../../clients/README.md), and for
 [Rust](../../crates/client/README.md).

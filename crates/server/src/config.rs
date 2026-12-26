@@ -384,6 +384,14 @@ fn settings() -> Vec<Setting> {
             |config| &mut config.limits.incomplete_answers,
         ),
         setting(
+            "give_up_lost_files_days",
+            "After how many days of failed tries Nova gives up a segment whose file is missing or damaged, as \
+             nova-server repair --accept-loss would, while answers go on saying which points they lack. Only the \
+             hours in which the server ran and tried count, also across restarts. 0 never gives up. See \
+             docs/guides/problems/segments-missing.md",
+            |config| &mut config.engine.give_up_hours,
+        ),
+        setting(
             "replication",
             "Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. \
              See docs/rfcs/0021-replication.md",
@@ -394,6 +402,14 @@ fn settings() -> Vec<Setting> {
             "How many bytes of logs to keep for replicas that were away, once their points are in segments. The \
              default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy",
             |config| &mut config.replication.log_bytes,
+        )
+        .in_bytes(),
+        setting(
+            "log_archive_max_bytes",
+            "How many bytes of logs to keep for restores to a chosen moment, once their points are in segments, in \
+             kept-logs in the data directory. When space runs short, the oldest go first, before writes are refused. \
+             0, the default, archives none, and leaves those of an earlier archive until space runs short",
+            |config| &mut config.replication.archive_bytes,
         )
         .in_bytes(),
         setting(
@@ -872,6 +888,23 @@ impl Value for Option<Retention> {
 
     fn show(&self) -> String {
         self.unwrap_or(Retention::FOREVER).to_string()
+    }
+}
+
+/// In whole days, kept in hours, with 0 for never.
+impl Value for Option<u32> {
+    const KIND: Kind = Kind::Number;
+
+    fn read(text: &OsStr) -> Option<Self> {
+        let days: u32 = text.to_str()?.parse().ok()?;
+        if days == 0 {
+            return Some(None);
+        }
+        Some(Some(days.saturating_mul(24)))
+    }
+
+    fn show(&self) -> String {
+        self.map_or(0, |hours| hours / 24).to_string()
     }
 }
 

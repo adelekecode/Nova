@@ -587,6 +587,7 @@ dependencies = [
  "crc32fast",
  "getrandom",
  "nova-types",
+ "rustix",
  "thiserror",
 ]
 

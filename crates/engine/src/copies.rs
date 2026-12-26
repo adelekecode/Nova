@@ -11,12 +11,12 @@ use std::{
     time::Instant,
 };
 
-use nova_storage::{StorageError, sync};
+use nova_storage::{Gap, StorageError, load_gaps, sync, uncovered};
 use nova_storage::{Wal, WalError};
 
 use crate::{
     Engine, EngineError, RestoreOptions,
-    backup::name_at,
+    backup::{left_out_notes, name_at},
     files::at,
     logs,
     restore::{MARKER_FILE_NAME, restore},
@@ -93,6 +93,30 @@ impl Engine {
             checksum,
             files,
         })
+    }
+
+    /// Returns the notes of the copy whose files are in `copy` that say that it lacks points which this database doesn't
+    /// say it lacks, by series and time: a database that the copy took the place of would lose them. What this one
+    /// lacks is what its notes say, and all points of each of its segments that can't be read. A copy without notes
+    /// lacks nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the copy's notes are damaged or can't be read.
+    pub fn lacks_beyond(&self, copy: &Path) -> Result<Vec<Gap>, EngineError> {
+        let (_, theirs) = load_gaps(copy)?;
+        if theirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let shared = &self.shared;
+        let now = shared.now().wall;
+        let mut own = shared.gaps.notes();
+        let files = shared.lock_files();
+        for segment in files.store.unusable() {
+            own.extend(left_out_notes(segment, now));
+        }
+        drop(files);
+        Ok(uncovered(&theirs, &own).into_iter().cloned().collect())
     }
 
     /// Deletes a copy that [`Engine::make_copy`] made.

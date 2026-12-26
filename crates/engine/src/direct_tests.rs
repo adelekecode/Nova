@@ -3,16 +3,24 @@
 use std::{
     fs,
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
+use nova_storage::DiskSpace;
 use nova_types::{Point, SeriesKey};
 use tempfile::tempdir;
 
 use crate::{
     DirectCommit, Durability, Engine, EngineOptions, Hook, MAX_LOG_BYTES, PreparedWrite,
     checkpoint::tests::limits,
-    disk::tests::{FakeDisk, LIMITS},
+    disk::{
+        DiskUse,
+        tests::{FakeDisk, LIMITS},
+    },
     logs,
 };
 
@@ -422,4 +430,207 @@ fn writes_of_which_one_would_be_refused_are_all_given_back() {
     assert!(results[0].is_ok() && results[1].is_ok(), "{results:?}");
     assert!(results[2].is_err(), "{results:?}");
     assert_eq!(points(&engine), [(100, 1.0), (200, 2.0)]);
+}
+
+/// A disk whose free space is `free` less the kept logs. While `paused` is set, the next look waits.
+#[derive(Default)]
+struct KeptDisk {
+    free: AtomicU64,
+    paused: AtomicBool,
+    looks: AtomicU64,
+}
+
+impl KeptDisk {
+    fn new(free: u64) -> Arc<Self> {
+        let disk = Self::default();
+        disk.free.store(free, Relaxed);
+        Arc::new(disk)
+    }
+
+    /// Waits until a look has seen the free space as it is now, and keeps the next one from ending.
+    fn pause_after_a_look(&self) {
+        let looks = self.looks.load(Relaxed);
+        wait_for("two more looks", || self.looks.load(Relaxed) >= looks + 2);
+        self.paused.store(true, Relaxed);
+        let looks = self.looks.load(Relaxed);
+        // One that began before may still end.
+        wait_for("a look that waits", || self.looks.load(Relaxed) > looks);
+    }
+}
+
+/// Opens an engine whose changes have positions, on a disk with kept logs, and gives it four kept logs. `change` sets
+/// more hooks.
+fn open_with_kept_logs(
+    directory: &Path,
+    disk: &Arc<KeptDisk>,
+    change: impl FnOnce(&mut Hook),
+) -> Engine {
+    let look = {
+        let (directory, disk) = (directory.to_owned(), Arc::clone(disk));
+        Box::new(move || {
+            disk.looks.fetch_add(1, Relaxed);
+            while disk.paused.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let free = &disk.free;
+            Ok(DiskUse {
+                space: DiskSpace {
+                    free_bytes: free
+                        .load(Relaxed)
+                        .saturating_sub(logs::kept_bytes(&directory)),
+                    size_bytes: 20_000,
+                },
+                log_bytes: 0,
+                kept_log_bytes: logs::kept_bytes(&directory),
+            })
+        }) as Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>
+    };
+    let options = EngineOptions {
+        limits: limits(1_000),
+        max_unsynced: MAX_UNSYNCED,
+        disk: LIMITS,
+        replication: Some(crate::ReplicationOptions {
+            stream: [7; 16],
+            term: (1, [8; 16]),
+            start: 0,
+            keep_log_bytes: 1 << 30,
+        }),
+        ..EngineOptions::default()
+    };
+    let mut hook = Hook {
+        disk: Some(look),
+        ..Hook::default()
+    };
+    change(&mut hook);
+    let engine = Engine::open_with_hook(directory, options, hook).unwrap();
+    for timestamp in 1..=4 {
+        commit(&engine, timestamp, 1.0);
+        engine.move_logs_to_segments().unwrap();
+    }
+    // The background thread may be moving the last one at the same time.
+    wait_for("four kept logs", || kept_logs(directory).len() == 4);
+    engine
+}
+
+fn kept_logs(directory: &Path) -> Vec<String> {
+    let kept = directory.join(logs::KEPT_DIRECTORY_NAME);
+    let mut names: Vec<_> = fs::read_dir(kept).map_or_else(
+        |_| Vec::new(),
+        |entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect()
+        },
+    );
+    names.sort();
+    names
+}
+
+fn wait_for(what: &str, mut is_done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !is_done() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Once the disk is below the limit for warnings, the oldest kept logs go, only as many as make room some distance above
+/// the limit for writes, and before any write is refused.
+#[test]
+fn a_shortage_that_half_of_the_kept_logs_solve_leaves_the_newer_half() {
+    let directory = tempdir().unwrap();
+    let disk = KeptDisk::new(1 << 40);
+    let engine = open_with_kept_logs(directory.path(), &disk, |_| {});
+    let before = kept_logs(directory.path());
+    let kept = logs::kept_bytes(directory.path());
+    // The disk thread wants 14,000 bytes: halfway between the limits of 8,000 and 20,000.
+    disk.free.store(14_000 + kept / 2, Relaxed);
+    wait_for("room on the disk", || kept_logs(directory.path()).len() < 4);
+    std::thread::sleep(Duration::from_millis(50));
+    let after = kept_logs(directory.path());
+    assert!(!after.is_empty(), "every kept log went");
+    assert_eq!(
+        after,
+        before[before.len() - after.len()..],
+        "the oldest go first"
+    );
+    commit(&engine, 10, 1.0);
+}
+
+/// A replica that was reading a kept log that goes to make room gets a copy: the logs have a gap for it, and no change
+/// after its position can be found anymore, so the primary offers a copy when it asks again.
+#[test]
+fn a_replica_reading_a_kept_log_that_goes_gets_a_copy() {
+    let directory = tempdir().unwrap();
+    let disk = KeptDisk::new(1 << 40);
+    let engine = open_with_kept_logs(directory.path(), &disk, |_| {});
+    let mut cursor = engine.find_change(0).unwrap().unwrap();
+
+    logs::delete_oldest_kept(directory.path(), u64::MAX).unwrap();
+    let mut payloads = Vec::new();
+    let read = engine.read_changes(&mut cursor, 1 << 20, &mut payloads);
+    assert!(read.is_err(), "{payloads:?}");
+    assert!(engine.find_change(0).unwrap().is_none());
+    commit(&engine, 10, 1.0);
+}
+
+/// Whether a write is refused because the disk is full.
+fn is_refused_for_space(engine: &Engine, timestamp: i64) -> bool {
+    let error = match engine.commit_group(vec![write(timestamp, 1.0)]) {
+        Ok(mut results) => match results.pop().unwrap() {
+            Ok(_) => return false,
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), "DISK_FULL", "{error}");
+    true
+}
+
+/// A write on a full disk makes room by itself, and goes on at once, without waiting for the next look at the disk.
+/// With nothing left to delete, it is refused, and writes try once for each look, not each time.
+#[test]
+fn a_write_on_a_full_disk_makes_room_once_for_each_look() {
+    let directory = tempdir().unwrap();
+    let disk = KeptDisk::new(1 << 40);
+    let tries = Arc::new(AtomicU64::new(0));
+    let engine = open_with_kept_logs(directory.path(), &disk, |hook| {
+        // Only writes make room here.
+        hook.room_from_thread = Some(Box::new(|_| 0));
+        let tries = Arc::clone(&tries);
+        hook.room_from_write = Some(Box::new(move || {
+            tries.fetch_add(1, Relaxed);
+        }));
+    });
+    // A larger kept log, so that deleting the kept logs makes room above the limit.
+    let writes = (100..600).map(|timestamp| write(timestamp, 1.0)).collect();
+    let results = engine.commit_group(writes).unwrap();
+    assert!(results.iter().all(Result::is_ok));
+    engine.move_logs_to_segments().unwrap();
+    wait_for("five kept logs", || kept_logs(directory.path()).len() == 5);
+    let kept = logs::kept_bytes(directory.path());
+    assert!(kept > 10_000, "{kept}");
+    // Below the limit of 8,000 for writes, by less than the kept logs take.
+    disk.free.store(7_000 + kept, Relaxed);
+    disk.pause_after_a_look();
+    assert!(!is_refused_for_space(&engine, 10));
+    assert_eq!(tries.load(Relaxed), 1);
+    let left = kept_logs(directory.path());
+    assert!(left.len() < 5, "{left:?}");
+
+    // Nothing to delete anymore.
+    logs::delete_oldest_kept(directory.path(), u64::MAX).unwrap();
+    disk.free.store(7_000, Relaxed);
+    disk.paused.store(false, Relaxed);
+    disk.pause_after_a_look();
+    let before = tries.load(Relaxed);
+    for timestamp in 11..14 {
+        assert!(is_refused_for_space(&engine, timestamp));
+    }
+    assert_eq!(tries.load(Relaxed), before + 1, "one try for each look");
+    disk.paused.store(false, Relaxed);
+    disk.pause_after_a_look();
+    assert!(is_refused_for_space(&engine, 14));
+    assert_eq!(tries.load(Relaxed), before + 2);
+    disk.paused.store(false, Relaxed);
 }

@@ -181,6 +181,10 @@ pub struct Setup {
     pub retention: &'static str,
     pub delay: Duration,
     pub segment_points: usize,
+    /// Replaces how long a merge that found no room waits, unless room returns before.
+    pub room_period: Option<Duration>,
+    /// See [`EngineOptions::give_up_hours`].
+    pub give_up_hours: Option<u32>,
 }
 
 impl Default for Setup {
@@ -191,9 +195,18 @@ impl Default for Setup {
             retention: "1d",
             delay: Duration::ZERO,
             segment_points: 4,
+            room_period: None,
+            give_up_hours: EngineOptions::default().give_up_hours,
         }
     }
 }
+
+const REPLICATION: crate::ReplicationOptions = crate::ReplicationOptions {
+    stream: [7; 16],
+    term: (1, [1; 16]),
+    start: 0,
+    keep_log_bytes: 1 << 30,
+};
 
 impl Setup {
     pub fn open(&self, directory: &Path) -> Engine {
@@ -205,7 +218,7 @@ impl Setup {
         directory: &Path,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
-        self.open_with_options(directory, None, call)
+        self.open_with_options(directory, None, false, call)
     }
 
     /// Opens an engine that gives its changes positions in one stream.
@@ -219,19 +232,19 @@ impl Setup {
         directory: &Path,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
-        let replication = crate::ReplicationOptions {
-            stream: [7; 16],
-            term: (1, [1; 16]),
-            start: 0,
-            keep_log_bytes: 1 << 30,
-        };
-        self.open_with_options(directory, Some(replication), call)
+        self.open_with_options(directory, Some(REPLICATION), false, call)
+    }
+
+    /// Opens an engine that follows a primary from the start.
+    pub fn open_following(&self, directory: &Path) -> Engine {
+        self.open_with_options(directory, Some(REPLICATION), true, |_| Ok(()))
     }
 
     fn open_with_options(
         &self,
         directory: &Path,
         replication: Option<crate::ReplicationOptions>,
+        is_following: bool,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
         let options = EngineOptions {
@@ -240,12 +253,15 @@ impl Setup {
             expiry_delay: self.delay,
             disk: LIMITS,
             replication,
+            is_following,
+            give_up_hours: self.give_up_hours,
             ..EngineOptions::default()
         };
         let clock = self.clock.clone();
         let hook = Hook {
             clock: Some(Box::new(move || clock.now())),
             disk: Some(self.disk.look()),
+            room_period: self.room_period,
             ..hook(call)
         };
         Engine::open_with_hook(directory, options, hook).unwrap()
