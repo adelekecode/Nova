@@ -244,6 +244,9 @@ struct State {
     /// How often the thread started to look for expired points.
     #[cfg(test)]
     sweeps: u64,
+    /// How often the thread looked for something to do.
+    #[cfg(test)]
+    looks: u64,
     /// When the thread tries to merge again after failures, as it was at the end of its last look.
     #[cfg(test)]
     merge_at: Option<Instant>,
@@ -379,6 +382,7 @@ impl Signals {
         {
             state.idle = false;
             state.waiting = false;
+            state.looks += 1;
         }
         state.requested = false;
         state.busy = true;
@@ -389,6 +393,12 @@ impl Signals {
     #[cfg(test)]
     pub fn sweeps(&self) -> u64 {
         self.lock().sweeps
+    }
+
+    /// Returns how often the background thread looked for something to do.
+    #[cfg(test)]
+    pub fn looks(&self) -> u64 {
+        self.lock().looks
     }
 
     /// Returns what a test that waits for long shows of the background thread: whether it has something to do, and how
