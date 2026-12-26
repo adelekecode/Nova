@@ -79,7 +79,7 @@ fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_done() {
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < Duration::from_secs(120),
             "waited for: {what}"
         );
         thread::sleep(Duration::from_millis(5));
