@@ -194,6 +194,30 @@ and 200 writes per second, through `systemd-run` as in `slow_disk.sh`. Runs of d
 on a machine of their own. `--check` tries the judging of growth with made-up samples, in a second, as the normal
 checks do. `--minutes 1` tries the rest.
 
+## Upgrades
+
+`python3 scripts/upgrade_soak.py --old OLD --new NEW --minutes 5` upgrades a primary and its replica from one build of
+`nova-server` to another, round after round, while a client writes numbered points to whichever server is the primary
+and keeps those that were confirmed. Every round begins with a fresh pair of the earlier build. Odd rounds upgrade the
+replica first, as the [guide](../docs/guides/upgrades.md) says, then promote it and upgrade the old primary. Even rounds
+upgrade the primary first, and expect its replica of the earlier build either to be refused with `REPLICA_TOO_OLD`
+until it is upgraded too, or to follow correctly. Some rounds end a server with SIGKILL as it catches up, during or
+right after a promotion, or as it begins to follow. The last part of the time goes to one pair of today's build, with
+switches, restarts and kills.
+
+Each pair is checked in full, and deleted if everything was right: every confirmed point is on the primary, and only
+after a kill during `REPLICA PROMOTE` may one be named in `replaced/` instead; both servers hold the same points and
+nothing that wasn't sent; a query of the rollup by its name has the sum and count of each period, also on a replica that has just started
+again; points of a metric with a retention of
+minutes are gone once they are older, and there while they are younger. No write may wait longer than `--max-wait`
+seconds for a confirmation, or be refused for an unexpected reason; the table counts refusals by reason. A failed pair
+keeps its directories and logs. A pair during which the machine slept, as a laptop does, is dropped and shown as
+slept, since the script sees the wall clock go further than the steady clock. `--break` breaks one check on purpose, and the run must then fail. `--trial NOVA_SERVER`
+uses one build for both, to try the script.
+
+`scripts/previous_main.sh DIRECTORY` writes the source of the merge into main before the latest one into a new directory.
+The [weekly job](../.github/workflows/soak.yml) builds it and this revision, and runs the upgrades for three hours.
+
 ## Starting again
 
 `restart.py` measures how long the server takes to start with many series, how much memory it needs until then, and
