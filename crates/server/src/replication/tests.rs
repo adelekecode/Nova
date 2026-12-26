@@ -1947,6 +1947,61 @@ async fn try_write(address: SocketAddr, series: &str, timestamp: i64) -> String 
 }
 
 /// Waits until a write to `address` is confirmed, and returns how long that took.
+/// What the replica and the witness say about failover from a moment on, each change with the time since then, so that
+/// a takeover that is late says where the time went.
+struct Timeline {
+    done: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<String>,
+}
+
+impl Timeline {
+    fn start(replica: &Server, witness: &Server, since: Instant) -> Self {
+        let (replica, witness) = (
+            Arc::clone(replica.hub.as_ref().unwrap()),
+            Arc::clone(witness.hub.as_ref().unwrap()),
+        );
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&done);
+        let thread = std::thread::spawn(move || {
+            let (mut lines, mut last) = (String::new(), [String::new(), String::new()]);
+            while !ended.load(Ordering::Relaxed) {
+                let shown = |hub: &Hub| {
+                    let report = hub.report().failover.unwrap();
+                    format!(
+                        "{:?} term {} primary {:?} wins {} hears primary {} refused {:?} dropped {}",
+                        hub.role(),
+                        report.term,
+                        report.primary,
+                        report.wins,
+                        report.hears_primary,
+                        report.refused,
+                        report.dropped
+                    )
+                };
+                for (index, (name, hub)) in [("replica", &replica), ("witness", &witness)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let now = shown(hub);
+                    if now != last[index] {
+                        let _ =
+                            writeln!(lines, "{:>6} ms {name}: {now}", since.elapsed().as_millis());
+                        last[index] = now;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            lines
+        });
+        Self { done, thread }
+    }
+
+    fn stop(self) -> String {
+        self.done.store(true, Ordering::Relaxed);
+        self.thread.join().unwrap()
+    }
+}
+
 async fn wait_for_write(address: SocketAddr, series: &str, timestamp: i64) -> Duration {
     let started = Instant::now();
     loop {
@@ -1977,19 +2032,30 @@ async fn a_replica_takes_over_once_the_primary_is_gone_and_the_old_one_steps_asi
         replica.timestamps("cpu") == [1, 2, 3]
     })
     .await;
-
+    // A voter counts the lease from when it last heard the primary, or from its own start, which for a replica comes
+    // after its first copy. So the takeover is measured from when both voters know the primary.
+    wait_until("the voters hear the primary", || {
+        [&replica, &witness].iter().all(|server| {
+            let report = failover_of(server);
+            report.primary == Some(addresses[0].to_string()) && report.hears_primary
+        })
+    })
+    .await;
     primary.stop().await;
     let stopped = Instant::now();
+    let timeline = Timeline::start(&replica, &witness, stopped);
     wait_until("the replica becomes the primary", || {
         replica.hub.as_ref().unwrap().role() == Role::Primary
     })
     .await;
     let taken_over = wait_for_write(replica.address, "cpu", 4).await;
-    // The lease of 1 s, the voters' extra second, and a random wait of up to half a second, with room for a busy
-    // machine. RFC 0026 promises less than 7 s with a lease of 4 s.
+    let timeline = timeline.stop();
+    // The lease of 1 s, the voters' extra second and a random wait of up to half a second, then two rounds of votes,
+    // storing the term, a lease and the write: about 2.75 s, with room for a busy machine. RFC 0026 promises less than
+    // 7 s with a lease of 4 s.
     assert!(
         stopped.elapsed() < Duration::from_secs(5),
-        "the first write was confirmed after {:?}, {taken_over:?} after the promotion",
+        "the first write was confirmed after {:?}, {taken_over:?} after the promotion:\n{timeline}",
         stopped.elapsed()
     );
     assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
