@@ -244,6 +244,9 @@ struct State {
     /// How often the thread started to look for expired points.
     #[cfg(test)]
     sweeps: u64,
+    /// How often the thread looked for something to do.
+    #[cfg(test)]
+    looks: u64,
     /// When the thread tries to merge again after failures, as it was at the end of its last look.
     #[cfg(test)]
     merge_at: Option<Instant>,
@@ -379,6 +382,7 @@ impl Signals {
         {
             state.idle = false;
             state.waiting = false;
+            state.looks += 1;
         }
         state.requested = false;
         state.busy = true;
@@ -389,6 +393,12 @@ impl Signals {
     #[cfg(test)]
     pub fn sweeps(&self) -> u64 {
         self.lock().sweeps
+    }
+
+    /// Returns how often the background thread looked for something to do.
+    #[cfg(test)]
+    pub fn looks(&self) -> u64 {
+        self.lock().looks
     }
 
     /// Returns what a test that waits for long shows of the background thread: whether it has something to do, and how
@@ -707,8 +717,8 @@ pub struct Checkpointer {
     settling: Settling,
     /// The log that takes new writes and when that was first seen, if it has points.
     memory_since: Option<(u64, Duration)>,
-    /// When kept files were last deleted because the disk was full.
-    kept_removed_at: Option<Instant>,
+    /// When this last tried to delete kept files because the disk was full.
+    kept_tried_at: Option<Instant>,
     /// Since when the disk is too full for writes, as far as this thread has seen.
     shortage_since: Option<Instant>,
     /// When to try removing whole segments again after that failed because the disk is full, if writes are refused.
@@ -796,7 +806,7 @@ impl Checkpointer {
             damaged_logs_at: Instant::now(),
             settling,
             memory_since: None,
-            kept_removed_at: None,
+            kept_tried_at: None,
             shortage_since: None,
             removal_at: None,
             refusals_seen: 0,
@@ -825,7 +835,6 @@ impl Checkpointer {
             let is_room_back = shared.take_room_returned();
             let is_merge_due =
                 is_early || is_room_back || self.merge_at.is_none_or(|time| time <= Instant::now());
-            let is_removal_due = self.removal_at.is_some_and(|time| time <= Instant::now());
             // A removal can be due before it, and has to find room first.
             if self.checkpoint_at.is_none_or(|time| time <= Instant::now()) {
                 self.try_checkpoint();
@@ -837,7 +846,10 @@ impl Checkpointer {
             // Also after a failure. Deleting expired segments can make the room that was missing.
             if is_merge_due {
                 self.try_merge();
-            } else if is_removal_due {
+            }
+            // While points can't be moved to disk, merging does nothing and leaves this due. Then it has its turn too, or
+            // this thread wouldn't rest until that works again.
+            if self.removal_at.is_some_and(|time| time <= Instant::now()) {
                 self.try_removal();
             }
             self.check_index_copies();
@@ -1313,10 +1325,11 @@ impl Checkpointer {
         if self.kept_due().is_some_and(|due| due > Instant::now()) {
             return;
         }
+        // Also if there are none or it fails, so that this thread doesn't try all the time while the disk stays full.
+        self.kept_tried_at = Some(Instant::now());
         // A few deletions and a synchronization of the directory, as one.
         match nova_storage::on_disk(|| recovery::remove_oldest_kept(&self.shared.directory)) {
             Ok(Some(note)) => {
-                self.kept_removed_at = Some(Instant::now());
                 // At once and before it counts, so that the status never shows files that count as deleted.
                 self.damaged_logs_at = Instant::now();
                 self.read_damaged_logs();
@@ -1349,9 +1362,7 @@ impl Checkpointer {
     /// When kept files can be deleted next, while the disk is too full for writes.
     fn kept_due(&self) -> Option<Instant> {
         let since = self.shortage_since?;
-        let last = self
-            .kept_removed_at
-            .map_or(since, |removed| removed.max(since));
+        let last = self.kept_tried_at.map_or(since, |tried| tried.max(since));
         Some(last + KEPT_PERIOD)
     }
 

@@ -25,6 +25,7 @@ use crate::{
     descriptions::{Description, Descriptions},
     disk::tests::{FakeDisk, LIMITS},
     merge_policy::FAN_OUT,
+    removal_policy::MAX_OVERDUE_MS,
 };
 
 fn rules_of(default: Retention, rules: Vec<RetentionRule>) -> Result<Rules, EngineError> {
@@ -290,6 +291,23 @@ pub fn write(engine: &Engine, series: &str, timestamps: impl IntoIterator<Item =
 pub fn read(engine: &Engine, series: &str) -> Vec<i64> {
     let points = engine.range(&key(series), i64::MIN, i64::MAX).unwrap();
     points.iter().map(|point| point.timestamp).collect()
+}
+
+/// Returns how many points of a series the segments on disk have before some time, also those that reads leave out
+/// because they expired.
+pub fn stored_before(engine: &Engine, series: &str, time: i64) -> u64 {
+    let key = key(series);
+    let files = engine.shared.lock_files();
+    let segments = files.store.segments().iter();
+    let found = segments.filter_map(|segment| segment.get(&key));
+    let blocks = found.flat_map(|series| {
+        let blocks = series.blocks(i64::MIN, time.saturating_sub(1));
+        blocks.map(|block| block.stats()).collect::<Vec<_>>()
+    });
+    blocks
+        .filter(|stats| stats.start < time)
+        .map(|stats| u64::from(stats.count))
+        .sum()
 }
 
 /// Waits until something has happened. The limit only stops a test that hangs: on a busy machine, the background thread
@@ -657,6 +675,46 @@ fn points_that_stay_in_memory_for_long_are_moved_to_disk() {
     }
     wait_until("the old series to go", || engine.series_count() == 1);
     assert!(read(&engine, "old").is_empty());
+}
+
+/// A segment with fewer expired points than others that stay isn't worth writing again for them. They go once they are
+/// overdue by a day, also if nothing else changes in the segment.
+#[test]
+fn expired_points_among_many_that_stay_go_once_a_day_overdue() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "3h",
+        ..Setup::default()
+    };
+    let engine = setup.open(directory.path());
+    let kept: Selector = "kept".parse().unwrap();
+    engine.set_retention(kept, Retention::FOREVER).unwrap();
+    let points = [
+        ("old", START),
+        ("kept", START),
+        ("kept", START + 1),
+        ("kept", START + 2),
+    ];
+    let points = points.map(|(series, time)| (key(series), Point::new(time, 1.0)));
+    engine.write_batch(points.to_vec()).unwrap();
+    wait_until("the segment", || {
+        stored_before(&engine, "kept", i64::MAX) == 3
+    });
+    assert_eq!(stored_before(&engine, "old", i64::MAX), 1);
+
+    setup.clock.advance(4 * HOUR);
+    write(&engine, "newer", [setup.clock.now().wall]);
+    let_it_run(&engine);
+    let_it_run(&engine);
+    assert!(read(&engine, "old").is_empty());
+    assert_eq!(stored_before(&engine, "old", i64::MAX), 1, "not worthwhile");
+
+    setup.clock.advance(MAX_OVERDUE_MS);
+    write(&engine, "newer", [setup.clock.now().wall]);
+    wait_until("the overdue point to go", || {
+        stored_before(&engine, "old", i64::MAX) == 0
+    });
+    assert_eq!(read(&engine, "kept"), [START, START + 1, START + 2]);
 }
 
 #[test]
