@@ -856,7 +856,8 @@ fn a_read_starts_again_if_points_go_before_it_has_them() {
     }
 }
 
-/// A replica removes points by itself, so it has to show their values by itself too.
+/// A replica removes points by itself once its primary has said that the rollups have them. Until then, and afterwards,
+/// it has to show their values.
 #[test]
 fn the_last_period_stays_on_a_replica_whose_points_expire() {
     use crate::replication::tests::changes_after;
@@ -883,6 +884,13 @@ fn the_last_period_stays_on_a_replica_whose_points_expire() {
         .unwrap();
     replica.note_primary_time(setup.clock.now().wall);
     expected.push(NEWER);
+    settle(&setup, &replica);
+    check_last_period(&replica, &expected, "before the record");
+    settle(&setup, &primary);
+    let after = replica.replication_position().unwrap();
+    replica
+        .apply_changes(&changes_after(&primary, after))
+        .unwrap();
     let_points_go(&replica, &expected);
     drop(replica);
     replica = setup.open_following(directories.1.path());

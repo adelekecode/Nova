@@ -133,6 +133,8 @@ impl ActiveLog {
 pub struct LastRound {
     covered: u64,
     complete: i64,
+    /// The newest point of the database when the values last got new points. None of them is of a later period.
+    newest: i64,
 }
 
 impl Default for LastRound {
@@ -140,7 +142,19 @@ impl Default for LastRound {
         Self {
             covered: 0,
             complete: i64::MIN,
+            newest: i64::MIN,
         }
+    }
+}
+
+impl LastRound {
+    /// Returns whether a later complete time shows values on replicas that were hidden until now, because their period
+    /// hadn't ended.
+    fn hides_until(&self, rule: &RollupRule, complete: i64) -> bool {
+        let hidden = rule.period(self.complete);
+        self.complete > i64::MIN
+            && hidden <= rule.period(self.newest)
+            && hidden < rule.period(complete)
     }
 }
 
@@ -153,7 +167,8 @@ pub struct Unsaid<'a> {
     pub is_settled: bool,
 }
 
-/// While its series are quiet, a rollup gets no new values, but its complete time goes on. Replicas get that at most this
+/// While its series are quiet, a rollup gets no new values, but its complete time goes on. Replicas get that once its
+/// last period has ended, since they hide the values of that one until then. After that, they get it at most this
 /// often, or once for each period if that is longer, since expired points wait for it there.
 const COMPLETE_EVERY_MS: i64 = 60 * 60 * 1000;
 /// After how long without a record a replica says that its expired points wait, or after two periods if that is longer.
@@ -182,8 +197,10 @@ impl Shared {
             let (rule, last) = (unsaid.rule, unsaid.last);
             let every = rule.rollup.width_ms.max(COMPLETE_EVERY_MS);
             covered_by(files, rule.number).is_some_and(|(progress, covered)| {
+                let complete = shown(progress.complete);
                 covered > last.covered
-                    || shown(progress.complete) > last.complete.saturating_add(every)
+                    || complete > last.complete.saturating_add(every)
+                    || last.hides_until(rule, complete)
             })
         };
         {
@@ -231,9 +248,14 @@ impl Shared {
                 // A deletion may come before one that waits.
                 is_settled: is_settled && is_urgent,
             };
+            // The first record can't say yet what the values have, since nobody knows where earlier segments ended.
+            let has_new_values = covered > unsaid.last.covered || unsaid.last.complete == i64::MIN;
             let last = LastRound {
                 covered: round.covered,
                 complete: shown(round.complete),
+                newest: newest
+                    .filter(|_| has_new_values)
+                    .unwrap_or(unsaid.last.newest),
             };
             let frame = WalFrame::with_command(&Command::FinishRound(round).encode()?)?;
             log.waiting_rounds.retain(|(waiting, _)| *waiting != number);

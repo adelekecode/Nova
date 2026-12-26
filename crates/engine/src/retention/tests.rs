@@ -331,7 +331,8 @@ pub fn let_it_run(engine: &Engine) {
             // The first one after this started in time, and has ended once there is another.
             signals.sweeps() >= before + 2
         } else {
-            signals.is_idle()
+            // While the disk is too full, the thread always has something planned.
+            signals.is_idle() || (engine.shared.disk_shortage().is_some() && signals.is_waiting())
         }
     });
 }

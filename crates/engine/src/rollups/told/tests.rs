@@ -1,18 +1,26 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use nova_query::Function;
 use nova_storage::WalFrame;
 use nova_types::Point;
-use proptest::{collection::vec, prelude::*};
+use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
 use super::{FinishedRound, LastRound, Unsaid};
 use crate::{
     Engine,
+    checkpoint::tests::is_long,
     commands::Command,
     copies::install_copy,
     replication::tests::changes_after,
-    retention::tests::{DAY, HOUR, START, Setup, key, key_selector},
+    retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, wait_until},
     rollups::{
         RollupFunctions, RollupRule,
         late::tests::{aggregate, check_name, create, destination},
@@ -299,9 +307,10 @@ fn a_replica_knows_after_a_restart_and_goes_on_as_a_primary() {
     pair.settle();
     pair.check("after a round of the primary that started again");
 
-    // The points that the values have aren't calculated again.
-    let done = places(&pair.replica)[0].0;
-    assert!(done > 0);
+    // The points that the values have aren't calculated again. Merges change the number of segments, but not of points,
+    // except for the one that is written again.
+    let done = points_done(&pair.replica);
+    assert!(done > 1);
     write_values(&pair.primary, "cpu", [(START + 6, 4.0)]);
     pair.send();
     pair.replica.set_following(false);
@@ -309,7 +318,17 @@ fn a_replica_knows_after_a_restart_and_goes_on_as_a_primary() {
     check_name(&pair.replica, "cpu:1m", MINUTE, "right after the switch");
     settle(&pair.setup, &pair.replica);
     check_name(&pair.replica, "cpu:1m", MINUTE, "after its own round");
-    assert!(places(&pair.replica)[0].0 >= done);
+    let now_done = points_done(&pair.replica);
+    assert!(now_done >= done - 1, "{now_done} of {done}");
+}
+
+/// Returns how many points the segments have that the first rollup is done with.
+fn points_done(engine: &Engine) -> u64 {
+    let files = engine.shared.lock_files();
+    let done = files.store.rollups()[0].done_segments;
+    let done = files.store.readable_before(done);
+    let segments = files.store.segments()[..done].iter();
+    segments.map(|segment| segment.points()).sum()
 }
 
 /// Opens a replica with a copy of the primary.
@@ -501,7 +520,9 @@ fn a_value_of_a_part_of_a_period_is_never_shown_on_a_replica() {
             write_values(&primary, "cpu", points);
             let after = replica.replication_position().unwrap();
             let changes = changes_after(&primary, after);
-            assert!(records(&changes).is_empty(), "{way}");
+            // A new primary says at once how far the rollup is, but not yet which points the values have.
+            let covers = |round: &FinishedRound| round.covered > 0;
+            assert!(!records(&changes).iter().any(covers), "{way}");
             replica.apply_changes(&changes).unwrap();
             roll(&replica);
             for (engine, name) in [(&primary, "primary"), (&replica, "replica")] {
@@ -550,14 +571,14 @@ fn a_replica_of_an_older_primary_removes_expired_points_as_before() {
     write_days(&primary, 0..2);
     send(&primary, &replica, None);
     setup.clock.advance(3 * DAY);
-    write_values(
-        &replica,
-        "now",
-        (0..4).map(|index| (START + 3 * DAY + index, 0.0)),
-    );
+    let new = (0..4).map(|index| (START + 3 * DAY + index, 0.0));
+    write_values(&replica, "now", new.clone());
+    // These haven't expired, although nothing waits for the rollup of either series.
+    write_values(&replica, "cpu", new);
     replica.note_primary_time(setup.clock.now().wall);
     settle(&setup, &replica);
     assert_eq!(count(&replica, r#"cpu{host="a"}"#), 0);
+    assert_eq!(count(&replica, "cpu"), 4);
     assert_eq!(replica.status().rollup_failure, None);
 }
 
@@ -594,71 +615,131 @@ fn a_replica_with_a_disk_that_is_almost_full_does_not_wait() {
     assert_eq!(count(&replica, "cpu"), 0);
 }
 
-/// Points can expire on a replica before anything says that the rollup is done with them. What is left of their period
-/// would give a wrong value, so the stored one counts, which its primary calculated from all of them. That stays so if
-/// the points are kept for longer from then on.
+/// Gives a replica what it lacks. Without records, it is as if the primary were older and wrote none: other changes take
+/// their places, so that the positions stay. Returns how many records there were.
+fn send_all(primary: &Engine, replica: &Engine, with_records: bool) -> usize {
+    let filler = WalFrame::record(&key("filler"), &Point::new(START, 0.0)).unwrap();
+    let mut changes = changes_after(primary, replica.replication_position().unwrap());
+    let mut found = 0;
+    for payload in &mut changes {
+        if !records(std::slice::from_ref(payload)).is_empty() {
+            found += 1;
+            if !with_records {
+                *payload = filler.payload().to_vec();
+            }
+        }
+    }
+    replica.apply_changes(&changes).unwrap();
+    found
+}
+
+/// Changes how much space the disk has, and waits until both have seen it.
+fn set_free(setup: &Setup, bytes: u64, engines: [&Engine; 2]) {
+    setup.disk.set_free(bytes);
+    for engine in engines {
+        wait_until("a look at the disk", || {
+            engine.shared.signals.request();
+            engine.status().disk.unwrap().free_bytes == bytes
+        });
+    }
+}
+
+/// Returns what [`expiring`] does, and the start of a minute with points of 1, 2, 4, 8, and 16. All but the last have
+/// expired and are gone from the replica, although no record said that the rollup has them. Its primary is older and
+/// writes none, or the disk of the replica is almost full.
+fn half_expired(is_older: bool) -> (Setup, Engine, Engine, (TempDir, TempDir), i64) {
+    let case = if is_older { "older" } else { "full" };
+    let (setup, primary, replica, directories) = expiring();
+    // Expires with the points of `cpu` that were written together with it. Those can be merged with others that stay, and
+    // such a segment is only written again soon if more of it goes than stays.
+    let write_with_more = |points: [(i64, f64); 4]| {
+        let cpu = points.map(|(time, value)| (key("cpu"), Point::new(time, value)));
+        let more = (0..300).map(|index| {
+            let value = f64::from(index).sin();
+            (
+                key("more"),
+                Point::new(points[0].0 + i64::from(index), value),
+            )
+        });
+        let batch: Vec<_> = cpu.into_iter().chain(more).collect();
+        primary.write_batch(batch).unwrap();
+    };
+    write_with_more([0, 1, 2, 3].map(|index| (START + index, 1.0)));
+    settle(&setup, &primary);
+    assert!(send_all(&primary, &replica, !is_older) > 0, "{case}");
+    settle(&setup, &replica);
+    assert_eq!(places(&replica)[0].1, !is_older, "{case}");
+
+    let minute = START + HOUR;
+    let halves = [
+        [(10, 1.0), (15, 2.0), (20, 4.0), (25, 8.0)],
+        [(50, 16.0), (51, 0.0), (52, 0.0), (53, 0.0)],
+    ];
+    for (index, half) in halves.into_iter().enumerate() {
+        let points = half.map(|(second, value)| (minute + second * 1000, value));
+        if index == 0 {
+            write_with_more(points);
+        } else {
+            write_values(&primary, "cpu", points);
+        }
+        // The values come, but not the record that says so.
+        send_all(&primary, &replica, false);
+        let_it_run(&replica);
+    }
+    settle(&setup, &primary);
+    assert!(send_all(&primary, &replica, false) > 0, "{case}");
+    assert_eq!(count(&replica, "cpu"), 12, "{case}");
+
+    // Written by the primary, or the replica would take its next change for one that it has.
+    let now = minute + 30_000 + DAY;
+    let points = (0..4).map(|index| (now - 3 + index, 0.0));
+    write_values(&primary, "now", points);
+    send_all(&primary, &replica, false);
+    if !is_older {
+        // Too little for writes, but a segment can still be written again to remove points from it.
+        set_free(&setup, 7_999, [&primary, &replica]);
+    }
+    setup.clock.advance(now - setup.clock.now().wall);
+    replica.note_primary_time(setup.clock.now().wall);
+    let started = Instant::now();
+    while count(&replica, "cpu") > 4 {
+        replica.shared.signals.request();
+        thread::sleep(Duration::from_millis(5));
+        let segments = replica.shared.read_memory().disk();
+        let segments: Vec<_> = segments
+            .iter()
+            .map(|segment| (segment.points(), segment.file_bytes()))
+            .collect();
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{case}: {segments:?} {:?}",
+            replica.status().disk
+        );
+    }
+    let_it_run(&replica);
+    assert_eq!(count(&replica, "cpu"), 4, "{case}: the last half is left");
+    let frozen = replica.rollups()[0].frozen;
+    assert!(
+        frozen.is_some_and(|frozen| frozen > minute),
+        "{case}: {frozen:?}, {minute}"
+    );
+    (setup, primary, replica, directories, minute)
+}
+
+/// What is left of a period whose points have expired in part would give a wrong value, so the stored one counts, which
+/// the primary calculated from all of them. That stays so if the points are kept for longer from then on.
 #[test]
 fn a_stored_value_counts_when_some_points_of_its_period_have_expired() {
-    for case in ["older primary", "disk almost full"] {
-        let (setup, primary, replica, _directories) = expiring();
-        let is_older = case == "older primary";
-        // An older primary writes no records. Other changes take their places, so that the positions stay.
-        let filler = WalFrame::record(&key("filler"), &Point::new(START, 0.0)).unwrap();
-        let send = |with_records: bool| {
-            let mut changes = changes_after(&primary, replica.replication_position().unwrap());
-            let mut found = 0;
-            for payload in &mut changes {
-                if !records(std::slice::from_ref(payload)).is_empty() {
-                    found += 1;
-                    if !with_records {
-                        *payload = filler.payload().to_vec();
-                    }
-                }
-            }
-            replica.apply_changes(&changes).unwrap();
-            found
-        };
-        write_values(&primary, "cpu", (0..4).map(|index| (START + index, 1.0)));
-        settle(&setup, &primary);
-        assert!(send(!is_older) > 0, "{case}");
-        settle(&setup, &replica);
-        assert_eq!(places(&replica)[0].1, !is_older, "{case}");
-
-        // Values that the replica gets without the record that says so.
-        let minute = START + HOUR;
-        let seconds = |seconds: i64| minute + seconds * 1000;
-        let points = [
-            (seconds(10), 1.0),
-            (seconds(20), 2.0),
-            (seconds(25), 4.0),
-            (seconds(50), 8.0),
-        ];
-        write_values(&primary, "cpu", points);
-        settle(&setup, &primary);
-        assert!(send(false) > 0, "{case}");
-        settle(&setup, &replica);
-        let sums = || aggregate(&replica, "cpu:1m", Function::Sum, MINUTE);
-        let all = [Point::new(START, 4.0), Point::new(minute, 15.0)];
-        let all = [format!("[] {:?}", &all[..])];
-        assert_eq!(sums(), all, "{case}");
-
-        // Now the points of the first half of this minute are older than a day.
-        let now = seconds(30) + DAY;
-        setup.clock.advance(now - setup.clock.now().wall);
-        write_values(&replica, "now", (0..4).map(|index| (now - 3 + index, 0.0)));
-        replica.note_primary_time(setup.clock.now().wall);
-        settle(&setup, &replica);
-        if !is_older {
-            assert_eq!(count(&replica, "cpu"), 4, "they wait for the record");
-            setup.disk.set_free(0);
-            settle(&setup, &replica);
-        }
-        assert_eq!(count(&replica, "cpu"), 1, "{case}: only the last is left");
+    for is_older in [true, false] {
+        let (setup, _primary, replica, _directories, minute) = half_expired(is_older);
+        let all = [Point::new(START, 4.0), Point::new(minute, 31.0)];
+        let all = [format!("{:?} {all:?}", key("cpu").labels)];
         let check = |when: &str| {
-            assert_eq!(sums(), all, "{case}, {when}");
+            let sums = aggregate(&replica, "cpu:1m", Function::Sum, MINUTE);
+            assert_eq!(sums, all, "older primary: {is_older}, {when}");
             let stored = replica.range(&key("cpu:1m:sum"), START, minute).unwrap();
             let stored: Vec<_> = stored.iter().map(|point| point.value).collect();
-            assert_eq!(stored, [4.0, 15.0], "{case}, {when}");
+            assert_eq!(stored, [4.0, 31.0], "older primary: {is_older}, {when}");
         };
         check("after they expired");
 
@@ -667,6 +748,36 @@ fn a_stored_value_counts_when_some_points_of_its_period_have_expired() {
         check("right after the limit became longer");
         settle(&setup, &replica);
         check("some time after the limit became longer");
+    }
+}
+
+/// A primary keeps whole periods, so it can calculate a value again after a deletion for which a replica lacks points. The
+/// replica stores nothing then, and says that it needs a copy, since what it has left would give a wrong value.
+#[test]
+fn a_deletion_in_a_period_whose_points_have_expired_on_a_replica_needs_a_copy() {
+    for is_older in [true, false] {
+        let (setup, primary, replica, _directories, minute) = half_expired(is_older);
+        set_free(&setup, 1 << 40, [&primary, &replica]);
+        primary
+            .delete_series(key("cpu"), minute + 45_000, minute + MINUTE - 1)
+            .unwrap();
+        let sums = |engine| aggregate(engine, "cpu:1m", Function::Sum, MINUTE);
+        let expected = |sum| {
+            let points = [Point::new(START, 4.0), Point::new(minute, sum)];
+            [format!("{:?} {points:?}", key("cpu").labels)]
+        };
+
+        let changes = changes_after(&primary, replica.replication_position().unwrap());
+        let error = replica.apply_changes(&changes).unwrap_err();
+        assert!(error.needs_copy(), "older: {is_older}, {error}");
+        assert!(replica.replication_position() < primary.replication_position());
+        assert_eq!(sums(&replica), expected(31.0), "older: {is_older}");
+
+        settle(&setup, &primary);
+        let directory = tempdir().unwrap();
+        let replica = join(&setup, &primary, directory.path());
+        assert_eq!(sums(&primary), expected(15.0), "older: {is_older}");
+        assert_eq!(sums(&replica), expected(15.0), "older: {is_older}");
     }
 }
 
@@ -956,4 +1067,241 @@ fn a_server_that_becomes_a_replica_never_writes_the_record_that_waited() {
     pair.primary.apply_changes(&changes).unwrap();
     let position = position + changes.len() as u64;
     assert_eq!(pair.primary.replication_position().unwrap(), position);
+}
+
+/// One of the two servers, the points that it has got, and until when points of each series can have expired there.
+struct Side {
+    engine: Option<Engine>,
+    directory: TempDir,
+    points: BTreeMap<(usize, i64), f64>,
+    floor: [i64; EXPIRING.len()],
+}
+
+impl Side {
+    fn engine(&self) -> &Engine {
+        self.engine.as_ref().unwrap()
+    }
+
+    /// Notes what has expired by now, with the limits that this server knows.
+    fn expire(&mut self, now: i64) {
+        self.engine().note_primary_time(now);
+        for (index, name) in EXPIRING.iter().enumerate() {
+            let cutoff = self.engine().shared.rules.get().of(&key(name)).cutoff(now);
+            self.floor[index] = self.floor[index].max(cutoff);
+        }
+    }
+
+    /// Checks that everything is there that has never expired.
+    fn check(&self, when: &str) -> Result<(), TestCaseError> {
+        for (index, name) in EXPIRING.iter().enumerate() {
+            let found = self.engine().range(&key(name), i64::MIN, i64::MAX).unwrap();
+            let found: HashMap<_, _> = found
+                .iter()
+                .map(|point| (point.timestamp, point.value))
+                .collect();
+            let kept = (index, self.floor[index])..=(index, i64::MAX);
+            for (&(_, at), value) in self.points.range(kept) {
+                prop_assert_eq!(
+                    found.get(&at),
+                    Some(value),
+                    "{} at {}, kept from {}, {}",
+                    name,
+                    at,
+                    self.floor[index],
+                    when
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Event {
+    /// Points of a series, by how many hours old they are.
+    Write(Vec<(usize, i64)>),
+    HoursPass(i64),
+    Limit(usize, &'static str),
+    NoLimit(usize),
+    /// Sets one of the rollups, or removes it if there is one.
+    Rollup(usize),
+    /// The replica gets everything, or everything but the records, as from an older primary.
+    Send(bool),
+    Settle(usize),
+    /// The disk is almost full for a while.
+    Shortage,
+    StartAgain(usize),
+    /// A new replica begins with a copy.
+    Copy,
+    /// The replica gets everything, and becomes the primary.
+    Switch,
+}
+
+const EXPIRING: [&str; 3] = ["cpu", r#"cpu{host="a"}"#, "mem"];
+const ROLLED_UP: [(&str, &str, i64); 3] = [
+    ("cpu", "cpu:1m", MINUTE),
+    ("cpu", "cpu:1h", HOUR),
+    ("mem", "mem:1m", MINUTE),
+];
+
+fn event() -> impl Strategy<Value = Event> {
+    let limits = select(vec!["6h", "1d", "2d", "forever"]);
+    prop_oneof![
+        6 => vec((0..EXPIRING.len(), 0..60_i64), 1..8).prop_map(Event::Write),
+        3 => (1..20_i64).prop_map(Event::HoursPass),
+        2 => (0..EXPIRING.len(), limits).prop_map(|(rule, limit)| Event::Limit(rule, limit)),
+        1 => (0..EXPIRING.len()).prop_map(Event::NoLimit),
+        1 => (0..ROLLED_UP.len()).prop_map(Event::Rollup),
+        4 => any::<bool>().prop_map(Event::Send),
+        4 => (0..2_usize).prop_map(Event::Settle),
+        1 => Just(Event::Shortage),
+        2 => (0..2_usize).prop_map(Event::StartAgain),
+        1 => Just(Event::Copy),
+        1 => Just(Event::Switch),
+    ]
+}
+
+/// Replaces the replica with one that begins with a copy.
+fn copy(setup: &Setup, sides: &mut [Side; 2]) {
+    // Their names have the time in seconds.
+    setup.clock.advance(1000);
+    let directory = tempdir().unwrap();
+    let engine = join(setup, sides[0].engine(), directory.path());
+    sides[1] = Side {
+        engine: Some(engine),
+        directory,
+        points: sides[0].points.clone(),
+        floor: sides[0].floor,
+    };
+}
+
+/// Gives the replica what it lacks, one change at a time, since each can move a limit.
+fn send_each(setup: &Setup, sides: &mut [Side; 2], with_records: bool) {
+    let now = setup.clock.now().wall;
+    let after = sides[1].engine().replication_position().unwrap();
+    if sides[0].engine().find_change(after).unwrap().is_none() {
+        // The primary has removed the logs with these changes, for example because its disk was full.
+        return copy(setup, sides);
+    }
+    let filler = WalFrame::record(&key("filler"), &Point::new(START, 0.0)).unwrap();
+    let [primary, replica] = sides;
+    for mut change in changes_after(primary.engine(), after) {
+        if !with_records && !records(std::slice::from_ref(&change)).is_empty() {
+            change = filler.payload().to_vec();
+        }
+        replica.engine().apply_changes(&[change]).unwrap();
+        replica.expire(now);
+    }
+    replica.points.clone_from(&primary.points);
+}
+
+proptest! {
+    // Few enough for a minute or two, unless it is a long run.
+    #![proptest_config(ProptestConfig::with_cases(if is_long() { 64 } else { 10 }))]
+
+    /// Whatever happens to a primary and its replica, whether a record says how far the rollups are or not, neither
+    /// removes a point that hasn't expired.
+    #[test]
+    fn no_point_goes_before_it_expires(
+        events in vec(event(), 5..25),
+        retention in select(vec!["1d", "forever"]),
+        rolled_up in 0..=ROLLED_UP.len(),
+    ) {
+        let setup = Setup { retention, ..Setup::default() };
+        let side = |is_replica: bool| {
+            let directory = tempdir().unwrap();
+            let engine = if is_replica {
+                setup.open_following(directory.path())
+            } else {
+                setup.open_replicated(directory.path())
+            };
+            Side {
+                engine: Some(engine),
+                directory,
+                points: BTreeMap::new(),
+                floor: [i64::MIN; EXPIRING.len()],
+            }
+        };
+        let mut sides = [side(false), side(true)];
+        for (source, _, width) in &ROLLED_UP[..rolled_up] {
+            sides[0].engine().set_rollup(rollup(source, *width)).unwrap();
+        }
+        let mut value = 0.0;
+        for (number, event) in events.into_iter().enumerate() {
+            let when = format!("event {number}: {event:?}");
+            let now = setup.clock.now().wall;
+            match event {
+                Event::Write(points) => {
+                    for (series, hours) in points {
+                        value += 1.0;
+                        let at = now - hours * HOUR;
+                        write_values(sides[0].engine(), EXPIRING[series], [(at, value)]);
+                        sides[0].points.insert((series, at), value);
+                    }
+                }
+                Event::HoursPass(hours) => setup.clock.advance(hours * HOUR),
+                Event::Limit(rule, limit) => sides[0]
+                    .engine()
+                    .set_retention(EXPIRING[rule].parse().unwrap(), limit.parse().unwrap())
+                    .unwrap(),
+                Event::NoLimit(rule) => {
+                    let selector = EXPIRING[rule].parse().unwrap();
+                    sides[0].engine().remove_retention(selector).unwrap();
+                }
+                Event::Rollup(number) => {
+                    let (source, name, width) = ROLLED_UP[number];
+                    // Values of an earlier one can be in the way of a new one, which is refused then.
+                    if sides[0].engine().remove_rollup(name).is_err() {
+                        let _ = sides[0].engine().set_rollup(rollup(source, width));
+                    }
+                }
+                Event::Send(with_records) => send_each(&setup, &mut sides, with_records),
+                Event::Settle(side) => settle(&setup, sides[side].engine()),
+                Event::Shortage => {
+                    let engines = [sides[0].engine(), sides[1].engine()];
+                    set_free(&setup, 7_999, engines);
+                    for engine in engines {
+                        settle(&setup, engine);
+                    }
+                    set_free(&setup, 1 << 40, engines);
+                }
+                Event::StartAgain(number) => {
+                    let side = &mut sides[number];
+                    side.engine = None;
+                    let path = side.directory.path();
+                    side.engine = Some(if number == 0 {
+                        setup.open_replicated(path)
+                    } else {
+                        setup.open_following(path)
+                    });
+                }
+                Event::Copy => copy(&setup, &mut sides),
+                Event::Switch => {
+                    // In the order of a handover, so that the old primary adds nothing that the new one lacks.
+                    sides[0].engine().set_following(true);
+                    let last = sides[0].engine().close_writes().unwrap();
+                    send_each(&setup, &mut sides, true);
+                    prop_assert_eq!(sides[1].engine().replication_position(), Some(last));
+                    sides[1].engine().set_following(false);
+                    sides[1].engine().open_writes();
+                    sides.swap(0, 1);
+                }
+            }
+            let now = setup.clock.now().wall;
+            for (side, role) in sides.iter_mut().zip(["primary", "replica"]) {
+                side.expire(now);
+                side.check(&format!("{role}, {when}"))?;
+            }
+        }
+        // Everything that can go is gone in the end.
+        setup.clock.advance(HOUR);
+        send_each(&setup, &mut sides, true);
+        for side in &mut sides {
+            settle(&setup, side.engine());
+        }
+        for side in &mut sides {
+            side.expire(setup.clock.now().wall);
+            side.check("in the end")?;
+        }
+    }
 }

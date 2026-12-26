@@ -233,10 +233,12 @@ A replica that becomes the primary goes on from there, and calculates only what 
 - **There is one for each round** that finished segments, about 50 bytes and the name. A primary that started again
   doesn't know where its earlier segments ended, so its first record comes with the next segment. The records of all
   rollups that finished together go into the log with one write.
-- **A rollup whose series get no points** gets one only when its complete time has moved on by an hour, or by a period
-  if that is longer, and never past the newest point of the database. Until then, nothing more can expire. This record
-  goes into the log with the next points that a client writes, so it needs no synchronization of its own, and a server
-  that gets no writes writes none. A command or a new log before that drops it, because it is about the time before.
+- **A rollup whose series get no points** gets one once its last period with points has ended, since a replica hides the
+  values of that period until then. After that, it gets one only when its complete time has moved on by an hour, or by a
+  period if that is longer, and never past the newest point of the database. Until then, nothing more can expire. These
+  records go into the log with the next points that a client writes, so they need no synchronization of their own, and a
+  server that gets no writes writes none. A command or a new log before that drops them, because they are about the time
+  before.
 - **Only servers with replication** write them, and note positions in `RULES`. If a rollup is older than that, neither
   the primary nor its replica knows its position, and the name is enough: a record always comes before a later change.
 - **Until the first record**, after a start, with a new copy, or when a primary has become a replica, a replica goes by
@@ -336,6 +338,11 @@ This is about `DELETE` (RFC 0013). Someone who deletes points expects that they 
 - **Periods that are partly in it and frozen:** this can't be corrected. The command is refused with
   `ROLLUP_FROZEN`, deletes nothing, and names a range that works: the next larger one that consists of whole
   periods of every rule concerned. If there is none, it names `ALL`. Redis refuses this too.
+
+A replica can lack points of such a period that its primary still has, because it removed them [earlier than its
+primary](#which-points-can-expire). It can't carry out the deletion of its primary then, and asks for [a new
+copy](0021-replication.md), which has it already. It could take the change and wait for the value of the primary. But if
+it became the primary before that came, it would calculate the value from what it has left, and nobody would notice.
 
 Deleting a whole series always works, and removes all of its values from rollups.
 

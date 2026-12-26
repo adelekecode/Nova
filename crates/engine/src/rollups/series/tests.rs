@@ -560,6 +560,8 @@ fn a_follower_gets_a_deletion_of_points_of_the_source() {
     let primary = setup.open_replicated(primary_directory.path());
     let replica = setup.open_following(replica_directory.path());
     with_deletable_values(&primary, &setup);
+    // What the primary says about the last period goes along with the next points.
+    write_values(&primary, "other", [(START + HOUR, 2.0)]);
     replica.apply_changes(&changes_after(&primary, 0)).unwrap();
     roll(&replica);
     assert_eq!(values(&replica, "cpu_min"), values(&primary, "cpu_min"));

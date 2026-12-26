@@ -104,7 +104,8 @@ impl Needs {
         let Some(number) = segment_number(segment) else {
             return i64::MIN;
         };
-        let mut first = i64::MAX;
+        // What hasn't expired stays in any case, also if nothing waits for any of the rollups.
+        let mut first = cutoff(i64::MAX);
         for rule in rollups {
             let is_ignored = |told: &HashSet<u64>| !told.contains(&rule.number);
             if self.told.as_ref().is_some_and(is_ignored) {
