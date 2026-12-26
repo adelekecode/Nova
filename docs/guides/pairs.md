@@ -171,6 +171,10 @@ $ nova-cli WRITE cpu 4000 4
 OK
 ```
 
+A new replica can take over only from about the lease plus 1 second after its first copy has ended, since it counts the
+lease from then. So a takeover that you try right after setting up a pair can take up to about 7 seconds with the
+default lease of 4 seconds.
+
 Start db-2 again. It finds out that db-1 took over, and follows it, which takes about 3 seconds:
 
 ```bash
