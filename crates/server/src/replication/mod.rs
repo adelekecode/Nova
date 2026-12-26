@@ -327,8 +327,8 @@ fn archive_options(
         // seem to reach back across that gap, so the stream ends here. The archived logs stay: a setting can be lost
         // by accident, and they carry the ID of their stream, so they are never taken for a later one. They go when
         // space runs short, or when a new archive reaches its limit.
-        if let Ok(bytes) = nova_engine::read_whole(&path, MAX_STATE_BYTES)
-            && ReplicationState::decode(&bytes).is_ok_and(|state| state.role == Role::Off)
+        if let Ok(Some(state)) = read_state(&path)
+            && state.role == Role::Off
         {
             fs::remove_file(&path)
                 .with_context(|| format!("failed to delete {}", path.display()))?;
@@ -1167,6 +1167,13 @@ impl Hub {
     /// Returns what a replica knows about its primary.
     pub fn following(&self) -> Following {
         self.lock_following().clone()
+    }
+
+    /// Returns the copies in a row that failed their check, and when this replica joins its primary for a new one, while
+    /// it waits for that.
+    pub fn bad_copies_waiting(&self) -> Option<(bad_copy::BadCopies, u64)> {
+        let next = self.bad_copies.next_try_ms(refused::now_ms())?;
+        Some((self.bad_copies.clone(), next))
     }
 
     /// Returns the address of the primary that this replica follows.

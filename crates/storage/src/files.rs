@@ -306,13 +306,13 @@ pub fn read_whole(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     read_whole_after(path, max_bytes, |_| ())
 }
 
-/// Like [`read_whole`], with `prepare` called first with the open file.
-fn read_whole_after(
-    path: &Path,
-    max_bytes: u64,
-    prepare: impl FnOnce(&File),
-) -> io::Result<Vec<u8>> {
-    let refused = |reason| io::Error::new(io::ErrorKind::InvalidData, NotReadWhole(reason));
+fn refused(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, NotReadWhole(reason))
+}
+
+/// Opens a file to read it, once it is known to be a regular file of at most `max_bytes`, and returns it with its
+/// length.
+fn open_regular(path: &Path, max_bytes: u64) -> io::Result<(File, u64)> {
     // Opening a pipe would wait for something to write to it.
     #[cfg(unix)]
     let file = {
@@ -329,8 +329,23 @@ fn read_whole_after(
     if metadata.len() > max_bytes {
         return Err(refused("file is too long"));
     }
+    Ok((file, metadata.len()))
+}
+
+/// Like [`open_regular`], but a file that can't be what it should is damaged.
+pub(crate) fn open_regular_or_damaged(path: &Path, max_bytes: u64) -> Result<(File, u64), StorageError> {
+    open_regular(path, max_bytes).map_err(|error| as_damage(path, error))
+}
+
+/// Like [`read_whole`], with `prepare` called first with the open file.
+fn read_whole_after(
+    path: &Path,
+    max_bytes: u64,
+    prepare: impl FnOnce(&File),
+) -> io::Result<Vec<u8>> {
+    let (file, len) = open_regular(path, max_bytes)?;
     prepare(&file);
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     io::Read::read_to_end(
         &mut io::Read::take(file, max_bytes.saturating_add(1)),
         &mut bytes,
@@ -348,15 +363,18 @@ pub(crate) fn read_whole_or_damaged(
     max_bytes: u64,
     prepare: impl FnOnce(&File),
 ) -> Result<Vec<u8>, StorageError> {
-    read_whole_after(path, max_bytes, prepare).map_err(|error| {
-        match error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<NotReadWhole>())
-        {
-            Some(NotReadWhole(reason)) => StorageError::damaged(path, reason),
-            None => StorageError::io(path, error),
-        }
-    })
+    read_whole_after(path, max_bytes, prepare).map_err(|error| as_damage(path, error))
+}
+
+/// Returns an error of opening or reading a file as damage if it says that the file can't be what it should.
+fn as_damage(path: &Path, error: io::Error) -> StorageError {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<NotReadWhole>())
+    {
+        Some(NotReadWhole(reason)) => StorageError::damaged(path, reason),
+        None => StorageError::io(path, error),
+    }
 }
 
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.

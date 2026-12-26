@@ -515,7 +515,8 @@ its clock is ahead of the primary's, behind if negative. `fits_primary=false` me
 primary's by more than a minute, or its default `retention` from the primary's; `/status` says which. A primary adds one
 `replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. A replica whose copy from the
 primary doesn't fit on its disk adds `copy_needs_bytes`, `copy_free_bytes` and `copy_next_try_ms`, a Unix time in
-milliseconds. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
+milliseconds. One that waits after copies that failed their check adds `copy_failed_checks`, how many in a row, and
+`copy_next_try_ms`, and says why in its failure. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
 `rejoin_next_try_ms` unless only a person can go on. `replaced_changes` and `replaced_restored` count the files in
 `replaced/`. With [automatic failover](#automatic-failover), names that start with `failover` show its mode, the term, and
 the primary that the voters chose, `voters_reachable` how many of them answer, and `lease_ms` how much longer the lease

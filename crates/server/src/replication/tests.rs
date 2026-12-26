@@ -1158,6 +1158,55 @@ async fn a_clock_that_was_ahead_holds_back_no_copy() {
     primary.stop().await;
 }
 
+/// A replica that waits after copies that failed their check says so, with how many, why, and when it joins again, and
+/// then follows its primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_waits_after_bad_copies_says_why_and_then_follows() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    replica.stop().await;
+    let wait_ms = 4000;
+    let bad = super::bad_copy::BadCopies {
+        copies: 2,
+        due_ms: super::refused::now_ms() + wait_ms,
+        wait_ms,
+        reason: "CORRUPT a segment doesn't match its checksum".to_owned(),
+    };
+    bad.write(replica_directory.path()).unwrap();
+
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    let shown = &ask(replica.address, &["REPLICA"]).await[0];
+    assert!(
+        shown.contains(" copy_failed_checks=2 ") && shown.contains(" copy_next_try_ms="),
+        "{shown}"
+    );
+    wait_until("the replica says why it waits", || {
+        hub.report().primary.is_some_and(|primary| {
+            primary
+                .failure
+                .is_some_and(|failure| failure.contains("failed its check") && failure.contains("checksum"))
+        })
+    })
+    .await;
+    let status = hub.report().describe();
+    assert!(
+        status
+            .iter()
+            .any(|(name, text)| name == "copy_failed_check" && text.contains("copy number 2")),
+        "{status:?}"
+    );
+    assert!(hub.report().is_failing());
+    wait_until("the replica follows again", || hub.following().connected).await;
+    let report = hub.report();
+    let primary_report = report.primary.as_ref().unwrap();
+    assert!(primary_report.bad_copies.is_none() && primary_report.failure.is_none());
+    drop((hub, report));
+    replica.stop().await;
+    primary.stop().await;
+}
+
 /// A refusal belongs to the primary that sent the change. Another one may not have it, so the replica joins that one at
 /// once, without a copy, and keeps the count. A server that is not a replica forgets the refusal, after a promotion as
 /// well as at a start.

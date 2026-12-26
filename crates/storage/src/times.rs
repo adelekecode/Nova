@@ -123,8 +123,8 @@ impl Times {
             next_number: reader.u64().ok()?,
             segments: BTreeMap::new(),
         };
-        // A number that no store gives is as wrong as a damaged file.
-        if times.next_number > crate::store::MAX_SEGMENT_NUMBER + 1 {
+        // A number that no store gets to is as wrong as a damaged file. It isn't used, and the file is written again.
+        if times.next_number > crate::store::MAX_START_NUMBER + 1 {
             return None;
         }
         while !reader.is_empty() {

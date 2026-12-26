@@ -486,11 +486,15 @@ Nova has not had a release yet.
 - **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
   until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
   deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies
-  keep failing. [How copies work](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
+  keep failing, and `REPLICA`, `/status` and a metric say how many failed, why, and when it asks again. A copy that
+  can't be checked only because the disk is full is asked for again once the disk has room for it and its check.
+  [How copies work](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
 - **Lengths and counts in files are checked before memory is taken for them.** A file is read whole only once it is
   known to be a regular file of a length that it can have, and a number that Nova never writes makes a file count as
   damaged, or as one that isn't Nova's, which is left alone. Temporary files take the place of whatever has their name,
-  and the time to look through a damaged file grows with its length.
+  and the time to look through a damaged file grows with its length. A file named like a segment far above the others
+  can no longer use up the numbers of new segments, and a new segment never takes the name of a file that is there. A
+  backup is read only from regular files in its list.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

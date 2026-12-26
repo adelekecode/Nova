@@ -90,6 +90,10 @@ fn backup() -> (TempDir, Backup) {
     let start = layout::blocks_range(&segment).start;
     segment[start + 3] ^= 1;
     write(BackupFile::Segment(1), &segment);
+    // A backup has one copy of each small file, as the writer leaves it.
+    for name in ["RULES.2", "DELETIONS.2", "DESCRIPTIONS.2"] {
+        fs::remove_file(path.join(name)).unwrap();
+    }
     let backup = list(path, &files());
     (directory, backup)
 }
@@ -174,6 +178,38 @@ fn every_change_to_a_file_is_found() {
 
     fs::remove_file(directory.join("BACKUP")).unwrap();
     assert_eq!(check_backup(directory).unwrap_err().code(), "NO_BACKUP");
+}
+
+/// Only the files in the list are read, and only if they are regular files: a pipe or a device can make reading wait
+/// or never end. A second copy of a small file isn't in the list, but would be read with it, so it is a fault.
+#[test]
+fn a_backup_is_read_only_from_regular_files_in_its_list() {
+    let (directory, _) = backup();
+    let directory = directory.path();
+    for name in ["segments/MANIFEST.2", "RULES.2", "DELETIONS.2"] {
+        fs::write(directory.join(name), b"another copy").unwrap();
+    }
+    let names: Vec<_> = faults(directory).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["RULES.2", "DELETIONS.2", "segments/MANIFEST.2"]);
+    for name in ["segments/MANIFEST.2", "RULES.2", "DELETIONS.2"] {
+        fs::remove_file(directory.join(name)).unwrap();
+    }
+    assert!(check_backup(directory).unwrap().is_intact());
+    #[cfg(unix)]
+    for file in [BackupFile::Rules, BackupFile::Segment(3)] {
+        let path = file.path(directory);
+        let intact = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let faults = faults(directory);
+        assert!(
+            matches!(&faults[..], [(name, FaultReason::Missing)] if *name == file.to_string()),
+            "{faults:?}"
+        );
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, intact).unwrap();
+    }
 }
 
 #[test]
@@ -412,6 +448,7 @@ fn large_files_are_read_to_the_end() {
     let directory = directory.path();
     let path = BackupFile::Deletions.path(directory);
     store_deletions(directory, &[deletion(&"cpu".repeat(1_000_000))]).unwrap();
+    fs::remove_file(directory.join("DELETIONS.2")).unwrap();
     let mut contents = fs::read(&path).unwrap();
     list(directory, &files());
     assert!(check_backup(directory).unwrap().is_intact());

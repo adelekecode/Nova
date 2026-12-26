@@ -1,7 +1,6 @@
 //! Writes the files of a database from a backup.
 
 use std::{
-    fs::File,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
@@ -137,7 +136,7 @@ impl RestoreWriter {
         }
         let from = entry.file.path(&self.backup);
         let on_error = |error| StorageError::io(&from, error);
-        let mut input = File::open(&from).map_err(on_error)?;
+        let mut input = crate::files::open_regular_or_damaged(&from, u64::MAX)?.0;
         let mut output = UnpublishedFile::create(entry.file.path(&self.directory))?;
         let mut hasher = crc32fast::Hasher::new();
         loop {

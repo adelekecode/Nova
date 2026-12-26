@@ -102,7 +102,7 @@ pub use segment::{
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{
-    ListedSegment, MAX_SEGMENT_NUMBER, SegmentStore, UnusableSegment, live_segment_numbers,
+    ListedSegment, MAX_SEGMENT_NUMBER, MAX_START_NUMBER, SegmentStore, UnusableSegment, live_segment_numbers,
     segment_number,
 };
 pub use times::{SegmentTimes, backup_times};

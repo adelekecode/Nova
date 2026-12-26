@@ -149,9 +149,13 @@ async fn follow_while_replica(
         retarget.mark_unchanged();
         // After a copy that failed its check, the next one waits.
         if let Some(wait) = hub.bad_copies.wait(refused::now_ms()) {
+            let failure = hub.bad_copies.describe(refused::now_ms());
+            hub.note_following(|following| following.failure = failure);
             if !pause_unless_stopped(hub, wait, None, promotions, retarget, shutdown).await {
                 return;
             }
+            // Joining says what goes on from here.
+            hub.note_following(|following| following.failure = None);
             continue;
         }
         // After a refusal that came back after a copy, the next copy waits, and so does joining, which would only bring

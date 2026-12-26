@@ -7,6 +7,8 @@ mod copies;
 mod deletions;
 mod descriptions;
 #[cfg(test)]
+mod bounded_reads_tests;
+#[cfg(test)]
 mod direct_tests;
 mod discovery;
 mod disk;
@@ -3308,7 +3310,8 @@ fn warn_of_foreign_files(store: &SegmentStore) {
     for path in store.foreign_files() {
         warn!(
             path = %path.display(),
-            "this file is named like a segment, but with a number that Nova never gives, so it is left as it is"
+            "this file is named like a segment, but with a number that Nova never gives, or far above the segments it \
+             gives now, so it is left as it is"
         );
     }
 }

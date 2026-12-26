@@ -559,7 +559,8 @@ replica has a write. It then:
   you do, once you have decided which to send again.
 - gets a **full copy** of the new primary's data, puts it in place, and starts again by itself.
 
-**The copy needs room for a second copy of the data**, beside the first, which goes only once the copy is in place.
+**The copy needs room for two more copies of the data**, beside the first, which goes only once the copy is in place:
+the copy, and the copy restored next to the data to check it.
 Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `copy_free_bytes`, `/status` shows
 `copy_waits_for_room`, and the server asks again after a minute, then after two, up to once an hour, or as soon as the
 disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
@@ -568,8 +569,12 @@ full can't follow by itself after such a takeover.
 **A copy is checked before it takes the place of the data**, at the start that puts it in place. One that fails the
 check, for example because the replica's disk damaged it after it arrived, is deleted, and the replica keeps its data
 and its place in the stream, answers reads, and gets a new copy from its primary. It waits a minute before it joins
-again, then two, up to an hour for each copy in a row that failed, and the log says why each one failed. A copy that is
-put in place ends the count.
+again, then two, up to an hour for each copy in a row that failed. Meanwhile `REPLICA` shows `copy_failed_checks` and
+`copy_next_try_ms`, `/status` shows `copy_failed_check` with the reason and the time of the next try, the metric
+`nova_replication_failed_copies` counts them, and after a minute the replica's problem says that it doesn't follow and
+why. Its lag isn't known while it doesn't hear from its primary, and its votes go by the age of its data, as for any
+replica that doesn't follow. A copy that is put in place ends the count. A copy that can't be checked only because the
+disk is full isn't counted: the replica asks for the next one as soon as the disk has room for it.
 
 If its logs no longer have all of its own writes, it can't keep them, and it stays replaced: `REPLICA` shows
 `rejoin_failing=CHANGES_LOST`, and `/status` says why. Keep its data directory if the writes matter, and start a

@@ -54,7 +54,7 @@ pub enum Noted {
 /// Returns an error if it can't be written.
 pub fn write(directory: &Path, start: &LogStart) -> io::Result<()> {
     let new = directory.join(format!("{FILE_NAME}.new"));
-    let mut file = fs::File::create(&new)?;
+    let mut file = sync::create_replacing(&new)?;
     file.write_all(&encode(start))?;
     sync::file(&file)?;
     drop(file);
@@ -69,9 +69,12 @@ pub fn write(directory: &Path, start: &LogStart) -> io::Result<()> {
 /// Returns an error only if the file is there but can't be read for another reason than damage.
 pub fn read(directory: &Path) -> io::Result<Noted> {
     let path = directory.join(FILE_NAME);
-    let bytes = match fs::read(&path) {
+    let bytes = match crate::files::read_whole(&path, FILE_BYTES as u64) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Noted::Missing),
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            return Ok(Noted::Damaged("it isn't a regular file of the right length"));
+        }
         Err(error) => return Err(error),
     };
     Ok(match decode(&path, &bytes) {

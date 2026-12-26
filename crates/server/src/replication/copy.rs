@@ -161,7 +161,18 @@ pub fn install(
     // was damaged after it arrived, or because this server can't take it: either way, a new copy is the way on.
     if let Err(error) = nova_engine::check_copy(directory, &incoming.join(FILES_NAME)) {
         remove_all(&incoming)?;
-        let wait_s = match super::bad_copy::BadCopies::count_another(directory) {
+        if error.code() == "DISK_FULL" {
+            // Nothing is wrong with the copy. The next one waits until the disk has room for it and its check, and comes
+            // as soon as it has.
+            warn!(
+                error = %error,
+                "the disk is too full to check the copy from the primary, so it is deleted. This replica keeps its data, \
+                 and joins the primary for a new copy once the disk has room for it"
+            );
+            return Ok(None);
+        }
+        let reason = format!("{} {error}", error.code());
+        let wait_s = match super::bad_copy::BadCopies::count_another(directory, &reason) {
             Ok(bad) => bad.wait_ms / 1000,
             Err(error) => {
                 warn!(
@@ -475,7 +486,7 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
         hub.asks_for_lost() && !hub.wants_copy.load(std::sync::atomic::Ordering::Relaxed);
     let bytes = total_bytes(&files)?;
     hub.note_copy(&about);
-    let _coming = Coming::new(&hub.copy_progress, files.iter().map(|file| file.len).sum());
+    let _coming = Coming::new(&hub.copy_progress, bytes);
     info!(
         position = %about.position,
         files = files.len(),
@@ -576,7 +587,8 @@ impl std::fmt::Display for NoRoom {
         write!(
             formatter,
             "DISK_FULL the copy from the primary needs {} bytes with what min_free_disk_bytes keeps free, and the disk \
-             has {} bytes free. The data and the copy are on the disk at once until the copy is in place",
+             has {} bytes free. The data, the copy, and the copy restored to check it are on the disk at once until it is in \
+             place",
             self.needed, self.free
         )
     }
@@ -607,9 +619,12 @@ impl Hub {
             .map_or(0, |disk| disk.minimum.bytes)
     }
 
-    /// Fails with [`NoRoom`] unless the disk has room for a copy of `bytes`.
+    /// Fails with [`NoRoom`] unless the disk has room for a copy of `bytes`. The copy is checked by restoring it next to
+    /// the data before it takes the data's place, so it takes that room twice.
     fn check_room(&self, bytes: u64) -> anyhow::Result<()> {
-        let needed = bytes.saturating_add(self.min_free_bytes());
+        let needed = bytes
+            .saturating_mul(2)
+            .saturating_add(self.min_free_bytes());
         let free = self
             .free_bytes()
             .context("failed to find out how much room the disk has")?;

@@ -480,6 +480,7 @@ the clock of the primary is compared with itself, so a wrong clock on the replic
 | `nova_replication_log_bytes` | Both | Logs that are only kept for replicas |
 | `nova_replication_log_limit_bytes` | Both | How much of them is kept at most, also if Nova chose it. A replica that needs older ones gets a full copy |
 | `nova_replication_copies_total` | Replica | Full copies. If it rises often, `replication_log_bytes` is too small |
+| `nova_replication_failed_copies` | Replica | Copies in a row that failed their check, while the replica waits to ask for the next. 0 otherwise |
 | `nova_failing{task="replication"}` | Replica | Not connected, or can't go on. `/status` says why |
 
 `/ready` is 503 until the first copy is complete. With the setting `max_replica_lag_ms`, it is also 503 while the

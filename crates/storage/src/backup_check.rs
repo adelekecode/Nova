@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     fmt,
-    fs::{self, File},
+    fs,
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
 };
@@ -156,8 +156,16 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
             }
             Ok(())
         });
+        // A backup has one copy of each small file. Reading it would take a second copy that is newer, so one that is
+        // there can't be from Nova, and the backup isn't used as long as it is.
+        let second = crate::copies::second(&path);
         if let Err(reason) = found {
             checked.faults.push(BackupFault { path, reason });
+        }
+        if !matches!(entry.file, BackupFile::Segment(_)) && fs::symlink_metadata(&second).is_ok() {
+            let problem = "a backup has one copy of each file, and this one isn't in its list";
+            let reason = FaultReason::Unusable(StorageError::damaged(&second, problem));
+            checked.faults.push(BackupFault { path: second, reason });
         }
     }
     checked.rollups = rollups.iter().filter(|rollup| !rollup.is_removed).count();
@@ -188,19 +196,22 @@ fn difference(backup: &Backup, manifest: Manifest) -> Option<&'static str> {
     (!has_same).then_some("it lists other segments than the manifest")
 }
 
-/// Returns an error unless a file has the length and the contents from the list.
+/// Returns an error unless a file has the length and the contents from the list. Only a regular file is read, since
+/// anything else, such as a pipe or a device, can make reading wait or never end.
 fn compare(path: &Path, entry: &BackupEntry, buffer: &mut [u8]) -> Result<(), FaultReason> {
-    let found = match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata.len(),
-        Ok(_) => return Err(FaultReason::Missing),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Err(FaultReason::Missing),
-        Err(error) => return Err(FaultReason::Unreadable(error)),
+    let (mut file, found) = match crate::files::open_regular_or_damaged(path, u64::MAX) {
+        Ok(opened) => opened,
+        Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Err(FaultReason::Missing);
+        }
+        Err(StorageError::Io { source, .. }) => return Err(FaultReason::Unreadable(source)),
+        // Not a regular file: there is none with this name.
+        Err(_) => return Err(FaultReason::Missing),
     };
     let expected = entry.bytes;
     if found != expected {
         return Err(FaultReason::Length { found, expected });
     }
-    let mut file = File::open(path).map_err(FaultReason::Unreadable)?;
     let mut hasher = crc32fast::Hasher::new();
     loop {
         match file.read(buffer) {
