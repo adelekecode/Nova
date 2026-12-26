@@ -382,7 +382,10 @@ impl Roller {
             let rules = shared.rules.get();
             let mut rollups = rules.rollups().active();
             // If it was removed, its values are ordinary series, and stay as they are.
-            if let Some(rule) = rollups.find(|rule| rule.rollup.name == values.name) {
+            let rule = rollups.find(|rule| rule.rollup.name == values.name);
+            if let Some(rule) = rule {
+                #[cfg(test)]
+                shared.reach(Stage::RollupRecalculation)?;
                 let mut periods = Vec::new();
                 if values.recalculate_first {
                     periods.push((values.start, values.start));
@@ -402,7 +405,8 @@ impl Roller {
             if files.notes.is_backup_starting {
                 return Ok(());
             }
-            shared.finish_recalculation(&mut files, deletion.id(), &values.name)?;
+            let number = rule.map(|rule| rule.number);
+            shared.finish_recalculation(&mut files, deletion.id(), (&values.name, number))?;
             drop(files);
             // Points may have waited for this before they can expire.
             shared.signals.request();

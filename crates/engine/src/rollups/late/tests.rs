@@ -928,6 +928,86 @@ fn a_read_starts_again_if_a_round_records_new_values_meanwhile() {
     assert_eq!(sums(&engine), expected, "after the round");
 }
 
+/// A deletion that cuts a period removes its values, and the series with them if there are no others. The rollup
+/// calculates them again afterwards, as a round would. A read that finds the series with values before that, and looks
+/// at what waits for the rollup only afterwards, has to start again.
+#[test]
+fn a_read_starts_again_if_values_are_calculated_again_meanwhile() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let is_held = Arc::new(AtomicBool::new(false));
+    let is_recalculation_held = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let hold = {
+        let (is_held, attempts) = (Arc::clone(&is_held), Arc::clone(&attempts));
+        let is_recalculation_held = Arc::clone(&is_recalculation_held);
+        move |stage| {
+            let held = match stage {
+                Stage::RollupRead => {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    &is_held
+                }
+                Stage::RollupRecalculation => &is_recalculation_held,
+                _ => return Ok(()),
+            };
+            while held.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), hold);
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    let series = |n: &str| format!(r#"cpu{{n="{n}"}}"#);
+    let sum = |n: &str, value: f64| {
+        let labels = key(&series(n)).labels;
+        format!("{labels:?} {:?}", [Point::new(START, value)])
+    };
+    write_values(&engine, &series("0"), [(START, 1.0)]);
+    write_values(
+        &engine,
+        &series("1"),
+        [(START, 2.0), (START + 30 * MINUTE, 3.0)],
+    );
+    // The period ends with the first point after it.
+    write(&engine, "other", [START + HOUR]);
+    setup.clock.advance(2 * HOUR);
+    settle(&setup, &engine);
+    let sums = |engine: &Engine| aggregate(engine, "cpu:1h", Function::Sum, HOUR);
+    assert_eq!(sums(&engine), [sum("0", 1.0), sum("1", 5.0)]);
+
+    let _recalculation_held = Held(Arc::clone(&is_recalculation_held));
+    is_recalculation_held.store(true, Ordering::SeqCst);
+    engine
+        .delete_series(key(&series("1")), START, START + MINUTE)
+        .unwrap();
+    let values = key(r#"cpu:1h:sum{n="1"}"#);
+    let has_values = |engine: &Engine| engine.shared.read_memory().index.id(&values).is_some();
+    wait_until("the values to go", || {
+        setup.clock.advance(10 * MINUTE);
+        let_it_run(&engine);
+        !has_values(&engine)
+    });
+    let expected = vec![sum("0", 1.0), sum("1", 3.0)];
+
+    attempts.store(0, Ordering::SeqCst);
+    is_held.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let _held = Held(Arc::clone(&is_held));
+        let reader = scope.spawn(|| sums(&engine));
+        wait_until("the read", || attempts.load(Ordering::SeqCst) == 1);
+        is_recalculation_held.store(false, Ordering::SeqCst);
+        wait_until("the values again", || {
+            let deletions = engine.shared.deletions();
+            has_values(&engine) && deletions.waiting().next().is_none()
+        });
+        is_held.store(false, Ordering::SeqCst);
+        assert_eq!(reader.join().unwrap(), expected, "during the recalculation");
+    });
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(sums(&engine), expected, "afterwards");
+}
+
 /// A replica removes points by itself, so it has to show their values by itself too.
 #[test]
 fn the_last_period_stays_on_a_replica_whose_points_expire() {

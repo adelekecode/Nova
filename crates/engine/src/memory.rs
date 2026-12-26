@@ -527,16 +527,20 @@ impl Memory {
             .filter(|place| RollupPlace::find(&self.rollups, place.number) != **place)
             .map(|place| place.number);
         let changed: BTreeSet<_> = changed.chain(rollup).collect();
-        if !changed.is_empty() {
-            let rounds = Arc::make_mut(&mut self.recorded_rounds);
-            for number in changed {
-                *rounds.entry(number).or_default() += 1;
-            }
+        for number in changed {
+            self.count_round(number);
         }
         self.set_rollups(places);
     }
 
-    /// Returns how many rounds of each rollup recorded how far it is.
+    /// Counts a round of a rollup that may have written the first values of some series, see [`Self::recorded_rounds`].
+    pub fn count_round(&mut self, rollup: u64) {
+        *Arc::make_mut(&mut self.recorded_rounds)
+            .entry(rollup)
+            .or_default() += 1;
+    }
+
+    /// Returns how many rounds of each rollup recorded how far it is, or calculated again periods that a deletion cut.
     pub const fn recorded_rounds(&self) -> &Arc<BTreeMap<u64, u64>> {
         &self.recorded_rounds
     }
