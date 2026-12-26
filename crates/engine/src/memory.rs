@@ -2,7 +2,7 @@
 //! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, btree_map},
     fmt,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
@@ -518,13 +518,22 @@ impl Memory {
         self.rollups = Arc::new(places);
     }
 
-    /// Records how far the rollups are after a round of one of them, which may have written the first values of some
-    /// series.
-    pub fn note_recorded_round(&mut self, rollup: u64, places: Vec<RollupPlace>) {
+    /// Records how far the rollups are after a round of `rollup`, or after the store learnt of rounds, such as those of
+    /// a primary. These may have written the first values of some series, so it counts a round for every rollup whose
+    /// place changed, and for `rollup`.
+    pub fn note_recorded_rounds(&mut self, rollup: Option<u64>, places: Vec<RollupPlace>) {
+        let changed = places
+            .iter()
+            .filter(|place| RollupPlace::find(&self.rollups, place.number) != **place)
+            .map(|place| place.number);
+        let changed: BTreeSet<_> = changed.chain(rollup).collect();
+        if !changed.is_empty() {
+            let rounds = Arc::make_mut(&mut self.recorded_rounds);
+            for number in changed {
+                *rounds.entry(number).or_default() += 1;
+            }
+        }
         self.set_rollups(places);
-        *Arc::make_mut(&mut self.recorded_rounds)
-            .entry(rollup)
-            .or_default() += 1;
     }
 
     /// Returns how many rounds of each rollup recorded how far it is.

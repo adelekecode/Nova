@@ -191,8 +191,9 @@ struct Shared {
     directory: PathBuf,
     signals: Arc<Signals>,
     rollup_signals: RollupSignals,
-    /// Held to note in memory how far a rollup is after a round. A read by the name of a rollup that had to start again a
-    /// few times because of that holds it to find its series and take its view, so that no round is noted in between.
+    /// Held to note in memory how far a rollup is after a round, its own or one that the store learnt of. A read by the
+    /// name of a rollup that had to start again a few times because of that holds it to find its series and take its
+    /// view, so that no round is noted in between.
     /// Locked after the files and before the memory.
     round_records: RwLock<()>,
     /// Missing on systems that don't tell how much space is left.

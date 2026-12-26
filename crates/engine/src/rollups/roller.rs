@@ -606,7 +606,8 @@ impl Shared {
                 .round_records
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.write_memory().note_recorded_round(number, places);
+            self.write_memory()
+                .note_recorded_rounds(Some(number), places);
             drop(recording);
             self.reach(Stage::RollupRecorded)?;
         }
