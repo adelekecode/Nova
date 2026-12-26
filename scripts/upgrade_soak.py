@@ -23,7 +23,8 @@ After a few seconds, the pair is upgraded once, without pausing the writer:
 With `--kill-chance`, a round ends one server with SIGKILL at one of these moments: while the upgraded server catches
 up, during `REPLICA PROMOTE` (the old primary, which may make the promotion fail, so that `REPLICA PROMOTE FORCE`
 follows once it is off), right after a promotion (the new primary), or while the old primary begins to follow. Each
-killed server starts again with the same build.
+killed server starts again with the same build. An old primary that ended during the promotion has to refuse writes by
+itself within seconds of its start, if both servers speak version 2 of replication, since the new primary calls it.
 
 Then the round is checked in full, and deleted if everything was right. A failed round keeps its directories and logs.
 The last `--long-share` of the time goes to one pair that stays on today's build, with switches, restarts and kills,
@@ -93,6 +94,9 @@ KILLS = ["catching up", "promoting", "promoted", "following"]
 # A pair is dropped if the wall clock went this much further than the steady clock: the machine slept, or the wall
 # clock was set.
 SLEEP_SECONDS = 2.0
+# How long an old primary that stopped during a promotion may take to step aside by itself, once it runs again. The new
+# primary calls it every second.
+STEP_ASIDE_SECONDS = 10
 BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal"]
 
 
@@ -165,6 +169,14 @@ def parse_report(answer):
         name, _, value = word.partition("=")
         facts[name] = value
     return facts
+
+
+def tells_successors(server):
+    """Whether a server speaks version 2 of replication, in which a new primary tells the old one with SUCCESSOR."""
+    connection = Connection(server.address)
+    answer = connection.ask("REPLICATE 2 2", timeout=5.0)
+    connection.close()
+    return bool(answer) and "REPLICATION_VERSION" not in answer
 
 
 def host_port(address):
@@ -542,6 +554,8 @@ class Pair:
         if old.program != program or not old.running():
             old.stop()
             old.start(program, new)
+        if kill == "promoting" and tells_successors(old) and tells_successors(new):
+            self.steps_aside(old)
         # Until its handover has ended, the old primary refuses REPLICA OF, as Redis refuses REPLICAOF during a FAILOVER.
         deadline = time.monotonic() + CATCH_UP_SECONDS
         while True:
@@ -556,6 +570,19 @@ class Pair:
             old.stop(kill=True)
             old.start(program, new)
         self.catch_up(old, new)
+
+    def steps_aside(self, old):
+        """Waits until the old primary, which stopped during the promotion, refuses writes by itself, as it must once
+        the new primary called it: whatever moment the kill hit, the replica took over in the end."""
+        deadline = time.monotonic() + STEP_ASIDE_SECONDS
+        while True:
+            facts = old.report()
+            if facts.get("role") in ("replaced", "replica"):
+                self.kills["stepped aside by itself"] += 1
+                return
+            if time.monotonic() > deadline:
+                raise Failure(f"{old.name} didn't step aside by itself after the promotion: {facts}")
+            time.sleep(0.2)
 
     def upgrade_primary_first(self, program, kill):
         """The primary starts with the new build first. Its replica of the earlier build is either refused with

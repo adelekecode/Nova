@@ -191,8 +191,9 @@ and keeps those that were confirmed. Every round begins with a fresh pair of the
 replica first, as the [guide](../docs/guides/upgrades.md) says, then promote it and upgrade the old primary. Even rounds
 upgrade the primary first, and expect its replica of the earlier build either to be refused with `REPLICA_TOO_OLD`
 until it is upgraded too, or to follow correctly. Some rounds end a server with SIGKILL as it catches up, during or
-right after a promotion, or as it begins to follow. The last part of the time goes to one pair of today's build, with
-switches, restarts and kills.
+right after a promotion, or as it begins to follow. An old primary that ended during the promotion has to refuse
+writes by itself within seconds of its start, where both builds speak version 2 of replication, in which the new
+primary calls it. The last part of the time goes to one pair of today's build, with switches, restarts and kills.
 
 Each pair is checked in full, and deleted if everything was right: every confirmed point is on the primary, and only
 after a kill during `REPLICA PROMOTE` may one be named in `replaced/` instead; both servers hold the same points and
