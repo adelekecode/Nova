@@ -506,6 +506,10 @@ Nova has not had a release yet.
   happen while the rollup calculated a period again after a deletion that cut it. The query now starts again in these
   cases. After a few attempts it keeps the rollup from noting such values until it has found its
   series, so a busy rollup can't keep it trying.
+- **A server no longer uses a whole core while its disk is too full for writes.** The background thread looked for old
+  copies of damaged logs that it could delete, and if there were none or deleting them failed, it looked again at once.
+  The same happened when neither merging segments nor moving points from memory to disk worked. Now it waits between
+  attempts.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
