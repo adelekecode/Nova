@@ -9,6 +9,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    env,
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Seek as _, Write as _},
     mem,
@@ -159,6 +160,7 @@ impl State {
         } else {
             self.fates()
         };
+        let ending = self.logs_that_only_end();
         let combinations = kept
             .iter()
             .flat_map(|kept| fates.iter().map(move |fates| (kept, fates)));
@@ -174,9 +176,62 @@ impl State {
                     let fate = Unsynced::ALL[turn % Unsynced::ALL.len()];
                     fates.entry(file).or_insert(fate);
                 }
+                for &file in &ending {
+                    fates.insert(file, Unsynced::Lost);
+                }
                 self.tree(&kept, &fates)
             })
             .collect()
+    }
+
+    /// Returns the logs that lack only the mark that ends them while no newer log has a write, which can have one fate
+    /// for all.
+    ///
+    /// A switch ends a log with a mark before the next one begins, and the log before is synchronized after that. If
+    /// power is lost before, the mark can be there, torn or gone. Whole, the log is complete and the newer one is kept.
+    /// Torn or gone, the log is shorter than the newer one says, so a start cuts it where the mark began and removes
+    /// the newer one. That one holds only marks, so nothing is lost either way, and the points are the same: the mark
+    /// is no write. This keeps the images of a switch from multiplying with every step of the checkpoint while the
+    /// mark waits for the sync. Once the newer log has a write, the fates differ, since a start removes it after a torn
+    /// end, and each of them is tested.
+    ///
+    /// With `NOVA_TEST_EVERY_END_MARK_FATE` set, there are none, so that runs with and without it count the images
+    /// that this saves.
+    fn logs_that_only_end(&self) -> BTreeSet<usize> {
+        if env::var_os("NOVA_TEST_EVERY_END_MARK_FATE").is_some() {
+            return BTreeSet::new();
+        }
+        let mut logs: Vec<_> = self
+            .now
+            .iter()
+            .filter_map(|(path, node)| {
+                let Node::File(file) = *node else { return None };
+                let name = path.file_name()?.to_str()?;
+                let is_log = (name == FIRST_LOG || name.starts_with("nova-"))
+                    && path.extension().is_some_and(|extension| extension == "wal");
+                is_log.then_some((path, file))
+            })
+            .collect();
+        // Names sort by age, but for that of the first log, which has no number.
+        logs.sort_by_key(|(path, _)| !path.ends_with(FIRST_LOG));
+        let mut ending = BTreeSet::new();
+        for (index, &(_, file)) in logs.iter().enumerate() {
+            let contents = &self.files[file];
+            let added = contents.now.strip_prefix(&contents.durable[..]);
+            if !added.is_some_and(is_lone_end_mark) {
+                continue;
+            }
+            let copies = tempdir().unwrap();
+            let has_writes = |&(_, file): &(&PathBuf, usize)| {
+                let path = copies.path().join(format!("{file}.wal"));
+                fs::write(&path, &self.files[file].now).unwrap();
+                nova_storage::Wal::has_frames_besides_marks(&path).unwrap()
+            };
+            if !logs[index + 1..].iter().any(has_writes) {
+                ending.insert(file);
+            }
+        }
+        ending
     }
 
     /// Returns the files whose contents aren't all durable: either those that matter or those that don't, see
@@ -506,6 +561,64 @@ fn the_writes_of_a_log_end_before_the_marks_that_end_it() {
     assert_eq!(writes_end(&path, &ended), written.len());
 }
 
+/// A log that lacks only the mark that ends it has one fate while the next one holds only marks, and all of them once
+/// that one has a write.
+#[test]
+fn a_log_that_lacks_only_its_end_has_one_fate_until_the_next_has_writes() {
+    let directory = tempdir().unwrap();
+    let paths = [
+        "nova-00000000000000000001.wal",
+        "nova-00000000000000000002.wal",
+    ]
+    .map(PathBuf::from);
+    let series: SeriesKey = "cpu".parse().unwrap();
+    let mut wal = nova_storage::Wal::create(directory.path().join(&paths[0])).unwrap();
+    wal.append(&series, &Point::new(1, 1.0)).unwrap();
+    wal.syncer().sync().unwrap();
+    let durable = fs::read(directory.path().join(&paths[0])).unwrap();
+    wal.end().unwrap();
+    let ended = fs::read(directory.path().join(&paths[0])).unwrap();
+    assert!(is_lone_end_mark(&ended[durable.len()..]));
+    assert!(!is_lone_previous_mark(&ended[durable.len()..]));
+    let follows = nova_storage::Previous {
+        number: 1,
+        salt: wal.salt().unwrap(),
+        len: ended.len() as u64,
+    };
+    let next_path = directory.path().join(&paths[1]);
+    let mut next = nova_storage::Wal::create_at(&next_path, None, Some(follows)).unwrap();
+    let marks = fs::read(&next_path).unwrap();
+    next.append(&series, &Point::new(2, 1.0)).unwrap();
+    let written = fs::read(&next_path).unwrap();
+    let nodes: BTreeMap<_, _> = paths
+        .iter()
+        .cloned()
+        .zip([Node::File(0), Node::File(1)])
+        .collect();
+    let state = |next: &[u8]| State {
+        files: vec![
+            Contents {
+                now: ended.clone(),
+                durable: durable.clone(),
+                dropped: None,
+            },
+            Contents {
+                now: next.to_vec(),
+                durable: next.to_vec(),
+                dropped: None,
+            },
+        ],
+        now: nodes.clone(),
+        durable: nodes.clone(),
+        mixes: 0,
+    };
+    assert_eq!(state(&marks).logs_that_only_end(), BTreeSet::from([0]));
+    assert_eq!(state(&written).logs_that_only_end(), BTreeSet::new());
+    // The first one has a single image then, and otherwise one for each fate of its end.
+    assert_eq!(state(&marks).after_losing_power().len(), 1);
+    assert!(state(&written).after_losing_power().len() > 1);
+}
+
 /// A write in a new log is durable only once that log and the one before it are, in whichever order they are
 /// synchronized: a start removes the new log if the end of the one before is torn, and a synchronization of the log
 /// before doesn't cover the newer one.
@@ -610,6 +723,12 @@ fn writes_end(path: &Path, bytes: &[u8]) -> usize {
 /// bytes, then the mark of 39 bytes, which begins with its marker and kind 3. See `nova_wal::Mark`.
 fn is_lone_previous_mark(bytes: &[u8]) -> bool {
     bytes.len() == 12 + 39 && bytes[12..15] == [0xFA, 0xFF, 3]
+}
+
+/// Returns whether bytes are one mark that ends a log, and nothing else: a frame header of 12 bytes, then the mark of 19
+/// bytes, which begins with its marker and kind 2. See `nova_wal::Mark`.
+fn is_lone_end_mark(bytes: &[u8]) -> bool {
+    bytes.len() == 12 + 19 && bytes[12..15] == [0xFA, 0xFF, 2]
 }
 
 /// The `SplitMix64` generator, so that each mix is the same every time.
