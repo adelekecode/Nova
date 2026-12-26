@@ -1946,7 +1946,6 @@ async fn try_write(address: SocketAddr, series: &str, timestamp: i64) -> String 
     ask(address, &[&request]).await.remove(0)
 }
 
-/// Waits until a write to `address` is confirmed, and returns how long that took.
 /// What the replica and the witness say about failover from a moment on, each change with the time since then, so that
 /// a takeover that is late says where the time went.
 struct Timeline {
@@ -2039,6 +2038,7 @@ async fn a_voter_starts_as_soon_as_the_replica_knows_its_stream() {
     );
 }
 
+/// Waits until a write to `address` is confirmed, and returns how long that took.
 async fn wait_for_write(address: SocketAddr, series: &str, timestamp: i64) -> Duration {
     let started = Instant::now();
     loop {
