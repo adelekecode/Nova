@@ -35,8 +35,8 @@ The checks, for each pair:
   point be missing there instead, if a file in `replaced/` names it with its number, as `nova-server changes` prints it.
   The table counts these.
 - Both servers hold the same points, and the primary none that wasn't sent.
-- A rollup of the numbered points has the sum and the count of each period, on both servers, as the points give them.
-  In a pair that ran the earlier build, it may take up to 30 seconds to agree, and the run prints how long it took.
+- A query of the rollup by its name has the sum and the count of each period, on both servers, as the points give
+  them.
   Before half of the checks, the replica starts again.
 - A second metric has a retention of `--retention`, and the first none, so that a missing point and an expired one
   don't look the same: points of the second that are older than the retention by a margin are gone on both, and its
@@ -93,7 +93,6 @@ KILLS = ["catching up", "promoting", "promoted", "following"]
 # A pair is dropped if the wall clock went this much further than the steady clock: the machine slept, or the wall
 # clock was set.
 SLEEP_SECONDS = 2.0
-ROLLUP_SECONDS = 30
 BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal"]
 
 
@@ -451,9 +450,6 @@ class Pair:
         self.promote_killed = False
         self.old_replica = "-"
         self.excused = 0
-        self.rollup_waits = []
-        # Whether a server of the pair ran the earlier build.
-        self.ran_earlier = False
         self.started = time.monotonic()
         self.gap = clock_gap()
 
@@ -546,7 +542,14 @@ class Pair:
         if old.program != program or not old.running():
             old.stop()
             old.start(program, new)
-        ok(old.ask(f"REPLICA OF {host_port(new.address)}", timeout=60.0), f"REPLICA OF on {old.name}")
+        # Until its handover has ended, the old primary refuses REPLICA OF, as Redis refuses REPLICAOF during a FAILOVER.
+        deadline = time.monotonic() + CATCH_UP_SECONDS
+        while True:
+            answer = old.ask(f"REPLICA OF {host_port(new.address)}", timeout=60.0)
+            if answer is None or "hands over" not in answer or time.monotonic() > deadline:
+                break
+            time.sleep(0.2)
+        ok(answer, f"REPLICA OF on {old.name}")
         if kill == "following":
             time.sleep(self.random.uniform(0, 0.5))
             self.kills[kill] += 1
@@ -657,8 +660,7 @@ class Pair:
             differing = sorted(set(on_primary.items()) ^ set(on_replica.items()))
             raise Failure(f"{len(differing)} points differ between the servers, the first {differing[0]}")
 
-        # The rollup has the sum and the count of each period, as the points give them. In a pair that ran the earlier
-        # build, it may take ROLLUP_SECONDS to agree, and the time it took is shown.
+        # A query of the rollup by its name has the sum and the count of each period, as the points give them.
         model = collections.defaultdict(lambda: [0.0, 0])
         for timestamp, number in on_primary.items():
             period = model[timestamp - timestamp % ROLLUP_MS]
@@ -666,19 +668,9 @@ class Pair:
             period[1] += 1
         start = first - first % ROLLUP_MS
         for server in (primary, replica):
-            began = time.monotonic()
-            while True:
-                wrong = self.wrong_rollup(server, model, start, last)
-                if wrong is None:
-                    break
-                if not self.ran_earlier or time.monotonic() - began > ROLLUP_SECONDS:
-                    waited = time.monotonic() - began
-                    raise Failure(f"{wrong}, after {waited:.0f} s; its status: {server.rollup_status()}")
-                time.sleep(1)
-            waited = time.monotonic() - began
-            if waited > 0.5:
-                print(f"{self.name}: the rollup on {server.name} agreed after {waited:.1f} s", file=sys.stderr)
-                self.rollup_waits.append(waited)
+            wrong = self.wrong_rollup(server, model, start, last)
+            if wrong is not None:
+                raise Failure(f"{wrong}; its status: {server.rollup_status()}")
 
         # The points with a retention: the old ones are gone, the young ones there, on both.
         retention_ms = milliseconds(options.retention)
@@ -746,8 +738,6 @@ class Run:
         if options.break_check == "gone" and number == 1:
             # Long enough for points that the check expects to be gone, and that the servers still keep.
             writing = max(writing, (milliseconds(options.retention) + GONE_MARGIN_MS) / 1000 + 5)
-
-        pair.ran_earlier = options.old != options.new
 
         def body():
             pair.begin(options.old)
