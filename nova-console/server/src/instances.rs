@@ -59,6 +59,8 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(900);
 const RETRIES_AT_ONCE: usize = 4;
 /// How many ports a server gets in one start if other programs take them before it can.
 const PORTS_TRIED: u32 = 5;
+/// Nova refuses shorter ones.
+const MIN_PASSWORD_BYTES: usize = 16;
 /// Of each run of a database, so that one can't fill the log.
 const MAX_ERRORS_TOLD: usize = 20;
 /// The same failure is in the log once in this time.
@@ -609,14 +611,20 @@ impl Instances {
         tokio::fs::create_dir_all(&directory).await?;
         end_leftover(&directory).await;
         let password_file = directory.join("password");
-        let password = match tokio::fs::read_to_string(&password_file).await {
-            Ok(password) => password,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        let found = match tokio::fs::read_to_string(&password_file).await {
+            Ok(password) => Some(password),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        // Nova never starts with a shorter one, which can be left from a disk that was full. Only the console and this
+        // server know it, so another one is as good.
+        let password = match found.filter(|password| password.trim().len() >= MIN_PASSWORD_BYTES) {
+            Some(password) => password,
+            None => {
                 let password = secret::random()?;
                 write_private(&password_file, &password).await?;
                 password
             }
-            Err(error) => return Err(error.into()),
         };
         // The port could be taken before Nova uses it. Then Nova ends and says so.
         let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string();
@@ -1046,15 +1054,19 @@ async fn last_words(
     (reason, all.join(" | "))
 }
 
+/// Writes a file that only this user can read. It has its name only once all of it is on the disk.
 async fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    let unfinished = path.with_extension("new");
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(true)
         .mode(0o600)
-        .open(path)
+        .open(&unfinished)
         .await?;
     file.write_all(text.as_bytes()).await?;
-    file.sync_all().await
+    file.sync_all().await?;
+    tokio::fs::rename(unfinished, path).await
 }
 
 /// A panic elsewhere can't leave these values half changed.
@@ -1076,8 +1088,8 @@ mod tests {
     use crate::error::ApiError;
 
     use super::{
-        Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, SAID_AGAIN, State, Trouble, Why, error_in,
-        exchange, is_logged, pause,
+        Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, MIN_PASSWORD_BYTES, SAID_AGAIN, State, Trouble,
+        Why, error_in, exchange, is_logged, pause,
     };
 
     #[test]
@@ -1202,6 +1214,41 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert!(instances.start(id).await.is_err());
         assert_eq!(why(), Why::FilesAreMissing);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A disk without room can leave an empty file, with which Nova would never start again.
+    #[tokio::test]
+    async fn a_password_that_was_not_written_is_replaced() {
+        let folder = std::env::temp_dir().join(format!("nova-console-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("nova-server");
+        let script = "#!/bin/sh\n[ \"$1\" = --help ] && echo --password-file && exit 0\nexit 1\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = folder.join("databases");
+        let instances = Instances::new(&program, &root).await.unwrap();
+        let id = Uuid::new_v4();
+        let file = root.join(id.to_string()).join("password");
+        let unfinished = file.with_extension("new");
+        assert!(instances.start_new(id).await.is_err());
+        let first = std::fs::read_to_string(&file).unwrap();
+        assert!(first.len() > MIN_PASSWORD_BYTES);
+        for left in ["", "short"] {
+            std::fs::write(&file, left).unwrap();
+            // As the console leaves it, for nobody else to read.
+            std::fs::write(&unfinished, "x".repeat(100)).unwrap();
+            std::fs::set_permissions(&unfinished, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(instances.start(id).await.is_err());
+            let password = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(password.len(), first.len());
+            assert!(!unfinished.exists());
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            // A whole one stays.
+            assert!(instances.start(id).await.is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), password);
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
