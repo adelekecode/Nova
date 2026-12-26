@@ -117,7 +117,7 @@ impl Model {
     }
 }
 
-fn aggregate(engine: &Engine, selector: &str, function: Function, width: i64) -> Vec<String> {
+pub fn aggregate(engine: &Engine, selector: &str, function: Function, width: i64) -> Vec<String> {
     let operation = Operation::Aggregate(Aggregation {
         function,
         bucket_width: Some(width),

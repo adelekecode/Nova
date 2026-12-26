@@ -244,9 +244,11 @@ A replica that becomes the primary goes on from there, and calculates only what 
   server was the primary itself. What came later is calculated from the points. A replica must not take a stored value
   for complete because newer points have arrived: a round also stores the period that hasn't ended, which then has only
   a part of its points. A start also finds the records in the logs that it replays.
-- **An older primary writes no records.** Queries of the rollup are still right on its replicas, but calculate more and
-  more from the points, and the values of single functions, such as `cpu:1m:max`, stay hidden from the last period that
-  is known to be complete on.
+- **An older primary writes no records.** Queries of the rollup are still right on its replicas, but read all points in
+  their range that came since the last record or copy, instead of the stored values. That grows with every hour, up to
+  the retention of the points, and a query can reach the limit on scanned points. The values of single functions, such
+  as `cpu:1m:max`, stay hidden from the last period that is known to be complete on. Both end with the upgrade of the
+  primary, in the round after it.
 - **After a deletion**, the last field says that the primary has calculated the values again that it removed, and that
   they came before the record.
 
@@ -274,6 +276,11 @@ the points if it becomes the primary before their values have arrived. There are
   forever.
 - **If the disk is almost full**, room goes first. A primary calculates the values at once then, but a replica can't make
   its primary do that.
+
+In both, points can go whose period the replica would otherwise calculate itself. **The stored value then counts**,
+also if other points of the period are left, since its primary calculated it from all of them. Removing points moves
+the frozen time in the same change of the manifest, and only periods that lie entirely after it are calculated. That
+includes the period that the limit of the retention falls into.
 
 A record of a quiet rollup waits for the next points of the primary. So if the primary gets none for long, the last points
 that expired can stay on the disk of a replica until then. Reads don't show them. If a replica has such points, and hears

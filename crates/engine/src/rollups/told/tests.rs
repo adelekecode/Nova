@@ -1,6 +1,8 @@
 use std::{fs, path::Path, sync::Arc};
 
+use nova_query::Function;
 use nova_storage::WalFrame;
+use nova_types::Point;
 use proptest::{collection::vec, prelude::*};
 use tempfile::{TempDir, tempdir};
 
@@ -10,10 +12,10 @@ use crate::{
     commands::Command,
     copies::install_copy,
     replication::tests::changes_after,
-    retention::tests::{DAY, HOUR, START, Setup, key},
+    retention::tests::{DAY, HOUR, START, Setup, key, key_selector},
     rollups::{
         RollupFunctions, RollupRule,
-        late::tests::{check_name, create, destination},
+        late::tests::{aggregate, check_name, create, destination},
         tests::{MINUTE, forever, roll, rollup, settle, write_values},
     },
 };
@@ -590,6 +592,82 @@ fn a_replica_with_a_disk_that_is_almost_full_does_not_wait() {
     replica.note_primary_time(setup.clock.now().wall);
     settle(&setup, &replica);
     assert_eq!(count(&replica, "cpu"), 0);
+}
+
+/// Points can expire on a replica before anything says that the rollup is done with them. What is left of their period
+/// would give a wrong value, so the stored one counts, which its primary calculated from all of them. That stays so if
+/// the points are kept for longer from then on.
+#[test]
+fn a_stored_value_counts_when_some_points_of_its_period_have_expired() {
+    for case in ["older primary", "disk almost full"] {
+        let (setup, primary, replica, _directories) = expiring();
+        let is_older = case == "older primary";
+        // An older primary writes no records. Other changes take their places, so that the positions stay.
+        let filler = WalFrame::record(&key("filler"), &Point::new(START, 0.0)).unwrap();
+        let send = |with_records: bool| {
+            let mut changes = changes_after(&primary, replica.replication_position().unwrap());
+            let mut found = 0;
+            for payload in &mut changes {
+                if !records(std::slice::from_ref(payload)).is_empty() {
+                    found += 1;
+                    if !with_records {
+                        *payload = filler.payload().to_vec();
+                    }
+                }
+            }
+            replica.apply_changes(&changes).unwrap();
+            found
+        };
+        write_values(&primary, "cpu", (0..4).map(|index| (START + index, 1.0)));
+        settle(&setup, &primary);
+        assert!(send(!is_older) > 0, "{case}");
+        settle(&setup, &replica);
+        assert_eq!(places(&replica)[0].1, !is_older, "{case}");
+
+        // Values that the replica gets without the record that says so.
+        let minute = START + HOUR;
+        let seconds = |seconds: i64| minute + seconds * 1000;
+        let points = [
+            (seconds(10), 1.0),
+            (seconds(20), 2.0),
+            (seconds(25), 4.0),
+            (seconds(50), 8.0),
+        ];
+        write_values(&primary, "cpu", points);
+        settle(&setup, &primary);
+        assert!(send(false) > 0, "{case}");
+        settle(&setup, &replica);
+        let sums = || aggregate(&replica, "cpu:1m", Function::Sum, MINUTE);
+        let all = [Point::new(START, 4.0), Point::new(minute, 15.0)];
+        let all = [format!("[] {:?}", &all[..])];
+        assert_eq!(sums(), all, "{case}");
+
+        // Now the points of the first half of this minute are older than a day.
+        let now = seconds(30) + DAY;
+        setup.clock.advance(now - setup.clock.now().wall);
+        write_values(&replica, "now", (0..4).map(|index| (now - 3 + index, 0.0)));
+        replica.note_primary_time(setup.clock.now().wall);
+        settle(&setup, &replica);
+        if !is_older {
+            assert_eq!(count(&replica, "cpu"), 4, "they wait for the record");
+            setup.disk.set_free(0);
+            settle(&setup, &replica);
+        }
+        assert_eq!(count(&replica, "cpu"), 1, "{case}: only the last is left");
+        let check = |when: &str| {
+            assert_eq!(sums(), all, "{case}, {when}");
+            let stored = replica.range(&key("cpu:1m:sum"), START, minute).unwrap();
+            let stored: Vec<_> = stored.iter().map(|point| point.value).collect();
+            assert_eq!(stored, [4.0, 15.0], "{case}, {when}");
+        };
+        check("after they expired");
+
+        let longer = "30d".parse().unwrap();
+        replica.set_retention(key_selector("cpu"), longer).unwrap();
+        check("right after the limit became longer");
+        settle(&setup, &replica);
+        check("some time after the limit became longer");
+    }
 }
 
 /// A round can end when its rollup is gone already, and another one has its name.
