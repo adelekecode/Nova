@@ -269,6 +269,19 @@ After `JOIN`, the primary decides:
 | Has the checksum 0 | As above, without comparing checksums |
 | Belongs to another stream | `REFUSED` with `OTHER_STREAM` |
 
+**Built:** a replica that is refused with `DIVERGED` goes on by itself, as a server that the voters replaced does: it
+writes the changes after the history that both share to a file of their own in `replaced/`, which the copy keeps, asks
+for a new copy with the file `COPY_WANTED`, and follows again once the copy is in place. It does so at most once a day
+for the same primary, so that a primary whose history keeps changing doesn't cost a copy each time: the file
+**`DIVERGED`**, which the copy keeps too, counts the times and says when the next may be, never later than a day from
+now if the clock was ahead when it was set. The count is stored before anything is set aside: while it can't be, as on
+a full disk, nothing is set aside, no copy is asked for, and the line says why, so that the limit holds also across the
+copy and a restart. `REPLICA` and `/status` say that it happened, and name the file, while the
+copy isn't in place or the primary refuses it again. If its logs lack some of those changes, it stays refused with
+`CHANGES_LOST` and keeps its data as it is. A replica of another database is refused with `OTHER_STREAM`, and stays
+refused with its data untouched. Redis answers a replica whose history doesn't fit with a full copy, which discards what
+the replica had; Nova keeps it in a file first.
+
 A replica whose last change is in none of its logs, such as the last change of a copy, or of a server whose logs were
 deleted, sends 0 as its checksum. It still sends the term and position: without them, the primary would take it for a
 new replica, and its own changes would go without being set aside.
@@ -365,6 +378,26 @@ are the same.
 The files first go to the directory `incoming`. Once all are there and durable, `REPLICATION` gets the role
 "installing", the old files are replaced, and the role changes to "replica". After a crash, the next start does these
 steps again.
+
+**Points that a copy lacks are set aside first.** A copy has the primary's notes of points that it can't read
+([RFC 0020](0020-backup-and-restore.md)), and the replica may have some of them. Once all files of a copy that it
+needs are written, the replica compares the copy's notes with its own, by series and time, and reads the points that
+the copy may lack and it doesn't: those series in those times, or every series in that time for a note about all
+series. A note about all series covers a time, so the file can also hold points that the copy has in other segments:
+more than it lacks, never less.
+They go to `replaced/copy-<time>.changes`, as `WRITE` commands in the format of [changes that were set
+aside](#an-old-primary-comes-back), written and synced before the copy is renamed, so before it can go in place. After a
+crash between the two, the next copy uses the same file again if it has the same points. The disk needs room for the
+file beside the copy and what `min_free_disk_bytes` keeps free; if it hasn't, the copy is dropped, the replica keeps its
+data, and it asks again as for a copy without room, with `copy_waits_for_room` saying how much the copy and the file
+need. Reading them twice, once to count their bytes and once to write them, comes after the last part of the copy, when
+the replica no longer reads from the connection, so it takes as long as it needs. `REPLICA` and `/status` name the newest
+such file as `copy_lacked`, with how many points over which time, and
+`replaced_changes` counts it with the others. Nova sends none of them again by itself, since a replica has exactly its
+primary's data; `nova-server changes <file>` prints them, so that a person can decide. Redis, on a full
+resynchronization, flushes the replica's data and loads the master's: it has no record of what a master lacks. A copy
+of Nova says what it lacks, so the replica can keep it. A copy that a replica asks for only because it can't read a
+segment is dropped instead, since that replica can go on without it (see [below](#changes-while-building-it)).
 
 **A replica keeps its old data until the new copy is complete.** So for a while it needs room for both. If there isn't
 enough, it stops, says how much is missing, and keeps answering queries with what it has. `REPLICA COPY DISCARD` deletes

@@ -127,3 +127,100 @@ fn a_copy_needs_replication_and_a_place_in_the_data_directory() {
     let elsewhere = tempdir().unwrap();
     assert!(install_copy(directory.path(), elsewhere.path(), &[]).is_err());
 }
+
+fn note(series: Option<&str>, start: i64, end: i64) -> nova_storage::Gap {
+    nova_storage::Gap {
+        segment: 1,
+        block: None,
+        fault: nova_storage::GapFault::Missing,
+        series: series.map(key),
+        start,
+        end,
+        points: 1,
+        noticed_ms: 0,
+        summary: None,
+    }
+}
+
+/// Returns the lines of the changes that [`Engine::points_in_notes`] gives for `notes`, and how many points it counted.
+fn points_in_notes(engine: &Engine, notes: &[nova_storage::Gap]) -> (Vec<String>, u64) {
+    let mut lines = Vec::new();
+    let points = engine
+        .points_in_notes(notes, |payload| -> Result<(), crate::EngineError> {
+            let described = crate::describe_change(payload)?;
+            lines.extend(described.into_iter().map(|line| line.text));
+            Ok(())
+        })
+        .unwrap();
+    (lines, points)
+}
+
+#[test]
+fn the_points_that_notes_name_are_read_as_changes() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(0)).unwrap();
+    for series in ["cpu", "mem{host=\"a\"}", "disk"] {
+        for timestamp in 1..=10 {
+            engine
+                .write(key(series), &Point::new(timestamp, 1.5))
+                .unwrap();
+        }
+    }
+    // One series in two times that overlap, and every series in another time.
+    let notes = [
+        note(Some("cpu"), 2, 4),
+        note(Some("cpu"), 3, 5),
+        note(None, 9, 9),
+    ];
+    let (mut lines, points) = points_in_notes(&engine, &notes);
+    lines.sort();
+    let mut expected: Vec<String> = (2..=5)
+        .chain([9])
+        .map(|timestamp| format!("WRITE cpu {timestamp} 1.5"))
+        .chain([
+            "WRITE disk 9 1.5".to_owned(),
+            "WRITE mem{host=\"a\"} 9 1.5".to_owned(),
+        ])
+        .collect();
+    expected.sort();
+    assert_eq!(lines, expected);
+    assert_eq!(points, 7);
+    // Nothing in a time without points.
+    assert_eq!(
+        points_in_notes(&engine, &[note(None, 20, 30)]),
+        (Vec::new(), 0)
+    );
+    assert_eq!(points_in_notes(&engine, &[]), (Vec::new(), 0));
+}
+
+#[test]
+fn a_series_with_more_points_than_one_read_takes_is_read_in_halves() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(0)).unwrap();
+    for timestamp in 1..=100 {
+        engine
+            .write(key("cpu"), &Point::new(timestamp, 1.5))
+            .unwrap();
+    }
+    let mut parts = Vec::new();
+    engine
+        .read_in_parts(
+            &key("cpu"),
+            i64::MIN,
+            i64::MAX,
+            7,
+            |points| -> Result<(), crate::EngineError> {
+                assert!(points.len() <= 7, "{}", points.len());
+                parts.push(points);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let read: Vec<i64> = parts
+        .iter()
+        .flatten()
+        .map(|point| point.timestamp)
+        .collect();
+    assert_eq!(read, (1..=100).collect::<Vec<_>>());
+    assert!(parts.len() > 100 / 7, "{}", parts.len());
+}

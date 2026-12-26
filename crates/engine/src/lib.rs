@@ -95,9 +95,9 @@ use nova_query::{
 pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
     Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues,
-    GAPS_FILE_NAME, Gap, LiveSegment, LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock,
-    RepairOptions, RepairedSegment, SegmentCheck, StorageError, UnclearStart, UnknownRecords,
-    check_backup, needs,
+    GAPS_FILE_NAME, Gap, GapFault, LiveSegment, LogRepair, LogReport, LogStart, LostBlock,
+    MisdescribedBlock, RepairOptions, RepairedSegment, SegmentCheck, StorageError, UnclearStart,
+    UnknownRecords, check_backup, needs,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,

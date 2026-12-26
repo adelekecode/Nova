@@ -6546,3 +6546,338 @@ async fn a_replica_getting_a_copy_for_a_lost_segment_doesnt_take_over_without_wr
     replica.stop().await;
     witness.stop().await;
 }
+
+/// A copy that the replica needs lacks points that the replica has, by the copy's notes. The replica sets
+/// them aside in a file of its own, which is complete before the copy goes in place, and only once the disk has room
+/// for the file beside the copy. Then the copy goes in place, and the replica follows the primary again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_sets_aside_the_points_that_a_needed_copy_lacks() {
+    let LostSegment {
+        primary_directory: _primary_directory,
+        replica_directory,
+        primary,
+        replica,
+    } = lost_segment(true).await;
+    let kept = replica.timestamps("cpu");
+    let on_primary = primary.timestamps("cpu");
+    let only_here: Vec<_> = kept
+        .iter()
+        .filter(|timestamp| !on_primary.contains(timestamp))
+        .copied()
+        .collect();
+    assert!(!only_here.is_empty(), "{kept:?} {on_primary:?}");
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    hub.copy_held_at.store(4, Ordering::Relaxed);
+    // A copy that the replica needs, as after its own changes were set aside.
+    hub.ask_for_copy(&[]).unwrap();
+    hub.retarget.send_modify(|count| *count += 1);
+    wait_until("the replica knows what the copy lacks", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 4
+    })
+    .await;
+    // No room for the file beside the copy: the replica drops the copy, keeps its data, and waits for room.
+    *hub.free_bytes.lock().unwrap() = Some(0);
+    hub.copy_held_at.store(5, Ordering::Relaxed);
+    wait_until("the replica waits for room", || {
+        hub.report()
+            .primary
+            .is_some_and(|primary| primary.room.is_some_and(|room| room.free > 0))
+    })
+    .await;
+    let room = hub.report().primary.unwrap().room.unwrap();
+    let status = hub.report().describe();
+    assert!(
+        status.iter().any(|(name, _)| name == "copy_waits_for_room"),
+        "{status:?}"
+    );
+    let replaced = replica_directory
+        .path()
+        .join(super::aside::REPLACED_DIRECTORY);
+    assert_eq!(super::aside::newest_lacked(&replaced), None);
+    assert!(!hub.has_copy());
+    assert_eq!(replica.timestamps("cpu"), kept);
+    *hub.free_bytes.lock().unwrap() = None;
+    wait_until("the points are set aside", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 5
+    })
+    .await;
+    // The file is complete before the copy is.
+    let file = super::aside::newest_lacked(&replaced).unwrap();
+    assert!(!hub.has_copy());
+    assert!(
+        !replica_directory
+            .path()
+            .join(super::copy::INCOMING_NAME)
+            .exists()
+    );
+    let mut listed = Vec::new();
+    let summary = super::aside::print_changes(&file, &mut listed).unwrap();
+    let listed = String::from_utf8(listed).unwrap();
+    for timestamp in &only_here {
+        let line = format!("WRITE cpu {timestamp} 1.5");
+        assert!(listed.lines().any(|listed| listed == line), "{listed}");
+    }
+    assert!(summary.points >= only_here.len() as u64, "{summary:?}");
+    // What it waited for was room for the copy and the file.
+    let file_bytes = std::fs::metadata(&file).unwrap().len();
+    assert!(room.needed >= room.free + file_bytes, "{room:?}");
+    let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+    let answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(
+        answer.contains(&format!("copy_lacked=replaced/{name}")),
+        "{answer}"
+    );
+    // Reading and writing the points can take long. The replica needs the connection no more by then: it outlasts how
+    // long either side waits for the other, and the same copy goes on, without a new one.
+    sleep(super::REPLICA_SILENCE + Duration::from_secs(5)).await;
+    hub.copy_held_at.store(3, Ordering::Relaxed);
+    wait_until("the copy is ready", || hub.has_copy()).await;
+    // The last step of the same copy, after its rename: a new one would have stopped at its first.
+    assert_eq!(hub.copy_reached.load(Ordering::Relaxed), 2);
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    assert_eq!(replica.timestamps("cpu"), on_primary);
+    // The file outlives the copy, and the status still names it.
+    assert_eq!(super::aside::newest_lacked(&replaced), Some(file));
+    let answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(
+        answer.contains(&format!("copy_lacked=replaced/{name}")),
+        "{answer}"
+    );
+    write(primary.address, "cpu", 9..=9).await;
+    wait_until("the replica follows the primary again", || {
+        replica.timestamps("cpu").contains(&9)
+    })
+    .await;
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// Copies every file under `from` to `to`.
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A replica whose history split from that of its primary is refused with DIVERGED. It sets the changes that only it
+/// has aside, says so in `REPLICA`, gets a new copy, follows the primary again, and its changes are in the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_whose_history_split_sets_its_changes_aside_and_follows_again() {
+    let primary_directory = data_directory();
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let address = primary.address;
+    write(address, "cpu", 1..=2).await;
+    let replica_directory = data_directory();
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu").len() == 2
+    })
+    .await;
+    primary.stop().await;
+    let before = data_directory();
+    copy_directory(primary_directory.path(), before.path());
+    let start = |directory: &Path, listener| {
+        Server::start_on(
+            listener,
+            directory,
+            &primary_settings(),
+            EngineOptions::default(),
+        )
+    };
+    let primary = start(primary_directory.path(), bind_again(address).await);
+    write(address, "cpu", 3..=3).await;
+    wait_until("the replica has the last point", || {
+        replica.timestamps("cpu").len() == 3
+    })
+    .await;
+    primary.stop().await;
+    // While the count of set-asides can't be stored, nothing is set aside, and no copy is asked for.
+    let count = replica_directory
+        .path()
+        .join(super::diverged::DIVERGED_NAME);
+    std::fs::create_dir(&count).unwrap();
+    // The primary goes on from its data as it was before its last write, which the replica has.
+    let primary = start(before.path(), bind_again(address).await);
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica says that it can't store the count", || {
+        hub.report()
+            .primary
+            .and_then(|primary| primary.failure)
+            .is_some_and(|failure| failure.contains("only once it can store when it did"))
+    })
+    .await;
+    let replaced = replica_directory
+        .path()
+        .join(super::aside::REPLACED_DIRECTORY);
+    assert!(!replaced.exists() || set_aside_files(replica_directory.path()).is_empty());
+    assert!(!hub.wants_copy.load(Ordering::Relaxed));
+    std::fs::remove_dir(&count).unwrap();
+    hub.copy_held_at.store(1, Ordering::Relaxed);
+    wait_until("the replica set its changes aside and gets a copy", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 1
+    })
+    .await;
+    let answer = ask(replica.address, &["REPLICA"]).await.remove(0);
+    let files = set_aside_files(replica_directory.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(
+        answer.contains(&format!("replaced/{}", files[0])),
+        "{answer}"
+    );
+    let diverged = super::diverged::Diverged::read(replica_directory.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (diverged.set_asides, diverged.file.as_deref()),
+        (1, Some(files[0].as_str()))
+    );
+    hub.copy_held_at.store(0, Ordering::Relaxed);
+    wait_until("the copy is ready", || hub.has_copy()).await;
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2]);
+    write(address, "cpu", 4..=4).await;
+    wait_until("the replica follows the primary again", || {
+        replica.timestamps("cpu") == [1, 2, 4]
+    })
+    .await;
+    // The count outlives the copy, so that the next set-aside waits a day.
+    assert_eq!(
+        super::diverged::Diverged::read(replica_directory.path()).unwrap(),
+        Some(diverged)
+    );
+    let mut listed = Vec::new();
+    let path = replica_directory
+        .path()
+        .join(super::aside::REPLACED_DIRECTORY)
+        .join(&files[0]);
+    super::aside::print_changes(&path, &mut listed).unwrap();
+    let listed = String::from_utf8(listed).unwrap();
+    assert!(
+        listed.lines().any(|line| line == "WRITE cpu 3 1.5"),
+        "{listed}"
+    );
+    replica.stop().await;
+    primary.stop().await;
+}
+
+/// A replica that its primary refuses with DIVERGED has points of a segment which the primary has lost. It sets
+/// its own changes aside, and the points that the copy lacks too, before the copy goes in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_replica_keeps_the_points_that_its_primary_lost() {
+    let primary_directory = data_directory();
+    let primary = Server::start_with(
+        primary_directory.path(),
+        &primary_settings(),
+        small_segments(),
+    )
+    .await;
+    let address = primary.address;
+    write(address, "cpu", 1..=8).await;
+    let replica_directory = data_directory();
+    let replica = Server::start_with(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        small_segments(),
+    )
+    .await;
+    wait_until("the replica has every point", || {
+        replica.timestamps("cpu").len() == 8
+    })
+    .await;
+    let segments = primary_directory.path().join("segments");
+    wait_until(
+        "the primary has segments with copies of their indexes",
+        || segments_with_index(&segments).len() >= 3,
+    )
+    .await;
+    primary.stop().await;
+    let before = data_directory();
+    copy_directory(primary_directory.path(), before.path());
+    let start = |directory: &Path, listener| {
+        Server::start_on(listener, directory, &primary_settings(), small_segments())
+    };
+    let primary = start(primary_directory.path(), bind_again(address).await);
+    write(address, "cpu", 9..=9).await;
+    wait_until("the replica has the last point", || {
+        replica.timestamps("cpu").len() == 9
+    })
+    .await;
+    primary.stop().await;
+    // The primary goes on from its data before its last write, and has lost its oldest segment.
+    let lost = segments_with_index(&before.path().join("segments"));
+    std::fs::remove_file(&lost[0]).unwrap();
+    let primary = start(before.path(), bind_again(address).await);
+    let on_primary = primary.timestamps("cpu");
+    let only_here: Vec<i64> = (1..=8)
+        .filter(|timestamp| !on_primary.contains(timestamp))
+        .collect();
+    assert!(!only_here.is_empty(), "{on_primary:?}");
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the copy is ready", || hub.has_copy()).await;
+    // Its own change, and the points that the copy lacks, each in a file of its own.
+    let changes = set_aside_files(replica_directory.path());
+    let replaced = replica_directory
+        .path()
+        .join(super::aside::REPLACED_DIRECTORY);
+    let lacked = super::aside::newest_lacked(&replaced).unwrap();
+    let listed = |path: &Path| {
+        let mut listed = Vec::new();
+        super::aside::print_changes(path, &mut listed).unwrap();
+        String::from_utf8(listed).unwrap()
+    };
+    let own = changes
+        .iter()
+        .filter(|name| !name.starts_with(super::aside::LACKED_PREFIX))
+        .map(|name| listed(&replaced.join(name)))
+        .collect::<String>();
+    assert!(own.lines().any(|line| line == "WRITE cpu 9 1.5"), "{own}");
+    let lacked_points = listed(&lacked);
+    for timestamp in &only_here {
+        let line = format!("WRITE cpu {timestamp} 1.5");
+        assert!(
+            lacked_points.lines().any(|listed| listed == line),
+            "{lacked_points}"
+        );
+    }
+    drop(hub);
+    let monitor = Arc::clone(&replica.monitor);
+    replica.stop().await;
+    let replica = Server::start_again(
+        replica_directory.path(),
+        &replica_settings(&primary),
+        monitor,
+    )
+    .await;
+    assert_eq!(replica.timestamps("cpu"), on_primary);
+    write(address, "cpu", 10..=10).await;
+    wait_until("the replica follows the primary again", || {
+        replica.timestamps("cpu").contains(&10)
+    })
+    .await;
+    replica.stop().await;
+    primary.stop().await;
+}

@@ -602,6 +602,13 @@ impl Hub {
             self.end_lost_copy();
             *self.lock_copying_from() = None;
             // A change that it refused belongs to the old primary.
+            match super::diverged::Diverged::remove(self.directory()) {
+                Ok(()) => self.note_following(|following| following.diverged = None),
+                Err(error) => warn!(
+                    error = format!("{error:#}"),
+                    "can't delete the count of set-asides for a primary that refused this server. The next one does"
+                ),
+            }
             match super::refused::Refused::remove(self.directory()) {
                 Ok(()) => self.note_following(|following| following.refused = None),
                 Err(error) => warn!(
@@ -890,6 +897,10 @@ fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::D
     if report.restored.0 > 0 {
         field("replaced_restored", &report.restored.0);
     }
+    // What the file holds is in /status, since only the last field of this answer has spaces.
+    if let Some((name, _)) = &report.lacked {
+        field("copy_lacked", &format!("replaced/{name}"));
+    }
 }
 
 /// What a promotion that tests crash fails with.
@@ -1001,6 +1012,7 @@ mod tests {
             set_aside: (0, 0),
             restored: (0, 0),
             replica_of: None,
+            lacked: None,
         };
         let line = show(&report);
         assert!(

@@ -10,6 +10,7 @@
 pub mod aside;
 mod clock;
 mod copy;
+mod diverged;
 mod failover;
 mod fit;
 mod frames;
@@ -551,6 +552,10 @@ pub struct Following {
     pub failure: Option<String>,
     /// A change of the primary that the replica refused, until it stored one after it.
     pub refused: Option<refused::Refused>,
+    /// The newest file in `replaced` with points that a copy from the primary lacked, and what it holds, once known.
+    pub lacked: Option<(String, String)>,
+    /// The last time that the replica set its changes aside because the primary refused it with `DIVERGED`.
+    pub diverged: Option<diverged::Diverged>,
     /// Whether a connection is open.
     pub connected: bool,
     /// Set while a copy from the primary waits for room on the disk.
