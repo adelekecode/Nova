@@ -23,6 +23,7 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `deletions` | Deletions are read exactly as they were stored, or not at all |
 | `values` | Every codec gives back the exact bits of any values, the smallest one is used, and other bytes are refused or decoded in full |
 | `replication` | Messages between a primary and its replicas and between voters, and the files `REPLICATION` and `VOTES`, are read exactly as they would be written, or refused with a short message, and a newer file is told apart from damage |
+| `position` | The file `POSITION` of a backup, where its logs begin, is read exactly as it was written, or counts as damaged |
 
 ## Running
 

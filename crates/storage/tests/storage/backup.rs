@@ -306,10 +306,16 @@ fn a_restore_copies_files_only_as_they_were_checked() {
     let is_missing =
         matches!(&error, StorageError::Io { source, .. } if source.kind() == ErrorKind::NotFound);
     assert!(is_missing, "{error}");
+    let error = RestoreWriter::first_log_of(empty.path()).unwrap_err();
+    let is_missing =
+        matches!(&error, StorageError::Io { source, .. } if source.kind() == ErrorKind::NotFound);
+    assert!(is_missing, "{error}");
 
     let (directory, backup) = backup();
     let mut writer = RestoreWriter::start(directory.path(), target.path(), 0).unwrap();
     assert_eq!(writer.numbers(), [3, 1]);
+    let first_log = RestoreWriter::first_log_of(directory.path()).unwrap();
+    assert_eq!(first_log, writer.first_log());
     let entry = |file| {
         backup
             .files

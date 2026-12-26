@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -185,9 +188,21 @@ pub struct SharedRules {
     stored_default: Option<u64>,
     /// Locked while the rules change.
     change: Mutex<()>,
+    /// Rises with each change, after the new rules are in place.
+    changes: AtomicU64,
 }
 
 impl SharedRules {
+    /// Returns a number that is higher after each change of the rules. Rules read after it are at least as new.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+
+    fn put(&self, rules: Arc<Rules>) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+
     /// Returns what the file holds if these are the rules.
     pub fn to_stored(&self, rules: &[RetentionRule], rollups: &Rollups) -> StoredRules {
         let (rollups, next_rollup) = rollups.to_stored();
@@ -226,6 +241,7 @@ impl SharedRules {
             current: RwLock::new(Arc::new(rules)),
             stored_default,
             change: Mutex::new(()),
+            changes: AtomicU64::new(0),
         })
     }
 
@@ -243,8 +259,7 @@ impl SharedRules {
     /// up, and the next one waits as after any other change.
     pub fn renew(&self) {
         let _changing = self.hold();
-        let rules = Arc::new(Rules::clone(&self.get()));
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
+        self.put(Arc::new(Rules::clone(&self.get())));
     }
 
     /// Returns what the rules would be after a change, and what the file would hold then, or `None` if `change` returns
@@ -287,7 +302,7 @@ impl SharedRules {
             let _ = store(&self.to_stored(&before.list(), &before.rollups));
             return Err(error);
         }
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = rules;
+        self.put(rules);
         Ok(true)
     }
 }

@@ -295,7 +295,7 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 - [x] Stable configuration schema and validation
 - [x] Online backup and verified restore ([how to use them](docs/OPERATIONS.md#backups))
-- [ ] Point-in-time recovery boundaries
+- [x] Point-in-time recovery boundaries: [restoring to a chosen moment](docs/OPERATIONS.md#restoring-to-a-chosen-moment)
 - [x] Authentication, authorization, and TLS: a [password](docs/OPERATIONS.md#passwords),
   [users with rights](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption)
 - [x] Audit logging for administrative actions: [who did what](docs/OPERATIONS.md#who-did-what)

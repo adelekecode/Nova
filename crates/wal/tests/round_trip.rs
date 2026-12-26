@@ -19,6 +19,11 @@ use proptest::{
 };
 use tempfile::tempdir;
 
+/// The start of a salted log, before its first frame.
+const START_BYTES: usize = 4108;
+/// A mark that says how far the log is durable.
+const MARK_BYTES: usize = 31;
+
 const METRIC: &str = "[a-zA-Z0-9_.:-]{1,12}";
 const LABEL_NAME: &str = "[a-zA-Z_][a-zA-Z0-9_]{0,8}";
 /// One to eight characters of any language, but no control characters.
@@ -98,9 +103,13 @@ fn plain(frames: &[WalFrame]) -> Vec<u8> {
     plain
 }
 
+fn file_len(path: &Path) -> usize {
+    usize::try_from(fs::metadata(path).unwrap().len()).unwrap()
+}
+
 /// Adds one frame for each write to a log, and returns where in the file each of them is.
 fn write_log(path: &Path, salt: Option<u32>, writes: &[Vec<WalRecord>]) -> Vec<Range<usize>> {
-    let mut end = usize::try_from(fs::metadata(path).unwrap().len()).unwrap();
+    let before = file_len(path);
     let frames: Vec<_> = writes.iter().map(|records| frame(records)).collect();
     if salt.is_some() {
         Wal::open(path).unwrap().append_frames(&frames).unwrap();
@@ -108,6 +117,10 @@ fn write_log(path: &Path, salt: Option<u32>, writes: &[Vec<WalRecord>]) -> Vec<R
         let mut log = OpenOptions::new().append(true).open(path).unwrap();
         log.write_all(&plain(&frames)).unwrap();
     }
+    let mut end = file_len(path) - frames.iter().map(WalFrame::size).sum::<usize>();
+    // The first write after a log with writes is opened again has a mark in front of it, and nothing else is added.
+    let has_mark = salt.is_some() && before > START_BYTES && !frames.is_empty();
+    assert_eq!(end - before, if has_mark { MARK_BYTES } else { 0 });
     let ranges = frames.iter().map(|frame| {
         let start = end;
         end += frame.size();

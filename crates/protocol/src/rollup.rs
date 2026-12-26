@@ -158,8 +158,9 @@ pub struct ListedRollup {
     pub complete: Option<i64>,
     /// Values of periods that start before this time can't change anymore. Not set if all of them can.
     pub frozen: Option<i64>,
-    /// How many files have points that aren't in the rollup, or may have some.
-    pub waiting_segments: u64,
+    /// How many files have points that aren't in the rollup, or may have some. Not shown to a user that may only use
+    /// some metrics, since the files have the points of all series.
+    pub waiting_segments: Option<u64>,
 }
 
 /// The text is not a list of rollups.
@@ -190,6 +191,8 @@ pub fn write_rollup_list(rollups: &[ListedRollup]) -> String {
             |time: &Option<i64>| time.map_or_else(|| "-".to_owned(), |time| time.to_string());
         let functions = write_functions(functions);
         let (complete, frozen) = (time(complete), time(frozen));
+        let waiting_segments =
+            waiting_segments.map_or_else(|| "-".to_owned(), |count| count.to_string());
         write!(
             text,
             " {name} {selector} {width} {functions} {limit} {complete} {frozen} {waiting_segments}"
@@ -258,7 +261,10 @@ fn parse_listed(words: &[&str]) -> Option<ListedRollup> {
         },
         complete: time(complete)?,
         frozen: time(frozen)?,
-        waiting_segments: waiting.parse().ok()?,
+        waiting_segments: match *waiting {
+            "-" => None,
+            count => Some(count.parse().ok()?),
+        },
     })
 }
 
@@ -328,7 +334,7 @@ mod tests {
             definition: definition(r#"ROLLUP SET cpu{a="b c"} EVERY 1m OF SUM KEEP 1y"#).0,
             complete,
             frozen: Some(-5),
-            waiting_segments: 3,
+            waiting_segments: Some(3),
         };
         let list = [listed("cpu:1m", Some(7)), listed("b", None)];
         let text = write_rollup_list(&list);

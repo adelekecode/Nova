@@ -902,6 +902,7 @@ dependencies = [
  "getrandom 0.4.3",
  "nova-types",
  "proptest",
+ "rustix",
  "tempfile",
  "thiserror",
 ]

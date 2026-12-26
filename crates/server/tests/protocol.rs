@@ -4,7 +4,8 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::TcpStream,
     process::{Child, Command, Stdio},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use tempfile::tempdir;
@@ -23,6 +24,17 @@ impl Drop for Server {
 }
 
 /// What the file says about an answer.
+/// Returns whether a request only reads what rollups keep: the list of rollups, or a query of their values, whose
+/// names have a colon.
+fn is_about_rollups(request: &str) -> bool {
+    let mut words = request.split(' ');
+    match words.next() {
+        Some("ROLLUP") => words.next().is_none(),
+        Some("QUERY") => words.next().is_some_and(|selector| selector.contains(':')),
+        _ => false,
+    }
+}
+
 fn is_as_expected(answer: &str, expected: &str) -> bool {
     let (kind, expected) = expected.split_at(2);
     match kind {
@@ -121,8 +133,19 @@ fn answers_of_version_1_stay_the_same() {
         let request = line.strip_prefix("> ").expect("a request");
         let expected = lines.next_if(|line| !line.starts_with('>'));
         writeln!(stream, "{request}").unwrap();
-        let answer = answers.next().expect("an answer").unwrap();
+        let mut answer = answers.next().expect("an answer").unwrap();
         requests += 1;
+        // Rollups get their values in rounds in the background, and the first may not have run yet. Reading them
+        // changes nothing, so it is asked again until the round is done.
+        let started = Instant::now();
+        while is_about_rollups(request)
+            && !expected.is_some_and(|expected| is_as_expected(&answer, expected))
+            && started.elapsed() < PATIENCE
+        {
+            thread::sleep(Duration::from_millis(10));
+            writeln!(stream, "{request}").unwrap();
+            answer = answers.next().expect("an answer").unwrap();
+        }
         if !expected.is_some_and(|expected| is_as_expected(&answer, expected)) {
             let expected = expected.unwrap_or("nothing");
             wrong.push(format!(

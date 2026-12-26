@@ -2,6 +2,8 @@
 //!
 //! The login, the limits, and the queue for queries are those of all others, so this can't be a way around them.
 
+use std::sync::Arc;
+
 use hyper::{Method, Response, StatusCode, http::request::Parts};
 use nova_prometheus_api::{Context, Endpoint, Request};
 use nova_protocol::times::now;
@@ -12,7 +14,7 @@ use super::{
 use crate::{
     commands::Refusal,
     queries::{Answered, Measured},
-    users::Right,
+    users::{Right, View},
 };
 
 const AREA: &str = "/prometheus";
@@ -86,6 +88,7 @@ impl Session<'_> {
         head: &Parts,
         body: &mut RequestBody,
         endpoint: Endpoint,
+        view: Option<&Arc<View>>,
     ) -> Result<Response<Answer>, Failure> {
         let (form, received) = if head.method == Method::POST {
             // In a form, each byte can take up to three.
@@ -108,7 +111,7 @@ impl Session<'_> {
         let timeout = read(&form)?.timeout();
 
         let user = self.user_waiting();
-        let queries = self.services.queries.for_user(user.as_ref());
+        let queries = self.services.queries.for_user(user.as_ref(), view);
         let queries = match timeout {
             Some(timeout) => queries.within(timeout),
             None => queries.into_owned(),
@@ -119,11 +122,14 @@ impl Session<'_> {
             // Once the text is gone, its memory is free for others.
             drop(form);
             drop(received);
+            // The metrics of the user when the request arrived.
+            let allows = |metric: &str| runner.allows(metric);
             let answer = request.answer(&Context {
                 engine: &runner.engine,
                 limits: &runner.limits,
                 cancellation: &runner.cancellation,
                 max_text_bytes,
+                metrics: runner.view.is_some().then_some(&allows),
             });
             if let Ok(answer) = &answer {
                 runner.count_scanned(answer.points_scanned);

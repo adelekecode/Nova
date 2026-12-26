@@ -65,6 +65,11 @@ struct Slot {
     handing_over: bool,
     /// Until when its disk keeps writes waiting, so that it keeps quiet if it is the primary.
     quiet_until: Millis,
+    /// How long its server takes to store the term that it won: 0 stores it at once.
+    store_ms: Millis,
+    /// Until when its server stores the term that it won, and which term: its voter goes on with the older term in its
+    /// history meanwhile, as the server's does.
+    storing: Option<(Millis, u64)>,
 }
 
 impl Slot {
@@ -120,6 +125,10 @@ struct Sim {
     confirmed: History,
     leases_seen: u64,
     elections_won: u64,
+    /// Whether a voter that wins a term must have every write that a primary confirmed.
+    winners_keep_writes: bool,
+    /// A mistake of the server, not of its voter: a new primary confirms writes before its term is stored.
+    confirm_before_stored: bool,
 }
 
 const STEP: Millis = 10;
@@ -170,6 +179,8 @@ impl Sim {
                     restarts: 0,
                     handing_over: false,
                     quiet_until: 0,
+                    store_ms: 0,
+                    storing: None,
                 }
             })
             .collect();
@@ -188,6 +199,8 @@ impl Sim {
             leases_seen: 0,
             confirmed: History::default(),
             elections_won: 0,
+            winners_keep_writes: false,
+            confirm_before_stored: false,
         };
         for voter in 0..chaos.voters {
             sim.start(voter, chaos.mistake);
@@ -294,6 +307,7 @@ impl Sim {
             }
             self.deliver(delivery)?;
         }
+        self.store_terms();
         for voter in 0..self.slots.len() {
             if self.slots[voter].running(self.now) {
                 let clock = self.slots[voter].clock(self.now);
@@ -308,6 +322,23 @@ impl Sim {
         }
         self.write();
         self.check()
+    }
+
+    /// Like the server, which hands its voter the term that it stored, a winner's voter goes on with the older term
+    /// until the new one is stored.
+    fn store_terms(&mut self) {
+        for slot in &mut self.slots {
+            let Some((until, term)) = slot.storing else {
+                continue;
+            };
+            if self.now >= until {
+                slot.storing = None;
+                slot.history.term = slot.history.term.max(term);
+            }
+            if let Some(node) = &mut slot.node {
+                node.set_history(slot.history, slot.may_stand);
+            }
+        }
     }
 
     fn deliver(&mut self, delivery: Delivery) -> Result<(), String> {
@@ -421,11 +452,22 @@ impl Sim {
                             slot.history, self.confirmed
                         ));
                     }
+                    if self.winners_keep_writes && order(slot.history) < order(self.confirmed) {
+                        return Err(format!(
+                            "voter {voter} won term {term} at {:?}, without the writes confirmed up to {:?}",
+                            slot.history, self.confirmed
+                        ));
+                    }
                     self.winners.insert(term, voter);
                     self.elections_won += 1;
+                    let now = self.now;
                     let slot = &mut self.slots[voter];
                     slot.role = Stored::Primary;
-                    slot.history.term = term;
+                    if slot.store_ms == 0 {
+                        slot.history.term = term;
+                    } else {
+                        slot.storing = Some((now.saturating_add(slot.store_ms), term));
+                    }
                 }
                 Output::StepDown { .. } => {
                     let slot = &mut self.slots[voter];
@@ -450,7 +492,10 @@ impl Sim {
     /// The primary confirms a write whenever it holds a lease.
     fn write(&mut self) {
         for slot in &mut self.slots {
-            if !slot.running(self.now) || slot.handing_over {
+            if !slot.running(self.now)
+                || slot.handing_over
+                || (slot.storing.is_some() && !self.confirm_before_stored)
+            {
                 continue;
             }
             let clock = slot.clock(self.now);
@@ -458,8 +503,13 @@ impl Sim {
             if node.is_primary() && node.holds_lease(clock) {
                 slot.history.position = Position::new(slot.history.position.get() + 1);
                 node.set_history(slot.history, slot.may_stand);
-                if order(slot.history) > order(self.confirmed) {
-                    self.confirmed = slot.history;
+                // A write confirmed before the term is stored still belongs to the new term.
+                let written = History {
+                    term: slot.storing.map_or(slot.history.term, |(_, term)| term),
+                    ..slot.history
+                };
+                if order(written) > order(self.confirmed) {
+                    self.confirmed = written;
                 }
             }
         }
@@ -670,6 +720,84 @@ fn a_primary_cut_off_from_one_voter_keeps_its_lease() {
         "the replica raised nobody's term"
     );
     assert_eq!(sim.slots[2].stored.term, 1);
+}
+
+/// Takes a step, and starts again the voters that crashed right after storing their votes.
+fn step_and_restart(sim: &mut Sim) -> Result<(), String> {
+    sim.step()?;
+    sim.now += STEP;
+    for voter in 0..sim.slots.len() {
+        if sim.slots[voter].node.is_none() && sim.now >= sim.slots[voter].down_until {
+            sim.start(voter, None);
+        }
+    }
+    Ok(())
+}
+
+/// The primary is cut off with more changes than the replica got, and the replica wins with the witness. Its server
+/// takes long to store the new term, so its voter goes on with the old term in its history. Then its disk keeps writes
+/// waiting, so that its lease runs out, the witness is cut off, and the old primary asks the replica for its vote. The
+/// replica votes for it, since its history is shorter by the old term, and returns an error if the old primary wins
+/// without a write that a primary confirmed.
+fn a_term_stored_late(seed: u64, confirm_before_stored: bool) -> Result<(), String> {
+    let mut sim = Sim::new(seed, THREE);
+    sim.confirm_before_stored = confirm_before_stored;
+    while sim.now < 3_000 {
+        step_and_restart(&mut sim)?;
+    }
+    let ahead = History {
+        term: 1,
+        position: Position::new(sim.slots[0].history.position.get() + 100_000),
+    };
+    sim.slots[0].history = ahead;
+    sim.slots[0].node.as_mut().unwrap().set_history(ahead, true);
+    sim.groups = vec![1, 0, 0];
+    sim.groups_until = Millis::MAX;
+    sim.slots[1].store_ms = Millis::MAX;
+    while sim.holder() != Some(1) {
+        step_and_restart(&mut sim)?;
+        assert!(sim.now < 20_000, "seed {seed}: the replica didn't win");
+    }
+    let won = sim.now;
+    while sim.now < won + 1_000 {
+        step_and_restart(&mut sim)?;
+    }
+    // Losing the old primary's last changes was allowed, but from now on no winner may lack a confirmed write.
+    sim.winners_keep_writes = true;
+    sim.slots[1].quiet_until = Millis::MAX;
+    sim.groups = vec![0, 0, 1];
+    while sim.holder() != Some(0) {
+        step_and_restart(&mut sim)?;
+        assert!(
+            sim.now < won + 30_000,
+            "seed {seed}: the old primary didn't win"
+        );
+    }
+    assert!(
+        sim.slots[1].storing.is_some(),
+        "seed {seed}: the term was stored"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_winner_that_still_stores_its_term_hides_no_confirmed_write() {
+    for seed in 0..20 {
+        a_term_stored_late(seed, false).unwrap();
+    }
+}
+
+/// The same with a server that confirms writes before its term is stored: its voter then hides them behind the old
+/// term, and votes for a server without them.
+#[test]
+fn a_primary_that_confirms_before_its_term_is_stored_loses_writes() {
+    for seed in 0..20 {
+        let error = a_term_stored_late(seed, true).unwrap_err();
+        assert!(
+            error.contains("without the writes confirmed"),
+            "seed {seed}: {error}"
+        );
+    }
 }
 
 #[test]

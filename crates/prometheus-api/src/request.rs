@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use nova_engine::{Engine, Reading};
+use nova_engine::{Engine, Metrics, Reading};
 use nova_promql::{
     Condition, Expression, LOOK_BACK_MS, PROMETHEUS_VERSION, Query, Selector, Steps, evaluate,
     parse,
@@ -85,6 +85,8 @@ pub struct Context<'a> {
     pub cancellation: &'a Cancellation,
     /// The longest text of a query.
     pub max_text_bytes: usize,
+    /// The only metrics whose series the request may find, if there is a limit. Others are as if they weren't there.
+    pub metrics: Option<Metrics<'a>>,
 }
 
 /// An answer without problems.
@@ -256,21 +258,31 @@ struct Found {
 }
 
 /// Says where the values of rollups are that selectors name. Only `QUERY` reads a rollup by its name, so such a
-/// selector finds nothing, as one does in Prometheus with a name that doesn't exist.
-fn warn_of_rollups(selectors: &[&Selector], engine: &Engine) -> Vec<String> {
+/// selector finds nothing, as one does in Prometheus with a name that doesn't exist. With `metrics`, it says nothing of
+/// the others.
+fn warn_of_rollups(
+    selectors: &[&Selector],
+    engine: &Engine,
+    metrics: Option<Metrics<'_>>,
+) -> Vec<String> {
+    let allowed = |name: &str| metrics.is_none_or(|metrics| metrics(name));
     let conditions = selectors.iter().flat_map(|selector| &selector.conditions);
     let names = conditions.filter(|condition| condition.is_of_metric());
     let names: BTreeSet<&str> = names.filter_map(Condition::values).flatten().collect();
-    let warnings = names.into_iter().filter_map(|name| {
-        let metrics = engine.metrics_of_rollup(name);
-        let metrics: Vec<_> = metrics.iter().map(MetricName::as_str).collect();
-        (!metrics.is_empty()).then(|| {
-            format!(
-                "{name} is a rollup, which PromQL can't read by its name. Its values are in {}",
-                metrics.join(", ")
-            )
-        })
-    });
+    let warnings = names
+        .into_iter()
+        .filter(|name| allowed(name))
+        .filter_map(|name| {
+            let metrics = engine.metrics_of_rollup(name);
+            let metrics = metrics.iter().map(MetricName::as_str);
+            let metrics: Vec<_> = metrics.filter(|metric| allowed(metric)).collect();
+            (!metrics.is_empty()).then(|| {
+                format!(
+                    "{name} is a rollup, which PromQL can't read by its name. Its values are in {}",
+                    metrics.join(", ")
+                )
+            })
+        });
     warnings.collect()
 }
 
@@ -287,7 +299,7 @@ fn run(
         .iter()
         .map(|wanted| wanted.selector)
         .collect();
-    let snapshot = with_filters(&selectors, |filters| {
+    let snapshot = with_filters(&selectors, context.metrics, |filters| {
         let readings = filters.iter().zip(query.wanted()).map(|(filter, wanted)| {
             Ok(Reading {
                 filter: *filter,
@@ -313,7 +325,7 @@ fn run(
     Ok(Found {
         answer,
         points_scanned: execution.explain().points_scanned,
-        warnings: warn_of_rollups(&selectors, context.engine),
+        warnings: warn_of_rollups(&selectors, context.engine, context.metrics),
         incomplete: execution.incomplete().to_vec(),
         lacks_series: snapshot.lacks_series(),
     })

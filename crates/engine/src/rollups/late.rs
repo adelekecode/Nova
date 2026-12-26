@@ -253,13 +253,16 @@ pub fn joined(mut runs: Vec<Run>, width: i64) -> Vec<Run> {
 impl Shared {
     /// Returns whether any series may have points from before a time that a rollup lacks. This looks only at the times of
     /// whole segments, so without such points a read doesn't have to look at those of each series.
+    ///
+    /// With a single source, it looks at that one. The values that a round has just written are older than that time as
+    /// well, so in the segments that they are in, others tell nothing.
     pub fn may_have_late(&self, rule: &RollupRule, boundary: i64) -> bool {
         // Nothing says which points the values have that came from a primary.
         if rule.times.is_followed() {
             return false;
         }
         let memory = self.read_memory();
-        memory.has_late_points(rule.number, boundary)
+        memory.has_late_points(rule.number, boundary, rule.source())
             || memory.deletions().waiting().next().is_some()
     }
 

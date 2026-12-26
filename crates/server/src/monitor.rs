@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use nova_engine::{DiskStatus, Durability, Engine, EngineMetrics, EngineStatus};
+use nova_engine::{
+    DiskStatus, Durability, Engine, EngineMetrics, EngineStatus, GivenUpSegment, SegmentWait,
+    UtcTime,
+};
 use nova_metrics::{Counter, Durations, Exposition, Gauge, Labels};
 use nova_protocol::Command;
 
@@ -116,6 +119,32 @@ struct Serving {
     logins: Option<Arc<Logins>>,
     /// Weak, so that monitoring never keeps it either.
     replication: Option<Weak<Hub>>,
+}
+
+/// Writes how many users there are, what those with limits hold, and which names each one can learn exist, although
+/// it may not read them.
+fn describe_users(
+    logins: &Logins,
+    engine: &nova_engine::Engine,
+    line: &mut impl FnMut(&str, &dyn std::fmt::Display),
+) {
+    line("users", &logins.users());
+    // Only those with a limit, so that a file with many users doesn't make this long.
+    for account in logins
+        .accounts()
+        .iter()
+        .filter(|account| account.is_limited())
+    {
+        line(
+            &format!("user_{}", account.name()),
+            &describe_account(account),
+        );
+    }
+    for account in logins.accounts() {
+        if let Some(hidden) = account.view(engine).as_deref().and_then(describe_hidden) {
+            line(&format!("user_{}_hidden", account.name()), &hidden);
+        }
+    }
 }
 
 /// Describes for people how clients reach the server.
@@ -354,18 +383,7 @@ impl Monitor {
             let password = serving.logins.as_ref().map_or("none", |_| "needed");
             line("password", &password);
             if let Some(logins) = &serving.logins {
-                line("users", &logins.users());
-                // Only those with a limit, so that a file with many users doesn't make this long.
-                for account in logins
-                    .accounts()
-                    .iter()
-                    .filter(|account| account.is_limited())
-                {
-                    line(
-                        &format!("user_{}", account.name()),
-                        &describe_account(account),
-                    );
-                }
+                describe_users(logins, &engine, &mut line);
             }
             if let Some(addresses) = self.addresses.get() {
                 describe_addresses(addresses, &mut line);
@@ -457,6 +475,9 @@ impl Monitor {
         }
         if let Some(disk) = &status.disk {
             line("log_file_bytes", &disk.log_bytes);
+            if disk.kept_log_bytes > 0 {
+                line("kept_log_file_bytes", &disk.kept_log_bytes);
+            }
             line(
                 "disk_free_bytes",
                 &format_args!("{} of {}", disk.free_bytes, disk.size_bytes),
@@ -542,6 +563,11 @@ impl Monitor {
             problems.push((Problem::ManySeries, warning.clone()));
         }
         problems.extend(missing_segments(status).map(|text| (Problem::SegmentsMissing, text)));
+        // A replica may still have the points of the primary's segments.
+        let has_replicas = self
+            .replication()
+            .is_some_and(|hub| !hub.replicas().is_empty());
+        problems.extend(given_up_problems(status, has_replicas));
         problems.extend(damaged_blocks(status).map(|text| (Problem::DamagedBlocks, text)));
         for log in &status.damaged_logs {
             // A missing log has nothing that could be kept.
@@ -707,6 +733,72 @@ fn missing_segments(status: &EngineStatus) -> Option<String> {
         }
     }
     Some(text)
+}
+
+/// Says, for each segment that can't be read, when it is given up, and which segments were given up.
+fn given_up_problems(
+    status: &EngineStatus,
+    has_replicas: bool,
+) -> impl Iterator<Item = (Problem, String)> + '_ {
+    let waits = status
+        .waiting_segments
+        .iter()
+        .map(move |wait| describe_wait(wait, has_replicas));
+    let given_up = status.given_up_segments.iter().map(describe_given_up);
+    waits
+        .chain(given_up)
+        .map(|text| (Problem::SegmentsMissing, text))
+}
+
+/// Says how long a segment has been tried, and when it is given up, with the ways to keep its points.
+fn describe_wait(wait: &SegmentWait, has_replicas: bool) -> String {
+    let path = format!("the segment {}", wait.path.display());
+    let tried = match wait.hours {
+        0 => String::new(),
+        1 => ", tried for 1 hour".to_owned(),
+        hours => format!(", tried for {hours} hours"),
+    };
+    let text = match (&wait.not_counted, wait.gives_up_at_ms) {
+        (Some(reason), _) => format!("{path}{tried}: it isn't given up, since {reason}"),
+        (None, _) if wait.is_held => format!(
+            "{path}{tried}: it isn't given up, since this server follows a primary. A new copy from there brings its \
+             points back"
+        ),
+        (None, Some(at)) => format!(
+            "{path}{tried}: given up at about {} unless it can be read by then, and its points then count as lost. \
+             To keep them, put the file back, or restore a backup",
+            UtcTime::from_millis(at)
+        ),
+        (None, None) => {
+            format!("{path}{tried}: never given up, since give_up_lost_files_days is 0")
+        }
+    };
+    if has_replicas && !wait.is_held {
+        return format!(
+            "{text}. A replica may still have the points: REPLICA PROMOTE on it saves them"
+        );
+    }
+    text
+}
+
+/// Says that a segment was given up since the start, and where its files are kept.
+fn describe_given_up(segment: &GivenUpSegment) -> String {
+    let kept: Vec<_> = segment
+        .kept
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let kept = match &kept[..] {
+        [] => "Nothing was left of its files".to_owned(),
+        kept => format!(
+            "What was left of its files is kept as {}",
+            kept.join(" and ")
+        ),
+    };
+    format!(
+        "segment {} was given up after {} hours of failed tries, so answers lack up to {} of its points. {kept}",
+        segment.number, segment.hours, segment.points
+    )
 }
 
 /// Says which blocks of segments in use are damaged. Once `nova-server repair` has taken them out, their notes stay,
@@ -1138,6 +1230,18 @@ fn describe_account(account: &Account) -> String {
     )
 }
 
+/// Says which names fit the metrics of a user but are calculated from others, at most ten of them, or nothing if there
+/// are none.
+fn describe_hidden(view: &crate::users::View) -> Option<String> {
+    let (count, text) = crate::logins::some_names(view.hidden().iter());
+    if count == 0 {
+        return None;
+    }
+    Some(format!(
+        "{text}: fit its metrics, but are calculated from others, so it is refused them and can learn only that they exist"
+    ))
+}
+
 /// Writes what the users with limits hold. Users without any are left out, so that many of them don't make it long.
 fn write_user_metrics(accounts: &[Arc<Account>], text: &mut Exposition) {
     let limited: Vec<_> = accounts
@@ -1232,6 +1336,11 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "nova_copies_healed",
         "Copies of small files, such as the manifest, that were missing, damaged, or older at a start, and were written again from the other copy.",
         metrics.copies_healed.get(),
+    );
+    text.counter(
+        "nova_segments_given_up",
+        "Segments whose files stayed missing or damaged for so long that they were given up while the server ran.",
+        metrics.segments_given_up.get(),
     );
     text.counter(
         "nova_log_cut_bytes",
@@ -1354,6 +1463,24 @@ struct Failing {
     failover: Option<bool>,
 }
 
+/// Says how many segments may be given up, and how soon the first is.
+fn write_give_up_status(status: &EngineStatus, text: &mut Exposition) {
+    let left = status
+        .waiting_segments
+        .iter()
+        .filter_map(|wait| wait.hours_left);
+    text.gauge(
+        "nova_segments_to_give_up",
+        "Segments that can't be read, and whose failed tries count toward giving them up.",
+        left.clone().count(),
+    );
+    text.gauge(
+        "nova_give_up_hours_left",
+        "The fewest hours of failed tries left before one of those segments is given up, or 0 if there are none.",
+        left.min().unwrap_or(0),
+    );
+}
+
 /// Writes how many queries may run, and what each may use, as it is now.
 fn write_query_limits(limits: ServerLimits, pressure: &Pressure, text: &mut Exposition) {
     text.gauge(
@@ -1437,6 +1564,7 @@ fn write_engine_status(engine: &Engine, failing: Failing, text: &mut Exposition)
         "Points in blocks that can't be read, as far as the indexes say.",
         status.missing_points,
     );
+    write_give_up_status(&status, text);
     text.gauge(
         "nova_segment_file_bytes",
         "Size of the segments on disk.",
@@ -1559,6 +1687,55 @@ mod tests {
         ServerLimits,
         writer::{Parts, WriteQueue},
     };
+
+    #[test]
+    fn the_status_says_when_a_segment_is_given_up_and_how_to_keep_it() {
+        let mut wait = nova_engine::SegmentWait {
+            number: 3,
+            path: "segments/00000000000000000003.seg".into(),
+            hours: 2,
+            since_ms: Some(0),
+            gives_up_at_ms: Some(7 * 24 * 60 * 60 * 1000),
+            not_counted: None,
+            is_held: false,
+            hours_left: Some(166),
+        };
+        assert_eq!(
+            super::describe_wait(&wait, false),
+            "the segment segments/00000000000000000003.seg, tried for 2 hours: given up at about \
+             1970-01-08 00:00:00 UTC unless it can be read by then, and its points then count as lost. To keep them, put \
+             the file back, or restore a backup"
+        );
+        wait.not_counted = Some("the disk is out of reach".to_owned());
+        wait.gives_up_at_ms = None;
+        assert_eq!(
+            super::describe_wait(&wait, false),
+            "the segment segments/00000000000000000003.seg, tried for 2 hours: it isn't given up, since the disk is \
+             out of reach"
+        );
+        wait.not_counted = None;
+        wait.is_held = true;
+        assert_eq!(
+            super::describe_wait(&wait, false),
+            "the segment segments/00000000000000000003.seg, tried for 2 hours: it isn't given up, since this server \
+             follows a primary. A new copy from there brings its points back"
+        );
+        wait.is_held = false;
+        wait.gives_up_at_ms = Some(0);
+        assert!(super::describe_wait(&wait, true).ends_with("REPLICA PROMOTE on it saves them"));
+        let given_up = nova_engine::GivenUpSegment {
+            number: 3,
+            kept: vec!["segments/00000000000000000003.index.lost-1".into()],
+            hours: 168,
+            points: 40,
+            at_ms: 0,
+        };
+        assert_eq!(
+            super::describe_given_up(&given_up),
+            "segment 3 was given up after 168 hours of failed tries, so answers lack up to 40 of its points. What was \
+             left of its files is kept as segments/00000000000000000003.index.lost-1"
+        );
+    }
 
     #[test]
     fn an_expired_certificate_isnt_valid_for_0_more_days() {

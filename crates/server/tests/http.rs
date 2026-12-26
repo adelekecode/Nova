@@ -1120,3 +1120,326 @@ async fn errors_below_prometheus_look_like_its_own() {
     let answer = client.get(&format!("{query}?query=1"), &headers).await;
     assert_eq!(prometheus_error(&answer).0, 403);
 }
+
+/// A user with `metrics` writes and reads only those, and is refused what is about all series.
+#[tokio::test]
+async fn a_user_with_metrics_only_reaches_those() {
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    let entry = |name: &str, rights: &[Right]| {
+        let password = Password::new(format!("the-password-of-{name}")).unwrap();
+        describe_user(name, rights, &password).unwrap()
+    };
+    let text = entry("team", &[Right::Read, Right::Write])
+        + "metrics = [\"team_*\"]\n"
+        + &entry("admin", &[Right::Read, Right::Write, Right::Admin]);
+    std::fs::write(&file, text).unwrap();
+    let settings = Settings {
+        users: Some(Users::default().with_file(&file).unwrap()),
+        ..Settings::default()
+    };
+    let server = Server::start_with(settings).await;
+    let login = |name: &str| {
+        let pair = format!("{name}:the-password-of-{name}");
+        format!("Authorization: Basic {}\r\n", base64(&pair))
+    };
+    let (team, admin) = (login("team"), login("admin"));
+    let mut client = server.connect().await;
+    let written = "other_cpu{secret=\"s\"} 1000 2\nteam_cpu{a=\"b\"} 1000 2\n";
+    let written = client.post("/v1/write", &admin, written).await;
+    assert_eq!(written.status, 200, "{written:?}");
+
+    // A batch with another's metric is refused whole, with only the name that was sent.
+    let refused = "team_cpu{a=\"b\"} 3 4\nother_cpu 3 4\n";
+    let answer = client.post("/v1/write", &team, refused).await;
+    assert_eq!(answer.code(), "NOPERM", "{answer:?}");
+    let expected = "your user may not use the metric other_cpu";
+    assert!(answer.body.contains(expected), "{answer:?}");
+    let answer = client
+        .post("/v1/write", &team, "team_cpu{a=\"b\"} 5 6\n")
+        .await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let answer = client.post("/v1/query", &team, "team_cpu 0 9999").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert!(
+        !answer.body.contains("\"3\"") && answer.body.contains("team_cpu"),
+        "{answer:?}"
+    );
+    for query in ["other_cpu 0 9999", "missing 0 9999"] {
+        let answer = client.post("/v1/query", &team, query).await;
+        assert_eq!(answer.code(), "NOPERM", "{answer:?}");
+    }
+
+    // PromQL finds only the series of the user's metrics, as if there were no others.
+    let prometheus = [
+        ("query?query=team_cpu&time=2", "team_cpu"),
+        ("query?query=count(%7Ba%3D%22b%22%7D)&time=2", "\"1\""),
+        ("query?query=other_cpu&time=2", "\"result\":[]"),
+        ("labels", "\"a\""),
+        ("label/__name__/values", "\"team_cpu\""),
+        ("series?match%5B%5D=%7Ba%3D%22b%22%7D", "team_cpu"),
+    ];
+    for (path, expected) in prometheus {
+        let path = format!("/prometheus/api/v1/{path}");
+        let answer = client.get(&path, &team).await;
+        assert_eq!(answer.status, 200, "{path}: {answer:?}");
+        assert!(answer.body.contains(expected), "{path}: {answer:?}");
+        for hidden in ["other_cpu\"", "secret"] {
+            assert!(!answer.body.contains(hidden), "{path}: {answer:?}");
+        }
+    }
+    let answer = client.get("/prometheus/api/v1/labels", &admin).await;
+    assert!(answer.body.contains("secret"), "{answer:?}");
+}
+
+/// Starts a server with the user `team`, which may only use the metrics `team_*`, and `admin`. Returns the headers
+/// with which they log in.
+async fn start_with_team() -> (Server, String, String, TempDir) {
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("users.toml");
+    let entry = |name: &str, rights: &[Right]| {
+        let password = Password::new(format!("the-password-of-{name}")).unwrap();
+        describe_user(name, rights, &password).unwrap()
+    };
+    let text = entry("team", &[Right::Read, Right::Write])
+        + "metrics = [\"team_*\"]\n"
+        + &entry("admin", &[Right::Read, Right::Write, Right::Admin]);
+    std::fs::write(&file, text).unwrap();
+    let settings = Settings {
+        users: Some(Users::default().with_file(&file).unwrap()),
+        ..Settings::default()
+    };
+    let server = Server::start_with(settings).await;
+    let login = |name: &str| {
+        let pair = format!("{name}:the-password-of-{name}");
+        format!("Authorization: Basic {}\r\n", base64(&pair))
+    };
+    (server, login("team"), login("admin"), directory)
+}
+
+/// A name outside the metrics of a user is in no answer to it, nor in a header or an error, whatever it asks.
+#[tokio::test]
+async fn names_outside_a_users_metrics_are_in_no_answer() {
+    const HIDDEN: [&str; 2] = ["zq_unique_metric", "zq_unique_value"];
+    let (server, team, admin, _directory) = start_with_team().await;
+    let mut client = server.connect().await;
+    let written = "zq_unique_metric{a=\"b\",zq_unique_label=\"zq_unique_value\"} 1000 2\n\
+                   team_cpu{a=\"b\"} 1000 2\nother{a=\"zq_unique_value\"} 1000 2\n";
+    let answer = client.post("/v1/write", &admin, written).await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+
+    let posts = [
+        ("/v1/write", "team_cpu{a=\"b\"} 2000 3\n"),
+        ("/v1/write", "other_cpu 2000 3\n"),
+        ("/v1/write", "not a line"),
+        ("/v1/query", "team_cpu 0 9999"),
+        ("/v1/query", "team_missing 0 9999"),
+        ("/v1/query", "other_cpu 0 9999"),
+        ("/v1/query", "nonsense"),
+        ("/prometheus/api/v1/query", "query=%7Ba%3D%22b%22%7D&time=2"),
+        (
+            "/prometheus/api/v1/series",
+            "match%5B%5D=%7Ba%3D~%22.%2B%22%7D",
+        ),
+        ("/prometheus/api/v1/labels", ""),
+    ];
+    let encoded = |text: &str| {
+        text.replace('{', "%7B")
+            .replace('}', "%7D")
+            .replace('"', "%22")
+    };
+    let queries = [
+        "team_cpu",
+        "{a=\"b\"}",
+        "{a=~\".+\"}",
+        "{__name__=~\".+\"}",
+        "count by (__name__, zq_unique_label) ({a=~\".*\"})",
+        "{a=\"zq_unique_value\"}",
+        "nonsense(",
+    ];
+    let mut gets: Vec<String> = Vec::new();
+    for query in queries {
+        let query = encoded(query).replace('+', "%2B").replace(' ', "%20");
+        gets.push(format!("/prometheus/api/v1/query?query={query}&time=2"));
+        gets.push(format!(
+            "/prometheus/api/v1/query_range?query={query}&start=0&end=2&step=1"
+        ));
+        gets.push(format!("/prometheus/api/v1/series?match[]={query}").replace("[]", "%5B%5D"));
+        gets.push(format!("/prometheus/api/v1/labels?match%5B%5D={query}"));
+    }
+    for listed in ["__name__", "a", "zq_unique_label"] {
+        gets.push(format!("/prometheus/api/v1/label/{listed}/values"));
+    }
+    for path in [
+        "/prometheus/api/v1/labels",
+        "/prometheus/api/v1/status/buildinfo",
+        "/prometheus/api/v1/metadata",
+        "/prometheus/api/v1/rules",
+        "/prometheus/api/v1/nothing",
+        "/health",
+        "/ready",
+        "/nothing",
+    ] {
+        gets.push(path.to_owned());
+    }
+    let mut answers = Vec::new();
+    for (path, body) in posts {
+        let answer = client.post(path, &team, body).await;
+        answers.push((format!("POST {path} {body}"), answer));
+        client = server.connect().await;
+    }
+    for path in &gets {
+        let answer = client.get(path, &team).await;
+        answers.push((format!("GET {path}"), answer));
+        client = server.connect().await;
+    }
+    for series in [
+        prometheus::series("team_up", &[("a", "b")], vec![(1, 1.0)]),
+        prometheus::series("other_up", &[("a", "b")], vec![(1, 1.0)]),
+    ] {
+        let answer = prometheus::send_as(&mut client, &team, vec![series]).await;
+        answers.push(("remote write".to_owned(), answer));
+        client = server.connect().await;
+    }
+    for (asked, answer) in &answers {
+        for hidden in HIDDEN {
+            let whole = format!("{}{}", answer.head, answer.body);
+            assert!(!whole.contains(hidden), "{asked}: {answer:?}");
+        }
+    }
+    // The admin, who may use every metric, finds them, so that the test isn't empty.
+    let answer = client.get("/prometheus/api/v1/labels", &admin).await;
+    assert!(answer.body.contains("zq_unique_label"), "{answer:?}");
+}
+
+/// The values of a series that `TS.CREATERULE` calculates from another metric can't be read by a user whose metrics
+/// its name fits, in any way, and lists without names leave it out.
+#[tokio::test]
+async fn a_series_calculated_from_another_metric_is_read_in_no_way() {
+    const SECRET: &str = "4242";
+    let (server, team, _, _directory) = start_with_team().await;
+    let mut redis = open(&server, "admin", true).await;
+    for command in [
+        "TS.ADD team_cpu 1000 1 LABELS a b",
+        "TS.CREATE other_cpu LABELS a b",
+        "TS.CREATE team_copy LABELS a b",
+        "TS.CREATERULE other_cpu team_copy AGGREGATION max 1000",
+        "TS.ADD other_cpu 1000 4242",
+        "TS.ADD other_cpu 2500 1",
+    ] {
+        let answer = ask(&mut redis, command, true).await;
+        assert!(!answer.starts_with('-'), "{command}: {answer}");
+    }
+    // The admin reads it, so that the test isn't empty.
+    let answer = ask(&mut redis, "TS.GET team_copy", true).await;
+    assert!(answer.contains(SECRET), "{answer}");
+
+    let mut redis = open(&server, "team", true).await;
+    let mut nova = open(&server, "team", false).await;
+    let mut answers = Vec::new();
+    for command in [
+        "TS.GET team_copy",
+        "TS.RANGE team_copy - +",
+        "TS.INFO team_copy",
+        "TS.INFO other_cpu",
+    ] {
+        let answer = ask(&mut redis, command, true).await;
+        assert!(answer.starts_with("-NOPERM "), "{command}: {answer}");
+        answers.push((command, answer, true));
+    }
+    for command in ["RANGE team_copy 0 9999", "QUERY team_copy 0 9999"] {
+        let answer = ask(&mut nova, command, false).await;
+        assert!(answer.starts_with("ERR NOPERM "), "{command}: {answer}");
+        answers.push((command, answer, true));
+    }
+    // Without the name, the user's own series are there, and this one isn't.
+    for command in ["TS.MGET FILTER a=b", "TS.MRANGE - + FILTER a=b"] {
+        let answer = ask(&mut redis, command, true).await;
+        assert!(answer.contains("team_cpu"), "{command}: {answer}");
+        answers.push((command, answer, false));
+    }
+    let answer = ask(&mut redis, "TS.INFO team_cpu", true).await;
+    assert!(answer.starts_with("*16\r\n"), "{answer}");
+    answers.push(("TS.INFO team_cpu", answer, false));
+    for command in [
+        "LIST METRICS",
+        "LIST LABELS",
+        "LIST VALUES a",
+        "TOP METRICS",
+        "TOP VALUES a",
+    ] {
+        let answer = ask(&mut nova, command, false).await;
+        assert!(!answer.starts_with("ERR"), "{command}: {answer}");
+        answers.push((command, answer, false));
+    }
+    // The answers for Prometheus are only shown to hold neither the value nor the name where they don't name it: until
+    // the rollup has stored the value, which takes minutes, an admin gets empty answers from them as well.
+    let mut client = server.connect().await;
+    for path in [
+        "/prometheus/api/v1/query?query=team_copy&time=3",
+        "/prometheus/api/v1/query_range?query=team_copy&start=0&end=3&step=1",
+        "/prometheus/api/v1/query?query=%7Ba%3D%22b%22%7D&time=3",
+        "/prometheus/api/v1/series?match%5B%5D=%7Ba%3D%22b%22%7D",
+        "/prometheus/api/v1/label/__name__/values",
+    ] {
+        let answer = client.get(path, &team).await;
+        let named = path.contains("team_copy");
+        answers.push((path, format!("{} {}", answer.status, answer.body), named));
+        client = server.connect().await;
+    }
+    let answer = client.post("/v1/query", &team, "team_copy 0 9999").await;
+    assert_eq!(answer.status, 403, "{answer:?}");
+    answers.push(("/v1/query", answer.body, true));
+    for (asked, answer, named) in answers {
+        assert!(!answer.contains(SECRET), "{asked}: {answer}");
+        assert!(named || !answer.contains("team_copy"), "{asked}: {answer}");
+    }
+    // The admin finds the name in lists.
+    let mut nova = open(&server, "admin", false).await;
+    let answer = ask(&mut nova, "LIST METRICS", false).await;
+    assert!(answer.contains("team_copy"), "{answer}");
+}
+
+/// Returns a command in the protocol of Redis.
+fn resp(command: &str) -> String {
+    let words: Vec<_> = command.split(' ').collect();
+    let mut text = format!("*{}\r\n", words.len());
+    for word in words {
+        let _ = write!(text, "${}\r\n{word}\r\n", word.len());
+    }
+    text
+}
+
+/// Opens a connection to the address for Nova's own protocol and that of Redis, logged in as a user of
+/// [`start_with_team`].
+async fn open(server: &Server, user: &str, is_resp: bool) -> TcpStream {
+    let mut stream = TcpStream::connect(server.nova_address).await.unwrap();
+    let login = format!("AUTH {user} the-password-of-{user}");
+    let (login, ok) = if is_resp {
+        (resp(&login), "+OK\r\n")
+    } else {
+        (login + "\n", "OK\n")
+    };
+    stream.write_all(login.as_bytes()).await.unwrap();
+    let mut answer = vec![0; ok.len()];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(answer, ok.as_bytes());
+    stream
+}
+
+/// Returns the whole answer to a command, which ends where the one to `PING` after it begins.
+async fn ask(stream: &mut TcpStream, command: &str, is_resp: bool) -> String {
+    let (request, end) = if is_resp {
+        (resp(command) + &resp("PING"), "+PONG\r\n")
+    } else {
+        (format!("{command}\nPING\n"), "PONG\n")
+    };
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(end.as_bytes()) {
+        let read = timeout(PATIENCE, stream.read_buf(&mut answer));
+        assert_ne!(read.await.expect("an answer in time").unwrap(), 0);
+    }
+    answer.truncate(answer.len() - end.len());
+    String::from_utf8(answer).unwrap()
+}

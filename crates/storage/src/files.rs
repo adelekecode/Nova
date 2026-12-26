@@ -23,6 +23,14 @@ pub const TEMPORARY_SUFFIX: &str = ".tmp";
 /// disk has written all of that, and writes wait for the log.
 const PART_BYTES: usize = 4 << 20;
 
+/// After how many bytes of a part the system is asked to start writing them to the disk, without waiting.
+///
+/// Otherwise all of a part reaches the disk at once when it is synchronized, and a synchronization of the log that comes
+/// just after it waits for all of it: 4 MiB take 34 ms at 125 MB/s. A part is a whole number of pieces. Only Linux does
+/// something with the request. The model in `slow_disk_model.rs` shows shorter waits, but what a real Linux disk gains
+/// is not measured yet.
+const PIECE_BYTES: usize = 512 << 10;
+
 /// A file that appears under its final name only once it is complete and durable.
 ///
 /// It is written under a temporary name, which is removed if the file is dropped unpublished. A
@@ -34,6 +42,8 @@ pub struct UnpublishedFile {
     output: BufWriter<Watched<File>>,
     /// Bytes written since the file was last synchronized.
     unsynced: usize,
+    /// Where the next byte goes.
+    position: u64,
     renamed: bool,
 }
 
@@ -47,6 +57,7 @@ impl UnpublishedFile {
             temporary,
             output: BufWriter::new(Watched(file)),
             unsynced: 0,
+            position: 0,
             renamed: false,
         })
     }
@@ -67,15 +78,28 @@ impl UnpublishedFile {
     }
 
     fn write_parts(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        while self.unsynced + bytes.len() >= PART_BYTES {
-            let (part, rest) = bytes.split_at(PART_BYTES - self.unsynced);
-            self.output.write_all(part)?;
+        loop {
+            let room = PIECE_BYTES - self.unsynced % PIECE_BYTES;
+            if bytes.len() < room {
+                break;
+            }
+            let (piece, rest) = bytes.split_at(room);
+            self.output.write_all(piece)?;
             self.output.flush()?;
-            on_disk(|| sync::file(&self.output.get_ref().0))?;
-            self.unsynced = 0;
+            self.unsynced += piece.len();
+            self.position += piece.len() as u64;
+            let file = &self.output.get_ref().0;
+            if self.unsynced == PART_BYTES {
+                on_disk(|| sync::file(file))?;
+                self.unsynced = 0;
+            } else {
+                let start = self.position.saturating_sub(PIECE_BYTES as u64);
+                on_disk(|| sync::start_write_back(file, start, PIECE_BYTES as u64));
+            }
             bytes = rest;
         }
         self.unsynced += bytes.len();
+        self.position += bytes.len() as u64;
         self.output.write_all(bytes)
     }
 
@@ -84,6 +108,7 @@ impl UnpublishedFile {
         self.output
             .seek(SeekFrom::Start(0))
             .map_err(|error| StorageError::io(&self.temporary, error))?;
+        self.position = 0;
         self.write(bytes)
     }
 
@@ -141,7 +166,8 @@ pub fn keep_original(path: &Path) -> Result<PathBuf, StorageError> {
     keep_as(path, "damaged")
 }
 
-/// Does the same as [`keep_original`], with another word at the end of the name.
+/// Does the same as [`keep_original`], with another word at the end of the name. A second name that already is the file,
+/// or a complete copy of it, is used again, so that repeating this after a later step failed adds no files.
 pub fn keep_as(path: &Path, word: &str) -> Result<PathBuf, StorageError> {
     let mut number = 1;
     loop {
@@ -149,6 +175,10 @@ pub fn keep_as(path: &Path, word: &str) -> Result<PathBuf, StorageError> {
         let is_used = backup
             .try_exists()
             .map_err(|error| StorageError::io(&backup, error))?;
+        if is_used && is_same_file(path, &backup)? {
+            sync_parent(&backup)?;
+            return Ok(backup);
+        }
         if !is_used {
             if fs::hard_link(path, &backup).is_ok() {
                 sync_parent(&backup)?;
@@ -158,6 +188,43 @@ pub fn keep_as(path: &Path, word: &str) -> Result<PathBuf, StorageError> {
             return Ok(backup);
         }
         number += 1;
+    }
+}
+
+/// Returns whether two names are of the same file, or of files with the same bytes.
+fn is_same_file(one: &Path, other: &Path) -> Result<bool, StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let first = fs::metadata(one).map_err(|error| StorageError::io(one, error))?;
+        let second = fs::metadata(other).map_err(|error| StorageError::io(other, error))?;
+        if (first.dev(), first.ino()) == (second.dev(), second.ino()) {
+            return Ok(true);
+        }
+        if first.len() != second.len() {
+            return Ok(false);
+        }
+    }
+    let open = |path: &Path| {
+        File::open(path)
+            .map(io::BufReader::new)
+            .map_err(|error| StorageError::io(path, error))
+    };
+    let (mut first, mut second) = (open(one)?, open(other)?);
+    loop {
+        let (left, right) = (
+            io::BufRead::fill_buf(&mut first).map_err(|error| StorageError::io(one, error))?,
+            io::BufRead::fill_buf(&mut second).map_err(|error| StorageError::io(other, error))?,
+        );
+        let length = left.len().min(right.len());
+        if left[..length] != right[..length] {
+            return Ok(false);
+        }
+        if length == 0 {
+            return Ok(left.is_empty() && right.is_empty());
+        }
+        io::BufRead::consume(&mut first, length);
+        io::BufRead::consume(&mut second, length);
     }
 }
 
@@ -244,7 +311,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{copy, disk_space, keep_original};
+    use super::{copy, disk_space, keep_as, keep_original};
 
     #[cfg(unix)]
     mod parts {
@@ -259,11 +326,11 @@ mod tests {
             thread,
         };
 
-        use nova_wal::sync::watch::{Synced, Watch, watch};
+        use nova_wal::sync::watch::{Synced, Watch, watch, watch_write_back};
         use tempfile::tempdir;
 
         use crate::{
-            files::{PART_BYTES, UnpublishedFile},
+            files::{PART_BYTES, PIECE_BYTES, UnpublishedFile},
             watch::{OperationWatch, watch_thread},
         };
 
@@ -314,6 +381,45 @@ mod tests {
             assert_eq!(sizes.lock().unwrap()[..3], parts);
             assert_eq!(sizes.lock().unwrap()[3..], [bytes.len()]);
             assert!(fs::read(&path).unwrap() == bytes);
+        }
+
+        #[test]
+        fn each_piece_of_a_part_is_started_on_its_way_to_the_disk() {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("1.seg");
+            let mut file = UnpublishedFile::create(path).unwrap();
+            let number = fs::metadata(&file.temporary).unwrap().ino();
+            let (sizes, _watch) = sizes(&file.temporary, usize::MAX);
+            let started = Arc::new(Mutex::new(Vec::new()));
+            let noted = Arc::clone(&started);
+            let _write_back = watch_write_back(move |file, offset, len| {
+                let file = file.metadata().unwrap();
+                if file.ino() == number {
+                    noted.lock().unwrap().push((offset, len, file.len()));
+                }
+            });
+            // Writes that end inside a piece, at its end, and across several pieces and a part.
+            file.write(&vec![1; PIECE_BYTES - 1]).unwrap();
+            assert!(started.lock().unwrap().is_empty());
+            file.write(&[1]).unwrap();
+            file.write(&vec![1; PART_BYTES + PIECE_BYTES + 7]).unwrap();
+            file.publish().unwrap();
+            let piece = PIECE_BYTES as u64;
+            let pieces = PART_BYTES / PIECE_BYTES;
+            // Every piece of the first part but its last, which the part's synchronization writes, and the two whole pieces
+            // of the next part. Each was in the file before.
+            let expected: Vec<_> = (1..pieces)
+                .chain([pieces + 1, pieces + 2])
+                .map(|piece_number| {
+                    let end = piece * piece_number as u64;
+                    (end - piece, piece, end)
+                })
+                .collect();
+            assert_eq!(*started.lock().unwrap(), expected);
+            assert_eq!(
+                *sizes.lock().unwrap(),
+                [PART_BYTES, PART_BYTES + 2 * PIECE_BYTES + 7]
+            );
         }
 
         #[test]
@@ -417,6 +523,26 @@ mod tests {
             assert_eq!(fs::read(&backup).unwrap(), [number]);
             fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn a_name_that_already_keeps_the_file_is_used_again() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("1.seg");
+        fs::write(&path, b"some points").unwrap();
+        let first = keep_as(&path, "lost").unwrap();
+        assert!(first.ends_with("1.seg.lost-1"));
+        assert_eq!(keep_as(&path, "lost").unwrap(), first);
+        // Where there are no hard links, a complete copy is used again, but not a part of one.
+        fs::remove_file(&first).unwrap();
+        fs::write(&first, b"some").unwrap();
+        let second = keep_as(&path, "lost").unwrap();
+        assert!(second.ends_with("1.seg.lost-2"));
+        fs::remove_file(&second).unwrap();
+        fs::write(&second, b"some points").unwrap();
+        assert_eq!(keep_as(&path, "lost").unwrap(), second);
+        let names = fs::read_dir(directory.path()).unwrap().count();
+        assert_eq!(names, 3);
     }
 
     #[test]

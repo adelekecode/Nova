@@ -82,6 +82,7 @@ SERIES_REFUSED: Nova stored 1997 of 2000 samples. Refused: 3 samples in 3 series
 | `series_limit` | Raise `max_series`, or the [other limits](OPERATIONS.md#configuration-file) on series. Often, one label has far too many values |
 | `histogram` | Nova can't store native histograms. Remove `send_native_histograms` |
 | `exemplar` | Nova can't store exemplars. Remove `send_exemplars` |
+| `not_allowed` | The user in `basic_auth` may only use some metrics, with [`metrics`](OPERATIONS.md#users) in `users_file`. Send the others with another user, or leave them out with `write_relabel_configs` |
 
 Nothing is ever shortened, because two series could become one that way.
 

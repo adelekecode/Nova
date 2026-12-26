@@ -58,8 +58,8 @@ export interface Rollup {
   complete?: number;
   /** Values before this time can't change anymore. */
   frozen?: number;
-  /** How many files still have points that may not be in the values. */
-  waitingSegments: number;
+  /** How many files still have points that may not be in the values. Missing for a user that may only use some metrics. */
+  waitingSegments?: number;
 }
 
 /** A complete backup, as `BACKUP START` describes it. */

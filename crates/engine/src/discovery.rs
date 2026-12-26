@@ -6,13 +6,13 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     sync::Arc,
 };
 
 use nova_index::{Matcher, Part};
 use nova_query::{Cancellation, Execution, Limits, QueryError, SystemClock};
-use nova_types::{Counted, Listed, NameKind, Selector, SeriesKey};
+use nova_types::{Counted, Listed, MetricName, NameKind, Selector, SeriesKey};
 
 use crate::{Description, Engine, view::index_error};
 
@@ -21,6 +21,9 @@ const PER_PART: usize = 256;
 /// How many series to add up the memory of before writes get a turn. This takes longer for each, because it looks
 /// at all of its labels.
 const PER_MEMORY_PART: usize = 64;
+
+/// Decides which metrics a list or a count may look at. Series of others are left out, as if they weren't there.
+pub type Metrics<'a> = &'a dyn Fn(&str) -> bool;
 
 /// Part of a list, in ascending order of the names' bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,6 +109,183 @@ impl Engine {
         Ok(found.finish())
     }
 
+    /// Lists as [`Engine::list`] does, but only what series of the metrics that `metrics` accepts have.
+    ///
+    /// A list of metrics goes through the names of all metrics. Without a selector, a list of labels or values goes
+    /// through every series of those metrics, as `LIST SERIES` would for each of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Engine::list`].
+    pub fn list_of(
+        &self,
+        listed: &Listed,
+        after: Option<&str>,
+        limit: usize,
+        limits: &Limits,
+        cancellation: &Cancellation,
+        metrics: Metrics<'_>,
+    ) -> Result<Names, QueryError> {
+        let execution = Execution::new(limits, &SystemClock, cancellation);
+        let mut found = Smallest::new(after, limit, limits);
+        match listed {
+            Listed::Metrics => {
+                let names = self.metrics_of(&execution, metrics)?;
+                names.iter().try_for_each(|name| found.add(name))?;
+            }
+            Listed::Labels(None) => {
+                self.for_each_of(&execution, metrics, |series, description| {
+                    let described = description.map_or(&[][..], |description| &description.labels);
+                    let names = series.labels.iter().map(|(name, _)| name);
+                    let mut names = names.chain(described.iter().map(|(name, _)| name.as_str()));
+                    names.try_for_each(|name| found.add(name))
+                })?;
+            }
+            Listed::Values {
+                label,
+                selector: None,
+            } => {
+                self.for_each_of(&execution, metrics, |series, description| {
+                    label_of(series, description, label).map_or(Ok(()), |value| found.add(value))
+                })?;
+            }
+            // A selector has one metric.
+            Listed::Labels(Some(selector))
+            | Listed::Values {
+                selector: Some(selector),
+                ..
+            }
+            | Listed::Series(selector)
+                if !metrics(selector.metric.as_str()) => {}
+            _ => return self.list(listed, after, limit, limits, cancellation),
+        }
+        Ok(found.finish())
+    }
+
+    /// Returns what [`Engine::largest`] returns, but counts only series of the metrics that `metrics` accepts.
+    ///
+    /// For metrics, this reads the counts that the index keeps. For labels and values, it goes through every series
+    /// of those metrics, as `LIST SERIES` would for each of them, and also counts those without points.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Engine::largest`].
+    pub fn largest_of(
+        &self,
+        kind: &NameKind,
+        limit: usize,
+        limits: &Limits,
+        cancellation: &Cancellation,
+        metrics: Metrics<'_>,
+    ) -> Result<Vec<Counted>, QueryError> {
+        if *kind == NameKind::Metric {
+            return self.count_names(kind, limit, limits, cancellation, metrics);
+        }
+        let execution = Execution::new(limits, &SystemClock, cancellation);
+        let mut memory = NameBytes::new(limits);
+        // How many series have each name, and its values if it is a label.
+        let mut counted: HashMap<String, (usize, HashSet<String>)> = HashMap::new();
+        self.for_each_of(&execution, metrics, |series, description| {
+            let described = description.map_or(&[][..], |description| &description.labels);
+            let labels = series.labels.iter();
+            let labels = labels.chain(
+                described
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            );
+            // A label can be in both, and counts once for the series.
+            let mut seen = HashSet::new();
+            for (name, value) in labels {
+                let counted_name = match kind {
+                    NameKind::ValueOf(label) if label == name => value,
+                    NameKind::ValueOf(_) => continue,
+                    _ => name,
+                };
+                if !seen.insert(counted_name) {
+                    continue;
+                }
+                if !counted.contains_key(counted_name) {
+                    memory.add(counted_name)?;
+                }
+                let entry = counted.entry(counted_name.to_owned()).or_default();
+                entry.0 += 1;
+                if matches!(kind, NameKind::Label) && entry.1.insert(value.to_owned()) {
+                    memory.add(value)?;
+                }
+            }
+            Ok(())
+        })?;
+        let mut found = Largest {
+            limit,
+            names: BTreeSet::new(),
+            memory: NameBytes::new(limits),
+        };
+        for (name, (series, values)) in counted {
+            let values = values.len();
+            found.add(Counted {
+                name,
+                series,
+                values,
+            })?;
+        }
+        Ok(found.finish())
+    }
+
+    /// Returns the names of the metrics that `metrics` accepts and that some series have, also only in descriptions.
+    fn metrics_of(
+        &self,
+        execution: &Execution,
+        metrics: Metrics<'_>,
+    ) -> Result<BTreeSet<String>, QueryError> {
+        let mut found = BTreeSet::new();
+        let mut memory = NameBytes::new(execution.limits());
+        let descriptions = &self.shared.descriptions;
+        let mut add = |part: &dyn Fn(Option<&str>) -> Part<Counted, String>| {
+            let mut after: Option<String> = None;
+            loop {
+                execution.check()?;
+                let Part { items, next } = part(after.as_deref());
+                for name in items {
+                    if metrics(&name.name) && !found.contains(&name.name) {
+                        memory.add(&name.name)?;
+                        found.insert(name.name);
+                    }
+                }
+                if next.is_none() {
+                    return Ok::<_, QueryError>(());
+                }
+                after = next;
+            }
+        };
+        add(&|after| self.indexed_names(&NameKind::Metric, after, PER_PART))?;
+        add(&|after| {
+            let names = descriptions.names_after(&NameKind::Metric, after, PER_PART);
+            part_of(names, PER_PART)
+        })?;
+        Ok(found)
+    }
+
+    /// Calls a function for every series of the metrics that `metrics` accepts, as [`Engine::for_each_match`] does.
+    fn for_each_of(
+        &self,
+        execution: &Execution,
+        metrics: Metrics<'_>,
+        mut found: impl FnMut(&Arc<SeriesKey>, Option<&Description>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        for name in self.metrics_of(execution, metrics)? {
+            // The name was in the index or a description, so it is valid.
+            let Ok(metric) = MetricName::new(name) else {
+                continue;
+            };
+            let selector = Selector {
+                metric,
+                matchers: Vec::new(),
+            };
+            self.for_each_match(&selector, execution, &mut found)?;
+        }
+        Ok(())
+    }
+
     /// Lists the first `limit` names that series with points have in their keys. Unlike [`Engine::list`], this leaves
     /// out what only descriptions have.
     ///
@@ -144,6 +324,18 @@ impl Engine {
         limits: &Limits,
         cancellation: &Cancellation,
     ) -> Result<Vec<Counted>, QueryError> {
+        self.count_names(kind, limit, limits, cancellation, &|_| true)
+    }
+
+    /// Returns what [`Engine::largest`] returns, but only names that `names` accepts.
+    fn count_names(
+        &self,
+        kind: &NameKind,
+        limit: usize,
+        limits: &Limits,
+        cancellation: &Cancellation,
+        names_wanted: Metrics<'_>,
+    ) -> Result<Vec<Counted>, QueryError> {
         let execution = Execution::new(limits, &SystemClock, cancellation);
         let mut found = Largest {
             limit,
@@ -177,7 +369,7 @@ impl Engine {
                 }
             }
             // Descriptions also have the names in the keys of series without points, which don't count.
-            names.retain(|_, name| name.series > 0);
+            names.retain(|_, name| name.series > 0 && names_wanted(&name.name));
             names.into_values().try_for_each(|name| found.add(name))?;
             if end.is_none() {
                 return Ok(found.finish());

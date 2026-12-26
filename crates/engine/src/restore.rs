@@ -93,6 +93,8 @@ pub struct RestoreReport {
     pub left_out: Vec<(PathBuf, String)>,
     /// The files with limits that were missing or damaged in the backup, and that the new database has empty instead.
     pub without: Vec<LimitFile>,
+    /// Where a restore with the logs of the old data directory stopped. Its first start replays them.
+    pub logs: Option<Stopped>,
 }
 
 /// Points of a new database that have expired.
@@ -154,6 +156,8 @@ enum Step {
     Segment,
     /// Everything but the manifest is there.
     Files,
+    /// Some changes from the logs after the backup were carried out, or all. The manifest is there.
+    Changes,
     /// Only the marker has to go.
     Manifest,
 }
@@ -174,7 +178,31 @@ pub fn restore(
     directory: &Path,
     options: RestoreOptions,
 ) -> Result<RestoreReport, EngineError> {
-    restore_at(system_time(), backup, directory, options, |_| Ok(()))
+    restore_at(system_time(), backup, directory, options, None, |_| Ok(()))
+}
+
+/// Restores a backup as [`restore`] does, and then the changes after it, up to a chosen moment, from the logs of the
+/// data directory that it was made of. Those logs are only read, and that directory is locked meanwhile, so its server
+/// mustn't run. The changes are carried out in order, as a replica carries out those of its primary.
+///
+/// # Errors
+///
+/// Returns an error as [`restore`] does, and refuses without writing anything if the backup doesn't say where its logs
+/// begin, or the logs don't reach the moment: a log is missing, belongs to another history, or is damaged before it.
+pub fn restore_with_logs(
+    backup: &Path,
+    directory: &Path,
+    options: RestoreOptions,
+    logs: &RestoreLogs,
+) -> Result<RestoreReport, EngineError> {
+    restore_at(
+        system_time(),
+        backup,
+        directory,
+        options,
+        Some(logs),
+        |_| Ok(()),
+    )
 }
 
 fn restore_at(
@@ -182,6 +210,7 @@ fn restore_at(
     backup: &Path,
     directory: &Path,
     options: RestoreOptions,
+    logs_options: Option<&RestoreLogs>,
     reach: impl Fn(Step) -> io::Result<()>,
 ) -> Result<RestoreReport, EngineError> {
     let reach = |step| reach(step).map_err(|error| at(directory, error));
@@ -200,7 +229,34 @@ fn restore_at(
         }
     };
     check_directory(backup, directory)?;
-    check_room(checked.backup.bytes(), directory, options.disk)?;
+    // Before anything is written, so that a refusal leaves nothing.
+    let planned = match logs_options {
+        Some(logs_options) => {
+            // A backup moves every point to segments first, so its deletions are from earlier logs.
+            let first_log = RestoreWriter::first_log_of(backup)?;
+            if let Some(last) = Deletions::load(backup)?.last_log()
+                && last > first_log
+            {
+                return Err(EngineError::RestoreRefused(format!(
+                    "the deletions of the backup begin in log {last}, after its first log {first_log}, so its logs \
+                     can't be replayed. Restore it without --logs"
+                )));
+            }
+            let (stopped, parts) = until::plan(
+                backup,
+                first_log,
+                checked.backup.timestamp,
+                now,
+                logs_options,
+            )?;
+            Some((stopped, parts))
+        }
+        None => None,
+    };
+    let log_bytes = planned
+        .as_ref()
+        .map_or(0, |(_, parts)| parts.iter().map(|part| part.cut).sum());
+    check_room(checked.backup.bytes() + log_bytes, directory, options.disk)?;
 
     sync::create_directory(directory, MARKER_FILE_NAME).map_err(|error| at(directory, error))?;
     // First of all, so that the directory is never taken for a database without points.
@@ -212,7 +268,7 @@ fn restore_at(
     created
         .and_then(|_| sync::parent(&marker))
         .map_err(|error| at(&marker, error))?;
-    let _lock = lock_directory(directory)?;
+    let lock = lock_directory(directory)?;
     // Before the files that need it.
     nova_storage::needs::note(directory, nova_storage::needs::needed(backup))
         .map_err(|error| at(directory, error))?;
@@ -224,11 +280,17 @@ fn restore_at(
         restore.add_segment(number)?;
         reach(Step::Segment)?;
     }
-    let report = restore.report;
+    let mut report = restore.report;
     let (writer, first_log) = (restore.writer, restore.first_log);
     add_logs(directory, first_log)?;
     reach(Step::Files)?;
     writer.finish(first_log)?;
+    if let Some((stopped, parts)) = planned {
+        // The marker stays until every change is there.
+        drop(lock);
+        until::apply(directory, &parts, options.disk, || reach(Step::Changes))?;
+        report.logs = Some(stopped);
+    }
     reach(Step::Manifest)?;
     fs::remove_file(&marker)
         .and_then(|()| sync::parent(&marker))
@@ -314,6 +376,16 @@ fn sort_segments(backup: &Path, segments: &[u64]) -> (Vec<u64>, Vec<u64>, Vec<(P
         }
     }
     (damaged, unusable, left_out)
+}
+
+/// Returns the time of the newest point in the segments of a backup that can be opened.
+fn newest_point(backup: &Path, numbers: &[u64], unusable: &[u64]) -> Result<i64, EngineError> {
+    let mut newest = i64::MIN;
+    for &number in numbers.iter().filter(|number| !unusable.contains(number)) {
+        let segment = DiskSegment::open(BackupFile::Segment(number).path(backup))?;
+        newest = newest.max(segment.span().map_or(i64::MIN, |(_, last)| last));
+    }
+    Ok(newest)
 }
 
 /// Returns the note of a segment of a backup that can't be opened. A backup has no copy of its index, so nothing says
@@ -501,14 +573,7 @@ impl<'a> Restore<'a> {
             }
         }
 
-        let mut newest = i64::MIN;
-        for &number in writer.numbers() {
-            if unusable.contains(&number) {
-                continue;
-            }
-            let segment = DiskSegment::open(BackupFile::Segment(number).path(backup))?;
-            newest = newest.max(segment.span().map_or(i64::MIN, |(_, last)| last));
-        }
+        let newest = newest_point(backup, writer.numbers(), &unusable)?;
         let cutoffs = Cutoffs::new(rules.get(), now.min(newest));
         let needs = Needs::new(writer.numbers(), writer.rollups(), &deletions);
         Ok(Self {
@@ -541,6 +606,7 @@ impl<'a> Restore<'a> {
                 damaged_segments: Vec::new(),
                 left_out,
                 without: damage.without,
+                logs: None,
             },
         })
     }
@@ -702,3 +768,8 @@ impl<'a> Restore<'a> {
 
 #[cfg(test)]
 mod tests;
+mod until;
+#[cfg(test)]
+mod until_model;
+
+pub use until::{RestoreLogs, Stopped, Until};

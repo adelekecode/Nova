@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e50ec46cd5ee82e16a4aa210b05fdbe3f299d10ee95c7f9635dee9996838c8d6 # shrinks to before = [], after = [SetRollup(0), RemoveRollup(0)], chosen = Index(615875230)

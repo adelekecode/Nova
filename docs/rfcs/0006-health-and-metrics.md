@@ -105,6 +105,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_unsynced_seconds` | gauge | Age of the oldest acknowledged write that losing power would undo |
 | `nova_max_unsynced_seconds` | gauge | How old it may become, from `max_unsynced_ms`. Only with the durability `fast` |
 | `nova_copies_healed_total` | counter | Copies of small files, such as the manifest, that were missing, damaged, or older at the start, and were written again from the other copy |
+| `nova_segments_given_up_total` | counter | Segments whose files stayed missing or damaged for so long that they were given up while the server ran |
 | `nova_memory_wait_seconds_total` | counter | Time that writes waited for memory to become free |
 | `nova_checkpoint_wait_seconds` | histogram | Time that a segment in memory waited until writing it to disk started |
 | `nova_checkpoint_duration_seconds` | histogram | Time to write a segment from memory to disk |
@@ -142,6 +143,7 @@ the disk works again. `nova_failing` is there for alerts instead, and `/status` 
 | `nova_merges_waiting`, `nova_merge_waiting_bytes` | gauge | Merges that would run if no new segments came, and the bytes they would read |
 | `nova_unusable_segments` | gauge | Those of them that can't be read |
 | `nova_gaps`, `nova_points_missing` | gauge | Blocks that can't be read, and the points in them |
+| `nova_segments_to_give_up`, `nova_give_up_hours_left` | gauge | Segments that can't be read and whose failed tries count toward giving them up, and the fewest hours of tries left before one is, or 0 |
 | `nova_log_file_bytes` | gauge | Size of all logs |
 | `nova_disk_free_bytes`, `nova_disk_size_bytes` | gauge | The disk with the database. Missing on systems that don't tell |
 | `nova_disk_limit_bytes`, `nova_disk_low` | gauge | [Limits on free space](0012-full-and-slow-disks.md#two-limits), and whether less is left, by `limit`: `warning` or `minimum` |

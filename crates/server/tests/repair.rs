@@ -74,8 +74,11 @@ fn a_damaged_database_starts_by_itself() {
     let missing = " segments_unusable=0 gaps=0 points_missing=0 damaged_logs=1";
     assert!(info.trim_end().ends_with(missing), "{info}");
     server.kill();
-    // Every intact write is there, and the log is kept as it is.
-    assert_eq!(fs::read(&wal_path).unwrap(), damaged);
+    // Every intact write is there, and the log is kept as it is. Once its points are in a segment, which can be the case
+    // by now, it has another name.
+    let renamed = directory.path().join("nova.wal.damaged-1");
+    let kept = if renamed.exists() { renamed } else { wal_path };
+    assert_eq!(fs::read(kept).unwrap(), damaged);
     let engine = Engine::open(directory.path()).unwrap();
     assert_eq!(
         engine

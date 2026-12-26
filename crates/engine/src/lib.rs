@@ -13,8 +13,11 @@ mod disk;
 mod durability;
 mod files;
 mod gaps;
+#[cfg(test)]
+mod give_up_tests;
 mod latest;
 mod logs;
+pub use logs::{KEPT_DIRECTORY_NAME, kept_bytes as kept_log_bytes};
 mod losses;
 #[cfg(test)]
 mod lost_tests;
@@ -55,6 +58,7 @@ use backup::Backups;
 pub use backup::{
     BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
 };
+pub use checkpoint::give_up::{GivenUpSegment, SegmentWait};
 use checkpoint::{Checkpointer, Signals, Stage};
 pub use commands::NEWEST_COMMAND;
 use commands::{Command, Record};
@@ -67,9 +71,9 @@ pub use deletions::{DeleteRequest, MAX_DELETIONS};
 use deletions::{Deletions, Files, Hidden};
 pub use descriptions::Description;
 use descriptions::Descriptions;
-pub use discovery::{MemoryUse, Names};
+pub use discovery::{MemoryUse, Metrics, Names};
 pub use disk::{DiskLimit, DiskLimits, DiskStatus};
-use disk::{DiskUse, DiskWatch};
+use disk::{DiskUse, DiskWatch, Room};
 use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
 pub use files::Bytes;
@@ -90,9 +94,10 @@ use nova_query::{
 };
 pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
-    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues, Gap,
-    LiveSegment, LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock, RepairOptions,
-    RepairedSegment, SegmentCheck, StorageError, UnclearStart, UnknownRecords, check_backup, needs,
+    Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues,
+    GAPS_FILE_NAME, Gap, LiveSegment, LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock,
+    RepairOptions, RepairedSegment, SegmentCheck, StorageError, UnclearStart, UnknownRecords,
+    check_backup, needs,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
@@ -100,7 +105,8 @@ use nova_storage::{
     store_rules, sync,
 };
 use nova_types::{
-    InvalidLabels, LabelFilter, Point, Retention, Selector, SeriesId, SeriesKey, is_stale_marker,
+    InvalidLabels, LabelFilter, MetricName, Point, Retention, Selector, SeriesId, SeriesKey,
+    is_stale_marker,
 };
 pub use previews::{Preview, PreviewError};
 pub use replication::{ChangeCursor, ChangeLine, ReplicationOptions, describe_change};
@@ -108,7 +114,8 @@ use replication::{Following, Replication};
 pub use required::{LimitFile, MissingFile, find_missing};
 use reserve::Reserve;
 pub use restore::{
-    AllowDamage, AppliedLimit, DamagedBackup, RestoreOptions, RestoreReport, StillExpired, restore,
+    AllowDamage, AppliedLimit, DamagedBackup, RestoreLogs, RestoreOptions, RestoreReport,
+    StillExpired, Stopped, Until, restore, restore_with_logs,
 };
 use retention::{Cutoffs, Moment, SharedRules};
 pub use retention::{MAX_RETENTION_RULES, RetentionRule};
@@ -173,6 +180,9 @@ struct Shared {
     /// (RFC 0012). Until then nothing in the active log counts as synchronized. Locked after the log, and briefly, so
     /// that the thread that moves points to disk can make that log durable without the log.
     previous: Mutex<Option<PendingLog>>,
+    /// One more than the number of the log whose points the thread that moves points to disk wants moved, or 0. It
+    /// notes that when a write holds the log at the time, and the next write that holds the log moves them.
+    move_wanted: AtomicU64,
     /// Locked before the memory, and after the log. Never locked while a segment is written, so that deleting doesn't
     /// wait for that.
     files: Mutex<Files>,
@@ -191,6 +201,8 @@ struct Shared {
     metrics: EngineMetrics,
     /// Points on disk that can't be read.
     gaps: GapBook,
+    /// What the background thread found about segments that can't be read.
+    waits: Mutex<checkpoint::give_up::Waits>,
     failures: Mutex<Failures>,
     hook: Hook,
     /// Set if changes have positions for replication.
@@ -243,11 +255,17 @@ struct PendingLog {
     /// Whether a synchronization of it failed. A later success proves nothing, so it never gets the mark: its points
     /// go to a segment instead, and it is let go once the manifest no longer needs it.
     failed: bool,
-    /// Whether that was for lack of space, so that writes are refused as on a full disk until then.
+    /// Whether every such failure was for lack of space, so that writes are refused as on a full disk until then.
     failed_full: bool,
 }
 
 impl PendingLog {
+    /// Notes a failed synchronization. A client hears of a full disk only if freeing space is all that is needed.
+    fn note_failure(&mut self, is_full: bool) {
+        self.failed_full = (!self.failed || self.failed_full) && is_full;
+        self.failed = true;
+    }
+
     /// Returns what readers of replication need of a log before.
     fn of(previous: Option<&Self>) -> Option<(u64, nova_storage::LogSync)> {
         previous.map(|previous| (previous.number, previous.syncer.clone()))
@@ -255,14 +273,22 @@ impl PendingLog {
 
     /// Returns the log before the one that takes writes, if a start found it whole but without the mark that says so
     /// in the newer one. The start makes it durable, and adds the mark, before it confirms anything.
+    ///
+    /// The start can also open a later log, after a log whose start is damaged, after a deletion that needs a newer
+    /// log, or when a later log is empty. The process may have ended before the whole log was on the disk, so it is
+    /// made durable now, and needs no mark.
     fn unmarked(
         directory: &Path,
         unmarked: Option<nova_storage::Previous>,
         active: u64,
     ) -> Result<Option<Self>, EngineError> {
-        let Some(previous) = unmarked.filter(|previous| previous.number + 1 == active) else {
+        let Some(previous) = unmarked else {
             return Ok(None);
         };
+        if previous.number + 1 != active {
+            Wal::make_durable(logs::path(directory, previous.number))?;
+            return Ok(None);
+        }
         Ok(Some(Self {
             number: previous.number,
             syncer: Wal::open(logs::path(directory, previous.number))?.syncer(),
@@ -329,6 +355,8 @@ struct Hook {
     /// Counts the starts that removed newer logs after a torn one.
     #[cfg(test)]
     removed_newer_logs: std::sync::atomic::AtomicUsize,
+    /// Opens a directory that a restore is still writing, to carry out the changes after its backup.
+    is_restoring: bool,
     /// Replaces the time until a log gets a mark while no writes follow.
     #[cfg(test)]
     mark_period: Option<Duration>,
@@ -343,6 +371,9 @@ struct Hook {
     /// Replaces the time between two looks for expired and deleted points.
     #[cfg(test)]
     removal_period: Option<Duration>,
+    /// Replaces the time after which a merge that found no room tries again, unless room returns before.
+    #[cfg(test)]
+    room_period: Option<Duration>,
     /// Replaces looking at the disk.
     #[cfg(test)]
     disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
@@ -352,6 +383,12 @@ struct Hook {
     /// Runs when an operation of a background thread on the disk begins, and counts already.
     #[cfg(test)]
     background_disk: Option<Box<dyn Fn(Waiter) + Send + Sync>>,
+    /// Replaces how the thread that looks at the disk makes room.
+    #[cfg(test)]
+    room_from_thread: Option<Box<dyn Fn(u64) -> u64 + Send + Sync>>,
+    /// Runs when a write tries to make room.
+    #[cfg(test)]
+    room_from_write: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// What an engine accepts before it refuses writes.
@@ -383,6 +420,14 @@ pub struct EngineOptions {
     pub disk: DiskLimits,
     /// Whether changes get positions for replication, and in which stream. Off by default, which changes nothing.
     pub replication: Option<ReplicationOptions>,
+    /// Whether the engine follows a primary from the start. It has to know before it opens, since one that takes itself
+    /// for a primary calculates rollups at once, and what it writes then takes the places of its primary's changes. See
+    /// [`Engine::set_following`].
+    pub is_following: bool,
+    /// After how many hours of failed tries a live segment whose file is missing or damaged is given up while the
+    /// engine runs, as `nova-server repair --accept-loss` would, except that the notes about its points stay. Only the
+    /// hours in which the engine ran and tried count, also across restarts. `None` waits forever. A week by default.
+    pub give_up_hours: Option<u32>,
 }
 
 impl Default for EngineOptions {
@@ -395,6 +440,8 @@ impl Default for EngineOptions {
             expiry_delay: Duration::from_secs(10 * 60),
             disk: DiskLimits::default(),
             replication: None,
+            is_following: false,
+            give_up_hours: Some(7 * 24),
         }
     }
 }
@@ -1027,10 +1074,23 @@ impl Engine {
         Self::open_with_hook(data_directory.as_ref(), options, Hook::default())
     }
 
+    /// Opens a directory that a restore has written, before it is complete, to carry out the changes after its backup.
+    fn open_restoring(directory: &Path, options: EngineOptions) -> Result<Self, EngineError> {
+        #[cfg_attr(
+            not(test),
+            expect(clippy::needless_update, reason = "tests have more fields")
+        )]
+        let hook = Hook {
+            is_restoring: true,
+            ..Hook::default()
+        };
+        Self::open_with_hook(directory, options, hook)
+    }
+
     fn open_with_hook(
         directory: &Path,
         options: impl Into<EngineOptions>,
-        #[cfg_attr(not(test), expect(unused_mut, reason = "only tests replace the disk"))] mut hook: Hook,
+        mut hook: Hook,
     ) -> Result<Self, EngineError> {
         let EngineOptions {
             limits,
@@ -1040,10 +1100,11 @@ impl Engine {
             expiry_delay,
             disk: disk_limits,
             replication,
+            is_following,
+            give_up_hours,
         } = options.into();
-        let keep_logs = replication.map(|replication| replication.keep_log_bytes);
         // Recovery removes files, so the lock must be held before it starts.
-        let directory_lock = lock_data_directory(directory)?;
+        let directory_lock = lock_to_open(directory, hook.is_restoring)?;
         // Before the first file that this build writes.
         needs::note(directory, needs::needed(directory)).map_err(WalError::from)?;
         let healed = heal_small_files(directory)?;
@@ -1066,6 +1127,7 @@ impl Engine {
         let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
         store.remove_orphans()?;
+        let keep_logs = replication.map(|options| options.keep_log_bytes);
         logs::remove_before(directory, store.first_log(), keep_logs)?;
         logs::remove_unfinished(directory)?;
 
@@ -1079,15 +1141,7 @@ impl Engine {
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
-        let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
-            let directory = directory.to_owned();
-            Box::new(move || DiskUse::of(&directory))
-        };
-        #[cfg(test)]
-        let look = hook.disk.take().unwrap_or(look);
-        let woken = Arc::clone(&signals);
-        let disk =
-            DiskWatch::start(disk_limits, look, move || woken.request()).map_err(WalError::from)?;
+        let disk = watch_disk(directory, disk_limits, &signals, &mut hook)?;
 
         let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
         let replicating = Replication::lock_for(replication, &active, previous.as_ref());
@@ -1103,6 +1157,7 @@ impl Engine {
             opened: Instant::now(),
             log: Mutex::new(active),
             previous: Mutex::new(previous),
+            move_wanted: AtomicU64::new(0),
             files: Mutex::new(Files::new(store)),
             unsynced: Mutex::default(),
             busy: Busy::default(),
@@ -1116,10 +1171,11 @@ impl Engine {
             refused: Refused::default(),
             metrics: EngineMetrics::default(),
             gaps,
+            waits: Mutex::new(checkpoint::give_up::Waits::new(give_up_hours)),
             failures: Mutex::default(),
             hook,
             replication: replicating,
-            following: Following::default(),
+            following: Following::new(is_following),
             _directory_lock: directory_lock,
         });
         shared.metrics.copies_healed.add(healed);
@@ -1254,6 +1310,7 @@ impl Engine {
         // starts a new log, so a write after it in this one would count as being before it.
         let is_ready = !log.is_closed
             && !log.is_waiting()
+            && !shared.is_move_wanted(&log)
             && !shared.is_sync_due(&log)
             && shared.disk_shortage().is_none()
             && log.wal.takes_writes()
@@ -1432,7 +1489,9 @@ impl Shared {
         }
 
         let is_full = shared.store(log, &frames, accepted, created)?;
-        if is_full {
+        // Taken away first, so that only this write tries if a new log can't be started. The next look notes it again.
+        let is_wanted = shared.take_move_wanted(log);
+        if is_full || is_wanted {
             shared.replace_log(log);
         }
         Ok(results)
@@ -1659,6 +1718,24 @@ impl Engine {
         result
     }
 
+    /// Returns a number that rises with each change of the rules, also of rollups. What [`Self::derived_metrics`]
+    /// returns after it is at least as new.
+    #[must_use]
+    pub fn rules_changes(&self) -> u64 {
+        self.shared.rules.changes()
+    }
+
+    /// Returns each metric whose values are calculated from points of another metric, with that one, for every
+    /// rollup: its name and its values, or the metric of the series into which it calculates.
+    #[must_use]
+    pub fn derived_metrics(&self) -> Vec<(String, MetricName)> {
+        let rules = self.shared.rules.get();
+        let derived = rules.rollups().derived();
+        derived
+            .map(|(metric, source)| (metric.to_owned(), source.clone()))
+            .collect()
+    }
+
     /// Returns how long points are kept in series that no rule matches.
     #[must_use]
     pub fn default_retention(&self) -> Retention {
@@ -1881,12 +1958,28 @@ impl Engine {
     /// have to be looked at.
     #[must_use]
     pub fn find_series(&self, filters: &[LabelFilter], max: usize) -> Vec<SeriesKey> {
-        let found = self.find_shared(filters, max);
+        self.find_series_of(filters, max, &|_| true)
+    }
+
+    /// Does what [`Engine::find_series`] does, but only finds series of the metrics that `metrics` accepts. Others
+    /// don't count for `max`.
+    pub fn find_series_of(
+        &self,
+        filters: &[LabelFilter],
+        max: usize,
+        metrics: Metrics<'_>,
+    ) -> Vec<SeriesKey> {
+        let found = self.find_shared(filters, max, metrics);
         found.iter().map(|key| SeriesKey::clone(key)).collect()
     }
 
-    /// Does what [`Engine::find_series`] does, and returns the series in the form that is cheap to keep.
-    fn find_shared(&self, filters: &[LabelFilter], max: usize) -> Vec<Arc<SeriesKey>> {
+    /// Does what [`Engine::find_series_of`] does, and returns the series in the form that is cheap to keep.
+    fn find_shared(
+        &self,
+        filters: &[LabelFilter],
+        max: usize,
+        metrics: Metrics<'_>,
+    ) -> Vec<Arc<SeriesKey>> {
         let descriptions = &self.shared.descriptions;
         let count = |filter: &&LabelFilter| {
             let memory = self.shared.read_memory();
@@ -1911,6 +2004,7 @@ impl Engine {
                 let part = next_part();
                 let is_last = part.len() < SERIES_PER_LOCK;
                 let part = part.into_iter();
+                let part = part.filter(|series| metrics(series.metric.as_str()));
                 for series in part.filter(|series| descriptions.matches(series, filters)) {
                     found.push(series);
                     *counted += 1;
@@ -2018,6 +2112,7 @@ impl Engine {
         };
         let is_exhausted = self.shared.signals.is_exhausted();
         let gap_totals = self.shared.gaps.totals();
+        let waits = self.shared.waits();
         let memory = self.shared.read_memory();
         let disk = memory.disk();
         let deletions = memory.deletions();
@@ -2059,7 +2154,42 @@ impl Engine {
             disk_failure,
             is_waiting_for_room: failures.is_waiting_for_room,
             damaged_logs: failures.damaged_logs,
+            // A merge may have removed some since, all of whose points expired.
+            waiting_segments: waits
+                .segments
+                .iter()
+                .filter(|wait| memory.is_unusable(wait.number))
+                .cloned()
+                .collect(),
+            given_up_segments: waits.given_up.clone(),
         }
+    }
+
+    /// Keeps segments that can't be read from being given up while `is_held`, as on a server that follows a primary:
+    /// a new copy from there brings the points back. Tries still count.
+    pub fn hold_give_up(&self, is_held: bool) {
+        self.shared.waits().is_held = is_held;
+    }
+
+    /// Returns when the first try that counted was, in Unix milliseconds, for the live segment that has failed for the
+    /// longest of those whose tries count: whose points can't be intact, by what the tries found. `None` if there is no
+    /// such segment. A replica asks its primary for a new copy once one has failed for long enough.
+    #[must_use]
+    pub fn lost_since_ms(&self) -> Option<i64> {
+        let waits = self.shared.waits();
+        let memory = self.shared.read_memory();
+        waits
+            .segments
+            .iter()
+            .filter(|wait| wait.not_counted.is_none() && memory.is_unusable(wait.number))
+            .filter_map(|wait| wait.since_ms)
+            .min()
+    }
+
+    /// Returns the segments that were given up since the last call, so that each can be recorded once.
+    #[must_use]
+    pub fn take_given_up(&self) -> Vec<GivenUpSegment> {
+        std::mem::take(&mut self.shared.waits().untold)
     }
 
     /// Returns the number of stored points.
@@ -2311,7 +2441,7 @@ impl Shared {
             let records = writes.iter().flat_map(|write| &write.records);
             self.note_refused(records.map(|record| record.point.timestamp));
         };
-        if let Some(free) = self.disk_shortage() {
+        if let Some(free) = self.disk_shortage_for_writes() {
             note_refused();
             return Err(EngineError::DiskFull(free));
         }
@@ -2633,6 +2763,24 @@ impl Shared {
         self.disk.as_ref()?.shortage()
     }
 
+    /// Returns how many bytes the disk has left if they are too few for writes, after deleting the oldest kept logs to
+    /// make room, at most once for each look at the disk. The thread that looks at the disk does that early, so this is
+    /// only the last step before a write is refused.
+    fn disk_shortage_for_writes(&self) -> Option<u64> {
+        let disk = self.disk.as_ref()?;
+        let free = disk.shortage()?;
+        if disk.take_room_attempt() {
+            #[cfg(test)]
+            if let Some(call) = &self.hook.room_from_write {
+                call();
+            }
+            let freed = make_room(&self.directory, disk.room_needed().unwrap_or(1));
+            disk.add_freed(freed);
+            return disk.shortage();
+        }
+        Some(free)
+    }
+
     /// Does the same for the values of rollups.
     fn disk_shortage_for_values(&self) -> Option<u64> {
         self.disk.as_ref()?.shortage_for_values()
@@ -2643,6 +2791,21 @@ impl Shared {
     fn has_room_for_file(&self, bytes: u64, frees_space: bool) -> bool {
         let disk = self.disk.as_ref();
         disk.is_none_or(|disk| disk.has_room_for(bytes, frees_space))
+    }
+
+    /// Asks the disk watch to wake the background thread once there is room for what a merge waits for. See
+    /// [`DiskWatch::wait_for_room`].
+    fn wait_for_disk_room(&self, room: Room) {
+        if let Some(disk) = &self.disk {
+            disk.wait_for_room(room);
+        }
+    }
+
+    /// Returns whether the room that a merge waited for has returned since the last call.
+    fn take_room_returned(&self) -> bool {
+        self.disk
+            .as_ref()
+            .is_some_and(DiskWatch::take_room_returned)
     }
 
     /// Wakes the background thread if reads found blocks that may be lost, so that it reads them again in time.
@@ -2729,6 +2892,10 @@ impl Shared {
         Cutoffs::new(self.rules.get(), self.now().wall)
     }
 
+    fn waits(&self) -> MutexGuard<'_, checkpoint::give_up::Waits> {
+        self.waits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[cfg_attr(
         not(test),
         allow(
@@ -2755,6 +2922,23 @@ impl Shared {
 
     fn lock_log(&self) -> LockedLog<'_> {
         LockedLog::new(self.log.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Asks the next write that holds the log numbered `number` to move its points to disk.
+    fn want_move(&self, number: u64) {
+        self.move_wanted.store(number + 1, Relaxed);
+    }
+
+    /// Returns whether the points of `log` are to move to disk after the next write. A new log ends that.
+    fn is_move_wanted(&self, log: &ActiveLog) -> bool {
+        self.move_wanted.load(Relaxed) == log.number + 1
+    }
+
+    /// Does the same as [`Shared::is_move_wanted`], and takes the wish away if so.
+    fn take_move_wanted(&self, log: &ActiveLog) -> bool {
+        self.move_wanted
+            .compare_exchange(log.number + 1, 0, Relaxed, Relaxed)
+            .is_ok()
     }
 
     /// Returns `None` if another thread holds the log.
@@ -2877,7 +3061,11 @@ impl RangeRead {
         }
         let mut points = Vec::new();
         let shared = &self.shared;
-        let noticed_ms = shared.now().wall;
+        let lost = gaps::Lost::new(
+            &shared.gaps,
+            &shared.metrics.reads_repeated,
+            shared.now().wall,
+        );
         for (segment, hidden) in &self.disk {
             let Some(series) = segment.get(&self.series) else {
                 continue;
@@ -2902,14 +3090,7 @@ impl RangeRead {
                 if is_hidden(hidden, &block) {
                     continue;
                 }
-                let read = gaps::read_block(
-                    &shared.gaps,
-                    &shared.metrics.reads_repeated,
-                    &mut files,
-                    &block,
-                    noticed_ms,
-                    std::mem::take(&mut spare),
-                );
+                let read = gaps::read_block(&lost, &mut files, &block, std::mem::take(&mut spare));
                 let Some(columns) = read? else {
                     let stats = block.stats();
                     let range = TimeRange::new(stats.start.max(start), stats.end.min(end));
@@ -3115,6 +3296,20 @@ fn open_active_log(
 /// so a leftover lock file never blocks a restart. Fails if the directory can't be a database.
 fn lock_data_directory(directory: &Path) -> Result<File, EngineError> {
     restore::refuse_unusable(directory)?;
+    lock_known_directory(directory)
+}
+
+/// Does the same for an engine that opens, also in a directory that a restore is still writing.
+fn lock_to_open(directory: &Path, is_restoring: bool) -> Result<File, EngineError> {
+    if is_restoring {
+        lock_known_directory(directory)
+    } else {
+        lock_data_directory(directory)
+    }
+}
+
+/// Does the same for a directory that can be opened, also one that a restore is still writing.
+fn lock_known_directory(directory: &Path) -> Result<File, EngineError> {
     // Before anything can be changed, and again with the lock, which a later version can have held until now.
     let this = needs::Version::this();
     needs::check(directory, this).map_err(EngineError::NeedsNewerVersion)?;
@@ -3138,6 +3333,52 @@ fn lock_directory(directory: &Path) -> Result<File, EngineError> {
             Err(EngineError::DataDirectoryLocked(directory.to_path_buf()))
         }
         Err(TryLockError::Error(error)) => Err(WalError::from(error).into()),
+    }
+}
+
+/// Starts the thread that looks at the disk, and makes room on it.
+fn watch_disk(
+    directory: &Path,
+    limits: DiskLimits,
+    signals: &Arc<Signals>,
+    hook: &mut Hook,
+) -> Result<Option<DiskWatch>, EngineError> {
+    let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
+        let directory = directory.to_owned();
+        Box::new(move || DiskUse::of(&directory))
+    };
+    // Only tests replace the disk.
+    #[cfg(not(test))]
+    let _ = hook;
+    #[cfg(test)]
+    let look = hook.disk.take().unwrap_or(look);
+    let kept = directory.to_owned();
+    let room: Box<dyn Fn(u64) -> u64 + Send + Sync> =
+        Box::new(move |needed| make_room(&kept, needed));
+    #[cfg(test)]
+    let room = hook.room_from_thread.take().unwrap_or(room);
+    let woken = Arc::clone(signals);
+    Ok(DiskWatch::start(limits, look, move || woken.request(), room).map_err(WalError::from)?)
+}
+
+/// Deletes the oldest kept logs, for restores to a moment and for replicas, until `needed` bytes are free. The oldest
+/// go first: replicas that are behind need the newest. A replica that is reading one of them gets a copy instead.
+fn make_room(directory: &Path, needed: u64) -> u64 {
+    match logs::delete_oldest_kept(directory, needed) {
+        Ok((0, _)) => 0,
+        Ok((freed, logs)) => {
+            warn!(
+                bytes = freed,
+                logs,
+                "deleted the oldest kept logs to make room on the disk: restores to a moment can't reach back as far, \
+                 and replicas that are that far behind need a copy"
+            );
+            freed
+        }
+        Err(error) => {
+            warn!(%error, "failed to delete kept logs to make room on the disk");
+            0
+        }
     }
 }
 

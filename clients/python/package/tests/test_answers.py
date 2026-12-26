@@ -141,6 +141,8 @@ class Answers(unittest.TestCase):
         )
         # Later versions can say more about each.
         self.assertEqual(parse_rollups(b"ROLLUPS 1 a:1s a 1s SUM 1d - - 0 more")[0].name, "a:1s")
+        # A user that may only use some metrics isn't told about the files of all of them.
+        self.assertIsNone(parse_rollups("ROLLUPS 1 a:1s a 1s SUM 1d - - -")[0].waiting_segments)
 
     def test_backups(self):
         self.assertEqual(parse_backup("BACKUP first 10 2048 1 0"), Backup("first", 10, 2048, 1, 0))

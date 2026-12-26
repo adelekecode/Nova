@@ -515,13 +515,29 @@ impl Memory {
         self.rollups = Arc::new(places);
     }
 
-    /// Returns whether a segment that a rollup isn't done with has a point before some time, of any series.
-    pub fn has_late_points(&self, rollup: u64, time: i64) -> bool {
+    /// Returns whether a segment that a rollup isn't done with has a point before some time, of its only source, or of
+    /// any series if it has more than one.
+    pub fn has_late_points(&self, rollup: u64, time: i64, source: Option<&SeriesKey>) -> bool {
+        let Some(last) = time.checked_sub(1) else {
+            return false;
+        };
         let done = RollupPlace::find(&self.rollups, rollup).done;
-        let mut on_disk = self.disk.iter().skip(done);
-        let mut in_memory = self.segments();
-        in_memory.any(|segment| segment.oldest.is_some_and(|oldest| oldest < time))
-            || on_disk.any(|segment| segment.span().is_some_and(|(oldest, _)| oldest < time))
+        let mut on_disk = self.disk.iter().skip(done).filter(|segment| {
+            let span = segment.span();
+            span.is_some_and(|(oldest, _)| oldest <= last)
+        });
+        let mut in_memory = self
+            .segments()
+            .filter(|segment| segment.oldest.is_some_and(|oldest| oldest <= last));
+        let Some(source) = source else {
+            return in_memory.next().is_some() || on_disk.next().is_some();
+        };
+        let id = self.index.id(source);
+        id.is_some_and(|id| in_memory.any(|segment| segment.starts_by(id, last)))
+            || on_disk.any(|segment| {
+                let series = segment.get(source);
+                series.is_some_and(|series| series.blocks(i64::MIN, last).len() > 0)
+            })
     }
 
     /// Records which log the next points are from. There must be none yet that aren't sealed.
@@ -1146,6 +1162,15 @@ impl Segment {
         let buffer = self.series.get(&id);
         buffer.map_or_else(btree_map::Range::default, |buffer| {
             buffer.late.range(start..=end)
+        })
+    }
+
+    /// Returns whether a series has a point up to `time`.
+    fn starts_by(&self, id: SeriesId, time: i64) -> bool {
+        self.series.get(&id).is_some_and(|buffer| {
+            let in_order = buffer.timestamps.first();
+            let late = buffer.late.first_key_value().map(|(first, _)| first);
+            in_order.into_iter().chain(late).any(|first| *first <= time)
         })
     }
 

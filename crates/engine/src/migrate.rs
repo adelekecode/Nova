@@ -151,7 +151,8 @@ pub fn plan_migration(
         || directory.join(logs::KEPT_DIRECTORY_NAME).exists();
     for log in live {
         replicates = replicates || Wal::read_position(&log.path)?.is_some();
-        if Wal::has_frames(&log.path)? {
+        // A new log begins with a mark, which is no reason to move anything.
+        if Wal::has_frames_besides_marks(&log.path)? {
             logs.0 += 1;
             logs.1 += std::fs::metadata(&log.path)
                 .map_err(|error| at(&log.path, error))?

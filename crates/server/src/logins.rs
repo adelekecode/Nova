@@ -9,13 +9,15 @@ use std::{
     net::{IpAddr, Ipv6Addr},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use anyhow::ensure;
+use nova_engine::Engine;
 use nova_protocol::Login;
+use nova_types::MetricName;
 use sha2::{Digest as _, Sha256};
 use tokio::{
     sync::watch,
@@ -26,7 +28,7 @@ use tracing::warn;
 use crate::{
     connection::Unsent,
     password::random_bytes,
-    users::{PasswordHash, Rights, UserChanges, UserLimits, Users, hash},
+    users::{MetricPatterns, PasswordHash, Rights, UserChanges, UserLimits, Users, View, hash},
 };
 
 /// How many wrong passwords an address can try before it has to wait for each.
@@ -41,6 +43,20 @@ const MAX_ORIGINS: usize = 10_000;
 const MAX_REMEMBERED: usize = 8;
 /// How often there is a message about wrong passwords from one address.
 const LOG_PERIOD: Duration = Duration::from_secs(60);
+
+/// Returns how many names there are, and the first ten of them in order, with how many more there are.
+pub fn some_names<'a>(names: impl Iterator<Item = &'a String>) -> (usize, String) {
+    let mut names: Vec<_> = names.map(String::as_str).collect();
+    names.sort_unstable();
+    let count = names.len();
+    let mut text = names[..count.min(10)].join(", ");
+    if count > 10 {
+        text.push_str(" and ");
+        text.push_str(&(count - 10).to_string());
+        text.push_str(" more");
+    }
+    (count, text)
+}
 
 /// Where a client connects from.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -82,12 +98,11 @@ pub struct Logins {
     /// Nobody else knows this. So the time that it takes to look for a digest tells nothing about the passwords, or
     /// about which users there are.
     key: [u8; 32],
-    /// What each user and password may do.
-    rights: RwLock<HashMap<Digest, Rights>>,
+    /// What each user and password may do, and its account. Both are in one map, so that nobody has one without
+    /// the other, or the two of different readings of the users file.
+    entries: RwLock<HashMap<Digest, Entry>>,
     /// The same users, to tell what a change of them changes.
     current: Mutex<Current>,
-    /// The user of each password.
-    accounts: RwLock<HashMap<Digest, Arc<Account>>>,
     /// Each user, also after the file was read again, so that what its connections hold stays counted.
     by_name: Mutex<HashMap<String, Arc<Account>>>,
     /// How many there are. Some have two passwords.
@@ -151,6 +166,13 @@ struct Current {
     users: Users,
     /// Digests of the names, so that the time it takes to look for one tells nothing about them.
     names: HashSet<Digest>,
+}
+
+/// What a user and a password may do, and the account of that user.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub rights: Rights,
+    pub account: Arc<Account>,
 }
 
 /// Stands for a user and a password, and says nothing about them.
@@ -234,7 +256,7 @@ impl Attempts {
 
 /// What to do about an attempt.
 enum Decision {
-    Accept(Rights),
+    Accept(Entry),
     /// It is wrong, and the answer takes as long as always.
     Refuse,
     /// Check it after this time.
@@ -246,9 +268,8 @@ impl Logins {
     pub fn new(users: &Users) -> anyhow::Result<Self> {
         let logins = Self {
             key: random_bytes()?,
-            rights: RwLock::default(),
+            entries: RwLock::default(),
             current: Mutex::default(),
-            accounts: RwLock::default(),
             by_name: Mutex::default(),
             users: AtomicUsize::new(0),
             changes: watch::Sender::default(),
@@ -267,29 +288,21 @@ impl Logins {
             names: users.names().map(|name| self.name(name)).collect(),
         };
         drop(current);
-        let rights = users
-            .passwords()
-            .map(|(user, hash, rights)| (digest(&self.key, user, hash), rights))
-            .collect();
-        *self.rights.write().unwrap_or_else(PoisonError::into_inner) = rights;
         let mut by_name = self.by_name.lock().unwrap_or_else(PoisonError::into_inner);
         let old = std::mem::take(&mut *by_name);
-        for (name, limits) in users.limits() {
+        for ((name, limits), (_, metrics)) in users.limits().zip(users.metrics()) {
             let account = old
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| Arc::new(Account::new(name)));
-            account.set_limits(limits);
+            account.set(limits, metrics);
             by_name.insert(name.to_owned(), account);
         }
-        let accounts = users.passwords().filter_map(|(user, hash, _)| {
-            let account = by_name.get(user)?;
-            Some((digest(&self.key, user, hash), Arc::clone(account)))
+        let entries = users.passwords().map(|(user, hash, rights)| {
+            let account = Arc::clone(&by_name[user]);
+            (digest(&self.key, user, hash), Entry { rights, account })
         });
-        *self
-            .accounts
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = accounts.collect();
+        *self.entries.write().unwrap_or_else(PoisonError::into_inner) = entries.collect();
         drop(by_name);
         self.users.store(users.len(), Ordering::Relaxed);
         // A password that was wrong can be right now.
@@ -320,20 +333,37 @@ impl Logins {
             .then(|| login.user.as_str().into())
     }
 
-    /// Returns what a user may do who has logged in before, or nothing if that isn't possible anymore.
-    pub fn rights(&self, Fingerprint(digest): Fingerprint) -> Option<Rights> {
-        let rights = self.rights.read().unwrap_or_else(PoisonError::into_inner);
-        rights.get(&digest).copied()
+    /// Returns what a user may do who has logged in before, and its account, or nothing if that isn't possible
+    /// anymore.
+    pub fn entry(&self, Fingerprint(digest): Fingerprint) -> Option<Entry> {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        entries.get(&digest).cloned()
     }
 
     pub fn users(&self) -> usize {
         self.users.load(Ordering::Relaxed)
     }
 
-    /// Returns the user who logged in with a password, unless that isn't possible anymore.
-    pub fn account(&self, Fingerprint(digest): Fingerprint) -> Option<Arc<Account>> {
-        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
-        accounts.get(&digest).cloned()
+    /// Makes the views of users that may only use some metrics again whenever the rules or the users file change, so
+    /// that the log says at once what that changes for them, also for those that send nothing.
+    pub async fn watch_views(self: Arc<Self>, engine: Arc<Engine>) {
+        let mut users = self.changes();
+        let mut seen = None;
+        loop {
+            let changes = engine.rules_changes();
+            if seen != Some(changes) || users.has_changed().unwrap_or(false) {
+                users.mark_unchanged();
+                seen = Some(changes);
+                for account in self.accounts() {
+                    account.view(&engine);
+                }
+            }
+            // Rules also change through replication, which says nothing, and reading the number is cheap.
+            tokio::select! {
+                _ = users.changed() => {}
+                () = sleep(PERIOD) => {}
+            }
+        }
     }
 
     /// Returns every user, in the order of their names.
@@ -344,7 +374,7 @@ impl Logins {
         accounts
     }
 
-    /// Tells when [`Self::rights`] could have another answer.
+    /// Tells when [`Self::entry`] could have another answer.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
     }
@@ -354,20 +384,21 @@ impl Logins {
         Fingerprint(digest(&self.key, &login.user, &hash(&login.password)))
     }
 
-    /// Checks a user and a password, and returns what the user may do. Wrong ones take a while, and also others if there were too many before.
+    /// Checks a user and a password, and returns what the user may do, with its account. Wrong ones take a while, and
+    /// also others if there were too many before.
     ///
     /// An attempt counts in the same way if this is cancelled.
-    pub async fn check(&self, origin: Origin, login: &Login) -> Result<Rights, LoginError> {
+    pub async fn check(&self, origin: Origin, login: &Login) -> Result<Entry, LoginError> {
         let digest = digest(&self.key, &login.user, &hash(&login.password));
         let decision = self.decide(origin, digest, Instant::now());
         match decision {
-            Decision::Accept(rights) => return Ok(rights),
+            Decision::Accept(entry) => return Ok(entry),
             Decision::TooMany => return Err(LoginError::TooMany),
             Decision::Refuse => {}
             Decision::Wait(wait) => {
                 sleep_until(Instant::now() + wait).await;
-                if let Some(rights) = self.rights(Fingerprint(digest)) {
-                    return Ok(rights);
+                if let Some(entry) = self.entry(Fingerprint(digest)) {
+                    return Ok(entry);
                 }
                 let now = Instant::now();
                 self.with_attempts(origin, now, |attempts| attempts.remember(digest));
@@ -379,14 +410,14 @@ impl Logins {
     }
 
     fn decide(&self, origin: Origin, digest: Digest, now: Instant) -> Decision {
-        let rights = self.rights(Fingerprint(digest));
+        let entry = self.entry(Fingerprint(digest));
         let decision = self.with_attempts(origin, now, |attempts| {
             if attempts.remembered.contains(&digest) {
                 return Decision::Refuse;
             }
             if attempts.has_budget(now) {
-                if let Some(rights) = rights {
-                    return Decision::Accept(rights);
+                if let Some(entry) = entry {
+                    return Decision::Accept(entry);
                 }
                 attempts.remember(digest);
                 attempts.spend(now);
@@ -454,6 +485,34 @@ pub struct Account {
     refused: AtomicU64,
     /// Zero if there is no limit.
     max_waiting_bytes: AtomicUsize,
+    /// The only metrics that it may use, if there is a limit. The limits above change only while this is locked for
+    /// writing, so that [`Account::settings`] has those of one reading of the users file.
+    metrics: RwLock<Option<Arc<MetricPatterns>>>,
+    /// The view that was made last for those metrics, with the number of changes of the rules then.
+    view: Mutex<Option<(u64, Arc<View>)>>,
+    /// Whether there are metrics above, so that a user without them needs no lock to learn it.
+    has_metrics: AtomicBool,
+    /// How often the users file gave the account its settings, so that a connection knows when to look again.
+    settings_changes: AtomicU64,
+    /// Different for each account there ever was in the process, from one.
+    number: u64,
+}
+
+/// For which account, and after how many changes of the rules and of its settings, a connection has its view.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ViewStamp {
+    account: u64,
+    rules: u64,
+    settings: u64,
+}
+
+/// The limits and the metrics of a user, as one reading of the users file has them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Settings {
+    pub max_connections: Option<usize>,
+    pub max_waiting_bytes: Option<usize>,
+    /// The only metrics that the user may use, if there is a limit.
+    pub metrics: Option<Arc<MetricPatterns>>,
 }
 
 impl Account {
@@ -465,7 +524,123 @@ impl Account {
             connections: AtomicUsize::new(0),
             refused: AtomicU64::new(0),
             max_waiting_bytes: AtomicUsize::new(0),
+            metrics: RwLock::default(),
+            view: Mutex::default(),
+            has_metrics: AtomicBool::new(false),
+            settings_changes: AtomicU64::new(0),
+            number: {
+                static ACCOUNTS: AtomicU64 = AtomicU64::new(0);
+                ACCOUNTS.fetch_add(1, Ordering::Relaxed) + 1
+            },
         }
+    }
+
+    /// Keeps the view of a connection as [`Account::view`] would make it now. In the usual case, that it hasn't
+    /// changed, this only reads counters that change with the rules and the users file, and takes no lock.
+    pub fn keep_view(&self, engine: &Engine, stamp: &mut ViewStamp, view: &mut Option<Arc<View>>) {
+        if !self.has_metrics.load(Ordering::Acquire) {
+            *view = None;
+            return;
+        }
+        // Before the view is made, so that a change in between makes it again for the next request.
+        let now = ViewStamp {
+            account: self.number,
+            rules: engine.rules_changes(),
+            settings: self.settings_changes.load(Ordering::Acquire),
+        };
+        if *stamp != now || view.is_none() {
+            *view = self.view(engine);
+            *stamp = now;
+        }
+    }
+
+    /// Returns what the user may use if it may only use some metrics: its patterns, without the metrics that rules
+    /// calculate from points of others. It is made again only after the rules or the users file changed, and the log
+    /// says then what that changes for the user.
+    pub fn view(&self, engine: &Engine) -> Option<Arc<View>> {
+        // Before the rules are read, so that a change after this makes the view again.
+        let changes = engine.rules_changes();
+        let patterns = self.metrics();
+        let mut known = self.view.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(patterns) = patterns else {
+            *known = None;
+            return None;
+        };
+        let current = known
+            .as_ref()
+            .filter(|(at, view)| *at == changes && Arc::ptr_eq(view.patterns(), &patterns));
+        if let Some((_, view)) = current {
+            return Some(Arc::clone(view));
+        }
+        let derived = engine.derived_metrics();
+        let view = Arc::new(View::new(patterns, &derived));
+        let before = known.as_ref().map(|(_, view)| Arc::clone(view));
+        self.log_changes(before.as_deref(), &view, &derived);
+        *known = Some((changes, Arc::clone(&view)));
+        Some(view)
+    }
+
+    /// Says once for each metric that the user can learn that its name exists, and when values that it couldn't read
+    /// before can be read now, because the rule that calculated them is gone.
+    ///
+    /// Each is one line for the user, with at most ten names and how many there are, so that many rules don't fill the
+    /// log.
+    fn log_changes(&self, before: Option<&View>, after: &View, derived: &[(String, MetricName)]) {
+        let user = self.name.as_str();
+        let hidden = after
+            .hidden()
+            .iter()
+            .filter(|metric| before.is_none_or(|before| !before.hidden().contains(*metric)));
+        let (count, metrics) = some_names(hidden);
+        if count > 0 {
+            warn!(
+                user,
+                count,
+                metrics,
+                "these metrics fit the metrics of the user, but have values calculated from others; they are refused \
+                 to the user, which can learn only that the names exist. Names outside its metrics avoid that"
+            );
+        }
+        let calculated: HashSet<&str> = derived.iter().map(|(name, _)| name.as_str()).collect();
+        let readable = before
+            .iter()
+            .flat_map(|before| before.hidden())
+            .filter(|metric| !calculated.contains(metric.as_str()) && after.allows(metric));
+        let (count, metrics) = some_names(readable);
+        if count > 0 {
+            warn!(
+                user,
+                count,
+                metrics,
+                "the rules that calculated these metrics from others are gone, and their values stay as ordinary \
+                 series, which the user can read now"
+            );
+        }
+    }
+
+    /// Returns the limits and the metrics of the user, all of them as the same reading of the users file has them. A
+    /// request takes them once, so that a reload while it runs can't give it some of each.
+    pub fn settings(&self) -> Settings {
+        let metrics = self.metrics.read().unwrap_or_else(PoisonError::into_inner);
+        Settings {
+            max_connections: self.max_connections(),
+            max_waiting_bytes: self.max_waiting_bytes(),
+            metrics: metrics.clone(),
+        }
+    }
+
+    /// Returns the only metrics that the user may use, as the users file says now, if there is a limit.
+    pub fn metrics(&self) -> Option<Arc<MetricPatterns>> {
+        self.settings().metrics
+    }
+
+    /// Changes the limits and the metrics at once.
+    fn set(&self, limits: UserLimits, metrics: Option<&Arc<MetricPatterns>>) {
+        let mut current = self.metrics.write().unwrap_or_else(PoisonError::into_inner);
+        self.set_limits(limits);
+        *current = metrics.cloned();
+        self.has_metrics.store(metrics.is_some(), Ordering::Release);
+        self.settings_changes.fetch_add(1, Ordering::Release);
     }
 
     pub fn name(&self) -> &str {
@@ -582,7 +757,10 @@ mod tests {
         let started = Instant::now();
         let login = Login::parse([password]).unwrap();
         let result = logins.check(origin(from), &login).await;
-        (result, started.elapsed().as_millis())
+        (
+            result.map(|entry| entry.rights),
+            started.elapsed().as_millis(),
+        )
     }
 
     /// Uses up the whole budget of an address without waiting for the answers.
@@ -615,13 +793,11 @@ mod tests {
                 password: password.to_owned(),
             };
             let result = logins.check(origin("1.1.1.1"), &login).await;
-            assert_eq!(result, Err(LoginError::Wrong), "{user} {password}");
+            assert_eq!(result.err(), Some(LoginError::Wrong), "{user} {password}");
         }
         let login = Login::parse(["default", RIGHT]).unwrap();
-        assert_eq!(
-            logins.check(origin("1.1.1.1"), &login).await,
-            Ok(Rights::ALL)
-        );
+        let found = logins.check(origin("1.1.1.1"), &login).await;
+        assert_eq!(found.map(|entry| entry.rights), Ok(Rights::ALL));
     }
 
     /// Each has rights of its own, and a wrong user takes the same way as a wrong password.
@@ -648,7 +824,10 @@ mod tests {
         ] {
             let login = Login::parse([user, password]).unwrap();
             let started = Instant::now();
-            let found = logins.check(from, &login).await;
+            let found = logins.check(from, &login).await.map(|entry| {
+                assert_eq!(entry.account.name(), user);
+                entry.rights
+            });
             let expected = expected.map(|right| Rights::from_iter([right]));
             assert_eq!(found, expected.ok_or(LoginError::Wrong), "{user}");
             assert_eq!(started.elapsed().is_zero(), expected.is_some());
@@ -798,7 +977,7 @@ mod tests {
         };
         let logins = Logins::new(&read("max_connections = 1\n")).unwrap();
         let login = Login::parse(["team", RIGHT]).unwrap();
-        let account = logins.account(logins.fingerprint(&login)).unwrap();
+        let account = logins.entry(logins.fingerprint(&login)).unwrap().account;
         assert_eq!(account.max_connections(), Some(1));
         let seat = account.take_seat().unwrap();
         assert_eq!(account.take_seat().unwrap_err(), 1);
@@ -806,7 +985,7 @@ mod tests {
 
         // A higher limit lets one more in, and the seat there stays counted.
         logins.replace(&read("max_connections = 2\n"));
-        let again = logins.account(logins.fingerprint(&login)).unwrap();
+        let again = logins.entry(logins.fingerprint(&login)).unwrap().account;
         assert!(Arc::ptr_eq(&account, &again));
         let other = again.take_seat().unwrap();
         assert!(again.take_seat().is_err());
@@ -831,5 +1010,141 @@ mod tests {
             .map(|account| account.name().to_owned())
             .collect();
         assert_eq!(names, ["team"]);
+    }
+
+    #[test]
+    fn at_most_ten_names_are_said() {
+        let names: Vec<String> = (0..12).map(|number| format!("m{number:02}")).collect();
+        assert_eq!(some_names(names[..2].iter()), (2, "m00, m01".to_owned()));
+        let (count, text) = some_names(names.iter().rev());
+        assert_eq!(count, 12);
+        assert_eq!(
+            text,
+            "m00, m01, m02, m03, m04, m05, m06, m07, m08, m09 and 2 more"
+        );
+        assert_eq!(some_names([].iter()), (0, String::new()));
+    }
+
+    /// A user that a new reading of the users file adds has its account from the start, so that nobody can log in as
+    /// it without the metrics and limits that the file gives it.
+    #[test]
+    fn rights_come_with_the_account_of_the_same_reading() {
+        let password = Password::new(RIGHT.to_owned()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let read = |users: &[&str]| {
+            let file = directory.path().join("users.toml");
+            let mut text = String::new();
+            for name in users {
+                text += &crate::users::describe_user(name, &[Right::Read], &password).unwrap();
+                text.push_str("metrics = [\"");
+                text.push_str(name);
+                text.push_str("_*\"]\n");
+            }
+            std::fs::write(&file, text).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let (without, with) = (read(&["admin"]), read(&["admin", "team"]));
+        let logins = Logins::new(&without).unwrap();
+        let fingerprint = logins.fingerprint(&Login::parse(["team", RIGHT]).unwrap());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut found = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2_000 {
+                    logins.replace(&with);
+                    logins.replace(&without);
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(entry) = logins.entry(fingerprint) {
+                    let metrics = entry.account.settings().metrics.expect("team has patterns");
+                    assert!(metrics.allows("team_cpu") && !metrics.allows("admin_cpu"));
+                    found += 1;
+                }
+            }
+        });
+        assert!(found > 0);
+    }
+
+    /// A connection keeps its view while nothing changes, and gets another after the rules or the users file change.
+    #[test]
+    fn a_view_is_made_again_only_after_a_change() {
+        let password = Password::new(RIGHT.to_owned()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let read = |settings: &str| {
+            let file = directory.path().join("users.toml");
+            let user = crate::users::describe_user("team", &[Right::Read], &password).unwrap();
+            std::fs::write(&file, format!("{user}{settings}")).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::open(data.path()).unwrap();
+        let logins = Logins::new(&read("metrics = [\"team_*\"]\n")).unwrap();
+        let login = Login::parse(["team", RIGHT]).unwrap();
+        let account = logins.entry(logins.fingerprint(&login)).unwrap().account;
+        let (mut stamp, mut view) = (ViewStamp::default(), None);
+        account.keep_view(&engine, &mut stamp, &mut view);
+        let first = view.clone().expect("team has patterns");
+        assert!(first.allows("team_copy"));
+        account.keep_view(&engine, &mut stamp, &mut view);
+        assert!(Arc::ptr_eq(&first, view.as_ref().unwrap()));
+
+        let (source, destination): (nova_types::SeriesKey, nova_types::SeriesKey) =
+            ("other_cpu".parse().unwrap(), "team_copy".parse().unwrap());
+        for key in [&source, &destination] {
+            let description = nova_engine::Description::default();
+            engine.create_series(key.clone(), description).unwrap();
+        }
+        let max = nova_engine::RollupFunctions::MAX;
+        engine
+            .create_rule(&source, &destination, max, 1_000)
+            .unwrap();
+        account.keep_view(&engine, &mut stamp, &mut view);
+        assert!(!view.as_ref().unwrap().allows("team_copy"));
+
+        logins.replace(&read(""));
+        account.keep_view(&engine, &mut stamp, &mut view);
+        assert!(view.is_none());
+        logins.replace(&read("metrics = [\"other_*\"]\n"));
+        account.keep_view(&engine, &mut stamp, &mut view);
+        assert!(view.as_ref().unwrap().allows("other_cpu"));
+    }
+
+    /// Whoever reads the settings of a user while the users file is read again gets those of one reading, never the
+    /// limits of one and the metrics of the other.
+    #[test]
+    fn settings_come_from_one_reading_of_the_users_file() {
+        let password = Password::new(RIGHT.to_owned()).unwrap();
+        let read = |settings: &str| {
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("users.toml");
+            let user = crate::users::describe_user("team", &[Right::Read], &password).unwrap();
+            std::fs::write(&file, format!("{user}{settings}")).unwrap();
+            Users::new(None).with_file(&file).unwrap()
+        };
+        let one = read("max_waiting_bytes = 100\nmax_connections = 1\nmetrics = [\"a_*\"]\n");
+        let other = read("max_waiting_bytes = 200\nmax_connections = 2\nmetrics = [\"b_*\"]\n");
+        let logins = Logins::new(&one).unwrap();
+        let login = Login::parse(["team", RIGHT]).unwrap();
+        let account = logins.entry(logins.fingerprint(&login)).unwrap().account;
+        let first = account.settings();
+        logins.replace(&other);
+        let second = account.settings();
+        assert_ne!(first, second);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2_000 {
+                    logins.replace(&one);
+                    logins.replace(&other);
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            while !stop.load(Ordering::Relaxed) {
+                let settings = account.settings();
+                assert!(settings == first || settings == second, "{settings:?}");
+            }
+        });
     }
 }

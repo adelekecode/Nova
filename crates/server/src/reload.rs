@@ -247,7 +247,7 @@ mod tests {
             let logins = self.access.0.as_ref().unwrap();
             let origin = Origin::new("192.0.2.1".parse().unwrap());
             let login = Login::parse([user, password]).unwrap();
-            logins.check(origin, &login).await
+            logins.check(origin, &login).await.map(|entry| entry.rights)
         }
 
         fn has_problem(&self) -> bool {
