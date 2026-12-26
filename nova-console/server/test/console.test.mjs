@@ -676,7 +676,10 @@ test("a database can be filled with sample data", async () => {
   );
   const overview = async () =>
     (await ada("GET", `/databases/${shop.id}/overview?range=1h`)).body;
-  for (let tries = 0; tries < 40 && !(await overview()).written.length; tries++)
+  const total = ({ written }) =>
+    written.reduce((sum, [, value]) => sum + value, 0);
+  // They are counted every few seconds, and those of earlier tests can be there already.
+  for (let tries = 0; tries < 40 && total(await overview()) <= 15_000; tries++)
     await sleep(250);
   const {
     written,

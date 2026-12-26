@@ -2,7 +2,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -16,14 +19,14 @@ use tempfile::{TempDir, tempdir};
 use super::{FinishedRound, LastRound, Unsaid};
 use crate::{
     Engine,
-    checkpoint::tests::is_long,
+    checkpoint::{Stage, tests::is_long},
     commands::Command,
     copies::install_copy,
     replication::tests::changes_after,
     retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, wait_until},
     rollups::{
         RollupFunctions, RollupRule,
-        late::tests::{aggregate, check_name, create, destination},
+        late::tests::{Held, aggregate, check_name, create, destination},
         tests::{MINUTE, forever, roll, rollup, settle, write_values},
     },
 };
@@ -779,6 +782,74 @@ fn a_deletion_in_a_period_whose_points_have_expired_on_a_replica_needs_a_copy() 
         assert_eq!(sums(&primary), expected(15.0), "older: {is_older}");
         assert_eq!(sums(&replica), expected(15.0), "older: {is_older}");
     }
+}
+
+/// The first values of a series and the record of the primary's round can come while a read by the name of the rollup has
+/// looked for series with values already, but not yet for points that the rollup lacks. It would find neither, so it has to
+/// start again, as on the primary.
+#[test]
+fn a_read_on_a_replica_starts_again_if_a_record_is_used_meanwhile() {
+    let directories = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = forever();
+    let is_held = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let hold = {
+        let (is_held, attempts) = (Arc::clone(&is_held), Arc::clone(&attempts));
+        move |stage| {
+            if stage == Stage::RollupRead {
+                attempts.fetch_add(1, SeqCst);
+                while is_held.load(SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(())
+        }
+    };
+    let primary = setup.open_replicated(directories.0.path());
+    let replica = setup.open_following_with(directories.1.path(), hold);
+    let settle_both = || {
+        setup.clock.advance(HOUR);
+        settle(&setup, &primary);
+        send_all(&primary, &replica, true);
+        settle(&setup, &replica);
+    };
+    primary.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    write_values(&primary, r#"cpu{n="0"}"#, [(START, 1.0)]);
+    // The period ends with the first point after it.
+    write_values(&primary, "other", [(START + HOUR, 0.0)]);
+    settle_both();
+    let sums = || aggregate(&replica, "cpu:1m", Function::Sum, MINUTE);
+    let sum = |n: &str, value: f64| {
+        let labels = key(&format!(r#"cpu{{n="{n}"}}"#)).labels;
+        format!("{labels:?} {:?}", [Point::new(START, value)])
+    };
+    assert_eq!(sums(), [sum("0", 1.0)]);
+    assert!(places(&replica)[0].1, "no record is in use");
+
+    // Late, in a period that the rollup is done with, and of a series without values.
+    write_values(&primary, r#"cpu{n="1"}"#, [(START + 1, 2.0)]);
+    send_all(&primary, &replica, true);
+    let expected = [sum("0", 1.0), sum("1", 2.0)];
+    assert_eq!(sums(), expected, "from its points");
+    let before = Arc::clone(replica.shared.read_memory().rollups());
+
+    attempts.store(0, SeqCst);
+    is_held.store(true, SeqCst);
+    thread::scope(|scope| {
+        let _held = Held(Arc::clone(&is_held));
+        let reader = scope.spawn(sums);
+        wait_until("the read", || attempts.load(SeqCst) == 1);
+        wait_until("the record", || {
+            settle_both();
+            let memory = replica.shared.read_memory();
+            let values = key(r#"cpu:1m:sum{n="1"}"#);
+            memory.index.id(&values).is_some() && *memory.rollups() != before
+        });
+        is_held.store(false, SeqCst);
+        assert_eq!(reader.join().unwrap(), expected, "during the round");
+    });
+    assert_eq!(attempts.load(SeqCst), 2);
+    assert_eq!(sums(), expected, "afterwards");
 }
 
 /// A round can end when its rollup is gone already, and another one has its name.

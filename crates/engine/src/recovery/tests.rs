@@ -481,6 +481,60 @@ fn the_oldest_kept_files_go_when_the_disk_is_full() {
     assert_eq!(left[0].found_ms, 2);
 }
 
+/// Returns how often the background thread looked for something to do in a second and a half on a full disk.
+fn looks_on_a_full_disk(directory: &Path) -> u64 {
+    use crate::{
+        Hook,
+        disk::tests::{FakeDisk, LIMITS},
+    };
+
+    let disk = FakeDisk::default();
+    let options = EngineOptions {
+        disk: LIMITS,
+        ..options(Durability::Group)
+    };
+    let hook = Hook {
+        disk: Some(disk.look()),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory, options, hook).unwrap();
+    disk.set_free(0);
+    // Kept files can go after a second for the first time.
+    thread::sleep(Duration::from_millis(1500));
+    assert!(engine.shared.disk_shortage().is_some());
+    let before = engine.shared.signals.looks();
+    thread::sleep(Duration::from_millis(1500));
+    let looks = engine.shared.signals.looks() - before;
+    assert_eq!(engine.metrics().damaged_logs_removed.get(), 0);
+    looks
+}
+
+/// Without kept files to delete, the background thread rests in between, however long the disk stays full.
+#[test]
+fn the_background_thread_rests_on_a_full_disk_without_kept_files() {
+    let directory = tempdir().unwrap();
+    let looks = looks_on_a_full_disk(directory.path());
+    assert!((1..=20).contains(&looks), "{looks}");
+}
+
+/// Nor does it try all the time to delete one that can't be deleted.
+#[test]
+fn the_background_thread_rests_on_a_full_disk_when_kept_files_stay() {
+    let directory = tempdir().unwrap();
+    let log = logs::path(directory.path(), 7);
+    let mut note = Note::missing(&log, 1);
+    note.bytes = 7;
+    note.store(directory.path()).unwrap();
+    // Deleting a directory as a file fails.
+    let mut kept = log.into_os_string();
+    kept.push(".damaged-1");
+    fs::create_dir(&kept).unwrap();
+    let looks = looks_on_a_full_disk(directory.path());
+    // While there are notes, it also reads them again every 50 ms in tests.
+    assert!((1..=60).contains(&looks), "{looks}");
+    assert!(Path::new(&kept).exists());
+}
+
 /// A log that a start still reads keeps its note, however old, because its points aren't in segments yet.
 #[test]
 fn a_log_that_is_still_read_is_never_deleted_for_room() {

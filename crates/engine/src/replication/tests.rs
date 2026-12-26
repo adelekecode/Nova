@@ -1,11 +1,11 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io,
     os::unix::fs::FileExt,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -18,7 +18,7 @@ use tempfile::tempdir;
 
 use super::ReplicationOptions;
 use crate::{
-    Durability, Engine, EngineError, EngineOptions, PreparedWrite,
+    DeleteRequest, Durability, Engine, EngineError, EngineOptions, PreparedWrite,
     checkpoint::{
         Stage,
         tests::{copy_at_one_moment, hook},
@@ -777,6 +777,330 @@ fn a_command_whose_file_failed_is_carried_out_before_the_next_write_or_at_a_star
         assert_eq!(timestamps(&engine, "cpu"), expected);
         assert_eq!(engine.metrics().deletions.get(), 0);
     }
+}
+
+fn deletion(series: &str, start: i64, end: i64) -> DeleteRequest {
+    DeleteRequest::Series {
+        series: key(series),
+        start,
+        end,
+    }
+}
+
+/// Writes points 1 to 6 of `cpu` and `mem`.
+fn write_both(engine: &Engine) {
+    for series in ["cpu", "mem"] {
+        let records = (1..=6).map(|timestamp| (key(series), Point::new(timestamp, 1.0)));
+        engine.write_batch(records.collect::<Vec<_>>()).unwrap();
+    }
+}
+
+fn both(engine: &Engine) -> [Vec<i64>; 2] {
+    ["cpu", "mem"].map(|series| timestamps(engine, series))
+}
+
+/// Counts how often the file of deletions was stored, and how often a log was started.
+fn with_counters(directory: &Path) -> (Engine, Arc<[AtomicUsize; 2]>) {
+    let counters = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let counting = Arc::clone(&counters);
+    let counting = hook(move |stage| {
+        let index = match stage {
+            Stage::DeletionStored => 0,
+            Stage::LogCreated => 1,
+            _ => return Ok(()),
+        };
+        counting[index].fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let engine = Engine::open_with_hook(directory, options(1 << 30), counting).unwrap();
+    (engine, counters)
+}
+
+#[test]
+fn deletions_that_come_together_have_a_record_each_and_reach_a_replica_together() {
+    let (directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let (primary, on_primary) = with_counters(directory.path());
+    let (replica, on_replica) = with_counters(replica_directory.path());
+    write_both(&primary);
+    let reset = |counters: &[AtomicUsize; 2]| {
+        counters
+            .each_ref()
+            .map(|counter| counter.swap(0, Ordering::SeqCst))
+    };
+    reset(&on_primary);
+    let results = primary.delete_many(vec![
+        deletion("cpu", 1, 2),
+        deletion("cpu", 2, 1),
+        deletion("mem", 6, 6),
+        deletion("cpu", 4, 4),
+    ]);
+    assert_eq!(results[1].as_ref().unwrap_err().code(), "INVALID_RANGE");
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 3);
+    assert_eq!(reset(&on_primary), [1, 1]);
+    // A write after them, and then more of them that the primary carried out one by one.
+    primary.write(key("cpu"), &Point::new(1, 2.0)).unwrap();
+    primary.delete_series(key("mem"), 1, 1).unwrap();
+    primary.delete_series(key("mem"), 2, 2).unwrap();
+    let expected = [vec![1, 3, 5, 6], vec![3, 4, 5]];
+    assert_eq!(both(&primary), expected);
+
+    let changes = changes_after(&primary, 0);
+    assert_eq!((changes.len(), commands_in(&changes)), (8, 5));
+    reset(&on_replica);
+    assert_eq!(replica.apply_changes(&changes).unwrap(), 8);
+    // Three before the write, and two after it.
+    assert_eq!(reset(&on_replica)[0], 2);
+    assert_eq!(both(&replica), expected);
+    assert_eq!(replica.last_limit_change(), primary.last_limit_change());
+    assert_eq!(changes_after(&replica, 0), changes);
+
+    // A start finds them in the file, and doesn't carry them out again.
+    drop((primary, replica));
+    for directory in [&directory, &replica_directory] {
+        let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+        assert_eq!(both(&engine), expected);
+        assert_eq!(engine.metrics().deletions.get(), 0);
+        assert_eq!(engine.replication_position(), Some(8));
+    }
+}
+
+/// The log has a record of each before the file has any of them, so that all of them count.
+#[test]
+fn deletions_whose_file_failed_are_all_carried_out_before_the_next_write_or_at_a_start() {
+    for is_restart in [false, true] {
+        let directory = tempdir().unwrap();
+        let (engine, failures) = with_failing_deletion(directory.path(), options(1 << 30));
+        write_both(&engine);
+        // Until the test lets it work, so that the thread that synchronizes can't carry them out first.
+        failures.store(usize::MAX, Ordering::SeqCst);
+        let results = engine.delete_many(vec![
+            deletion("cpu", 1, 2),
+            deletion("mem", 2, 1),
+            deletion("mem", 3, 6),
+            deletion("cpu", 6, 6),
+        ]);
+        let codes = results
+            .iter()
+            .map(|result| result.as_ref().unwrap_err().code());
+        assert_eq!(
+            codes.collect::<Vec<_>>(),
+            ["IO", "INVALID_RANGE", "IO", "IO"]
+        );
+        assert_eq!(
+            both(&engine),
+            [vec![1, 2, 3, 4, 5, 6], vec![1, 2, 3, 4, 5, 6]]
+        );
+        assert_eq!(engine.replication_position(), Some(5));
+        let unfinished = engine.shared.lock_log().unfinished.clone();
+        assert_eq!(unfinished.map(|commands| commands.len()), Some(3));
+        let engine = if is_restart {
+            drop(engine);
+            Engine::open_with_options(directory.path(), options(1 << 30)).unwrap()
+        } else {
+            failures.store(0, Ordering::SeqCst);
+            engine.write(key("mem"), &Point::new(3, 2.0)).unwrap();
+            engine
+        };
+        let mem = if is_restart {
+            vec![1, 2]
+        } else {
+            vec![1, 2, 3]
+        };
+        let expected = [vec![3, 4, 5], mem];
+        assert_eq!(both(&engine), expected, "{is_restart}");
+        assert_eq!(engine.metrics().deletions.get(), 3);
+        // The log has each of them once.
+        let position = 5 + u64::from(!is_restart);
+        assert_eq!(engine.replication_position(), Some(position));
+        drop(engine);
+        let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+        assert_eq!(both(&engine), expected);
+        assert_eq!(engine.metrics().deletions.get(), 0);
+    }
+}
+
+/// Copies the database at every step until the deletions are stored. From the moment at which the log has them, a start
+/// carries out all of them, and before that none.
+#[test]
+fn a_crash_at_any_step_keeps_all_deletions_that_the_log_has() {
+    for on_replica in [false, true] {
+        let (directory, primary_directory) = (tempdir().unwrap(), tempdir().unwrap());
+        let images = Arc::new(Mutex::new(Vec::new()));
+        let is_on = Arc::new(AtomicBool::new(false));
+        let copying = {
+            let (images, is_on) = (Arc::clone(&images), Arc::clone(&is_on));
+            let path = directory.path().to_owned();
+            hook(move |stage| {
+                if is_on.load(Ordering::SeqCst) {
+                    images
+                        .lock()
+                        .unwrap()
+                        .push((stage, copy_at_one_moment(&path)));
+                }
+                Ok(())
+            })
+        };
+        let engine = Engine::open_with_hook(directory.path(), options(1 << 30), copying).unwrap();
+        let requests = vec![
+            deletion("cpu", 1, 2),
+            deletion("mem", 3, 6),
+            deletion("cpu", 6, 6),
+        ];
+        let primary =
+            Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+        write_both(&primary);
+        engine.apply_changes(&changes_after(&primary, 0)).unwrap();
+        is_on.store(true, Ordering::SeqCst);
+        if on_replica {
+            for result in primary.delete_many(requests) {
+                result.unwrap();
+            }
+            engine.apply_changes(&changes_after(&primary, 2)).unwrap();
+        } else {
+            for result in engine.delete_many(requests) {
+                result.unwrap();
+            }
+        }
+        is_on.store(false, Ordering::SeqCst);
+        let before = [vec![1, 2, 3, 4, 5, 6], vec![1, 2, 3, 4, 5, 6]];
+        let after = [vec![3, 4, 5], vec![1, 2]];
+        assert_eq!(both(&engine), after);
+        drop(engine);
+
+        let images = std::mem::take(&mut *images.lock().unwrap());
+        // What the first start found, once for each step and position.
+        let mut seen = HashSet::new();
+        let mut copies = HashMap::new();
+        for (stage, directory) in images {
+            // The background thread repeats its steps afterwards, and a few of each are enough.
+            let copies: &mut usize = copies.entry(stage).or_default();
+            *copies += 1;
+            if *copies > 2 {
+                continue;
+            }
+            let open = || Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+            let engine = open();
+            let position = engine.replication_position().unwrap();
+            let expected = match position {
+                2 => &before,
+                5 => &after,
+                _ => panic!("{stage:?} left {position} changes"),
+            };
+            assert_eq!(
+                &both(&engine),
+                expected,
+                "{stage:?} on a replica: {on_replica}"
+            );
+            seen.insert((stage, position));
+            // What is written then is newer than all of them.
+            engine.write(key("mem"), &Point::new(4, 2.0)).unwrap();
+            drop(engine);
+            let mem = if position == 2 {
+                vec![1, 2, 3, 4, 5, 6]
+            } else {
+                vec![1, 2, 4]
+            };
+            assert_eq!(timestamps(&open(), "mem"), mem, "{stage:?}");
+        }
+        for step in [
+            (Stage::LogCreated, 2),
+            (Stage::DeletionsRequired, 5),
+            (Stage::DeletionStored, 5),
+        ] {
+            assert!(seen.contains(&step), "{step:?}");
+        }
+    }
+}
+
+/// Losing power while the records are written can leave the first of them. Nobody has an answer then, so a start
+/// carries out those that are there.
+#[test]
+fn a_start_carries_out_the_deletions_whose_records_were_written() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    write_both(&engine);
+    {
+        let mut log = engine.shared.lock_log();
+        engine.shared.start_empty_log(&mut log).unwrap();
+        let commands = [("cpu", 1), ("mem", 2)].map(|(series, time)| Command::DeleteSeries {
+            series: key(series),
+            start: time,
+            end: time,
+        });
+        let records = commands.each_ref().map(|command| (command, Record::New));
+        assert!(engine.shared.log_commands(&mut log, &records).unwrap());
+    }
+    drop(engine);
+    for deletions in [2, 0] {
+        let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+        assert_eq!(both(&engine), [vec![2, 3, 4, 5, 6], vec![1, 3, 4, 5, 6]]);
+        assert_eq!(engine.metrics().deletions.get(), deletions);
+        assert_eq!(engine.replication_position(), Some(4));
+    }
+}
+
+/// An earlier build could log a deletion that it then refused. It doesn't keep a start from carrying out the others.
+#[test]
+fn a_start_leaves_out_only_the_deletion_that_is_refused() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    write_both(&engine);
+    {
+        let mut log = engine.shared.lock_log();
+        engine.shared.start_empty_log(&mut log).unwrap();
+        let delete = |series, time| Command::DeleteSeries {
+            series: key(series),
+            start: time,
+            end: time,
+        };
+        let refused = Command::DeleteMatching {
+            selector: selector("cpu{host=~\"(\"}"),
+            start: 0,
+            end: 9,
+        };
+        let commands = [delete("cpu", 1), refused, delete("mem", 2)];
+        let records = commands.each_ref().map(|command| (command, Record::New));
+        assert!(engine.shared.log_commands(&mut log, &records).unwrap());
+    }
+    drop(engine);
+    for deletions in [2, 0] {
+        let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+        assert_eq!(both(&engine), [vec![2, 3, 4, 5, 6], vec![1, 3, 4, 5, 6]]);
+        assert_eq!(engine.metrics().deletions.get(), deletions);
+        engine.write(key("disk"), &Point::new(1, 1.0)).unwrap();
+        engine.flush().unwrap();
+    }
+}
+
+/// A replica must not skip a change, so it stops at the first deletion that it can't carry out.
+#[test]
+fn a_replica_carries_out_deletions_up_to_the_first_that_fails() {
+    let (directory, primary_directory) = (tempdir().unwrap(), tempdir().unwrap());
+    let replica = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    let primary = Engine::open_with_options(primary_directory.path(), options(1 << 30)).unwrap();
+    write_both(&primary);
+    let delete = |start, end| {
+        let command = Command::DeleteSeries {
+            series: key("cpu"),
+            start,
+            end,
+        };
+        let frame = WalFrame::with_command(&command.encode().unwrap()).unwrap();
+        frame.payload().to_vec()
+    };
+    let mut changes = changes_after(&primary, 0);
+    changes.extend([delete(1, 1), delete(3, 2), delete(5, 5)]);
+    let error = replica.apply_changes(&changes).unwrap_err();
+    assert_eq!(error.code(), "INVALID_RANGE");
+    assert!(error.needs_copy());
+    assert_eq!(timestamps(&replica, "cpu"), [2, 3, 4, 5, 6]);
+    assert_eq!(replica.replication_position(), Some(3));
+
+    // One that can't be read stops it in the same way.
+    let changes = [delete(4, 4), vec![0; 3], delete(5, 5)];
+    assert!(replica.apply_changes(&changes).is_err());
+    assert_eq!(timestamps(&replica, "cpu"), [2, 3, 5, 6]);
+    assert_eq!(replica.replication_position(), Some(4));
 }
 
 /// Opens a database whose deletions fail to store their file as often as the counter says, so that the log has them

@@ -2,7 +2,7 @@
 //! segments on disk.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, btree_map},
     fmt,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
@@ -97,6 +97,8 @@ pub struct Memory {
     deletions: Arc<Deletions>,
     /// How far each rollup is with the segments on disk. Kept here for the same reason.
     rollups: Arc<Vec<RollupPlace>>,
+    /// How many rounds of each rollup recorded how far it is, so that a read can tell whether one did meanwhile.
+    recorded_rounds: Arc<BTreeMap<u64, u64>>,
     /// Points of whole segments that can't be read, or that this database never got.
     lost: Lost,
     /// The series of writes that are being stored. They may not have any points yet. Writes to series that exist
@@ -419,6 +421,7 @@ impl Memory {
             description_bytes: 0,
             deletions: Arc::default(),
             rollups: Arc::default(),
+            recorded_rounds: Arc::default(),
             lost: Lost::default(),
             storing: Mutex::default(),
             warned: None,
@@ -515,6 +518,33 @@ impl Memory {
 
     pub fn set_rollups(&mut self, places: Vec<RollupPlace>) {
         self.rollups = Arc::new(places);
+    }
+
+    /// Records how far the rollups are after a round of `rollup`, or after the store learnt of rounds, such as those of
+    /// a primary. These may have written the first values of some series, so it counts a round for every rollup whose
+    /// place changed, and for `rollup`.
+    pub fn note_recorded_rounds(&mut self, rollup: Option<u64>, places: Vec<RollupPlace>) {
+        let changed = places
+            .iter()
+            .filter(|place| RollupPlace::find(&self.rollups, place.number) != **place)
+            .map(|place| place.number);
+        let changed: BTreeSet<_> = changed.chain(rollup).collect();
+        for number in changed {
+            self.count_round(number);
+        }
+        self.set_rollups(places);
+    }
+
+    /// Counts a round of a rollup that may have written the first values of some series, see [`Self::recorded_rounds`].
+    pub fn count_round(&mut self, rollup: u64) {
+        *Arc::make_mut(&mut self.recorded_rounds)
+            .entry(rollup)
+            .or_default() += 1;
+    }
+
+    /// Returns how many rounds of each rollup recorded how far it is, or calculated again periods that a deletion cut.
+    pub const fn recorded_rounds(&self) -> &Arc<BTreeMap<u64, u64>> {
+        &self.recorded_rounds
     }
 
     /// Returns whether a segment that a rollup isn't done with has a point before some time, of its only source, or of

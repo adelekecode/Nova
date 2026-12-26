@@ -480,7 +480,7 @@ impl Shared {
                 if !deletion.concerns_logs_from(log)
                     && deletion.waiting_values().any(|values| &values.name == name)
                 {
-                    self.finish_recalculation(&mut files, deletion.id(), name)?;
+                    self.finish_recalculation(&mut files, deletion.id(), (name, Some(number)))?;
                 }
             }
         }
@@ -501,7 +501,13 @@ impl Shared {
             self.with_reserve(|| Ok(files.store.finish_rollup_round(number, &segments)?))?;
         }
         let places = Self::rollup_places(&files, self.read_memory().disk_segments());
-        self.write_memory().set_rollups(places);
+        // The values may be the first of some series. Not while a read that waits for no round finds the series with values.
+        let recording = self
+            .round_records
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.write_memory().note_recorded_rounds(None, places);
+        drop(recording);
         drop(files);
         // Points may have waited for this before they can expire.
         self.signals.request();
