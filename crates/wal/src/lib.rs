@@ -479,7 +479,7 @@ impl Wal {
         if file_len(path)?.is_none() {
             return Self::create(path);
         }
-        let file = OpenOptions::new().append(true).read(true).open(path)?;
+        let file = sync::open_regular(OpenOptions::new().append(true).read(true), path)?;
         let format = FrameReader::new(&file).begin()?;
         let len = file.metadata()?.len();
         let mut wal = Self::with(file, format, len);
@@ -577,7 +577,7 @@ impl Wal {
         sync::file(&file)?;
         drop(file);
         repair::replace_file(path, &unfinished)?;
-        let file = OpenOptions::new().append(true).read(true).open(path)?;
+        let file = sync::open_regular(OpenOptions::new().append(true).read(true), path)?;
         let mut wal = Self::with(file, Format::Salted(salt), START_BYTES as u64);
         // The position was durable before the log had its name.
         wal.len = start.len() as u64;
@@ -593,7 +593,7 @@ impl Wal {
     ///
     /// Returns an error if the file can't be read, or its start or first frame is damaged.
     pub fn read_position(path: impl AsRef<Path>) -> Result<Option<LogPosition>, WalError> {
-        let mut reader = FrameReader::new(File::open(path)?);
+        let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
         let format = reader.begin()?;
         if format == Format::Plain {
             return Ok(None);
@@ -620,7 +620,7 @@ impl Wal {
     ///
     /// Returns an error if the file can't be read, or it is damaged or from a newer version.
     pub fn last_command(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, WalError> {
-        let mut reader = FrameReader::new(File::open(path)?);
+        let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
         let format = reader.begin()?;
         if format == Format::Plain {
             return Ok(None);
@@ -737,7 +737,7 @@ impl Wal {
     /// Returns [`WalError::Io`] when the file does not exist or cannot be synchronized.
     pub fn make_durable(path: impl AsRef<Path>) -> Result<(), WalError> {
         let path = path.as_ref();
-        sync::file(&OpenOptions::new().append(true).open(path)?)?;
+        sync::file(&sync::open_regular(OpenOptions::new().append(true), path)?)?;
         sync::parent(path)?;
         Ok(())
     }
@@ -749,7 +749,7 @@ impl Wal {
     ///
     /// Returns [`WalError::Io`] when the file cannot be read.
     pub fn has_frames(path: impl AsRef<Path>) -> Result<bool, WalError> {
-        let mut reader = FrameReader::new(File::open(path)?);
+        let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
         let window = reader.window()?;
         if window.is_empty() {
             return Ok(false);
@@ -769,7 +769,7 @@ impl Wal {
         if !Self::has_frames(path)? {
             return Ok(false);
         }
-        let mut reader = FrameReader::new(File::open(path)?);
+        let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
         let Ok(format @ Format::Salted(_)) = reader.begin() else {
             return Ok(true);
         };
@@ -793,7 +793,7 @@ impl Wal {
         if !Self::has_frames(path)? {
             return Ok(false);
         }
-        let mut reader = FrameReader::new(File::open(path)?);
+        let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
         let Ok(format @ Format::Salted(_)) = reader.begin() else {
             return Ok(true);
         };
@@ -840,7 +840,7 @@ impl Wal {
     pub fn is_moved(path: impl AsRef<Path>) -> Result<bool, WalError> {
         let marker = WalFrame::new(&payload::MOVED_MARKER)?.0;
         let mut start = Vec::new();
-        File::open(path)?
+        sync::open_regular(File::options().read(true), path)?
             .take(marker.len() as u64 + 1)
             .read_to_end(&mut start)?;
         Ok(start == marker)
@@ -1064,7 +1064,7 @@ impl Wal {
             return Ok(());
         }
 
-        let mut reader = FrameReader::new(File::open(path)?);
+        let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
         let format = reader.begin()?;
         loop {
             let offset = reader.offset();

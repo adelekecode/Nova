@@ -134,7 +134,7 @@ impl DescriptionFile {
         let mut cut = 0;
         let mut open = |path: PathBuf| {
             let error = |error| StorageError::io(&path, error);
-            let file = OpenOptions::new().append(true).open(&path).map_err(error)?;
+            let file = sync::open_regular(OpenOptions::new().append(true), &path).map_err(error)?;
             let found = file.metadata().map_err(error)?.len();
             // Both have the same records now, so the same length.
             if found > length {
@@ -178,7 +178,7 @@ impl DescriptionFile {
             Some(outputs) => outputs,
             none => {
                 let open = |path: &Path| {
-                    let file = OpenOptions::new().append(true).open(path).map_err(error)?;
+                    let file = sync::open_regular(OpenOptions::new().append(true), path).map_err(error)?;
                     Ok::<_, StorageError>(Output {
                         file,
                         length: HEADER_BYTES as u64,

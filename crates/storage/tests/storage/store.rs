@@ -532,6 +532,25 @@ fn a_next_number_that_leaves_no_room_is_not_believed() {
     assert_eq!(store.next_segment(), MAX_START_NUMBER + 1);
 }
 
+/// A live segment whose name a pipe has can't be read, and is kept like a damaged one, without waiting for the pipe.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_place_of_a_live_segment_is_not_waited_for() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(checkpoint(&mut store), 1);
+    drop(store);
+    let path = directory.path().join(FIRST);
+    fs::remove_file(&path).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+    let store = SegmentStore::open(directory.path()).unwrap();
+    let [unusable] = store.unusable() else {
+        panic!("{:?}", store.unusable());
+    };
+    assert_eq!(unusable.number, 1);
+    assert!(unusable.error.to_string().contains("regular file"), "{}", unusable.error);
+}
+
 /// A file that has the name of the next segment is left alone, and the segment gets the number after it.
 #[test]
 fn a_new_segment_never_takes_the_name_of_a_file() {

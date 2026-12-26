@@ -964,7 +964,14 @@ fn read_index_v1(
 }
 
 pub fn open_file(path: &Path) -> Result<File, StorageError> {
-    crate::watch::on_disk(|| File::open(path)).map_err(|error| StorageError::io(path, error))
+    crate::watch::on_disk(|| nova_wal::sync::open_regular(File::options().read(true), path)).map_err(|error| {
+        // Something else has its name, such as a pipe, which would make reading wait.
+        if error.kind() == io::ErrorKind::InvalidData {
+            StorageError::damaged(path, "it isn't a regular file")
+        } else {
+            StorageError::io(path, error)
+        }
+    })
 }
 
 /// Reads part of a file, or of the copy of its index. Memory is taken only for a part that is there.

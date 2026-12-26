@@ -165,8 +165,10 @@ impl Note {
     pub fn store(&self, directory: &Path) -> io::Result<()> {
         let path = directory.join(format!("{}{NOTE_SUFFIX}", self.log));
         let new = directory.join(format!("{}{NOTE_SUFFIX}.new", self.log));
-        fs::write(&new, self.encode())?;
-        sync::file(&fs::File::open(&new)?)?;
+        let mut file = crate::create_replacing(&new)?;
+        io::Write::write_all(&mut file, self.encode().as_bytes())?;
+        sync::file(&file)?;
+        drop(file);
         fs::rename(&new, &path)?;
         sync::directory(directory)
     }

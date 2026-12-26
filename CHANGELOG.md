@@ -494,7 +494,8 @@ Nova has not had a release yet.
   damaged, or as one that isn't Nova's, which is left alone. Temporary files take the place of whatever has their name,
   and the time to look through a damaged file grows with its length. A file named like a segment far above the others
   can no longer use up the numbers of new segments, and a new segment never takes the name of a file that is there. A
-  backup is read only from regular files in its list.
+  backup is read only from regular files in its list, and a pipe or a device with the name of a log or a segment no
+  longer makes the start wait.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

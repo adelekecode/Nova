@@ -83,6 +83,32 @@ pub fn create_replacing(path: &Path) -> io::Result<File> {
     File::options().write(true).create_new(true).open(path)
 }
 
+/// Opens a file that exists only if it is a regular file, or a link to one. Anything else, such as a pipe or a device,
+/// can make opening or reading it wait for ever, so it is refused before anything is read.
+///
+/// # Errors
+///
+/// Returns an error of the kind [`io::ErrorKind::IsADirectory`] for a directory, of the kind
+/// [`io::ErrorKind::InvalidData`] for anything else that isn't a regular file, and any error opening it.
+pub fn open_regular(options: &mut fs::OpenOptions, path: impl AsRef<Path>) -> io::Result<File> {
+    // Opening a pipe would wait for the other side. This changes nothing for a regular file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = rustix::fs::OFlags::NONBLOCK.bits();
+        options.custom_flags(i32::try_from(flags).unwrap_or(0));
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "is not a regular file"));
+    }
+    Ok(file)
+}
+
 /// Makes the names in a file's directory durable.
 ///
 /// # Errors
@@ -250,6 +276,34 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    /// A pipe is refused without waiting for anything to write to it, and a link to a regular file is followed, as some
+    /// people link files of their data on purpose.
+    #[test]
+    fn only_regular_files_are_opened() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, b"data").unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let pipe = directory.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        for path in [&file, &link] {
+            let mut opened = open_regular(File::options().read(true).append(true), path).unwrap();
+            io::Write::write_all(&mut opened, b"!").unwrap();
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"data!!");
+        for options in [File::options().read(true), File::options().append(true)] {
+            let error = open_regular(options, &pipe).unwrap_err();
+            assert!(
+                matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::Other)
+                    || error.raw_os_error().is_some(),
+                "{error}"
+            );
+        }
+        let error = open_regular(File::options().read(true), directory.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+    }
 
     #[test]
     fn directories_are_created_once() {
