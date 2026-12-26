@@ -13,6 +13,20 @@ use crate::format::{ByteReader, HEADER_BYTES};
 /// Most points in one block. It bounds how much is read and decoded to answer a narrow query.
 pub const MAX_BLOCK_POINTS: usize = 4096;
 
+/// Returns whether the columns of a block can have these lengths. No codec takes more than one byte for its name and
+/// eight for each point, which is every value in full, and no block has more points than a column can. Twice that
+/// leaves room for any codec. Checked before a block is read, this keeps a length in an index from taking more memory
+/// than any block can need. The count in the index doesn't bound it, since it can be wrong while the block is intact.
+pub(crate) fn check_column_lens(timestamps_len: u32, values_len: u32) -> Result<(), &'static str> {
+    if u64::from(timestamps_len) > MAX_COLUMN_BYTES || u64::from(values_len) > MAX_COLUMN_BYTES {
+        return Err("a block is longer than any block can be");
+    }
+    Ok(())
+}
+
+/// Length of the longest column, from [`check_column_lens`].
+const MAX_COLUMN_BYTES: u64 = 2 * (1 + 8 * nova_compression::MAX_COLUMN_POINTS as u64);
+
 /// Stored as the minimum and maximum of a block that holds only NaN values.
 const NO_NUMBERS: f64 = f64::from_bits(0x7FF8_0000_0000_0000);
 /// What the entry of a block takes in the file.
@@ -379,6 +393,7 @@ fn decode_blocks(
         };
         let (timestamps_len, values_len) = (reader.u32()?, reader.u32()?);
         let checksums = Checksums::Block(reader.u32()?);
+        check_column_lens(timestamps_len, values_len)?;
         check_order(blocks.last(), &stats)?;
         let block = BlockEntry::new(&stats, *offset, timestamps_len, values_len, checksums);
         // Cannot overflow: a 4 GiB index describes fewer than 2^27 blocks of at most 2^33 bytes.
@@ -386,4 +401,38 @@ fn decode_blocks(
         blocks.push(block);
     }
     Ok(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_compression::{MAX_COLUMN_POINTS, encode_timestamps, encode_values};
+
+    use super::{MAX_BLOCK_POINTS, MAX_COLUMN_BYTES, check_column_lens};
+
+    #[test]
+    fn columns_of_any_points_fit_their_bound_and_longer_ones_do_not() {
+        // Numbers without a pattern are what codecs pack worst.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for count in [1, 2, 7, 100, MAX_BLOCK_POINTS, MAX_COLUMN_POINTS] {
+            let mut timestamps: Vec<i64> = (0..count)
+                .map(|_| i64::try_from(next() >> 2).unwrap())
+                .collect();
+            timestamps.sort_unstable();
+            let values: Vec<f64> = (0..count).map(|_| f64::from_bits(next())).collect();
+            let lens = [encode_timestamps(&timestamps), encode_values(&values)]
+                .map(|column| u32::try_from(column.len()).unwrap());
+            assert_eq!(check_column_lens(lens[0], lens[1]), Ok(()), "{count}");
+        }
+        let most = u32::try_from(MAX_COLUMN_BYTES).unwrap();
+        assert_eq!(check_column_lens(most, most), Ok(()));
+        assert!(check_column_lens(most + 1, 1).is_err());
+        assert!(check_column_lens(1, most + 1).is_err());
+        assert!(check_column_lens(u32::MAX, u32::MAX).is_err());
+    }
 }

@@ -640,6 +640,10 @@ fn nothing_is_written_if_the_backup_or_the_directory_is_wrong() {
     let (code, message) = refused(&restored, no_room);
     assert_eq!(code, "RESTORE_REFUSED");
     assert!(message.contains("has only 0 bytes"), "{message}");
+    // A copy for replicas is as good without the room: only the disk is full.
+    let error = super::restore_with(now, &backup, &restored, no_room, None, |_| Ok(()), true);
+    assert_eq!(error.unwrap_err().code(), "DISK_FULL");
+    assert!(!restored.exists());
 
     // A server that gets the backup as its directory must not change it.
     let before = fs::read_dir(&backup).unwrap().count();

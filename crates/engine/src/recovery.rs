@@ -165,8 +165,10 @@ impl Note {
     pub fn store(&self, directory: &Path) -> io::Result<()> {
         let path = directory.join(format!("{}{NOTE_SUFFIX}", self.log));
         let new = directory.join(format!("{}{NOTE_SUFFIX}.new", self.log));
-        fs::write(&new, self.encode())?;
-        sync::file(&fs::File::open(&new)?)?;
+        let mut file = crate::create_replacing(&new)?;
+        io::Write::write_all(&mut file, self.encode().as_bytes())?;
+        sync::file(&file)?;
+        drop(file);
         fs::rename(&new, &path)?;
         sync::directory(directory)
     }
@@ -179,8 +181,14 @@ fn file_name(path: &Path) -> String {
 
 /// Returns the note about a log, if there is one that can be read.
 pub fn note_of(log: &Path) -> Option<Note> {
-    let text = fs::read_to_string(with_suffix(log, NOTE_SUFFIX)).ok()?;
+    let text = read_note(&with_suffix(log, NOTE_SUFFIX))?;
     Note::decode(&text)
+}
+
+/// Reads a note about a log. Nova's notes are a few lines, so a longer file isn't one and isn't read whole.
+fn read_note(path: &Path) -> Option<String> {
+    const MAX_NOTE_BYTES: u64 = 64 << 10;
+    String::from_utf8(crate::read_whole(path, MAX_NOTE_BYTES).ok()?).ok()
 }
 
 /// Deletes the files that are kept for the note that was found first, and the note, to make room on a full disk. Only
@@ -225,11 +233,7 @@ pub fn notes(directory: &Path) -> io::Result<Vec<(Note, u64)>> {
         let Some(log) = name.strip_suffix(NOTE_SUFFIX) else {
             continue;
         };
-        let Some(note) = fs::read_to_string(&path)
-            .ok()
-            .as_deref()
-            .and_then(Note::decode)
-        else {
+        let Some(note) = read_note(&path).as_deref().and_then(Note::decode) else {
             continue;
         };
         let mut kept = 0;

@@ -217,6 +217,59 @@ fn stores_write_copies_and_remove_them_with_their_segments() {
     assert!(next.path().ends_with("00000000000000000010.seg"));
 }
 
+/// Changes the length of the segment that a copy gives, with every checksum that covers it, which damage doesn't do.
+pub fn claim_length(copy: &Path, version: u32, len: u64) {
+    let mut bytes = fs::read(copy).unwrap();
+    bytes[8..16].copy_from_slice(&len.to_le_bytes());
+    let checksum = crc32fast::hash(&bytes[..28]);
+    bytes[28..32].copy_from_slice(&checksum.to_le_bytes());
+    if version != 1 {
+        // The header of version 2, at the start that the copy holds, gives the length too.
+        let head = 32;
+        bytes[head + 12..head + 20].copy_from_slice(&len.to_le_bytes());
+        let checksum = crc32fast::hash(&bytes[head..head + 84]);
+        bytes[head + 84..head + 88].copy_from_slice(&checksum.to_le_bytes());
+    }
+    let end = bytes.len() - 4;
+    let checksum = crc32fast::hash(&bytes[32..end]);
+    bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+    fs::write(copy, bytes).unwrap();
+}
+
+#[test]
+fn a_copy_that_gives_its_segment_an_impossible_length_is_damaged() {
+    for version in VERSIONS {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        let mut intact = with_copy(&path, version);
+        claim_length(&copy_of(&path), version, 1 << 60);
+        // A damaged start makes the segment use the copy, which is of no use either.
+        intact[1] ^= 0x01;
+        fs::write(&path, &intact).unwrap();
+        let error = Segment::open(&path).unwrap_err();
+        assert!(
+            matches!(error, StorageError::Damaged { .. }),
+            "{version}: {error}"
+        );
+    }
+
+    // Without the segment, the store opens, and only the copy is of no use.
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segment = Arc::new(write_segment(&mut store, &sample()));
+    store.commit(&[Arc::clone(&segment)], 0).unwrap();
+    let path = segment.path().to_owned();
+    drop((store, segment));
+    claim_length(&copy_of(&path), 2, 1 << 60);
+    fs::remove_file(&path).unwrap();
+    let store = SegmentStore::open(directory.path()).unwrap();
+    let [unusable] = store.unusable() else {
+        panic!("{:?}", store.unusable());
+    };
+    assert!(matches!(&unusable.error, StorageError::MissingSegment(_)));
+    assert!(unusable.index.is_none());
+}
+
 /// Whatever is wrong with a copy is found, and it is written again as it was. The segment itself stays as it is.
 #[test]
 fn a_copy_that_differs_from_its_segment_is_found_and_written_again() {
