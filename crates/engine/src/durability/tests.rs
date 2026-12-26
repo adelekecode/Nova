@@ -894,7 +894,8 @@ fn a_hung_disk_shows_while_a_new_log_is_created() {
     hung.store(false, SeqCst);
     drop(release);
     deleting.join().unwrap().unwrap();
-    assert!(engine.disk_waited().is_zero());
+    // The log before is synchronized in the background after the switch, which can take a moment.
+    wait_until("the end of the wait", || engine.disk_waited().is_zero());
     assert_eq!(timestamps(&engine), []);
 }
 

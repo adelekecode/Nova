@@ -732,6 +732,8 @@ impl Disk {
             fs::write(&path, &state.files[file].now).unwrap();
             path
         };
+        // What is left of log 0 once its points are in segments is a marker without writes.
+        logs.retain(|&(_, file, _)| !nova_storage::Wal::is_moved(copy(file)).unwrap());
         let own = logs.iter().rposition(|&(_, file, _)| {
             nova_storage::Wal::has_frames_besides_marks(copy(file)).unwrap()
         });
