@@ -76,6 +76,7 @@ pub use gaps::{
     MAX_GAPS_BYTES, gaps_path, load_gaps, repeats_blocks, store_gaps, uncovered,
 };
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
+pub use index_copy::{CopyCheck, CopyFault, CopyState};
 pub use lost::{
     FoundUnusable, find_unusable_segments, is_lost, keep_lost_files, remove_lost_segments,
 };

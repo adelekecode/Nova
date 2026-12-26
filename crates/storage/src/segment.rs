@@ -23,7 +23,7 @@ use crate::{
     BlockFault, BlockStats, DamagedBlock, StorageError, damaged, files,
     format::{self, HEADER_BYTES},
     index::{self, BlockEntry, Checksums, MAX_BLOCK_POINTS, SeriesEntry},
-    index_copy::{self, Image},
+    index_copy::{self, CopyCheck, CopyFault, CopyState, Image},
     index_v2::{self, Header},
     repair::is_unreadable,
 };
@@ -216,6 +216,44 @@ impl Segment {
     #[must_use]
     pub fn has_index_copy(&self) -> bool {
         index_copy::copy_path(self.path()).exists()
+    }
+
+    /// Compares the copy of the index with the file, and returns what is wrong with the copy, if anything is. If the
+    /// index in the file is damaged, the copy is all there is, and nothing can be said about it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, or if it isn't clear whether the copy can.
+    pub fn index_copy_fault(&self) -> Result<Option<CopyFault>, StorageError> {
+        let state = self.check_index_copy(&mut CopyCheck::default(), || false)?;
+        Ok(match state {
+            CopyState::Faulty(fault) => Some(fault),
+            CopyState::Intact | CopyState::Unfinished => None,
+        })
+    }
+
+    /// Does the same in steps, for a thread that has other work too. Goes on where `check` stopped, and stops again once
+    /// `is_over` says so, but always compares some more. `check` must have begun with this segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, or if it isn't clear whether the copy can.
+    pub fn check_index_copy(
+        &self,
+        check: &mut CopyCheck,
+        is_over: impl FnMut() -> bool,
+    ) -> Result<CopyState, StorageError> {
+        if self.uses_copy {
+            return Ok(CopyState::Intact);
+        }
+        let path = self.path();
+        let file = open_file(path)?;
+        let (start, blocks_end) = self.index_parts;
+        let parts = (self.file_bytes(), start, blocks_end);
+        index_copy::compare(path, parts, check, is_over, |bytes, at| {
+            let read = Positioned::read_at(&file, bytes, at);
+            read.map_err(|error| StorageError::io(path, error))
+        })
     }
 
     /// Writes the copy of the index again from the file, after reading it back as a check. The copy can be missing

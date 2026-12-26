@@ -26,7 +26,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    BEAT, CopyingFrom, Hub, PRIMARY_SILENCE, REPLICA_SILENCE,
+    BEAT, CopyingFrom, Hub, PRIMARY_SILENCE, REPLICA_SILENCE, aside,
     frames::{Messages, send},
     primary::{now_ms, refuse},
     save,
@@ -130,8 +130,8 @@ pub fn install(
         .unwrap_or(nova_replication::STATE_FILE_NAME);
     // What a voter stored has to outlive the data: a voter that forgot its vote could vote twice in a term. Changes that
     // only an old primary had stay too, and so does what a replica refused, which counts the copies that it cost, and
-    // when one that can't read a segment may ask for the next copy. The file that asks for this copy goes with the old
-    // data.
+    // when one that can't read a segment may ask for the next copy, and when one whose history split from its
+    // primary's may set its changes aside again. The file that asks for this copy goes with the old data.
     let keep = [
         state_name,
         COPIED_NAME,
@@ -140,6 +140,7 @@ pub fn install(
         super::aside::REPLACED_DIRECTORY,
         super::refused::REFUSED_NAME,
         super::lost::LOST_COPY_NAME,
+        super::diverged::DIVERGED_NAME,
     ];
     let Some(about) = About::read(&incoming.join(ABOUT_NAME))? else {
         if directory.join(nova_engine::MOVING_COPY_FILE_NAME).exists() {
@@ -559,13 +560,13 @@ impl Hub {
         });
     }
 
-    /// Holds a copy that is being written at the step `at`, while tests ask for that, for 20 seconds at most, so that a
-    /// test that fails meanwhile ends.
+    /// Holds a copy that is being written at the step `at`, while tests ask for that, for 45 seconds at most, so that a
+    /// test that fails meanwhile ends, and one can outlast how long the primary waits after the last part.
     #[cfg(test)]
     fn hold_copy(&self, at: u8) {
         use std::sync::atomic::Ordering;
         self.copy_reached.store(at, Ordering::Relaxed);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(45);
         while self.copy_held_at.load(Ordering::Relaxed) == at && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -617,6 +618,20 @@ impl Hub {
             .status()
             .disk
             .map_or(0, |disk| disk.minimum.bytes)
+    }
+
+    /// Returns a [`NoRoom`] for a copy of `copy_bytes` that is written already, and is deleted now, and a file of `bytes`
+    /// beside it that doesn't fit.
+    fn no_room_beside(&self, copy_bytes: u64, bytes: u64) -> anyhow::Error {
+        let free = self.free_bytes().unwrap_or(0);
+        NoRoom {
+            needed: copy_bytes
+                .saturating_add(bytes)
+                .saturating_add(self.min_free_bytes()),
+            free: free.saturating_add(copy_bytes),
+            next_try_ms: None,
+        }
+        .into()
     }
 
     /// Fails with [`NoRoom`] unless the disk has room for a copy of `bytes`. The copy is checked by restoring it next to
@@ -749,7 +764,79 @@ fn write_copy(
     if !are_notes_checked {
         check_notes(hub, &root)?;
     }
+    if !checks_notes {
+        keep_what_the_copy_lacks(hub, directory, &root, files)?;
+    }
     finish_copy(hub, directory, about, files)
+}
+
+/// Sets aside the points of this replica that a copy lacks, by its notes, unless the replica says that it lacks them
+/// too. They go to a file in `replaced`, which is complete and on the disk before the copy is renamed, so before it
+/// goes in place. The copy is kept, since the replica needs it
+/// to follow. If the disk has no room for the file beside the copy and what `min_free_disk_bytes` keeps free, the copy
+/// is dropped, and the replica asks for it again once the disk has room for both.
+fn keep_what_the_copy_lacks(
+    hub: &Hub,
+    directory: &Path,
+    root: &Path,
+    files: &[CopiedFile],
+) -> anyhow::Result<()> {
+    let lacking = hub
+        .engine
+        .lacks_beyond(root)
+        .context("can't read the notes of the copy from the primary")?;
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    let copy_bytes: u64 = files.iter().map(|file| file.len).sum();
+    let bytes = aside::lacked_bytes(&hub.engine, &lacking)
+        .context("can't read the points that the copy from the primary lacks")?;
+    if bytes == 0 {
+        return Ok(());
+    }
+    #[cfg(test)]
+    hub.hold_copy(4);
+    if hub.check_room(bytes).is_err() {
+        return Err(hub.no_room_beside(copy_bytes, bytes));
+    }
+    let set_aside = match aside::set_aside_lacked(&hub.engine, directory, &lacking) {
+        Ok(set_aside) => set_aside,
+        Err(error) if is_disk_full(&error) => return Err(hub.no_room_beside(copy_bytes, bytes)),
+        Err(error) => {
+            return Err(
+                error.context("can't set aside the points that the copy from the primary lacks")
+            );
+        }
+    };
+    if let Some((path, summary)) = set_aside {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        warn!(
+            file = %path.display(),
+            "the copy from the primary may lack {} that this replica has, by the series and times that its notes name, \
+             so they are set aside before the copy goes in place. nova-server changes lists them",
+            summary.describe()
+        );
+        hub.note_lacked(&name, &summary);
+        #[cfg(test)]
+        hub.hold_copy(5);
+    }
+    ensure!(
+        hub.role() == Role::Replica,
+        "this server isn't a replica anymore, so it drops the copy"
+    );
+    Ok(())
+}
+
+/// Returns whether a disk had no room.
+fn is_disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::StorageFull)
+    })
 }
 
 /// Drops a copy whose notes say that it lacks points which this replica doesn't say it lacks: in place of the

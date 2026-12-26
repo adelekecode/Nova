@@ -382,7 +382,10 @@ impl Roller {
             let rules = shared.rules.get();
             let mut rollups = rules.rollups().active();
             // If it was removed, its values are ordinary series, and stay as they are.
-            if let Some(rule) = rollups.find(|rule| rule.rollup.name == values.name) {
+            let rule = rollups.find(|rule| rule.rollup.name == values.name);
+            if let Some(rule) = rule {
+                #[cfg(test)]
+                shared.reach(Stage::RollupRecalculation)?;
                 let mut periods = Vec::new();
                 if values.recalculate_first {
                     periods.push((values.start, values.start));
@@ -402,7 +405,8 @@ impl Roller {
             if files.notes.is_backup_starting {
                 return Ok(());
             }
-            shared.finish_recalculation(&mut files, deletion.id(), &values.name)?;
+            let number = rule.map(|rule| rule.number);
+            shared.finish_recalculation(&mut files, deletion.id(), (&values.name, number))?;
             drop(files);
             // Points may have waited for this before they can expire.
             shared.signals.request();
@@ -601,7 +605,14 @@ impl Shared {
             let files = &mut *files;
             self.with_reserve(|| Ok(files.store.finish_rollup_round(number, &segments)?))?;
             let places = Self::rollup_places(files, self.read_memory().disk_segments());
-            self.write_memory().set_rollups(places);
+            // Not while a read that waits for no round finds the series with values.
+            let recording = self
+                .round_records
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.write_memory()
+                .note_recorded_rounds(Some(number), places);
+            drop(recording);
             self.reach(Stage::RollupRecorded)?;
         }
         Ok(!is_held)

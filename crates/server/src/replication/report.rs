@@ -60,6 +60,8 @@ pub struct Report {
     pub restored: (u64, u64),
     /// How the primary that the settings name differs from what this server does, which is no problem.
     pub replica_of: Option<String>,
+    /// The newest file in `replaced` with points that a copy from the primary lacked, and what it holds.
+    pub lacked: Option<(String, String)>,
 }
 
 /// A replica, as its primary sees it.
@@ -240,7 +242,19 @@ impl Hub {
                 _ => None,
             };
             let address = self.primary_address();
+            let wants_copy = self.wants_copy.load(Relaxed);
             let mut following = self.lock_following();
+            // Where its changes went, while the copy that it asked for after it set them aside isn't in place, or the
+            // primary refuses it again.
+            let is_refused = following
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.contains("DIVERGED"));
+            let diverged = following
+                .diverged
+                .as_ref()
+                .filter(|_| wants_copy || is_refused)
+                .map(|diverged| diverged.describe(super::refused::now_ms()));
             let heard = following.primary.as_ref().map(|state| state.position);
             let heard_ms_ago = following.heard_at.map(super::clock::since_ms);
             let since = heard_ms_ago.unwrap_or(0);
@@ -250,19 +264,25 @@ impl Hub {
                 address,
                 connected: following.connected,
                 // Until the replica follows again, the refusal says best what goes on.
-                failure: following
-                    .refused
-                    .as_ref()
-                    .filter(|_| !following.connected || following.failure.is_some())
-                    .map(|refused| refused.describe(super::refused::now_ms()))
-                    .or_else(|| {
-                        // Says how long it waits still.
-                        let waits = !following.connected && following.failure.is_some();
-                        waits
-                            .then(|| self.bad_copies.describe(super::refused::now_ms()))
-                            .flatten()
-                    })
-                    .or_else(|| following.failure.clone()),
+                failure: match (
+                    following
+                        .refused
+                        .as_ref()
+                        .filter(|_| !following.connected || following.failure.is_some())
+                        .map(|refused| refused.describe(super::refused::now_ms()))
+                        .or_else(|| {
+                            // Says how long it waits still.
+                            let waits = !following.connected && following.failure.is_some();
+                            waits
+                                .then(|| self.bad_copies.describe(super::refused::now_ms()))
+                                .flatten()
+                        })
+                        .or_else(|| following.failure.clone()),
+                    diverged,
+                ) {
+                    (Some(failure), Some(diverged)) => Some(format!("{failure}; {diverged}")),
+                    (failure, diverged) => failure.or(diverged),
+                },
                 position: heard,
                 // A copy that comes takes the place of the data, so the changes before it say nothing.
                 behind_changes: heard
@@ -293,6 +313,7 @@ impl Hub {
             set_aside,
             restored,
             replica_of: self.replica_of_differs(role),
+            lacked: self.lacked(),
         }
     }
 
@@ -319,6 +340,27 @@ impl Hub {
             }
             _ => None,
         }
+    }
+
+    /// Notes the file with points that a copy from the primary lacked, which was just written.
+    pub(super) fn note_lacked(&self, name: &str, summary: &super::aside::Summary) {
+        self.lock_following().lacked = Some((name.to_owned(), summary.describe()));
+    }
+
+    /// Returns the newest file in `replaced` with points that a copy from the primary lacked, and what it holds. Reads a
+    /// file only the first time that it is the newest.
+    fn lacked(&self) -> Option<(String, String)> {
+        let replaced = self.directory().join(super::aside::REPLACED_DIRECTORY);
+        let newest = super::aside::newest_lacked(&replaced)?;
+        let name = newest.file_name()?.to_string_lossy().into_owned();
+        let known = self.lock_following().lacked.clone();
+        if let Some(known) = known.filter(|(known, _)| *known == name) {
+            return Some(known);
+        }
+        let summary = super::aside::print_changes(&newest, &mut std::io::sink()).ok()?;
+        let known = (name, summary.describe());
+        self.lock_following().lacked = Some(known.clone());
+        Some(known)
     }
 
     /// Returns how many milliseconds this replica is behind its primary, if it heard from one, as the report says.
@@ -541,6 +583,15 @@ impl Report {
                     "{} files, {} bytes: changes that only this server had. nova-server changes lists them, and only a \
                      person deletes them",
                     self.set_aside.0, self.set_aside.1
+                ),
+            );
+        }
+        if let Some((name, holds)) = &self.lacked {
+            line(
+                "copy_lacked",
+                format!(
+                    "replaced/{name}: {holds} that this server had and a copy from the primary may have lacked, by the \
+                     series and times that its notes name. nova-server changes lists them"
                 ),
             );
         }

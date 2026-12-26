@@ -146,7 +146,9 @@ Restore the file from a backup. If there is none, you can give up what was in it
 
 Points that clients delete with [`DELETE`](COMMANDS.md#deleting-points) can't be read anymore at once. A background
 thread then writes the files that still have them again: within minutes if at least half of a file was deleted, and
-otherwise after 23 hours, so that the values are gone within 24 hours. This can take longer if
+otherwise after 23 hours, so that the values are gone within 24 hours. If deletions reach half of
+[what can wait](rfcs/0013-deleting-points.md#limits), it writes all of these files again at once, to make room for
+others. The values can stay longer if
 
 - the server isn't running, or the disk is full or failing. `nova_failing` shows that.
 - a file is damaged. [Repairing it](#repairing-damaged-segments) removes its deleted points too.
@@ -948,8 +950,10 @@ but the original is kept in any case.
 **Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
 `<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,
 Nova reads the index from the copy and goes on. The log says so. Only blocks that are damaged themselves are lost then.
-The copy is removed together with its segment. Segments written by earlier versions get theirs in the background after
-the start.
+The copy is removed together with its segment. After each start, Nova compares every copy with its segment in the
+background. One that is missing, as with segments of earlier versions, damaged, or of another segment is written again;
+the log names the damaged ones, and `nova_index_copies_repaired_total` counts them. While the disk is short of space,
+none are written; Nova tries again every hour. If the index in the segment itself is damaged, nothing touches the copy.
 
 **A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
 place, and the log names it. Reads that may need its points go on without them: if the copy of its index can still be

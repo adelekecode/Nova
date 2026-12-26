@@ -5,11 +5,12 @@
 // local.mjs says which programs it uses.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { fakeGithub } from "./fake-github.mjs";
 import { startPostgres, startServer } from "./local.mjs";
@@ -18,10 +19,29 @@ const data = mkdtempSync(join(tmpdir(), "nova-failing-")), folders = join(data, 
 const origin = "http://127.0.0.1:4467", website = "http://localhost:4466";
 let github, postgres, server, cookie, healthy, log = "";
 
+/** In place of Nova, a program that starts it. While there is a file `fault`, it lets that go wrong. */
+const nova = process.env.NOVA_SERVER ?? fileURLToPath(new URL("../../../target/release/nova-server", import.meta.url));
+const program = join(data, "nova-server"), fault = join(data, "fault"), holder = join(data, "holder.mjs");
+writeFileSync(program, `#!/bin/sh
+case "$1 $(/bin/cat "${fault}" 2>/dev/null)" in
+  "--help "*) ;;
+  *" broken") echo "Error: it is broken" >&2; exit 1 ;;
+  *" port taken once") /bin/rm "${fault}"; exec "${process.execPath}" "${holder}" "$@" ;;
+esac
+exec "${nova}" "$@"
+`);
+chmodSync(program, 0o700);
+// Has the port while Nova starts, as another program would that came first.
+writeFileSync(holder, `import { spawnSync } from "node:child_process";
+import { createServer } from "node:net";
+const words = process.argv.slice(2), [host, port] = words[words.indexOf("--listen") + 1].split(":");
+createServer().listen(Number(port), host, () => process.exit(spawnSync(${JSON.stringify(nova)}, words, { stdio: "inherit" }).status));
+`);
+
 async function startConsole(settings = {}) {
   log = "";
   server = await startServer({
-    port: 4467, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4468, settings, log: (text) => (log += text.replace(/\x1b\[\d*m/g, "")),
+    port: 4467, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4468, settings: { NOVA_SERVER: program, ...settings }, log: (text) => (log += text.replace(/\x1b\[\d*m/g, "")),
   }).catch((error) => assert.fail(`${error.message}\n${log}`));
 }
 async function stopConsole() {
@@ -183,6 +203,32 @@ test("one with damaged limits isn't changed, and stopping it ends the tries", as
   assert.match((await write(database, 7)).body.error.message, /Start it in the console/);
   assert.equal((await ask("POST", `/databases/${database.id}/start`)).status, 204);
   assert.deepEqual(await valuesIn(database), [1, 2]);
+});
+
+test("a new one gets another port if a program takes its own first", async () => {
+  writeFileSync(fault, "port taken once");
+  const { status, body } = await ask("POST", "/databases", { name: "port" });
+  assert.ok(!existsSync(fault));
+  assert.equal(status, 201, `${JSON.stringify(body)}\n${log}`);
+  assert.equal(body.database.state, "running", log);
+  assert.match(log, new RegExp(`a database gets another port.*${body.database.id}.*another program uses`));
+  assert.deepEqual(failuresOf(body.database), []);
+  assert.equal((await write(body, 1)).status, 200);
+});
+
+test("a new one that doesn't start is there with its key, and runs once it can", async () => {
+  writeFileSync(fault, "broken");
+  const { status, body } = await ask("POST", "/databases", { name: "new", with_sample: true });
+  assert.equal(status, 201, `${JSON.stringify(body)}\n${log}`);
+  const database = { id: body.database.id, key: body.key };
+  assert.deepEqual([body.database.name, body.database.state], ["new", "failed"]);
+  await isExplained(database, /it is broken/, /doesn't start.*keeps trying/);
+  rmSync(fault);
+  await inState(database, "running");
+  assert.equal((await write(database, 1)).status, 200);
+  assert.deepEqual(await valuesIn(database), [1]);
+  // The sample data that was asked for comes too.
+  await until("sample data", async () => (await viaKey("query", database, { metric: "visitors", show: "last" })).body.series?.length === 1);
 });
 
 test("one whose folder goes while the server runs is never started empty", async () => {

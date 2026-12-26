@@ -491,14 +491,24 @@ fn a_step_is_durable_once_its_log_and_the_one_before_are_whatever_the_order() {
     assert_eq!(inner.progress.durable, 1);
 }
 
-/// Returns where the last frame of a salted log ends that isn't a mark: before the marks that end it.
+/// The name of log 0.
+const FIRST_LOG: &str = "nova.wal";
+
+/// Returns where the last frame of a salted log with these contents ends that isn't a mark: before the marks that end
+/// it. The file can have more by now, such as a mark that the log got since the contents were read.
 fn writes_end(path: &Path, bytes: &[u8]) -> usize {
     let report = inspect(path, LogEnd::Open, UnclearStart::Refuse).unwrap();
-    let mut end = usize::try_from(report.len).unwrap();
-    for &(offset, _) in report.marks.iter().rev() {
-        let offset = usize::try_from(offset).unwrap();
+    let mut end = bytes.len();
+    let marks = report
+        .marks
+        .iter()
+        .map(|&(offset, _)| usize::try_from(offset).unwrap());
+    for offset in marks.rev().skip_while(|&offset| offset >= bytes.len()) {
         // A salted frame begins with the length of its payload, after which a header of 12 bytes comes.
-        let payload = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let Some(payload) = bytes.get(offset..offset + 4) else {
+            break;
+        };
+        let payload = u32::from_le_bytes(payload.try_into().unwrap());
         if offset + 12 + usize::try_from(payload).unwrap() != end {
             break;
         }
@@ -707,18 +717,30 @@ impl Disk {
             .filter_map(|(path, node)| {
                 let Node::File(file) = *node else { return None };
                 let name = path.file_name()?.to_str()?;
-                let is_log = name.starts_with("nova-") && name.ends_with(".wal");
+                let is_log = (name == FIRST_LOG || name.starts_with("nova-"))
+                    && path.extension().is_some_and(|extension| extension == "wal");
                 is_log.then(|| (path.clone(), file, state.files[file].now.len()))
             })
             .collect();
-        let on_disk = |path: &Path| self.directory.path().join(path);
-        let own = logs.iter().rposition(|(path, ..)| {
-            nova_storage::Wal::has_frames_besides_marks(on_disk(path)).unwrap()
+        // Names sort by age, but for that of the first log, which has no number.
+        logs.sort_by_key(|(path, ..)| !path.ends_with(FIRST_LOG));
+        // The engine goes on in the meantime, and can write to a log or delete it, so this reads copies of what was read
+        // above.
+        let copies = tempdir().unwrap();
+        let copy = |file: usize| {
+            let path = copies.path().join(format!("{file}.wal"));
+            fs::write(&path, &state.files[file].now).unwrap();
+            path
+        };
+        // What is left of log 0 once its points are in segments is a marker without writes.
+        logs.retain(|&(_, file, _)| !nova_storage::Wal::is_moved(copy(file)).unwrap());
+        let own = logs.iter().rposition(|&(_, file, _)| {
+            nova_storage::Wal::has_frames_besides_marks(copy(file)).unwrap()
         });
         if let Some(own) = own {
             logs.truncate(own + 1);
-            let (path, file, len) = &mut logs[own];
-            *len = writes_end(&on_disk(path), &state.files[*file].now);
+            let (_, file, len) = &mut logs[own];
+            *len = writes_end(&copy(*file), &state.files[*file].now);
         } else {
             logs.clear();
         }
@@ -1962,15 +1984,33 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     let engine = test.open(&disk).unwrap();
     for number in 0..test.steps.len() {
         test.step(&engine, &disk, number);
+        let is_write = matches!(
+            test.steps[number],
+            Step::Write(_) | Step::SwitchThenWrite(_)
+        );
+        // Once Nova counts a write as durable, as the promise of max_unsynced, replicas, and the answer after a change
+        // to a durable mode rely on, the disk must have it: its log, and every log before it through its end.
+        if durability == Durability::Fast && is_write {
+            let started = Instant::now();
+            while engine.shared.unsynced_for() > Duration::ZERO {
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "Nova never counted step {number} as durable"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let disk = disk.lock();
+            assert!(
+                disk.progress.durable > number,
+                "Nova counts step {number} as durable, but the disk doesn't have it: {}",
+                disk.not_durable()
+            );
+        }
         // Only synchronizations of the logs make a write durable. Without them, losing power could take everything, and
         // this would test nothing. They come within max_unsynced, which is short, so the long limit doesn't depend on
         // the speed of the machine.
         let started = Instant::now();
-        while matches!(
-            test.steps[number],
-            Step::Write(_) | Step::SwitchThenWrite(_)
-        ) && disk.lock().progress.durable <= number
-        {
+        while is_write && disk.lock().progress.durable <= number {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "the logs never became durable: {}",

@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path, sync::Arc};
 
-use nova_storage::{MAX_START_NUMBER, Segment, SegmentStore, StorageError};
+use nova_storage::{MAX_START_NUMBER, Segment, SegmentStore, StorageError, segment_version};
 use tempfile::tempdir;
 
 use crate::layout::{
@@ -593,4 +593,56 @@ fn a_new_segment_never_takes_the_name_of_a_file() {
             .join(format!("{:020}{suffix}", next + offset));
         assert_eq!(fs::read(file).unwrap(), b"someone else's");
     }
+}
+
+/// What can't be deleted stays listed, so that the next attempt finds it.
+#[test]
+fn an_orphan_that_cant_be_deleted_stays_listed() {
+    let directory = tempdir().unwrap();
+    drop(SegmentStore::open(directory.path()).unwrap());
+    // Deleting a file fails if there is a directory instead.
+    let orphan = directory.path().join(FIRST);
+    fs::create_dir(&orphan).unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(store.orphans(), [orphan.as_path()]);
+    for _ in 0..2 {
+        let error = store.remove_orphans().unwrap_err();
+        assert!(matches!(error, StorageError::Io { .. }), "{error}");
+        assert_eq!(store.orphans(), [orphan.as_path()]);
+    }
+    fs::remove_dir(&orphan).unwrap();
+    store.remove_orphans().unwrap();
+    assert!(store.orphans().is_empty());
+}
+
+/// Only a segment that can't be read, and of which nothing is known, is given up by its number alone.
+#[test]
+fn a_segment_that_can_be_read_isnt_given_up_by_its_number() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let live = Arc::new(write_segment(&mut store, &one_point(1.0)));
+    store.commit(&[live], 1).unwrap();
+    // Neither a live one nor one that doesn't exist.
+    for number in [1, 2] {
+        let error = store.remove_with_unlisted(&[], &[number]).unwrap_err();
+        assert!(matches!(error, StorageError::InvalidInput(_)), "{error}");
+    }
+    assert_holds(&store.segments()[0], &one_point(1.0));
+    drop(store);
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert_holds(&store.segments()[0], &one_point(1.0));
+}
+
+#[test]
+fn the_version_of_a_file_that_is_no_segment_isnt_known() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segment = write_segment(&mut store, &one_point(1.0));
+    segment_version(segment.path()).unwrap();
+    let path = directory.path().join(SECOND);
+    let error = segment_version(&path).unwrap_err();
+    assert!(matches!(error, StorageError::Io { .. }), "{error}");
+    fs::write(&path, b"NOVA").unwrap();
+    let error = segment_version(&path).unwrap_err();
+    assert!(error.to_string().contains("too short"), "{error}");
 }

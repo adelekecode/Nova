@@ -191,8 +191,9 @@ fn a_clock_that_jumps_forward_deletes_no_recent_point() {
     // Before anything is written, so that every removal pass comes with the wrong clock.
     server.set_clock("+365d");
     let now = now_ms();
-    // Expired by any clock, to show when a removal pass has come.
-    let canary = now - 3 * HOUR_MS;
+    // Expired by any clock, to show when a removal pass has come. They fill a segment, since one that also has points
+    // to keep is only written again once half of it has expired.
+    let canaries = [now - 3 * HOUR_MS, now - 2 * HOUR_MS];
     let recent = [
         now - 50 * 60_000,
         now - 40 * 60_000,
@@ -201,12 +202,12 @@ fn a_clock_that_jumps_forward_deletes_no_recent_point() {
         now - 10 * 60_000,
     ];
     // From a client whose clock is right: accepted, and hidden while the server's clock is wrong.
-    write(server.address, &[canary]);
+    write(server.address, &canaries);
     write(server.address, &recent);
     write(server.address, &[now]);
     assert_eq!(timestamps(server.address), BTreeSet::new());
-    // The pass that removes the canary decides about the others too, with the same limit.
-    server.wait_for_expired(1);
+    // The pass that removes the canaries decides about the others too, with the same limit.
+    server.wait_for_expired(2);
 
     server.set_clock("+0");
     let mut kept: BTreeSet<_> = recent.into_iter().collect();
@@ -228,14 +229,14 @@ fn a_clock_that_jumps_back_goes_on_writing_and_deleting() {
     let server = Server::start(&library, &directory, SETTINGS, &[]);
     server.set_clock("-1d");
     let now = now_ms();
-    // Expired even by a clock that is a day behind.
-    let old = now - 30 * HOUR_MS;
+    // Expired even by a clock that is a day behind, and enough to fill a segment.
+    let old = [now - 30 * HOUR_MS, now - 29 * HOUR_MS];
     let recent = [now - 40 * 60_000, now - 30 * 60_000, now - 20 * 60_000];
     let later = [now + 1, now + 2, now + 3];
-    write(server.address, &[old]);
+    write(server.address, &old);
     write(server.address, &recent);
     write(server.address, &later);
-    server.wait_for_expired(1);
+    server.wait_for_expired(2);
 
     // Two days further back, the limit hides nothing that is left.
     server.set_clock("-3d");
@@ -244,7 +245,7 @@ fn a_clock_that_jumps_back_goes_on_writing_and_deleting() {
     assert_eq!(timestamps(server.address), kept);
     server.set_clock("+0");
     assert_eq!(timestamps(server.address), kept);
-    assert_eq!(server.metric("nova_points_expired_total"), 1);
+    assert_eq!(server.metric("nova_points_expired_total"), 2);
     server.stop();
 }
 

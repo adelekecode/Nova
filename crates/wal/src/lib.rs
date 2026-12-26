@@ -614,18 +614,32 @@ impl Wal {
     /// does an unfinished frame at the end.
     ///
     /// The engine carries out a command and stores its effect elsewhere while the log is locked, so only the last
-    /// change of the last log can be a command whose effect is missing after a crash.
+    /// change of the last log can be a command whose effect is missing after a crash, or several that it carries out
+    /// together. See [`Wal::last_commands`].
     ///
     /// # Errors
     ///
     /// Returns an error if the file can't be read, or it is damaged or from a newer version.
     pub fn last_command(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, WalError> {
+        Ok(Self::last_commands(path, |_, _| false)?.pop())
+    }
+
+    /// Returns the command that a log ends with, as [`Wal::last_command`] does, after those that directly precede it and
+    /// belong to it. `belongs` says whether a command belongs to the one after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Wal::last_command`].
+    pub fn last_commands(
+        path: impl AsRef<Path>,
+        belongs: impl Fn(&[u8], &[u8]) -> bool,
+    ) -> Result<Vec<Vec<u8>>, WalError> {
         let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
         let format = reader.begin()?;
         if format == Format::Plain {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let mut last = None;
+        let mut last: Vec<Vec<u8>> = Vec::new();
         loop {
             let offset = reader.offset();
             let window = reader.window()?;
@@ -634,11 +648,14 @@ impl Wal {
             }
             let len = match parse(format, window, offset, false) {
                 Frame::Command { len, command } => {
-                    last = Some(command);
+                    if last.last().is_some_and(|before| !belongs(before, &command)) {
+                        last.clear();
+                    }
+                    last.push(command);
                     len
                 }
                 Frame::Complete { len, .. } => {
-                    last = None;
+                    last.clear();
                     len
                 }
                 Frame::Mark { len, .. } | Frame::Position { len, .. } => len,

@@ -6,7 +6,7 @@
 //! timestamps. What a rollup lacks is in memory, or in the segments that it isn't done with, so nothing has to be kept for
 //! each series.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use nova_query::{Execution, QueryError, TimeRange, without};
 use nova_storage::{OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError};
@@ -285,12 +285,18 @@ impl Shared {
         places.collect()
     }
 
-    /// Lets reads know how far the rollups are.
+    /// Lets reads know how far the rollups are. A replica learns of a primary's rounds this way.
     pub fn update_rollup_places(&self) {
         let files = self.lock_files();
         let places = Self::rollup_places(&files, self.read_memory().disk_segments());
         if **self.read_memory().rollups() != places {
-            self.write_memory().set_rollups(places);
+            // Not while a read that waits for no round finds the series with values.
+            let recording = self
+                .round_records
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.write_memory().note_recorded_rounds(None, places);
+            drop(recording);
         }
     }
 }

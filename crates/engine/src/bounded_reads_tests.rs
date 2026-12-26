@@ -35,11 +35,6 @@ const ALLOWED: &[(&str, &str)] = &[
         "storage/src/backup_writer.rs",
         "let contents = fs::read(&path)",
     ),
-    // A file of changes that a person asks to see, and that can be as large as the changes were.
-    (
-        "server/src/replication/aside.rs",
-        "let bytes = fs::read(path)",
-    ),
 ];
 
 const READS: [&str; 4] = [
@@ -87,7 +82,8 @@ fn scan(crates: &Path, directory: &Path, found: &mut Vec<String>) {
         for (number, code) in lines.iter().enumerate() {
             // A module of tests comes at the end of a file.
             let next = lines.get(number + 1).copied().unwrap_or_default();
-            if *code == "#[cfg(test)]" && next.contains("mod ") && next.ends_with('{') {
+            let is_test = code.starts_with("#[cfg(") && code.contains("test");
+            if is_test && next.contains("mod ") && next.ends_with('{') {
                 break;
             }
             if code.starts_with("//") || !READS.iter().any(|read| code.contains(read)) {
