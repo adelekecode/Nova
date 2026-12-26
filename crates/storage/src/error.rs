@@ -170,7 +170,20 @@ impl fmt::Display for BlockFault {
 mod tests {
     use std::{io, path::Path};
 
-    use super::StorageError;
+    use super::{BlockFault, StorageError};
+
+    #[test]
+    fn each_fault_of_a_block_says_what_is_wrong() {
+        let texts = [
+            (BlockFault::Checksum, "checksum mismatch"),
+            (BlockFault::Points, "points do not match the index"),
+            (BlockFault::Missing, "the file ends before it"),
+            (BlockFault::Unreadable, "the disk can't read it"),
+        ];
+        for (fault, text) in texts {
+            assert_eq!(fault.to_string(), text);
+        }
+    }
 
     #[test]
     fn a_full_disk_has_a_code_of_its_own() {
