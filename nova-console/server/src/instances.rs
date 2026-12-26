@@ -1054,7 +1054,8 @@ async fn last_words(
     (reason, all.join(" | "))
 }
 
-/// Writes a file that only this user can read. It has its name only once all of it is on the disk.
+/// Writes a file that only this user can read. It has its name only once all of it is on the disk. The name itself can
+/// be gone after a power loss, which does no harm to a password: the next start makes another one.
 async fn write_private(path: &Path, text: &str) -> io::Result<()> {
     let unfinished = path.with_extension("new");
     let mut file = tokio::fs::OpenOptions::new()
