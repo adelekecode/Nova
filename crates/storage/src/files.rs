@@ -333,7 +333,10 @@ fn open_regular(path: &Path, max_bytes: u64) -> io::Result<(File, u64)> {
 }
 
 /// Like [`open_regular`], but a file that can't be what it should is damaged.
-pub(crate) fn open_regular_or_damaged(path: &Path, max_bytes: u64) -> Result<(File, u64), StorageError> {
+pub(crate) fn open_regular_or_damaged(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(File, u64), StorageError> {
     open_regular(path, max_bytes).map_err(|error| as_damage(path, error))
 }
 

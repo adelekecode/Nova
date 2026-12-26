@@ -141,7 +141,11 @@ impl SegmentStore {
         }
         // The manifest and `TIMES` set the numbering, since only a store writes them, and neither has a number above
         // `MAX_START_NUMBER`. `TIMES` knows the numbers of segments that are gone.
-        let listed = manifest.segments.iter().max().map_or(1, |highest| highest + 1);
+        let listed = manifest
+            .segments
+            .iter()
+            .max()
+            .map_or(1, |highest| highest + 1);
         let base = listed.max(stored.as_ref().map_or(0, |stored| stored.next_number));
         // Segments that were written but never became live, such as after a crash, have numbers just above. A file far
         // above came from somewhere else: it would only use up numbers, so it is left alone.

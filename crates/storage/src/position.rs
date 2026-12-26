@@ -73,7 +73,9 @@ pub fn read(directory: &Path) -> io::Result<Noted> {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Noted::Missing),
         Err(error) if error.kind() == ErrorKind::InvalidData => {
-            return Ok(Noted::Damaged("it isn't a regular file of the right length"));
+            return Ok(Noted::Damaged(
+                "it isn't a regular file of the right length",
+            ));
         }
         Err(error) => return Err(error),
     };

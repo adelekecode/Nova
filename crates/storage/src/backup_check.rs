@@ -2,8 +2,7 @@
 
 use std::{
     collections::HashSet,
-    fmt,
-    fs,
+    fmt, fs,
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
 };
@@ -165,7 +164,10 @@ pub fn check_backup(directory: &Path) -> Result<CheckedBackup, StorageError> {
         if !matches!(entry.file, BackupFile::Segment(_)) && fs::symlink_metadata(&second).is_ok() {
             let problem = "a backup has one copy of each file, and this one isn't in its list";
             let reason = FaultReason::Unusable(StorageError::damaged(&second, problem));
-            checked.faults.push(BackupFault { path: second, reason });
+            checked.faults.push(BackupFault {
+                path: second,
+                reason,
+            });
         }
     }
     checked.rollups = rollups.iter().filter(|rollup| !rollup.is_removed).count();

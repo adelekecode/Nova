@@ -104,7 +104,10 @@ pub fn open_regular(options: &mut fs::OpenOptions, path: impl AsRef<Path>) -> io
         return Err(io::ErrorKind::IsADirectory.into());
     }
     if !metadata.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "is not a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "is not a regular file",
+        ));
     }
     Ok(file)
 }
@@ -287,7 +290,13 @@ mod tests {
         let link = directory.path().join("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         let pipe = directory.path().join("pipe");
-        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
         for path in [&file, &link] {
             let mut opened = open_regular(File::options().read(true).append(true), path).unwrap();
             io::Write::write_all(&mut opened, b"!").unwrap();
@@ -296,8 +305,10 @@ mod tests {
         for options in [File::options().read(true), File::options().append(true)] {
             let error = open_regular(options, &pipe).unwrap_err();
             assert!(
-                matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::Other)
-                    || error.raw_os_error().is_some(),
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::Other
+                ) || error.raw_os_error().is_some(),
                 "{error}"
             );
         }

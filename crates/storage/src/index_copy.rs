@@ -178,7 +178,10 @@ pub fn read(segment: &Path, max_bytes: u64) -> Result<Image, StorageError> {
     if Some(contents_len) != head_len.checked_add(tail_len) {
         return Err(damaged("file does not have the length it was written with"));
     }
-    if len.checked_sub(tail_len).is_none_or(|tail_start| head_len > tail_start) {
+    if len
+        .checked_sub(tail_len)
+        .is_none_or(|tail_start| head_len > tail_start)
+    {
         return Err(damaged("the parts of the segment overlap"));
     }
     let mut checksum = [0; 4];
@@ -320,10 +323,16 @@ mod tests {
         let directory = tempdir().unwrap();
         let segment = directory.path().join("00000000000000000001.seg");
         let path = copy_path(&segment);
-        let head: Vec<u8> = (0..3_000_000_u32).map(|value| value.to_le_bytes()[0]).collect();
+        let head: Vec<u8> = (0..3_000_000_u32)
+            .map(|value| value.to_le_bytes()[0])
+            .collect();
         let tail = vec![7; 1_500_000];
         let len = 10_000_000;
-        write(&segment, &Image::new(len, head.clone(), tail.clone()).unwrap()).unwrap();
+        write(
+            &segment,
+            &Image::new(len, head.clone(), tail.clone()).unwrap(),
+        )
+        .unwrap();
         let copy = read(&segment, MAX_BYTES).unwrap();
         let mut found = vec![0; 4];
         copy.read_exact_at(&mut found, 2_999_996).unwrap();
@@ -336,7 +345,10 @@ mod tests {
             bytes[position] ^= 1;
             std::fs::write(&path, &bytes).unwrap();
             let error = read(&segment, MAX_BYTES).unwrap_err();
-            assert!(error.to_string().contains("checksum"), "{position}: {error}");
+            assert!(
+                error.to_string().contains("checksum"),
+                "{position}: {error}"
+            );
         }
         // The header says that the parts are as long as they can be.
         let mut bytes = intact[..HEADER_BYTES].to_vec();

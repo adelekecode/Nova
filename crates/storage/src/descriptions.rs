@@ -178,7 +178,8 @@ impl DescriptionFile {
             Some(outputs) => outputs,
             none => {
                 let open = |path: &Path| {
-                    let file = sync::open_regular(OpenOptions::new().append(true), path).map_err(error)?;
+                    let file =
+                        sync::open_regular(OpenOptions::new().append(true), path).map_err(error)?;
                     Ok::<_, StorageError>(Output {
                         file,
                         length: HEADER_BYTES as u64,

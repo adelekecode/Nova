@@ -1184,9 +1184,9 @@ async fn a_replica_that_waits_after_bad_copies_says_why_and_then_follows() {
     );
     wait_until("the replica says why it waits", || {
         hub.report().primary.is_some_and(|primary| {
-            primary
-                .failure
-                .is_some_and(|failure| failure.contains("failed its check") && failure.contains("checksum"))
+            primary.failure.is_some_and(|failure| {
+                failure.contains("failed its check") && failure.contains("checksum")
+            })
         })
     })
     .await;

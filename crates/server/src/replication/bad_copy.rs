@@ -212,11 +212,19 @@ mod tests {
         assert_eq!(first.wait(0), Some(FIRST_WAIT));
         let described = first.describe(10_000).unwrap();
         assert!(
-            described.contains("damaged") && described.contains("in 2 s") && described.contains("number 1"),
+            described.contains("damaged")
+                && described.contains("in 2 s")
+                && described.contains("number 1"),
             "{described}"
         );
         assert_eq!(first.next_try_ms(10_500), Some(first.due_ms));
-        assert_eq!((first.describe(first.due_ms), first.next_try_ms(first.due_ms)), (None, None));
+        assert_eq!(
+            (
+                first.describe(first.due_ms),
+                first.next_try_ms(first.due_ms)
+            ),
+            (None, None)
+        );
         let second = first.after_another(first.due_ms, "damaged");
         assert_eq!(
             (second.copies, second.wait(first.due_ms)),
@@ -234,7 +242,10 @@ mod tests {
         assert_eq!(BadCopies::read(directory).unwrap(), first);
         let long = "é".repeat(5000);
         let second = BadCopies::count_another(directory, &long).unwrap();
-        assert_eq!((second.copies, second.reason.chars().count()), (2, MAX_REASON_CHARS + 1));
+        assert_eq!(
+            (second.copies, second.reason.chars().count()),
+            (2, MAX_REASON_CHARS + 1)
+        );
         assert_eq!(BadCopies::read(directory).unwrap(), second);
         for damaged in [
             &b"x\n1\n2\n"[..],

@@ -1,13 +1,13 @@
 //! Nova's single-node time-series engine.
 
 mod backup;
+#[cfg(test)]
+mod bounded_reads_tests;
 mod checkpoint;
 mod commands;
 mod copies;
 mod deletions;
 mod descriptions;
-#[cfg(test)]
-mod bounded_reads_tests;
 #[cfg(test)]
 mod direct_tests;
 mod discovery;

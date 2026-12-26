@@ -233,8 +233,7 @@ pub fn notes(directory: &Path) -> io::Result<Vec<(Note, u64)>> {
         let Some(log) = name.strip_suffix(NOTE_SUFFIX) else {
             continue;
         };
-        let Some(note) = read_note(&path).as_deref().and_then(Note::decode)
-        else {
+        let Some(note) = read_note(&path).as_deref().and_then(Note::decode) else {
             continue;
         };
         let mut kept = 0;

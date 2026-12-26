@@ -473,7 +473,11 @@ fn a_stray_file_never_uses_up_the_numbers_or_gets_used_again() {
     let name = |number: u64| format!("{number:020}.seg");
     let near = 3;
     let strays = [1 << 60, (1 << 60) - 1, MAX_START_NUMBER + 5, near];
-    for (stray, removable) in strays.iter().map(|&stray| (stray, true)).chain([(near, false)]) {
+    for (stray, removable) in strays
+        .iter()
+        .map(|&stray| (stray, true))
+        .chain([(near, false)])
+    {
         let directory = tempdir().unwrap();
         let path = directory.path().join(name(stray));
         let mut store = SegmentStore::open(directory.path()).unwrap();
@@ -500,8 +504,16 @@ fn a_stray_file_never_uses_up_the_numbers_or_gets_used_again() {
             numbers.push(checkpoint(&mut store));
         }
         // Each number once, never the stray's, and the stray is left alone unless it was a trace of this store.
-        assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]), "{stray}: {numbers:?}");
-        assert!(numbers.iter().all(|&number| number != stray && number < 100), "{stray}: {numbers:?}");
+        assert!(
+            numbers.windows(2).all(|pair| pair[0] < pair[1]),
+            "{stray}: {numbers:?}"
+        );
+        assert!(
+            numbers
+                .iter()
+                .all(|&number| number != stray && number < 100),
+            "{stray}: {numbers:?}"
+        );
         assert_eq!(path.exists(), stray != near || !removable, "{stray}");
         if stray == near {
             assert!(numbers[0] > near, "{numbers:?}");
@@ -542,13 +554,23 @@ fn a_pipe_in_place_of_a_live_segment_is_not_waited_for() {
     drop(store);
     let path = directory.path().join(FIRST);
     fs::remove_file(&path).unwrap();
-    assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
     let store = SegmentStore::open(directory.path()).unwrap();
     let [unusable] = store.unusable() else {
         panic!("{:?}", store.unusable());
     };
     assert_eq!(unusable.number, 1);
-    assert!(unusable.error.to_string().contains("regular file"), "{}", unusable.error);
+    assert!(
+        unusable.error.to_string().contains("regular file"),
+        "{}",
+        unusable.error
+    );
 }
 
 /// A file that has the name of the next segment is left alone, and the segment gets the number after it.
@@ -559,12 +581,16 @@ fn a_new_segment_never_takes_the_name_of_a_file() {
     assert_eq!(checkpoint(&mut store), 1);
     let next = store.next_segment();
     for (offset, suffix) in [(0, ".seg"), (1, ".seg.tmp"), (2, ".index")] {
-        let file = directory.path().join(format!("{:020}{suffix}", next + offset));
+        let file = directory
+            .path()
+            .join(format!("{:020}{suffix}", next + offset));
         fs::write(file, b"someone else's").unwrap();
     }
     assert_eq!(checkpoint(&mut store), next + 3);
     for (offset, suffix) in [(0, ".seg"), (1, ".seg.tmp"), (2, ".index")] {
-        let file = directory.path().join(format!("{:020}{suffix}", next + offset));
+        let file = directory
+            .path()
+            .join(format!("{:020}{suffix}", next + offset));
         assert_eq!(fs::read(file).unwrap(), b"someone else's");
     }
 }

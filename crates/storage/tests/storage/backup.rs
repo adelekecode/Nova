@@ -189,7 +189,10 @@ fn a_backup_is_read_only_from_regular_files_in_its_list() {
     for name in ["segments/MANIFEST.2", "RULES.2", "DELETIONS.2"] {
         fs::write(directory.join(name), b"another copy").unwrap();
     }
-    let names: Vec<_> = faults(directory).into_iter().map(|(name, _)| name).collect();
+    let names: Vec<_> = faults(directory)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     assert_eq!(names, ["RULES.2", "DELETIONS.2", "segments/MANIFEST.2"]);
     for name in ["segments/MANIFEST.2", "RULES.2", "DELETIONS.2"] {
         fs::remove_file(directory.join(name)).unwrap();
@@ -200,7 +203,10 @@ fn a_backup_is_read_only_from_regular_files_in_its_list() {
         let path = file.path(directory);
         let intact = fs::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
         assert!(made.success());
         let faults = faults(directory);
         assert!(
