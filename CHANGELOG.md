@@ -340,16 +340,20 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Writes go on while a new log begins.** Nova begins a new log when the old one is full, and also for some commands.
+  Before, all writes waited until the old log was on the disk. Now the new log takes them meanwhile, so with `fast` they
+  don't wait for that. With `always` and `group`, a write is still confirmed only once both logs are durable up to it.
+  If the old log can't be synchronized, writes are refused until its points are safe in a segment.
 - **Kept logs go before the disk reaches the limit for writes.** Once free space is below halfway from
   `warn_free_disk_bytes` to `min_free_disk_bytes`, the server deletes the oldest logs in `kept-logs/` until it is back
   there, also those kept for replicas on a server without an archive. Before, they went only when writes were about to
   be refused. A replica that was away for long may then need a new copy sooner.
-- **On Linux, merges start writing each 512 KiB of a merged file to the disk as soon as it is written.** Before, each
-  4 MiB reached the disk at once when it was synchronized, and a synchronization of the log right after it waited for
-  all of it. In a model of such a disk, that was up to 34 ms at 125 MB/s and 210 ms at 20 MB/s, for every write with
+- **On Linux, merges start writing each 512 KiB of a merged file to the disk as soon as it is written.** Before, each 4
+  MiB reached the disk at once when it was synchronized, and a synchronization of the log right after it waited for all
+  of it. In a model of such a disk, that was up to 34 ms at 125 MB/s and 210 ms at 20 MB/s, for every write with
   `always` or `group` in that moment. What a real Linux disk gains is not measured yet. Nova asks the system with
-  `posix_fadvise`, which doesn't wait, and synchronizes every 4 MiB as before. Other systems are unchanged. The guides now also say that `group` makes the same promise as `always` and is the better choice on a
-  slow disk.
+  `posix_fadvise`, which doesn't wait, and synchronizes every 4 MiB as before. Other systems are unchanged. The guides
+  now also say that `group` makes the same promise as `always` and is the better choice on a slow disk.
 - **A write that would create a series while the machine is short of memory gets `MEMORY_SHORT`**, and over HTTP the
   status 503 instead of 422, because the same write works once there is memory again. Before, it got
   `SERIES_MEMORY_LIMIT`, which now only says that the series there are fill `max_memory_bytes`. Points of existing series
