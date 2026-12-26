@@ -94,8 +94,8 @@ KILLS = ["catching up", "promoting", "promoted", "following"]
 # A pair is dropped if the wall clock went this much further than the steady clock: the machine slept, or the wall
 # clock was set.
 SLEEP_SECONDS = 2.0
-# How long an old primary that stopped during a promotion may take to step aside by itself, once it runs again. The new
-# primary calls it every second.
+# How long an old primary that stopped during a promotion may take to step aside by itself, once it runs again, on top
+# of the time it was off: the new primary calls it with pauses that double from a second to a minute.
 STEP_ASIDE_SECONDS = 10
 BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal"]
 
@@ -459,6 +459,8 @@ class Pair:
         self.writer = None
         self.order = "-"
         self.kills = collections.Counter()
+        # The longest time that an old primary took to step aside by itself once it ran again.
+        self.longest_step_aside = 0.0
         self.promote_killed = False
         self.old_replica = "-"
         self.excused = 0
@@ -536,6 +538,7 @@ class Pair:
             promotion.start()
             time.sleep(self.random.uniform(0, 0.1))
             old.stop(kill=True)
+            killed_at = time.monotonic()
             promotion.join(90)
             self.kills[kill] += 1
             self.promote_killed = True
@@ -555,7 +558,7 @@ class Pair:
             old.stop()
             old.start(program, new)
         if kill == "promoting" and tells_successors(old) and tells_successors(new):
-            self.steps_aside(old)
+            self.steps_aside(old, new, time.monotonic() - killed_at)
         # Until its handover has ended, the old primary refuses REPLICA OF, as Redis refuses REPLICAOF during a FAILOVER.
         deadline = time.monotonic() + CATCH_UP_SECONDS
         while True:
@@ -571,18 +574,29 @@ class Pair:
             old.start(program, new)
         self.catch_up(old, new)
 
-    def steps_aside(self, old):
-        """Waits until the old primary, which stopped during the promotion, refuses writes by itself, as it must once
-        the new primary called it: whatever moment the kill hit, the replica took over in the end."""
-        deadline = time.monotonic() + STEP_ASIDE_SECONDS
-        while True:
-            facts = old.report()
-            if facts.get("role") in ("replaced", "replica"):
-                self.kills["stepped aside by itself"] += 1
-                return
+    def steps_aside(self, old, new, off_seconds):
+        """Checks what the old primary, which stopped during the promotion, does once it runs again. The replica took
+        over in the end, whatever moment the kill hit. If the old one had stored that it hands over, it refuses writes
+        by itself once the new primary called it. If it hadn't, it is still the primary, and the new one says that two
+        servers accept writes, until REPLICA OF, which the caller sends next."""
+        started = time.monotonic()
+        deadline = started + STEP_ASIDE_SECONDS + min(60.0, off_seconds)
+        facts = old.report()
+        if facts.get("role") == "primary":
+            address = host_port(old.address)
+            while new.report().get("old_primary_writes") != address:
+                if time.monotonic() > deadline:
+                    raise Failure(f"{new.name} doesn't say that {old.name} still accepts writes: {new.report()}")
+                time.sleep(0.2)
+            self.kills["still the primary, REPLICA OF sent"] += 1
+            return
+        while facts.get("role") not in ("replaced", "replica"):
             if time.monotonic() > deadline:
                 raise Failure(f"{old.name} didn't step aside by itself after the promotion: {facts}")
             time.sleep(0.2)
+            facts = old.report()
+        self.kills["stepped aside by itself"] += 1
+        self.longest_step_aside = max(self.longest_step_aside, time.monotonic() - started)
 
     def upgrade_primary_first(self, program, kill):
         """The primary starts with the new build first. Its replica of the earlier build is either refused with
@@ -734,6 +748,7 @@ class Run:
         self.rows = []
         self.refusals = collections.Counter()
         self.longest_wait = 0.0
+        self.longest_step_aside = 0.0
         self.pairs = []
         self.slept = 0
 
@@ -819,6 +834,7 @@ class Run:
         if pair.writer:
             self.refusals.update(pair.writer.refusals)
             self.longest_wait = max(self.longest_wait, pair.writer.longest_wait)
+        self.longest_step_aside = max(self.longest_step_aside, pair.longest_step_aside)
         kills = ", ".join(f"{count} {kill}" for kill, count in sorted(pair.kills.items())) or "-"
         slept = pair.slept()
         if slept:
@@ -856,6 +872,8 @@ class Run:
         if self.slept:
             print(f"dropped because the machine slept: {self.slept} of {len(self.rows)} pairs")
         print(f"longest wait for a confirmed write: {self.longest_wait:.1f} s, of at most {self.options.max_wait:g} s")
+        if self.longest_step_aside:
+            print(f"longest time an old primary took to step aside by itself: {self.longest_step_aside:.1f} s")
         print("refused writes by reason:")
         for reason, count in sorted(self.refusals.items()):
             print(f"  {reason:<16} {count:>8}{'' if reason in EXPECTED_REFUSALS else '  not expected'}")
