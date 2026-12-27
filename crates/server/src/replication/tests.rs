@@ -1182,7 +1182,16 @@ async fn a_replica_whose_confirmation_failed_goes_on_from_its_position() {
         primary_and_replica(primary_directory.path(), replica_directory.path()).await;
     let hub = Arc::clone(replica.hub.as_ref().unwrap());
     let (no_space, watch) = NoSpace::watch(replica_directory.path(), Fault::Never);
-    no_space.fail_next();
+    // Only that of the log after the change, not one of the background thread, which can come at any time.
+    no_space.fail_next_where(|what, callers| {
+        let is_log = what.strip_prefix("file ").is_some_and(|name| {
+            name.starts_with("nova-")
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|kind| kind == "wal")
+        });
+        is_log && callers.iter().any(|name| name.ends_with("::apply_changes"))
+    });
     write(primary.address, "cpu", 3..=3).await;
     wait_until("the failed synchronization", || no_space.failed().is_some()).await;
     // The synchronization of the replica's log after it wrote the change.
