@@ -130,9 +130,10 @@ def write(address, first, last, rate, seconds, results):
 
 def read(address, series, seconds, number, results):
     """Asks what a dashboard asks, one query after another, for `seconds`. Puts the answers by query and by their first
-    word in `results`."""
+    word in `results`, and the first answer of each query that was an error."""
     client = Client(address, timeout=300)
     answers = {}
+    errors = {}
     turn = number
     started = time.monotonic()
     try:
@@ -146,17 +147,20 @@ def read(address, series, seconds, number, results):
             ]
             kind, query = queries[turn % len(queries)]
             turn += 1
-            key = f"{kind} {client.send(query).split(' ', 1)[0]}"
+            answer = client.send(query)
+            key = f"{kind} {answer.split(' ', 1)[0]}"
             answers[key] = answers.get(key, 0) + 1
+            if answer.startswith("ERR") and kind not in errors:
+                errors[kind] = answer[:300]
     finally:
         # Also after a failure, which the exit code tells: whoever waits for the answers would wait forever.
-        results.put(answers)
+        results.put((answers, errors))
         client.close()
 
 
 def run_readers(address, series, readers, seconds):
     """Starts `readers` processes that ask queries for `seconds`. Returns a function that waits for them and returns
-    their answers by query and by first word."""
+    their answers by query and by first word, and the first error of each query."""
     context = multiprocessing.get_context("spawn")
     results = context.Queue()
     processes = [
@@ -166,15 +170,18 @@ def run_readers(address, series, readers, seconds):
         process.start()
 
     def finish():
-        answers = {}
+        answers, errors = {}, {}
         for _ in processes:
-            for key, count in results.get().items():
+            found, failed = results.get()
+            for key, count in found.items():
                 answers[key] = answers.get(key, 0) + count
+            for kind, text in failed.items():
+                errors.setdefault(kind, text)
         for process in processes:
             process.join()
             if process.exitcode != 0:
                 raise RuntimeError(f"a reader ended with {process.exitcode}")
-        return answers
+        return answers, errors
 
     return finish
 
@@ -562,6 +569,15 @@ def report(options, sampler, nova, phases):
         f"{segments} segments at most {expected * START_MARGIN:.2f} s" if expected else "1.1 to 1.9 µs for each series in each segment",
         judge(start, None, expected * START_MARGIN) if expected else "shown")
 
+    asked = phases.get("queries")
+    if asked and asked.get("queries"):
+        errors = asked.get("query_errors", {})
+        counts = ", ".join(f"{kind} {count:,}" for kind, count in sorted(asked["queries"].items()))
+        first = "; ".join(f"{kind}: {text}" for kind, text in sorted(errors.items()))
+        add("Queries while writing", f"{counts}" + (f"; first errors: {first}" if errors else ""),
+            "Every query is answered, and its memory is in the highest resident memory",
+            "**wrong**: a kind of query got errors" if errors else "holds")
+
     killed = phases.get("kill")
     if killed:
         add("Start after SIGKILL, until it takes connections",
@@ -646,6 +662,10 @@ def main():
     arguments = [
         "--max-memory-bytes", str(limit), "--max-series", str(max(options.series * 2, 1_000_000)),
         "--max-series-per-metric", str(options.series), "--max-values-per-label", str(options.series),
+        # Each query averages one metric's series, a tenth of all, by namespace, as a dashboard would. Nova selects at
+        # most max_query_series series for a query, 10,000 by default, and refuses the rest, as the guide says; the run
+        # raises it so that such queries are answered and their memory is counted.
+        "--max-query-series", str(max(options.series, 10_000)),
     ]
     if options.segment_age_ms is not None:
         arguments += ["--max-segment-age-ms", str(options.segment_age_ms)]
@@ -665,7 +685,7 @@ def main():
             first = metrics(nova)
             reading = run_readers(nova.address, options.series, readers, seconds) if readers else None
             confirmed, refused, answers = run_writers(nova.address, options.series, options.writers, rate, seconds)
-            queries = reading() if reading else {}
+            queries, query_errors = reading() if reading else ({}, {})
             took = time.monotonic() - began
             used_after, last = cpu_seconds(nova.process.pid), metrics(nova)
             written_after = disk_written(nova.process.pid)
@@ -678,7 +698,7 @@ def main():
             phases[name] = {
                 "memory": memory, "confirmed": confirmed, "refused": refused, "answers": answers, "seconds": took,
                 "cpu": None if used is None or used_after is None else used_after - used, "log_bytes": log_bytes,
-                "queries": queries,
+                "queries": queries, "query_errors": query_errors,
                 "disk_bytes": None if written is None or written_after is None else written_after - written,
             }
             print(f"{name}: {confirmed:,} points confirmed, {refused:,} refused, in {took:.1f} s", flush=True)
