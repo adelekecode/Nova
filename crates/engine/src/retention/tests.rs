@@ -296,6 +296,8 @@ impl Setup {
         let hook = Hook {
             clock: Some(Box::new(move || clock.now())),
             disk: Some(self.disk.look()),
+            // This disk has as much space as a test says, also after kept logs were deleted to make room.
+            room_from_thread: Some(Box::new(|_| 0)),
             room_period: self.room_period,
             copies_retry: self.copies_retry,
             notes_period: self.notes_period,
