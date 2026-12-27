@@ -42,8 +42,10 @@ five minutes with 1 GiB, 250,000 new series, writes and queries, the limit was 2
 no more than 304 MiB in 95 of 100 samples, and 390 MiB at most, one and a half times the limit. How much it takes with
 larger limits is still **to be measured**.
 
-A start rebuilds the index from the segments. On a busy machine this took about 0.35 seconds for 100,000 series and 3.6
-seconds for 500,000, see [RFC 0025](../rfcs/0025-store-the-index.md).
+A start reads the index of every segment, and looks up each series in it, so its time depends on the series in
+each segment, not on the series alone. On shared machines with four cores, each series in each segment took 1.1 to 1.9
+µs: 250,000 series in 10 segments took 4.8 seconds, 500,000 in 6 took 4.7, and 1,000,000 in 7 took 7.8. See
+[RFC 0025](../rfcs/0025-store-the-index.md).
 
 ## Disk
 
@@ -74,11 +76,20 @@ same disk as its primary.
 
 ## Processors
 
+**Plan about 0.15 of one core for 10,000 points per second, and about one core for 66,667 points per second with
+many series, and then a core for each query that runs at once.** These numbers come from shared machines with four
+cores; a machine of your own may need less.
+
 | What | How much |
 | --- | --- |
-| Writing | 2.1 to 3.4 µs of processor time for each point, in batches, on a 4-core Xeon at 2.3 GHz shared with others. So one core takes about 300,000 points per second |
+| Taking points | 2 to 4 µs of processor time for each point, in batches. So one core takes about 250,000 points per second |
+| Moving points to disk, and merging | One thread of its own, apart from writes. About 10 µs for each series in each segment: about a tenth of a core at 10,000 points per second, and a quarter to a half at 66,667 points per second with 250,000 to 1,000,000 series |
 | Queries | `max_concurrent_queries` run at once, by default one less than the cores, but at least 4. Each uses one core |
-| Moving points to disk, and merging | One thread of its own, apart from writes |
+
+Each segment holds at most 10 seconds of points, so with many series, moving points to disk costs more than taking
+them. A segment has an entry for each series with a point in it, and merging writes those entries again. At 10,000
+points per second, a segment has 100,000 series with one point each, however many series there are. With fewer series
+than the points of 10 seconds, each series has several points in a segment, and the cost for each point falls.
 
 Writes in batches cost less for each point than one point per request. The
 [benchmarks](../../benchmarks/README.md) have the details.
@@ -134,7 +145,8 @@ while a merge wrote. On a disk as slow as the first, use `fast`, and leave room 
   counts. 2.7 times the 60 MB of the series is 162 MB, and on Linux with 1 GiB, Nova sets `max_memory_bytes` to 256 MiB
   by itself. Twice that is 512 MiB, so 1 GiB is enough.
 - Disk: 10,000 points per second × 31 days × 2 to 4 bytes is 54 to 107 GB. With the room to work, at least 120 GB.
-- Processors: 10,000 points per second take a few percent of one core. Two cores leave the rest to queries.
+- Processors: about 0.15 of one core for writing: a few percent for taking the points, and a tenth for moving them
+  to disk. Two cores leave the rest to queries.
 
 **1,000,000 series with 8 labels, every 15 seconds, kept for 15 days:**
 
@@ -144,7 +156,8 @@ while a merge wrote. On a disk as slow as the first, use `fast`, and leave room 
   series is 3.6 GB, so set `max_memory_bytes` to 4 GiB. With the default of 2 GiB, Nova would refuse new series after
   about 600,000. Twice 4 GiB is 8 GiB of memory **(to be measured)**.
 - Disk: 66,667 points per second × 16 days × 2 to 4 bytes is 184 to 369 GB, so a disk of at least 400 GB.
-- Processors: about a quarter of one core for writing. Four cores or more, for queries.
+- Processors: about one core for writing: a quarter for taking the points, and up to three quarters for moving them
+  to disk, plus queries. Four cores or more.
 
 ## Check it
 

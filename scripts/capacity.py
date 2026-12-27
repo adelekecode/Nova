@@ -352,6 +352,42 @@ def judge(value, low, high):
     return verdict
 
 
+# Limits for the processor time and the start, from the capacity runs on GitHub's shared ubuntu-24.04 runners with four
+# cores (run 51960012484, 26 December 2026), one run for each size. The margins say how much worse than that a run may
+# be before the guide's sentence counts as wrong. They are wide enough for shared machines, and narrow enough that
+# moving points to disk at twice the cost would fail.
+# Taking points: 2.0 to 3.6 µs for each point in those runs; the guide says 2 to 4. Margin 25%.
+WRITING_MICROSECONDS = 4.0
+WRITING_MARGIN = 1.25
+# Everything, by series and rate: taking points, moving them to disk and merging. Margin 30%: twice the cost of
+# moving points to disk would add 0.10 to 0.55 cores, more than 30% of each.
+MEASURED_CORES = {
+    (250_000, 10_000): 0.142, (500_000, 10_000): 0.138, (1_000_000, 10_000): 0.141,
+    (250_000, 66_667): 0.465, (500_000, 66_667): 0.724, (1_000_000, 66_667): 0.692,
+}
+CORES_MARGIN = 1.3
+# The start, for each series in each segment: 1.91 µs with 250,000 series in 10 segments, 1.56 with 500,000 in 6, 1.12
+# with 1,000,000 in 7. The number of segments after `settle` varies from run to run, so the limit is the time for each
+# entry of that size, times the series and the segments of this run. Margin 30%, so that a start twice as slow fails.
+# Other sizes take the highest of the three.
+START_MICROSECONDS = {250_000: 1.91, 500_000: 1.56, 1_000_000: 1.12}
+START_MARGIN = 1.3
+
+
+def quiet_cores(rows):
+    """The cores used between samples, at the tenth percentile: the cost while no segment is written or merged."""
+    cores = []
+    for before, after in zip(rows, rows[1:]):
+        if before["cpu_seconds"] is None or after["cpu_seconds"] is None:
+            continue
+        seconds = after["seconds"] - before["seconds"]
+        if seconds > 0:
+            cores.append((after["cpu_seconds"] - before["cpu_seconds"]) / seconds)
+    if len(cores) < 10:
+        return None
+    return sorted(cores)[len(cores) // 10]
+
+
 def report(options, sampler, nova, phases):
     series = options.series
     limit = options.memory_gib * GIB
@@ -409,31 +445,53 @@ def report(options, sampler, nova, phases):
             f"{refused:,} points", "Set max_memory_bytes to at least 2.7 times what the series take",
             judge(refused, None, 0) if rule else "shown")
 
-    for rate, sentence, low, high in (
-        (10_000, "10,000 points per second take a few percent of one core", None, 0.10),
-        (66_667, "About a quarter of one core for writing (66,667 points per second)", 0.15, 0.35),
-    ):
+    for rate in (10_000, 66_667):
         phase = phases.get(f"rate-{rate}")
         if not phase:
             continue
         reached = phase["confirmed"] / phase["seconds"]
+        short = reached < rate * 0.95
+        # Taking points alone: the tenth percentile of the windows between samples, which is the cost while no segment
+        # is written or merged. The guide's sentence is 2 to 4 µs for each point.
+        floor = quiet_cores(sampler.of(f"rate-{rate}"))
+        each = floor / reached * 1e6 if floor is not None and reached else None
+        verdict = judge(each, None, WRITING_MICROSECONDS * WRITING_MARGIN)
+        add(f"Processor time for taking points at {rate:,} per second, without segments being written",
+            f"{each:.1f} µs for each point ({floor:.3f} cores)" if each is not None else "-",
+            "2 to 4 µs of processor time for each point, in batches",
+            f"rate not reached ({verdict})" if short else verdict)
+        # Everything: taking points, moving them to disk and merging. Without a limit of its own, merging could
+        # become much more expensive and the floor above wouldn't notice.
         cores = phase["cpu"] / phase["seconds"] if phase["cpu"] is not None else None
-        verdict = judge(cores, low, high)
-        if reached < rate * 0.95:
-            verdict = f"rate not reached ({verdict})"
-        add(f"Processor time at {rate:,} points per second, on a shared machine",
-            f"{cores:.3f} cores at {reached:,.0f} points per second" if cores is not None else "-", sentence, verdict)
+        measured = MEASURED_CORES.get((series, rate))
+        if measured is None:
+            verdict = "shown (no measurement of this size to compare)"
+        else:
+            verdict = judge(cores, None, measured * CORES_MARGIN)
+        sentence = ("About a tenth of a core for moving points to disk at 10,000 per second" if rate == 10_000 else
+                    "A quarter to a half of a core for moving points to disk at 66,667 per second")
+        if measured is not None:
+            sentence += f"; measured {measured:.3f} cores in all, at most {measured * CORES_MARGIN:.3f}"
+        add(f"Processor time in all at {rate:,} points per second, on a shared machine",
+            f"{cores:.3f} cores at {reached:,.0f} points per second" if cores is not None else "-", sentence,
+            f"rate not reached ({verdict})" if short else verdict)
         if phase.get("log_bytes") is not None:
             each = phase["log_bytes"]
             add(f"Log for each point, 8 labels, at {rate:,} per second", f"{each:,.0f} bytes",
                 "About 210 with 8 (labels); a test of nova-wal checks the number", judge(each, 210 * 0.9, 210 * 1.1))
 
     start = nova.starts[-1] if len(nova.starts) > 1 else None
-    # The guide's two numbers, 0.35 s for 100,000 and 3.6 s for 500,000, on a line.
-    expected = max(0.35 + (series - 100_000) * (3.6 - 0.35) / 400_000, 0.35)
-    add("Start after a clean stop, until it takes connections", f"{start:.2f} s" if start is not None else "-",
-        f"About 0.35 s for 100,000 series and 3.6 s for 500,000; for {series:,} series, at most {expected:.2f} s",
-        judge(start, None, expected * 1.5))
+    # A start reads every segment's index and looks up each series in it, so it takes time for each series in each
+    # segment. The segments are those at the end of `settle`, which the restart opens.
+    segments = int(settle[-1]["segments"]) if settle and settle[-1]["segments"] is not None else None
+    each = START_MICROSECONDS.get(series, max(START_MICROSECONDS.values()))
+    expected = series * segments * each * 1e-6 if segments else None
+    add("Start after a clean stop, until it takes connections",
+        f"{start:.2f} s, {start / (series * segments) * 1e6:.2f} µs for each series in each of {segments} segments"
+        if start is not None and segments else f"{start:.2f} s" if start is not None else "-",
+        f"1.1 to 1.9 µs for each series in each segment; measured {each:.2f} µs, so for {series:,} series in "
+        f"{segments} segments at most {expected * START_MARGIN:.2f} s" if expected else "1.1 to 1.9 µs for each series in each segment",
+        judge(start, None, expected * START_MARGIN) if expected else "shown")
 
     lines = [
         f"### {series:,} series with 8 labels, max_memory_bytes {options.memory_gib} GiB",
