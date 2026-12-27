@@ -193,3 +193,17 @@ path = "fuzz_targets/promql_evaluation.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "index_copy"
+path = "fuzz_targets/index_copy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup_check"
+path = "fuzz_targets/backup_check.rs"
+test = false
+doc = false
+bench = false

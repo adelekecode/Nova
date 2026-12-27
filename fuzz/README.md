@@ -19,6 +19,8 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `manifest` | A store opens with exactly the state in its manifest or not at all, and the next commit follows from it |
 | `rules` | Retention rules are read exactly as they were stored, or not at all |
 | `backup` | The list of files in a backup is read exactly as it was stored, or not at all, and names no file outside of the backup |
+| `backup_check` | A check of a backup with several files names every file that isn't as listed or can't be used, changes nothing, and never takes a damaged backup for an intact one |
+| `index_copy` | A segment whose start or index is damaged opens from the copy of its index with exactly its points, or not at all, also if the copy has wrong lengths |
 | `descriptions` | Descriptions of series are read exactly as they were stored, and only the last ones can be left out, if they were cut short |
 | `deletions` | Deletions are read exactly as they were stored, or not at all |
 | `values` | Every codec gives back the exact bits of any values, the smallest one is used, and other bytes are refused or decoded in full |
@@ -56,6 +58,23 @@ cargo +nightly fuzz run protocol -- -max_total_time=60 -dict=fuzz/dictionaries/p
 
 CI runs every target for a few minutes each week and keeps any failing input as a build artifact. For
 every change, it only checks that the targets still compile.
+
+Some targets also have limits in `options/<name>.txt`, which CI passes on: the longest input, the largest single
+allocation in MB, and the seconds that one input may take. With inputs of at most 64 KiB, an allocation of several MB
+can only come from a length that the reader trusted. The allocation limit needs AddressSanitizer, which `cargo fuzz`
+uses by default.
+
+```bash
+cargo +nightly fuzz run index_copy -- -max_total_time=60 $(cat fuzz/options/index_copy.txt)
+```
+
+Some targets also have inputs to begin with in `seeds/<name>/`, for paths that random changes rarely reach in minutes.
+CI reads them as a second corpus, so every run tries them first. Add a seed for an input that once found a fault, and
+give it a name that says what it does:
+
+```bash
+cargo +nightly fuzz run index_copy fuzz/corpus/index_copy fuzz/seeds/index_copy
+```
 
 ## When a target fails
 
