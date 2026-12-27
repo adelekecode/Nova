@@ -379,7 +379,8 @@ pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
 }
 
 /// Checks the copy in `copy`, which has to be in `directory`, by restoring it next to the database, where
-/// [`install_copy`] takes it from. Nothing of the database changes. A copy that was checked before isn't checked again.
+/// [`install_copy`] takes it from. Nothing of the database changes. A copy that was checked before isn't checked again,
+/// nor one that [`install_copy`] has begun to move into place.
 ///
 /// # Errors
 ///
@@ -387,6 +388,11 @@ pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
 /// was restored of it is deleted then.
 pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
     name_in(directory, copy)?;
+    // The copy was checked before the old data went, and what was restored is moving into place, so none of it is
+    // restored again: an installation that was interrupted is only finished.
+    if directory.join(MOVING_FILE_NAME).exists() {
+        return Ok(());
+    }
     let installing = directory.join(INSTALLING_DIRECTORY_NAME);
     let restored = installing.exists() && !installing.join(MARKER_FILE_NAME).exists();
     let is_empty = fs::read_dir(&installing).is_ok_and(|mut entries| entries.next().is_none());

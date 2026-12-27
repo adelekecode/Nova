@@ -108,6 +108,40 @@ fn a_start_leaves_the_copy_of_a_damaged_index_alone() {
     assert_eq!(points.len(), 8);
 }
 
+/// The same if the segment is damaged only after the start, which has its index in memory already.
+#[test]
+fn the_copy_of_an_index_that_is_damaged_later_stays_as_it_is() {
+    let setup = Setup {
+        // Time to damage the segment between two tries.
+        copies_retry: Some(Duration::from_millis(500)),
+        ..setup()
+    };
+    let (directory, paths) = create(&setup);
+    let intact: Vec<_> = paths
+        .iter()
+        .map(|path| fs::read(copy_of(path)).unwrap())
+        .collect();
+    for path in &paths {
+        fs::write(copy_of(path), "").unwrap();
+    }
+    // Without room, the first tries write nothing.
+    setup.disk.set_free(8_001);
+    let engine = setup.open(directory.path());
+    thread::sleep(Duration::from_millis(100));
+    fs::write(copy_of(&paths[0]), &intact[0]).unwrap();
+    let mut segment = fs::read(&paths[0]).unwrap();
+    let last = segment.len() - 1;
+    segment[last] ^= 0x01;
+    fs::write(&paths[0], &segment).unwrap();
+    setup.disk.set_free(500_000);
+    wait_until("the other copy", || repaired(&engine) == 1);
+    wait_until("the end of the checks", || is_checked(&engine));
+    assert_eq!(repaired(&engine), 1);
+    for (path, intact) in paths.iter().zip(&intact) {
+        assert_eq!(&fs::read(copy_of(path)).unwrap(), intact);
+    }
+}
+
 /// A copy that can't be written stops nothing, and is written once that is possible.
 #[cfg(unix)]
 #[test]
