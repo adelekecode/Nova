@@ -32,6 +32,15 @@ impl ServerProcess {
         )
     }
 
+    /// Starts another build's server, such as that of an earlier release, like [`ServerProcess::spawn_with`].
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
+    pub fn spawn_program(program: &Path, data_directory: &Path, arguments: &[&str]) -> Self {
+        Self::start(Command::new(program), data_directory, arguments)
+    }
+
     /// Starts a server like [`ServerProcess::spawn_with`], after shell commands that limit what the
     /// operating system lets it do.
     #[cfg(unix)]
@@ -107,6 +116,39 @@ impl ServerProcess {
         self.wait_for_address("Nova accepts encrypted connections", "tls_address=")
     }
 
+    /// Waits until the server accepts connections like [`ServerProcess::wait_until_ready`], and returns its address
+    /// with what it wrote until then. If it exits first, returns everything that it wrote.
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
+    pub fn ready_or_output(&mut self) -> Result<(SocketAddr, String), String> {
+        let (_, written) = self.read_until(&["Nova is ready"])?;
+        Ok((ready_address(&written), written))
+    }
+
+    /// Reads what the server writes until a line has one of `texts`, and returns which one with all that it read. If
+    /// the server exits first, returns everything that it wrote.
+    #[allow(
+        dead_code,
+        reason = "each test binary uses a different subset of this module"
+    )]
+    pub fn read_until(&mut self, texts: &[&str]) -> Result<(usize, String), String> {
+        let mut written = String::new();
+        loop {
+            let start = written.len();
+            if self.output.read_line(&mut written).expect("read output") == 0 {
+                return Err(written);
+            }
+            if let Some(found) = texts
+                .iter()
+                .position(|text| written[start..].contains(text))
+            {
+                return Ok((found, written));
+            }
+        }
+    }
+
     fn wait_for_address(&mut self, message: &str, field: &str) -> SocketAddr {
         let mut line = String::new();
         loop {
@@ -156,6 +198,23 @@ impl ServerProcess {
             .expect("read output");
         (self.child.wait().expect("wait for server"), output)
     }
+}
+
+/// The address in the last message that the server is ready, in what it wrote.
+#[allow(
+    dead_code,
+    reason = "each test binary uses a different subset of this module"
+)]
+pub fn ready_address(written: &str) -> SocketAddr {
+    let line = written
+        .lines()
+        .rfind(|line| line.contains("Nova is ready"))
+        .expect("a message that the server is ready");
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix("address="))
+        .expect("address in ready message")
+        .parse()
+        .expect("valid address")
 }
 
 impl Drop for ServerProcess {
