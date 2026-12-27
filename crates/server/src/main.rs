@@ -842,7 +842,7 @@ async fn open_when_there_is_room<F: Future<Output = anyhow::Result<()>>>(
             said = Some(std::time::Instant::now());
         }
         monitor.wait_for_room(Some(why));
-        let until = std::time::Instant::now() + wait;
+        let waited = std::time::Instant::now();
         loop {
             tokio::select! {
                 () = tokio::time::sleep(LOOK_AGAIN) => {}
@@ -851,14 +851,24 @@ async fn open_when_there_is_room<F: Future<Output = anyhow::Result<()>>>(
                     return Ok(None);
                 }
             }
-            let freed = free
-                .zip(nova_engine::free_disk_bytes(directory))
-                .is_some_and(|(then, now)| now > then);
-            if freed || std::time::Instant::now() >= until {
+            if tries_again(
+                free,
+                nova_engine::free_disk_bytes(directory),
+                took,
+                waited.elapsed(),
+            ) {
                 break;
             }
         }
     }
+}
+
+/// Whether a start that failed for lack of room tries again: as soon as more is free than when it failed, and
+/// otherwise once it has waited as long as the failed attempt took, at least a second and at most a minute, in case
+/// the free space was misread. `free` is what was free when it failed, and `now` what is free now, if known.
+fn tries_again(free: Option<u64>, now: Option<u64>, took: Duration, waited: Duration) -> bool {
+    let freed = free.zip(now).is_some_and(|(then, now)| now > then);
+    freed || waited >= took.clamp(LOOK_AGAIN, LONGEST_WAIT)
 }
 
 /// Whether something failed because the disk is full.
@@ -1002,7 +1012,34 @@ fn shutdown_signal() -> anyhow::Result<impl Future<Output = anyhow::Result<()>>>
 mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{ErrorKind, try_address};
+    use std::time::Duration;
+
+    use super::{ErrorKind, tries_again, try_address};
+
+    #[test]
+    fn a_start_that_waits_for_room_tries_again_once_more_is_free_or_after_as_long_as_it_took() {
+        let second = Duration::from_secs(1);
+        let (free, more) = (Some(4096), Some(8192));
+        // More free than when it failed: at once, however long the attempt took.
+        assert!(tries_again(free, more, 30 * second, second));
+        // As much or less: only after as long as the attempt took.
+        for now in [free, Some(0), None] {
+            assert!(!tries_again(free, now, 30 * second, 29 * second));
+            assert!(tries_again(free, now, 30 * second, 30 * second));
+        }
+        // At least a second, and at most a minute.
+        assert!(!tries_again(
+            free,
+            free,
+            Duration::from_millis(10),
+            Duration::from_millis(999)
+        ));
+        assert!(tries_again(free, free, Duration::from_millis(10), second));
+        assert!(!tries_again(free, free, 600 * second, 59 * second));
+        assert!(tries_again(free, free, 600 * second, 60 * second));
+        // What was free when it failed isn't known: only the time counts.
+        assert!(!tries_again(None, more, 30 * second, second));
+    }
 
     #[tokio::test]
     async fn trying_an_address_leaves_it_free() {

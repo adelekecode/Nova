@@ -114,15 +114,15 @@ Waiting for room isn't a failure. `/status` mentions it, and Nova looks again ev
 ### Starting on a full disk
 
 A start writes nothing that has to fit, with two exceptions. The first start with replication on stores the identity of
-the server and of its stream in `REPLICATION`, with `VOTES` for failover, and begins a log whose changes have
-positions. A replica that stopped while it put a copy from its primary in place finishes that at its next start, which
-notes the copy in `COPIED` and begins a new log too. A server without a stored identity must never talk to another one, and opening without it is more
-complicated than these rare cases deserve. So if one of these doesn't fit, the server first uses the reserve, if there
-is one, but only while it holds the lock of the data directory, so that a second server started on a directory in use
-by mistake never takes the space of the first. Otherwise it waits: it says once in the log what failed and how much
-space is free, and again every five minutes. It answers no clients meanwhile. `/health` stays healthy, since a restart
-wouldn't help, `/ready` answers "waiting for room on the disk", and `/status` names what failed. A stop ends the wait at
-once.
+the server and of its stream in `REPLICATION`, with `VOTES` for failover, and begins a log whose changes have positions.
+A replica that stopped while it put a copy from its primary in place finishes that at its next start, which notes the
+copy in `COPIED` and begins a new log too. A server without a stored identity must never talk to another one, and
+opening without it is more complicated than these rare cases deserve. So if one of these doesn't fit, the server first
+uses the reserve, if there is one, but only while it holds the lock of the data directory, so that a second server
+started on a directory in use by mistake never takes the space of the first. Otherwise it waits: it says once in the log
+what failed and how much space is free, and again every five minutes. It answers no clients meanwhile. `/health` stays
+healthy, since a restart wouldn't help, `/ready` answers "waiting for room on the disk", and `/status` names what
+failed. A stop ends the wait at once.
 
 A failed attempt may have read all the indexes and replayed the logs of a large database before the log with positions
 didn't fit, which can take minutes, so the next attempt doesn't simply follow a second later. The server looks at the
