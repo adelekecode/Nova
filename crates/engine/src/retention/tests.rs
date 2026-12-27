@@ -186,6 +186,8 @@ pub struct Setup {
     pub room_period: Option<Duration>,
     /// Replaces how long the copy of an index that couldn't be written waits.
     pub copies_retry: Option<Duration>,
+    /// Replaces how long notes of blocks that can't be read wait until they are read again.
+    pub notes_period: Option<Duration>,
     /// See [`EngineOptions::give_up_hours`].
     pub give_up_hours: Option<u32>,
 }
@@ -200,6 +202,7 @@ impl Default for Setup {
             segment_points: 4,
             room_period: None,
             copies_retry: None,
+            notes_period: None,
             give_up_hours: EngineOptions::default().give_up_hours,
         }
     }
@@ -267,6 +270,7 @@ impl Setup {
             disk: Some(self.disk.look()),
             room_period: self.room_period,
             copies_retry: self.copies_retry,
+            notes_period: self.notes_period,
             ..hook(call)
         };
         Engine::open_with_hook(directory, options, hook).unwrap()

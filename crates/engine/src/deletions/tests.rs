@@ -774,7 +774,11 @@ fn room_is_made_before_all_files_are_written() {
         let path = directory.path().to_owned();
         open_that_waits(directory.path(), HOUR_LONG, move |stage| {
             // The rest is before the deletions are in effect, or a copy of what was there before.
-            if armed.load(Ordering::SeqCst) && !matches!(stage, Stage::Append | Stage::SpaceNeeded)
+            if armed.load(Ordering::SeqCst)
+                && !matches!(
+                    stage,
+                    Stage::Append | Stage::SpaceNeeded | Stage::MergeChosen
+                )
             {
                 let image = copy_at_one_moment(&path);
                 images.lock().unwrap().push((stage, image));
