@@ -3132,6 +3132,21 @@ fn is_hidden(hidden: &Hidden, block: &SegmentBlock) -> bool {
     hidden.covers(stats.start, stats.end)
 }
 
+/// Deletes the space that a server keeps in a data directory for a full disk, so that a start can use it for a file
+/// that it needs before the engine opens. Returns whether there was such space.
+#[must_use]
+pub fn release_reserve(directory: &Path) -> bool {
+    reserve::Reserve::new(directory).release()
+}
+
+/// Returns how many bytes are free on the disk of a directory, or `None` if that can't be found out.
+#[must_use]
+pub fn free_disk_bytes(directory: &Path) -> Option<u64> {
+    nova_storage::disk_space(directory)
+        .ok()
+        .map(|space| space.free_bytes)
+}
+
 /// Reports which parts of a closed database's logs are intact, without changing them. Logs that
 /// were replaced by segments are not included. `unclear` says how to read a log whose format can't be told.
 ///
@@ -3303,13 +3318,18 @@ fn lock_known_directory(directory: &Path) -> Result<File, EngineError> {
 
 /// Does the same for a directory that a backup is being restored to.
 fn lock_directory(directory: &Path) -> Result<File, EngineError> {
-    sync::create_directory(directory, LOCK_FILE_NAME).map_err(WalError::from)?;
+    let on = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| StorageError::Io { path, source }
+    };
+    sync::create_directory(directory, LOCK_FILE_NAME).map_err(on(directory))?;
+    let path = directory.join(LOCK_FILE_NAME);
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(directory.join(LOCK_FILE_NAME))
-        .map_err(WalError::from)?;
+        .open(&path)
+        .map_err(on(&path))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => {
