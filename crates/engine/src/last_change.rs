@@ -7,13 +7,13 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs,
     io::{self, Write as _},
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use nova_storage::{Change, Wal, WalError, on_disk, read_changes, sync};
+use nova_storage::{Change, Wal, WalError, on_disk, read_changes, read_whole, sync};
 
 pub const FILE_NAME: &str = "LAST_CHANGE";
 const MAGIC: &[u8; 8] = b"NOVALAST";
@@ -34,13 +34,13 @@ pub struct LastChange {
 impl LastChange {
     /// Returns what was noted. A note that is missing, damaged or can't be read says nothing.
     pub fn read(directory: &Path) -> Option<Self> {
-        Self::decode(&fs::read(directory.join(FILE_NAME)).ok()?)
+        Self::decode(&read_whole(&directory.join(FILE_NAME), FILE_BYTES as u64).ok()?)
     }
 
     /// Replaces the note, which is durable afterwards. A crash leaves the old one or the new one.
     pub fn write(&self, directory: &Path) -> io::Result<()> {
         let new = directory.join(format!("{FILE_NAME}.new"));
-        let mut file = File::create(&new)?;
+        let mut file = sync::create_replacing(&new)?;
         file.write_all(&self.encode())?;
         sync::file(&file)?;
         drop(file);
@@ -182,6 +182,31 @@ mod tests {
             assert_eq!(LastChange::read(directory.path()), None, "{index} bytes");
         }
         fs::write(&path, [&bytes[..], b"0"].concat()).unwrap();
+        assert_eq!(LastChange::read(directory.path()), None);
+    }
+
+    /// Neither a crash nor anything else that left something under the name of the new note keeps it from being written,
+    /// and what a link of that name leads to stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_note_replaces_what_was_left_under_its_name() {
+        let directory = tempdir().unwrap();
+        let other = directory.path().join("other");
+        fs::write(&other, "kept").unwrap();
+        let new = directory.path().join(format!("{FILE_NAME}.new"));
+        std::os::unix::fs::symlink(&other, &new).unwrap();
+        let last = LastChange {
+            stream: [7; 16],
+            position: 9,
+            checksum: 11,
+        };
+        last.write(directory.path()).unwrap();
+        assert_eq!(LastChange::read(directory.path()), Some(last));
+        assert_eq!(fs::read(&other).unwrap(), b"kept");
+
+        // Something that isn't a regular file says nothing.
+        fs::remove_file(directory.path().join(FILE_NAME)).unwrap();
+        fs::create_dir(directory.path().join(FILE_NAME)).unwrap();
         assert_eq!(LastChange::read(directory.path()), None);
     }
 }
