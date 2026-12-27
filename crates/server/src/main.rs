@@ -663,6 +663,20 @@ impl Place {
 }
 
 /// Serves the database until the process is asked to stop.
+/// The settings for replication, with what the rest of the configuration says about this server.
+fn replication_settings(config: &ServerConfig) -> ReplicationSettings {
+    let mut settings = config.replication.clone();
+    // The addresses tell which of the voters this server is.
+    settings.failover.listen = [Some(&config.listen), config.tls_listen.as_ref()]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    // A copy from the primary is checked with the same limits as the database.
+    settings.disk = config.engine.disk;
+    settings
+}
+
 async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // The database stays untouched if this fails.
     let prepared = prepare(&config).await?;
@@ -699,16 +713,10 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         place.try_it()?;
     }
     tokio::pin!(shutdown);
-    let mut replication_settings = config.replication.clone();
+    let replication_settings = replication_settings(&config);
     if replication_settings.failover.witness && config.http_listen.is_some() {
         bail!("a witness has no data, so it answers no HTTP requests. Remove http_listen");
     }
-    // The addresses tell which of the voters this server is.
-    replication_settings.failover.listen = [Some(&config.listen), config.tls_listen.as_ref()]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
     // A replica starts again here once it received a copy of the whole database from its primary.
     loop {
         let opened =

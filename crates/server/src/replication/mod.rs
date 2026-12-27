@@ -112,6 +112,9 @@ pub struct ReplicationSettings {
     pub primary_tls_ca: Option<PathBuf>,
     pub primary_allow_unencrypted: bool,
     pub failover: FailoverSettings,
+    /// How much room the disk keeps free, the same as for the database: a copy is checked with it before it is put in
+    /// place.
+    pub disk: nova_engine::DiskLimits,
 }
 
 /// What [`prepare`] found before the engine opens.
@@ -258,7 +261,7 @@ pub fn prepare(
         save_in(directory, &path, &state)?;
     }
     let installed = if state.role == Role::Replica {
-        copy::install(directory, &path, &mut state)?.is_some()
+        copy::install(directory, &path, &mut state, settings.disk)?.is_some()
     } else {
         if state.role != Role::Witness {
             nova_engine::remove_copies(directory)
