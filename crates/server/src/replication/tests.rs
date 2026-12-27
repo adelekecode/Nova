@@ -3878,13 +3878,8 @@ async fn a_replica_right_before_the_oldest_log(loses: Loses, has_its_own: bool) 
     assert!(primary.engine.find_change(4).unwrap().is_some());
 
     // The copy that a refused replica gets would take the refusal from the report.
-    let replica = Server::start_holding_copies(
-        replica_directory.path(),
-        &settings,
-        EngineOptions::default(),
-        6,
-    )
-    .await;
+    let (directory, options) = (replica_directory.path(), EngineOptions::default());
+    let replica = Server::start_holding_copies(directory, &settings, options, 6).await;
     if has_its_own {
         wait_until("the primary refuses it", || {
             primary_failure(&replica).is_some_and(|failure| failure.contains("DIVERGED"))
