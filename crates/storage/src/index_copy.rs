@@ -508,6 +508,43 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_says_what_is_wrong_and_other_errors_say_nothing_about_the_copy() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        let segment = [1, 2, 9, 9, 3, 4, 5];
+        let image = Image::new(7, segment[..2].to_vec(), segment[4..].to_vec()).unwrap();
+        let copy = copy_path(&path);
+        let check = || {
+            let read = |bytes: &mut [u8], at| {
+                let at = usize::try_from(at).unwrap();
+                bytes.copy_from_slice(&segment[at..at + bytes.len()]);
+                Ok(())
+            };
+            compare(&path, (7, 2, 4), &mut CopyCheck::default(), || false, read)
+        };
+        let fault = || match check().unwrap() {
+            CopyState::Faulty(fault) => fault.to_string(),
+            state => panic!("{state:?}"),
+        };
+        assert_eq!(fault(), "it is missing");
+        write(&path, &image).unwrap();
+        assert_eq!(check().unwrap(), CopyState::Intact);
+        let intact = std::fs::read(&copy).unwrap();
+        for len in 0..intact.len() {
+            std::fs::write(&copy, &intact[..len]).unwrap();
+            assert_eq!(fault(), "it is damaged, or of another segment", "{len}");
+        }
+        // Links in a circle can't be opened, which isn't damage, so nothing takes the place of the copy.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&copy).unwrap();
+            std::os::unix::fs::symlink(&copy, &copy).unwrap();
+            let error = check().unwrap_err();
+            assert!(matches!(error, StorageError::Io { .. }), "{error}");
+        }
+    }
+
+    #[test]
     fn a_newer_copy_and_one_whose_parts_overlap_are_refused() {
         let directory = tempdir().unwrap();
         let segment = directory.path().join("00000000000000000001.seg");
