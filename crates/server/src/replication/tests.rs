@@ -1155,6 +1155,68 @@ async fn a_replica_that_fails_to_store_a_change_asks_for_no_copy() {
     primary.stop().await;
 }
 
+/// Returns the changes of an engine's stream, from the first.
+fn all_changes(engine: &Engine) -> Vec<Vec<u8>> {
+    let mut cursor = engine.find_change(0).unwrap().expect("the logs have it");
+    let mut payloads = Vec::new();
+    loop {
+        let before = payloads.len();
+        engine
+            .read_changes(&mut cursor, 1 << 20, &mut payloads)
+            .unwrap();
+        if payloads.len() == before {
+            return payloads;
+        }
+    }
+}
+
+/// A replica that stored a change, but whose disk failed to make it durable, joins again and goes on from the position
+/// that it has: it has each change once, with the primary's positions, live and after a restart, and needs no copy.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_whose_confirmation_failed_goes_on_from_its_position() {
+    use nova_wal::no_space::{Fault, NoSpace};
+
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    let (no_space, watch) = NoSpace::watch(replica_directory.path(), Fault::Never);
+    no_space.fail_next();
+    write(primary.address, "cpu", 3..=3).await;
+    wait_until("the failed synchronization", || no_space.failed().is_some()).await;
+    // The synchronization of the replica's log after it wrote the change.
+    let failed = no_space.failed().unwrap();
+    assert!(failed.starts_with("file nova-"), "{failed}");
+    assert!(failed.contains("append_frames"), "{failed}");
+    write(primary.address, "cpu", 4..=6).await;
+    let check = |replica: &Server, when: &str| {
+        let position = primary.engine.replication_position();
+        assert_eq!(replica.engine.replication_position(), position, "{when}");
+        assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5, 6], "{when}");
+        assert_eq!(
+            all_changes(&replica.engine),
+            all_changes(&primary.engine),
+            "{when}"
+        );
+    };
+    wait_until("the replica has every change", || {
+        replica.timestamps("cpu").len() == 6
+            && replica.engine.replication_position() == primary.engine.replication_position()
+    })
+    .await;
+    check(&replica, "live");
+    assert!(!hub.has_copy());
+    drop((hub, watch));
+    replica.stop().await;
+
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    check(&replica, "after a restart");
+    assert!(!replica.hub.as_ref().unwrap().has_copy());
+    replica.stop().await;
+    primary.stop().await;
+}
+
 /// A note of a refused change, as a replica writes it, with the next copy due in ten years.
 fn refused_years_ahead(primary: String, after: u64, copies: u32) -> super::refused::Refused {
     super::refused::Refused {
