@@ -189,6 +189,7 @@ fn check(template: &Template, directory: &Path, damaged: bool, case: &str) {
     let result = result.unwrap_or_else(|error| panic!("{case}: {error:#}"));
     for name in [
         INCOMING_NAME,
+        DELETED_COPY_NAME,
         PARTIAL_NAME,
         nova_engine::INSTALLING_DIRECTORY_NAME,
         nova_engine::SET_ASIDE_DIRECTORY_NAME,
@@ -199,6 +200,13 @@ fn check(template: &Template, directory: &Path, damaged: bool, case: &str) {
     ] {
         assert!(!directory.join(name).exists(), "{case}: {name} is left");
     }
+    // A damaged copy counts once, or not at all if a stop came before it was counted, and a complete one never.
+    let bad = super::super::bad_copy::BadCopies::read(directory).unwrap();
+    assert!(
+        bad.copies <= u32::from(damaged),
+        "{case}: {} damaged copies",
+        bad.copies
+    );
     let state = super::super::read_state(&directory.join(nova_replication::STATE_FILE_NAME))
         .unwrap()
         .unwrap();
