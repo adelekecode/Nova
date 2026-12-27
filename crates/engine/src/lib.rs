@@ -40,6 +40,7 @@ mod retention;
 mod rollups;
 mod segments;
 mod snapshot;
+mod told;
 mod utc;
 mod view;
 
@@ -129,6 +130,7 @@ use rollups::{Roller, RollupSignals, Rollups};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
+pub use told::{NamesFile, text_for_clients};
 use tracing::{error, warn};
 pub use utc::UtcTime;
 pub use view::FILES_PER_QUERY;
@@ -1837,7 +1839,7 @@ impl Engine {
         if let Err(error) = ready {
             let failure = || {
                 Err(EngineError::Wal(WalError::Io(io::Error::other(
-                    error.to_string(),
+                    text_for_clients(&error),
                 ))))
             };
             let mut results: Vec<_> = series.iter().skip(1).map(|_| failure()).collect();
@@ -1875,7 +1877,7 @@ impl Shared {
             Err(error) => {
                 let failure = || {
                     Err(EngineError::Wal(WalError::Io(io::Error::other(
-                        error.to_string(),
+                        text_for_clients(&error),
                     ))))
                 };
                 return series.iter().map(|_| failure()).collect();

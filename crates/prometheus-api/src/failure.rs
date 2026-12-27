@@ -1,3 +1,4 @@
+use nova_engine::text_for_clients;
 use nova_promql::{EvaluationError, ParseError, WindowWithoutFunction};
 use nova_query::QueryError;
 
@@ -108,7 +109,7 @@ impl From<QueryError> for Failure {
             // The data can't be read. All others are about queries in Nova's own language.
             _ => 500,
         };
-        Self::new(status, error.code(), error.to_string())
+        Self::new(status, error.code(), text_for_clients(&error))
     }
 }
 

@@ -306,7 +306,7 @@ pub async fn read(
 fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Reply, Refusal> {
     let engine = &runner.engine;
     let (limits, cancellation) = (&runner.limits, &runner.cancellation);
-    let refuse = |error: QueryError| Refusal::new(error.code(), error);
+    let refuse = <Refusal as From<QueryError>>::from;
     // The newest point of each series is usually known without a query.
     match command {
         Read::One(series, wanted @ Wanted::Newest { latest }) => {
@@ -367,7 +367,7 @@ fn answer(runner: &QueryRunner, command: &Read, version: Version) -> Result<Repl
     let max_series = runner.limits.max_series;
     if series.len() > max_series {
         let error = QueryError::SeriesLimit(max_series);
-        return Err(Refusal::new(error.code(), error));
+        return Err(Refusal::from(error));
     }
     let (mut found, mut missing) = read_ranges(runner, &series, wanted)?;
     // Those that lack points have been counted, and refused if the setting says so.
@@ -418,7 +418,7 @@ fn read_ranges(
 ) -> Result<Ranges, Refusal> {
     let engine = &runner.engine;
     let (limits, cancellation) = (&runner.limits, &runner.cancellation);
-    let refuse = |error: QueryError| Refusal::new(error.code(), error);
+    let refuse = <Refusal as From<QueryError>>::from;
     let mut found = HashMap::new();
     let mut missing: HashMap<SeriesKey, Vec<TimeRange>> = HashMap::new();
     if !wanted.is_empty() {
@@ -430,12 +430,12 @@ fn read_ranges(
         let mut results = Vec::new();
         if !others.is_empty() || destinations.is_empty() {
             let query = wanted.query(others);
-            let query = query.map_err(|error| Refusal::new(error.code(), error))?;
+            let query = query.map_err(Refusal::from)?;
             results.push(runner.query(&query)?);
         }
         for destination in destinations {
             let query = wanted.query(vec![destination.clone()]);
-            let query = query.map_err(|error| Refusal::new(error.code(), error))?;
+            let query = query.map_err(Refusal::from)?;
             let (range, operation) = (query.range(), query.operation());
             let latest = wanted.latest();
             let result = engine.query_destination(
@@ -477,7 +477,7 @@ fn info(runner: &QueryRunner, series: &SeriesKey, version: Version) -> Result<Re
     let counted = first_of(runner, series, count)?;
     let first = first_of(runner, series, Operation::First(1))?;
     let (limits, cancellation) = (&runner.limits, &runner.cancellation);
-    let refuse = |error: QueryError| Refusal::new(error.code(), error);
+    let refuse = <Refusal as From<QueryError>>::from;
     let destination = engine.latest_of_destination(series, false, limits, cancellation);
     let last = if let Some((point, incomplete)) = destination.map_err(refuse)? {
         runner.check_incomplete(&incomplete)?;
@@ -554,9 +554,8 @@ fn first_of(
     series: &SeriesKey,
     operation: Operation,
 ) -> Result<Option<Point>, Refusal> {
-    let range =
-        TimeRange::new(i64::MIN, i64::MAX).map_err(|error| Refusal::new(error.code(), error))?;
-    let refuse = |error: QueryError| Refusal::new(error.code(), error);
+    let range = TimeRange::new(i64::MIN, i64::MAX).map_err(Refusal::from)?;
+    let refuse = <Refusal as From<QueryError>>::from;
     let (limits, cancellation) = (&runner.limits, &runner.cancellation);
     let destination =
         runner

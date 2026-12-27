@@ -900,9 +900,9 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
-| `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair |
+| `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair. The answer to a read or a write names the file, and the server's log says where it is |
 | `INCOMPLETE` | Points that the query needs can't be [read](OPERATIONS.md#repairing-damaged-segments), and the server is set to refuse such answers with `incomplete_answers` |
-| `IO` | A durable-storage I/O operation failed |
+| `IO` | Reading or writing a file failed. The answer to a read or a write names the file, and the server's log says where it is |
 
 ## Command-line client
 
