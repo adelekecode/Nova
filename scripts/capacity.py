@@ -9,9 +9,13 @@ The series have 8 labels, as Kubernetes adds them. The run goes through these st
 1. `fill`: every series gets one point, as fast as the writers go.
 2. `rate-10000`, `rate-66667`: writers send that many points per second for `--seconds` each, going round the series.
    With 1,000,000 series, 66,667 points per second is a point of each every 15 seconds, as in the guide's example.
-3. `settle`: nothing is written. The points go to disk, and merges run until none waits and the number of segments
+3. `queries`: the last rate again for `--query-seconds`, while `--readers` clients ask what a dashboard asks, one query after
+   another: the last 10 minutes of a series, and the average of a metric's series by namespace, over the last 10
+   minutes and over the last hour. The guide says to plan memory for queries and answers too. Their processor time
+   stays out of the numbers for writing, which come from the phases before.
+4. `settle`: nothing is written. The points go to disk, and merges run until none waits and the number of segments
    hasn't changed for `--quiet-seconds`.
-4. `restart`: Nova stops with SIGTERM and starts again. The time from its start until it takes connections is what
+5. `restart`: Nova stops with SIGTERM and starts again. The time from its start until it takes connections is what
    rebuilding the index and reading the short log took.
 
 Every `--sample-seconds`, and four times as often while it settles, it notes the process's resident memory and
@@ -117,6 +121,57 @@ def write(address, first, last, rate, seconds, results):
     finally:
         client.close()
     results.put((confirmed, refused, answers))
+
+
+def read(address, series, seconds, number, results):
+    """Asks what a dashboard asks, one query after another, for `seconds`. Puts the answers by query and by their first
+    word in `results`."""
+    client = Client(address, timeout=300)
+    answers = {}
+    turn = number
+    started = time.monotonic()
+    try:
+        while time.monotonic() - started < seconds:
+            now = now_ms()
+            metric = METRIC_NAMES[turn % len(METRIC_NAMES)]
+            queries = [
+                ("recent range", f"RANGE {series_name((turn * 7_919) % series)} {now - 600_000} {now}"),
+                ("recent average", f"QUERY {metric} {now - 600_000} {now} AVG EVERY 60000 BY namespace"),
+                ("hour average", f"QUERY {metric} {now - 3_600_000} {now} AVG EVERY 60000 BY namespace"),
+            ]
+            kind, query = queries[turn % len(queries)]
+            turn += 1
+            key = f"{kind} {client.send(query).split(' ', 1)[0]}"
+            answers[key] = answers.get(key, 0) + 1
+    finally:
+        # Also after a failure, which the exit code tells: whoever waits for the answers would wait forever.
+        results.put(answers)
+        client.close()
+
+
+def run_readers(address, series, readers, seconds):
+    """Starts `readers` processes that ask queries for `seconds`. Returns a function that waits for them and returns
+    their answers by query and by first word."""
+    context = multiprocessing.get_context("spawn")
+    results = context.Queue()
+    processes = [
+        context.Process(target=read, args=(address, series, seconds, number, results)) for number in range(readers)
+    ]
+    for process in processes:
+        process.start()
+
+    def finish():
+        answers = {}
+        for _ in processes:
+            for key, count in results.get().items():
+                answers[key] = answers.get(key, 0) + count
+        for process in processes:
+            process.join()
+            if process.exitcode != 0:
+                raise RuntimeError(f"a reader ended with {process.exitcode}")
+        return answers
+
+    return finish
 
 
 def run_writers(address, series, writers, rate, seconds):
@@ -334,8 +389,10 @@ def report(options, sampler, nova, phases):
 
     peak = highest(sampler.rows, "resident_mib")
     ratio = peak * MIB / limit if peak is not None else None
-    add(f"Highest resident memory, with max_memory_bytes {options.memory_gib} GiB",
-        f"{peak:,.0f} MiB, {ratio:.2f} times the limit" if peak is not None else "-",
+    during = next((row["phase"] for row in sampler.rows if row["resident_mib"] == peak), None)
+    add(f"Highest resident memory, with max_memory_bytes {options.memory_gib} GiB, {options.writers} writers and "
+        f"{options.readers} readers",
+        f"{peak:,.0f} MiB, {ratio:.2f} times the limit, during `{during}`" if peak is not None else "-",
         "Plan for twice max_memory_bytes", judge(ratio, None, 2.0))
     allocated = highest(sampler.rows, "allocated_mib")
     if allocated is not None:
@@ -392,6 +449,9 @@ def report(options, sampler, nova, phases):
         lines.append("")
         lines.append(f"- `{name}`: {phase['confirmed']:,} points confirmed and {phase.get('refused', 0):,} refused in "
                      f"{phase['seconds']:.1f} s; other answers: {answers}")
+        if phase.get("queries"):
+            queries = ", ".join(f"{kind} {count:,}" for kind, count in sorted(phase["queries"].items()))
+            lines.append(f"  - queries answered: {queries}")
     return lines, any("wrong" in row[3] for row in rows)
 
 
@@ -403,6 +463,8 @@ def parse_arguments():
     parser.add_argument("--seconds", type=float, default=300, help="how long each rate runs")
     parser.add_argument("--rates", default="10000,66667", help="points per second, one after the other")
     parser.add_argument("--writers", type=int, default=4, help="processes that write")
+    parser.add_argument("--readers", type=int, default=2, help="processes that ask queries in the phase `queries`")
+    parser.add_argument("--query-seconds", type=float, default=60, help="how long the phase `queries` runs")
     parser.add_argument("--sample-seconds", type=float, default=2.0)
     parser.add_argument("--quiet-seconds", type=float, default=30,
                         help="how long nothing may change before the run counts as settled")
@@ -452,11 +514,13 @@ def main():
         nova.start()
         sampler.start()
 
-        def phase(name, rate, seconds=None):
+        def phase(name, rate, seconds=None, readers=0):
             sampler.phase = name
             used, began = cpu_seconds(nova.process.pid), time.monotonic()
             first = metrics(nova)
+            reading = run_readers(nova.address, options.series, readers, seconds) if readers else None
             confirmed, refused, answers = run_writers(nova.address, options.series, options.writers, rate, seconds)
+            queries = reading() if reading else {}
             took = time.monotonic() - began
             used_after, last = cpu_seconds(nova.process.pid), metrics(nova)
             log_bytes = None
@@ -468,12 +532,15 @@ def main():
             phases[name] = {
                 "memory": memory, "confirmed": confirmed, "refused": refused, "answers": answers, "seconds": took,
                 "cpu": None if used is None or used_after is None else used_after - used, "log_bytes": log_bytes,
+                "queries": queries,
             }
             print(f"{name}: {confirmed:,} points confirmed, {refused:,} refused, in {took:.1f} s", flush=True)
 
         phase("fill", None)
         for rate in rates:
             phase(f"rate-{rate}", rate, options.seconds)
+        if rates and options.readers > 0:
+            phase("queries", rates[-1], options.query_seconds, options.readers)
         sampler.phase = "settle"
         sampler.fast = True
         if not settle(sampler, options):

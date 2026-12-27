@@ -14,7 +14,7 @@ use nova_wal::sync;
 
 use crate::{
     RollupProgress, Segment, SegmentMerge, SegmentWriter, StorageError,
-    files::TEMPORARY_SUFFIX,
+    files::{TEMPORARY_SUFFIX, with_suffix},
     index_copy,
     manifest::{Manifest, RequiredFiles},
     segment::is_damage,
@@ -37,6 +37,9 @@ pub struct SegmentStore {
     /// Live segments that can't be read. They keep their place in the manifest.
     unusable: Vec<UnusableSegment>,
     orphans: Vec<PathBuf>,
+    /// Files named like segments, with numbers that this store never gives, or far above those it gives now. They are
+    /// left alone.
+    foreign: Vec<PathBuf>,
     /// Live segments whose index had no copy when the store was opened.
     without_copy: Vec<u64>,
     next_number: u64,
@@ -85,7 +88,10 @@ impl SegmentStore {
         fs::create_dir_all(&directory)
             .and_then(|()| sync::parent(&directory))
             .map_err(|error| StorageError::io(&directory, error))?;
-        let files = list_segment_files(&directory)?;
+        let (files, foreign): (Vec<_>, Vec<_>) = list_segment_files(&directory)?
+            .into_iter()
+            .partition(|file| file.number <= MAX_SEGMENT_NUMBER);
+        let foreign: Vec<_> = foreign.into_iter().map(|file| file.path).collect();
         let manifest = match Manifest::load(&directory)? {
             Some(manifest) => {
                 // It can be new, and the process can have ended before its name was durable. Files are
@@ -133,17 +139,25 @@ impl SegmentStore {
             };
             times.extend(known.map(|known| (number, known)));
         }
-        let next_number = manifest
+        // The manifest and `TIMES` set the numbering, since only a store writes them, and neither has a number above
+        // `MAX_START_NUMBER`. `TIMES` knows the numbers of segments that are gone.
+        let listed = manifest
             .segments
             .iter()
-            .copied()
-            .chain(files.iter().map(|file| file.number))
             .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| StorageError::damaged(&directory, "segment numbers are used up"))?;
-        // The files can't tell which numbers were used by segments that are gone.
-        let next_number = next_number.max(stored.as_ref().map_or(0, |stored| stored.next_number));
+            .map_or(1, |highest| highest + 1);
+        let base = listed.max(stored.as_ref().map_or(0, |stored| stored.next_number));
+        // Segments that were written but never became live, such as after a crash, have numbers just above. A file far
+        // above came from somewhere else: it would only use up numbers, so it is left alone.
+        let (files, far): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|file| file.number < base.saturating_add(NEAR_NUMBERS));
+        let mut foreign: Vec<_> = foreign;
+        foreign.extend(far.into_iter().map(|file| file.path));
+        let next_number = files
+            .iter()
+            .map(|file| file.number + 1)
+            .fold(base, u64::max);
         let live: HashSet<_> = manifest.segments.iter().collect();
         let mut orphans: Vec<_> = files
             .iter()
@@ -169,6 +183,7 @@ impl SegmentStore {
             segments,
             unusable,
             orphans,
+            foreign,
             without_copy,
             next_number,
             required_next: RequiredFiles::default(),
@@ -399,9 +414,12 @@ impl SegmentStore {
         self.next_number
     }
 
-    /// Makes sure that new segments have at least a certain number, even if no file has one that high.
+    /// Makes sure that new segments have at least a certain number, even if no file has one that high. A number that
+    /// no store gives comes from a file that Nova didn't write, and is ignored.
     pub fn skip_segments_before(&mut self, number: u64) {
-        self.next_number = self.next_number.max(number);
+        if number <= MAX_START_NUMBER + 1 {
+            self.next_number = self.next_number.max(number);
+        }
     }
 
     /// Starts a new segment. It can be written without holding on to the store.
@@ -410,11 +428,26 @@ impl SegmentStore {
     ///
     /// Returns an error if the file cannot be created.
     pub fn create_segment(&mut self) -> Result<SegmentWriter, StorageError> {
-        let number = self.next_number;
-        self.next_number = number
-            .checked_add(1)
-            .ok_or(StorageError::InvalidInput("segment numbers are used up"))?;
-        SegmentWriter::create(segment_path(&self.directory, number))
+        loop {
+            let number = self.next_number;
+            if number > MAX_SEGMENT_NUMBER {
+                return Err(StorageError::InvalidInput("segment numbers are used up"));
+            }
+            self.next_number = number + 1;
+            let path = segment_path(&self.directory, number);
+            // A file that is in the way came from somewhere else, as the numbering is above every file of this store.
+            // It is left alone, and so is its number.
+            let names = [
+                with_suffix(&path, TEMPORARY_SUFFIX),
+                index_copy::copy_path(&path),
+                with_suffix(&index_copy::copy_path(&path), TEMPORARY_SUFFIX),
+            ];
+            let is_taken = |path: &Path| fs::symlink_metadata(path).is_ok();
+            if is_taken(&path) || names.iter().any(|name| is_taken(name)) {
+                continue;
+            }
+            return SegmentWriter::create(path);
+        }
     }
 
     /// Makes finished segments live and records that they, with the segments already live, hold
@@ -837,6 +870,13 @@ impl SegmentStore {
         &self.orphans
     }
 
+    /// Returns files that are named like segments, but with a number above [`MAX_SEGMENT_NUMBER`], which no store
+    /// gives. They aren't from Nova, so they are neither used nor removed.
+    #[must_use]
+    pub fn foreign_files(&self) -> &[PathBuf] {
+        &self.foreign
+    }
+
     /// Returns the live segments whose index has no copy, and forgets them. An older version can have written
     /// them, or the copy was lost. [`Segment::write_index_copy`] writes it.
     pub fn take_without_index_copy(&mut self) -> Vec<Arc<Segment>> {
@@ -969,6 +1009,19 @@ impl ListedSegment {
 }
 
 /// A file named like a segment, whether or not it is live.
+/// The highest number that a segment can have. At a million segments a second, a database would take 36 000 years to
+/// get there. A file with a higher number can only be from somewhere else, and so can a file such as `TIMES` or the
+/// manifest that has one.
+pub const MAX_SEGMENT_NUMBER: u64 = 1 << 60;
+
+/// The highest number that the manifest, `TIMES`, or a log may ask new segments to start at. Anything higher is
+/// damaged, so whatever such a file says, a store can always give half of all numbers.
+pub const MAX_START_NUMBER: u64 = MAX_SEGMENT_NUMBER / 2;
+
+/// How far above the numbering a segment file that isn't live may be, and still raise it. Segments that were written
+/// but never became live, such as after a crash, are just above it: a merge writes a few at once, not a million.
+const NEAR_NUMBERS: u64 = 1_000_000;
+
 struct ListedFile {
     path: PathBuf,
     number: u64,

@@ -11,7 +11,7 @@ use nova_protocol::{
 use nova_query::Function;
 use nova_types::{Retention, SeriesKey};
 
-use crate::{Services, changes::Kind, commands::Refusal, users::View};
+use crate::{Services, commands::Refusal, users::View};
 
 /// Each function that a rollup can keep, with what stands for it in the engine.
 const FUNCTIONS: [(Function, RollupFunctions); 4] = [
@@ -57,7 +57,7 @@ pub async fn execute(
         Err(name) => engine.remove_rollup(&name),
     };
     let database = (&services.engine, &*services.monitor);
-    let changed = services.changes.run(Kind::Rule, change, database, work);
+    let changed = services.changes.change_rule(change, database, work);
     changed.await??;
     Ok(Reply::ok())
 }
@@ -82,7 +82,7 @@ pub async fn execute_rule(command: RuleCommand, services: &Services) -> Result<R
         } => engine.delete_rule(&source, &destination),
     };
     let database = (&services.engine, &*services.monitor);
-    let result = services.changes.run(Kind::Rule, command, database, work);
+    let result = services.changes.change_rule(command, database, work);
     match result.await? {
         Ok(()) => Ok(Reply::ok()),
         Err(EngineError::InvalidRollup(reason)) => {

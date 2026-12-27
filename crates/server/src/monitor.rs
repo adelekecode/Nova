@@ -1332,26 +1332,7 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
         "Failed attempts to synchronize writes that were acknowledged before.",
         metrics.log_sync_failures.get(),
     );
-    text.counter(
-        "nova_copies_healed",
-        "Copies of small files, such as the manifest, that were missing, damaged, or older at a start, and were written again from the other copy.",
-        metrics.copies_healed.get(),
-    );
-    text.counter(
-        "nova_segments_given_up",
-        "Segments whose files stayed missing or damaged for so long that they were given up while the server ran.",
-        metrics.segments_given_up.get(),
-    );
-    text.counter(
-        "nova_log_cut_bytes",
-        "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
-        metrics.log_bytes_cut.get(),
-    );
-    text.counter(
-        "nova_damaged_logs_removed",
-        "Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full.",
-        metrics.damaged_logs_removed.get(),
-    );
+    write_repair_metrics(metrics, text);
     text.counter(
         "nova_memory_wait_seconds",
         "Time that writes waited for points to move from memory to disk.",
@@ -1394,6 +1375,35 @@ fn write_engine_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
     );
     write_removal_metrics(metrics, text);
     write_read_metrics(metrics, text);
+}
+
+/// Files that were damaged or missing, and what became of them.
+fn write_repair_metrics(metrics: &EngineMetrics, text: &mut Exposition) {
+    text.counter(
+        "nova_copies_healed",
+        "Copies of small files, such as the manifest, that were missing, damaged, or older at a start, and were written again from the other copy.",
+        metrics.copies_healed.get(),
+    );
+    text.counter(
+        "nova_segments_given_up",
+        "Segments whose files stayed missing or damaged for so long that they were given up while the server ran.",
+        metrics.segments_given_up.get(),
+    );
+    text.counter(
+        "nova_log_cut_bytes",
+        "Bytes that a start cut from the end of a log, because they were damaged and never synchronized.",
+        metrics.log_bytes_cut.get(),
+    );
+    text.counter(
+        "nova_damaged_logs_removed",
+        "Damaged logs whose kept files Nova deleted, the oldest first, because the disk was full.",
+        metrics.damaged_logs_removed.get(),
+    );
+    text.counter(
+        "nova_index_copies_repaired",
+        "Copies of the indexes of segments that were damaged, or of other segments, and were written again from the segments.",
+        metrics.index_copies_repaired.get(),
+    );
 }
 
 fn write_read_metrics(metrics: &EngineMetrics, text: &mut Exposition) {

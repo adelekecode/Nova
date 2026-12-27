@@ -24,6 +24,9 @@ use super::{
 };
 use crate::commands::Refusal;
 
+/// Length of the longest list of files of changes that the data has again, far more than their names take.
+const MAX_WANTED_BYTES: u64 = 16 << 20;
+
 /// The file, in the data directory, that has a replica ask for a new copy, since its own changes were set aside. The
 /// copy deletes it with the old data. It names each file in `replaced` that has changes that are still in the data, one
 /// on each line, so that a server that goes on with its old data can mark them restored.
@@ -67,7 +70,10 @@ impl Hub {
                 "PRIMARY_UNREACHABLE",
                 format!("{address} refuses this server: {text}"),
             )),
-            Ok(replica::Probe::Diverged(terms)) => self.set_aside(address, terms).await.map(Some),
+            Ok(replica::Probe::Diverged(terms)) => self
+                .set_aside(address, terms)
+                .await
+                .map(|(text, _)| Some(text)),
             Err(error) => Err(Refusal::new(
                 "PRIMARY_UNREACHABLE",
                 format!("{address} can't be followed: {error:#}"),
@@ -150,17 +156,22 @@ impl Hub {
     }
 
     /// Writes the changes that only this server has, after the last that it shares with the other server's `terms`, to
-    /// a file of their own, and has the task that follows ask for a new copy. Returns what the answer says of them.
+    /// a file of their own, and has the task that follows ask for a new copy. Returns what the answer says of them, and
+    /// the name of the file in `replaced`, if there were any.
     ///
     /// # Errors
     ///
     /// `CHANGES_LOST` if the logs don't have them anymore, and `REPLICA_OF_FAILED` if they can't be written.
-    async fn set_aside(self: &Arc<Self>, address: &str, terms: Terms) -> Result<String, Refusal> {
+    pub(super) async fn set_aside(
+        self: &Arc<Self>,
+        address: &str,
+        terms: Terms,
+    ) -> Result<(String, Option<String>), Refusal> {
         let hub = Arc::clone(self);
         let to = address.to_owned();
         let set_aside = tokio::task::spawn_blocking(move || hub.set_aside_now(&to, &terms)).await;
         match set_aside {
-            Ok(Ok(text)) => Ok(text),
+            Ok(Ok(set_aside)) => Ok(set_aside),
             Ok(Err(NotSetAside::Lost)) => Err(Refusal::new(
                 "CHANGES_LOST",
                 format!(
@@ -195,7 +206,11 @@ impl Hub {
     }
 
     /// [`Hub::set_aside`], on a thread for blocking work.
-    fn set_aside_now(&self, address: &str, terms: &Terms) -> Result<String, NotSetAside> {
+    fn set_aside_now(
+        &self,
+        address: &str,
+        terms: &Terms,
+    ) -> Result<(String, Option<String>), NotSetAside> {
         #[cfg(test)]
         if self.aside_disk_full.load(Ordering::Relaxed) {
             return Err(NotSetAside::Failed(
@@ -252,7 +267,7 @@ impl Hub {
             terms: terms.clone(),
             copy: None,
         });
-        Ok(text)
+        Ok((text, file_name))
     }
 
     /// Ends a set-aside at `point` while tests ask for that, as a crash would, and holds the rejoin until the test
@@ -401,7 +416,7 @@ impl Hub {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let write = || -> io::Result<()> {
             // Bytes, so that a line that isn't text doesn't keep it from adding names: it is ignored when read.
-            let mut names = match fs::read(&wanted) {
+            let mut names = match nova_engine::read_whole(&wanted, MAX_WANTED_BYTES) {
                 Ok(names) => names,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
                 Err(error) => return Err(error),
@@ -421,7 +436,7 @@ impl Hub {
                 names.push(b'\n');
             }
             let temporary = wanted.with_extension("new");
-            let mut file = File::create(&temporary)?;
+            let mut file = nova_engine::create_replacing(&temporary)?;
             file.write_all(&names)?;
             file.sync_all()?;
             fs::rename(&temporary, &wanted)?;
@@ -512,7 +527,7 @@ pub(super) fn forget_copy(
     // What it can't read or rename doesn't keep a server that is fine from starting. The file stays then, so that the
     // next start tries again.
     let mut keep_wanted = false;
-    let names = match fs::read(&wanted) {
+    let names = match nova_engine::read_whole(&wanted, MAX_WANTED_BYTES) {
         Ok(names) => names,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {

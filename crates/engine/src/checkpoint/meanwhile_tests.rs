@@ -1,0 +1,153 @@
+//! Tests of what happens meanwhile, while the background thread is between two steps of its work.
+
+use std::{
+    fs,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use tempfile::tempdir;
+
+use super::{Stage, tests::damage_block};
+use crate::{
+    merge_policy::FAN_OUT,
+    retention::tests::{
+        DAY, HOUR, START, Setup, key, key_selector, let_it_run, read, wait_until, write,
+    },
+};
+
+/// A round of a rollup that claims segments after a merge chose them, but before the merge claimed them, keeps them as
+/// they are. The merge gives up without claiming them, and merges them once the round is over.
+#[test]
+fn a_round_that_starts_just_before_a_merge_keeps_its_segments() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let (chosen, is_chosen) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel::<()>();
+    let (choices, written) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let engine = {
+        let (choices, written) = (Arc::clone(&choices), Arc::clone(&written));
+        let may_go_on = Mutex::new(may_go_on);
+        setup.open_with(directory.path(), move |stage| {
+            match stage {
+                Stage::MergeChosen if choices.fetch_add(1, SeqCst) == 0 => {
+                    chosen.send(()).unwrap();
+                    may_go_on.lock().unwrap().recv().unwrap();
+                }
+                Stage::MergeWritten => {
+                    written.fetch_add(1, SeqCst);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    };
+    let points = i64::try_from(setup.segment_points * FAN_OUT).unwrap();
+    for start in (START..START + points).step_by(setup.segment_points) {
+        let end = start + i64::try_from(setup.segment_points).unwrap();
+        write(&engine, "cpu", start..end);
+    }
+    is_chosen.recv_timeout(Duration::from_secs(60)).unwrap();
+    // As the thread of the rollups does it.
+    let segments = engine.shared.lock_files().store.segments().to_vec();
+    assert_eq!(segments.len(), FAN_OUT);
+    engine.shared.lock_files().notes.start_round(&segments);
+    go_on.send(()).unwrap();
+    let_it_run(&engine);
+    {
+        let files = engine.shared.lock_files();
+        assert!(
+            segments
+                .iter()
+                .all(|segment| !files.notes.is_in_merge(segment))
+        );
+        assert_eq!(files.store.segments().len(), FAN_OUT);
+    }
+    assert_eq!((choices.load(SeqCst), written.load(SeqCst)), (1, 0));
+
+    // As at the end of each round.
+    engine.shared.lock_files().notes.start_round(&[]);
+    engine.shared.signals.request();
+    wait_until("the merge", || engine.disk_segment_count() == 1);
+    assert_eq!((choices.load(SeqCst), written.load(SeqCst)), (2, 1));
+    assert_eq!(
+        read(&engine, "cpu"),
+        (START..START + points).collect::<Vec<_>>()
+    );
+}
+
+/// A command that the log has, but not its file, is carried out again by the next write, before anything else. Points
+/// that have been in memory for a day wait for that as well, and move to disk after that write.
+#[test]
+fn old_points_wait_for_a_command_that_is_not_finished() {
+    let directory = tempdir().unwrap();
+    let setup = Setup::default();
+    let engine = setup.open_replicated(directory.path());
+    write(&engine, "cpu", [START, START + 1]);
+    // A file can't replace a directory that has something in it.
+    let rules = directory.path().join("RULES");
+    assert!(!rules.exists());
+    fs::create_dir_all(rules.join("in the way")).unwrap();
+    let changed = engine.set_retention(key_selector("mem"), "30d".parse().unwrap());
+    assert!(changed.unwrap_err().is_storage_failure());
+    let number = engine.shared.lock_log().number;
+    // Once the background thread has seen the points, they are a day old a day later.
+    let_it_run(&engine);
+    setup.clock.advance(DAY);
+    let_it_run(&engine);
+    {
+        let log = engine.shared.lock_log();
+        assert!(log.unfinished.is_some());
+        assert_eq!(log.number, number);
+        assert!(engine.shared.is_move_wanted(&log));
+    }
+    assert_eq!(engine.disk_segment_count(), 0);
+    assert_eq!(read(&engine, "cpu"), [START, START + 1]);
+
+    fs::remove_dir_all(&rules).unwrap();
+    write(&engine, "cpu", [START + 2]);
+    assert!(engine.shared.lock_log().unfinished.is_none());
+    wait_until("the points on disk", || engine.disk_segment_count() == 1);
+    let all = [START, START + 1, START + 2];
+    assert_eq!(read(&engine, "cpu"), all);
+    assert_eq!(engine.retention_rules().len(), 1);
+    drop(engine);
+    let engine = setup.open_replicated(directory.path());
+    assert_eq!(read(&engine, "cpu"), all);
+    assert_eq!(engine.retention_rules().len(), 1);
+}
+
+/// A note about a block that can't be read stays while its segment is there. Once the segment is gone, here because all
+/// of its points expired, the next check of the notes forgets the note, and stores that.
+#[test]
+fn a_note_goes_at_the_next_check_once_its_segment_is_gone() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        notes_period: Some(Duration::from_millis(20)),
+        ..Setup::default()
+    };
+    let stored = || nova_storage::load_gaps(directory.path()).unwrap().1.len();
+    let engine = setup.open(directory.path());
+    let end = START + i64::try_from(setup.segment_points).unwrap();
+    write(&engine, "old", START..end);
+    wait_until("a segment", || engine.disk_segment_count() == 1);
+    let segment = engine.shared.read_memory().disk()[0].path().to_owned();
+    damage_block(&segment, 0);
+    assert!(engine.range(&key("old"), i64::MIN, i64::MAX).is_ok());
+    wait_until("a note about the block", || stored() == 1);
+    // It is read again at each check, and stays.
+    let_it_run(&engine);
+    assert_eq!((engine.status().gaps, stored()), (1, 1));
+
+    setup.clock.advance(25 * HOUR);
+    write(&engine, "new", [START + 25 * HOUR]);
+    wait_until("the removal", || !segment.exists());
+    wait_until("the note to go", || stored() == 0);
+    assert_eq!(engine.status().gaps, 0);
+    assert_eq!(read(&engine, "old"), []);
+    assert_eq!(read(&engine, "new"), [START + 25 * HOUR]);
+}

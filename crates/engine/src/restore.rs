@@ -213,6 +213,38 @@ fn restore_at(
     logs_options: Option<&RestoreLogs>,
     reach: impl Fn(Step) -> io::Result<()>,
 ) -> Result<RestoreReport, EngineError> {
+    restore_with(now, backup, directory, options, logs_options, reach, false)
+}
+
+/// Restores a copy for replicas, as [`restore`] does, to check it. The copy is in the same data directory, nothing
+/// changes it, and it is deleted once it is in place, so a segment that is as its list says becomes a link to the
+/// copy's file, where the file system can do that: the check then needs room only for the small files. A disk without
+/// that room fails with [`EngineError::DiskFull`], since nothing is wrong with the copy.
+pub(crate) fn restore_copy(
+    copy: &Path,
+    directory: &Path,
+    options: RestoreOptions,
+) -> Result<RestoreReport, EngineError> {
+    restore_with(
+        system_time(),
+        copy,
+        directory,
+        options,
+        None,
+        |_| Ok(()),
+        true,
+    )
+}
+
+fn restore_with(
+    now: i64,
+    backup: &Path,
+    directory: &Path,
+    options: RestoreOptions,
+    logs_options: Option<&RestoreLogs>,
+    reach: impl Fn(Step) -> io::Result<()>,
+    is_copy: bool,
+) -> Result<RestoreReport, EngineError> {
     let reach = |step| reach(step).map_err(|error| at(directory, error));
     let this = nova_storage::needs::Version::this();
     nova_storage::needs::check_backup(backup, this).map_err(EngineError::NeedsNewerVersion)?;
@@ -256,7 +288,24 @@ fn restore_at(
     let log_bytes = planned
         .as_ref()
         .map_or(0, |(_, parts)| parts.iter().map(|part| part.cut).sum());
-    check_room(checked.backup.bytes() + log_bytes, directory, options.disk)?;
+    let links = is_copy && nova_storage::can_link_in(existing(directory));
+    let bytes = if links {
+        let entries = checked.backup.files.iter();
+        let small = entries.filter(|entry| !matches!(entry.file, BackupFile::Segment(_)));
+        small.map(|entry| entry.bytes).fold(0, u64::saturating_add)
+    } else {
+        checked.backup.bytes()
+    };
+    let bytes = bytes.saturating_add(log_bytes);
+    if is_copy {
+        if let Some(usable) = usable_bytes(directory, options.disk)
+            && bytes > usable
+        {
+            return Err(EngineError::DiskFull(usable));
+        }
+    } else {
+        check_room(bytes, directory, options.disk)?;
+    }
 
     sync::create_directory(directory, MARKER_FILE_NAME).map_err(|error| at(directory, error))?;
     // First of all, so that the directory is never taken for a database without points.
@@ -276,6 +325,9 @@ fn restore_at(
 
     let keep_expired = options.keep_expired || !damage.without.is_empty();
     let mut restore = Restore::start(now, backup, directory, &checked, keep_expired, damage)?;
+    if links {
+        restore.writer.link_checked_segments();
+    }
     for number in restore.writer.numbers().to_vec() {
         restore.add_segment(number)?;
         reach(Step::Segment)?;
@@ -436,15 +488,22 @@ fn existing(path: &Path) -> &Path {
     found.unwrap_or_else(|| Path::new("."))
 }
 
+/// Returns how many bytes the disk of a directory can still take, if the system tells.
+fn usable_bytes(directory: &Path, limits: DiskLimits) -> Option<u64> {
+    let space = disk_space(existing(directory)).ok()?;
+    Some(
+        space
+            .free_bytes
+            .saturating_sub(limits.min_free(space.size_bytes)),
+    )
+}
+
 /// Fails if the disk of a directory can't hold some more bytes.
 fn check_room(bytes: u64, directory: &Path, limits: DiskLimits) -> Result<(), EngineError> {
     // If the system doesn't tell, it is still noticed later.
-    let Ok(space) = disk_space(existing(directory)) else {
+    let Some(usable) = usable_bytes(directory, limits) else {
         return Ok(());
     };
-    let usable = space
-        .free_bytes
-        .saturating_sub(limits.min_free(space.size_bytes));
     if bytes > usable {
         return Err(EngineError::RestoreRefused(format!(
             "the backup has {}, and the disk for {} has only {} that can be used, so nothing was written. Make room, \

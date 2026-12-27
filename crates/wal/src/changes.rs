@@ -38,7 +38,7 @@ pub fn read_changes(
     until: u64,
     mut each: impl FnMut(u64, Change<'_>) -> bool,
 ) -> Result<u64, WalError> {
-    let mut file = File::open(path)?;
+    let mut file = crate::sync::open_regular(File::options().read(true), path)?;
     let format = FrameReader::new(&file).begin()?;
     if format == Format::Plain {
         return Err(WalError::Corrupt("a plain log has no positions"));
@@ -249,6 +249,37 @@ mod tests {
         // Only the points come back at a start: the engine carried the command out already.
         let replayed = Wal::replay(&path).unwrap();
         assert_eq!(replayed.len(), 1);
+
+        // Those that belong together are found together.
+        let more = [
+            "delete mem",
+            "delete disk",
+            "keep cpu",
+            "delete a",
+            "delete b",
+        ];
+        let with_more = directory.path().join("more.wal");
+        std::fs::copy(&path, &with_more).unwrap();
+        let mut other = Wal::open(&with_more).unwrap();
+        for (index, command) in more.into_iter().enumerate() {
+            let frame = WalFrame::with_command(command.as_bytes()).unwrap();
+            other.append_frames([&frame]).unwrap();
+            let is_deletion = |command: &[u8]| command.starts_with(b"delete");
+            let last = Wal::last_commands(&with_more, |before, after| {
+                is_deletion(before) && is_deletion(after)
+            });
+            let expected: &[&str] = match index {
+                0 => &["delete cpu", "delete mem"],
+                1 => &["delete cpu", "delete mem", "delete disk"],
+                2 => &["keep cpu"],
+                3 => &["delete a"],
+                _ => &["delete a", "delete b"],
+            };
+            let expected: Vec<_> = expected.iter().map(|text| text.as_bytes()).collect();
+            assert_eq!(last.unwrap(), expected);
+            let last = Wal::last_command(&with_more).unwrap();
+            assert_eq!(last.as_deref(), Some(command.as_bytes()));
+        }
 
         // A write after it means that the command is not the last change.
         wal.append_frames([&write(2)]).unwrap();

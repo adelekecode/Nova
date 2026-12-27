@@ -6,7 +6,8 @@ problem: points cannot be moved from memory to disk: No space left on device (os
 
 Nova collects new points in memory and in the log, and then writes them to a compressed file, a segment. This file
 couldn't be written. Nova tries again by itself, at least once a minute. Until then the log grows, and once the memory
-is full, writes are refused with `MEMORY_LIMIT`.
+is full, writes are refused with `MEMORY_LIMIT`. Deletions are refused with `CHECKPOINT_FAILED` after a few, because each
+needs a segment of its own.
 
 ## Is data at risk?
 

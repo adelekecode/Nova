@@ -466,6 +466,7 @@ fn decode_page(
         if timestamps_len == 0 || values_len == 0 {
             return Err("a block has an empty column");
         }
+        index::check_column_lens(timestamps_len, values_len)?;
         let checksums = Checksums::Columns {
             timestamps: u32::from_le_bytes(timestamps_checksums[position]),
             values: u32::from_le_bytes(values_checksums[position]),

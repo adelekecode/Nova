@@ -15,7 +15,7 @@ use std::{
 
 use tempfile::{TempDir, tempdir};
 
-use super::Stage;
+use super::{Stage, tests::Logged};
 use crate::{
     Engine,
     retention::tests::{HOUR, START, Setup, files, key, let_it_run, read, wait_until, write},
@@ -207,6 +207,11 @@ struct FullAfterMerge {
     merges: AtomicUsize,
     /// How often the file of a segment went before the manifest no longer listed it.
     released: AtomicUsize,
+    /// The last merged segment that was written.
+    published: Mutex<Option<PathBuf>>,
+    /// The merged segments that were given up, each when that happened.
+    given_up: Mutex<Vec<PathBuf>>,
+    logged: Logged,
 }
 
 impl FullAfterMerge {
@@ -218,9 +223,17 @@ impl FullAfterMerge {
             is_armed: AtomicBool::new(true),
             merges: AtomicUsize::new(0),
             released: AtomicUsize::new(0),
+            published: Mutex::new(None),
+            given_up: Mutex::new(Vec::new()),
+            logged: Logged::new(),
         });
         let (hook, clock) = (Arc::clone(&full), setup.clock.clone());
         let engine = setup.open_with(directory, move |stage| {
+            if stage == Stage::MergePublished {
+                // The merged segment has the highest number.
+                let newest = paths(&hook.directory, "seg").pop();
+                *hook.published.lock().unwrap() = newest;
+            }
             match stage {
                 Stage::MergeWritten => {
                     hook.merges.fetch_add(1, SeqCst);
@@ -233,6 +246,11 @@ impl FullAfterMerge {
                 }
                 Stage::FileReleased => {
                     hook.released.fetch_add(1, SeqCst);
+                }
+                Stage::MergeGivenUp => {
+                    hook.logged.watch_this_thread();
+                    let published = hook.published.lock().unwrap().clone().unwrap();
+                    hook.given_up.lock().unwrap().push(published);
                 }
                 Stage::SpaceNeeded => {
                     let full_at = hook.files.load(SeqCst);
@@ -283,6 +301,19 @@ fn a_merged_segment_that_cannot_be_listed_is_given_up_for_room() {
     });
     let_it_run(&engine);
     assert_eq!(full.released.load(SeqCst), 0);
+    // It says which segment went, and where to read about it.
+    let given_up = full.given_up.lock().unwrap().clone();
+    let [given_up] = &given_up[..] else {
+        panic!("{given_up:?}");
+    };
+    assert!(!given_up.exists());
+    let lines = full
+        .logged
+        .lines("a merged segment that isn't listed yet is deleted");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let path = format!("path={}", given_up.display());
+    assert!(lines[0].contains(&path), "{lines:?}");
+    assert!(lines[0].contains("disk-full.md"), "{lines:?}");
     assert_eq!(engine.status().unusable_segments, 0);
     assert!(read(&engine, "old").is_empty());
     assert_eq!(read(&engine, "kept").len(), 99);
@@ -513,7 +544,9 @@ fn a_segment_without_a_copy_of_its_index_goes_by_its_times() {
     for is_damaged in [false, true] {
         for has_times in [true, false] {
             let setup = setup();
+            let mut gone = PathBuf::new();
             let directory = prepare(&setup, |segments| {
+                gone.clone_from(&segments[0]);
                 fs::remove_file(&segments[0]).unwrap();
                 let copy = copy_of(&segments[0]);
                 if is_damaged {
@@ -529,13 +562,28 @@ fn a_segment_without_a_copy_of_its_index_goes_by_its_times() {
                 fs::remove_file(directory.path().join("segments/TIMES")).unwrap();
             }
             let old = paths(directory.path(), "seg");
-            let engine = setup.open(directory.path());
+            let logged = Logged::new();
+            let engine = {
+                let logged = logged.clone();
+                setup.open_with(directory.path(), move |stage| {
+                    if stage == Stage::MergeCommitted {
+                        logged.watch_this_thread();
+                    }
+                    Ok(())
+                })
+            };
             expire(&setup, &engine);
             if has_times {
                 wait_for_removal(&old);
                 wait_until("the unusable one", || {
                     engine.status().unusable_segments == 0
                 });
+                // The one that the manifest still had.
+                let number = gone.file_stem().unwrap().to_str().unwrap();
+                let number: u64 = number.parse().unwrap();
+                let lines = logged.lines("isn't looked for anymore");
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(lines[0].contains(&format!("segment={number}")), "{lines:?}");
             } else {
                 let_it_run(&engine);
                 assert!(old.iter().all(|path| path.exists()));
@@ -655,6 +703,61 @@ fn removing_is_tried_again_soon_while_writes_are_refused() {
     // After that many failures, the next merge was due an hour later.
     assert!(room_at.elapsed() < Duration::from_secs(60));
     assert!(read(&engine, "old").is_empty());
+    assert_eq!(
+        read(&engine, "new").len(),
+        usize::try_from(written).unwrap()
+    );
+}
+
+/// The background thread rests between attempts while points can't be moved to disk either, after a merge failed because
+/// the disk is full, and no write was refused yet.
+#[test]
+fn the_background_thread_rests_while_neither_merges_nor_checkpoints_work() {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let is_full = Arc::new(AtomicBool::new(false));
+    let engine = {
+        let is_full = Arc::clone(&is_full);
+        setup.open_with(directory.path(), move |stage| {
+            let fails = match stage {
+                Stage::Merging => true,
+                Stage::SegmentBegins => is_full.load(SeqCst),
+                _ => false,
+            };
+            if fails {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        })
+    };
+    fill_old(&engine);
+    write(
+        &engine,
+        "kept",
+        (0..POINTS).map(|index| START + 20 * HOUR + index),
+    );
+    wait_until("a failed merge", || engine.status().merge_failure.is_some());
+    is_full.store(true, SeqCst);
+    let mut written = 0;
+    while engine.status().checkpoint_failure.is_none() {
+        assert!(written < 5 * POINTS);
+        let timestamps = (written..written + POINTS).map(|index| START + 21 * HOUR + index);
+        write(&engine, "new", timestamps);
+        written += POINTS;
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Longer than until the next attempt to merge, which then finds that points can't be moved to disk.
+    thread::sleep(Duration::from_secs(3));
+    let before = engine.shared.signals.looks();
+    thread::sleep(Duration::from_secs(1));
+    let looks = engine.shared.signals.looks() - before;
+    // Whether removing points can make room is looked at every 5 ms in tests.
+    assert!((1..=300).contains(&looks), "{looks}");
+
+    is_full.store(false, SeqCst);
+    wait_until("the checkpoint", || {
+        engine.status().checkpoint_failure.is_none()
+    });
     assert_eq!(
         read(&engine, "new").len(),
         usize::try_from(written).unwrap()

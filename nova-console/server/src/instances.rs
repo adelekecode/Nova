@@ -1079,6 +1079,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::{
         os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
         time::{Duration, Instant},
     };
 
@@ -1092,6 +1093,32 @@ mod tests {
         Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, MIN_PASSWORD_BYTES, SAID_AGAIN, State, Trouble,
         Why, error_in, exchange, is_logged, pause,
     };
+
+    /// Makes a program in `folder` that answers `--help` as Nova does, and otherwise runs `then`. It can be run once
+    /// this returns: a process that another test starts at the same moment has the file open for writing until its own
+    /// program runs, and Linux doesn't run a file that is open for writing.
+    fn make_program(folder: &Path, then: &str) -> PathBuf {
+        let program = folder.join("nova-server");
+        let script =
+            format!("#!/bin/sh\n[ \"$1\" = --help ] && echo --password-file && exit 0\n{then}");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match std::process::Command::new(&program).arg("--help").output() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                ran => {
+                    assert!(ran.unwrap().status.success());
+                    return program;
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_errors_go_on_to_the_log() {
@@ -1151,11 +1178,10 @@ mod tests {
     async fn one_that_failed_is_still_that_after_its_files_were_copied() {
         let folder = std::env::temp_dir().join(format!("nova-console-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
-        let program = folder.join("nova-server");
-        let script = "#!/bin/sh\n[ \"$1\" = --help ] && echo --password-file && exit 0\n\
-                      echo 'Error: it is broken' >&2\necho >&2\necho 'Caused by:' >&2\necho '    a test' >&2\nexit 1\n";
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = make_program(
+            &folder,
+            "echo 'Error: it is broken' >&2\necho >&2\necho 'Caused by:' >&2\necho '    a test' >&2\nexit 1\n",
+        );
         let instances = Instances::new(&program, &folder.join("databases"))
             .await
             .unwrap();
@@ -1191,10 +1217,7 @@ mod tests {
     async fn a_new_one_without_a_folder_gets_it_later() {
         let folder = std::env::temp_dir().join(format!("nova-console-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
-        let program = folder.join("nova-server");
-        let script = "#!/bin/sh\n[ \"$1\" = --help ] && echo --password-file && exit 0\nexit 1\n";
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = make_program(&folder, "exit 1\n");
         let root = folder.join("databases");
         let instances = Instances::new(&program, &root).await.unwrap();
         // A link to nowhere: no folder can be made there, and it is certain that there is none.
@@ -1223,10 +1246,7 @@ mod tests {
     async fn a_password_that_was_not_written_is_replaced() {
         let folder = std::env::temp_dir().join(format!("nova-console-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
-        let program = folder.join("nova-server");
-        let script = "#!/bin/sh\n[ \"$1\" = --help ] && echo --password-file && exit 0\nexit 1\n";
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = make_program(&folder, "exit 1\n");
         let root = folder.join("databases");
         let instances = Instances::new(&program, &root).await.unwrap();
         let id = Uuid::new_v4();

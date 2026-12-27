@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs, io,
+    ops::Range,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -24,16 +25,16 @@ use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    DUE_AFTER_MS, Deletion, Deletions, Hidden, MAX_DELETIONS, MAX_PATTERNS, MAX_SELECTORS,
-    MAX_TEXT_BYTES, MAX_WAITING_SEGMENTS, Target,
+    DUE_AFTER_MS, DeleteRequest, Deletion, Deletions, Draft, Hidden, MAX_DELETIONS, MAX_PATTERNS,
+    MAX_SELECTORS, MAX_TEXT_BYTES, MAX_WAITING_SEGMENTS, Target,
 };
 use crate::{
-    Description, Engine, EngineError, EngineOptions, PreparedWrite, RepairOptions,
+    Description, Engine, EngineError, EngineOptions, Hook, PreparedWrite, RepairOptions,
     checkpoint::{
         Stage,
         tests::{
-            END_MARK_BYTES, copy_at_one_moment, damage_block, is_long, keeps, remove_both,
-            write_both,
+            END_MARK_BYTES, copy_at_one_moment, damage_block, hook, is_long, keeps, limits,
+            remove_both, write_both,
         },
     },
     logs, repair_logs,
@@ -68,8 +69,14 @@ fn deletion(text: &str, start: i64, end: i64) -> Deletion {
 }
 
 fn list(deletions: Vec<Deletion>) -> Deletions {
-    let add = |list: Deletions, deletion| list.with(deletion).unwrap();
+    let add = |list: Deletions, deletion| with(&list, deletion);
     deletions.into_iter().fold(Deletions::default(), add)
+}
+
+fn with(list: &Deletions, deletion: Deletion) -> Deletions {
+    let mut draft = Draft::of(list);
+    assert!(draft.add(deletion).unwrap());
+    draft.finish()
 }
 
 #[test]
@@ -97,8 +104,8 @@ fn deletions_are_found_by_series_and_by_selector() {
     assert!(starts("disk").is_empty());
 
     // Only what a later version added.
-    let mut more = all.with(deletion("cpu", 6, 6)).unwrap();
-    more = more.with(deletion("mem", 7, 7)).unwrap();
+    let mut more = with(&all, deletion("cpu", 6, 6));
+    more = with(&more, deletion("mem", 7, 7));
     let since = |series: &str| {
         let mut found = Vec::new();
         more.add_since(&all, &key(series), &mut found);
@@ -108,7 +115,7 @@ fn deletions_are_found_by_series_and_by_selector() {
     assert!(since("disk").is_empty());
     // Numbers are not used again for others.
     let more = more.without(&HashSet::from([6, 7]));
-    assert_eq!(more.with(deletion("cpu", 8, 8)).unwrap().last_id, 8);
+    assert_eq!(with(&more, deletion("cpu", 8, 8)).last_id, 8);
 }
 
 #[test]
@@ -159,7 +166,7 @@ fn deletions_are_due_after_some_time_or_if_the_clock_was_set_back() {
 fn waiting_deletions_are_limited() {
     let many = |count: usize, text: &dyn Fn(usize) -> String| {
         let deletions = (0..count).map(|index| Arc::new(deletion(&text(index), 0, 0)));
-        Deletions::new(deletions.collect(), 0)
+        Draft::of(&Deletions::new(deletions.collect(), 0))
     };
     let check = |limit: usize, text: &dyn Fn(usize) -> String| {
         let next = deletion(&text(limit), 0, 0);
@@ -246,6 +253,31 @@ fn delete(engine: &Engine, text: &str, (start, end): (i64, i64)) -> Result<(), E
         Some(selector) => engine.delete_matching(key_selector(selector), start, end),
         None => engine.delete_series(key(text), start, end),
     }
+}
+
+/// Deletes from several targets together. See [`delete`].
+fn delete_many(engine: &Engine, deletions: &[(&str, (i64, i64))]) -> Vec<Result<(), EngineError>> {
+    let request = |&(text, (start, end)): &(&str, (i64, i64))| match text.strip_prefix('*') {
+        Some(selector) => DeleteRequest::Matching {
+            selector: key_selector(selector),
+            start,
+            end,
+        },
+        None => DeleteRequest::Series {
+            series: key(text),
+            start,
+            end,
+        },
+    };
+    engine.delete_many(deletions.iter().map(request).collect())
+}
+
+/// Returns `OK` or the code of the error for each.
+fn codes(results: &[Result<(), EngineError>]) -> Vec<&'static str> {
+    let code = |result: &Result<(), EngineError>| {
+        result.as_ref().map_or_else(EngineError::code, |()| "OK")
+    };
+    results.iter().map(code).collect()
 }
 
 fn values(engine: &Engine, series: &str) -> Vec<(i64, f64)> {
@@ -593,6 +625,293 @@ fn segments_that_are_mostly_deleted_are_cleaned_soon() {
     assert_eq!((files(directory.path()), engine.series_count()), (1, 1));
     assert_eq!(engine.metrics().deleted_points.get(), 5);
     assert_eq!(engine.metrics().deleted_series.get(), 2);
+}
+
+/// The first and the last point of a series that single points between them are deleted from. All of these deletions
+/// concern its segment, although few find a point, and most of it stays.
+const AROUND: [i64; 2] = [0, 1_000_000];
+
+/// Writes these and two points between them, and waits for their segment. It would be written without the points that
+/// are deleted before that, and no deletion would have to wait.
+fn write_around(engine: &Engine, series: &str) {
+    write(engine, series, [AROUND[0], 1, 2, AROUND[1]]);
+    wait_until("the segment", || {
+        engine.disk_segment_count() == 1 && engine.status().sealed_segments == 0
+    });
+}
+
+/// Checks that files are written again once deletions reach half of a limit, though each one deletes little and none is
+/// due, and not before. `half` deletions reach it.
+fn check_half(series: &str, target: &str, half: usize) {
+    let directory = tempdir().unwrap();
+    let engine = setup().open(directory.path());
+    write_around(&engine, series);
+    let times = 1..=i64::try_from(half).unwrap();
+    let deletions: Vec<_> = times.map(|time| (target, (time, time))).collect();
+    let (last, others) = deletions.split_last().unwrap();
+    assert!(delete_many(&engine, others).iter().all(Result::is_ok));
+    let_it_run(&engine);
+    assert_eq!(engine.status().waiting_deletions, half - 1);
+    assert_eq!(engine.metrics().deleted_points.get(), 0);
+    delete(&engine, last.0, last.1).unwrap();
+    wait_until_erased(&engine);
+    assert_eq!(engine.metrics().deleted_points.get(), 2);
+    assert_eq!(read(&engine, series), AROUND);
+}
+
+#[test]
+fn files_are_written_again_at_half_of_the_deletions() {
+    check_half("cpu", "cpu", MAX_DELETIONS / 2);
+}
+
+#[test]
+fn files_are_written_again_at_half_of_the_selectors() {
+    check_half("cpu", "*cpu", MAX_SELECTORS / 2);
+}
+
+#[test]
+fn files_are_written_again_at_half_of_the_patterns() {
+    let target = r#"*cpu{host=~"a.*"}"#;
+    check_half(r#"cpu{host="ab"}"#, target, MAX_PATTERNS / 2);
+}
+
+#[test]
+fn files_are_written_again_at_half_of_the_text() {
+    let labels = (0..12).map(|label| format!(r#"l{label:02}="{:-<255}""#, ""));
+    let series = format!("cpu{{{}}}", labels.collect::<Vec<_>>().join(","));
+    let half = (MAX_TEXT_BYTES / 2).div_ceil(key(&series).to_string().len());
+    assert!(half < MAX_DELETIONS / 2);
+    check_half(&series, &series, half);
+}
+
+const HOUR_LONG: Duration = Duration::from_secs(60 * 60);
+
+/// Opens an engine that only looks for points to remove when something asks for it, except for the first time and after
+/// each `period`.
+fn open_that_waits(
+    directory: &Path,
+    period: Duration,
+    call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+) -> Engine {
+    let hook = Hook {
+        removal_period: Some(period),
+        ..hook(call)
+    };
+    let options = EngineOptions {
+        limits: limits(4),
+        ..EngineOptions::default()
+    };
+    Engine::open_with_hook(directory, options, hook).unwrap()
+}
+
+/// Deletes single points of `cpu`, each with a selector.
+fn delete_points(engine: &Engine, times: Range<i64>) -> Vec<&'static str> {
+    let deletions: Vec<_> = times.map(|time| ("*cpu", (time, time))).collect();
+    let mut codes = codes(&delete_many(engine, &deletions));
+    codes.dedup();
+    codes
+}
+
+/// Deletes a point of `cpu` while there is no room for that, and returns how many seconds the answer says to wait.
+fn refused_for(engine: &Engine, time: i64) -> u64 {
+    let error = delete(engine, "*cpu", (time, time)).unwrap_err();
+    assert_eq!(error.code(), "DELETION_LIMIT");
+    let text = error.to_string();
+    let (_, seconds) = text.split_once("try again in about ").unwrap();
+    seconds.strip_suffix(" s").unwrap().parse().unwrap()
+}
+
+#[test]
+fn deletions_get_room_at_once_while_writes_go_on() {
+    let directory = tempdir().unwrap();
+    let (started, has_started) = mpsc::channel();
+    let (resume, is_resumed) = mpsc::channel::<()>();
+    let is_resumed = Mutex::new(is_resumed);
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&is_armed);
+    let engine = open_that_waits(directory.path(), HOUR_LONG, move |stage| {
+        if stage == Stage::MergeWritten && armed.swap(false, Ordering::SeqCst) {
+            started.send(()).unwrap();
+            is_resumed.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    write_around(&engine, "cpu");
+    // The first look finds nothing worthwhile, and the next one is an hour away.
+    assert_eq!(delete_points(&engine, 1..2), ["OK"]);
+    let signals = &engine.shared.signals;
+    wait_until("the first look", || {
+        signals.sweeps() == 1 && signals.is_waiting()
+    });
+
+    is_armed.store(true, Ordering::SeqCst);
+    assert_eq!(delete_points(&engine, 2..501), ["OK"]);
+    has_started.recv_timeout(Duration::from_secs(120)).unwrap();
+    // The file is being written. Until that is over, others only have the other half.
+    assert_eq!(delete_points(&engine, 501..1_001), ["OK"]);
+    assert!(refused_for(&engine, 1_001) <= 120);
+    write(&engine, "mem", 0..3);
+    assert_eq!(read(&engine, "mem"), [0, 1, 2]);
+    assert_eq!(read(&engine, "cpu"), AROUND);
+    assert_eq!(signals.sweeps(), 2);
+
+    resume.send(()).unwrap();
+    wait_until("room", || delete_points(&engine, 1_001..1_002) == ["OK"]);
+    // The other half needs no request of its own.
+    wait_until("the others", || engine.status().waiting_deletions <= 1);
+    assert_eq!(read(&engine, "cpu"), AROUND);
+}
+
+/// The list also gets shorter while files are still being written. A crash at any step of that loses no deletion.
+#[test]
+fn room_is_made_before_all_files_are_written() {
+    const NAMES: [&str; 2] = ["cpu", "mem"];
+    let directory = tempdir().unwrap();
+    let images = Arc::new(Mutex::new(Vec::new()));
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let engine = {
+        let (images, armed) = (Arc::clone(&images), Arc::clone(&is_armed));
+        let path = directory.path().to_owned();
+        open_that_waits(directory.path(), HOUR_LONG, move |stage| {
+            // The rest is before the deletions are in effect, or a copy of what was there before.
+            if armed.load(Ordering::SeqCst)
+                && !matches!(
+                    stage,
+                    Stage::Append | Stage::SpaceNeeded | Stage::MergeChosen
+                )
+            {
+                let image = copy_at_one_moment(&path);
+                images.lock().unwrap().push((stage, image));
+            }
+            Ok(())
+        })
+    };
+    for name in NAMES {
+        write(&engine, name, [AROUND[0], 1, 2, AROUND[1]]);
+    }
+    wait_until("the segments", || {
+        engine.disk_segment_count() == 2 && engine.status().sealed_segments == 0
+    });
+    // Those that find points come before the images.
+    let first = [("*cpu", (1, 2)), ("*mem", (1, 2))];
+    assert_eq!(codes(&delete_many(&engine, &first)), ["OK"; 2]);
+    let signals = &engine.shared.signals;
+    wait_until("the first look", || {
+        signals.sweeps() == 1 && signals.is_waiting()
+    });
+    is_armed.store(true, Ordering::SeqCst);
+    let others: Vec<_> = (3..252)
+        .flat_map(|time| ["*cpu", "*mem"].map(|target| (target, (time, time))))
+        .collect();
+    assert!(delete_many(&engine, &others).iter().all(Result::is_ok));
+    wait_until_erased(&engine);
+    drop(engine);
+
+    let images = std::mem::take(&mut *images.lock().unwrap());
+    let stages: Vec<_> = images.iter().map(|(stage, _)| *stage).collect();
+    // All 13 of them: storing the group, and writing each of the two segments again with a shorter list after it. The
+    // log can be synchronized at any time, so that only counts as one more image.
+    let of_segment = [
+        Stage::Merging,
+        Stage::MergeWritten,
+        Stage::MergePublished,
+        Stage::MergeCommitted,
+        Stage::MergedFilesRemoved,
+        Stage::DeletionsRetired,
+    ];
+    let expected = [&[Stage::DeletionStored][..], &of_segment, &of_segment].concat();
+    assert_eq!(expected.len(), 13);
+    let steps = stages.iter().filter(|stage| **stage != Stage::LogSync);
+    assert!(steps.eq(&expected), "{stages:?}");
+    for (stage, image) in images {
+        let setup = setup();
+        let engine = setup.open(image.path());
+        for name in NAMES {
+            assert_eq!(read(&engine, name), AROUND, "{stage:?}");
+        }
+        setup.clock.advance(DUE_AFTER_MS);
+        wait_until_erased(&engine);
+        for name in NAMES {
+            assert_eq!(read(&engine, name), AROUND, "{stage:?}");
+        }
+    }
+}
+
+/// Otherwise a client that goes on deleting would keep the disk busy.
+#[test]
+fn a_look_that_makes_no_room_is_not_repeated_at_once() {
+    let directory = tempdir().unwrap();
+    let engine = open_that_waits(directory.path(), HOUR_LONG, |_| Ok(()));
+    write_around(&engine, "cpu");
+    let path = engine.shared.read_memory().disk()[0].path().to_owned();
+    damage_block(&path, 0);
+
+    let signals = &engine.shared.signals;
+    let looks = |count| signals.sweeps() == count && signals.is_waiting();
+    assert_eq!(delete_points(&engine, 1..501), ["OK"]);
+    wait_until("the only look", || looks(1));
+    for start in (501..1_001).step_by(100) {
+        assert_eq!(delete_points(&engine, start..start + 100), ["OK"]);
+    }
+    for _ in 0..10 {
+        // The next look is an hour away, but a client is never told to wait that long.
+        assert_eq!(refused_for(&engine, 1_001), 5 * 60);
+    }
+    wait_until("the background thread", || signals.is_waiting());
+    assert_eq!(signals.sweeps(), 1);
+    assert_eq!(engine.status().waiting_deletions, 1_000);
+}
+
+/// A refused client is told when the next look comes, also while a merge goes on after one that made no room.
+#[test]
+fn a_refused_deletion_is_told_when_the_next_look_comes() {
+    const PERIOD: Duration = Duration::from_secs(6);
+    let directory = tempdir().unwrap();
+    let (started, has_started) = mpsc::channel();
+    let (resume, is_resumed) = mpsc::channel::<()>();
+    let is_resumed = Mutex::new(is_resumed);
+    let is_armed = Arc::new(AtomicBool::new(false));
+    let armed = Arc::clone(&is_armed);
+    let engine = open_that_waits(directory.path(), PERIOD, move |stage| {
+        if stage == Stage::MergeWritten && armed.swap(false, Ordering::SeqCst) {
+            started.send(()).unwrap();
+            is_resumed.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    write_around(&engine, "cpu");
+    let path = engine.shared.read_memory().disk()[0].path().to_owned();
+    damage_block(&path, 0);
+    // The third segment starts a merge, which finds the damage. The other two are too few for one.
+    write(&engine, "mem", 0..4);
+    write(&engine, "mem", 4..8);
+    let signals = &engine.shared.signals;
+    wait_until("the damage", || {
+        engine.status().merge_failure.is_some() && signals.is_waiting()
+    });
+    // These get a segment of their own from the deletions, so there is a merge after the look.
+    write(&engine, "mem", 8..11);
+    is_armed.store(true, Ordering::SeqCst);
+    let begun = Instant::now();
+    assert_eq!(delete_points(&engine, 1..1_001), ["OK"]);
+    has_started.recv_timeout(Duration::from_secs(120)).unwrap();
+    assert_eq!(signals.sweeps(), 1);
+
+    let asked = Instant::now();
+    let seconds = refused_for(&engine, 1_001);
+    let told = Duration::from_secs(seconds);
+    // The answer counts whole seconds, and includes how long the last look took.
+    let since_begun = asked.duration_since(begun);
+    assert!(told + since_begun >= PERIOD, "{told:?}, {since_begun:?}");
+    resume.send(()).unwrap();
+    wait_until("the next look", || signals.sweeps() == 2);
+    let waited = asked.elapsed();
+    let slack = since_begun + Duration::from_secs(1);
+    assert!(waited + slack >= told, "{waited:?}, {told:?}");
+    assert!(
+        waited <= told + Duration::from_secs(5),
+        "{waited:?}, {told:?}"
+    );
 }
 
 /// A log that is larger than the limit for memory is split when it is replayed. Its first part is written at once,
@@ -1513,7 +1832,7 @@ fn deletions_are_refused_while_too_many_segments_wait() {
         match delete(&engine, "cpu", (time, time)) {
             Ok(()) => accepted += 1,
             Err(error) => {
-                assert_eq!(error.code(), "DELETION_LIMIT");
+                assert_eq!(error.code(), "CHECKPOINT_FAILED");
                 break;
             }
         }
@@ -1633,6 +1952,238 @@ fn deletions_in_a_row_share_a_log() {
     assert_eq!((number(), read(&engine, "cpu")), (2, vec![1]));
 }
 
+#[test]
+fn deletions_that_come_together_are_stored_once() {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let engine = {
+        let stages = Arc::clone(&stages);
+        setup.open_with(directory.path(), move |stage| {
+            stages.lock().unwrap().push(stage);
+            Ok(())
+        })
+    };
+    for series in ["cpu", r#"cpu{host="a"}"#, "mem", "disk"] {
+        write(&engine, series, 0..10);
+    }
+    // The active log has a write, so a deletion has to start another one.
+    write(&engine, "other", [0]);
+    stages.lock().unwrap().clear();
+    assert!(delete_many(&engine, &[]).is_empty());
+    let deletions = [
+        ("cpu", (3, 4)),
+        (r#"*cpu{host=~"a|b"}"#, (0, 7)),
+        ("mem", ALL),
+        // The same again, one that includes an earlier one, and one of nothing.
+        ("cpu", (3, 4)),
+        ("cpu", (2, 5)),
+        ("unknown", ALL),
+    ];
+    assert_eq!(codes(&delete_many(&engine, &deletions)), ["OK"; 6]);
+    let count = |stage| {
+        let stages = stages.lock().unwrap();
+        stages.iter().filter(|&&other| other == stage).count()
+    };
+    assert_eq!(count(Stage::DeletionStored), 1);
+    assert_eq!(count(Stage::LogCreated), 1);
+    assert_eq!(engine.metrics().deletions.get(), 6);
+    let check = |engine: &Engine| {
+        assert_eq!(read(engine, "cpu"), [0, 1, 6, 7, 8, 9]);
+        assert_eq!(read(engine, r#"cpu{host="a"}"#), [8, 9]);
+        assert!(read(engine, "mem").is_empty());
+        assert_eq!(read(engine, "disk").len(), 10);
+    };
+    check(&engine);
+    // What is written afterwards is newer than all of them.
+    write(&engine, "mem", 0..2);
+    drop(engine);
+    let engine = setup.open(directory.path());
+    assert_eq!(read(&engine, "mem"), [0, 1]);
+    delete(&engine, "mem", ALL).unwrap();
+    check(&engine);
+    setup.clock.advance(DUE_AFTER_MS);
+    wait_until_erased(&engine);
+    check(&engine);
+}
+
+#[test]
+fn a_deletion_that_is_refused_does_not_affect_those_with_it() {
+    let directory = tempdir().unwrap();
+    let engine = setup().open(directory.path());
+    write(&engine, "cpu", 0..4);
+    write(&engine, "mem", 0..4);
+    // The active log has a write, so a deletion has to start another one.
+    write(&engine, "disk", [0]);
+    let number = || engine.shared.lock_log().number;
+    let before = number();
+    // Without a valid one, nothing is stored and no log starts.
+    let invalid = [("cpu", (2, 1)), (r#"*cpu{a=~"("}"#, ALL)];
+    let refused = codes(&delete_many(&engine, &invalid));
+    assert_eq!(refused, ["INVALID_RANGE", "INVALID_REGEX"]);
+    assert_eq!(number(), before);
+    assert!(!directory.path().join("DELETIONS").exists());
+
+    let deletions = [
+        ("cpu", (0, 0)),
+        ("cpu", (2, 1)),
+        ("mem", (1, 1)),
+        (r#"*cpu{a=~"("}"#, ALL),
+        ("cpu", (3, 3)),
+    ];
+    let results = codes(&delete_many(&engine, &deletions));
+    assert_eq!(
+        results,
+        ["OK", "INVALID_RANGE", "OK", "INVALID_REGEX", "OK"]
+    );
+    assert_eq!(read(&engine, "cpu"), [1, 2]);
+    assert_eq!(read(&engine, "mem"), [0, 2, 3]);
+    assert_eq!(engine.metrics().deletions.get(), 3);
+    assert_eq!(number(), before + 1);
+
+    // Those before one in the same group count towards the limits, and one that replaces another doesn't.
+    let names: Vec<_> = (0..=MAX_PATTERNS)
+        .map(|index| format!(r#"*m{index}{{a=~"b"}}"#))
+        .collect();
+    let mut many: Vec<_> = names.iter().map(|name| (name.as_str(), (0, 0))).collect();
+    many.push((&names[0], (0, 1)));
+    many.push(("mem", (0, 0)));
+    let results = codes(&delete_many(&engine, &many));
+    let mut expected = vec!["OK"; many.len()];
+    expected[MAX_PATTERNS] = "DELETION_LIMIT";
+    assert_eq!(results, expected);
+    assert_eq!(read(&engine, "mem"), [2, 3]);
+}
+
+/// Copies the database at every step of deletions that are carried out together. A start finds all of them or none.
+#[test]
+fn a_crash_at_any_step_keeps_all_deletions_of_a_group_or_none() {
+    crash_with_a_group(true);
+}
+
+/// The first deletions of a database also store that it has some.
+#[test]
+fn a_crash_at_any_step_keeps_all_of_the_first_deletions_or_none() {
+    crash_with_a_group(false);
+}
+
+fn crash_with_a_group(has_deletions: bool) {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let images = Arc::new(Mutex::new(Vec::new()));
+    let engine = {
+        let (images, path) = (Arc::clone(&images), directory.path().to_owned());
+        setup.open_with(directory.path(), move |stage| {
+            images
+                .lock()
+                .unwrap()
+                .push((stage, copy_at_one_moment(&path)));
+            Ok(())
+        })
+    };
+    if has_deletions {
+        delete(&engine, "unused", ALL).unwrap();
+    }
+    // One by one, so that some are in a segment, and the last are only in memory and in the log.
+    for name in NAMES {
+        for time in 0..6 {
+            write_value(&engine, name, time, 1.0);
+        }
+    }
+    let_it_finish(&engine);
+    let before = state(&engine);
+    images.lock().unwrap().clear();
+    let deletions = [("cpu", (1, 2)), ("*cpu", (4, 4)), ("mem", (0, 3))];
+    assert_eq!(codes(&delete_many(&engine, &deletions)), ["OK"; 3]);
+    let after = state(&engine);
+    assert_eq!(after.iter().map(Vec::len).collect::<Vec<_>>(), [3, 5, 2]);
+    let_it_finish(&engine);
+    drop(engine);
+    // So that the points are removed from the files soon after each start.
+    setup.clock.advance(DUE_AFTER_MS);
+
+    let images = std::mem::take(&mut *images.lock().unwrap());
+    let stages: HashSet<_> = images.iter().map(|(stage, _)| *stage).collect();
+    assert!(stages.contains(&Stage::LogCreated) && stages.contains(&Stage::DeletionStored));
+    assert_eq!(stages.contains(&Stage::DeletionsRequired), !has_deletions);
+    let (mut is_stored, mut kinds) = (false, HashSet::new());
+    for (stage, directory) in images {
+        is_stored |= stage == Stage::DeletionStored;
+        // The background thread can take a step at the same time, right after the deletions were stored.
+        let is_certain = matches!(
+            stage,
+            Stage::LogCreated | Stage::DeletionsRequired | Stage::DeletionStored
+        );
+        let visible = match (is_stored, is_certain) {
+            (true, _) => vec![after.clone()],
+            (false, true) => vec![before.clone()],
+            (false, false) => vec![before.clone(), after.clone()],
+        };
+        // Steps after the deletions repeat, and a start finds the same after each of a kind.
+        if !keeps(&mut kinds, (stage, is_stored)) {
+            continue;
+        }
+        let image = Image {
+            context: format!("{stage:?} with deletions before: {has_deletions}"),
+            directory,
+            visible,
+        };
+        recover(&setup, &image);
+    }
+}
+
+#[test]
+fn deletions_that_fail_together_change_nothing() {
+    for failing in [
+        Stage::LogCreated,
+        Stage::DeletionsRequired,
+        Stage::DeletionStored,
+    ] {
+        let directory = tempdir().unwrap();
+        let setup = setup();
+        let is_armed = Arc::new(AtomicBool::new(false));
+        let armed = Arc::clone(&is_armed);
+        let engine = setup.open_with(directory.path(), move |stage| {
+            if stage == failing && armed.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("planned"));
+            }
+            Ok(())
+        });
+        write(&engine, "cpu", 0..4);
+        write(&engine, "mem", 0..4);
+        write(&engine, "cpu", 4..6);
+        is_armed.store(true, Ordering::SeqCst);
+        let deletions = [("cpu", (0, 1)), ("mem", (2, 1)), ("mem", (0, 1))];
+        let results = delete_many(&engine, &deletions);
+        // The one that was refused anyway says so.
+        assert_eq!(
+            codes(&results),
+            ["IO", "INVALID_RANGE", "IO"],
+            "{failing:?}"
+        );
+        for index in [0, 2] {
+            let message = results[index].as_ref().unwrap_err().to_string();
+            assert!(message.contains("planned"), "{message}");
+        }
+        let check = |engine: &Engine| {
+            assert_eq!(read(engine, "cpu").len(), 6, "{failing:?}");
+            assert_eq!(read(engine, "mem").len(), 4, "{failing:?}");
+        };
+        check(&engine);
+        assert_eq!(engine.metrics().deletions.get(), 0);
+        // As after a crash.
+        let copy = copy_at_one_moment(directory.path());
+        check(&setup.open(copy.path()));
+
+        let results = codes(&delete_many(&engine, &deletions));
+        assert_eq!(results, ["OK", "INVALID_RANGE", "OK"], "{failing:?}");
+        drop(engine);
+        let engine = setup.open(directory.path());
+        assert_eq!(read(&engine, "cpu"), [2, 3, 4, 5]);
+        assert_eq!(read(&engine, "mem"), [2, 3]);
+    }
+}
+
 /// Both remove points, in the same step or one after the other.
 #[test]
 fn deleting_works_together_with_expiry() {
@@ -1718,7 +2269,7 @@ fn closing_does_not_wait_for_deletions() {
 #[derive(Clone, Debug)]
 enum Step {
     Write(Vec<(usize, i64)>),
-    Delete(&'static str, i64, i64),
+    Delete(Vec<(&'static str, i64, i64)>),
     Advance(i64),
     Restart,
     Crash,
@@ -1734,12 +2285,20 @@ const TARGETS: [&str; 7] = [
     "*cpu{!host}",
 ];
 
+/// A target, and how many hours ago the range to delete ends and starts.
+fn deletion_step() -> impl Strategy<Value = (&'static str, i64, i64)> {
+    let length = prop_oneof![Just(0), 0_i64..60];
+    (select(TARGETS.to_vec()), -20_i64..40, length)
+        .prop_map(|(target, start, length)| (target, start, start + length))
+}
+
 fn step() -> impl Strategy<Value = Step> {
     let point = (0..NAMES.len(), 0_i64..40);
     prop_oneof![
         8 => prop::collection::vec(point, 1..8).prop_map(Step::Write),
-        6 => (select(TARGETS.to_vec()), -20_i64..40, prop_oneof![Just(0), 0_i64..60])
-            .prop_map(|(target, start, length)| Step::Delete(target, start, start + length)),
+        // Mostly one, and sometimes several together.
+        4 => deletion_step().prop_map(|deletion| Step::Delete(vec![deletion])),
+        2 => prop::collection::vec(deletion_step(), 2..5).prop_map(Step::Delete),
         2 => (1_i64..30).prop_map(Step::Advance),
         1 => Just(Step::Restart),
         1 => Just(Step::Crash),
@@ -1793,35 +2352,50 @@ proptest! {
                     }
                     engine.write_batch(records).unwrap();
                 }
-                Step::Delete(text, start, end) => {
+                Step::Delete(deletions) => {
                     let now = setup.clock.now().wall;
-                    let range = (now - end * HOUR, now - start * HOUR);
-                    // Nothing changes until it succeeds, and it can be repeated. It is refused while many
+                    let deletions = deletions.into_iter();
+                    let mut left: Vec<_> = deletions
+                        .map(|(text, start, end)| (text, (now - end * HOUR, now - start * HOUR)))
+                        .collect();
+                    // Nothing changes until one succeeds, and it can be repeated. It is refused while many
                     // segments wait for the disk, which can take long if that fails again and again.
                     let mut attempts = 0;
-                    let is_deleted = loop {
-                        let Err(error) = delete(&engine, text, range) else { break true };
+                    while !left.is_empty() {
+                        let results = match left[..] {
+                            [(text, range)] => vec![delete(&engine, text, range)],
+                            _ => delete_many(&engine, &left),
+                        };
                         attempts += 1;
-                        match error.code() {
-                            "DELETION_LIMIT" if attempts >= 20 => break false,
-                            "IO" | "DELETION_LIMIT" => prop_assert!(attempts < 1000),
-                            _ => prop_assert!(false, "{}", error),
+                        let mut is_refused = false;
+                        for (index, result) in results.into_iter().enumerate().rev() {
+                            let Err(error) = result else {
+                                let (text, range) = left.remove(index);
+                                let target = target(text);
+                                model.retain(|&(series, timestamp), value| {
+                                    let is_deleted = target.includes(&key(NAMES[series]))
+                                        && (range.0..=range.1).contains(&timestamp);
+                                    if is_deleted {
+                                        deleted.insert(value.to_bits());
+                                    }
+                                    !is_deleted
+                                });
+                                continue;
+                            };
+                            match error.code() {
+                                "CHECKPOINT_FAILED" if attempts >= 20 => is_refused = true,
+                                "IO" | "CHECKPOINT_FAILED" => prop_assert!(attempts < 1000),
+                                _ => prop_assert!(false, "{}", error),
+                            }
                         }
-                        thread::sleep(Duration::from_millis(1));
-                    };
-                    if !is_deleted {
                         check(&engine, &model, floor)?;
-                        continue;
-                    }
-                    let target = target(text);
-                    model.retain(|&(series, timestamp), value| {
-                        let is_deleted = target.includes(&key(NAMES[series]))
-                            && (range.0..=range.1).contains(&timestamp);
-                        if is_deleted {
-                            deleted.insert(value.to_bits());
+                        if is_refused {
+                            break;
                         }
-                        !is_deleted
-                    });
+                        if !left.is_empty() {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
                 }
                 Step::Advance(hours) => setup.clock.advance(hours * HOUR),
                 Step::Restart => {

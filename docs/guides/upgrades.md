@@ -247,6 +247,13 @@ it gets a new copy of the primary's data by itself.
 Stop the server, install the version that you had before, and start it. Nothing is lost, as long as you go back by one
 version. Nothing needs the backup then, but keep it anyway.
 
+### After a crash: start the new version once more
+
+This is about servers with replicas. If the server crashed or lost power, start the new version again and stop it
+properly before you go back. A crash can interrupt several deletions that were being carried out together. The new
+version finishes all of them at its next start, but one that carried out each deletion by itself finishes only the last.
+The others would be missing on this server, although its replicas can have carried them out.
+
 ## Bring all files to the newest format (optional)
 
 Nobody has to do this. Starting a new version is the upgrade, and files get the new format by themselves as Nova writes

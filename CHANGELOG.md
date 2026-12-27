@@ -15,6 +15,13 @@ Nova has not had a release yet.
   damaged or of another history, and names the last moment that it can reach. It says between which marks it stopped,
   and the place in front of the last mark before the moment, which has nothing from after it. The restored database
   begins a history of its own. [Restoring to a chosen moment](docs/OPERATIONS.md#restoring-to-a-chosen-moment)
+- **A replica keeps the points that a copy from its primary lacks.** Before a copy that it needs goes in place, the
+  replica writes its points in the series and times that the copy's notes say the primary can't read to
+  `replaced/copy-<time>.changes`.
+  `REPLICA` and `/status` name the file as `copy_lacked`, and `nova-server changes` prints it.
+- **A replica that its primary refuses with `DIVERGED` goes on by itself.** It writes the changes that only it has to a
+  file in `replaced/`, gets a new copy, and follows again, at most once a day. `REPLICA` and `/status` name the file,
+  and `nova-server changes` prints it. A replica of another database stays refused, with its data untouched.
 - **`/metrics` and `/status` show when limits hold clients up.** `nova_max_connections` and `nova_max_waiting_bytes`
   stand next to `nova_connections` and the new `nova_waiting_bytes`. Counters tell how often a connection was refused or
   closed to make room for another, and how often an answer found no room or was given up, for all clients and for
@@ -23,8 +30,13 @@ Nova has not had a release yet.
 - **Requests that have only partly arrived share a limit for their memory**, a forty-eighth of the memory and at most
   42 MiB. Beyond it, connections with a request of more than 8 KiB wait for their turn, and `nova_request_buffer_bytes`
   shows how much is in use.
-- **Two deletions run at once, and two changes of rules for retention and rollups.** Others wait for their turn, so many
-  of them no longer hold up queries, and deletions that wait for the disk don't hold up a shorter retention.
+- **Deletions that wait are carried out together, and two changes of rules for retention and rollups run at once.**
+  Others wait for their turn, so many of them no longer hold up queries, and deletions that wait for the disk don't hold
+  up a shorter retention.
+- **Deletions get room as soon as half of any limit on them is reached.** Until now, only the number of all deletions
+  counted, so those with `MATCHING` or regular expressions could reach their lower limits and be refused for up to a
+  day. A refused deletion is told after about how many seconds to try again. If it is refused because points can't be
+  moved to disk, the code is now `CHECKPOINT_FAILED` instead of `DELETION_LIMIT`.
 - **Metrics show the limits next to what they limit**, as they are now: how many queries may run and what each may use,
   which are less while memory is short, how much of the log is kept for replicas, also if Nova chose it, how many series
   there may be, and how far behind a synchronization, a replica, and one that takes over may be. The alert for a replica
@@ -137,7 +149,8 @@ Nova has not had a release yet.
 - **A segment whose start or index is damaged can still be read.** Each segment has a copy of its index in a small file
   next to it, which Nova uses if the one in the segment is damaged or the file was cut short. Only blocks that are
   damaged themselves are lost then. Segments of earlier versions get their copy in the background. `nova-server repair`
-  says when a segment's copy was read, and `--apply` writes the segment again with an intact index.
+  says when a segment's copy was read, and `--apply` writes the segment again with an intact index. After each start,
+  Nova looks in the background whether each copy is still right, and writes a damaged one again from its segment.
 - **PromQL says where the values of a rollup are.** A query with the name of a rollup, such as `cpu:1m`, finds nothing,
   because only `QUERY` reads rollups so. The answer now has a warning with the names that exist, such as `cpu:1m:max`.
 - **The server starts even if a segment is missing or can't be read.** Reads that may need its points go on without
@@ -487,6 +500,31 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
+  until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
+  deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies
+  keep failing, and `REPLICA`, `/status` and a metric say how many failed, why, and when it asks again. The check
+  needs room only for the copy's small files, since its segments are restored as second names of the copy's files
+  where the file system has hard links. A copy that can't be checked only because the disk is full is asked for again
+  once the disk has room for it and a check without links.
+  [How copies work](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
+- **Lengths and counts in files are checked before memory is taken for them.** A file is read whole only once it is
+  known to be a regular file of a length that it can have, and a number that Nova never writes makes a file count as
+  damaged, or as one that isn't Nova's, which is left alone. Temporary files take the place of whatever has their name,
+  and the time to look through a damaged file grows with its length. A file named like a segment far above the others
+  can no longer use up the numbers of new segments, and a new segment never takes the name of a file that is there. A
+  backup is read only from regular files in its list, and a pipe or a device with the name of a log or a segment no
+  longer makes the start wait.
+- **A query by the name of a rollup no longer leaves out a series while the rollup stores new values.** A series that
+  had no values in the rollup yet, or whose values had all been deleted, could be missing from one answer if its points
+  came late, into a period the rollup had already stored, and the rollup took them in during the query. The same could
+  happen while the rollup calculated a period again after a deletion that cut it. The query now starts again in these
+  cases. After a few attempts it keeps the rollup from noting such values until it has found its
+  series, so a busy rollup can't keep it trying.
+- **A server no longer uses a whole core while its disk is too full for writes.** The background thread looked for old
+  copies of damaged logs that it could delete, and if there were none or deleting them failed, it looked again at once.
+  The same happened when neither merging segments nor moving points from memory to disk worked. Now it waits between
+  attempts.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
@@ -545,6 +583,9 @@ Nova has not had a release yet.
   [Alerts for a pair](docs/guides/pairs.md#on-three-machines)
 - **Only a primary shows `nova_replicas`.** A witness and a server that was replaced showed 0, which looked like a
   primary that has no copy of its writes.
+- **A new replica votes as soon as it knows the primary's history.** Its voter looked for that once a second, so a takeover
+  right after a pair was set up could take up to a second longer. It begins at once now, and counts the lease from then.
+  [Run two servers that take over from each other](docs/guides/pairs.md#when-the-primary-is-gone)
 - **A planned promotion no longer waits for the old primary's lease when its disk is slow.** While a server wrote its
   `REPLICATION` file, its voter waited for it too: it sent no rounds and read no messages, and after more than two
   seconds it took the pause for a clock that jumped and voted for nobody for a lease. The voter now reads what it needs

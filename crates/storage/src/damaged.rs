@@ -51,25 +51,24 @@ pub fn is_damage(error: &StorageError) -> bool {
 }
 
 /// Reads a whole file, and passes its bytes to `check`. If that finds damage, the file is read again after each
-/// pause, after asking the system to forget its cached pages, until `check` accepts it.
+/// pause, after asking the system to forget its cached pages, until `check` accepts it. A file that isn't regular, or
+/// is longer than `max_bytes`, is damaged and isn't read, see [`files::read_whole`].
 ///
 /// # Errors
 ///
 /// Returns the last error if every attempt found damage, and at once any error that isn't damage.
 pub fn read_again<T>(
     path: &Path,
+    max_bytes: u64,
     pauses: &[Duration],
     mut check: impl FnMut(&[u8]) -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
-    let read = |is_again: bool| -> Result<Vec<u8>, StorageError> {
-        let mut file = File::open(path).map_err(|error| StorageError::io(path, error))?;
-        if is_again {
-            forget_cache(&file, None);
-        }
-        let mut bytes = Vec::new();
-        io::Read::read_to_end(&mut file, &mut bytes)
-            .map_err(|error| StorageError::io(path, error))?;
-        Ok(bytes)
+    let read = |is_again: bool| {
+        files::read_whole_or_damaged(path, max_bytes, |file| {
+            if is_again {
+                forget_cache(file, None);
+            }
+        })
     };
     attempt(pauses, |is_again| check(&read(is_again)?))
 }
@@ -343,7 +342,7 @@ mod tests {
         fs::write(&path, b"intact").unwrap();
         // Bytes that look damaged twice, then intact.
         let attempts = Cell::new(0);
-        let found = read_again(&path, SHORT, |bytes| {
+        let found = read_again(&path, 64, SHORT, |bytes| {
             attempts.set(attempts.get() + 1);
             if attempts.get() < 3 {
                 Err(damaged())
@@ -356,7 +355,7 @@ mod tests {
 
         // Once more than there are pauses: the last error.
         attempts.set(0);
-        let found = read_again(&path, AT_START, |_| -> Result<(), _> {
+        let found = read_again(&path, 64, AT_START, |_| -> Result<(), _> {
             attempts.set(attempts.get() + 1);
             Err(damaged())
         });
@@ -365,13 +364,13 @@ mod tests {
 
         // Errors that aren't damage end it at once.
         attempts.set(0);
-        let found = read_again(&path, SHORT, |_| -> Result<(), _> {
+        let found = read_again(&path, 64, SHORT, |_| -> Result<(), _> {
             attempts.set(attempts.get() + 1);
             Err(StorageError::InvalidInput("no"))
         });
         assert!(found.is_err());
         assert_eq!(attempts.get(), 1);
-        let missing = read_again(&directory.path().join("other"), SHORT, |_| Ok(()));
+        let missing = read_again(&directory.path().join("other"), 64, SHORT, |_| Ok(()));
         assert!(matches!(missing, Err(StorageError::Io { .. })));
         assert_eq!(IN_BACKGROUND.len(), 3);
     }

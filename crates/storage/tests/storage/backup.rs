@@ -90,6 +90,10 @@ fn backup() -> (TempDir, Backup) {
     let start = layout::blocks_range(&segment).start;
     segment[start + 3] ^= 1;
     write(BackupFile::Segment(1), &segment);
+    // A backup has one copy of each small file, as the writer leaves it.
+    for name in ["RULES.2", "DELETIONS.2", "DESCRIPTIONS.2"] {
+        fs::remove_file(path.join(name)).unwrap();
+    }
     let backup = list(path, &files());
     (directory, backup)
 }
@@ -174,6 +178,44 @@ fn every_change_to_a_file_is_found() {
 
     fs::remove_file(directory.join("BACKUP")).unwrap();
     assert_eq!(check_backup(directory).unwrap_err().code(), "NO_BACKUP");
+}
+
+/// Only the files in the list are read, and only if they are regular files: a pipe or a device can make reading wait
+/// or never end. A second copy of a small file isn't in the list, but would be read with it, so it is a fault.
+#[test]
+fn a_backup_is_read_only_from_regular_files_in_its_list() {
+    let (directory, _) = backup();
+    let directory = directory.path();
+    for name in ["segments/MANIFEST.2", "RULES.2", "DELETIONS.2"] {
+        fs::write(directory.join(name), b"another copy").unwrap();
+    }
+    let names: Vec<_> = faults(directory)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["RULES.2", "DELETIONS.2", "segments/MANIFEST.2"]);
+    for name in ["segments/MANIFEST.2", "RULES.2", "DELETIONS.2"] {
+        fs::remove_file(directory.join(name)).unwrap();
+    }
+    assert!(check_backup(directory).unwrap().is_intact());
+    #[cfg(unix)]
+    for file in [BackupFile::Rules, BackupFile::Segment(3)] {
+        let path = file.path(directory);
+        let intact = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let faults = faults(directory);
+        assert!(
+            matches!(&faults[..], [(name, FaultReason::Missing)] if *name == file.to_string()),
+            "{faults:?}"
+        );
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, intact).unwrap();
+    }
 }
 
 #[test]
@@ -342,6 +384,25 @@ fn a_restore_copies_files_only_as_they_were_checked() {
     assert_eq!(copied(BackupFile::Segment(3)), None);
 }
 
+/// The copy of an index isn't in the list, so its checksums are all that protect it. One that gives its segment an
+/// impossible length makes the segment count as damaged, which a restore checks first, and takes no memory for it.
+#[test]
+fn a_copy_of_an_index_with_an_impossible_length_is_a_fault() {
+    let (directory, _) = backup();
+    let path = BackupFile::Segment(1).path(directory.path());
+    let mut segment = layout::segment(NEWEST, &sample(), &PLAIN);
+    fs::write(&path, &segment).unwrap();
+    Segment::open(&path).unwrap().write_index_copy().unwrap();
+    crate::index_copy::claim_length(&path.with_extension("index"), NEWEST, 1 << 60);
+    segment[1] ^= 1;
+    fs::write(&path, &segment).unwrap();
+    list(directory.path(), &files());
+
+    let faults = faults(directory.path());
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(faults[0].0, "segments/00000000000000000001.seg");
+}
+
 /// Only a segment is worth having with damage. A segment of another database doesn't become a part of the new one.
 #[test]
 fn a_restore_refuses_files_that_do_not_belong_in_the_new_database() {
@@ -393,6 +454,7 @@ fn large_files_are_read_to_the_end() {
     let directory = directory.path();
     let path = BackupFile::Deletions.path(directory);
     store_deletions(directory, &[deletion(&"cpu".repeat(1_000_000))]).unwrap();
+    fs::remove_file(directory.join("DELETIONS.2")).unwrap();
     let mut contents = fs::read(&path).unwrap();
     list(directory, &files());
     assert!(check_backup(directory).unwrap().is_intact());
@@ -469,6 +531,53 @@ proptest! {
         for contents in [damaged, intact[..cut.index(intact.len())].to_vec()] {
             fs::write(&path, &contents).unwrap();
             prop_assert!(Backup::load(directory.path()).is_err());
+        }
+    }
+}
+
+/// A restore that may link segments links only those that are still as the list says, once it has read them through,
+/// and copies the small files. A segment that changed since the backup was checked is refused, and nothing of it is
+/// in the new database.
+#[test]
+fn a_restore_links_only_segments_that_are_as_the_list_says() {
+    let (directory, backup) = backup();
+    let target = tempdir().unwrap();
+    let mut writer = RestoreWriter::start(directory.path(), target.path(), 0).unwrap();
+    writer.link_checked_segments();
+    let is_segment = |entry: &&BackupEntry| matches!(entry.file, BackupFile::Segment(_));
+    let segments: Vec<_> = backup.files.iter().filter(is_segment).collect();
+    let (changed, intact) = segments.split_first().unwrap();
+    let path = changed.file.path(directory.path());
+    let mut bytes = fs::read(&path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let error = writer.copy(changed).unwrap_err();
+    assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
+    assert!(!changed.file.path(target.path()).exists());
+
+    let same_file = |entry: &BackupEntry| {
+        let (from, to) = (
+            fs::metadata(entry.file.path(directory.path())).unwrap(),
+            fs::metadata(entry.file.path(target.path())).unwrap(),
+        );
+        assert_eq!(from.len(), to.len());
+        #[cfg(unix)]
+        return std::os::unix::fs::MetadataExt::ino(&from)
+            == std::os::unix::fs::MetadataExt::ino(&to);
+        #[cfg(not(unix))]
+        return true;
+    };
+    for entry in intact {
+        writer.copy(entry).unwrap();
+        assert!(same_file(entry), "{}", entry.file);
+    }
+    for entry in &backup.files {
+        if !is_segment(&entry) && entry.file != BackupFile::Manifest {
+            writer.copy(entry).unwrap();
+            if cfg!(unix) {
+                assert!(!same_file(entry), "{}", entry.file);
+            }
         }
     }
 }

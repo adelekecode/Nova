@@ -11,6 +11,7 @@ use crate::{
     gaps,
     rollups::RollupProgress,
     rules,
+    store::MAX_START_NUMBER,
 };
 
 pub const FILE_NAME: &str = "MANIFEST";
@@ -25,6 +26,8 @@ const VERSION_WITH_ROLLUPS: u32 = 3;
 pub(crate) const NEWEST_VERSION: u32 = VERSION_WITH_ROLLUPS;
 /// Most live segments, which bounds how much memory reading a manifest can use.
 const MAX_SEGMENTS: usize = 1 << 20;
+/// The highest generation that a manifest can have, as unreachable as [`MAX_START_NUMBER`].
+const MAX_GENERATION: u64 = 1 << 60;
 /// Most rollups, for the same reason.
 const MAX_ROLLUPS: usize = 1 << 12;
 /// Length of the longest manifest.
@@ -244,10 +247,17 @@ fn decode_body(mut reader: ByteReader<'_>, has_rollups: bool) -> Result<Manifest
         segments: Vec::new(),
         ..Manifest::default()
     };
+    // Each change of the manifest adds one, so it never gets anywhere near this.
+    if manifest.generation > MAX_GENERATION {
+        return Err("the generation is higher than any manifest gets");
+    }
     let mut left = if has_rollups { reader.u64()? } else { u64::MAX };
     let mut seen = HashSet::new();
     while left > 0 && !reader.is_empty() {
         let segment = reader.u64()?;
+        if segment > MAX_START_NUMBER {
+            return Err("a segment has a number that no store gives");
+        }
         if !seen.insert(segment) {
             return Err("a segment is listed twice");
         }
