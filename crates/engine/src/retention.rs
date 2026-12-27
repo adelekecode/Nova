@@ -365,7 +365,8 @@ impl Cutoffs {
     }
 
     /// Returns the first timestamp of a series to keep in a segment. That can be earlier, if a rollup needs some points
-    /// that have expired.
+    /// that have expired. It is never later, whatever the needs say: a rollup can keep points for longer, but never let
+    /// some go that haven't expired.
     pub fn of_in(&self, key: &SeriesKey, segment: &Segment) -> i64 {
         let limit = self.rules.of(key);
         let cutoff = limit.cutoff(self.now);
@@ -374,9 +375,10 @@ impl Cutoffs {
             if cutoff == i64::MIN || rollups.peek().is_none() {
                 return cutoff;
             }
-            needs.first_needed(rollups, key, segment, |complete| {
+            let needed = needs.first_needed(rollups, key, segment, |complete| {
                 limit.cutoff(self.now.min(complete))
-            })
+            });
+            needed.min(cutoff)
         })
     }
 

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 61f187626416fc773f494b51240e8658bf5366cc1017f833f6fbf8d2685b3515 # shrinks to steps = [PrimarySettles, ReplicaSettles, PrimarySettles, Send(6), Delete(1, 2384, 2909), ReplicaSettles, ReplicaStartsAgain, Delete(2, 1916, 4594), Send(3), Delete(0, 11213, 13001), Write(1, [(172, 27), (31, -39)]), Write(2, [(161, 111)]), Send(15), Write(0, [(61, 62), (103, -75), (77, 36)]), PrimarySettles, Write(2, [(111, -14)]), ReplicaStartsAgain, ReplicaStartsAgain, ReplicaSettles, ReplicaSettles, Send(28), Write(1, [(46, -20), (64, 115), (128, 63), (23, 104)]), Write(1, [(229, 40), (79, -54), (78, -8), (45, 8), (206, -26)]), ReplicaStartsAgain, Write(1, [(60, -40), (228, -128), (212, 76)]), ReplicaSettles, Write(2, [(146, 23), (69, -61), (37, -82), (147, 105), (115, -122)]), Delete(2, 9087, 10548)]

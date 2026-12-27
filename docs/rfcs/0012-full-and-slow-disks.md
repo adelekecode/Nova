@@ -97,7 +97,7 @@ The code is `DISK_FULL`: "the disk is almost full, with only N bytes left; nothi
 | Deleting segments without any points left | yes | yes | yes, from the reserve, or [file first](#without-the-reserve) |
 | Rewriting segments without expired or deleted points | if there is room | if there is room | no |
 | Merging | if there is room | no | no |
-| Starting | yes | yes | yes |
+| Starting | yes | yes | yes, but see [below](#starting-on-a-full-disk) |
 
 **Room for a merge** means that the free space minus the size of its inputs stays above the second limit. A rewrite frees
 space in the end, so it may use half of what is below that limit. Otherwise nothing that was deleted in part could make
@@ -110,6 +110,34 @@ after the other, and rewriting goes first because it leaves more space than befo
 up the half, rewriting waits until whole segments have been deleted, which needs no space.
 
 Waiting for room isn't a failure. `/status` mentions it, and Nova looks again every minute.
+
+### Starting on a full disk
+
+A start writes nothing that has to fit, with two exceptions. The first start with replication on stores the identity of
+the server and of its stream in `REPLICATION`, with `VOTES` for failover, and begins a log whose changes have positions.
+A replica that stopped while it put a copy from its primary in place finishes that at its next start, which notes the
+copy in `COPIED` and begins a new log too. A server without a stored identity must never talk to another one, and
+opening without it is more complicated than these rare cases deserve. So if one of these doesn't fit, the server first
+uses the reserve, if there is one, but only while it holds the lock of the data directory, so that a second server
+started on a directory in use by mistake never takes the space of the first. Otherwise it waits: it says once in the log
+what failed and how much space is free, and again every five minutes. It answers no clients meanwhile. `/health` stays
+healthy, since a restart wouldn't help, `/ready` answers "waiting for room on the disk", and `/status` names what
+failed. A stop ends the wait at once.
+
+A failed attempt may have read all the indexes and replayed the logs of a large database before the log with positions
+didn't fit, which can take minutes, so the next attempt doesn't simply follow a second later. The server looks at the
+free space every second, which costs nothing, and tries again as soon as more is free than when the attempt failed. So
+the start goes on within a second of room being made. If nothing was freed, it tries again after as long as the failed
+attempt took, at least a second and at most a minute, in case the free space was misread.
+
+Under systemd, the unit that Nova comes with starts it as `Type=exec`: the start counts as done as soon as the program
+runs, so `TimeoutStartSec` never ends a start that waits, however long. Redis, whose unit uses `Type=notify` and reports
+ready only after loading its data, sets `TimeoutStartSec=infinity` for the same reason.
+
+Every later start finds those files and writes nothing to them. It only synchronizes them, with their directory,
+before it uses them: a start that was killed after one of them was put in place, before its directory was synchronized,
+leaves it only in the memory of the system, and a loss of power afterwards would bring back the old one, with a term or
+a vote that the server had already acted on gone. Synchronizing needs no room.
 
 If deleting whole segments fails because the disk is full, Nova tries again after a second, and waits twice as long
 after each further failure, up to an hour. While writes are refused, it tries again every second instead: writes wait

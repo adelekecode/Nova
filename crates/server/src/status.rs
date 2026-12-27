@@ -345,6 +345,23 @@ fn check(result: Result<(), &'static str>, success: &str) -> (&'static str, &'st
     }
 }
 
+/// What [`fuzz_head`] finds in the head of a request: the method and the target, whether every `Host` is one that can't
+/// be changed, and the user and the password of the login.
+pub type FuzzedHead = (Option<(String, String)>, bool, Option<(String, String)>);
+
+/// Reads the head of a request to the address that tells how the server is, as far as that happens before the login is
+/// checked. Returns the method and the target, whether every `Host` is one that can't be changed, and the user and the
+/// password of the login, if there is one. This is only for fuzzing.
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_head(head: &[u8]) -> FuzzedHead {
+    let line =
+        parse_request_line(head).map(|(method, target)| (method.to_owned(), target.to_owned()));
+    let hosts = headers(head, "Host").all(crate::hosts::is_fixed_host);
+    let login = authorization(head).and_then(crate::basic::parse_login);
+    (line, hosts, login.map(|login| (login.user, login.password)))
+}
+
 /// Returns the method and the path without its query.
 fn parse_request_line(head: &[u8]) -> Option<(&str, &str)> {
     let line = head.split(|&byte| byte == b'\r').next()?;

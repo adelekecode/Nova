@@ -7,13 +7,18 @@ use std::{
         atomic::{AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tempfile::tempdir;
 
-use super::{Stage, tests::damage_block};
+use super::{
+    Stage,
+    tests::{damage_block, hook, limits},
+};
 use crate::{
+    Engine, EngineOptions, Hook,
     merge_policy::FAN_OUT,
     retention::tests::{
         DAY, HOUR, START, Setup, key, key_selector, let_it_run, read, wait_until, write,
@@ -150,4 +155,64 @@ fn a_note_goes_at_the_next_check_once_its_segment_is_gone() {
     assert_eq!(engine.status().gaps, 0);
     assert_eq!(read(&engine, "old"), []);
     assert_eq!(read(&engine, "new"), [START + 25 * HOUR]);
+}
+
+/// Every round of the background thread takes longer here than the pause before the next look for points to remove, so
+/// that something is due again at once after each round. A merge and a deletion still finish, since each round does
+/// all that is due, in turn.
+#[test]
+fn merges_and_deletions_finish_while_each_round_takes_longer_than_its_period() {
+    let directory = tempdir().unwrap();
+    let slow = hook(|_| {
+        if thread::current().name() == Some("nova-checkpoint") {
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    });
+    let hook = Hook {
+        removal_period: Some(Duration::ZERO),
+        ..slow
+    };
+    let options = EngineOptions {
+        limits: limits(4),
+        retention: Some("1d".parse().unwrap()),
+        ..EngineOptions::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, hook).unwrap();
+    // An hour ago, so that the points stay by the clock.
+    let first = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let first = i64::try_from(first).unwrap() - HOUR;
+    let points = i64::try_from(4 * FAN_OUT).unwrap();
+    for start in (first..first + points).step_by(4) {
+        write(&engine, "cpu", start..start + 4);
+    }
+    engine
+        .delete_series(key("cpu"), first + 5, first + 5)
+        .unwrap();
+    let expected: Vec<_> = (first..first + points)
+        .filter(|&time| time != first + 5)
+        .collect();
+    let started = Instant::now();
+    loop {
+        let status = engine.status();
+        let is_done = status.merges_waiting == 0
+            && status.sealed_segments == 0
+            && engine.shared.deletions().is_empty()
+            && engine.disk_segment_count() == 1;
+        if is_done {
+            break;
+        }
+        let signals = engine.shared.signals.describe();
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{status:?}, {signals}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(read(&engine, "cpu"), expected);
+    assert!(engine.metrics().merge_seconds.count() > 0);
+    assert!(engine.metrics().deleted_points.get() > 0);
 }

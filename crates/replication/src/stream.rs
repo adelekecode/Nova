@@ -80,6 +80,8 @@ pub enum Refusal {
     TooOld,
     /// The primary can't go on, for example because a disk failed.
     Failed,
+    /// The answer to `SUCCESSOR` of a primary that never began to hand over: it goes on accepting writes.
+    StillPrimary,
     /// A code that a newer version sent.
     Other(u8),
 }
@@ -92,6 +94,7 @@ impl Refusal {
             Self::NotPrimary => 3,
             Self::TooOld => 4,
             Self::Failed => 5,
+            Self::StillPrimary => 6,
             Self::Other(code) => code,
         }
     }
@@ -103,6 +106,7 @@ impl Refusal {
             3 => Self::NotPrimary,
             4 => Self::TooOld,
             5 => Self::Failed,
+            6 => Self::StillPrimary,
             code => Self::Other(code),
         }
     }
@@ -116,6 +120,7 @@ impl Refusal {
             Self::NotPrimary => "NOT_PRIMARY",
             Self::TooOld => "REPLICA_TOO_OLD",
             Self::Failed => "FAILED",
+            Self::StillPrimary => "STILL_PRIMARY",
             Self::Other(_) => "REFUSED",
         }
     }
@@ -126,7 +131,8 @@ impl Refusal {
 pub enum Message {
     /// 1, from the replica.
     Join(JoinRequest),
-    /// 2, from the replica: everything up to this position is on its disk.
+    /// 2, from the replica: everything up to this position is on its disk. Also the answer to `SUCCESSOR`: the server
+    /// that was the primary refuses writes now, and this is its last change.
     Confirm(Position),
     /// 3, from the replica: what it has of an interrupted copy.
     Have(Vec<CopiedFile>),
@@ -134,6 +140,13 @@ pub enum Message {
     TakeOver,
     /// 5, from the replica: it was promoted.
     Replaced(Terms),
+    /// 6, from a server that became the primary, as the first message to the primary that it followed before, which
+    /// may not know: its stream, its terms, and its name. Version 2 of the protocol.
+    Successor {
+        stream: StreamId,
+        terms: Terms,
+        name: String,
+    },
     /// 10: changes after `after` follow, in this stream.
     Continue {
         stream: StreamId,
@@ -180,6 +193,7 @@ impl Message {
             Self::Have(_) => 3,
             Self::TakeOver => 4,
             Self::Replaced(_) => 5,
+            Self::Successor { .. } => 6,
             Self::Continue { .. } => 10,
             Self::Copy { .. } => 11,
             Self::Data { .. } => 12,
@@ -242,6 +256,15 @@ pub fn encode(message: &Message, buffer: &mut Vec<u8>) {
         Message::Have(files) => add_files(&mut out, files),
         Message::TakeOver => {}
         Message::Replaced(terms) => add_terms(&mut out, terms),
+        Message::Successor {
+            stream,
+            terms,
+            name,
+        } => {
+            out.bytes16(stream.to_bytes());
+            add_terms(&mut out, terms);
+            out.text(name);
+        }
         Message::Continue {
             stream,
             terms,
@@ -390,6 +413,11 @@ fn read_message(input: &mut Reader<'_>) -> Result<Message, DecodeError> {
         3 => Message::Have(read_files(input)?),
         4 => Message::TakeOver,
         5 => Message::Replaced(read_terms(input)?),
+        6 => Message::Successor {
+            stream: input.stream()?,
+            terms: read_terms(input)?,
+            name: input.text()?.to_owned(),
+        },
         10 => Message::Continue {
             stream: input.stream()?,
             terms: read_terms(input)?,

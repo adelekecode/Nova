@@ -23,6 +23,7 @@ mod refused;
 mod rejoin;
 mod replica;
 mod report;
+mod successor;
 #[cfg(test)]
 mod tests;
 
@@ -34,7 +35,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -57,24 +58,27 @@ pub use failover::{
 pub use primary::serve_replica;
 pub use promote::{ReplicaCommand, parse_replica};
 pub use replica::follow;
-pub use report::{Report, measure, redis_info, redis_role};
+pub use report::{Report, measure, redis_info, redis_role, two_primaries_text};
+pub use successor::announce;
 
 /// The lowest and the highest version of the protocol that this server speaks. The two sides send messages in the
 /// highest version that both speak.
+/// Version 2 adds `SUCCESSOR`, with which a new primary tells the old one.
 const LOWEST_VERSION: u32 = 1;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// A primary sends to at most this many replicas at once.
 const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
 const DEFAULT_LOG_BYTES: u64 = 4 << 30;
 /// The newest kind of record in a log that this version can store. 2 has batches with long names and labels
 /// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)), and 3 the command for a rollup from one series
-/// into another, as `TS.CREATERULE` makes it ([RFC 0019](../../../../docs/rfcs/0019-rollups.md)). A primary refuses a
-/// replica that knows fewer, since it may send such records at any time: replicas are upgraded first, then the primary.
+/// into another, as `TS.CREATERULE` makes it ([RFC 0019](../../../../docs/rfcs/0019-rollups.md)), and 4 the record of a
+/// finished round of a rollup. A primary refuses a replica that knows fewer, since it may send such records at any time:
+/// replicas are upgraded first, then the primary.
 /// Any change to what the log holds that an older server can't read raises it: a new kind of record, a new format of
 /// one, and also a new kind of command in a record of commands, or a new version of their format. The engine's test
 /// `every_kind_of_command_is_known_to_replication` fails when a kind of command is added.
-const NEWEST_RECORD: u8 = 3;
+const NEWEST_RECORD: u8 = 4;
 /// A connection ends if the primary sends nothing for this long.
 const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 /// A connection ends if a replica confirms nothing for this long.
@@ -108,6 +112,9 @@ pub struct ReplicationSettings {
     pub primary_tls_ca: Option<PathBuf>,
     pub primary_allow_unencrypted: bool,
     pub failover: FailoverSettings,
+    /// How much room the disk keeps free, the same as for the database: a copy is checked with it before it is put in
+    /// place.
+    pub disk: nova_engine::DiskLimits,
 }
 
 /// What [`prepare`] found before the engine opens.
@@ -246,9 +253,15 @@ pub fn prepare(
     }
     // Also true if an earlier start ended before the first log with positions, as its files are there.
     let had_data = state.role == Role::Primary && has_data(directory)?;
-    save_in(directory, &path, &state)?;
+    // As it was read, the file is only made durable, which needs no room on a full disk.
+    let stored = nova_engine::read_whole(&path, MAX_STATE_BYTES);
+    if stored.is_ok_and(|bytes| bytes == state.encode()) {
+        make_durable(&path)?;
+    } else {
+        save_in(directory, &path, &state)?;
+    }
     let installed = if state.role == Role::Replica {
-        copy::install(directory, &path, &mut state)?.is_some()
+        copy::install(directory, &path, &mut state, settings.disk)?.is_some()
     } else {
         if state.role != Role::Witness {
             nova_engine::remove_copies(directory)
@@ -476,6 +489,30 @@ fn machine_name() -> String {
         .into_owned()
 }
 
+/// Synchronizes a file that was just read, and its directory. A start that was killed after a new file took the place
+/// of the old one, and before the directory was synchronized, left the new one only in the memory of the system. Acting
+/// on it, and then losing power, would bring back the old one: a term, a role or a vote that this server had acted on
+/// would be gone. This needs no room on the disk.
+pub(super) fn make_durable(path: &Path) -> anyhow::Result<()> {
+    let synchronize = || -> io::Result<()> {
+        File::open(path)?.sync_all()?;
+        if let Some(directory) = path.parent() {
+            File::open(directory)?.sync_all()?;
+        }
+        Ok(())
+    };
+    synchronize().with_context(|| format!("failed to synchronize {}", path.display()))?;
+    #[cfg(test)]
+    MADE_DURABLE.with_borrow_mut(|made| made.push(path.to_path_buf()));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The files that [`make_durable`] synchronized on this thread.
+    pub(super) static MADE_DURABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Replaces the file, so that it is either the old one or the new one after a crash.
 fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
     let temporary = path.with_extension("new");
@@ -484,6 +521,7 @@ fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
         file.write_all(&state.encode())?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
+        nova_engine::durable::step(path);
         if let Some(directory) = path.parent() {
             File::open(directory)?.sync_all()?;
         }
@@ -670,6 +708,14 @@ impl Drop for StateGuard<'_> {
 }
 
 /// What every connection and task of replication shares.
+/// A handover that began in this process.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RunningHandover {
+    pub began: Instant,
+    /// Whether the replica that takes over is still connected. A handover that `REPLICA OF` began has none.
+    pub connected: bool,
+}
+
 pub struct Hub {
     /// The primary that the settings name. After the first start, the stored role counts.
     replica_of: Option<String>,
@@ -733,6 +779,11 @@ pub struct Hub {
     rejoin_to: watch::Sender<Option<(u64, String)>>,
     /// Why this replaced server can't follow that primary yet, and when it tries again.
     rejoin_failing: Mutex<Option<rejoin::Failing>>,
+    /// The handover that runs in this process, if one does. A server that started as handing over has none: what it
+    /// waits for is in its state.
+    handover: Mutex<Option<RunningHandover>>,
+    /// What `SUCCESSOR` brought in this process, as caller and as the one called.
+    successor: SuccessorNotes,
     /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part, 6 before it
     /// begins.
     #[cfg(test)]
@@ -850,6 +901,8 @@ impl Hub {
             copy_mark: Mutex::default(),
             rejoin_to: watch::Sender::new(None),
             rejoin_failing: Mutex::default(),
+            handover: Mutex::default(),
+            successor: SuccessorNotes::default(),
             #[cfg(test)]
             copy_held_at: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
@@ -1198,6 +1251,159 @@ impl Hub {
         self.lock_state().address.clone()
     }
 
+    /// Decides about a replica that wants to follow this server, which handed over and waits: the replica that asked to
+    /// take over ends the handover if it never took over, and anyone else is refused with what the server waits for.
+    /// Writes a file, so it runs on a thread for blocking work.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the state of replication can't be stored.
+    pub(super) fn resume_for(&self, join: &JoinRequest) -> anyhow::Result<Result<(), String>> {
+        if self.role() != Role::HandingOver {
+            return Ok(Ok(()));
+        }
+        if !self.is_taker_back(join) {
+            return Ok(Err(self.waits_for_text()));
+        }
+        self.end_handover()?;
+        info!(
+            replica = join.name,
+            "the replica that this server handed over to follows again in the same term, so it didn't take over"
+        );
+        Ok(Ok(()))
+    }
+
+    /// Returns whether a replica's `JOIN` shows that this server, which handed over to it and waits, can go on as the
+    /// primary: it is that replica, and it follows again with its last change in this server's term or an earlier one,
+    /// so it never wrote in a term of its own. A replica that took over doesn't follow this server anymore.
+    fn is_taker_back(&self, join: &JoinRequest) -> bool {
+        let state = self.lock_state();
+        let term = state.terms.last();
+        let in_term = join.last.is_some_and(|last| {
+            last.term < term.number || last.term == term.number && last.term_id == term.id
+        });
+        state.role == Role::HandingOver
+            && !self.failover_promotes()
+            && self.handover_running().is_none()
+            && join.stream == state.stream
+            && in_term
+            && state
+                .handing_over_to
+                .as_ref()
+                .is_some_and(|taker| taker.server == join.server)
+    }
+
+    /// What a server that handed over and waits answers other replicas, and why.
+    fn waits_for_text(&self) -> String {
+        let state = self.lock_state();
+        let name = state
+            .handing_over_to
+            .as_ref()
+            .map_or("a replica", |taker| taker.name.as_str());
+        format!(
+            "this server handed over to {name} and waits for it: it goes on only once that replica follows again in \
+             term {}, or a successor calls",
+            state.terms.last().number
+        )
+    }
+
+    /// Returns the primary that this one followed before it took over, while that one may not know: until it answered
+    /// `SUCCESSOR`. The voters tell it instead if they promote. Waits for the lock, so it runs on a thread for blocking
+    /// work.
+    fn predecessor(&self) -> Option<successor::Predecessor> {
+        #[cfg(test)]
+        if self.test.announce_held.load(Ordering::Relaxed) {
+            return None;
+        }
+        if self.role() != Role::Primary || self.failover_promotes() {
+            return None;
+        }
+        let state = self.lock_state();
+        (state.role == Role::Primary && !state.address.is_empty()).then(|| successor::Predecessor {
+            term: state.terms.last().number,
+            address: state.address.clone(),
+            stream: state.stream,
+            terms: state.terms.clone(),
+        })
+    }
+
+    /// Forgets the address of the old primary once it knows that this server took over in `term`. Writes a file, so it
+    /// runs on a thread for blocking work.
+    fn forget_predecessor(&self, term: u64) -> anyhow::Result<()> {
+        let mut state = self.lock_state();
+        if state.role != Role::Primary
+            || state.terms.last().number != term
+            || state.address.is_empty()
+        {
+            return Ok(());
+        }
+        let mut forgot = state.clone();
+        forgot.address.clear();
+        save(&self.path, &forgot)?;
+        *state = forgot;
+        Ok(())
+    }
+
+    /// Notes what this new primary learned of the old one that it calls, or that there is nothing to say.
+    fn note_old_primary(&self, old: Option<OldPrimary>) {
+        *self
+            .successor
+            .old_primary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = old;
+    }
+
+    /// Returns what this new primary learned of the old one, while it is the primary.
+    fn old_primary(&self) -> Option<OldPrimary> {
+        if self.role() != Role::Primary {
+            return None;
+        }
+        self.successor
+            .old_primary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the address of the old primary that still accepts writes beside this one, if it said so.
+    pub fn old_primary_writes(&self) -> Option<String> {
+        match self.old_primary()? {
+            OldPrimary::Writes(address) => Some(address),
+            OldPrimary::Unknown { .. } => None,
+        }
+    }
+
+    /// Returns the address of the old primary of which it isn't known whether it accepts writes, and why.
+    pub fn old_primary_unknown(&self) -> Option<(String, String)> {
+        match self.old_primary()? {
+            OldPrimary::Unknown { address, why } => Some((address, why)),
+            OldPrimary::Writes(_) => None,
+        }
+    }
+
+    /// Notes that a handover began in this process, or that none runs anymore.
+    fn note_handover(&self, handover: Option<RunningHandover>) {
+        *self.handover.lock().unwrap_or_else(PoisonError::into_inner) = handover;
+    }
+
+    /// Notes that the connection of the replica that takes over ended. The handover still counts as running until the
+    /// replica's time to take over is up.
+    fn note_handover_disconnected(&self) {
+        let mut handover = self.handover.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = handover.as_mut() {
+            running.connected = false;
+        }
+    }
+
+    /// Returns how long the handover that runs in this process can still take, or `None` if none runs: none began
+    /// since the start, or its replica's connection ended and its time to take over is up.
+    pub fn handover_running(&self) -> Option<Duration> {
+        let handover = self.handover.lock().unwrap_or_else(PoisonError::into_inner);
+        let running = handover.as_ref()?;
+        let left = promote::TAKE_OVER_TIME.saturating_sub(running.began.elapsed());
+        (running.connected || !left.is_zero()).then(|| left.max(Duration::from_secs(1)))
+    }
+
     /// Refuses a request that would change data, unless this server may.
     pub fn refuse_changes(&self) -> Option<Refusal> {
         if !self.read_only.load(Ordering::Relaxed) {
@@ -1248,7 +1454,12 @@ impl Hub {
             ));
         }
         let state = self.lock_state();
-        if state.role != Role::Primary {
+        // A server that handed over and waits lets replicas in, so that the one it waited for can say that it didn't
+        // take over, and a new primary that it took over. Their first message decides.
+        let waits = state.role == Role::HandingOver
+            && !self.failover_promotes()
+            && self.handover_running().is_none();
+        if state.role != Role::Primary && !waits {
             let message = if state.address.is_empty() {
                 format!("this server is {}", state.role.name())
             } else {
@@ -1311,21 +1522,25 @@ impl Hub {
         Ok(match decision {
             Decision::Continue { after, check } => {
                 // The terms agree already. The checksum is a second check, which needs the change on both sides: a
-                // replica sends 0 when its data began with a copy whose last change it doesn't know, and a primary
-                // that kept no logs for replicas doesn't have it either.
-                let checksum = match check {
-                    Some(sent) if sent != 0 => engine.change_checksum(after.get())?,
-                    _ => None,
-                };
-                match (check, checksum) {
-                    (Some(sent), Some(own)) if sent != own => {
-                        Answer::Refuse(nova_replication::Refusal::Diverged)
-                    }
-                    _ => Answer::Continue {
-                        stream,
-                        terms,
-                        after,
+                // replica sends 0 when it doesn't know its last change, and a primary doesn't have it if it couldn't be
+                // noted before its log was deleted. It goes on then, since a copy would delete changes that only the
+                // replica has, if there are any.
+                let lacks_checksum = match check {
+                    None => None,
+                    Some(0) => Some(Lacks::Replica),
+                    Some(sent) => match self.checksum_of(stream, after.get())? {
+                        None => Some(Lacks::Primary),
+                        Some(own) if own == sent => None,
+                        Some(_) => {
+                            return Ok(Answer::Refuse(nova_replication::Refusal::Diverged));
+                        }
                     },
+                };
+                Answer::Continue {
+                    stream,
+                    terms,
+                    after,
+                    lacks_checksum,
                 }
             }
             Decision::Copy => Answer::Copy,
@@ -1363,6 +1578,43 @@ impl Hub {
         NEWEST_RECORD
     }
 
+    /// Returns the checksum of the change at a position, if this server knows it: from its logs, from the note of the last
+    /// change that it deleted, or from the copy that its data began with, whose last change is in none of its logs.
+    fn checksum_of(&self, stream: StreamId, position: u64) -> anyhow::Result<Option<u32>> {
+        let copied = || {
+            let copied = self.copied.as_ref()?;
+            let fits = copied.stream == stream && copied.position.get() == position;
+            // The server that sent the copy didn't know it either.
+            (fits && copied.checksum != 0).then_some(copied.checksum)
+        };
+        Ok(self.engine.change_checksum(position)?.or_else(copied))
+    }
+
+    /// Says that a replica goes on although one side doesn't know the checksum of its last change. Once for each time that
+    /// it joins.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests read what it said")
+    )]
+    fn note_uncompared(&self, replica: &str, position: Position, lacks_checksum: &str) {
+        warn!(
+            replica,
+            %position,
+            lacks_checksum,
+            "a replica goes on after its last change. Its position and term fit. Its contents weren't compared, since the \
+             checksum of that change isn't known on both sides anymore, as after an upgrade. Nothing is known to be \
+             wrong, and nothing has to be done. If you want to be sure, stop the replica, move its data directory \
+             aside and keep it, and start the replica with an empty one: it gets a new copy then. The old directory \
+             has every point that the replica had, in case the primary lacks some"
+        );
+        #[cfg(test)]
+        self.test
+            .uncompared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((position.get(), lacks_checksum.to_owned()));
+    }
+
     /// Returns what a replica sends when it joins. Reads its logs.
     fn join_request(&self) -> anyhow::Result<JoinRequest> {
         let (server, stream, terms) = {
@@ -1374,19 +1626,10 @@ impl Hub {
                 let checksum = if position == 0 {
                     0
                 } else {
-                    // The last change of a copy is in no log of this replica, and logs can be deleted. Without the
-                    // change it sends 0, and the primary compares only the terms. It still says where it is: without
-                    // that, the primary would take it for an empty replica, and send a copy in place of changes
-                    // that only this server has.
-                    self.engine
-                        .change_checksum(position)?
-                        .or_else(|| {
-                            self.copied
-                                .as_ref()
-                                .filter(|copied| copied.position.get() == position)
-                                .map(|copied| copied.checksum)
-                        })
-                        .unwrap_or(0)
+                    // If the checksum of its last change isn't known, it sends 0, and the primary compares only the
+                    // terms. It still says where it is: without that, the primary would take it for an empty replica,
+                    // and send a copy in place of changes that only this server has.
+                    self.checksum_of(stream, position)?.unwrap_or(0)
                 };
                 let position = Position::new(position);
                 let term = terms.term_of(position);
@@ -1461,15 +1704,42 @@ impl Hub {
     }
 }
 
+/// What `SUCCESSOR` brought in this process.
+#[derive(Default)]
+struct SuccessorNotes {
+    /// What this new primary learned of the old one that it calls.
+    old_primary: Mutex<Option<OldPrimary>>,
+    /// Whether this primary refused a `SUCCESSOR` already, which it logs once.
+    refused: AtomicBool,
+}
+
+/// What a new primary learned of the old one that it calls with `SUCCESSOR`, which matters to a person.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OldPrimary {
+    /// It answered that it accepts writes, since it never began to hand over.
+    Writes(String),
+    /// Nobody could ask it, or it is an older build that can't be told: whether it accepts writes isn't known.
+    Unknown { address: String, why: String },
+}
+
 /// What a primary answers a replica that joined.
 enum Answer {
     Continue {
         stream: StreamId,
         terms: Terms,
         after: Position,
+        /// Who doesn't know the checksum of the replica's last change, if it couldn't be compared.
+        lacks_checksum: Option<Lacks>,
     },
     Copy,
     Refuse(nova_replication::Refusal),
+}
+
+/// The server that doesn't know the checksum of a change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lacks {
+    Primary,
+    Replica,
 }
 
 /// Removes a replica from the list once its connection ends.
@@ -1533,6 +1803,21 @@ pub(super) struct TestHooks {
     pub steps: Mutex<Vec<(std::time::Instant, String)>>,
     /// For how many milliseconds the primary holds the state while it notes that it hands over, as a slow disk would.
     pub save_delay_ms: AtomicU64,
+    /// Where a primary's handover ends, as if the server crashed there: 1 before the role is stored, 2 after it, 3 once
+    /// the last position was sent, 4 once the replica said that it took over, before this server stores it, and 5 at the
+    /// next beat to a replica, whatever the connection does then.
+    pub handover_crashes_at: AtomicU8,
+    /// Whether tests keep a new primary from telling the old one that it took over.
+    pub announce_held: AtomicBool,
+    /// For how many milliseconds a replica that takes over holds the state before it stores its new term, as a slow
+    /// disk would.
+    pub promotion_save_delay_ms: AtomicU64,
+    /// The longest pause between a new primary's calls to the old one, if tests make it shorter.
+    pub call_pause_ms: AtomicU64,
+    /// Whether a new primary's calls to the old one find its address unusable, as with a certificate that can't be read.
+    pub successor_cant_connect: AtomicBool,
+    /// The positions of replicas that went on without a comparison, and who lacked the checksum.
+    pub uncompared: Mutex<Vec<(u64, String)>>,
 }
 
 /// What tests make a server speak, as a build of another version.

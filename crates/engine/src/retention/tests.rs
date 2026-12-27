@@ -233,18 +233,46 @@ impl Setup {
         self.open_replicated_with(directory, |_| Ok(()))
     }
 
+    /// Opens a replica with a copy that was made at a position.
+    pub fn open_following_from(&self, directory: &Path, start: u64) -> Engine {
+        self.open_replicated_at(directory, start, true, |_| Ok(()))
+    }
+
     /// Opens with replication, and calls a function at every stage of the background thread.
     pub fn open_replicated_with(
         &self,
         directory: &Path,
         call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
     ) -> Engine {
-        self.open_with_options(directory, Some(REPLICATION), false, call)
+        self.open_replicated_at(directory, 0, false, call)
     }
 
     /// Opens an engine that follows a primary from the start.
     pub fn open_following(&self, directory: &Path) -> Engine {
-        self.open_with_options(directory, Some(REPLICATION), true, |_| Ok(()))
+        self.open_replicated_at(directory, 0, true, |_| Ok(()))
+    }
+
+    /// Opens an engine that follows a primary from the start, and calls a function at every stage.
+    pub fn open_following_with(
+        &self,
+        directory: &Path,
+        call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Engine {
+        self.open_replicated_at(directory, 0, true, call)
+    }
+
+    fn open_replicated_at(
+        &self,
+        directory: &Path,
+        start: u64,
+        is_following: bool,
+        call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Engine {
+        let replication = crate::ReplicationOptions {
+            start,
+            ..REPLICATION
+        };
+        self.open_with_options(directory, Some(replication), is_following, call)
     }
 
     fn open_with_options(
@@ -268,6 +296,8 @@ impl Setup {
         let hook = Hook {
             clock: Some(Box::new(move || clock.now())),
             disk: Some(self.disk.look()),
+            // This disk has as much space as a test says, also after kept logs were deleted to make room.
+            room_from_thread: Some(Box::new(|_| 0)),
             room_period: self.room_period,
             copies_retry: self.copies_retry,
             notes_period: self.notes_period,
@@ -338,7 +368,8 @@ pub fn let_it_run(engine: &Engine) {
             // The first one after this started in time, and has ended once there is another.
             signals.sweeps() >= before + 2
         } else {
-            signals.is_idle()
+            // While the disk is too full, the thread always has something planned.
+            signals.is_idle() || (engine.shared.disk_shortage().is_some() && signals.is_waiting())
         }
     });
 }

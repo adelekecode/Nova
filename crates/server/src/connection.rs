@@ -2190,6 +2190,19 @@ fn hello(services: &Services) -> Hello {
     Hello::new(VERSION, &features(hub.is_some_and(|hub| hub.is_witness())))
 }
 
+/// Reads a line of Nova's own protocol, and the words of a request in RESP. Returns, for each that is a request,
+/// whether a user that may use the metrics of those patterns that are valid may send it, and whether one that may use
+/// every metric may. This is only for fuzzing.
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_requests(line: &str, words: &[&[u8]], patterns: &[&str]) -> Vec<(bool, bool)> {
+    let requests = [parse_line(line), redis::parse_request(words)];
+    let requests = requests.iter().filter_map(|request| request.as_ref().ok());
+    requests
+        .map(|request| users::fuzz_check_metrics(request, patterns))
+        .collect()
+}
+
 fn parse_line(line: &str) -> Result<redis::Request, Refusal> {
     if let Some(version) = parse_hello(line) {
         return match version?.map(str::parse) {

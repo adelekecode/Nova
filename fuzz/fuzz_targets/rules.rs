@@ -55,22 +55,44 @@ fn read(file: &[u8]) -> Option<StoredRules> {
         rules.next_rollup = u64::from_le_bytes(*next);
         body = rest;
     }
+    let (mut last_kind, mut last_position) = (0, None);
     while !body.is_empty() {
         if has_kinds {
             let (&kind, rest) = body.split_first()?;
             body = rest;
-            // First the limits, then the rollups, then the default limit.
+            // First the limits, then the rollups, then the default limit, then the positions of rollups.
+            if kind < last_kind {
+                return None;
+            }
+            last_kind = kind;
             match kind {
-                1 if rules.rollups.is_empty() => (),
+                1 => (),
                 2 => {
                     let (rollup, rest) = read_rollup(body)?;
                     rules.rollups.push(rollup);
                     body = rest;
                     continue;
                 }
-                3 => {
-                    rules.default_ms = Some(u64::from_le_bytes(body.try_into().ok()?));
-                    break;
+                3 if rules.default_ms.is_none() => {
+                    let (default, rest) = body.split_first_chunk()?;
+                    rules.default_ms = Some(u64::from_le_bytes(*default));
+                    body = rest;
+                    continue;
+                }
+                4 => {
+                    let (number, rest) = body.split_first_chunk()?;
+                    let (set_at, rest) = rest.split_first_chunk()?;
+                    let number = u64::from_le_bytes(*number);
+                    // In the order of the rollups, each at most once, and only those that have one.
+                    if last_position.is_some_and(|last| last >= number) || *set_at == [0; 8] {
+                        return None;
+                    }
+                    last_position = Some(number);
+                    let mut rollups = rules.rollups.iter_mut();
+                    let rollup = rollups.find(|rollup| rollup.number == number)?;
+                    rollup.set_at = u64::from_le_bytes(*set_at);
+                    body = rest;
+                    continue;
                 }
                 _ => return None,
             }
@@ -134,6 +156,7 @@ fn read_rollup(entry: &[u8]) -> Option<(StoredRollup, &[u8])> {
         width_ms: u64::from_le_bytes(*width),
         retention_ms: u64::from_le_bytes(*retention),
         created: i64::from_le_bytes(*created),
+        set_at: 0,
         functions: functions.fold(RollupFunctions::default(), |all, (_, one)| all.with(one)),
         output,
         selector,

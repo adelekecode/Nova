@@ -82,6 +82,8 @@ pub struct Round<'a> {
     rule: &'a RollupRule,
     /// Whether this rests as long as it works.
     is_catching_up: bool,
+    /// Whether this only calculates what a deletion left. See [`Round::calculate_again`].
+    is_again: bool,
     waiting: Vec<Calculated>,
     waiting_values: usize,
     /// The deletions that all of these know.
@@ -99,6 +101,7 @@ impl<'a> Round<'a> {
             shared,
             rule,
             is_catching_up,
+            is_again: false,
             waiting: Vec::new(),
             waiting_values: 0,
             seen: shared.deletions(),
@@ -130,8 +133,12 @@ impl<'a> Round<'a> {
         self.store()
     }
 
-    /// Calculates the values of some periods again, and stores them.
+    /// Calculates the values of some periods again that a deletion has cut, and stores them.
+    ///
+    /// Their points stay until this is done, also once they have expired. Those of other series don't, and the rollup
+    /// has one time for all before which its values are final. So that time says nothing about these periods.
     pub fn calculate_again(&mut self, keys: &[Arc<SeriesKey>], runs: &[Run]) -> Result<(), Halt> {
+        self.is_again = true;
         for key in keys {
             self.check()?;
             self.add(key, runs)?;
@@ -155,12 +162,13 @@ impl<'a> Round<'a> {
         count_late: bool,
     ) -> Result<Vec<Run>, Halt> {
         let frozen = self.shared.frozen_time(self.rule.number);
-        let mut files = OpenFiles::default();
         let mut runs = Vec::new();
         for segment in segments {
             let Some(series) = segment.get(key) else {
                 continue;
             };
+            // Only one file at a time, next to those that a query has open.
+            let mut files = OpenFiles::default();
             for block in series.blocks(i64::MIN, i64::MAX) {
                 if count_late && block.stats().start < frozen {
                     self.count_late(&block, frozen, &mut files);
@@ -309,7 +317,10 @@ impl<'a> Round<'a> {
         .map_err(failed)?;
         // After the view. So whatever is removed from now on is still in it, and whatever was removed before is noticed.
         let frozen = self.shared.frozen_time(self.rule.number);
-        let mut start = frozen.max(limit.cutoff(self.rule.created));
+        let mut start = limit.cutoff(self.rule.created);
+        if !self.is_again {
+            start = start.max(frozen);
+        }
         // One that `TS.CREATERULE` made has no values of points from before it.
         if self.rule.destination().is_some() {
             start = start.max(self.rule.first_series_period());

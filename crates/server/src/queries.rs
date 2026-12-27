@@ -370,7 +370,7 @@ impl Queries {
         // A mistake doesn't wait for a turn.
         if start > end {
             let error = EngineError::InvalidRange;
-            return Err(Refusal::new(error.code(), error));
+            return Err(Refusal::from(error));
         }
         self.run(series, move |runner, series| {
             runner.range(&series, start, end)
@@ -397,8 +397,7 @@ impl Queries {
                 }
                 None => engine.list(&listed, after, limit, limits, cancellation),
             };
-            let Names { names, has_more } =
-                found.map_err(|error| Refusal::new(error.code(), error))?;
+            let Names { names, has_more } = found.map_err(Refusal::from)?;
             Ok(write_list(&NameList { names, has_more }))
         })
         .await
@@ -417,7 +416,7 @@ impl Queries {
                 }
                 None => engine.largest(&kind, limit, limits, cancellation),
             };
-            let names = found.map_err(|error| Refusal::new(error.code(), error))?;
+            let names = found.map_err(Refusal::from)?;
             Ok(write_top(&kind, &names))
         })
         .await
@@ -441,7 +440,7 @@ impl Queries {
                 point_bytes,
                 segment_index_bytes,
                 description_bytes,
-            } = used.map_err(|error| Refusal::new(error.code(), error))?;
+            } = used.map_err(Refusal::from)?;
             let total = index_bytes + point_bytes + segment_index_bytes + description_bytes;
             Ok(format!(
                 "MEMORY series={series} total_bytes={total} index_bytes={index_bytes} \
@@ -640,12 +639,12 @@ impl QueryRunner {
 
     /// Reads the points of one series from `start` to `end` and returns the response to `RANGE`.
     fn range(&self, series: &SeriesKey, start: i64, end: i64) -> Result<String, Refusal> {
-        let refuse = |error: QueryError| Refusal::new(error.code(), error);
+        let refuse = <Refusal as From<QueryError>>::from;
         let max_points = self.limits.max_result_points;
         let read = self.engine.start_range(series, start, end);
-        let read = read.map_err(|error| Refusal::new(error.code(), error))?;
+        let read = read.map_err(Refusal::from)?;
         let points = read.finish_at_most(usize::try_from(max_points).unwrap_or(usize::MAX));
-        let points = points.map_err(|error| Refusal::new(error.code(), error))?;
+        let points = points.map_err(Refusal::from)?;
         let RangePoints { points, incomplete } =
             points.ok_or_else(|| refuse(QueryError::ResultLimit(max_points)))?;
         self.check_incomplete(&incomplete)?;
@@ -744,14 +743,14 @@ impl QueryRunner {
         let max_bytes = self.limits.max_memory_bytes;
         if result.explain.peak_memory_bytes.saturating_add(answer) > max_bytes {
             let error = QueryError::MemoryLimit(max_bytes);
-            return Err(Refusal::new(error.code(), error));
+            return Err(Refusal::from(error));
         }
         Ok(())
     }
 
     pub fn query(&self, query: &Query) -> Result<QueryResult, Refusal> {
         let result = self.engine.query(query, &self.limits, &self.cancellation);
-        let result = result.map_err(|error| Refusal::new(error.code(), error))?;
+        let result = result.map_err(Refusal::from)?;
         self.count_scanned(result.explain.points_scanned);
         self.check_incomplete(&result.incomplete)?;
         Ok(result)
@@ -803,7 +802,7 @@ impl QueryRunner {
 pub fn validate(command: QueryCommand) -> Result<Query, Refusal> {
     let query = TimeRange::new(command.start, command.end)
         .and_then(|range| Query::new(command.selector, range, command.operation));
-    query.map_err(|error| Refusal::new(error.code(), error))
+    query.map_err(Refusal::from)
 }
 
 fn explain(result: &QueryResult, started: Instant) -> String {

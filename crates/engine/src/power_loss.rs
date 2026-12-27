@@ -7,6 +7,8 @@
 //!
 //! The disk can also be full from any of these moments on.
 
+mod no_space_at_start;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
@@ -1400,8 +1402,18 @@ fn look(engine: &Engine) -> Seen {
     seen
 }
 
+/// How long [`wait_until_idle`] waits. A database of a few points settles within a second here, but eight of them
+/// recover at once, each synchronization makes images of the whole database, and a run with a sanitizer on four cores,
+/// beside other tests, is many times slower. One that never settles still ends the test, only later.
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
+
 /// Waits until the background thread has nothing left to do, not even to remove deleted points from files, or only
 /// to try again what failed.
+///
+/// It looks for a moment in which the thread rests. While something is due again before a round ends, such as the
+/// look for expired points every few milliseconds that limits bring, the thread doesn't rest: its wait ends at once,
+/// without letting go of the lock of its signals in between, so no other thread can see it waiting. That happens
+/// only while rounds are slow, and ends with them, so this can wait longer in a slow run than the work alone takes.
 fn wait_until_idle(engine: &Engine) {
     let signals = &engine.shared.signals;
     let started = Instant::now();
@@ -1411,7 +1423,7 @@ fn wait_until_idle(engine: &Engine) {
     };
     let wait_until = |is_true: &dyn Fn() -> bool| {
         while !is_true() && !has_failed() {
-            assert!(started.elapsed() < Duration::from_secs(30));
+            assert!(started.elapsed() < IDLE_LIMIT);
             thread::sleep(Duration::from_millis(1));
         }
     };
@@ -1425,7 +1437,8 @@ fn wait_until_idle(engine: &Engine) {
 /// The same as [`wait_until_idle`], but says what the background thread still does instead of ending the test.
 fn settle(engine: &Engine) -> Result<(), String> {
     let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_until_idle(engine)));
-    waited.map_err(|_| format!("never idle: {:?}", engine.status()))
+    let signals = engine.shared.signals.describe();
+    waited.map_err(|_| format!("never idle: {signals}, {:?}", engine.status()))
 }
 
 struct Test {

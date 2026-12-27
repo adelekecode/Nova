@@ -23,7 +23,8 @@ After a few seconds, the pair is upgraded once, without pausing the writer:
 With `--kill-chance`, a round ends one server with SIGKILL at one of these moments: while the upgraded server catches
 up, during `REPLICA PROMOTE` (the old primary, which may make the promotion fail, so that `REPLICA PROMOTE FORCE`
 follows once it is off), right after a promotion (the new primary), or while the old primary begins to follow. Each
-killed server starts again with the same build.
+killed server starts again with the same build. An old primary that ended during the promotion has to refuse writes by
+itself within seconds of its start, if both servers speak version 2 of replication, since the new primary calls it.
 
 Then the round is checked in full, and deleted if everything was right. A failed round keeps its directories and logs.
 The last `--long-share` of the time goes to one pair that stays on today's build, with switches, restarts and kills,
@@ -36,8 +37,10 @@ The checks, for each pair:
   The table counts these.
 - Both servers hold the same points, and the primary none that wasn't sent.
 - A query of the rollup by its name has the sum and the count of each period, on both servers, as the points give
-  them.
-  Before half of the checks, the replica starts again.
+  them, read once. Before half of the checks, the replica starts again. In rounds that upgrade the replica first, the
+  upgraded replica is also asked while its primary is still the earlier build: each period that has ended has to be
+  right by the replica's own points, unless they changed during the read. A wrong period says whether all confirmed
+  points of it were there.
 - A second metric has a retention of `--retention`, and the first none, so that a missing point and an expired one
   don't look the same: points of the second that are older than the retention by a margin are gone on both, and its
   confirmed points that are younger by a margin are there.
@@ -93,6 +96,9 @@ KILLS = ["catching up", "promoting", "promoted", "following"]
 # A pair is dropped if the wall clock went this much further than the steady clock: the machine slept, or the wall
 # clock was set.
 SLEEP_SECONDS = 2.0
+# How long an old primary that stopped during a promotion may take to step aside by itself, once it runs again, on top
+# of the time it was off: the new primary calls it with pauses that double from a second to a minute.
+STEP_ASIDE_SECONDS = 10
 BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal"]
 
 
@@ -165,6 +171,14 @@ def parse_report(answer):
         name, _, value = word.partition("=")
         facts[name] = value
     return facts
+
+
+def tells_successors(server):
+    """Whether a server speaks version 2 of replication, in which a new primary tells the old one with SUCCESSOR."""
+    connection = Connection(server.address)
+    answer = connection.ask("REPLICATE 2 2", timeout=5.0)
+    connection.close()
+    return bool(answer) and "REPLICATION_VERSION" not in answer
 
 
 def host_port(address):
@@ -447,6 +461,8 @@ class Pair:
         self.writer = None
         self.order = "-"
         self.kills = collections.Counter()
+        # The longest time that an old primary took to step aside by itself once it ran again.
+        self.longest_step_aside = 0.0
         self.promote_killed = False
         self.old_replica = "-"
         self.excused = 0
@@ -524,6 +540,7 @@ class Pair:
             promotion.start()
             time.sleep(self.random.uniform(0, 0.1))
             old.stop(kill=True)
+            killed_at = time.monotonic()
             promotion.join(90)
             self.kills[kill] += 1
             self.promote_killed = True
@@ -542,6 +559,8 @@ class Pair:
         if old.program != program or not old.running():
             old.stop()
             old.start(program, new)
+        if kill == "promoting" and tells_successors(old) and tells_successors(new):
+            self.steps_aside(old, new, time.monotonic() - killed_at)
         # Until its handover has ended, the old primary refuses REPLICA OF, as Redis refuses REPLICAOF during a FAILOVER.
         deadline = time.monotonic() + CATCH_UP_SECONDS
         while True:
@@ -556,6 +575,30 @@ class Pair:
             old.stop(kill=True)
             old.start(program, new)
         self.catch_up(old, new)
+
+    def steps_aside(self, old, new, off_seconds):
+        """Checks what the old primary, which stopped during the promotion, does once it runs again. The replica took
+        over in the end, whatever moment the kill hit. If the old one had stored that it hands over, it refuses writes
+        by itself once the new primary called it. If it hadn't, it is still the primary, and the new one says that two
+        servers accept writes, until REPLICA OF, which the caller sends next."""
+        started = time.monotonic()
+        deadline = started + STEP_ASIDE_SECONDS + min(60.0, off_seconds)
+        facts = old.report()
+        if facts.get("role") == "primary":
+            address = host_port(old.address)
+            while new.report().get("old_primary_writes") != address:
+                if time.monotonic() > deadline:
+                    raise Failure(f"{new.name} doesn't say that {old.name} still accepts writes: {new.report()}")
+                time.sleep(0.2)
+            self.kills["still the primary, REPLICA OF sent"] += 1
+            return
+        while facts.get("role") not in ("replaced", "replica"):
+            if time.monotonic() > deadline:
+                raise Failure(f"{old.name} didn't step aside by itself after the promotion: {facts}")
+            time.sleep(0.2)
+            facts = old.report()
+        self.kills["stepped aside by itself"] += 1
+        self.longest_step_aside = max(self.longest_step_aside, time.monotonic() - started)
 
     def upgrade_primary_first(self, program, kill):
         """The primary starts with the new build first. Its replica of the earlier build is either refused with
@@ -580,17 +623,70 @@ class Pair:
             time.sleep(0.2)
         self.upgrade_replica(program, None)
 
+    def mid_check(self, server):
+        """While the primary is the earlier build, a query of the rollup by its name on `server` has the sum and the
+        count of each period that has ended, as its own points give them. A period whose points changed during the read
+        isn't judged. Each wrong period says whether all confirmed points of it were on the server."""
+        confirmed = self.writer.confirmed[POINTS]
+        if not confirmed.timestamps:
+            return
+        first = confirmed.timestamps[0]
+        start = first - first % ROLLUP_MS
+        # At least three periods that have ended, while the writer goes on.
+        while now_ms() < start + 4 * ROLLUP_MS:
+            time.sleep(0.2)
+        end = now_ms()
+        end -= end % ROLLUP_MS
+        before = server.points(POINTS, start, end - 1)
+        sums, counts = server.periods("SUM", start, end - 1), server.periods("COUNT", start, end - 1)
+        after = server.points(POINTS, start, end - 1)
+        stable = collections.defaultdict(lambda: [0.0, 0, True])
+        for points in (before, after):
+            for timestamp in points:
+                stable[timestamp - timestamp % ROLLUP_MS]
+        for timestamp in set(before) | set(after):
+            period = stable[timestamp - timestamp % ROLLUP_MS]
+            if before.get(timestamp) != after.get(timestamp):
+                period[2] = False
+            elif timestamp in before:
+                period[0] += before[timestamp]
+                period[1] += 1
+        wrong, judged = [], 0
+        for period in sorted(set(stable) | set(sums) | set(counts)):
+            total, count, is_stable = stable.get(period, (0.0, 0, True))
+            if not is_stable:
+                continue
+            judged += 1
+            # A period without points has no value.
+            if sums.get(period) == (total if count else None) and counts.get(period) == (count if count else None):
+                continue
+            wanted = confirmed.between(period, period + ROLLUP_MS - 1)
+            all_there = all(before.get(timestamp) == number for timestamp, number in wanted.items())
+            wrong.append(
+                f"period {period}: the query has {sums.get(period)} and {counts.get(period)}, its points {total:g} and "
+                f"{count}, {'all' if all_there else 'not all'} {len(wanted)} confirmed points of the period there"
+            )
+        print(f"{self.name}: while the primary is the earlier build, {judged} periods of the rollup on {server.name} "
+              f"judged, {len(wrong)} wrong", flush=True)
+        if wrong:
+            raise Failure(f"the rollup on {server.name} is wrong while the primary is the earlier build: "
+                          f"{'; '.join(wrong)}; its status: {server.rollup_status()}")
+
     def wrong_rollup(self, server, model, start, last):
         """What is wrong with the rollup on a server, or None."""
         sums, counts = server.periods("SUM", start, last), server.periods("COUNT", start, last)
         if self.options.break_check == "rollup":
             sums[next(iter(sums))] += 1
-        for period, (total, count) in sorted(model.items()):
-            if sums.get(period) != total or counts.get(period) != count:
-                return (
-                    f"the rollup on {server.name} has {sums.get(period)} and {counts.get(period)} for the period at "
-                    f"{period}, and its points {total:g} and {count}"
-                )
+        wrong = [
+            f"{sums.get(period)} and {counts.get(period)} for the period at {period}, and its points {total:g} and "
+            f"{count}"
+            for period, (total, count) in sorted(model.items())
+            if sums.get(period) != total or counts.get(period) != count
+        ]
+        if wrong:
+            # The check of the points came first: all points of every period are on both servers.
+            return (f"the rollup on {server.name} has {'; '.join(wrong)}, with all points of these periods on both "
+                    f"servers")
         if set(sums) - set(model) or set(counts) - set(model):
             return f"the rollup on {server.name} has periods without points"
         return None
@@ -636,10 +732,12 @@ class Pair:
         on_replica = replica.points(POINTS, first, last + 1)
         wanted = confirmed.between(first, last)
         missing = {timestamp: number for timestamp, number in wanted.items() if on_primary.get(timestamp) != number}
-        if missing and self.promote_killed:
-            named = {}
+        # After a kill during a promotion, what the old primary confirmed and the new one lacks is in replaced/.
+        named = {}
+        if self.promote_killed:
             for server in (primary, replica):
                 named.update(server.set_aside(program))
+        if missing and self.promote_killed:
             excused = {timestamp for timestamp, number in missing.items() if named.get((POINTS, timestamp)) == number}
             self.excused = len(excused)
             missing = {timestamp: number for timestamp, number in missing.items() if timestamp not in excused}
@@ -684,7 +782,11 @@ class Pair:
             if old:
                 raise Failure(f"{server.name} still has {len(old)} points that expired, the first at {min(old)}")
             young = expiring.between(max(first, kept_from), last)
-            lost = [timestamp for timestamp, number in young.items() if found.get(timestamp) != number]
+            lost = [
+                timestamp
+                for timestamp, number in young.items()
+                if found.get(timestamp) != number and named.get((EXPIRING, timestamp)) != number
+            ]
             if lost:
                 raise Failure(
                     f"{server.name} lacks {len(lost)} confirmed points younger than the retention, the first at "
@@ -701,6 +803,7 @@ class Run:
         self.rows = []
         self.refusals = collections.Counter()
         self.longest_wait = 0.0
+        self.longest_step_aside = 0.0
         self.pairs = []
         self.slept = 0
 
@@ -744,6 +847,8 @@ class Run:
             time.sleep(writing)
             if pair.order == "replica first":
                 pair.upgrade_replica(options.new, kill)
+                # The primary is still the earlier build: a query of the rollup on the replica has to be right too.
+                pair.mid_check(pair.replica)
                 pair.switch(options.new, kill)
             else:
                 pair.upgrade_primary_first(options.new, kill)
@@ -786,6 +891,7 @@ class Run:
         if pair.writer:
             self.refusals.update(pair.writer.refusals)
             self.longest_wait = max(self.longest_wait, pair.writer.longest_wait)
+        self.longest_step_aside = max(self.longest_step_aside, pair.longest_step_aside)
         kills = ", ".join(f"{count} {kill}" for kill, count in sorted(pair.kills.items())) or "-"
         slept = pair.slept()
         if slept:
@@ -823,6 +929,8 @@ class Run:
         if self.slept:
             print(f"dropped because the machine slept: {self.slept} of {len(self.rows)} pairs")
         print(f"longest wait for a confirmed write: {self.longest_wait:.1f} s, of at most {self.options.max_wait:g} s")
+        if self.longest_step_aside:
+            print(f"longest time an old primary took to step aside by itself: {self.longest_step_aside:.1f} s")
         print("refused writes by reason:")
         for reason, count in sorted(self.refusals.items()):
             print(f"  {reason:<16} {count:>8}{'' if reason in EXPECTED_REFUSALS else '  not expected'}")

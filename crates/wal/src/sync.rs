@@ -80,7 +80,9 @@ pub fn create_replacing(path: &Path) -> io::Result<File> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    File::options().write(true).create_new(true).open(path)
+    let file = File::options().write(true).create_new(true).open(path)?;
+    step(path);
+    Ok(file)
 }
 
 /// Opens a file that exists only if it is a regular file, or a link to one. Anything else, such as a pipe or a device,
@@ -172,6 +174,49 @@ fn or_current(path: &Path) -> &Path {
     }
 }
 
+/// Marks the end of one change to the names of files, such as creating, renaming or deleting one. A test may stop the
+/// work there, as a process can stop at any moment.
+pub fn step(path: &Path) {
+    #[cfg(feature = "watch-sync")]
+    watch::ask_step(path);
+    #[cfg(not(feature = "watch-sync"))]
+    let _ = path;
+}
+
+/// Deletes a file, or a directory with all that it holds, as `fs::remove_dir_all` does, one name at a time, each a
+/// [`step`]. A link is deleted, and not what it leads to.
+///
+/// # Errors
+///
+/// Returns the first error, such as `NotFound` if there is nothing at `path`.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_file(path)?;
+        step(path);
+        return Ok(());
+    }
+    let mut names = fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    #[cfg(feature = "watch-sync")]
+    let in_order = watch::deletes_in_order();
+    #[cfg(not(feature = "watch-sync"))]
+    let in_order = false;
+    if !in_order {
+        names.reverse();
+    }
+    for name in names {
+        match remove_tree(&path.join(name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    fs::remove_dir(path)?;
+    step(path);
+    Ok(())
+}
+
 /// Lets tests take the place of the disk.
 #[cfg(feature = "watch-sync")]
 pub mod watch {
@@ -196,7 +241,9 @@ pub mod watch {
 
     static WATCHERS: RwLock<Vec<Arc<Watcher>>> = RwLock::new(Vec::new());
 
-    /// Calls a function before anything is made durable, until the returned value is dropped.
+    /// Calls a function before anything is made durable, until the returned value is dropped. Dropping it doesn't wait
+    /// for a call that is still running on another thread, which can still answer once it is dropped: a test that
+    /// looks at what its function recorded ends what synchronizes first, such as its engine or server.
     pub fn watch(
         watcher: impl Fn(Synced<'_>) -> Option<io::Result<()>> + Send + Sync + 'static,
     ) -> Watch {
@@ -260,9 +307,65 @@ pub mod watch {
         !watchers.is_empty()
     }
 
+    /// Is called after each [`super::step`]: with the path that changed.
+    type StepWatcher = dyn Fn(&Path) + Send + Sync;
+
+    static STEP_WATCHERS: RwLock<Vec<Arc<StepWatcher>>> = RwLock::new(Vec::new());
+
+    /// Calls a function after each step of changes to the names of files, until the returned value is dropped.
+    pub fn watch_steps(watcher: impl Fn(&Path) + Send + Sync + 'static) -> StepWatch {
+        let watcher: Arc<StepWatcher> = Arc::new(watcher);
+        let mut watchers = STEP_WATCHERS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        watchers.push(Arc::clone(&watcher));
+        StepWatch(watcher)
+    }
+
+    /// Ends what [`watch_steps`] started when it is dropped.
+    #[must_use]
+    pub struct StepWatch(Arc<StepWatcher>);
+
+    impl Drop for StepWatch {
+        fn drop(&mut self) {
+            let mut watchers = STEP_WATCHERS
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            watchers.retain(|watcher| !Arc::ptr_eq(watcher, &self.0));
+        }
+    }
+
+    pub(super) fn ask_step(path: &Path) {
+        let watchers = STEP_WATCHERS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for watcher in &watchers {
+            watcher(path);
+        }
+    }
+
+    thread_local! {
+        static IN_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Makes [`super::remove_tree`] on this thread delete names in the order of their bytes, and not the other way round,
+    /// so that tests see both.
+    pub fn delete_in_order(in_order: bool) {
+        IN_ORDER.with(|cell| cell.set(in_order));
+    }
+
+    pub(super) fn deletes_in_order() -> bool {
+        IN_ORDER.with(std::cell::Cell::get)
+    }
+
     pub(super) fn ask(synced: Synced<'_>) -> Option<io::Result<()>> {
-        let watchers = WATCHERS.read().unwrap_or_else(PoisonError::into_inner);
-        let watchers = watchers.clone();
+        // Not while the list is locked: a slow watcher, which some tests have, would hold up synchronizations of all
+        // others, and every test that starts or ends watching.
+        let watchers = WATCHERS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         // All of them are called, even if the first one took care of it.
         let answers: Vec<_> = watchers
             .iter()

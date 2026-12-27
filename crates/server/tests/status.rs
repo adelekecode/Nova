@@ -757,15 +757,15 @@ async fn a_failed_write_replaces_a_log_with_unsynchronized_writes() {
     assert_eq!(count, format!("SERIES 1 cpu 1 0 {stored}"));
 }
 
-/// Each connection needs a file handle. With 300, Nova keeps 256 for its own files and allows 44 connections, so the
-/// others are refused instead of running out of handles.
+/// Each connection needs a file handle. With 388, Nova keeps 256 for its own files and 68 for four queries at once. It
+/// allows 64 connections, so the others are refused instead of running out of handles.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_low_limit_for_open_files_lowers_the_number_of_connections() {
     let directory = tempdir().unwrap();
-    let arguments = ["--status-listen=127.0.0.1:0"];
+    let arguments = ["--status-listen=127.0.0.1:0", "--max-concurrent-queries=4"];
     let mut process =
-        support::ServerProcess::spawn_limited("ulimit -n 300", directory.path(), &arguments);
+        support::ServerProcess::spawn_limited("ulimit -n 388", directory.path(), &arguments);
     let status = process.wait_for_status_address();
     let address = process.wait_until_ready();
     let connections = async |expected: &str| {
@@ -779,15 +779,15 @@ async fn a_low_limit_for_open_files_lowers_the_number_of_connections() {
     };
     let mut first = Client::open(address).await;
     assert_eq!(first.send("WRITE cpu 1 1").await, "OK");
-    connections("1 of 44").await;
+    connections("1 of 64").await;
     let mut others = Vec::new();
-    for _ in 0..60 {
+    for _ in 0..80 {
         others.push(TcpStream::connect(address).await.unwrap());
     }
-    connections("44 of 44").await;
+    connections("64 of 64").await;
     assert_eq!(first.send("WRITE cpu 2 2").await, "OK");
     drop(others);
-    connections("1 of 44").await;
+    connections("1 of 64").await;
     let mut later = Client::open(address).await;
     assert_eq!(later.send("RANGE cpu 0 9").await, "POINTS 2 1 1;2 2");
 }
@@ -945,4 +945,109 @@ async fn a_web_page_cannot_read_the_status_under_a_name_of_its_own() {
         let address = start(ip, allow_any_host).await;
         assert_eq!(code(address, "/metrics", other).await, "200", "{ip}");
     }
+}
+
+/// Reads and writes that fail because of a file name it in every protocol, and don't say where it is. The log does, and so
+/// do the answers to commands that only administrators have.
+#[cfg(all(unix, feature = "http"))]
+#[tokio::test]
+async fn clients_learn_which_file_failed_and_not_where_it_is() {
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    fn allow(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    /// Returns a command in the protocol of Redis, without the line feed that is sent after it.
+    fn resp(command: &str) -> String {
+        let words = command.split(' ');
+        let words = words.map(|word| format!("${}\r\n{word}\r\n", word.len()));
+        let words: Vec<_> = words.collect();
+        let text = format!("*{}\r\n{}", words.len(), words.concat());
+        text.trim_end_matches('\n').to_owned()
+    }
+
+    let parent = tempdir().unwrap();
+    let directory = parent.path().join("private-place");
+    let arguments = [
+        "--status-listen=127.0.0.1:0",
+        "--http-listen=127.0.0.1:0",
+        "--max-segment-points=4",
+    ];
+    let mut process = support::ServerProcess::spawn_with(&directory, &arguments);
+    let status = process.wait_for_status_address();
+    let http = process.wait_for_http_address();
+    let address = process.wait_until_ready();
+    let mut nova = Client::open(address).await;
+    let batch = r#"BATCH cpu 1 1 cpu 2 2 cpu{host="a"} 1 1 cpu{host="a"} 2 2"#;
+    assert_eq!(nova.send(batch).await, "OK");
+    wait_for_metric(status, "nova_segments", |segments| segments > 0.0).await;
+
+    let files = fs::read_dir(directory.join("segments")).unwrap();
+    let paths = files.map(|file| file.unwrap().path());
+    let is_segment = |path: &std::path::PathBuf| path.extension().is_some_and(|it| it == "seg");
+    let segment = paths.filter(is_segment).collect::<Vec<_>>().pop().unwrap();
+    allow(&segment, 0o000);
+    if fs::read(&segment).is_ok() {
+        // Nothing is refused to an administrator of the system.
+        return;
+    }
+
+    let mut redis = Client::open(address).await;
+    let post = async |path: &str, body: &str| {
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        exchange(http, &request).await
+    };
+    let name = segment.file_name().unwrap().to_str().unwrap();
+    let expected = format!("I/O error on {name}: Permission denied");
+    // `TS.GET` needs no file, since the newest point of a series is in memory.
+    let mut answers = vec![
+        nova.send("RANGE cpu 0 9").await,
+        nova.send("QUERY cpu 0 9").await,
+        redis.send(&resp("TS.INFO cpu")).await,
+        redis.send(&resp("TS.RANGE cpu 0 9")).await,
+        redis.send(&resp("TS.MRANGE 0 9 FILTER host=a")).await,
+        post("/v1/query", "cpu 0 9").await,
+        post("/prometheus/api/v1/query", "query=cpu&time=0.005").await,
+        post(
+            "/prometheus/api/v1/query_range",
+            "query=cpu&start=0&end=1&step=1",
+        )
+        .await,
+    ];
+    for answer in &answers {
+        assert!(
+            answer.contains("IO") && answer.contains(&expected),
+            "{answer}"
+        );
+    }
+    allow(&segment, 0o600);
+
+    // A description is stored before its series is created.
+    allow(&directory, 0o500);
+    answers.push(redis.send(&resp("TS.CREATE new RETENTION 1000")).await);
+    let rule = nova.send("RETENTION SET cpu 1h").await;
+    allow(&directory, 0o700);
+    let created = answers.last().unwrap();
+    assert!(created.starts_with("-IO I/O error on "), "{created}");
+    for answer in &answers {
+        assert!(!answer.contains("private-place"), "{answer}");
+        assert!(!answer.contains("segments"), "{answer}");
+    }
+    assert!(
+        rule.starts_with("ERR IO ") && rule.contains("private-place"),
+        "{rule}"
+    );
+
+    process.signal("-TERM");
+    let (_, output) = process.wait_for_exit();
+    let lines = output.lines().filter(|line| {
+        line.contains("a read or a write of a client failed")
+            && line.contains(segment.to_str().unwrap())
+    });
+    // One line for all of them, unless the test takes longer than a minute.
+    assert_eq!(lines.count(), 1, "{output}");
 }

@@ -11,7 +11,7 @@ mod terms;
 mod wire;
 
 pub use ids::{ServerId, StreamId, TermId};
-pub use state::{ReplicationState, Role, STATE_FILE_NAME, StateError};
+pub use state::{ReplicationState, Role, STATE_FILE_NAME, StateError, Taker};
 pub use stream::{
     CopiedFile, DecodeError, JoinRequest, LastChange, MAX_CHANGES_BYTES, MAX_MESSAGE_BYTES,
     Message, Refusal, StreamState, decode, encode,
@@ -31,7 +31,7 @@ mod written_formats {
     /// If this fails, a format changed: see `nova_storage::WRITTEN_FORMATS`, and then change this copy.
     #[test]
     fn the_formats_that_replication_writes() {
-        assert_eq!(super::WRITTEN_FORMATS, [("REPLICATION", 1), ("VOTES", 1)]);
+        assert_eq!(super::WRITTEN_FORMATS, [("REPLICATION", 2), ("VOTES", 1)]);
     }
 }
 

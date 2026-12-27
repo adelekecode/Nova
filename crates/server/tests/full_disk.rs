@@ -9,12 +9,13 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Write},
     net::{SocketAddr, TcpStream},
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
-use support::ServerProcess;
+use support::{ServerProcess, ready_address};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 /// Once writes go on, what has expired can wait for the next time that Nova looks for it, which is once a minute.
@@ -380,4 +381,261 @@ mod image {
             let _ = self.cleaner.wait();
         }
     }
+}
+
+// A replica that puts a copy in place on a full disk.
+
+/// The points of the primary, in segments of this many, so that a new replica needs a copy of them.
+const COPY_POINTS: usize = 200_000;
+const COPY_SEGMENT_POINTS: usize = 1_000;
+const COPY_TIME: i64 = 1_700_000_000_000;
+/// How long after the replica begins to put the copy in place it is killed, so that it stops at a different moment.
+const KILLED_AFTER: [Duration; 5] = [
+    Duration::ZERO,
+    Duration::from_millis(2),
+    Duration::from_millis(10),
+    Duration::from_millis(40),
+    Duration::from_millis(200),
+];
+/// How long a replica has to follow, or to say that it waits, before the test makes room.
+const OUTCOME: Duration = Duration::from_secs(10);
+const START_WAITS: &str = "the disk is full, so the start waits";
+const PUTS_IN_PLACE: &str = "putting the copy from the primary in place";
+
+/// A server whose output a thread collects, so that a test can look at it while the server says nothing.
+struct Watched {
+    child: Child,
+    written: Arc<Mutex<String>>,
+}
+
+impl Watched {
+    fn start(data: &Path, config: &Path) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nova-server"));
+        for (name, _) in env::vars_os() {
+            if name.to_str().is_none_or(|name| name.starts_with("NOVA_")) {
+                command.env_remove(name);
+            }
+        }
+        let mut child = command
+            .env("NO_COLOR", "1")
+            .args(["--no-banner", "--listen", "127.0.0.1:0", "--data-dir"])
+            .arg(data)
+            .arg("--config")
+            .arg(config)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start server");
+        let output = BufReader::new(child.stdout.take().expect("server output"));
+        let written = Arc::new(Mutex::new(String::new()));
+        let collected = Arc::clone(&written);
+        thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let mut collected = collected.lock().unwrap_or_else(PoisonError::into_inner);
+                collected.push_str(&line);
+                collected.push('\n');
+            }
+        });
+        Self { child, written }
+    }
+
+    fn written(&self) -> String {
+        self.written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The address that it last said it is ready on.
+    fn address(&self) -> Option<SocketAddr> {
+        let written = self.written();
+        written
+            .contains("Nova is ready")
+            .then(|| ready_address(&written))
+    }
+
+    /// How many points of `cpu` it has, if it answers.
+    fn points(&self) -> Option<usize> {
+        let stream = TcpStream::connect(self.address()?).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut stream = BufReader::new(stream);
+        let end = COPY_TIME + i64::try_from(COPY_POINTS).unwrap();
+        stream
+            .get_mut()
+            .write_all(format!("QUERY cpu {COPY_TIME} {end} COUNT COMBINED\n").as_bytes())
+            .ok()?;
+        let mut answer = String::new();
+        stream.read_line(&mut answer).ok()?;
+        if answer.starts_with("SERIES 0") {
+            return Some(0);
+        }
+        answer.trim_end().rsplit(' ').next()?.parse().ok()
+    }
+
+    /// Ends it with `SIGKILL` at once.
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Waits until it has every point of the primary.
+    fn wait_for_every_point(&self, when: &str) {
+        let started = Instant::now();
+        while self.points() != Some(COPY_POINTS) {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "{when}, the replica has {:?} of {COPY_POINTS} points: {}",
+                self.points(),
+                self.written()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Stops it as a person or systemd would, and checks that it ends cleanly.
+    fn stop(mut self) {
+        let sent = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(sent.success());
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "{status}: {}", self.written());
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What a replica that was killed while it put a copy in place left of it.
+fn left_of_copy(data: &Path) -> String {
+    let mut left = Vec::new();
+    for name in ["incoming", "installing", "MOVING-COPY", "COPIED"] {
+        if data.join(name).exists() {
+            left.push(name);
+        }
+    }
+    left.join(", ")
+}
+
+/// Starts a primary in `directory` that keeps no logs for replicas, so that a new one needs a copy, and writes its
+/// points.
+fn primary_with_points(directory: &Path) -> Watched {
+    let primary_config = directory.join("nova.toml");
+    fs::write(
+        &primary_config,
+        format!(
+            "replication = true\nreplication_log_bytes = 0\nmax_segment_points = {COPY_SEGMENT_POINTS}\n"
+        ),
+    )
+    .unwrap();
+    let primary = Watched::start(&directory.join("data"), &primary_config);
+    wait_until("the primary is ready", || primary.address().is_some());
+    let primary_address = primary.address().unwrap();
+    let mut client = Client::open(primary_address);
+    for first in (0..COPY_POINTS).step_by(BATCH_POINTS) {
+        let mut command = "BATCH".to_owned();
+        for point in first..first + BATCH_POINTS {
+            // Values that don't compress to almost nothing, so that the copy has a size.
+            let value = f64::from(u32::try_from(point).unwrap()).sqrt();
+            write!(
+                command,
+                " cpu {} {value}",
+                COPY_TIME + i64::try_from(point).unwrap()
+            )
+            .unwrap();
+        }
+        assert_eq!(client.send(&command), "OK");
+    }
+    wait_until("the primary has its points", || {
+        primary.points() == Some(COPY_POINTS)
+    });
+    primary
+}
+
+/// A new replica that is killed while it puts a copy of its primary in place, at different moments, and starts again
+/// on a disk that is full, goes on by itself once there is room, with every point of the primary. In at least one case,
+/// the start that finishes putting the copy in place found the disk full and waited.
+#[test]
+fn a_replica_that_stopped_putting_a_copy_in_place_goes_on_after_a_full_disk() {
+    let Some((disk, _turn)) = test_disk() else {
+        return;
+    };
+    let disk = Path::new(&disk);
+    // Its disk isn't the one that fills.
+    let primary_directory = tempfile::Builder::new()
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let primary = primary_with_points(primary_directory.path());
+    let primary_address = primary.address().unwrap();
+    let replica_config = disk.join("replica.toml");
+    fs::write(
+        &replica_config,
+        format!("replica_of = \"{primary_address}\"\nreplica_name = \"on-a-full-disk\"\n"),
+    )
+    .unwrap();
+    let filler = disk.join("filler");
+    let mut waited = Vec::new();
+    for after in KILLED_AFTER {
+        let data = disk.join(format!("replica-{}", after.as_millis()));
+        let mut replica = Watched::start(&data, &replica_config);
+        let began = Instant::now();
+        while !replica.written().contains(PUTS_IN_PLACE) {
+            assert!(
+                began.elapsed() < PATIENCE,
+                "no copy came: {}",
+                replica.written()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(after);
+        replica.kill();
+        let left = left_of_copy(&data);
+        fill_disk(&filler);
+
+        let replica = Watched::start(&data, &replica_config);
+        let began = Instant::now();
+        while began.elapsed() < OUTCOME
+            && replica.points() != Some(COPY_POINTS)
+            && !replica.written().contains(START_WAITS)
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let written = replica.written();
+        let outcome = if let Some(line) = written.lines().find(|line| line.contains(START_WAITS)) {
+            assert!(
+                replica.points().is_none(),
+                "a start that waits answers clients"
+            );
+            waited.push(after);
+            format!("the start waits: {line}")
+        } else if replica.points() == Some(COPY_POINTS) {
+            "it started on the full disk with every point".to_owned()
+        } else {
+            let warned = written
+                .lines()
+                .filter(|line| line.contains("WARN") || line.contains("ERROR"));
+            format!("neither: {}", warned.collect::<Vec<_>>().join(" | "))
+        };
+        println!("killed {after:?} after it began, leaving [{left}]: {outcome}");
+        let room = Instant::now();
+        fs::remove_file(&filler).unwrap();
+        replica.wait_for_every_point(&format!(
+            "killed {after:?} after it began, once there is room"
+        ));
+        println!(
+            "killed {after:?} after it began: it followed {:?} after there was room",
+            room.elapsed()
+        );
+        replica.stop();
+        fs::remove_dir_all(&data).unwrap();
+    }
+    primary.stop();
+    assert!(
+        !waited.is_empty(),
+        "no start that finished putting the copy in place found the disk full"
+    );
 }

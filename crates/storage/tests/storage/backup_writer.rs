@@ -450,6 +450,7 @@ fn rules_with_rollup(number: u64) -> StoredRules {
         width_ms: 60_000,
         retention_ms: 0,
         created: 0,
+        set_at: 0,
         functions: RollupFunctions::ALL,
         output: RollupOutput::Named,
         selector: "cpu".to_owned(),

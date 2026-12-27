@@ -70,10 +70,10 @@ pub use descriptions::{
     DescriptionFile, StoredDescription, descriptions_path, read_descriptions, store_no_descriptions,
 };
 pub use error::{BlockFault, DamagedBlock, StorageError};
+pub use files::{DiskSpace, LINK_TEST_NAME, can_link_in, disk_space, read_whole};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
-pub use files::pretend_no_links;
-pub use files::{DiskSpace, LINK_TEST_NAME, can_link_in, disk_space, read_whole};
+pub use files::{pretend_disk_space, pretend_no_links};
 pub use gaps::{
     Covered, FILE_NAME as GAPS_FILE_NAME, GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS,
     MAX_GAPS_BYTES, gaps_path, load_gaps, repeats_blocks, store_gaps, uncovered,
@@ -100,8 +100,8 @@ pub use restore::RestoreWriter;
 pub use rollups::{DeletedValues, RollupFunctions, RollupOutput, RollupProgress, StoredRollup};
 pub use rules::{StoredRule, StoredRules, load_rules, rules_path, store_rules};
 pub use segment::{
-    BlockPoints, NEWEST_VERSION as NEWEST_SEGMENT_VERSION, OpenFiles, Segment, SegmentBlock,
-    SegmentFile, SegmentReport, SegmentSeries, segment_version, verify_segment,
+    BlockPoints, MAX_OPEN_FILES, NEWEST_VERSION as NEWEST_SEGMENT_VERSION, OpenFiles, Segment,
+    SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, segment_version, verify_segment,
 };
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;

@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [protocol, resp, arguments, timeseries, promql, wal_replay, wal_repair, segment, manifest, rules, backup, descriptions, deletions, values, http, remote_write, remote_write_body, replication, position]
+        target: [protocol, resp, arguments, timeseries, promql, wal_replay, wal_repair, segment, manifest, rules, backup, descriptions, deletions, values, http, remote_write, remote_write_body, replication, position, gaps, users_file, requests, status_head, promql_evaluation, index_copy, backup_check]
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -46,12 +46,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       # Without +nightly, this would use the version in rust-toolchain.toml, which is too old for it.
       - run: cargo +nightly install cargo-fuzz --locked
-      - name: Run the target, with a list of words if it has one
+      - name: Run the target, with a list of words, limits and inputs to begin with if it has them
         run: |
           options=(-max_total_time=300)
           dictionary="fuzz/dictionaries/$TARGET.dict"
           if [ -f "$dictionary" ]; then options+=("-dict=$dictionary"); fi
-          cargo +nightly fuzz run "$TARGET" -- "${options[@]}"
+          limits="fuzz/options/$TARGET.txt"
+          if [ -f "$limits" ]; then read -ra found < "$limits"; options+=("${found[@]}"); fi
+          # New inputs go to the first folder; the seeds are only read.
+          corpora=("fuzz/corpus/$TARGET")
+          mkdir -p "${corpora[0]}"
+          if [ -d "fuzz/seeds/$TARGET" ]; then corpora+=("fuzz/seeds/$TARGET"); fi
+          cargo +nightly fuzz run "$TARGET" "${corpora[@]}" -- "${options[@]}"
         env:
           # Most targets write files for every input, which is much faster in memory.
           TMPDIR: /dev/shm
@@ -160,13 +166,15 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'long-tests'
     name: Long tests of crashes, power loss, and random cases
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     env:
       NOVA_LONG_TESTS: 1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - run: cargo test --locked -p nova-engine -p nova-promql
+      # A start that puts a copy in place, stopped after each change and then again after each change of the next start.
+      - run: cargo test --locked -p nova-server --lib install_stops_tests
 
   # The same answers to random queries. The output has a number to repeat a run with.
   prometheus:

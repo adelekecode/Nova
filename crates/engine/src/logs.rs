@@ -12,7 +12,11 @@ use nova_storage::{
 };
 use tracing::warn;
 
-use crate::{EngineError, recovery};
+use crate::{
+    EngineError,
+    last_change::{self, ClosedLogs, LastChange},
+    recovery,
+};
 
 /// Where logs whose points are in segments stay for replicas that were away (RFC 0021).
 pub const KEPT_DIRECTORY_NAME: &str = "kept-logs";
@@ -20,6 +24,15 @@ pub const KEPT_DIRECTORY_NAME: &str = "kept-logs";
 const FIRST_LOG_NAME: &str = "nova.wal";
 /// Log numbers are padded to the length of the largest one, so names sort by age.
 const NUMBER_DIGITS: usize = 20;
+
+/// How to keep logs for replicas.
+#[derive(Clone, Copy)]
+pub struct Keep<'a> {
+    /// How many bytes they may take.
+    pub bytes: u64,
+    /// The logs that this engine closed.
+    pub closed: &'a ClosedLogs,
+}
 
 /// A log that has to be replayed.
 pub struct LiveLog {
@@ -65,8 +78,8 @@ pub fn all_numbers(directory: &Path) -> io::Result<Vec<u64>> {
 
 /// Removes a log whose contents are in segments, as [`remove`] does. With `keep`, a log that has a position in the
 /// replication stream moves to [`KEPT_DIRECTORY_NAME`] instead, and the oldest kept ones are deleted until they take at
-/// most `keep` bytes.
-pub fn retire(directory: &Path, number: u64, keep: Option<u64>) -> Result<(), WalError> {
+/// most as many bytes as it says.
+pub fn retire(directory: &Path, number: u64, keep: Option<Keep<'_>>) -> Result<(), WalError> {
     let Some(keep) = keep else {
         return remove(directory, number);
     };
@@ -85,58 +98,114 @@ pub fn retire(directory: &Path, number: u64, keep: Option<u64>) -> Result<(), Wa
     Ok(())
 }
 
-/// Deletes the oldest logs that are kept for replicas and restores until the rest take at most `keep` bytes.
-pub fn trim_kept(directory: &Path, keep: u64) -> Result<(), WalError> {
-    let kept = directory.join(KEPT_DIRECTORY_NAME);
-    let numbers = match on_disk(|| list(&kept)) {
-        Ok(numbers) => numbers,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+/// Deletes the oldest logs that are kept for replicas and restores until the rest take at most as many bytes as `keep`
+/// says.
+pub fn trim_kept(directory: &Path, keep: Keep<'_>) -> Result<(), WalError> {
+    let choose = |sizes: &[(u64, u64)]| {
+        let mut total: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+        let is_over = |&&(_, bytes): &&(u64, u64)| {
+            let is_over = total > keep.bytes;
+            total -= bytes;
+            is_over
+        };
+        sizes.iter().take_while(is_over).count()
     };
-    let mut sizes = Vec::with_capacity(numbers.len());
-    for &number in &numbers {
-        let len = on_disk(|| fs::metadata(kept_path(directory, number)))
-            .map_or(0, |metadata| metadata.len());
-        sizes.push((number, len));
-    }
-    let mut total: u64 = sizes.iter().map(|(_, len)| len).sum();
-    for (number, len) in sizes {
-        if total <= keep {
-            break;
-        }
-        match on_disk(|| fs::remove_file(kept_path(directory, number))) {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-            _ => total -= len,
-        }
-    }
-    Ok(())
+    delete_kept(directory, keep.closed, choose, LastChange::write).map(drop)
 }
 
 /// Deletes the oldest logs that are kept for replicas and restores until `needed` bytes are free, or none are left.
 /// Returns how many bytes and logs were deleted.
-pub fn delete_oldest_kept(directory: &Path, needed: u64) -> Result<(u64, usize), WalError> {
-    let kept = directory.join(KEPT_DIRECTORY_NAME);
-    let numbers = match on_disk(|| list(&kept)) {
+pub fn delete_oldest_kept(
+    directory: &Path,
+    closed: &ClosedLogs,
+    needed: u64,
+) -> Result<(u64, usize), WalError> {
+    let choose = |sizes: &[(u64, u64)]| {
+        let mut freed = 0;
+        let is_needed = |&&(_, bytes): &&(u64, u64)| {
+            let is_needed = freed < needed;
+            freed += bytes;
+            is_needed
+        };
+        sizes.iter().take_while(is_needed).count()
+    };
+    delete_kept(directory, closed, choose, LastChange::write)
+}
+
+/// Deletes the oldest kept logs, as many as `choose` says from their numbers and sizes, and returns how many bytes and
+/// logs that were. The last change of them is noted with `write`.
+///
+/// Everything that deletes kept logs has to go through here, or the note would be missing. Several threads can do so. They
+/// take turns, so that the note is always about the change right before the oldest log that is left.
+fn delete_kept(
+    directory: &Path,
+    closed: &ClosedLogs,
+    choose: impl FnOnce(&[(u64, u64)]) -> usize,
+    write: impl Fn(&LastChange, &Path) -> io::Result<()>,
+) -> Result<(u64, usize), WalError> {
+    let _turn = closed.wait_for_turn();
+    let numbers = match on_disk(|| list(&directory.join(KEPT_DIRECTORY_NAME))) {
         Ok(numbers) => numbers,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok((0, 0)),
         Err(error) => return Err(error.into()),
     };
+    let sizes = numbers.into_iter().map(|number| {
+        let metadata = on_disk(|| fs::metadata(kept_path(directory, number)));
+        (number, metadata.map_or(0, |metadata| metadata.len()))
+    });
+    let mut going: Vec<_> = sizes.collect();
+    going.truncate(choose(&going));
+    let last = last_change_of(directory, closed, &going);
+    let is_unwritten = last.is_some_and(|last| on_disk(|| write(&last, directory)).is_err());
     let (mut freed, mut count) = (0, 0);
-    for number in numbers {
-        if freed >= needed {
-            break;
-        }
-        let path = kept_path(directory, number);
-        let len = on_disk(|| fs::metadata(&path)).map_or(0, |metadata| metadata.len());
-        match on_disk(|| fs::remove_file(&path)) {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+    let mut result = Ok(());
+    for (number, bytes) in going {
+        match on_disk(|| fs::remove_file(kept_path(directory, number))) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                result = Err(error.into());
+                break;
+            }
             _ => {
-                freed += len;
+                closed.forget(number);
+                freed += bytes;
                 count += 1;
             }
         }
     }
-    Ok((freed, count))
+    // A full disk has room for it now. Only a crash in between can lose it then. The logs go in any case, since that
+    // makes room. Without the note, a second check is missing when servers connect, and the primary says so.
+    if is_unwritten
+        && let Some(last) = last
+        && let Err(error) = on_disk(|| write(&last, directory))
+    {
+        warn!(
+            %error,
+            position = last.position,
+            "failed to note the last change of a log that was deleted"
+        );
+    }
+    result.map(|()| (freed, count))
+}
+
+/// Returns the last change of some logs that are about to be deleted, the oldest first. One that can't be read hides
+/// those before it, since they aren't right before the logs that stay.
+fn last_change_of(
+    directory: &Path,
+    closed: &ClosedLogs,
+    going: &[(u64, u64)],
+) -> Option<LastChange> {
+    for &(number, _) in going.iter().rev() {
+        let path = kept_path(directory, number);
+        match last_change::find(&path, number, closed) {
+            Ok(None) => {}
+            Ok(last) => return last,
+            Err(error) => {
+                warn!(%error, path = %path.display(), "failed to read the last change of a log before it is deleted");
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// Returns how many bytes the logs that are kept for replicas take.
@@ -354,8 +423,14 @@ pub fn live(directory: &Path, first_log: u64) -> Result<(Vec<LiveLog>, Vec<u64>)
     Ok((logs, missing))
 }
 
-/// Removes every log before `first_log`, whose contents are in segments. With `keep`, see [`retire`].
+/// Removes every log before `first_log`, whose contents are in segments, when an engine opens. With `keep`, a number of
+/// bytes, see [`retire`].
 pub fn remove_before(directory: &Path, first_log: u64, keep: Option<u64>) -> Result<(), WalError> {
+    let closed = ClosedLogs::default();
+    let keep = keep.map(|bytes| Keep {
+        bytes,
+        closed: &closed,
+    });
     for number in list(directory)? {
         if number < first_log {
             retire(directory, number, keep)?;
@@ -416,12 +491,55 @@ mod earlier_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{
+        cell::Cell,
+        fs,
+        io::{self, ErrorKind},
+        path::Path,
+    };
 
-    use nova_storage::{LogEnd, Wal};
+    use nova_storage::{LogEnd, LogPosition, Wal};
+    use nova_types::{Point, SeriesKey};
     use tempfile::tempdir;
 
-    use super::{live, parse_name, path, remove_before};
+    use super::{delete_kept, kept_bytes, kept_path, live, parse_name, path, remove_before};
+    use crate::last_change::{ClosedLogs, LastChange};
+
+    /// A disk can be so full that the note doesn't fit. The logs that go make room for it.
+    #[test]
+    fn a_note_that_does_not_fit_is_written_once_the_logs_are_gone() {
+        let directory = tempdir().unwrap();
+        let series: SeriesKey = "cpu".parse().unwrap();
+        fs::create_dir(directory.path().join(super::KEPT_DIRECTORY_NAME)).unwrap();
+        for number in 1..=3 {
+            let position = LogPosition {
+                stream: [1; 16],
+                term_number: 1,
+                term_id: [2; 16],
+                position: 2 * number - 2,
+            };
+            let path = kept_path(directory.path(), number);
+            let mut wal = Wal::create_at(path, Some(&position), None).unwrap();
+            for timestamp in 0..2 {
+                wal.append(&series, &Point::new(timestamp, 1.0)).unwrap();
+            }
+        }
+        let bytes = kept_bytes(directory.path());
+        let attempts = Cell::new(0);
+        let write = |last: &LastChange, to: &Path| {
+            attempts.set(attempts.get() + 1);
+            if kept_path(to, 2).exists() {
+                return Err(io::Error::from(ErrorKind::StorageFull));
+            }
+            last.write(to)
+        };
+        let closed = ClosedLogs::default();
+        let (freed, count) = delete_kept(directory.path(), &closed, |_| 2, write).unwrap();
+        assert_eq!((count, attempts.get()), (2, 2));
+        assert_eq!(freed + kept_bytes(directory.path()), bytes);
+        let last = LastChange::read(directory.path()).unwrap();
+        assert_eq!((last.stream, last.position), ([1; 16], 4));
+    }
 
     #[test]
     fn names_are_parsed_exactly() {

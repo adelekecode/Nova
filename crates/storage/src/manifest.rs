@@ -274,3 +274,76 @@ fn decode_body(mut reader: ByteReader<'_>, has_rollups: bool) -> Result<Manifest
     }
     Ok(manifest)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A manifest that could not be read again, or would say something that can't be, is not stored, and the one before
+    /// stays.
+    #[test]
+    fn a_manifest_that_cant_be_is_not_stored() {
+        let directory = tempfile::tempdir().unwrap();
+        let rollup = RollupProgress::new;
+        let valid = || Manifest {
+            generation: 1,
+            segments: vec![1, 2],
+            required: RequiredFiles::RULES,
+            rollups: vec![rollup(1), rollup(2)],
+            ..Manifest::default()
+        };
+        valid().store(directory.path()).unwrap();
+
+        let too_many = MAX_ROLLUPS as u64 + 1;
+        let done = RollupProgress {
+            done_segments: 3,
+            ..rollup(1)
+        };
+        let cases = [
+            (
+                "too many live segments",
+                Manifest {
+                    segments: (0..=MAX_SEGMENTS as u64).collect(),
+                    ..valid()
+                },
+            ),
+            (
+                "too many rollups",
+                Manifest {
+                    rollups: (0..too_many).map(rollup).collect(),
+                    ..valid()
+                },
+            ),
+            (
+                "the rules of the rollups aren't required",
+                Manifest {
+                    required: RequiredFiles::default(),
+                    ..valid()
+                },
+            ),
+            (
+                "the rollups are out of order",
+                Manifest {
+                    rollups: vec![rollup(2), rollup(1)],
+                    ..valid()
+                },
+            ),
+            (
+                "a rollup is done with more segments than there are",
+                Manifest {
+                    rollups: vec![done],
+                    ..valid()
+                },
+            ),
+        ];
+        for (reason, manifest) in cases {
+            let error = manifest.store(directory.path()).unwrap_err();
+            assert!(
+                matches!(error, StorageError::InvalidInput(found) if found == reason),
+                "{error}, not {reason}"
+            );
+            let stored = Manifest::load(directory.path()).unwrap();
+            assert_eq!(stored, Some(valid()), "{reason}");
+        }
+    }
+}
