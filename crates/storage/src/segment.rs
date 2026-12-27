@@ -23,7 +23,7 @@ use crate::{
     BlockFault, BlockStats, DamagedBlock, StorageError, damaged, files,
     format::{self, HEADER_BYTES},
     index::{self, BlockEntry, Checksums, MAX_BLOCK_POINTS, SeriesEntry},
-    index_copy::{self, Image},
+    index_copy::{self, CopyCheck, CopyFault, CopyState, Image},
     index_v2::{self, Header},
     repair::is_unreadable,
 };
@@ -201,7 +201,7 @@ impl Segment {
         path: PathBuf,
         share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
     ) -> Result<Self, StorageError> {
-        let copy = index_copy::read(&path)?;
+        let copy = index_copy::read(&path, index_copy::MAX_BYTES)?;
         let index = read_index(&path, &copy, share)?;
         Ok(Self::with_index(path, index, true))
     }
@@ -216,6 +216,44 @@ impl Segment {
     #[must_use]
     pub fn has_index_copy(&self) -> bool {
         index_copy::copy_path(self.path()).exists()
+    }
+
+    /// Compares the copy of the index with the file, and returns what is wrong with the copy, if anything is. If the
+    /// index in the file is damaged, the copy is all there is, and nothing can be said about it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, or if it isn't clear whether the copy can.
+    pub fn index_copy_fault(&self) -> Result<Option<CopyFault>, StorageError> {
+        let state = self.check_index_copy(&mut CopyCheck::default(), || false)?;
+        Ok(match state {
+            CopyState::Faulty(fault) => Some(fault),
+            CopyState::Intact | CopyState::Unfinished => None,
+        })
+    }
+
+    /// Does the same in steps, for a thread that has other work too. Goes on where `check` stopped, and stops again once
+    /// `is_over` says so, but always compares some more. `check` must have begun with this segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read, or if it isn't clear whether the copy can.
+    pub fn check_index_copy(
+        &self,
+        check: &mut CopyCheck,
+        is_over: impl FnMut() -> bool,
+    ) -> Result<CopyState, StorageError> {
+        if self.uses_copy {
+            return Ok(CopyState::Intact);
+        }
+        let path = self.path();
+        let file = open_file(path)?;
+        let (start, blocks_end) = self.index_parts;
+        let parts = (self.file_bytes(), start, blocks_end);
+        index_copy::compare(path, parts, check, is_over, |bytes, at| {
+            let read = Positioned::read_at(&file, bytes, at);
+            read.map_err(|error| StorageError::io(path, error))
+        })
     }
 
     /// Writes the copy of the index again from the file, after reading it back as a check. The copy can be missing
@@ -809,6 +847,10 @@ trait Positioned {
 
     /// Fills a buffer from a position in the segment.
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()>;
+
+    /// Returns whether the bytes from `start` to `end` are there to be read. Checked before memory is taken for
+    /// them, since a length can be wrong.
+    fn holds(&self, start: u64, end: u64) -> bool;
 }
 
 impl Positioned for File {
@@ -819,6 +861,13 @@ impl Positioned for File {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
         files::read_exact_at(self, buffer, offset)
     }
+
+    /// The length of a file comes from the system, so a part within it is there. A part beyond its end, which
+    /// only an index read from the copy can describe, fails to read, after its memory was taken. The lengths of
+    /// blocks are checked against their points for that.
+    fn holds(&self, _start: u64, _end: u64) -> bool {
+        true
+    }
 }
 
 impl Positioned for Image {
@@ -828,6 +877,12 @@ impl Positioned for Image {
 
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
         self.read_exact_at(buffer, offset)
+    }
+
+    /// The copy holds only the start and the end of the segment. Its length says where the end is, but that is
+    /// never believed as the size of a part: a part has to be in the copy.
+    fn holds(&self, start: u64, end: u64) -> bool {
+        self.holds(start, end)
     }
 }
 
@@ -843,7 +898,7 @@ fn read_index_or_copy(
     match read_index(path, file, &mut share) {
         Ok(index) => Ok((index, false)),
         Err(error) if is_damage(&error) => {
-            let copy = index_copy::read(path).and_then(|copy| {
+            let copy = index_copy::read(path, index_copy::MAX_BYTES).and_then(|copy| {
                 // Damage can shorten a file, but never lengthen it. So the copy is of another segment.
                 let len = file.len().map_err(|error| StorageError::io(path, error))?;
                 if len > copy.segment_len() {
@@ -947,16 +1002,30 @@ fn read_index_v1(
 }
 
 pub fn open_file(path: &Path) -> Result<File, StorageError> {
-    crate::watch::on_disk(|| File::open(path)).map_err(|error| StorageError::io(path, error))
+    crate::watch::on_disk(|| nova_wal::sync::open_regular(File::options().read(true), path))
+        .map_err(|error| {
+            // Something else has its name, such as a pipe, which would make reading wait.
+            if error.kind() == io::ErrorKind::InvalidData {
+                StorageError::damaged(path, "it isn't a regular file")
+            } else {
+                StorageError::io(path, error)
+            }
+        })
 }
 
-/// Reads part of a file. The range must lie within the file, which bounds the allocation.
+/// Reads part of a file, or of the copy of its index. Memory is taken only for a part that is there.
 fn read_bytes(
     path: &Path,
     file: &impl Positioned,
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>, StorageError> {
+    if start > end || !file.holds(start, end) {
+        return Err(StorageError::damaged(
+            path,
+            "a part of the index is not there",
+        ));
+    }
     let len = usize::try_from(end - start)
         .map_err(|_| StorageError::damaged(path, "a part is too large for this platform"))?;
     let mut bytes = vec![0; len];

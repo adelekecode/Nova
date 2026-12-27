@@ -146,7 +146,9 @@ Restore the file from a backup. If there is none, you can give up what was in it
 
 Points that clients delete with [`DELETE`](COMMANDS.md#deleting-points) can't be read anymore at once. A background
 thread then writes the files that still have them again: within minutes if at least half of a file was deleted, and
-otherwise after 23 hours, so that the values are gone within 24 hours. This can take longer if
+otherwise after 23 hours, so that the values are gone within 24 hours. If deletions reach half of
+[what can wait](rfcs/0013-deleting-points.md#limits), it writes all of these files again at once, to make room for
+others. The values can stay longer if
 
 - the server isn't running, or the disk is full or failing. `nova_failing` shows that.
 - a file is damaged. [Repairing it](#repairing-damaged-segments) removes its deleted points too.
@@ -262,12 +264,16 @@ nobody can find the password with it.
 | `read` | `RANGE`, `QUERY`, `EXPLAIN QUERY`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
 | `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `EXPLAIN` before one of these three, `EXPLAIN MERGE`, `ROLLUP SET`, `ROLLUP REMOVE`, `AUDIT`, `BACKUP`, and `REPLICA` |
-| `replicate` | `REPLICATE`, which only replicas send to their primary |
+| `replicate` | `REPLICATE` and `VOTE`, which servers that replicate send to each other |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
   in `--rights read,write,admin`. Everything else is refused with `NOPERM` and names the missing right.
 - **Rights are for the whole database.** They can't be limited to some series. Someone with `write` can also replace
   points that exist, and find out with `TS.CREATE` whether a series exists.
+- **`replicate` is for servers of the same operator.** It reads every point, and it moves the role of the primary: a
+  replica that takes over stops the writes of the primary, which then hands over. Should the replica not finish, a
+  primary without `failover = "on"` accepts no writes until `REPLICA PROMOTE FORCE`, since only voters could tell whether
+  the other one took over. Give it only to the users as which replicas and voters log in, `primary_user` and `voters_user`.
 - **Only use passwords that `nova-server password` made.** The hash of one that people can remember is guessed quickly.
 - A user can have two passwords. To change one without an interruption, add the new hash to the list, change the
   programs, and remove the old hash. A mistake in the file keeps the server from starting, and the error names the line.
@@ -556,10 +562,23 @@ replica has a write. It then:
 - gets a **full copy** of the new primary's data, puts it in place, and starts again by itself.
 
 **The copy needs room for a second copy of the data**, beside the first, which goes only once the copy is in place.
+Its check restores it next to the data, with segments that are second names (hard links) of the copy's own files, so
+that only its small files take room once more. A file system without hard links needs room for the copy twice, and
+so does the copy after one that failed its check because the disk was full.
 Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `copy_free_bytes`, `/status` shows
 `copy_waits_for_room`, and the server asks again after a minute, then after two, up to once an hour, or as soon as the
 disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
 full can't follow by itself after such a takeover.
+
+**A copy is checked before it takes the place of the data**, at the start that puts it in place. One that fails the
+check, for example because the replica's disk damaged it after it arrived, is deleted, and the replica keeps its data
+and its place in the stream, answers reads, and gets a new copy from its primary. It waits a minute before it joins
+again, then two, up to an hour for each copy in a row that failed. Meanwhile `REPLICA` shows `copy_failed_checks` and
+`copy_next_try_ms`, `/status` shows `copy_failed_check` with the reason and the time of the next try, the metric
+`nova_replication_failed_copies` counts them, and after a minute the replica's problem says that it doesn't follow and
+why. Its lag isn't known while it doesn't hear from its primary, and its votes go by the age of its data, as for any
+replica that doesn't follow. A copy that is put in place ends the count. A copy that can't be checked only because the
+disk is full isn't counted: the replica asks for the next one as soon as the disk has room for it.
 
 If its logs no longer have all of its own writes, it can't keep them, and it stays replaced: `REPLICA` shows
 `rejoin_failing=CHANGES_LOST`, and `/status` says why. Keep its data directory if the writes matter, and start a
@@ -933,8 +952,10 @@ but the original is kept in any case.
 **Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
 `<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,
 Nova reads the index from the copy and goes on. The log says so. Only blocks that are damaged themselves are lost then.
-The copy is removed together with its segment. Segments written by earlier versions get theirs in the background after
-the start.
+The copy is removed together with its segment. After each start, Nova compares every copy with its segment in the
+background. One that is missing, as with segments of earlier versions, damaged, or of another segment is written again;
+the log names the damaged ones, and `nova_index_copies_repaired_total` counts them. While the disk is short of space,
+none are written; Nova tries again every hour. If the index in the segment itself is damaged, nothing touches the copy.
 
 **A segment that is missing, or can't be read even with the copy of its index, doesn't stop the start.** It keeps its
 place, and the log names it. Reads that may need its points go on without them: if the copy of its index can still be

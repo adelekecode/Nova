@@ -138,10 +138,7 @@ pub(crate) fn read_one<T>(
     decode: &impl Fn(&Path, &[u8]) -> Result<T, StorageError>,
     pauses: &[Duration],
 ) -> Result<Copy<T>, StorageError> {
-    let read = damaged::read_again(path, pauses, |bytes| {
-        if bytes.len() as u64 > max_bytes {
-            return Err(StorageError::damaged(path, "file is too long"));
-        }
+    let read = damaged::read_again(path, max_bytes, pauses, |bytes| {
         Ok((decode(path, bytes)?, bytes.to_vec()))
     });
     match read {

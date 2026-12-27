@@ -8,8 +8,10 @@
 //! that a client writes waits for any of them.
 
 pub mod aside;
+mod bad_copy;
 mod clock;
 mod copy;
+mod diverged;
 mod failover;
 mod fit;
 mod frames;
@@ -42,7 +44,7 @@ use nova_replication::{
     StreamState, Terms, decide_join,
     failover::{Age, DataAge},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, futures::Notified, mpsc, watch};
 use tracing::{info, warn};
 
 use crate::{SharedEngine, admin::Audit, commands::Refusal};
@@ -125,14 +127,18 @@ pub struct Prepared {
     /// The primary that the settings name, which counts only for an empty data directory.
     replica_of: Option<String>,
     lost_copy: lost::LostCopy,
+    bad_copies: bad_copy::BadCopies,
 }
 
 /// Makes the settings for following the primary at an address, from the settings of this server.
 type Connect = Arc<dyn Fn(&str) -> anyhow::Result<nova_client::Options> + Send + Sync>;
 
+/// Length of the longest file with the state of replication, far more than any history of terms takes.
+const MAX_STATE_BYTES: u64 = 16 << 20;
+
 /// Reads the file `REPLICATION`, if there is one.
 fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
-    match fs::read(path) {
+    match nova_engine::read_whole(path, MAX_STATE_BYTES) {
         Ok(bytes) => Ok(Some(
             ReplicationState::decode(&bytes)
                 .with_context(|| format!("{} is damaged", path.display()))?,
@@ -252,6 +258,7 @@ pub fn prepare(
     };
     let wants_copy = rejoin::wants_copy(directory, state.role)?;
     let lost_copy = lost::at_start(directory, state.role, installed)?;
+    let bad_copies = bad_copy::at_start(directory, state.role);
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
     let follow = (state.role == Role::Replica)
         .then(|| client_options(&state.address, settings))
@@ -264,6 +271,7 @@ pub fn prepare(
         connect,
         wants_copy,
         lost_copy,
+        bad_copies,
         keep_log_bytes: settings
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory))
@@ -320,8 +328,8 @@ fn archive_options(
         // seem to reach back across that gap, so the stream ends here. The archived logs stay: a setting can be lost
         // by accident, and they carry the ID of their stream, so they are never taken for a later one. They go when
         // space runs short, or when a new archive reaches its limit.
-        if let Ok(bytes) = fs::read(&path)
-            && ReplicationState::decode(&bytes).is_ok_and(|state| state.role == Role::Off)
+        if let Ok(Some(state)) = read_state(&path)
+            && state.role == Role::Off
         {
             fs::remove_file(&path)
                 .with_context(|| format!("failed to delete {}", path.display()))?;
@@ -472,7 +480,7 @@ fn machine_name() -> String {
 fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
     let temporary = path.with_extension("new");
     let write = || -> io::Result<()> {
-        let mut file = File::create(&temporary)?;
+        let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&state.encode())?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
@@ -551,6 +559,10 @@ pub struct Following {
     pub failure: Option<String>,
     /// A change of the primary that the replica refused, until it stored one after it.
     pub refused: Option<refused::Refused>,
+    /// The newest file in `replaced` with points that a copy from the primary lacked, and what it holds, once known.
+    pub lacked: Option<(String, String)>,
+    /// The last time that the replica set its changes aside because the primary refused it with `DIVERGED`.
+    pub diverged: Option<diverged::Diverged>,
     /// Whether a connection is open.
     pub connected: bool,
     /// Set while a copy from the primary waits for room on the disk.
@@ -606,6 +618,8 @@ struct StateCell {
     role: AtomicU8,
     has_stream: AtomicBool,
     term: AtomicU64,
+    /// Wakes those that wait for the server to know its stream, once it does.
+    stream_known: Notify,
 }
 
 impl StateCell {
@@ -614,6 +628,7 @@ impl StateCell {
             role: AtomicU8::new(state.role.to_byte()),
             has_stream: AtomicBool::new(!state.stream.is_none()),
             term: AtomicU64::new(state.terms.last().number),
+            stream_known: Notify::new(),
             state: Mutex::new(state),
         }
     }
@@ -647,8 +662,10 @@ impl Drop for StateGuard<'_> {
             .store(self.state.terms.last().number, Ordering::Release);
         cell.role
             .store(self.state.role.to_byte(), Ordering::Release);
-        cell.has_stream
-            .store(!self.state.stream.is_none(), Ordering::Release);
+        let has_stream = !self.state.stream.is_none();
+        if !cell.has_stream.swap(has_stream, Ordering::AcqRel) && has_stream {
+            cell.stream_known.notify_waiters();
+        }
     }
 }
 
@@ -694,6 +711,8 @@ pub struct Hub {
     wants_copy: AtomicBool,
     /// Whether this replica asks for a copy because a segment can't be read, and when it may ask again.
     lost_copy: Mutex<lost::LostCopy>,
+    /// The copies in a row that failed their check at a start, and when this replica joins its primary again.
+    bad_copies: bad_copy::BadCopies,
     /// How far a copy from the primary that comes now is.
     copy_progress: copy::Progress,
     /// Closed while a person promotes this replica with its old data: a copy from the primary that completes meanwhile
@@ -714,7 +733,8 @@ pub struct Hub {
     rejoin_to: watch::Sender<Option<(u64, String)>>,
     /// Why this replaced server can't follow that primary yet, and when it tries again.
     rejoin_failing: Mutex<Option<rejoin::Failing>>,
-    /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
+    /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part, 6 before it
+    /// begins.
     #[cfg(test)]
     pub(super) copy_held_at: std::sync::atomic::AtomicU8,
     /// Where the copy that tests hold has arrived.
@@ -792,6 +812,7 @@ impl Hub {
             wants_copy,
             replica_of,
             lost_copy,
+            bad_copies,
         } = prepared;
         let (promotions, promotion_requests) = mpsc::channel(1);
         let hub = Arc::new(Self {
@@ -819,6 +840,7 @@ impl Hub {
             wants_copy: AtomicBool::new(wants_copy),
             replica_of,
             lost_copy: Mutex::new(lost_copy),
+            bad_copies,
             copy_progress: copy::Progress::default(),
             copy_gate: Mutex::new(false),
             copy_gate_opened: Condvar::new(),
@@ -1130,6 +1152,12 @@ impl Hub {
             || self.wants_copy.load(Ordering::Relaxed)
     }
 
+    /// Returns what completes once the server learns its stream, from its first copy or from the first changes of its
+    /// primary. Only those that wait already are woken, so it has to be created, and enabled, before the state is read.
+    pub(crate) fn stream_known(&self) -> Notified<'_> {
+        self.state.stream_known.notified()
+    }
+
     /// Waits until a copy from the primary waits to be put in place.
     pub async fn wait_for_copy(&self) {
         let mut ready = self.copy_ready.subscribe();
@@ -1156,6 +1184,13 @@ impl Hub {
     /// Returns what a replica knows about its primary.
     pub fn following(&self) -> Following {
         self.lock_following().clone()
+    }
+
+    /// Returns the copies in a row that failed their check, and when this replica joins its primary for a new one, while
+    /// it waits for that.
+    pub fn bad_copies_waiting(&self) -> Option<(bad_copy::BadCopies, u64)> {
+        let next = self.bad_copies.next_try_ms(refused::now_ms())?;
+        Some((self.bad_copies.clone(), next))
     }
 
     /// Returns the address of the primary that this replica follows.

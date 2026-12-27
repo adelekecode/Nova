@@ -50,7 +50,8 @@ pub struct UnpublishedFile {
 impl UnpublishedFile {
     pub fn create(path: PathBuf) -> Result<Self, StorageError> {
         let temporary = with_suffix(&path, TEMPORARY_SUFFIX);
-        let file = on_disk(|| File::create(&temporary))
+        // One that a crash left behind is replaced, and a link of that name isn't followed.
+        let file = on_disk(|| sync::create_replacing(&temporary))
             .map_err(|error| StorageError::io(&temporary, error))?;
         Ok(Self {
             path,
@@ -237,6 +238,44 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
     output.publish()
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static NO_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes hard links fail on this thread while `no_links` is set, as on a file system that has none.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn pretend_no_links(no_links: bool) {
+    NO_LINKS.with(|cell| cell.set(no_links));
+}
+
+/// Gives a file a second name, as a hard link.
+pub(crate) fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if NO_LINKS.with(std::cell::Cell::get) {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    on_disk(|| fs::hard_link(from, to))
+}
+
+/// The name of the file that [`can_link_in`] tries a link with.
+pub const LINK_TEST_NAME: &str = "LINK-TEST";
+
+/// Returns whether the file system of a directory gives a file a second name, as a hard link. Tries it with an empty
+/// file, which it deletes again.
+#[must_use]
+pub fn can_link_in(directory: &Path) -> bool {
+    let file = directory.join(LINK_TEST_NAME);
+    let link = with_suffix(&file, ".2");
+    // What a crash in the middle left.
+    let _ = fs::remove_file(&link);
+    let linked = on_disk(|| sync::create_replacing(&file)).and_then(|_| hard_link(&file, &link));
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_file(&file);
+    linked.is_ok()
+}
+
 /// Makes new names in a file's directory durable.
 pub fn sync_parent(path: &Path) -> Result<(), StorageError> {
     on_disk(|| sync::parent(path)).map_err(|error| StorageError::io(path, error))
@@ -281,6 +320,104 @@ pub fn disk_space(_: &Path) -> io::Result<DiskSpace> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Why a file isn't read, which says that it can't be what it should.
+#[derive(Debug)]
+struct NotReadWhole(&'static str);
+
+impl std::fmt::Display for NotReadWhole {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NotReadWhole {}
+
+/// Reads a whole file, once it is known to be a regular file of at most `max_bytes`. Anything else, such as a device, a
+/// pipe, or a link to one, can give any number of bytes or make reading wait, so it is refused before anything is read.
+/// So is a file that is too long, and reading stops one byte after the limit if it grows meanwhile.
+///
+/// # Errors
+///
+/// Returns an error of the kind [`io::ErrorKind::InvalidData`] for a file that isn't regular or is too long, and any
+/// error opening or reading it.
+pub fn read_whole(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    read_whole_after(path, max_bytes, |_| ())
+}
+
+fn refused(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, NotReadWhole(reason))
+}
+
+/// Opens a file to read it, once it is known to be a regular file of at most `max_bytes`, and returns it with its
+/// length.
+fn open_regular(path: &Path, max_bytes: u64) -> io::Result<(File, u64)> {
+    // Opening a pipe would wait for something to write to it.
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        File::from(rustix::fs::open(path, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(refused("is not a regular file"));
+    }
+    if metadata.len() > max_bytes {
+        return Err(refused("file is too long"));
+    }
+    Ok((file, metadata.len()))
+}
+
+/// Like [`open_regular`], but a file that can't be what it should is damaged.
+pub(crate) fn open_regular_or_damaged(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(File, u64), StorageError> {
+    open_regular(path, max_bytes).map_err(|error| as_damage(path, error))
+}
+
+/// Like [`read_whole`], with `prepare` called first with the open file.
+fn read_whole_after(
+    path: &Path,
+    max_bytes: u64,
+    prepare: impl FnOnce(&File),
+) -> io::Result<Vec<u8>> {
+    let (file, len) = open_regular(path, max_bytes)?;
+    prepare(&file);
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    io::Read::read_to_end(
+        &mut io::Read::take(file, max_bytes.saturating_add(1)),
+        &mut bytes,
+    )?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(refused("file is too long"));
+    }
+    Ok(bytes)
+}
+
+/// Like [`read_whole`], but a file that isn't read because it can't be what it should is damaged. `prepare` is called
+/// first with the open file.
+pub(crate) fn read_whole_or_damaged(
+    path: &Path,
+    max_bytes: u64,
+    prepare: impl FnOnce(&File),
+) -> Result<Vec<u8>, StorageError> {
+    read_whole_after(path, max_bytes, prepare).map_err(|error| as_damage(path, error))
+}
+
+/// Returns an error of opening or reading a file as damage if it says that the file can't be what it should.
+fn as_damage(path: &Path, error: io::Error) -> StorageError {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<NotReadWhole>())
+    {
+        Some(NotReadWhole(reason)) => StorageError::damaged(path, reason),
+        None => StorageError::io(path, error),
+    }
+}
+
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
@@ -311,7 +448,55 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{copy, disk_space, keep_as, keep_original};
+    use super::{copy, disk_space, keep_as, keep_original, read_whole};
+
+    #[test]
+    fn only_regular_files_up_to_a_length_are_read_whole() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("MANIFEST");
+        fs::write(&path, b"intact").unwrap();
+        assert_eq!(read_whole(&path, 6).unwrap(), b"intact");
+        let error = read_whole(&path, 5).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("too long"), "{error}");
+        let missing = read_whole(&directory.path().join("other"), 6).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert!(read_whole(directory.path(), 6).is_err());
+    }
+
+    /// Devices, pipes, and links to them could give any number of bytes, or make reading wait for ever.
+    #[cfg(unix)]
+    #[test]
+    fn devices_and_pipes_are_not_read_and_links_are_not_written_through() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        fs::write(path("elsewhere"), b"intact").unwrap();
+        symlink(path("elsewhere"), path("RULES")).unwrap();
+        assert_eq!(read_whole(&path("RULES"), 64).unwrap(), b"intact");
+        symlink("/dev/zero", path("MANIFEST")).unwrap();
+        let fifo = path("DELETIONS");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for name in ["MANIFEST", "DELETIONS"] {
+            let error = read_whole(&path(name), u64::MAX).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{name}");
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+        }
+
+        // A file that is written replaces a link of its name, and the file it pointed to stays as it was.
+        symlink(path("elsewhere"), path("TIMES.tmp")).unwrap();
+        let mut file = super::UnpublishedFile::create(path("TIMES")).unwrap();
+        file.write(b"new").unwrap();
+        file.publish().unwrap();
+        assert_eq!(fs::read(path("elsewhere")).unwrap(), b"intact");
+        assert_eq!(fs::read(path("TIMES")).unwrap(), b"new");
+        assert!(!fs::symlink_metadata(path("TIMES")).unwrap().is_symlink());
+    }
 
     #[cfg(unix)]
     mod parts {

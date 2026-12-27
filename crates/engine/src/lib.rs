@@ -1,6 +1,8 @@
 //! Nova's single-node time-series engine.
 
 mod backup;
+#[cfg(test)]
+mod bounded_reads_tests;
 mod checkpoint;
 mod commands;
 mod copies;
@@ -64,10 +66,10 @@ pub use commands::NEWEST_COMMAND;
 use commands::{Command, Record};
 pub use copies::{
     COPIES_DIRECTORY_NAME, CopyFile, INSTALLING_DIRECTORY_NAME,
-    MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, checksum as file_checksum,
-    install_copy, remove_copies,
+    MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, SET_ASIDE_DIRECTORY_NAME, check_copy,
+    checksum as file_checksum, install_copy, remove_copies, remove_restored_copy, remove_set_aside,
 };
-pub use deletions::MAX_DELETIONS;
+pub use deletions::{DeleteRequest, MAX_DELETIONS};
 use deletions::{Deletions, Files, Hidden};
 pub use descriptions::Description;
 use descriptions::Descriptions;
@@ -95,15 +97,16 @@ use nova_query::{
 pub use nova_storage::NEWEST_SEGMENT_VERSION;
 pub use nova_storage::{
     Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues,
-    GAPS_FILE_NAME, Gap, LiveSegment, LogRepair, LogReport, LogStart, LostBlock, MisdescribedBlock,
-    RepairOptions, RepairedSegment, SegmentCheck, StorageError, UnclearStart, UnknownRecords,
-    check_backup, needs,
+    GAPS_FILE_NAME, Gap, GapFault, LiveSegment, LogRepair, LogReport, LogStart, LostBlock,
+    MisdescribedBlock, RepairOptions, RepairedSegment, SegmentCheck, StorageError, UnclearStart,
+    UnknownRecords, check_backup, needs,
 };
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
     StoredRules, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
     store_rules, sync,
 };
+pub use nova_storage::{can_link_in, read_whole, sync::create_replacing};
 use nova_types::{
     InvalidLabels, LabelFilter, MetricName, Point, Retention, Selector, SeriesId, SeriesKey,
     is_stale_marker,
@@ -191,6 +194,11 @@ struct Shared {
     directory: PathBuf,
     signals: Arc<Signals>,
     rollup_signals: RollupSignals,
+    /// Held to note in memory how far a rollup is after a round, its own or one that the store learnt of. A read by the
+    /// name of a rollup that had to start again a few times because of that holds it to find its series and take its
+    /// view, so that no round is noted in between.
+    /// Locked after the files and before the memory.
+    round_records: RwLock<()>,
     /// Missing on systems that don't tell how much space is left.
     disk: Option<DiskWatch>,
     /// They also apply to the disk with the backups.
@@ -232,9 +240,9 @@ struct ActiveLog {
     changes: u64,
     /// The number and ID of the term that new logs belong to. Only counts with replication.
     term: (u64, [u8; 16]),
-    /// A command that is in the log, but whose file couldn't be stored. It is carried out again before anything
-    /// else is written.
-    unfinished: Option<Command>,
+    /// The command that is in the log, but whose file couldn't be stored, or all deletions that failed together. They
+    /// are carried out again before anything else is written.
+    unfinished: Option<Vec<Command>>,
     /// What waits for [`ActiveLog::unfinished`].
     after_unfinished: AfterUnfinished,
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
@@ -374,6 +382,12 @@ struct Hook {
     /// Replaces the time after which a merge that found no room tries again, unless room returns before.
     #[cfg(test)]
     room_period: Option<Duration>,
+    /// Replaces the time after which the copy of an index that couldn't be written is tried again.
+    #[cfg(test)]
+    copies_retry: Option<Duration>,
+    /// Replaces the time after which the notes of blocks that can't be read are read again.
+    #[cfg(test)]
+    notes_period: Option<Duration>,
     /// Replaces looking at the disk.
     #[cfg(test)]
     disk: Option<Box<dyn Fn() -> std::io::Result<DiskUse> + Send + Sync>>,
@@ -835,15 +849,28 @@ pub enum EngineError {
     /// together can have the same error.
     #[error(transparent)]
     NotCreated(Arc<StorageError>),
+    /// Storing several changes together failed, so none of them was made. Each of them has this error.
+    #[error(transparent)]
+    Together(Arc<Self>),
     /// A stored description is malformed. The message says how.
     #[error("invalid description of a series: {0}")]
     StoredDescription(String),
-    /// Too many deletions are waiting for their points to be removed, or too many points for the disk. Nothing was
-    /// deleted.
+    /// Too many deletions are waiting for their points to be removed. Nothing was deleted.
     #[error(
-        "too many deletions are waiting for their points to be removed, or points can't be moved to disk"
+        "too many deletions are waiting for their points to be removed from the files, which Nova does in the \
+         background; try again in about {} s", .wait.as_secs()
     )]
-    DeletionLimit,
+    DeletionLimit {
+        /// About how long it takes until there is room for more, in whole seconds.
+        wait: Duration,
+    },
+    /// A deletion has to wait until points in memory are on the disk, and the last attempt to move them there failed.
+    /// Nothing was deleted.
+    #[error(
+        "points can't be moved from memory to disk, and a deletion has to wait for that; Nova keeps trying, so try \
+         again later"
+    )]
+    CheckpointFailed,
     /// The name of a series or a label in a deletion is malformed. Nothing was deleted.
     #[error("a name in the deletion is not valid")]
     InvalidDeletion,
@@ -949,8 +976,10 @@ impl EngineError {
             Self::InvalidLabels(_) => "INVALID_LABELS",
             Self::DescriptionLimit => "SERIES_LIMIT",
             Self::NotCreated(error) => error.code(),
+            Self::Together(error) => error.code(),
             Self::StoredDescription(_) | Self::StoredDeletion(_) => "CORRUPT",
-            Self::DeletionLimit => "DELETION_LIMIT",
+            Self::DeletionLimit { .. } => "DELETION_LIMIT",
+            Self::CheckpointFailed => "CHECKPOINT_FAILED",
             Self::InvalidDeletion => "INVALID_DELETION",
             Self::MissingDeletions(_) => "MISSING_DELETIONS",
             Self::NeedsNewerVersion(_) => "NEEDS_NEWER_VERSION",
@@ -982,7 +1011,10 @@ impl EngineError {
     /// that this server's settings set, deletions that wait for their points to be removed, and a change that this
     /// version can't read, which a copy from the same primary can't help with either.
     #[must_use]
-    pub const fn needs_copy(&self) -> bool {
+    pub fn needs_copy(&self) -> bool {
+        if let Self::Together(error) = self {
+            return error.needs_copy();
+        }
         matches!(
             self,
             Self::RuleLimit
@@ -1108,6 +1140,7 @@ impl Engine {
         rules.get().rollups().check_progress(directory, &store)?;
         let deletions = Deletions::load(directory)?;
         store.skip_segments_before(deletions.next_segment());
+        warn_of_foreign_files(&store);
         store.remove_orphans()?;
         let keep_logs = replication.map(|options| options.keep_log_bytes);
         logs::remove_before(directory, store.first_log(), keep_logs)?;
@@ -1118,9 +1151,8 @@ impl Engine {
         memory.set_deletions(Arc::new(deletions));
         gaps.settle_stored(directory, &store);
         memory.learn_store(&mut store, gaps.wide());
-        let first_log = store.first_log();
         let ((logs, number, wal, missing), previous) =
-            open_logs(directory, first_log, last_deletion, &hook)?;
+            open_logs(directory, store.first_log(), last_deletion, &hook)?;
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
@@ -1147,6 +1179,7 @@ impl Engine {
             directory: directory.to_owned(),
             signals,
             rollup_signals: RollupSignals::default(),
+            round_records: RwLock::default(),
             disk,
             disk_limits,
             backups: Backups::default(),
@@ -1824,7 +1857,7 @@ impl Engine {
                 .iter()
                 .any(|result| result.as_ref().is_err_and(EngineError::is_storage_failure))
         {
-            log.unfinished = Some(command);
+            log.unfinished = Some(vec![command]);
         }
         results
     }
@@ -3177,7 +3210,16 @@ fn lock_existing_logs(data_directory: &Path) -> Result<(Vec<logs::LiveLog>, File
     fs::metadata(logs::path(data_directory, 0)).map_err(WalError::from)?;
     let lock = lock_data_directory(data_directory)?;
     let first_log = SegmentStore::read_first_log(&data_directory.join(SEGMENTS_DIRECTORY_NAME))?;
-    Ok((logs::live(data_directory, first_log)?.0, lock))
+    let (mut live, _) = logs::live(data_directory, first_log)?;
+    // After a loss of power during a switch, the log before can end torn while the newer one has writes. That isn't
+    // damage: a start settles it by itself (RFC 0012). So that log's end is read as open, as the start reads it.
+    let numbers: Vec<_> = live.iter().map(|log| log.number).collect();
+    if let Some((before, _)) = logs::unsettled(data_directory, &numbers, first_log)? {
+        for log in live.iter_mut().filter(|log| log.number == before) {
+            log.end = LogEnd::Open;
+        }
+    }
+    Ok((live, lock))
 }
 
 /// Writes copies of small files again that are missing, damaged, or older than the other copy, and says so. Returns how
@@ -3299,6 +3341,17 @@ fn lock_known_directory(directory: &Path) -> Result<File, EngineError> {
     let lock = lock_directory(directory)?;
     needs::check(directory, this).map_err(EngineError::NeedsNewerVersion)?;
     Ok(lock)
+}
+
+/// Says which files among the segments Nova didn't make, which it leaves as they are.
+fn warn_of_foreign_files(store: &SegmentStore) {
+    for path in store.foreign_files() {
+        warn!(
+            path = %path.display(),
+            "this file is named like a segment, but with a number that Nova never gives, or far above the segments it \
+             gives now, so it is left as it is"
+        );
+    }
 }
 
 /// Does the same for a directory that a backup is being restored to.

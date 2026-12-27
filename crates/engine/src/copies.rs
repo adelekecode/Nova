@@ -5,21 +5,23 @@
 //! engine has it open.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
     time::Instant,
 };
 
-use nova_storage::{Gap, StorageError, load_gaps, sync, uncovered};
-use nova_storage::{Wal, WalError};
+use nova_storage::{Backup, BackupFile, Gap, StorageError, load_gaps, sync, uncovered};
+use nova_storage::{Wal, WalError, WalFrame, WalRecord};
+use nova_types::{MetricName, NameKind, Point, Selector, SeriesKey};
 
 use crate::{
     Engine, EngineError, RestoreOptions,
     backup::{left_out_notes, name_at},
     files::at,
     logs,
-    restore::{MARKER_FILE_NAME, restore},
+    restore::MARKER_FILE_NAME,
 };
 
 /// Where a primary makes copies for replicas, in its data directory.
@@ -28,6 +30,8 @@ pub const COPIES_DIRECTORY_NAME: &str = "replica-copies";
 pub const INSTALLING_DIRECTORY_NAME: &str = "installing";
 /// Exists while the old data is gone and the new data is being moved in.
 pub const MOVING_FILE_NAME: &str = "MOVING-COPY";
+/// What [`INSTALLING_DIRECTORY_NAME`] is renamed to before it is deleted. Nothing in it is ever used.
+pub const SET_ASIDE_DIRECTORY_NAME: &str = "installing.old";
 
 /// A copy of a database for a replica.
 #[derive(Clone, Debug)]
@@ -119,6 +123,121 @@ impl Engine {
         Ok(uncovered(&theirs, &own).into_iter().cloned().collect())
     }
 
+    /// Calls `each` with the payloads of changes that write the points of this engine which `notes` name: those of a
+    /// series in its times, or of every series in them for a note about all series. Each payload is a batch, as a write
+    /// stores it. Returns how many points there were. A series is read in parts of at most [`POINTS_PER_READ`] points,
+    /// so that the memory that this takes stays bounded however many points there are.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment can't be read for another reason than damage, or what `each` returns.
+    pub fn points_in_notes<E: From<EngineError>>(
+        &self,
+        notes: &[Gap],
+        mut each: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<u64, E> {
+        let mut ranges: BTreeMap<SeriesKey, Vec<(i64, i64)>> = BTreeMap::new();
+        let mut every = Vec::new();
+        for note in notes {
+            match &note.series {
+                Some(series) => ranges
+                    .entry(series.clone())
+                    .or_default()
+                    .push((note.start, note.end)),
+                None => every.push((note.start, note.end)),
+            }
+        }
+        if !every.is_empty() {
+            for series in self.every_series() {
+                ranges.entry(series).or_default().extend(&every);
+            }
+        }
+        let mut batch = Batch::default();
+        for (series, mut times) in ranges {
+            times.sort_unstable();
+            let mut merged: Vec<(i64, i64)> = Vec::new();
+            for (start, end) in times {
+                match merged.last_mut() {
+                    Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
+            }
+            for (start, end) in merged {
+                self.read_in_parts(
+                    &series,
+                    start,
+                    end,
+                    POINTS_PER_READ,
+                    |points| -> Result<(), E> {
+                        for point in points {
+                            batch.add(&series, point, &mut each)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+        batch.flush(&mut each)?;
+        Ok(batch.points)
+    }
+
+    /// Returns every series that the index knows.
+    fn every_series(&self) -> Vec<SeriesKey> {
+        let mut found = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let part = self.shared.read_memory().index.names_after(
+                &NameKind::Metric,
+                after.as_deref(),
+                METRICS_PER_PART,
+            );
+            for counted in part.items {
+                let Ok(metric) = MetricName::new(counted.name) else {
+                    continue;
+                };
+                let selector = Selector {
+                    metric,
+                    matchers: Vec::new(),
+                };
+                let memory = self.shared.read_memory();
+                let ids = memory.index.select_without_patterns(&selector);
+                found.extend(ids.iter().filter_map(|&id| memory.index.key(id).cloned()));
+            }
+            match part.next {
+                Some(next) => after = Some(next),
+                None => return found,
+            }
+        }
+    }
+
+    /// Reads the points of a series between `start` and `end`, and calls `each` with them in order, in parts of at most
+    /// `max_points`: a part with more is read again in halves.
+    fn read_in_parts<E: From<EngineError>>(
+        &self,
+        series: &SeriesKey,
+        start: i64,
+        end: i64,
+        max_points: usize,
+        mut each: impl FnMut(Vec<Point>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut waiting = vec![(start, end)];
+        while let Some((start, end)) = waiting.pop() {
+            let read = self.start_range(series, start, end)?;
+            match read.finish_at_most(max_points)? {
+                Some(read) => each(read.points)?,
+                // Within one millisecond, a series has one point, and maybe one more until a merge.
+                None if start == end => each(self.range(series, start, end)?)?,
+                None => {
+                    let middle = i64::try_from((i128::from(start) + i128::from(end)).div_euclid(2))
+                        .unwrap_or(start);
+                    waiting.push((middle + 1, end));
+                    waiting.push((start, middle));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes a copy that [`Engine::make_copy`] made.
     ///
     /// # Errors
@@ -129,6 +248,57 @@ impl Engine {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&copy.path, error)),
             _ => Ok(()),
         }
+    }
+}
+
+/// How many points [`Engine::points_in_notes`] reads of a series at once.
+const POINTS_PER_READ: usize = 1 << 20;
+/// How many metrics [`Engine::points_in_notes`] lists at once, between which others may use the index.
+const METRICS_PER_PART: usize = 1000;
+
+/// Points that become the payload of one change, as a write would store them.
+#[derive(Default)]
+struct Batch {
+    records: Vec<WalRecord>,
+    bytes: usize,
+    /// How many points all batches had.
+    points: u64,
+}
+
+impl Batch {
+    fn add<E: From<EngineError>>(
+        &mut self,
+        series: &SeriesKey,
+        point: Point,
+        each: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let size = WalFrame::record_size(series);
+        if self.bytes + size > WalFrame::MAX_BATCH_BYTES
+            || self.records.len() >= usize::from(u16::MAX)
+        {
+            self.flush(each)?;
+        }
+        self.records.push(WalRecord {
+            series: series.clone(),
+            point,
+        });
+        self.bytes += size;
+        self.points += 1;
+        Ok(())
+    }
+
+    fn flush<E: From<EngineError>>(
+        &mut self,
+        each: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.records.is_empty() {
+            return Ok(());
+        }
+        let frame = WalFrame::batch(&self.records).map_err(EngineError::from)?;
+        each(frame.payload())?;
+        self.records.clear();
+        self.bytes = 0;
+        Ok(())
     }
 }
 
@@ -210,6 +380,102 @@ pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
     }
 }
 
+/// Checks the copy in `copy`, which has to be in `directory`, by restoring it next to the database, where
+/// [`install_copy`] takes it from. Nothing of the database changes. A copy that was checked before isn't checked again,
+/// nor one that [`install_copy`] has begun to move into place.
+///
+/// # Errors
+///
+/// Returns an error if the copy is damaged or can't be restored, for example because there is too little space. What
+/// was restored of it is deleted then.
+pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
+    name_in(directory, copy)?;
+    remove_set_aside(directory)?;
+    // The copy was checked before the old data went, and what was restored is moving into place, so none of it is
+    // restored again: an installation that was interrupted is only finished.
+    if directory.join(MOVING_FILE_NAME).exists() {
+        return Ok(());
+    }
+    let installing = directory.join(INSTALLING_DIRECTORY_NAME);
+    let restored = installing.exists() && !installing.join(MARKER_FILE_NAME).exists();
+    if restored && has_whole_copy(&installing, copy) {
+        return Ok(());
+    }
+    remove_restored_copy(directory)?;
+    let options = RestoreOptions {
+        keep_expired: true,
+        ..RestoreOptions::default()
+    };
+    match crate::restore::restore_copy(copy, &installing, options) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // The error says what is wrong. A part that stays would only take space until the next copy.
+            let _ = remove_restored_copy(directory);
+            Err(error)
+        }
+    }
+}
+
+/// Returns whether `installing` has every file in the list of the copy in `copy`, each segment as long as it was. One
+/// that was interrupted lacks some, and so can one that was partly deleted, whatever deleted it. One that was finished
+/// lacks some if segments were rewritten, and is only restored again then.
+fn has_whole_copy(installing: &Path, copy: &Path) -> bool {
+    let Ok(backup) = Backup::load(copy) else {
+        return false;
+    };
+    backup.files.iter().all(|entry| {
+        let path = entry.file.path(installing);
+        match entry.file {
+            BackupFile::Segment(_) => fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == entry.bytes),
+            _ => path.exists(),
+        }
+    })
+}
+
+/// Deletes what a restore of a copy left in `directory`, which a replica doesn't need. It gets another name first, in
+/// one step that is made durable, and only then is it deleted: what a stop in the middle leaves is never taken for a
+/// restore that was finished. If the rename fails, nothing is deleted.
+///
+/// # Errors
+///
+/// Returns an error if it can't be renamed or deleted.
+pub fn remove_restored_copy(directory: &Path) -> Result<(), EngineError> {
+    remove_set_aside(directory)?;
+    let installing = directory.join(INSTALLING_DIRECTORY_NAME);
+    match fs::rename(&installing, directory.join(SET_ASIDE_DIRECTORY_NAME)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        renamed => renamed.map_err(|error| at(&installing, error))?,
+    }
+    sync::directory(directory).map_err(|error| at(directory, error))?;
+    remove_set_aside(directory)
+}
+
+/// Deletes what [`remove_restored_copy`] renamed, if a stop came before it was deleted.
+///
+/// # Errors
+///
+/// Returns an error if it can't be deleted.
+pub fn remove_set_aside(directory: &Path) -> Result<(), EngineError> {
+    let set_aside = directory.join(SET_ASIDE_DIRECTORY_NAME);
+    match fs::remove_dir_all(&set_aside) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&set_aside, error)),
+        _ => Ok(()),
+    }
+}
+
+/// Returns the name of the entry in `directory` that `copy` is in.
+fn name_in(directory: &Path, copy: &Path) -> Result<std::ffi::OsString, EngineError> {
+    let name = copy
+        .strip_prefix(directory)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .map(|first| first.as_os_str().to_owned());
+    Ok(name.ok_or(StorageError::InvalidInput(
+        "a copy has to be in the data directory",
+    ))?)
+}
+
 /// Puts the copy in `copy` in place of the database in `directory`. Everything in `directory` is deleted except the
 /// names in `keep` and `copy` itself, which has to be in it. If this is interrupted, calling it again finishes it. No
 /// engine may have the directory open.
@@ -220,30 +486,10 @@ pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
 pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), EngineError> {
     let installing = directory.join(INSTALLING_DIRECTORY_NAME);
     let moving = directory.join(MOVING_FILE_NAME);
-    let copy_name = copy
-        .strip_prefix(directory)
-        .ok()
-        .and_then(|relative| relative.components().next())
-        .map(|first| first.as_os_str().to_owned())
-        .ok_or(StorageError::InvalidInput(
-            "a copy has to be in the data directory",
-        ))?;
+    let copy_name = name_in(directory, copy)?;
+    remove_set_aside(directory)?;
     if !moving.exists() {
-        let restored = installing.exists() && !installing.join(MARKER_FILE_NAME).exists();
-        let is_empty = fs::read_dir(&installing).is_ok_and(|mut entries| entries.next().is_none());
-        if !restored || is_empty {
-            match fs::remove_dir_all(&installing) {
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err(at(&installing, error));
-                }
-                _ => {}
-            }
-            let options = RestoreOptions {
-                keep_expired: true,
-                ..RestoreOptions::default()
-            };
-            restore(copy, &installing, options)?;
-        }
+        check_copy(directory, copy)?;
         // The old data goes first, so that nothing of it is mixed with the new.
         for entry in fs::read_dir(directory).map_err(|error| at(directory, error))? {
             let entry = entry.map_err(|error| at(directory, error))?;
@@ -263,7 +509,7 @@ pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), 
             removed.map_err(|error| at(&path, error))?;
         }
         sync::directory(directory).map_err(|error| at(directory, error))?;
-        File::create(&moving)
+        sync::create_replacing(&moving)
             .and_then(|_| sync::parent(&moving))
             .map_err(|error| at(&moving, error))?;
     }
