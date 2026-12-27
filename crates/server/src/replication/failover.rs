@@ -315,7 +315,11 @@ pub fn plan(directory: &Path, settings: &FailoverSettings) -> anyhow::Result<Opt
     let path = directory.join(VOTES_FILE_NAME);
     let stored = match fs::read(&path) {
         Ok(bytes) => {
-            Some(Votes::decode(&bytes).with_context(|| format!("{} is damaged", path.display()))?)
+            let decoded =
+                Votes::decode(&bytes).with_context(|| format!("{} is damaged", path.display()))?;
+            // A vote that was forgotten after a loss of power could be given twice in one term.
+            super::make_durable(&path)?;
+            Some(decoded)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context(format!("failed to read {}", path.display())),

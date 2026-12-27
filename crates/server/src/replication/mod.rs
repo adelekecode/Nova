@@ -240,7 +240,12 @@ pub fn prepare(
     }
     // Also true if an earlier start ended before the first log with positions, as its files are there.
     let had_data = state.role == Role::Primary && has_data(directory)?;
-    save_in(directory, &path, &state)?;
+    // As it was read, the file is only made durable, which needs no room on a full disk.
+    if fs::read(&path).is_ok_and(|bytes| bytes == state.encode()) {
+        make_durable(&path)?;
+    } else {
+        save_in(directory, &path, &state)?;
+    }
     let installed = if state.role == Role::Replica {
         copy::install(directory, &path, &mut state)?.is_some()
     } else {
@@ -466,6 +471,30 @@ fn machine_name() -> String {
         .nodename()
         .to_string_lossy()
         .into_owned()
+}
+
+/// Synchronizes a file that was just read, and its directory. A start that was killed after a new file took the place
+/// of the old one, and before the directory was synchronized, left the new one only in the memory of the system. Acting
+/// on it, and then losing power, would bring back the old one: a term, a role or a vote that this server had acted on
+/// would be gone. This needs no room on the disk.
+pub(super) fn make_durable(path: &Path) -> anyhow::Result<()> {
+    let synchronize = || -> io::Result<()> {
+        File::open(path)?.sync_all()?;
+        if let Some(directory) = path.parent() {
+            File::open(directory)?.sync_all()?;
+        }
+        Ok(())
+    };
+    synchronize().with_context(|| format!("failed to synchronize {}", path.display()))?;
+    #[cfg(test)]
+    MADE_DURABLE.with_borrow_mut(|made| made.push(path.to_path_buf()));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The files that [`make_durable`] synchronized on this thread.
+    pub(super) static MADE_DURABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Replaces the file, so that it is either the old one or the new one after a crash.
