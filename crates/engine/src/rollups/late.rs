@@ -132,12 +132,13 @@ impl<'v> Late<'v> {
             execution,
         };
         self.in_memory(series.id(), (start, end), &mut found)?;
-        let mut files = OpenFiles::default();
         let mut touched = Vec::new();
         for segment in &self.disk {
             let Some(stored) = segment.get(series.key()) else {
                 continue;
             };
+            // Only one file at a time, next to those that a query has open.
+            let mut files = OpenFiles::default();
             for block in stored.blocks(start, end) {
                 match add_touched(self.rule, &block, &mut files, &mut touched) {
                     // Its points can't be read, so the stored value stays.

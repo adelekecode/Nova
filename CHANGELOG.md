@@ -500,6 +500,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Many queries at once can't use up Nova's open files.** Each query opens up to 17 files, but only connections had
+  handles set aside for them. With many connections and a low limit for open files, queries failed with `Too many open
+  files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.
+  Where the system's limit is low, that leaves room for fewer connections than before, and the log says how many. Raise
+  `LimitNOFILE`, or lower `max_concurrent_queries`, for more. [Open files](docs/OPERATIONS.md#open-files)
 - **A query by the name of a rollup no longer leaves out a series while the rollup stores new values.** A series that
   had no values in the rollup yet, or whose values had all been deleted, could be missing from one answer if its points
   came late, into a period the rollup had already stored, and the rollup took them in during the query. The same could

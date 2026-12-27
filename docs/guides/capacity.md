@@ -85,9 +85,9 @@ Writes in batches cost less for each point than one point per request. The
 
 ## Connections
 
-`max_connections` allows 10,000 at once by default. Each needs a file handle, so Nova raises its limit for open files at
-the start. Under systemd, `LimitNOFILE` sets the most it can get. If that is less, Nova allows fewer connections and the
-log says how many.
+`max_connections` allows 10,000 at once by default. Each needs a file handle. Nova also needs 17 for each of
+`max_concurrent_queries`, and 256 for its own files, so it raises its limit for open files at the start. Under systemd,
+`LimitNOFILE` sets the most it can get. If that is less, Nova allows fewer connections and the log says how many.
 
 ## The disk's speed
 

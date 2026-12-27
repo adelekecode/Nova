@@ -603,9 +603,14 @@ starting the server again. This can't be promised if another program takes the s
 
 ### Open files
 
-Each connection needs a file handle. At startup, Nova raises its limit for open files to make room for `max_connections`
-and its own files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
-the log says how many.
+Each connection needs a file handle, and each query at once up to 17, for the files that it reads. Nova keeps 256 more
+for everything else, such as its log, merges, and copies for replicas. With the default 10,000 connections and 15 queries
+at once, that is 10,511.
+
+At startup, Nova raises its limit for open files to that number. If the system doesn't allow it (`ulimit -n`, or
+`LimitNOFILE` for systemd), Nova allows fewer connections, and the log says how many. There are two ways to get more:
+raise the system's limit, or lower `max_concurrent_queries`. Nova starts with any limit, but if it is too low for even one
+connection next to the queries and Nova's own files, many queries at once can fail with `Too many open files`.
 
 ## Backups
 

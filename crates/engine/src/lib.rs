@@ -128,6 +128,7 @@ pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, Snapsh
 use thiserror::Error;
 use tracing::{error, warn};
 pub use utc::UtcTime;
+pub use view::FILES_PER_QUERY;
 use view::View;
 
 const LOCK_FILE_NAME: &str = "nova.lock";

@@ -15,7 +15,8 @@ use nova_query::{
     Selection, Source, SourceError, Statistics, TimeRange,
 };
 use nova_storage::{
-    BlockPoints, MAX_BLOCK_POINTS, OpenFiles, Segment as DiskSegment, SegmentBlock, StorageError,
+    BlockPoints, MAX_BLOCK_POINTS, MAX_OPEN_FILES, OpenFiles, Segment as DiskSegment, SegmentBlock,
+    StorageError,
 };
 use nova_types::{LabelSet, MetricName, Selector, SeriesId, SeriesKey};
 
@@ -375,6 +376,10 @@ impl View {
 
 /// Most columns that a reader keeps for the next blocks it reads. Each holds at most one block, 64 KiB.
 const MAX_SPARE_COLUMNS: usize = 4;
+
+/// Most files of segments that one query has open at the same time: those of its reader, and one more while it looks for
+/// periods of a rollup whose points came late, or reads a damaged block again.
+pub const FILES_PER_QUERY: usize = MAX_OPEN_FILES + 1;
 
 /// Reads from a view.
 pub struct Reader<'a> {
