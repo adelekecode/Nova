@@ -17,6 +17,11 @@ The series have 8 labels, as Kubernetes adds them. The run goes through these st
    hasn't changed for `--quiet-seconds`.
 5. `restart`: Nova stops with SIGTERM and starts again. The time from its start until it takes connections is what
    rebuilding the index and reading the short log took.
+6. `before-kill` and `kill`, with `--kill-seconds`: writers send the last rate again for that long, then Nova ends with
+   SIGKILL and starts again. The table gives that start and the logs it replayed, which hold the points that hadn't
+   moved to a segment yet. `--segment-age-ms` sets how long they may wait, for comparing that setting.
+
+On Linux it also notes the bytes that Nova wrote to the disk in each phase, from `/proc`.
 
 Every `--sample-seconds`, and four times as often while it settles, it notes the process's resident memory and
 processor time, what the allocator says (with jemalloc, as the release build on Linux has it), `nova_memory_bytes`, and
@@ -374,6 +379,54 @@ START_MICROSECONDS = {250_000: 1.91, 500_000: 1.56, 1_000_000: 1.12}
 START_MARGIN = 1.3
 
 
+# Segments that merging leaves, by the rule of crates/engine/src/merge_policy.rs (RFC 0004): a segment's level is the
+# base-8 logarithm of its file's size, and once nothing waits, fewer than FAN_OUT = 8 segments are left for each level,
+# apart from finished ones of at least 512 MiB, which aren't merged again. The levels that a run can fill go from its
+# smallest segment up to the size of all its points together, so at most 7 times that many levels can be left. A start
+# reads each of them, so more segments than that would make it slower without the limit above noticing.
+MERGE_FAN_OUT = 8
+FINISHED_SEGMENT_BYTES = 512 * MIB
+
+
+def most_segments(sizes):
+    """The most segments that the merge rule leaves for these sizes, and the levels it counts."""
+    unfinished = [size for size in sizes if size < FINISHED_SEGMENT_BYTES]
+    finished = len(sizes) - len(unfinished)
+    if not unfinished:
+        return finished, 0
+
+    def level(size):
+        found = 0
+        while size >= MERGE_FAN_OUT ** (found + 1):
+            found += 1
+        return found
+
+    levels = level(sum(unfinished)) - level(min(unfinished)) + 1
+    return finished + (MERGE_FAN_OUT - 1) * levels, levels
+
+
+def disk_written(pid):
+    """The bytes that a process had written to the disk so far, as Linux counts them, or None elsewhere."""
+    with contextlib.suppress(OSError, ValueError):
+        for line in pathlib.Path(f"/proc/{pid}/io").read_text().splitlines():
+            if line.startswith("write_bytes:"):
+                return int(line.split()[1])
+    return None
+
+
+def log_bytes_on_disk(data):
+    """The bytes of all logs in a data directory: what a start replays."""
+    return sum(path.stat().st_size for path in pathlib.Path(data).glob("*.wal"))
+
+
+def segment_sizes(data):
+    """The sizes of the segment files in a data directory, or None without one."""
+    directory = pathlib.Path(data) / "segments" if data else None
+    if directory is None or not directory.is_dir():
+        return None
+    return [path.stat().st_size for path in directory.glob("*.seg")]
+
+
 def quiet_cores(rows):
     """The cores used between samples, at the tenth percentile: the cost while no segment is written or merged."""
     cores = []
@@ -468,22 +521,38 @@ def report(options, sampler, nova, phases):
             verdict = "shown (no measurement of this size to compare)"
         else:
             verdict = judge(cores, None, measured * CORES_MARGIN)
-        sentence = ("About a tenth of a core for moving points to disk at 10,000 per second" if rate == 10_000 else
-                    "A quarter to a half of a core for moving points to disk at 66,667 per second")
+        sentence = ("0.10 to 0.12 of a core for moving points to disk at 10,000 per second" if rate == 10_000 else
+                    "0.27 to 0.55 of a core for moving points to disk at 66,667 per second")
         if measured is not None:
             sentence += f"; measured {measured:.3f} cores in all, at most {measured * CORES_MARGIN:.3f}"
         add(f"Processor time in all at {rate:,} points per second, on a shared machine",
             f"{cores:.3f} cores at {reached:,.0f} points per second" if cores is not None else "-", sentence,
             f"rate not reached ({verdict})" if short else verdict)
+        if phase.get("disk_bytes") is not None and phase["confirmed"]:
+            add(f"Bytes written to the disk at {rate:,} points per second",
+                f"{phase['disk_bytes'] / phase['seconds'] / MIB:,.1f} MiB/s, "
+                f"{phase['disk_bytes'] / phase['confirmed']:,.0f} bytes for each point", "(shown, no sentence)", "shown")
+        resident = highest(sampler.of(f"rate-{rate}"), "resident_mib")
+        if resident is not None:
+            add(f"Highest resident memory at {rate:,} points per second", f"{resident:,.0f} MiB",
+                "(shown, no sentence)", "shown")
         if phase.get("log_bytes") is not None:
             each = phase["log_bytes"]
             add(f"Log for each point, 8 labels, at {rate:,} per second", f"{each:,.0f} bytes",
                 "About 210 with 8 (labels); a test of nova-wal checks the number", judge(each, 210 * 0.9, 210 * 1.1))
 
-    start = nova.starts[-1] if len(nova.starts) > 1 else None
+    sizes = phases.get("settle", {}).get("segment_sizes") or segment_sizes(getattr(nova, "data", None))
+    if sizes:
+        most, levels = most_segments(sizes)
+        add("Segments after merging", f"{len(sizes)} segments, {sum(sizes) / MIB:,.0f} MiB",
+            f"Fewer than 8 for each level of size; {levels} levels from {min(sizes) / MIB:,.1f} to "
+            f"{sum(sizes) / MIB:,.0f} MiB, so at most {most}", judge(len(sizes), None, most))
+
+    start = phases.get("restart", {}).get("start", nova.starts[1] if len(nova.starts) > 1 else None)
     # A start reads every segment's index and looks up each series in it, so it takes time for each series in each
     # segment. The segments are those at the end of `settle`, which the restart opens.
-    segments = int(settle[-1]["segments"]) if settle and settle[-1]["segments"] is not None else None
+    segments = len(sizes) if sizes else (
+        int(settle[-1]["segments"]) if settle and settle[-1]["segments"] is not None else None)
     each = START_MICROSECONDS.get(series, max(START_MICROSECONDS.values()))
     expected = series * segments * each * 1e-6 if segments else None
     add("Start after a clean stop, until it takes connections",
@@ -492,6 +561,14 @@ def report(options, sampler, nova, phases):
         f"1.1 to 1.9 µs for each series in each segment; measured {each:.2f} µs, so for {series:,} series in "
         f"{segments} segments at most {expected * START_MARGIN:.2f} s" if expected else "1.1 to 1.9 µs for each series in each segment",
         judge(start, None, expected * START_MARGIN) if expected else "shown")
+
+    killed = phases.get("kill")
+    if killed:
+        add("Start after SIGKILL, until it takes connections",
+            f"{killed['start']:.2f} s, with {killed['log_bytes'] / MIB:,.1f} MiB of logs to replay",
+            "(shown, no sentence)", "shown")
+    if options.segment_age_ms is not None:
+        add("max_segment_age_ms", f"{options.segment_age_ms:,}", "(set for this run)", "shown")
 
     lines = [
         f"### {series:,} series with 8 labels, max_memory_bytes {options.memory_gib} GiB",
@@ -503,6 +580,8 @@ def report(options, sampler, nova, phases):
         *(f"| {what} | {measured} | {sentence} | {verdict} |" for what, measured, sentence, verdict in rows),
     ]
     for name, phase in phases.items():
+        if "confirmed" not in phase:
+            continue
         answers = ", ".join(f"{kind} {count}" for kind, count in phase["answers"].items()) or "none"
         lines.append("")
         lines.append(f"- `{name}`: {phase['confirmed']:,} points confirmed and {phase.get('refused', 0):,} refused in "
@@ -523,6 +602,11 @@ def parse_arguments():
     parser.add_argument("--writers", type=int, default=4, help="processes that write")
     parser.add_argument("--readers", type=int, default=2, help="processes that ask queries in the phase `queries`")
     parser.add_argument("--query-seconds", type=float, default=60, help="how long the phase `queries` runs")
+    parser.add_argument("--segment-age-ms", type=int,
+                        help="max_segment_age_ms for Nova; without it, Nova's default")
+    parser.add_argument("--kill-seconds", type=float, default=0,
+                        help="after the restart, write this long at the last rate, end Nova with SIGKILL, and time the "
+                             "start that replays the logs; 0 leaves it out")
     parser.add_argument("--sample-seconds", type=float, default=2.0)
     parser.add_argument("--quiet-seconds", type=float, default=30,
                         help="how long nothing may change before the run counts as settled")
@@ -563,6 +647,8 @@ def main():
         "--max-memory-bytes", str(limit), "--max-series", str(max(options.series * 2, 1_000_000)),
         "--max-series-per-metric", str(options.series), "--max-values-per-label", str(options.series),
     ]
+    if options.segment_age_ms is not None:
+        arguments += ["--max-segment-age-ms", str(options.segment_age_ms)]
     nova = Nova(options.nova_server, work, types.SimpleNamespace(
         retention="87600h", expiry_delay_ms=60_000, nova_arguments=arguments))
     sampler = Sampler(nova, options.sample_seconds, work / "samples.csv")
@@ -575,12 +661,14 @@ def main():
         def phase(name, rate, seconds=None, readers=0):
             sampler.phase = name
             used, began = cpu_seconds(nova.process.pid), time.monotonic()
+            written = disk_written(nova.process.pid)
             first = metrics(nova)
             reading = run_readers(nova.address, options.series, readers, seconds) if readers else None
             confirmed, refused, answers = run_writers(nova.address, options.series, options.writers, rate, seconds)
             queries = reading() if reading else {}
             took = time.monotonic() - began
             used_after, last = cpu_seconds(nova.process.pid), metrics(nova)
+            written_after = disk_written(nova.process.pid)
             log_bytes = None
             points = (last["nova_points_written_total"] or 0) - (first["nova_points_written_total"] or 0)
             if points > 0 and last["nova_log_written_bytes_total"] is not None:
@@ -591,6 +679,7 @@ def main():
                 "memory": memory, "confirmed": confirmed, "refused": refused, "answers": answers, "seconds": took,
                 "cpu": None if used is None or used_after is None else used_after - used, "log_bytes": log_bytes,
                 "queries": queries,
+                "disk_bytes": None if written is None or written_after is None else written_after - written,
             }
             print(f"{name}: {confirmed:,} points confirmed, {refused:,} refused, in {took:.1f} s", flush=True)
 
@@ -604,13 +693,29 @@ def main():
         if not settle(sampler, options):
             failed = f"the run didn't settle within {options.settle_limit_seconds:g} seconds"
         sampler.fast = False
+        phases["settle"] = {"segment_sizes": segment_sizes(nova.data)}
         sampler.stop()
         sampler.phase = "restart"
         nova.stop()
         nova.start()
+        phases["restart"] = {"start": nova.starts[-1]}
         print(f"restart: Nova took connections after {nova.starts[-1]:.2f} s", flush=True)
         sampler.start()
         time.sleep(options.sample_seconds * 2)
+        if options.kill_seconds > 0 and rates:
+            # Writes for a while, then ends Nova with SIGKILL, so that the next start replays what the logs hold:
+            # the points that hadn't moved to a segment yet.
+            phase("before-kill", rates[-1], options.kill_seconds)
+            sampler.stop()
+            sampler.phase = "kill"
+            nova.stop(kill=True)
+            replayed = log_bytes_on_disk(nova.data)
+            nova.start()
+            phases["kill"] = {"start": nova.starts[-1], "log_bytes": replayed}
+            print(f"kill: Nova took connections after {nova.starts[-1]:.2f} s, with {replayed:,} bytes of logs",
+                  flush=True)
+            sampler.start()
+            time.sleep(options.sample_seconds * 2)
     except Exception as error:  # noqa: BLE001 - the table shows what was measured until then
         failed = f"{type(error).__name__}: {error}"
     finally:

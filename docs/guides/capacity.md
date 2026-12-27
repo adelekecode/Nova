@@ -76,20 +76,29 @@ same disk as its primary.
 
 ## Processors
 
-**Plan about 0.15 of one core for 10,000 points per second, and about one core for 66,667 points per second with
-many series, and then a core for each query that runs at once.** These numbers come from shared machines with four
-cores; a machine of your own may need less.
+**Plan a fifth of one core for 10,000 points per second, and one core for 66,667 points per second with many series,
+and then a core for each query that runs at once.** Measured were 0.14 of a core and 0.47 to 0.72, on shared machines
+with four cores; a machine of your own may need less.
 
 | What | How much |
 | --- | --- |
-| Taking points | 2 to 4 µs of processor time for each point, in batches. So one core takes about 250,000 points per second |
-| Moving points to disk, and merging | One thread of its own, apart from writes. About 10 µs for each series in each segment: about a tenth of a core at 10,000 points per second, and a quarter to a half at 66,667 points per second with 250,000 to 1,000,000 series |
+| Taking points | 2 to 4 µs of processor time for each point, in batches. So one core takes about 250,000 points per second, for taking them alone |
+| Moving points to disk, and merging | One thread of its own, apart from writes. About 10 µs for each series in each segment. Measured: 0.10 to 0.12 of a core at 10,000 points per second, and 0.27 to 0.55 at 66,667 points per second with 250,000 to 1,000,000 series |
 | Queries | `max_concurrent_queries` run at once, by default one less than the cores, but at least 4. Each uses one core |
 
 Each segment holds at most 10 seconds of points, so with many series, moving points to disk costs more than taking
 them. A segment has an entry for each series with a point in it, and merging writes those entries again. At 10,000
 points per second, a segment has 100,000 series with one point each, however many series there are. With fewer series
 than the points of 10 seconds, each series has several points in a segment, and the cost for each point falls.
+
+**With many series, the thread that moves points to disk is the limit, long before the cores are.** It is one thread,
+and more cores don't make it faster. With 1,000,000 series and 66,667 points per second it was busy most of the time;
+a point every 10 seconds from each of 1,000,000 series, 100,000 per second, would fill it, by the same measurements.
+Then segments wait in memory to be written: `segments_waiting` in `/status`, and the metric `nova_segments_waiting`,
+stay above 1, and `memory_bytes` rises. Once it reaches `max_memory_bytes`, writes wait until a segment is on disk, so
+answers to writes come later and Nova takes points only as fast as that thread writes them. They aren't refused for
+this; `nova_memory_wait_seconds_total` counts how long they waited. Alert on `nova_segments_waiting` above 1 for
+minutes, and plan fewer series for each server where it stays there.
 
 Writes in batches cost less for each point than one point per request. The
 [benchmarks](../../benchmarks/README.md) have the details.
@@ -145,8 +154,8 @@ while a merge wrote. On a disk as slow as the first, use `fast`, and leave room 
   counts. 2.7 times the 60 MB of the series is 162 MB, and on Linux with 1 GiB, Nova sets `max_memory_bytes` to 256 MiB
   by itself. Twice that is 512 MiB, so 1 GiB is enough.
 - Disk: 10,000 points per second × 31 days × 2 to 4 bytes is 54 to 107 GB. With the room to work, at least 120 GB.
-- Processors: about 0.15 of one core for writing: a few percent for taking the points, and a tenth for moving them
-  to disk. Two cores leave the rest to queries.
+- Processors: measured were 0.14 of one core for writing: 0.02 to 0.04 for taking the points, and 0.10 to 0.12 for
+  moving them to disk. Plan a fifth of a core. Two cores leave the rest to queries.
 
 **1,000,000 series with 8 labels, every 15 seconds, kept for 15 days:**
 
@@ -156,8 +165,9 @@ while a merge wrote. On a disk as slow as the first, use `fast`, and leave room 
   series is 3.6 GB, so set `max_memory_bytes` to 4 GiB. With the default of 2 GiB, Nova would refuse new series after
   about 600,000. Twice 4 GiB is 8 GiB of memory **(to be measured)**.
 - Disk: 66,667 points per second × 16 days × 2 to 4 bytes is 184 to 369 GB, so a disk of at least 400 GB.
-- Processors: about one core for writing: a quarter for taking the points, and up to three quarters for moving them
-  to disk, plus queries. Four cores or more.
+- Processors: at 66,667 points per second with 500,000 and 1,000,000 series, measured were 0.69 to 0.72 of one core
+  for writing: 0.15 to 0.24 for taking the points, and 0.48 to 0.55 for moving them to disk. Plan one core, plus
+  queries: four cores or more. The thread that moves points to disk is then busy most of the time, see above.
 
 ## Check it
 
