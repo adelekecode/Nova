@@ -564,7 +564,8 @@ replica has a write. It then:
 **The copy needs room for a second copy of the data**, beside the first, which goes only once the copy is in place.
 Its check restores it next to the data, with segments that are second names (hard links) of the copy's own files, so
 that only its small files take room once more. A file system without hard links needs room for the copy twice, and
-so does the copy after one that failed its check because the disk was full.
+so does the copy after one that failed its check because the disk was full. If the check of that copy fails for the same
+reason, the replica waits a minute before the next one, doubling up to an hour, and then asks again.
 Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `copy_free_bytes`, `/status` shows
 `copy_waits_for_room`, and the server asks again after a minute, then after two, up to once an hour, or as soon as the
 disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
@@ -584,6 +585,15 @@ If its logs no longer have all of its own writes, it can't keep them, and it sta
 `rejoin_failing=CHANGES_LOST`, and `/status` says why. Keep its data directory if the writes matter, and start a
 replica with an empty one. `/status` counts the files in `replaced/` as `replaced_changes`; `replaced_restored` counts
 files whose changes are part of the data again, which nobody needs to send.
+
+Without automatic failover, a primary that stopped while a replica took over comes back refusing writes, with
+`handover=waiting` in `REPLICA`, since it can't know whether the replica did. It goes on as the primary once that
+replica follows it again, and steps aside once the replica, as the new primary, calls it, which a new primary does with
+pauses that grow from a second to a minute. A primary that stopped before it began to hand over comes back as the
+primary and refuses that call. If the replica was forced meanwhile, both accept writes until a person sends
+`REPLICA OF <new primary>` to the old one; the new primary shows that as the problem
+[two servers accept writes](guides/problems/two-primaries.md). If neither can happen, `/status` says what a person can do: `REPLICA OF <new primary>`, or `REPLICA PROMOTE
+FORCE` if no other server took over. It never accepts writes only because time has passed.
 
 ### Disk space
 
@@ -620,9 +630,14 @@ starting the server again. This can't be promised if another program takes the s
 
 ### Open files
 
-Each connection needs a file handle. At startup, Nova raises its limit for open files to make room for `max_connections`
-and its own files. If the system doesn't allow that (`ulimit -n`, or `LimitNOFILE` for systemd), Nova allows fewer connections and
-the log says how many.
+Each connection needs a file handle, and each query at once up to 17, for the files that it reads. Nova keeps 256 more
+for everything else, such as its log, merges, and copies for replicas. With the default 10,000 connections and 15 queries
+at once, that is 10,511.
+
+At startup, Nova raises its limit for open files to that number. If the system doesn't allow it (`ulimit -n`, or
+`LimitNOFILE` for systemd), Nova allows fewer connections, and the log says how many. There are two ways to get more:
+raise the system's limit, or lower `max_concurrent_queries`. Nova starts with any limit, but if it is too low for even one
+connection next to the queries and Nova's own files, many queries at once can fail with `Too many open files`.
 
 ## Backups
 

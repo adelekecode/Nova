@@ -49,7 +49,20 @@ impl Hub {
         address: &str,
     ) -> Result<(String, Option<String>), Refusal> {
         let role = self.role();
-        refuse_role(role, false)?;
+        // A server that hands over and has nobody to wait for anymore, because it started that way or its replica's
+        // time is up, can't know whether the replica took over. A person decides: it goes on as a replaced one.
+        if role == Role::HandingOver
+            && let Some(left) = self.handover_running()
+        {
+            return Err(Refusal::new(
+                "NOT_REPLICA",
+                format!(
+                    "this server hands over to a replica; try again in {} seconds",
+                    left.as_secs()
+                ),
+            ));
+        }
+        refuse_role(role, role == Role::HandingOver)?;
         if role == Role::Primary && self.failover_promotes() {
             return Err(Refusal::new(
                 "FAILOVER_ON",
@@ -136,9 +149,11 @@ impl Hub {
         let was = state.role;
         let mut following = state.clone();
         following.role = Role::Replica;
+        following.handing_over_to = None;
         address.clone_into(&mut following.address);
         save(&self.path, &following)?;
         *state = following;
+        self.note_handover(None);
         drop(state);
         // A server that was replaced refuses writes already, and calculates no rollups.
         self.set_read_only(true);
@@ -606,7 +621,7 @@ pub(super) fn forget_copy(
 }
 
 /// Refuses `REPLICA OF` on a server that can't follow another one now. A primary stops writes first, and is then
-/// handing over.
+/// handing over, and so is a server that handed over and has nobody to wait for anymore.
 fn refuse_role(role: Role, stopped: bool) -> Result<(), Refusal> {
     let text = match role {
         Role::Replica | Role::Replaced | Role::Primary => return Ok(()),

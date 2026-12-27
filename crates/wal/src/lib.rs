@@ -4,6 +4,8 @@ mod changes;
 mod format;
 mod frames;
 mod moments;
+#[cfg(all(feature = "watch-sync", unix))]
+pub mod no_space;
 mod payload;
 mod repair;
 pub mod sync;

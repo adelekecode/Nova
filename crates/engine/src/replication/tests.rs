@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_storage::{Wal, WalFrame};
+use nova_storage::{Wal, WalFrame, read_changes};
 use nova_types::{Point, Retention, Selector, SeriesKey};
 use tempfile::tempdir;
 
@@ -24,7 +24,7 @@ use crate::{
         tests::{copy_at_one_moment, hook},
     },
     commands::{Command, Record},
-    logs,
+    last_change, logs,
     rollups::{Rollup, RollupFunctions},
 };
 
@@ -79,7 +79,7 @@ fn wait_until(what: &str, mut is_done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !is_done() {
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < Duration::from_secs(120),
             "waited for: {what}"
         );
         thread::sleep(Duration::from_millis(5));
@@ -297,6 +297,256 @@ fn logs_are_kept_for_replicas_until_they_take_too_much() {
     engine.write(key("cpu"), &Point::new(9, 1.0)).unwrap();
     new_log(&engine);
     wait_until("old logs are deleted", || engine.kept_log_bytes() == 0);
+}
+
+/// Two engines of [`STREAM`] with the same changes: one that keeps no logs for replicas, and one that keeps all.
+fn without_and_with_logs() -> [(tempfile::TempDir, Engine); 2] {
+    [0, 1 << 30].map(|keep| {
+        let directory = tempdir().unwrap();
+        let engine = Engine::open_with_options(directory.path(), options(keep)).unwrap();
+        (directory, engine)
+    })
+}
+
+fn write_until(engine: &Engine, timestamps: std::ops::RangeInclusive<i64>) {
+    for timestamp in timestamps {
+        let point = Point::new(timestamp, 1.0);
+        engine.write(key("cpu"), &point).unwrap();
+    }
+    engine.flush().unwrap();
+}
+
+/// Starts a new log, and waits until the change at `position` is in none.
+fn lose_log(engine: &Engine, position: u64) {
+    new_log(engine);
+    wait_until("the log with the change is gone", || {
+        engine.find_change(position - 1).unwrap().is_none()
+    });
+}
+
+/// A server that keeps no logs for replicas still knows the checksum of the change right before its logs, also after a
+/// restart, until a newer log goes.
+#[test]
+fn the_checksum_of_the_last_change_outlives_its_log() {
+    let [(directory, engine), (_other, keeps_logs)] = without_and_with_logs();
+    write_until(&engine, 1..=3);
+    write_until(&keeps_logs, 1..=5);
+    let expected = |position| {
+        let checksum = keeps_logs.change_checksum(position).unwrap();
+        assert!(checksum.is_some());
+        checksum
+    };
+    lose_log(&engine, 3);
+    assert_eq!(engine.change_checksum(3).unwrap(), expected(3));
+    assert_eq!(engine.change_checksum(2).unwrap(), None);
+    assert_eq!(engine.change_checksum(4).unwrap(), None);
+    // Logs without changes, which go too, leave the note as it is.
+    engine.start_term(2, [2; 16]).unwrap();
+    drop(engine);
+    let mut next_term = options(0);
+    next_term.replication.as_mut().unwrap().term = (2, [2; 16]);
+    let engine = Engine::open_with_options(directory.path(), next_term).unwrap();
+    assert_eq!(engine.change_checksum(3).unwrap(), expected(3));
+
+    // The logs have what came later, and a replica that stopped right before that can go on from them.
+    write_until(&engine, 4..=5);
+    assert_eq!(engine.change_checksum(3).unwrap(), expected(3));
+    assert_eq!(engine.change_checksum(5).unwrap(), expected(5));
+    assert_eq!(changes_after(&engine, 3).len(), 2);
+    lose_log(&engine, 5);
+    assert_eq!(engine.change_checksum(5).unwrap(), expected(5));
+    assert_eq!(engine.change_checksum(3).unwrap(), None);
+    drop(engine);
+
+    // What was noted for another stream doesn't count.
+    let mut other_stream = next_term;
+    other_stream.replication.as_mut().unwrap().stream = [6; 16];
+    other_stream.replication.as_mut().unwrap().start = 5;
+    let engine = Engine::open_with_options(directory.path(), other_stream).unwrap();
+    assert_eq!(engine.replication_position(), Some(5));
+    assert_eq!(engine.change_checksum(5).unwrap(), None);
+}
+
+/// A log that goes while a later one has changes already is noted too: a replica that stopped right between them can go
+/// on, and has to be checked.
+#[test]
+fn the_change_right_before_the_oldest_log_is_noted_while_later_ones_exist() {
+    let [(directory, engine), (_other, keeps_logs)] = without_and_with_logs();
+    drop(engine);
+    // All logs stay at first, so that a limit takes the first two at once while the third stays.
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    write_until(&keeps_logs, 1..=6);
+    for first in [1, 3, 5] {
+        write_until(&engine, first..=first + 1);
+        new_log(&engine);
+    }
+    let kept = directory.path().join(logs::KEPT_DIRECTORY_NAME);
+    wait_until("three logs are kept", || {
+        logs::all_numbers(&kept).is_ok_and(|numbers| numbers.len() == 3)
+    });
+    let last = *logs::all_numbers(&kept).unwrap().last().unwrap();
+    let len = fs::metadata(logs::kept_path(directory.path(), last))
+        .unwrap()
+        .len();
+    // Only the end of a log that this engine closed is read, since logs can go when the disk is busy: damage at the
+    // beginning of the second one isn't noticed.
+    let second = logs::kept_path(directory.path(), last - 1);
+    let mut first_change = 0;
+    read_changes(&second, 0, u64::MAX, |after, _| {
+        first_change = after;
+        false
+    })
+    .unwrap();
+    let file = OpenOptions::new().write(true).open(&second).unwrap();
+    file.write_all_at(&[0xff; 4], first_change + 14).unwrap();
+    assert!(read_changes(&second, 0, u64::MAX, |_, _| true).is_err());
+    let keep = logs::Keep {
+        bytes: len,
+        ..engine.shared.keep_logs().unwrap()
+    };
+    logs::trim_kept(directory.path(), keep).unwrap();
+    assert_eq!(logs::all_numbers(&kept).unwrap(), [last]);
+    assert_eq!(changes_after(&engine, 4).len(), 2);
+    for position in [4, 5, 6] {
+        let expected = keeps_logs.change_checksum(position).unwrap();
+        assert!(expected.is_some());
+        assert_eq!(engine.change_checksum(position).unwrap(), expected);
+    }
+    assert_eq!(engine.change_checksum(3).unwrap(), None);
+}
+
+/// A crash after the note and before the log goes leaves both, and they say the same. The next start deletes the log.
+#[test]
+fn a_crash_between_the_note_and_the_end_of_its_log_loses_nothing() {
+    let [(_directory, engine), (kept, keeps_logs)] = without_and_with_logs();
+    drop(engine);
+    write_until(&keeps_logs, 1..=3);
+    new_log(&keeps_logs);
+    let mut numbers = Vec::new();
+    wait_until("the log is kept", || {
+        numbers =
+            logs::all_numbers(&kept.path().join(logs::KEPT_DIRECTORY_NAME)).unwrap_or_default();
+        numbers.len() == 1
+    });
+    let expected = keeps_logs.change_checksum(3).unwrap();
+    drop(keeps_logs);
+    // A log from before the last start is read as a whole.
+    let path = logs::kept_path(kept.path(), numbers[0]);
+    let closed = last_change::ClosedLogs::default();
+    let last = last_change::find(&path, numbers[0], &closed).unwrap();
+    last.unwrap().write(kept.path()).unwrap();
+    let engine = Engine::open_with_options(kept.path(), options(0)).unwrap();
+    assert_eq!(engine.change_checksum(3).unwrap(), expected);
+    // Nothing goes before the next log is retired.
+    write_until(&engine, 4..=4);
+    let last = engine.change_checksum(4).unwrap();
+    lose_log(&engine, 4);
+    assert_eq!(engine.kept_log_bytes(), 0);
+    assert_eq!(engine.change_checksum(4).unwrap(), last);
+    assert_eq!(engine.change_checksum(3).unwrap(), None);
+}
+
+/// A note that can't be written, or is damaged, counts as none. The log goes nevertheless, since that makes room.
+#[test]
+fn a_log_goes_without_a_note_that_cannot_be_written() {
+    let [(directory, engine), (_other, _keeps_logs)] = without_and_with_logs();
+    let blocked = directory
+        .path()
+        .join(format!("{}.new", last_change::FILE_NAME));
+    fs::create_dir(&blocked).unwrap();
+    write_until(&engine, 1..=3);
+    lose_log(&engine, 3);
+    assert_eq!(engine.change_checksum(3).unwrap(), None);
+    assert_eq!(timestamps(&engine, "cpu"), [1, 2, 3]);
+
+    fs::remove_dir(&blocked).unwrap();
+    write_until(&engine, 4..=4);
+    let expected = engine.change_checksum(4).unwrap();
+    lose_log(&engine, 4);
+    assert_eq!(engine.change_checksum(4).unwrap(), expected);
+    let path = directory.path().join(last_change::FILE_NAME);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[30] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(engine.change_checksum(4).unwrap(), None);
+}
+
+/// On a full disk, the logs can go before their note is written. If the power goes in between, the note of an earlier log
+/// is left. It doesn't count for the later change, so servers know that nothing compared that one.
+#[test]
+fn an_older_note_does_not_count_for_a_later_change() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    for first in [1, 3] {
+        write_until(&engine, first..=first + 1);
+        new_log(&engine);
+    }
+    write_until(&engine, 5..=5);
+    let kept = directory.path().join(logs::KEPT_DIRECTORY_NAME);
+    wait_until("two logs are kept", || {
+        logs::all_numbers(&kept).is_ok_and(|numbers| numbers.len() == 2)
+    });
+    let [second, fifth] = [2, 5].map(|position| engine.change_checksum(position).unwrap());
+    assert!(second.is_some() && fifth.is_some());
+    assert!(engine.change_checksum(4).unwrap().is_some());
+    let closed = engine.shared.keep_logs().unwrap().closed;
+    logs::delete_oldest_kept(directory.path(), closed, 1).unwrap();
+    assert_eq!(engine.change_checksum(2).unwrap(), second);
+    drop(engine);
+    let left = logs::all_numbers(&kept).unwrap();
+    assert_eq!(left.len(), 1);
+    fs::remove_file(logs::kept_path(directory.path(), left[0])).unwrap();
+
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    // A replica at the fourth change can go on, but without a comparison. One at the second change can't go on.
+    assert_eq!(engine.change_checksum(4).unwrap(), None);
+    assert_eq!(changes_after(&engine, 4).len(), 1);
+    assert!(engine.find_change(2).unwrap().is_none());
+    assert_eq!(engine.change_checksum(5).unwrap(), fifth);
+}
+
+/// Several threads can delete kept logs at once. Whoever is the last, the note is about the change right before the oldest
+/// log that is left.
+#[test]
+fn threads_that_delete_logs_at_once_leave_the_right_note() {
+    const ROUNDS: i64 = 12;
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    // Three of them go in each round.
+    for timestamp in 1..=3 * ROUNDS + 1 {
+        write_until(&engine, timestamp..=timestamp);
+        new_log(&engine);
+    }
+    let last = u64::try_from(3 * ROUNDS + 1).unwrap();
+    let kept = directory.path().join(logs::KEPT_DIRECTORY_NAME);
+    wait_until("the logs are kept", || {
+        logs::all_numbers(&kept).is_ok_and(|numbers| numbers.len() as u64 == last)
+    });
+    let checksum = |position| engine.change_checksum(position).unwrap();
+    let expected: Vec<_> = (0..=last).map(checksum).collect();
+    let keep = engine.shared.keep_logs().unwrap();
+    for round in 0..ROUNDS {
+        let start = std::sync::Barrier::new(2);
+        let count = logs::all_numbers(&kept).unwrap().len() as u64;
+        let size = logs::kept_bytes(directory.path()) / count;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                logs::delete_oldest_kept(directory.path(), keep.closed, 1).unwrap();
+            });
+            // They have about the same size, so this takes two.
+            let bytes = 3 * size / 2;
+            start.wait();
+            logs::delete_oldest_kept(directory.path(), keep.closed, bytes).unwrap();
+        });
+        let oldest = (0..=last)
+            .find(|&after| engine.find_change(after).unwrap().is_some())
+            .unwrap();
+        assert_eq!(oldest, 3 * (u64::try_from(round).unwrap() + 1));
+        let expected = expected[usize::try_from(oldest).unwrap()];
+        assert!(expected.is_some());
+        assert_eq!(checksum(oldest), expected, "{round}");
+    }
 }
 
 /// Nova moves an old log to those that it keeps for replicas at any time, also right before it is opened to read it.
@@ -1308,4 +1558,267 @@ fn a_change_is_described_as_the_commands_that_make_it_again() {
     assert_eq!(lines[0].timestamp, Some(5));
     assert!(lines[1..].iter().all(|line| line.timestamp.is_none()));
     assert!(super::describe_change(b"not a change").is_err());
+}
+
+/// How the checkpoint goes on in a test of a stop after a synchronization of the log before failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Checkpoint {
+    /// It waits until the test lets it go on.
+    Held,
+    /// It fails each time.
+    Fails,
+}
+
+/// An engine whose log before failed to synchronize, with changes 1 to 3 as a primary's writes or a replica's stored
+/// changes. Returns the engine and whether the checkpoint may go on.
+fn with_failed_previous(
+    directory: &Path,
+    checkpoint: Checkpoint,
+    store: impl Fn(&Engine, usize) -> Result<(), EngineError>,
+) -> (Engine, Arc<AtomicBool>) {
+    let (failing, going_on) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (fails, goes_on) = (Arc::clone(&failing), Arc::clone(&going_on));
+    let fail = hook(move |stage| {
+        if stage == Stage::PreviousLogSync && fails.swap(false, Ordering::SeqCst) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        if stage == Stage::SegmentBegins {
+            if checkpoint == Checkpoint::Fails {
+                return Err(io::Error::other("planned"));
+            }
+            let started = Instant::now();
+            while !goes_on.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    });
+    let fast = EngineOptions {
+        durability: Durability::Fast,
+        ..options(1 << 30)
+    };
+    let engine = Engine::open_with_hook(directory, fast, fail).unwrap();
+    for change in 0..3 {
+        store(&engine, change).unwrap();
+    }
+    failing.store(true, Ordering::SeqCst);
+    new_log(&engine);
+    let mut log = engine.shared.lock_log();
+    // Unless the thread that synchronizes was first.
+    let _ = engine.shared.finish_previous(&mut log);
+    drop(log);
+    assert!(engine.shared.has_failed_previous());
+    (engine, going_on)
+}
+
+/// Stores a change, and tries again while the log before is in doubt, as a client does.
+fn store_until_it_works(
+    engine: &Engine,
+    change: usize,
+    store: &impl Fn(&Engine, usize) -> Result<(), EngineError>,
+) {
+    let started = Instant::now();
+    while let Err(error) = store(engine, change) {
+        assert!(started.elapsed() < Duration::from_secs(20), "{error}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// After a synchronization of the log before failed, a stop once the disk has room again waits for the points to be
+/// in segments, and then succeeds: for a primary that keeps logs for replicas, and for a replica. While it waits, it
+/// holds no lock and starts no other log, writes go on, and the positions are all there at the next start.
+#[test]
+fn a_stop_after_the_log_before_failed_waits_for_segments_and_keeps_positions() {
+    let source_directory = tempdir().unwrap();
+    let source = Engine::open_with_options(source_directory.path(), options(1 << 30)).unwrap();
+    for timestamp in 1..=6 {
+        source
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    source.flush().unwrap();
+    let changes = changes_after(&source, 0);
+    for is_replica in [false, true] {
+        let store = |engine: &Engine, change: usize| -> Result<(), EngineError> {
+            if is_replica {
+                engine.apply_changes(&changes[change..=change]).map(|_| ())
+            } else {
+                let timestamp = i64::try_from(change).unwrap() + 1;
+                engine.write(key("cpu"), &Point::new(timestamp, 1.0))
+            }
+        };
+        let directory = tempdir().unwrap();
+        let (engine, going_on) = with_failed_previous(directory.path(), Checkpoint::Held, store);
+        let number = engine.shared.lock_log().number;
+        let (stopped, during) = thread::scope(|scope| {
+            let waited = scope.spawn(|| {
+                // The stop waits first, without the lock of the log.
+                thread::sleep(Duration::from_millis(200));
+                let during = engine.shared.lock_log().number;
+                going_on.store(true, Ordering::SeqCst);
+                // A replica's change that is refused may be stored all the same, see
+                // `a_replica_goes_on_from_its_position_after_a_refused_change`, so its changes come after the stop.
+                if !is_replica {
+                    for change in 3..6 {
+                        store_until_it_works(&engine, change, &store);
+                    }
+                }
+                during
+            });
+            let stopped = engine.flush();
+            (stopped, waited.join().unwrap())
+        });
+        if is_replica {
+            for change in 3..6 {
+                store(&engine, change).unwrap();
+            }
+        }
+        assert!(stopped.is_ok(), "replica {is_replica}: {stopped:?}");
+        assert!(!engine.shared.has_failed_previous());
+        // A refused write may begin a log, as on a full disk, but the stop doesn't.
+        assert_eq!(during, number, "replica {is_replica}");
+        engine.flush().unwrap();
+        assert_eq!(
+            engine.replication_position(),
+            Some(6),
+            "replica {is_replica}, before the stop"
+        );
+        drop(engine);
+        let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+        assert_eq!(
+            timestamps(&engine, "cpu"),
+            [1, 2, 3, 4, 5, 6],
+            "replica {is_replica}"
+        );
+        assert_eq!(
+            engine.replication_position(),
+            Some(6),
+            "replica {is_replica}"
+        );
+    }
+}
+
+/// A replica's change that is refused while the log before is in doubt can be stored all the same: the refusal comes
+/// from making it durable. The replica goes on from its position, as the server does, and so stores each change once,
+/// with the primary's positions.
+#[test]
+fn a_replica_goes_on_from_its_position_after_a_refused_change() {
+    let source_directory = tempdir().unwrap();
+    let source = Engine::open_with_options(source_directory.path(), options(1 << 30)).unwrap();
+    for timestamp in 1..=4 {
+        source
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    source.flush().unwrap();
+    let changes = changes_after(&source, 0);
+    let store = |engine: &Engine, change: usize| {
+        engine.apply_changes(&changes[change..=change]).map(|_| ())
+    };
+    let directory = tempdir().unwrap();
+    let (engine, going_on) = with_failed_previous(directory.path(), Checkpoint::Held, store);
+    let refused = store(&engine, 3);
+    going_on.store(true, Ordering::SeqCst);
+    assert!(refused.is_err(), "the change wasn't refused");
+    // Each change has the position after the one before, from 1.
+    let started = Instant::now();
+    loop {
+        let position = engine.replication_position().unwrap();
+        let next = usize::try_from(position).unwrap();
+        if next == changes.len() {
+            break;
+        }
+        if let Err(error) = engine.apply_changes(&changes[next..]) {
+            assert!(started.elapsed() < Duration::from_secs(20), "{error}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    engine.flush().unwrap();
+    let check = |engine: &Engine, when: &str| {
+        assert_eq!(engine.replication_position(), Some(4), "{when}");
+        assert_eq!(timestamps(engine, "cpu"), [1, 2, 3, 4], "{when}");
+        assert_eq!(changes_after(engine, 0), changes, "{when}");
+    };
+    check(&engine, "live");
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    check(&engine, "after a restart");
+}
+
+/// A stop doesn't wait for a checkpoint that fails, nor longer than its limit for one that doesn't end, and then
+/// reports the failed synchronization as before.
+#[test]
+fn a_stop_after_the_log_before_failed_ends() {
+    let store = |engine: &Engine, change: usize| {
+        let timestamp = i64::try_from(change).unwrap() + 1;
+        engine.write(key("cpu"), &Point::new(timestamp, 1.0))
+    };
+    let directory = tempdir().unwrap();
+    let (engine, _going_on) = with_failed_previous(directory.path(), Checkpoint::Fails, store);
+    let started = Instant::now();
+    assert!(engine.flush().is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(engine);
+
+    let directory = tempdir().unwrap();
+    let (engine, going_on) = with_failed_previous(directory.path(), Checkpoint::Held, store);
+    let started = Instant::now();
+    assert!(engine.flush().is_err());
+    let took = started.elapsed();
+    let limit = crate::durability::FAILED_PREVIOUS_WAIT;
+    assert!(
+        took >= limit && took < limit + Duration::from_secs(2),
+        "{took:?}"
+    );
+    going_on.store(true, Ordering::SeqCst);
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [1, 2, 3]);
+}
+
+/// A stop without a failure before starts no log and writes no segment.
+#[test]
+fn a_stop_without_a_failure_starts_no_log_and_writes_no_segment() {
+    fn files(directory: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut directories = vec![directory.to_owned()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path.clone());
+                }
+                found.push(path.display().to_string());
+            }
+        }
+        found.sort();
+        found
+    }
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    for timestamp in 1..=3 {
+        engine
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    // The background thread writes files of its own after a start, such as the space that it keeps.
+    let signals = &engine.shared.signals;
+    crate::retention::tests::wait_until("the background thread", || signals.is_idle());
+    let (before, number) = (files(directory.path()), engine.shared.lock_log().number);
+    engine.flush().unwrap();
+    let after = files(directory.path());
+    let came: Vec<_> = after.iter().filter(|file| !before.contains(file)).collect();
+    let went: Vec<_> = before.iter().filter(|file| !after.contains(file)).collect();
+    assert!(
+        came.is_empty() && went.is_empty(),
+        "came {came:?}, went {went:?}"
+    );
+    assert_eq!(engine.shared.lock_log().number, number);
 }

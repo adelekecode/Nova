@@ -1863,7 +1863,7 @@ fn a_deletion_waits_for_the_disk_without_the_log() {
     // One fewer than make deletions wait, and none of them can reach the disk.
     for time in 0..MAX_WAITING_SEGMENTS - 1 {
         write(&engine, "cpu", [i64::try_from(time).unwrap()]);
-        engine.shared.write_memory().seal(None, None);
+        engine.shared.write_memory().seal(None, None, None);
         engine.shared.signals.request();
     }
     let engine = &engine;
@@ -1872,7 +1872,7 @@ fn a_deletion_waits_for_the_disk_without_the_log() {
         let log = engine.shared.lock_log();
         let deleting = scope.spawn(move || delete(engine, "cpu", (0, 0)));
         thread::sleep(Duration::from_millis(100));
-        engine.shared.write_memory().seal(None, None);
+        engine.shared.write_memory().seal(None, None, None);
         engine.shared.signals.request();
         drop(log);
         thread::sleep(Duration::from_millis(100));
@@ -1907,7 +1907,7 @@ fn a_rule_is_stored_while_deletions_wait_for_the_disk() {
     });
     for time in 0..MAX_WAITING_SEGMENTS {
         write(&engine, "cpu", [i64::try_from(time).unwrap()]);
-        engine.shared.write_memory().seal(None, None);
+        engine.shared.write_memory().seal(None, None, None);
         engine.shared.signals.request();
     }
     let engine = &engine;

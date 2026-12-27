@@ -663,6 +663,20 @@ impl Place {
 }
 
 /// Serves the database until the process is asked to stop.
+/// The settings for replication, with what the rest of the configuration says about this server.
+fn replication_settings(config: &ServerConfig) -> ReplicationSettings {
+    let mut settings = config.replication.clone();
+    // The addresses tell which of the voters this server is.
+    settings.failover.listen = [Some(&config.listen), config.tls_listen.as_ref()]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    // A copy from the primary is checked with the same limits as the database.
+    settings.disk = config.engine.disk;
+    settings
+}
+
 async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // The database stays untouched if this fails.
     let prepared = prepare(&config).await?;
@@ -699,24 +713,19 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         place.try_it()?;
     }
     tokio::pin!(shutdown);
-    let mut replication_settings = config.replication.clone();
+    let replication_settings = replication_settings(&config);
     if replication_settings.failover.witness && config.http_listen.is_some() {
         bail!("a witness has no data, so it answers no HTTP requests. Remove http_listen");
     }
-    // The addresses tell which of the voters this server is.
-    replication_settings.failover.listen = [Some(&config.listen), config.tls_listen.as_ref()]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
     // A replica starts again here once it received a copy of the whole database from its primary.
     loop {
-        let replication = prepare_replication(&config.data_dir, &replication_settings)?;
-        let engine = Arc::new(open_engine(
-            &config,
-            replication.as_ref(),
-            &replication_settings,
-        )?);
+        let opened =
+            open_when_there_is_room(&config, &replication_settings, &monitor, shutdown.as_mut())
+                .await?;
+        let Some((replication, engine)) = opened else {
+            return Ok(());
+        };
+        let engine = Arc::new(engine);
         let replication = replication.map(|prepared| Hub::start(prepared, &engine));
         if let Some(directory) = &config.backup_dir {
             engine.set_backup_directory(directory.clone());
@@ -772,6 +781,111 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         }
         close_engine(engine).await?;
     }
+}
+
+/// How often a start that waits for room on the disk says so again.
+const SAY_AGAIN: Duration = Duration::from_secs(300);
+/// How often a start that waits for room on the disk looks at the free space.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// The longest that a start that waits for room tries again after, if no space was freed meanwhile.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// Prepares replication and opens the database. A disk without room for what that writes first, such as the state of
+/// replication at the first start with it, doesn't end the server, which would need a person to start it again. It
+/// uses the space kept for a full disk, if there is any, and otherwise waits until there is room. Returns `None` if
+/// the server is asked to stop meanwhile.
+///
+/// A failed attempt may have read all the indexes and logs of a large database first, so the next one doesn't come at
+/// once. The free space is looked at every second, which costs nothing, and the start tries again as soon as more is
+/// free than when it failed. Without that, it tries again after as long as the failed attempt took, from a second up
+/// to a minute.
+async fn open_when_there_is_room<F: Future<Output = anyhow::Result<()>>>(
+    config: &ServerConfig,
+    settings: &ReplicationSettings,
+    monitor: &Monitor,
+    mut shutdown: std::pin::Pin<&mut F>,
+) -> anyhow::Result<Option<(Option<nova_server::Prepared>, Engine)>> {
+    let directory = &config.data_dir;
+    let mut said: Option<std::time::Instant> = None;
+    loop {
+        let began = std::time::Instant::now();
+        let opened = prepare_replication(directory, settings).and_then(|replication| {
+            let engine = open_engine(config, replication.as_ref(), settings)?;
+            Ok((replication, engine))
+        });
+        let error = match opened {
+            Ok(opened) => {
+                if said.is_some() {
+                    info!("there is room on the disk again, so the start goes on");
+                    monitor.wait_for_room(None);
+                }
+                return Ok(Some(opened));
+            }
+            Err(error) if is_disk_full(&error) => error,
+            Err(error) => return Err(error),
+        };
+        let took = began.elapsed();
+        match nova_engine::release_reserve(directory) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            // A new directory without room even for its lock file has no reserve either.
+            Err(locking) => {
+                let locking = anyhow::Error::new(locking);
+                if !is_disk_full(&locking) {
+                    return Err(locking);
+                }
+            }
+        }
+        let free = nova_engine::free_disk_bytes(directory);
+        let wait = took.clamp(LOOK_AGAIN, LONGEST_WAIT);
+        let why = format!("{error:#}");
+        if said.is_none_or(|at| at.elapsed() >= SAY_AGAIN) {
+            warn!(
+                free_bytes = free.unwrap_or(0),
+                needed = %why,
+                retry_after_seconds = wait.as_secs(),
+                see = "docs/guides/problems/disk-full.md",
+                "the disk is full, so the start waits until there is room, and tries again as soon as more is free"
+            );
+            said = Some(std::time::Instant::now());
+        }
+        monitor.wait_for_room(Some(why));
+        let waited = std::time::Instant::now();
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(LOOK_AGAIN) => {}
+                stopped = shutdown.as_mut() => {
+                    stopped?;
+                    return Ok(None);
+                }
+            }
+            if tries_again(
+                free,
+                nova_engine::free_disk_bytes(directory),
+                took,
+                waited.elapsed(),
+            ) {
+                break;
+            }
+        }
+    }
+}
+
+/// Whether a start that failed for lack of room tries again: as soon as more is free than when it failed, and
+/// otherwise once it has waited as long as the failed attempt took, at least a second and at most a minute, in case
+/// the free space was misread. `free` is what was free when it failed, and `now` what is free now, if known.
+fn tries_again(free: Option<u64>, now: Option<u64>, took: Duration, waited: Duration) -> bool {
+    let freed = free.zip(now).is_some_and(|(then, now)| now > then);
+    freed || waited >= took.clamp(LOOK_AGAIN, LONGEST_WAIT)
+}
+
+/// Whether something failed because the disk is full.
+fn is_disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == ErrorKind::StorageFull)
+    })
 }
 
 /// Opens the database with what replication has to tell it before, and says what to do if its logs are damaged.
@@ -906,7 +1020,34 @@ fn shutdown_signal() -> anyhow::Result<impl Future<Output = anyhow::Result<()>>>
 mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{ErrorKind, try_address};
+    use std::time::Duration;
+
+    use super::{ErrorKind, tries_again, try_address};
+
+    #[test]
+    fn a_start_that_waits_for_room_tries_again_once_more_is_free_or_after_as_long_as_it_took() {
+        let second = Duration::from_secs(1);
+        let (free, more) = (Some(4096), Some(8192));
+        // More free than when it failed: at once, however long the attempt took.
+        assert!(tries_again(free, more, 30 * second, second));
+        // As much or less: only after as long as the attempt took.
+        for now in [free, Some(0), None] {
+            assert!(!tries_again(free, now, 30 * second, 29 * second));
+            assert!(tries_again(free, now, 30 * second, 30 * second));
+        }
+        // At least a second, and at most a minute.
+        assert!(!tries_again(
+            free,
+            free,
+            Duration::from_millis(10),
+            Duration::from_millis(999)
+        ));
+        assert!(tries_again(free, free, Duration::from_millis(10), second));
+        assert!(!tries_again(free, free, 600 * second, 59 * second));
+        assert!(tries_again(free, free, 600 * second, 60 * second));
+        // What was free when it failed isn't known: only the time counts.
+        assert!(!tries_again(None, more, 30 * second, second));
+    }
 
     #[tokio::test]
     async fn trying_an_address_leaves_it_free() {

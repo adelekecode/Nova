@@ -279,8 +279,8 @@ return, except for these:
   includes points that have expired, but are still kept because the rollup doesn't have them yet. A point that
   comes late, or that is older than the newest ones of other series, counts at once too. The values of each function,
   such as `cpu:1m:max`, get it with the next round, within a period and a few minutes. If points of its period are
-  gone already, the value stays as it is. A replica has such values, and those of the periods before that of its newest
-  point, only once the primary has calculated and sent them. The same holds for the destination of `TS.CREATERULE`.
+  gone already, the value stays as it is. The same holds for the destination of `TS.CREATERULE`. A replica
+  answers the same way.
 - The values stay after their points have expired.
 - If a stored sum or count can't be read, an average leaves out the periods of both, and says what it lacks.
 
@@ -524,7 +524,12 @@ primary's by more than a minute, or its default `retention` from the primary's; 
 primary doesn't fit on its disk adds `copy_needs_bytes`, `copy_free_bytes` and `copy_next_try_ms`, a Unix time in
 milliseconds. One that waits after copies that failed their check adds `copy_failed_checks`, how many in a row, and
 `copy_next_try_ms`, and says why in its failure. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
-`rejoin_next_try_ms` unless only a person can go on. `replaced_changes` and `replaced_restored` count the files in
+`rejoin_next_try_ms` unless only a person can go on. A server that hands over adds `handover=running` while a replica
+takes over, or `handover=waiting` once it can't know whether one did, with `handover_to`, the replica's name, and
+`handover_term`, the term in which that replica follows it again if it didn't take over. A new primary adds
+`old_primary_writes`, the address of the primary that it followed, if that one answered its call that it never began
+to hand over and still accepts writes, or `old_primary_unknown`, if it can't tell that one, as when it is an older
+build or its address can't be used, so that it isn't known whether it accepts writes. `replaced_changes` and `replaced_restored` count the files in
 `replaced/`. With [automatic failover](#automatic-failover), names that start with `failover` show its mode, the term, and
 the primary that the voters chose, `voters_reachable` how many of them answer, and `lease_ms` how much longer the lease
 of a primary lasts. The last failure, if any, comes at the end. It needs the right `admin`, and without the setting
@@ -604,14 +609,20 @@ does, the answer is `OK` followed by what differs, for example `OK its default l
 30d`. A replica that hasn't heard from its primary since it started says that it couldn't compare.
 
 `REPLICA PROMOTE FORCE` sent to a server that was replaced, or that stopped while handing over, makes it the primary
-again, in a new term. Without [automatic failover](#automatic-failover), other replicas don't follow the new primary by
+again, in a new term. A server that stopped while handing over also goes on by itself once the replica that asked
+follows it again in the same term, and steps aside once that replica calls it as the new primary. A server that took
+over calls the one that it followed until it answers, also after `FORCE`, with pauses that grow from a second to a
+minute. A primary that never began to hand over refuses the call and goes on accepting writes, since it can't tell the
+caller from a copy of a replica's disk promoted elsewhere; the new primary then shows the problem
+[two servers accept writes](guides/problems/two-primaries.md), and `REPLICA OF` on the old one ends it. Without [automatic failover](#automatic-failover), other replicas don't follow the new primary by
 themselves: send them `REPLICA OF`. Both
 commands need the right `admin`.
 
 ### Following another primary
 
 `REPLICA OF <address>` makes a replica follow another primary, and makes an old primary a replica of the new one, also
-one that still accepts writes because it never heard of the promotion. First it asks the other server whether it has
+one that still accepts writes because it never heard of the promotion, or one that stopped while handing over. While a
+handover runs, it answers `NOT_REPLICA` with the seconds to wait. First it asks the other server whether it has
 every change of this one. An old primary stops accepting writes before it asks, and accepts them again if the answer is
 an error.
 
@@ -900,9 +911,9 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
 | `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
-| `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair |
+| `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair. The answer to a read or a write names the file, and the server's log says where it is |
 | `INCOMPLETE` | Points that the query needs can't be [read](OPERATIONS.md#repairing-damaged-segments), and the server is set to refuse such answers with `incomplete_answers` |
-| `IO` | A durable-storage I/O operation failed |
+| `IO` | Reading or writing a file failed. The answer to a read or a write names the file, and the server's log says where it is |
 
 ## Command-line client
 

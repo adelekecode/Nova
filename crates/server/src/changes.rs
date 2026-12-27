@@ -228,7 +228,7 @@ fn outcome(
 ) -> Result<(), Refusal> {
     let mut refusal = match answered {
         Ok(Ok(())) => return Ok(()),
-        Ok(Err(error)) => Refusal::from(error),
+        Ok(Err(error)) => Refusal::for_admin(error),
         Err(_) => Refusal::new("IO", "the server failed while it carried out this deletion"),
     };
     if refusal.code == "IO" {

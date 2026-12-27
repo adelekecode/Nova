@@ -60,8 +60,64 @@ pub struct Report {
     pub restored: (u64, u64),
     /// How the primary that the settings name differs from what this server does, which is no problem.
     pub replica_of: Option<String>,
+    /// What a server that hands over waits for.
+    pub handover: Option<HandoverReport>,
+    /// The address of the old primary that still accepts writes beside this new one, as it answered.
+    pub old_primary_writes: Option<String>,
+    /// The address of the old primary of which this new one can't know whether it accepts writes, and why.
+    pub old_primary_unknown: Option<(String, String)>,
     /// The newest file in `replaced` with points that a copy from the primary lacked, and what it holds.
     pub lacked: Option<(String, String)>,
+}
+
+/// A server that hands over, and what it waits for.
+#[derive(Clone, Debug)]
+pub struct HandoverReport {
+    /// The name of the replica that asked to take over, if one did.
+    pub to: Option<String>,
+    /// The term in which that replica follows again if it didn't take over.
+    pub term: u64,
+    /// The seconds that the handover which runs in this process can still take, or `None` once it waits: it started as
+    /// handing over, or its replica's time is up.
+    pub running_s: Option<u64>,
+    /// Whether the voters of automatic failover decide, rather than the replica or a successor.
+    pub voters_decide: bool,
+}
+
+/// Says that the old primary at `old` accepts writes beside this new one, and what a person can do.
+#[must_use]
+pub fn two_primaries_text(old: &str) -> String {
+    format!(
+        "the old primary {old} still accepts writes, since it never began to hand over before this server took over: two \
+         servers accept writes. REPLICA OF on it, naming this server, makes it follow and sets aside what only it has"
+    )
+}
+
+impl HandoverReport {
+    /// What it waits for, and what a person can do, for `/status`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let to = self.to.as_deref().unwrap_or("a replica");
+        if let Some(seconds) = self.running_s {
+            return format!("runs: {to} takes over, for at most {seconds} more seconds");
+        }
+        let goes_on = if self.voters_decide {
+            "The voters decide whether it goes on as the primary".to_owned()
+        } else if self.to.is_some() {
+            format!(
+                "It goes on as the primary once {to} follows it again in term {}, and refuses writes with REPLACED \
+                 once a new primary calls",
+                self.term
+            )
+        } else {
+            "It refuses writes with REPLACED once a new primary calls".to_owned()
+        };
+        format!(
+            "waits: it handed over to {to} and can't know whether that one took over. {goes_on}. A person can make it \
+             follow the new primary with REPLICA OF, or, if no other server took over, make it the primary again with \
+             REPLICA PROMOTE FORCE"
+        )
+    }
 }
 
 /// A replica, as its primary sees it.
@@ -313,7 +369,23 @@ impl Hub {
             set_aside,
             restored,
             replica_of: self.replica_of_differs(role),
+            handover: (role == Role::HandingOver).then(|| self.handover_report()),
+            old_primary_writes: self.old_primary_writes(),
+            old_primary_unknown: self.old_primary_unknown(),
             lacked: self.lacked(),
+        }
+    }
+
+    fn handover_report(&self) -> HandoverReport {
+        let state = self.lock_state();
+        HandoverReport {
+            to: state
+                .handing_over_to
+                .as_ref()
+                .map(|taker| taker.name.clone()),
+            term: state.terms.last().number,
+            running_s: self.handover_running().map(|left| left.as_secs()),
+            voters_decide: self.failover_promotes(),
         }
     }
 
@@ -527,6 +599,7 @@ impl Report {
             }
             line("copies", self.copies.to_string());
         }
+        self.describe_takeover(&mut line);
         self.describe_rejoin(&mut line);
         if let Some(failover) = &self.failover {
             line("failover", failover.mode.to_string());
@@ -557,6 +630,26 @@ impl Report {
             }
         }
         lines
+    }
+
+    /// Describes what a server that hands over waits for, and what a new primary knows of the old one.
+    fn describe_takeover(&self, line: &mut impl FnMut(&str, String)) {
+        if let Some(handover) = &self.handover {
+            line("handover", handover.describe());
+        }
+        if let Some(old) = &self.old_primary_writes {
+            line("old_primary_writes", two_primaries_text(old));
+        }
+        if let Some((old, why)) = &self.old_primary_unknown {
+            line(
+                "old_primary_unknown",
+                format!(
+                    "this server can't tell the old primary {old} that it took over, so it isn't known whether that one \
+                     still accepts writes: {why}. It calls again. REPLICA OF on the old one, naming this server, makes \
+                     sure"
+                ),
+            );
+        }
     }
 
     /// Describes why a replaced server doesn't follow the new primary yet, and the files in `replaced`.

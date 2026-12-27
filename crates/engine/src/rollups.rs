@@ -11,13 +11,15 @@ mod read;
 mod roller;
 mod round;
 mod series;
+mod told;
+pub use told::{FinishedRound, Rounds, WaitingRound};
 
 use std::{
     collections::HashMap,
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
+        atomic::{AtomicI64, Ordering::Relaxed},
     },
 };
 
@@ -127,16 +129,12 @@ pub struct RollupStatus {
 #[derive(Debug)]
 pub struct Times {
     last_visible: AtomicI64,
-    /// Whether the values came from a primary. Then nobody knows which points they have, until this server has
-    /// calculated all of them itself.
-    is_followed: AtomicBool,
 }
 
 impl Default for Times {
     fn default() -> Self {
         Self {
             last_visible: AtomicI64::new(i64::MIN),
-            is_followed: AtomicBool::new(false),
         }
     }
 }
@@ -151,14 +149,6 @@ impl Times {
     pub fn show_until(&self, last: i64) {
         self.last_visible.fetch_max(last, Relaxed);
     }
-
-    pub fn is_followed(&self) -> bool {
-        self.is_followed.load(Relaxed)
-    }
-
-    pub fn set_followed(&self, is_followed: bool) {
-        self.is_followed.store(is_followed, Relaxed);
-    }
 }
 
 /// A rollup that is ready to be used.
@@ -170,6 +160,8 @@ pub struct RollupRule {
     pub is_removed: bool,
     /// When it was created. Points that had expired by then don't count, because some may have been removed before.
     pub created: i64,
+    /// See [`StoredRollup::set_at`].
+    pub set_at: u64,
     pub rollup: Rollup,
     pub times: Arc<Times>,
     matcher: Matcher,
@@ -226,6 +218,7 @@ impl RollupRule {
             number: 0,
             is_removed: false,
             created,
+            set_at: 0,
             times: Arc::default(),
             rollup,
         })
@@ -368,14 +361,13 @@ pub struct Rollups {
     has_plain_names: bool,
     /// Those into one series that aren't removed, by that series.
     by_destination: HashMap<SeriesKey, Arc<RollupRule>>,
-    /// See [`StoredRules::next_rollup`](nova_storage::StoredRules::next_rollup).
+    /// The number for the next one. As long as the server runs, no other gets the same, since the threads and what a
+    /// primary said know rollups by their numbers.
     next: u64,
 }
 
 impl Rollups {
     fn new(list: Vec<Arc<RollupRule>>, next: u64) -> Self {
-        // Numbers start again once nothing can refer to the earlier ones.
-        let next = if list.is_empty() { 0 } else { next };
         let mut by_output = HashMap::new();
         let mut by_metric: HashMap<_, Vec<_>> = HashMap::new();
         let mut by_destination = HashMap::new();
@@ -419,6 +411,7 @@ impl Rollups {
             Ok(Arc::new(RollupRule {
                 number: stored.number,
                 is_removed: stored.is_removed,
+                set_at: stored.set_at,
                 ..RollupRule::new(rollup, stored.created)?
             }))
         });
@@ -433,12 +426,15 @@ impl Rollups {
             width_ms: rule.rollup.width_ms.unsigned_abs(),
             retention_ms: rule.rollup.retention.millis().map_or(0, u64::from),
             created: rule.created,
+            set_at: rule.set_at,
             functions: rule.rollup.functions,
             output: rule.rollup.output,
             selector: rule.rollup.selector.to_string(),
             name: rule.rollup.name.clone(),
         });
-        (stored.collect(), self.next)
+        // Nothing in the files refers to the earlier ones then, so numbers start again with the next start.
+        let next = if self.list.is_empty() { 0 } else { self.next };
+        (stored.collect(), next)
     }
 
     /// Returns whether there are none that aren't removed, so that nothing else has to be asked.
@@ -557,6 +553,7 @@ impl Rollups {
         if let Some(earlier) = list.iter_mut().find(is_same) {
             rule.number = earlier.number;
             rule.created = earlier.created;
+            rule.set_at = earlier.set_at;
             rule.times = Arc::clone(&earlier.times);
             *earlier = Arc::new(rule);
         } else {
@@ -576,6 +573,7 @@ impl Rollups {
             Ok(Arc::new(RollupRule {
                 number,
                 is_removed: true,
+                set_at: rule.set_at,
                 ..RollupRule::new(rule.rollup.clone(), rule.created)?
             }))
         });
@@ -694,7 +692,10 @@ impl Shared {
         (command, record): (&Command, Record<'_>),
         in_log: &mut bool,
     ) -> Result<(), EngineError> {
-        let rule = RollupRule::new(rollup.clone(), created)?;
+        let rule = RollupRule {
+            set_at: self.position_after(log, record)?,
+            ..RollupRule::new(rollup.clone(), created)?
+        };
         let name = rule.rollup.name.clone();
         let rules = self.rules.get();
         let mut existing = rules.rollups().active();

@@ -33,6 +33,7 @@ curl -s http://127.0.0.1:7423/status
 | [The newest backup has damaged blocks or lacks segments](backup-damaged.md) | **Yes** | Keep older backups |
 | **Replication** | | |
 | [A replica doesn't follow its primary](replica-not-following.md) | Not on the primary | Read the reason, which mostly is the network or space |
+| [Two servers accept writes](two-primaries.md) | **Yes** | Send `REPLICA OF` to the old primary |
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
 | [There are nearly too many series](many-series.md) | No | Find out where the series come from |

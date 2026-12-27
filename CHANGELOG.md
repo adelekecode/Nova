@@ -353,6 +353,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Errors of reads and writes name a file without saying where it is.** When a file can't be read or written, the answer
+  has its name and the reason, such as `I/O error on 00000000000000000017.seg: Too many open files`, in every protocol.
+  The log has the whole path, at most once a minute for each file, and `left_out` counts the errors in between. Answers to
+  commands that need the right `admin`, and `/status`, still have paths. [Error codes](docs/COMMANDS.md#formats-and-limits)
 - **Writes go on while a new log begins.** Nova begins a new log when the old one is full, and also for some commands.
   Before, all writes waited until the old log was on the disk. Now the new log takes them meanwhile, so with `fast` they
   don't wait for that. With `always` and `group`, a write is still confirmed only once both logs are durable up to it.
@@ -500,13 +504,43 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Many queries at once can't use up Nova's open files.** Each query opens up to 17 files, but only connections had
+  handles set aside for them. With many connections and a low limit for open files, queries failed with `Too many open
+  files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.
+  Where the system's limit is low, that leaves room for fewer connections than before, and the log says how many. Raise
+  `LimitNOFILE`, or lower `max_concurrent_queries`, for more. [Open files](docs/OPERATIONS.md#open-files)
+- **A start of a new term goes on when the disk is full for a moment.** A server with replication begins a new log when
+  its term or stream changed. If the disk had no space for it at that moment, the start was refused, and someone had to
+  start the server again. Now it starts, answers queries, and holds writes back until the new log exists, which the next
+  write and the server itself try again.
+- **A server with replication starts on a full disk.** Every start wrote the file `REPLICATION` again, so with no
+  space left at all the server ended, and someone had to start it again once there was room. Now a start only
+  synchronizes that file and `VOTES` with their directory, which needs no space. The first start with replication,
+  which has to store them and begin a log with positions, uses the space kept for a full disk, and otherwise waits
+  until more space is free, and goes on by itself within a second of that. See
+  [the guide](docs/guides/problems/disk-full.md#if-a-server-with-replication-waits-at-its-first-start).
+- **The error names the lock file when it can't be created**, as on a full disk, instead of the log.
+- **A primary that stopped while a replica took over no longer waits forever.** Before, it came back refusing writes and
+  `REPLICA OF`, and only `REPLICA PROMOTE FORCE` helped. Now it goes on as the primary once that replica follows it again
+  in the same term, and steps aside once the replica calls it as the new primary, which a new primary now does until the
+  old one answers, with pauses that grow from a second to a minute. A person can also make it follow the new primary
+  with `REPLICA OF`. It never accepts writes only because time has passed, and `REPLICA` and `/status` say what it waits
+  for. A primary that never began to hand over refuses that call and goes on accepting writes; the new primary then
+  says in `/status`, `REPLICA` and as a problem that two servers accept writes, until a person sends `REPLICA OF` to the
+  old one. With automatic failover, the voters decide, as before.
+- **A stop after the disk was full no longer ends with an error once there is room again.** After a log failed to
+  synchronize, its points count only once they are in segments. A stop that came before that reported the old failure,
+  although nothing was lost. Now the stop waits up to five seconds for the points to reach segments, and succeeds. It
+  reports the failure as before if the disk is still full, if the background thread fails, or if the time runs out. A
+  stop without such a failure is unchanged.
 - **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
   until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
   deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies
   keep failing, and `REPLICA`, `/status` and a metric say how many failed, why, and when it asks again. The check
   needs room only for the copy's small files, since its segments are restored as second names of the copy's files
   where the file system has hard links. A copy that can't be checked only because the disk is full is asked for again
-  once the disk has room for it and a check without links.
+  once the disk has room for it and a check without links, and only if that keeps failing does the replica wait longer
+  each time, from a minute up to an hour. The check keeps the same space free as the database, `min_free_disk_bytes`.
   [How copies work](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
 - **Lengths and counts in files are checked before memory is taken for them.** A file is read whole only once it is
   known to be a regular file of a length that it can have, and a number that Nova never writes makes a file count as
@@ -528,6 +562,12 @@ Nova has not had a release yet.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
+- **Servers with different changes notice it also when a log is gone.** When a replica connects, the primary compares
+  the last change of both. If either had deleted the log with that change, as with a small `replication_log_bytes`, it
+  compared only how many changes both had, and the replica went on although its data was different. Now a server notes
+  the checksum of that change before the log goes. If one of them still doesn't know it, as can happen once after an
+  upgrade, the replica goes on, and the primary writes a warning that this change wasn't compared. Nothing has to be done
+  then.
 - **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
@@ -556,8 +596,13 @@ Nova has not had a release yet.
   after them were missing from the destination of `TS.CREATERULE` and from queries by the name of a rollup, until the
   next round. Afterwards, `TS.RANGE` could also show the period that hadn't ended without `LATEST`. Now the periods that
   got points since the last round are calculated from the points, also when a point comes late, and only the points of
-  the source decide which period has ended, as in Redis. A replica still has old points in a rollup only once the
-  primary has sent the values.
+  the source decide which period has ended, as in Redis. A replica does the same: after each round, its primary tells
+  it which points the values have. So a replica that becomes the primary doesn't calculate them all again, and it keeps
+  expired points until the rollup has them, unless its disk is almost full.
+- **A replica no longer answers with the value of a part of a period.** Such a value is stored when a rollup is
+  calculated before its last period has ended. A replica took it for complete once newer points arrived, until its
+  primary sent the next one. Now it calculates such periods from its points, as its primary does. Once this
+  version has opened a database with replication and rollups, an earlier build can't open it reliably anymore.
 - **A rollup no longer lacks a period after a break.** If nothing was written for longer than points are kept, the last
   period from before could be missing from queries by the name of a rollup and from the destination of
   `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the

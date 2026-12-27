@@ -21,6 +21,7 @@ use crate::{
         DiskUse,
         tests::{FakeDisk, LIMITS},
     },
+    last_change::ClosedLogs,
     logs,
 };
 
@@ -512,6 +513,24 @@ fn open_with_kept_logs(
     engine
 }
 
+/// Returns the checksums of the changes up to `last`, by their positions.
+fn checksums(engine: &Engine, last: u64) -> Vec<Option<u32>> {
+    let checksums = (0..=last).map(|position| engine.change_checksum(position).unwrap());
+    checksums.collect()
+}
+
+/// Checks that an engine without some of its logs still knows the change right before those that are left, from which a
+/// replica can go on.
+fn check_noted(engine: &Engine, before: &[Option<u32>]) {
+    let is_left = |after: &u64| engine.find_change(*after).unwrap().is_some();
+    let oldest = (0..before.len() as u64).find(is_left).unwrap();
+    assert!(oldest > 0, "no log with changes went");
+    let expected = before[usize::try_from(oldest).unwrap()];
+    assert!(expected.is_some());
+    assert_eq!(engine.change_checksum(oldest).unwrap(), expected);
+    assert_eq!(engine.change_checksum(oldest - 1).unwrap(), None);
+}
+
 fn kept_logs(directory: &Path) -> Vec<String> {
     let kept = directory.join(logs::KEPT_DIRECTORY_NAME);
     let mut names: Vec<_> = fs::read_dir(kept).map_or_else(
@@ -542,6 +561,7 @@ fn a_shortage_that_half_of_the_kept_logs_solve_leaves_the_newer_half() {
     let disk = KeptDisk::new(1 << 40);
     let engine = open_with_kept_logs(directory.path(), &disk, |_| {});
     let before = kept_logs(directory.path());
+    let changes = checksums(&engine, 4);
     let kept = logs::kept_bytes(directory.path());
     // The disk thread wants 14,000 bytes: halfway between the limits of 8,000 and 20,000.
     disk.free.store(14_000 + kept / 2, Relaxed);
@@ -554,6 +574,7 @@ fn a_shortage_that_half_of_the_kept_logs_solve_leaves_the_newer_half() {
         before[before.len() - after.len()..],
         "the oldest go first"
     );
+    check_noted(&engine, &changes);
     commit(&engine, 10, 1.0);
 }
 
@@ -566,7 +587,7 @@ fn a_replica_reading_a_kept_log_that_goes_gets_a_copy() {
     let engine = open_with_kept_logs(directory.path(), &disk, |_| {});
     let mut cursor = engine.find_change(0).unwrap().unwrap();
 
-    logs::delete_oldest_kept(directory.path(), u64::MAX).unwrap();
+    logs::delete_oldest_kept(directory.path(), &ClosedLogs::default(), u64::MAX).unwrap();
     let mut payloads = Vec::new();
     let read = engine.read_changes(&mut cursor, 1 << 20, &mut payloads);
     assert!(read.is_err(), "{payloads:?}");
@@ -610,6 +631,7 @@ fn a_write_on_a_full_disk_makes_room_once_for_each_look() {
     wait_for("five kept logs", || kept_logs(directory.path()).len() == 5);
     let kept = logs::kept_bytes(directory.path());
     assert!(kept > 10_000, "{kept}");
+    let changes = checksums(&engine, 504);
     // Below the limit of 8,000 for writes, by less than the kept logs take.
     disk.free.store(7_000 + kept, Relaxed);
     disk.pause_after_a_look();
@@ -617,9 +639,10 @@ fn a_write_on_a_full_disk_makes_room_once_for_each_look() {
     assert_eq!(tries.load(Relaxed), 1);
     let left = kept_logs(directory.path());
     assert!(left.len() < 5, "{left:?}");
+    check_noted(&engine, &changes);
 
     // Nothing to delete anymore.
-    logs::delete_oldest_kept(directory.path(), u64::MAX).unwrap();
+    logs::delete_oldest_kept(directory.path(), &ClosedLogs::default(), u64::MAX).unwrap();
     disk.free.store(7_000, Relaxed);
     disk.paused.store(false, Relaxed);
     disk.pause_after_a_look();

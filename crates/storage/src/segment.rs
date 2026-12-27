@@ -64,7 +64,7 @@ pub enum BlockPoints {
 }
 
 /// Most files that one [`OpenFiles`] keeps open.
-const MAX_OPEN_FILES: usize = 16;
+pub const MAX_OPEN_FILES: usize = 16;
 
 /// An open segment: an immutable file holding the points of many series.
 ///

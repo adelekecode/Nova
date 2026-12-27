@@ -79,6 +79,23 @@ impl StorageError {
         }
     }
 
+    /// Returns the file or directory that the text of this error names, with its whole path.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Io { path, .. }
+            | Self::Damaged { path, .. }
+            | Self::DamagedBlock(DamagedBlock { path, .. })
+            | Self::UnsupportedVersion { path, .. }
+            | Self::MissingSegment(path)
+            | Self::MissingManifest(path)
+            | Self::NoBackup(path)
+            | Self::BackupExists(path)
+            | Self::BackupRunning(path) => Some(path),
+            Self::InvalidInput(_) => None,
+        }
+    }
+
     /// Returns whether the file is intact, but only a newer build can read it.
     #[must_use]
     pub fn needs_newer_version(&self) -> bool {

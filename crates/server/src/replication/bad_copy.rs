@@ -7,6 +7,10 @@
 //! make every copy fail. So the replica counts the copies in a row that failed, in a file that outlives a restart, and
 //! waits before it joins again: a minute after the first, doubling up to an hour. It answers reads meanwhile. A copy
 //! that is put in place deletes the file with the old data, which ends the count.
+//!
+//! A copy that fails its check because the disk was full is counted the same way in another file. Something else may
+//! have filled the disk for a while, so the first one in a row comes again as soon as the disk has room for it: only
+//! after the second does the replica wait, as long as after the first damaged copy, doubling from there.
 
 use std::{path::Path, time::Duration};
 
@@ -14,13 +18,13 @@ use anyhow::Context;
 use nova_replication::Role;
 use tracing::warn;
 
-use super::refused::now_ms;
+use super::{copy::ROOM_FAILED_NAME, refused::now_ms};
 
 /// The file, in the data directory, that counts the copies in a row that failed their check.
 pub const BAD_COPY_NAME: &str = "BAD-COPY";
 
 /// How long the replica waits after the first copy that failed, which doubles for each one after it.
-const FIRST_WAIT: Duration = if cfg!(test) {
+pub(super) const FIRST_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(2)
 } else {
     Duration::from_secs(60)
@@ -54,7 +58,22 @@ impl BadCopies {
     #[must_use]
     pub fn after_another(&self, now_ms: u64, reason: &str) -> Self {
         let copies = self.copies.saturating_add(1);
-        let wait = wait_after(copies);
+        Self::after(copies, wait_after(copies), now_ms, reason)
+    }
+
+    /// Returns what is known after another copy failed its check at `now_ms` because the disk was full.
+    #[must_use]
+    pub fn after_another_for_room(&self, now_ms: u64, reason: &str) -> Self {
+        let copies = self.copies.saturating_add(1);
+        let wait = if copies > 1 {
+            wait_after(copies - 1)
+        } else {
+            Duration::ZERO
+        };
+        Self::after(copies, wait, now_ms, reason)
+    }
+
+    fn after(copies: u32, wait: Duration, now_ms: u64, reason: &str) -> Self {
         let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         Self {
             copies,
@@ -121,13 +140,27 @@ impl BadCopies {
     ///
     /// Returns an error if the file is there, but can't be read.
     pub fn read(directory: &Path) -> anyhow::Result<Self> {
-        let path = directory.join(BAD_COPY_NAME);
-        match nova_engine::read_whole(&path, MAX_BYTES) {
-            Ok(bytes) => Ok(Self::decode(&bytes).unwrap_or_default()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(Self::default()),
-            Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
-        }
+        let bytes = read_file(&directory.join(BAD_COPY_NAME))?;
+        Ok(bytes
+            .and_then(|bytes| Self::decode(&bytes))
+            .unwrap_or_default())
+    }
+
+    /// Reads the copies in a row that failed their check because the disk was full. One that can't be read counts as
+    /// one, and so does the empty note or the one with a number that an earlier build wrote.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file is there, but can't be read.
+    pub fn read_for_room(directory: &Path) -> anyhow::Result<Self> {
+        let Some(bytes) = read_file(&directory.join(ROOM_FAILED_NAME))? else {
+            return Ok(Self::default());
+        };
+        let failed = Self::decode(&bytes).filter(|failed| failed.copies > 0);
+        Ok(failed.unwrap_or(Self {
+            copies: 1,
+            ..Self::default()
+        }))
     }
 
     /// Writes the file in `directory`, so that it outlives a crash.
@@ -149,21 +182,53 @@ impl BadCopies {
         next.write(directory)?;
         Ok(next)
     }
+
+    /// Counts a copy that failed its check now because the disk was full, and stores it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read or written.
+    pub fn count_another_for_room(directory: &Path, reason: &str) -> anyhow::Result<Self> {
+        let next = Self::read_for_room(directory)?.after_another_for_room(now_ms(), reason);
+        super::copy::write_durably(&directory.join(ROOM_FAILED_NAME), next.encode().as_bytes())?;
+        Ok(next)
+    }
 }
 
-/// Reads the count at a start. Only a replica waits. One that can't be read counts as none, since it only decides how
-/// long to wait for the next copy.
+/// Returns the bytes of the file at `path`, or `None` if it isn't there or too long to be one.
+fn read_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match nova_engine::read_whole(path, MAX_BYTES) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// Reads the count at a start: of copies that were damaged, or that failed because the disk was full, whichever makes
+/// the replica wait longer. Only a replica waits. One that can't be read counts as none, since it only decides how long
+/// to wait for the next copy.
 pub(super) fn at_start(directory: &Path, role: Role) -> BadCopies {
     if role != Role::Replica {
         return BadCopies::default();
     }
-    BadCopies::read(directory).unwrap_or_else(|error| {
-        warn!(
-            error = format!("{error:#}"),
-            "can't read how many copies in a row failed their check"
-        );
-        BadCopies::default()
-    })
+    let read = |count: fn(&Path) -> anyhow::Result<BadCopies>| {
+        count(directory).unwrap_or_else(|error| {
+            warn!(
+                error = format!("{error:#}"),
+                "can't read how many copies in a row failed their check"
+            );
+            BadCopies::default()
+        })
+    };
+    let damaged = read(BadCopies::read);
+    let for_room = read(BadCopies::read_for_room);
+    let now = now_ms();
+    if for_room.wait(now) > damaged.wait(now) {
+        for_room
+    } else {
+        damaged
+    }
 }
 
 /// Returns `text` on one line, and not much longer than a line of a log, since the file has a limit.
@@ -187,7 +252,12 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{BAD_COPY_NAME, BadCopies, FIRST_WAIT, MAX_REASON_CHARS, MAX_WAIT, wait_after};
+    use nova_replication::Role;
+
+    use super::{
+        BAD_COPY_NAME, BadCopies, FIRST_WAIT, MAX_REASON_CHARS, MAX_WAIT, ROOM_FAILED_NAME,
+        at_start, now_ms, wait_after,
+    };
 
     #[test]
     fn the_wait_doubles_up_to_its_limit() {
@@ -256,5 +326,66 @@ mod tests {
             fs::write(directory.join(BAD_COPY_NAME), damaged).unwrap();
             assert_eq!(BadCopies::read(directory).unwrap(), BadCopies::default());
         }
+    }
+
+    /// The first copy in a row that fails its check because the disk was full may come again at once: something else
+    /// may have filled the disk for a while. Each one after it waits, as long as a damaged copy one fewer.
+    #[test]
+    fn copies_that_fail_for_room_wait_only_after_the_first() {
+        let first = BadCopies::default().after_another_for_room(10_000, "DISK_FULL");
+        assert_eq!((first.copies, first.wait(10_000)), (1, None));
+        let second = first.after_another_for_room(20_000, "DISK_FULL");
+        assert_eq!((second.copies, second.wait(20_000)), (2, Some(FIRST_WAIT)));
+        let third = second.after_another_for_room(30_000, "DISK_FULL");
+        assert_eq!(
+            (third.copies, third.wait(30_000)),
+            (3, Some(FIRST_WAIT * 2))
+        );
+        // A clock that went back makes no wait longer.
+        assert_eq!(third.wait(0), Some(FIRST_WAIT * 2));
+        let many = (0..100).fold(third, |failed, _| {
+            failed.after_another_for_room(0, "DISK_FULL")
+        });
+        assert_eq!(many.wait(0), Some(MAX_WAIT));
+    }
+
+    /// The note counts the copies that failed for room in a row, and one that an earlier build wrote counts as one.
+    #[test]
+    fn copies_that_fail_for_room_are_counted_in_their_own_note() {
+        let directory = tempdir().unwrap();
+        let directory = directory.path();
+        assert_eq!(BadCopies::read_for_room(directory).unwrap().copies, 0);
+        let first = BadCopies::count_another_for_room(directory, "DISK_FULL").unwrap();
+        assert_eq!((first.copies, first.wait_ms), (1, 0));
+        let second = BadCopies::count_another_for_room(directory, "DISK_FULL").unwrap();
+        assert_eq!(second, BadCopies::read_for_room(directory).unwrap());
+        assert_eq!(second.copies, 2);
+        assert_eq!(BadCopies::read(directory).unwrap(), BadCopies::default());
+        for old in [&b""[..], b"18972532736\n", b"no number", b"0\n0\n0\n\n"] {
+            fs::write(directory.join(ROOM_FAILED_NAME), old).unwrap();
+            let read = BadCopies::read_for_room(directory).unwrap();
+            assert_eq!((read.copies, read.wait(now_ms())), (1, None), "{old:?}");
+            let next = BadCopies::count_another_for_room(directory, "DISK_FULL").unwrap();
+            let first_wait = u64::try_from(FIRST_WAIT.as_millis()).unwrap();
+            assert_eq!((next.copies, next.wait_ms), (2, first_wait), "{old:?}");
+        }
+    }
+
+    /// A start waits for the count that makes it wait longer.
+    #[test]
+    fn a_start_waits_after_damaged_copies_or_copies_that_failed_for_room() {
+        let directory = tempdir().unwrap();
+        let directory = directory.path();
+        assert_eq!(at_start(directory, Role::Replica), BadCopies::default());
+        BadCopies::count_another_for_room(directory, "DISK_FULL").unwrap();
+        assert_eq!(at_start(directory, Role::Replica).wait(now_ms()), None);
+        BadCopies::count_another(directory, "damaged").unwrap();
+        assert_eq!(at_start(directory, Role::Replica).reason, "damaged");
+        for _ in 0..2 {
+            BadCopies::count_another_for_room(directory, "DISK_FULL").unwrap();
+        }
+        let start = at_start(directory, Role::Replica);
+        assert_eq!((start.copies, start.reason.as_str()), (3, "DISK_FULL"));
+        assert_eq!(at_start(directory, Role::Primary), BadCopies::default());
     }
 }

@@ -17,7 +17,7 @@ use nova_storage::{Wal, WalError, WalFrame, WalRecord};
 use nova_types::{MetricName, NameKind, Point, Selector, SeriesKey};
 
 use crate::{
-    Engine, EngineError, RestoreOptions,
+    DiskLimits, Engine, EngineError, RestoreOptions,
     backup::{left_out_notes, name_at},
     files::at,
     logs,
@@ -381,14 +381,15 @@ pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
 }
 
 /// Checks the copy in `copy`, which has to be in `directory`, by restoring it next to the database, where
-/// [`install_copy`] takes it from. Nothing of the database changes. A copy that was checked before isn't checked again,
+/// [`install_copy`] takes it from. Nothing of the database changes. The restore leaves as much room on the disk as
+/// `disk` says, the same as the database once it is open. A copy that was checked before isn't checked again,
 /// nor one that [`install_copy`] has begun to move into place.
 ///
 /// # Errors
 ///
 /// Returns an error if the copy is damaged or can't be restored, for example because there is too little space. What
 /// was restored of it is deleted then.
-pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
+pub fn check_copy(directory: &Path, copy: &Path, disk: DiskLimits) -> Result<(), EngineError> {
     name_in(directory, copy)?;
     remove_set_aside(directory)?;
     // The copy was checked before the old data went, and what was restored is moving into place, so none of it is
@@ -404,6 +405,7 @@ pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
     remove_restored_copy(directory)?;
     let options = RestoreOptions {
         keep_expired: true,
+        disk,
         ..RestoreOptions::default()
     };
     match crate::restore::restore_copy(copy, &installing, options) {
@@ -447,6 +449,7 @@ pub fn remove_restored_copy(directory: &Path) -> Result<(), EngineError> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         renamed => renamed.map_err(|error| at(&installing, error))?,
     }
+    sync::step(&installing);
     sync::directory(directory).map_err(|error| at(directory, error))?;
     remove_set_aside(directory)
 }
@@ -458,7 +461,7 @@ pub fn remove_restored_copy(directory: &Path) -> Result<(), EngineError> {
 /// Returns an error if it can't be deleted.
 pub fn remove_set_aside(directory: &Path) -> Result<(), EngineError> {
     let set_aside = directory.join(SET_ASIDE_DIRECTORY_NAME);
-    match fs::remove_dir_all(&set_aside) {
+    match sync::remove_tree(&set_aside) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&set_aside, error)),
         _ => Ok(()),
     }
@@ -483,13 +486,18 @@ fn name_in(directory: &Path, copy: &Path) -> Result<std::ffi::OsString, EngineEr
 /// # Errors
 ///
 /// Returns an error if the copy is damaged, there is too little space, or a file can't be moved or deleted.
-pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), EngineError> {
+pub fn install_copy(
+    directory: &Path,
+    copy: &Path,
+    keep: &[&str],
+    disk: DiskLimits,
+) -> Result<(), EngineError> {
     let installing = directory.join(INSTALLING_DIRECTORY_NAME);
     let moving = directory.join(MOVING_FILE_NAME);
     let copy_name = name_in(directory, copy)?;
     remove_set_aside(directory)?;
     if !moving.exists() {
-        check_copy(directory, copy)?;
+        check_copy(directory, copy, disk)?;
         // The old data goes first, so that nothing of it is mixed with the new.
         for entry in fs::read_dir(directory).map_err(|error| at(directory, error))? {
             let entry = entry.map_err(|error| at(directory, error))?;
@@ -501,16 +509,14 @@ pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), 
                 continue;
             }
             let path = entry.path();
-            let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
-            removed.map_err(|error| at(&path, error))?;
+            sync::remove_tree(&path).map_err(|error| at(&path, error))?;
         }
         sync::directory(directory).map_err(|error| at(directory, error))?;
         sync::create_replacing(&moving)
-            .and_then(|_| sync::parent(&moving))
+            .and_then(|_| {
+                sync::step(&moving);
+                sync::parent(&moving)
+            })
             .map_err(|error| at(&moving, error))?;
     }
     if installing.exists() {
@@ -518,17 +524,22 @@ pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), 
             let entry = entry.map_err(|error| at(&installing, error))?;
             let target = directory.join(entry.file_name());
             fs::rename(entry.path(), &target).map_err(|error| at(&target, error))?;
+            sync::step(&target);
         }
         sync::directory(directory).map_err(|error| at(directory, error))?;
         fs::remove_dir(&installing).map_err(|error| at(&installing, error))?;
+        sync::step(&installing);
     }
     let copy_root = directory.join(&copy_name);
-    match fs::remove_dir_all(&copy_root) {
+    match sync::remove_tree(&copy_root) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(at(&copy_root, error)),
         _ => {}
     }
     fs::remove_file(&moving)
-        .and_then(|()| sync::directory(directory))
+        .and_then(|()| {
+            sync::step(&moving);
+            sync::directory(directory)
+        })
         .map_err(|error| at(&moving, error))?;
     Ok(())
 }

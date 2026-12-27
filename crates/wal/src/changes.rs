@@ -10,6 +10,7 @@ use crate::{
     HEADER_BYTES, LogPosition, WalError,
     format::{Format, START_BYTES},
     frames::{Frame, FrameReader, parse},
+    payload,
 };
 
 /// One thing that a log holds for replication.
@@ -19,6 +20,19 @@ pub enum Change<'a> {
     Position(LogPosition),
     /// The payload of a write, which counts as one change.
     Write(&'a [u8]),
+}
+
+impl<'a> Change<'a> {
+    /// Returns what a command holds, or `None` if it is something else, or one that this version can't read.
+    #[must_use]
+    pub fn command(&self) -> Option<&'a [u8]> {
+        let Self::Write(payload) = *self else {
+            return None;
+        };
+        payload::is_command(payload)
+            .then(|| payload::decode_command(payload).ok())
+            .flatten()
+    }
 }
 
 /// Passes what a salted log holds between the offsets `from` and `until` to `each`, in order, with the offset after it.

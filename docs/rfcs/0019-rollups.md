@@ -204,8 +204,55 @@ segments of each rollup next to the list of segments, so that a read sees all th
 before the frozen time keep their stored values. However many of these periods there are, and however far apart, a read
 goes through each block once for all of them, and what it calculates for them counts toward the limits of the query.
 
-A replica isn't told which points the values that it gets were calculated from. So it reads the stored values of all
-periods before that of its newest point, and those that haven't arrived from the primary yet are missing there.
+### On a replica
+
+The values reach a replica as writes. After those of a round, the primary writes a **record of the finished round**
+into its log, which replicas store like every change: the values of this rollup have every change up to a position in
+the stream. Both servers have the same changes at the same positions, but their segments don't end at the same ones.
+So each server notes for a new segment at which position it ended, and a replica is done with those of its segments
+that end at or before the position in the record. It takes over the complete and the frozen time as well. From then on,
+the same code answers queries on both: it reads what the values have, and calculates from the points what came later.
+A replica that becomes the primary goes on from there, and calculates only what came after the last record.
+
+| Size | Field of the record |
+| ---: | --- |
+| 1 | 9, the kind of the [command](0021-replication.md) |
+| 4 and variable | Length and text of the name |
+| 8 | The position after the `ROLLUP SET` that added the rollup, `u64`, or 0 if the primary doesn't know it |
+| 8 | The position that the values cover, `u64`, or 0 if the primary doesn't know it |
+| 8 | The complete time, `i64` |
+| 8 | The frozen time, `i64` |
+| 1 | 1 if no deletion before the record waits for values of this rollup, otherwise 0, or if the record doesn't say |
+
+- **The name alone doesn't say which rollup it is**, since one can be removed, and another one set with its name. Its
+  position in the stream does, and `RULES` keeps it. A record that doesn't fit the rollup of the replica changes
+  nothing, and neither does one about a rollup that the replica doesn't have, or about changes that come after the
+  record. The next changes are stored as ever.
+- **The primary writes it with the log locked**, after it has looked whether the rollup is still the same. So in the
+  log, it always comes between the `ROLLUP SET` and the `ROLLUP REMOVE` of its rollup.
+- **There is one for each round** that finished segments, about 50 bytes and the name. A primary that started again
+  doesn't know where its earlier segments ended, so its first record comes with the next segment. The records of all
+  rollups that finished together go into the log with one write.
+- **A rollup whose series get no points** gets one once its last period with points has ended, since a replica hides the
+  values of that period until then. After that, it gets one only when its complete time has moved on by an hour, or by a
+  period if that is longer, and never past the newest point of the database. Until then, nothing more can expire. These
+  records go into the log with the next points that a client writes, so they need no synchronization of their own, and a
+  server that gets no writes writes none. A command or a new log before that drops them, because they are about the time
+  before.
+- **Only servers with replication** write them, and note positions in `RULES`. If a rollup is older than that, neither
+  the primary nor its replica knows its position, and the name is enough: a record always comes before a later change.
+- **Until the first record**, after a start, with a new copy, or when a primary has become a replica, a replica goes by
+  its manifest. That says with which segments the rollup was done when the last record came, the copy was made, or the
+  server was the primary itself. What came later is calculated from the points. A replica must not take a stored value
+  for complete because newer points have arrived: a round also stores the period that hasn't ended, which then has only
+  a part of its points. A start also finds the records in the logs that it replays.
+- **An older primary writes no records.** Queries of the rollup are still right on its replicas, but read all points in
+  their range that came since the last record or copy, instead of the stored values. That grows with every hour, up to
+  the retention of the points, and a query can reach the limit on scanned points. The values of single functions, such
+  as `cpu:1m:max`, stay hidden from the last period that is known to be complete on. Both end with the upgrade of the
+  primary, in the round after it.
+- **After a deletion**, the last field says that the primary has calculated the values again that it removed, and that
+  they came before the record.
 
 ## Which points can expire
 
@@ -223,6 +270,23 @@ For **deleting** points of a series that a rollup selects, four conditions are a
 
 Since segments are done soon after their periods end, points that are a week old practically never wait. They do
 wait if the rollup is still catching up, or can't be written. `/status` says so then.
+
+**On a replica,** the same conditions hold with what the [records](#on-a-replica) of its primary say, so that it has
+the points if it becomes the primary before their values have arrived. There are two exceptions:
+
+- **Before the first record of a rollup**, its points don't wait. An older primary never sends one, and they would stay
+  forever.
+- **If the disk is almost full**, room goes first. A primary calculates the values at once then, but a replica can't make
+  its primary do that.
+
+In both, points can go whose period the replica would otherwise calculate itself. **The stored value then counts**,
+also if other points of the period are left, since its primary calculated it from all of them. Removing points moves
+the frozen time in the same change of the manifest, and only periods that lie entirely after it are calculated. That
+includes the period that the limit of the retention falls into.
+
+A record of a quiet rollup waits for the next points of the primary. So if the primary gets none for long, the last points
+that expired can stay on the disk of a replica until then. Reads don't show them. If a replica has such points, and hears
+nothing about their rollup for two periods, and at least a day, its `/status` says so.
 
 **The frozen time.** Once something of a period was deleted, its value can't be calculated again: the result would
 only cover what is left. So each rule has a time before which values never change anymore. It is raised to the time
@@ -275,6 +339,11 @@ This is about `DELETE` (RFC 0013). Someone who deletes points expects that they 
   `ROLLUP_FROZEN`, deletes nothing, and names a range that works: the next larger one that consists of whole
   periods of every rule concerned. If there is none, it names `ALL`. Redis refuses this too.
 
+A replica can lack points of such a period that its primary still has, because it removed them [earlier than its
+primary](#which-points-can-expire). It can't carry out the deletion of its primary then, and asks for [a new
+copy](0021-replication.md), which has it already. It could take the change and wait for the value of the primary. But if
+it became the primary before that came, it would calculate the value from what it has left, and nobody would notice.
+
 Deleting a whole series always works, and removes all of its values from rollups.
 
 Whether a period is frozen is checked under the lock with which files change, so that points can't expire in
@@ -314,6 +383,7 @@ there are none, and then by entries that each start with their kind (one byte). 
 | 1 | A limit, as in version 1 |
 | 2 | A rollup, see below. They are in the order of their numbers |
 | 3 | The default limit of a [restored database](0020-backup-and-restore.md), `u64`. At most one |
+| 4 | Where a rollup was added: its number, `u64`, and the position in the stream of replication after its `ROLLUP SET`, `u64`. Only with replication, in the order of the numbers |
 
 | Size | Field of a rollup |
 | ---: | --- |

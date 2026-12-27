@@ -121,8 +121,7 @@ impl<'v> Late<'v> {
     ) -> Result<Vec<TimeRange>, QueryError> {
         let (start, end) = self.range;
         let start = start.max(self.first_known(series.key()));
-        // Nothing says which points the values have that came from a primary.
-        if start > end || self.rule.times.is_followed() {
+        if start > end {
             return Ok(Vec::new());
         }
         let mut found = Found {
@@ -132,12 +131,13 @@ impl<'v> Late<'v> {
             execution,
         };
         self.in_memory(series.id(), (start, end), &mut found)?;
-        let mut files = OpenFiles::default();
         let mut touched = Vec::new();
         for segment in &self.disk {
             let Some(stored) = segment.get(series.key()) else {
                 continue;
             };
+            // Only one file at a time, next to those that a query has open.
+            let mut files = OpenFiles::default();
             for block in stored.blocks(start, end) {
                 match add_touched(self.rule, &block, &mut files, &mut touched) {
                     // Its points can't be read, so the stored value stays.
@@ -257,10 +257,6 @@ impl Shared {
     /// With a single source, it looks at that one. The values that a round has just written are older than that time as
     /// well, so in the segments that they are in, others tell nothing.
     pub fn may_have_late(&self, rule: &RollupRule, boundary: i64) -> bool {
-        // Nothing says which points the values have that came from a primary.
-        if rule.times.is_followed() {
-            return false;
-        }
         let memory = self.read_memory();
         memory.has_late_points(rule.number, boundary, rule.source())
             || memory.deletions().waiting().next().is_some()

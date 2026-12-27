@@ -131,6 +131,12 @@ impl SourceError {
         self.is_lost
     }
 
+    /// Returns the source's own error.
+    #[must_use]
+    pub fn cause(&self) -> &(dyn Error + Send + Sync + 'static) {
+        &*self.error
+    }
+
     /// The code given to [`SourceError::new`].
     #[must_use]
     pub const fn code(&self) -> &'static str {

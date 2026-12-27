@@ -6,16 +6,22 @@
 //! for its answer. So a promotion never competes with the changes that arrive: the same task decides when the last of
 //! them is stored.
 
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::{
+    fmt::Write as _,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, bail, ensure};
 use nova_engine::UtcTime;
 use nova_protocol::resp::Reply;
-use nova_replication::{Position, Role, Term, TermId, Terms};
+use nova_replication::{
+    Position, Refusal as WireRefusal, Role, StreamId, Taker, Term, TermId, Terms,
+};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{CopyingFrom, Hub, Report, fit::Fit, save};
+use super::{CopyingFrom, Hub, Report, RunningHandover, fit::Fit, save};
 use crate::{
     admin::{self, Audit},
     commands::Refusal,
@@ -520,6 +526,16 @@ impl Hub {
         Refusal::new("PRIMARY_UNREACHABLE", text)
     }
 
+    /// Holds a promotion before it stores the new term for as long as a test says, as a slow disk would.
+    #[cfg(test)]
+    fn hold_before_the_term_is_stored(&self) {
+        let ms = self
+            .test
+            .promotion_save_delay_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
     /// Makes this server the primary of a new term that begins at its last change, and accepts writes. The term is
     /// the next one, or the one that the voters `elected` it in. Synchronizes the log and writes files, so it runs on a
     /// thread for blocking work.
@@ -558,12 +574,16 @@ impl Hub {
             promoted.terms.begin(id, at)
         };
         promoted.role = Role::Primary;
+        promoted.handing_over_to = None;
         if state.role != Role::Replica {
             promoted.address = String::new();
         }
+        #[cfg(test)]
+        self.hold_before_the_term_is_stored();
         // From here on, it has been promoted: the file says so before anything is written in the new term.
         save(&self.path, &promoted)?;
         *state = promoted;
+        self.note_handover(None);
         drop(state);
         drop(gate);
         if let (Some((number, _)), Some(audit)) = (elected, self.audit.get()) {
@@ -636,13 +656,34 @@ impl Hub {
     ///
     /// Fails when the state of replication or the log can't be stored.
     pub fn begin_handover(&self) -> anyhow::Result<Option<Position>> {
+        self.begin_handover_to(None)
+    }
+
+    /// [`Hub::begin_handover`], to the replica `to` that asked to take over. It is stored with the role, so that a
+    /// restarted server knows that this replica didn't take over once it follows again in the same term.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the state of replication or the log can't be stored.
+    pub fn begin_handover_to(&self, to: Option<Taker>) -> anyhow::Result<Option<Position>> {
         let mut state = self.lock_state();
         if state.role != Role::Primary {
             return Ok(None);
         }
+        #[cfg(test)]
+        if self
+            .test
+            .handover_crashes_at
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1
+        {
+            bail!(CRASH);
+        }
         self.set_read_only(true);
+        let connected = to.is_some();
         let mut handing_over = state.clone();
         handing_over.role = Role::HandingOver;
+        handing_over.handing_over_to = to;
         #[cfg(test)]
         std::thread::sleep(std::time::Duration::from_millis(
             self.test
@@ -651,6 +692,10 @@ impl Hub {
         ));
         save(&self.path, &handing_over)?;
         *state = handing_over;
+        self.note_handover(Some(RunningHandover {
+            began: Instant::now(),
+            connected,
+        }));
         drop(state);
         // Rollups aren't calculated meanwhile, since they would write. The replica calculates what is missing.
         self.engine.set_following(true);
@@ -671,8 +716,10 @@ impl Hub {
         }
         let mut primary = state.clone();
         primary.role = Role::Primary;
+        primary.handing_over_to = None;
         save(&self.path, &primary)?;
         *state = primary;
+        self.note_handover(None);
         drop(state);
         self.engine.set_following(false);
         self.engine.open_writes();
@@ -715,9 +762,11 @@ impl Hub {
         let mut replaced = state.clone();
         replaced.role = Role::Replaced;
         replaced.terms = terms;
+        replaced.handing_over_to = None;
         name.clone_into(&mut replaced.address);
         save(&self.path, &replaced)?;
         *state = replaced;
+        self.note_handover(None);
         info!(
             replica = name,
             "a replica took over, so this server refuses writes"
@@ -727,6 +776,93 @@ impl Hub {
 }
 
 impl Hub {
+    /// Stores "replaced" because the server `name` says that it took over in a newer term, with `SUCCESSOR`: its terms
+    /// are those of this server and one or more after them. Returns this server's last change, or why it refuses. Writes
+    /// files, so it runs on a thread for blocking work.
+    ///
+    /// It counts only for a server that handed over and waits, which accepts no writes already: the call can only end
+    /// the wait. A primary refuses it and goes on writing. A copy of a replica's disk promoted with `FORCE` on another
+    /// machine has the same stream and fitting terms, and must not stop the real primary; only a person can tell the
+    /// two apart, with `REPLICA OF`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the state of replication or the log can't be stored.
+    pub fn become_replaced_by_successor(
+        &self,
+        stream: StreamId,
+        terms: Terms,
+        name: &str,
+    ) -> anyhow::Result<Result<Position, (WireRefusal, String)>> {
+        let mut state = self.lock_state();
+        if self.failover_promotes() {
+            return Ok(Err((
+                WireRefusal::NotPrimary,
+                "the voters of automatic failover decide which server is the primary".to_owned(),
+            )));
+        }
+        // A primary answers that it accepts writes, whatever else doesn't fit: the caller has to know that. Every
+        // other refusal comes from a server that accepts no writes.
+        if state.role == Role::Primary {
+            let text = format!(
+                "this server is the primary of term {} and accepts writes, since it never began to hand over. Only \
+                 REPLICA OF on it makes it follow {name}",
+                state.terms.last().number
+            );
+            if !self
+                .successor
+                .refused
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                warn!(
+                    successor = name,
+                    "a server says that it took over, but this one never began to hand over, so it goes on accepting \
+                     writes: two servers accept writes. REPLICA OF on one of them ends that"
+                );
+            }
+            return Ok(Err((WireRefusal::StillPrimary, text)));
+        }
+        if state.role != Role::HandingOver || self.handover_running().is_some() {
+            return Ok(Err((
+                WireRefusal::NotPrimary,
+                format!("this server is {}", state.role.name()),
+            )));
+        }
+        if stream != state.stream {
+            return Ok(Err((
+                WireRefusal::OtherStream,
+                "this server belongs to another stream".to_owned(),
+            )));
+        }
+        let (own, new) = (state.terms.as_slice(), terms.as_slice());
+        if new.len() <= own.len() || new[..own.len()] != *own {
+            return Ok(Err((
+                WireRefusal::Diverged,
+                format!(
+                    "the terms of {name} don't follow those of this server, whose last term is {}",
+                    state.terms.last().number
+                ),
+            )));
+        }
+        let mut replaced = state.clone();
+        replaced.role = Role::Replaced;
+        replaced.terms = terms;
+        replaced.handing_over_to = None;
+        name.clone_into(&mut replaced.address);
+        save(&self.path, &replaced)?;
+        *state = replaced;
+        self.note_handover(None);
+        drop(state);
+        self.engine.set_following(true);
+        let last = self.engine.close_writes()?;
+        warn!(
+            primary = name,
+            position = last,
+            "the replica that this server handed over to called as the new primary, so this server is replaced"
+        );
+        Ok(Ok(Position::new(last)))
+    }
+
     /// Stops accepting writes because the voters of automatic failover elected another server, at `address`, in a
     /// newer term, and refuses writes from now on, also after a restart. Returns whether it was the primary. Writes
     /// files, so it runs on a thread for blocking work.
@@ -762,9 +898,11 @@ impl Hub {
         self.set_read_only(true);
         let mut replaced = state.clone();
         replaced.role = Role::Replaced;
+        replaced.handing_over_to = None;
         address.clone_into(&mut replaced.address);
         save(&self.path, &replaced)?;
         *state = replaced;
+        self.note_handover(None);
         drop(state);
         self.engine.set_following(true);
         let last = self.engine.close_writes()?;
@@ -820,6 +958,19 @@ pub fn show(report: &Report) -> String {
     text
 }
 
+/// A name as one field of `REPLICA`: without spaces or commas.
+fn without_spaces(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character.is_whitespace() || character == ',' {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
 /// The fields of `REPLICA` about a copy from the primary: one that comes, one that waits for room, and the wait after
 /// copies that failed their check.
 fn copy_fields(
@@ -846,17 +997,7 @@ fn copy_fields(
 /// The fields of `REPLICA` about the replicas, failover, and changes that were set aside.
 fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::Display)) {
     for replica in &report.replicas {
-        let name: String = replica
-            .name
-            .chars()
-            .map(|character| {
-                if character.is_whitespace() || character == ',' {
-                    '_'
-                } else {
-                    character
-                }
-            })
-            .collect();
+        let name = without_spaces(&replica.name);
         let value = format!(
             "{name},{},{},{}",
             replica.confirmed, replica.behind_changes, replica.behind_ms
@@ -889,6 +1030,24 @@ fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::D
                 .collect();
             field("failover_refused", &refused.join(","));
         }
+    }
+    if let Some(old) = &report.old_primary_writes {
+        field("old_primary_writes", old);
+    }
+    if let Some((old, _)) = &report.old_primary_unknown {
+        field("old_primary_unknown", old);
+    }
+    if let Some(handover) = &report.handover {
+        let state = if handover.running_s.is_some() {
+            "running"
+        } else {
+            "waiting"
+        };
+        field("handover", &state);
+        if let Some(to) = &handover.to {
+            field("handover_to", &without_spaces(to));
+        }
+        field("handover_term", &handover.term);
     }
     if let Some(failing) = &report.rejoin_failing {
         field("rejoin_failing", &failing.code);
@@ -1014,6 +1173,9 @@ mod tests {
             primary: None,
             failover: Some(failover),
             rejoin_failing: None,
+            handover: None,
+            old_primary_writes: None,
+            old_primary_unknown: None,
             set_aside: (0, 0),
             restored: (0, 0),
             replica_of: None,

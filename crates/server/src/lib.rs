@@ -457,9 +457,10 @@ async fn until_copied(
 
 /// Decides the numbers of the limits that depend on the machine.
 fn fixed(limits: ServerLimits) -> ServerLimits {
+    let queries = limits.concurrent_queries().number;
     ServerLimits {
-        max_concurrent_queries: Some(limits.concurrent_queries().number),
-        max_connections: open_files::make_room(limits.max_connections),
+        max_concurrent_queries: Some(queries),
+        max_connections: open_files::make_room(limits.max_connections, queries),
         ..limits
     }
 }
@@ -605,13 +606,15 @@ struct Stopped(task::JoinHandle<()>);
 
 /// Starts what replication does next to the connections: following a primary, and measuring the kept logs. Each is a
 /// task of its own, which ends with the server.
-fn start_replication_tasks(hub: Arc<Hub>, shutdown: &watch::Receiver<bool>) -> [Stopped; 3] {
+fn start_replication_tasks(hub: Arc<Hub>, shutdown: &watch::Receiver<bool>) -> [Stopped; 4] {
     let measuring = replication::measure(Arc::clone(&hub), shutdown.clone());
     let voting = replication::vote(Arc::clone(&hub), shutdown.clone());
+    let announcing = replication::announce(Arc::clone(&hub), shutdown.clone());
     let following = replication::follow(hub, shutdown.clone());
     [
         Stopped(task::spawn(measuring)),
         Stopped(task::spawn(voting)),
+        Stopped(task::spawn(announcing)),
         Stopped(task::spawn(following)),
     ]
 }
@@ -702,6 +705,13 @@ async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
 pub fn fuzz_http(text: &str) {
     http::read_everything(text);
 }
+
+#[doc(hidden)]
+pub use connection::fuzz_requests;
+#[doc(hidden)]
+pub use status::fuzz_head;
+#[doc(hidden)]
+pub use users::{fuzz_matches_pattern, fuzz_users_file};
 
 /// What clients speak at one of the addresses.
 #[derive(Clone, Copy)]
