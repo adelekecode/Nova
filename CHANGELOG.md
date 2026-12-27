@@ -487,6 +487,14 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A server with replication starts on a full disk.** Every start wrote the file `REPLICATION` again, so with no
+  space left at all the server ended, and someone had to start it again once there was room. Now a start only
+  synchronizes that file and `VOTES` with their directory, which needs no space. The first start with replication,
+  which has to store them and begin a log with positions, uses the space kept for a full disk, and otherwise waits
+  and tries again every second, until it goes on by itself. See
+  [the guide](docs/guides/problems/disk-full.md#if-a-server-with-replication-waits-at-its-first-start).
+- **The error names the lock file when it can't be created**, as on a full disk, instead of the log.
+
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

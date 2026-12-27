@@ -711,12 +711,13 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         .collect();
     // A replica starts again here once it received a copy of the whole database from its primary.
     loop {
-        let replication = prepare_replication(&config.data_dir, &replication_settings)?;
-        let engine = Arc::new(open_engine(
-            &config,
-            replication.as_ref(),
-            &replication_settings,
-        )?);
+        let opened =
+            open_when_there_is_room(&config, &replication_settings, &monitor, shutdown.as_mut())
+                .await?;
+        let Some((replication, engine)) = opened else {
+            return Ok(());
+        };
+        let engine = Arc::new(engine);
         let replication = replication.map(|prepared| Hub::start(prepared, &engine));
         if let Some(directory) = &config.backup_dir {
             engine.set_backup_directory(directory.clone());
@@ -772,6 +773,70 @@ async fn run(config: ServerConfig) -> anyhow::Result<()> {
         }
         close_engine(engine).await?;
     }
+}
+
+/// How often a start that waits for room on the disk says so again.
+const SAY_AGAIN: Duration = Duration::from_secs(300);
+
+/// Prepares replication and opens the database. A disk without room for what that writes first, such as the state of
+/// replication at the first start with it, doesn't end the server, which would need a person to start it again. It
+/// uses the space kept for a full disk, if there is any, and otherwise tries again every second until there is room.
+/// Returns `None` if the server is asked to stop meanwhile.
+async fn open_when_there_is_room<F: Future<Output = anyhow::Result<()>>>(
+    config: &ServerConfig,
+    settings: &ReplicationSettings,
+    monitor: &Monitor,
+    mut shutdown: std::pin::Pin<&mut F>,
+) -> anyhow::Result<Option<(Option<nova_server::Prepared>, Engine)>> {
+    let directory = &config.data_dir;
+    let mut said: Option<std::time::Instant> = None;
+    loop {
+        let opened = prepare_replication(directory, settings).and_then(|replication| {
+            let engine = open_engine(config, replication.as_ref(), settings)?;
+            Ok((replication, engine))
+        });
+        let error = match opened {
+            Ok(opened) => {
+                if said.is_some() {
+                    info!("there is room on the disk again, so the start goes on");
+                    monitor.wait_for_room(None);
+                }
+                return Ok(Some(opened));
+            }
+            Err(error) if is_disk_full(&error) => error,
+            Err(error) => return Err(error),
+        };
+        if nova_engine::release_reserve(directory) {
+            continue;
+        }
+        let why = format!("{error:#}");
+        if said.is_none_or(|at| at.elapsed() >= SAY_AGAIN) {
+            warn!(
+                free_bytes = nova_engine::free_disk_bytes(directory).unwrap_or(0),
+                needed = %why,
+                see = "docs/guides/problems/disk-full.md",
+                "the disk is full, so the start waits until there is room, and tries again every second"
+            );
+            said = Some(std::time::Instant::now());
+        }
+        monitor.wait_for_room(Some(why));
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            stopped = shutdown.as_mut() => {
+                stopped?;
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// Whether something failed because the disk is full.
+fn is_disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == ErrorKind::StorageFull)
+    })
 }
 
 /// Opens the database with what replication has to tell it before, and says what to do if its logs are damaged.

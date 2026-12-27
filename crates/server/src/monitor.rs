@@ -52,6 +52,8 @@ pub struct Monitor {
     reload_failure: Mutex<Option<String>>,
     /// What the server listens on. Nothing until it does.
     addresses: OnceLock<ShownAddresses>,
+    /// Why the start waits for room on the disk, while it does.
+    room: Mutex<Option<String>>,
     pub(crate) metrics: ServerMetrics,
     /// What was done with administrative commands.
     pub(crate) audit: Arc<Audit>,
@@ -191,6 +193,7 @@ impl Default for Monitor {
             writer: Mutex::default(),
             reload_failure: Mutex::default(),
             addresses: OnceLock::new(),
+            room: Mutex::default(),
             metrics: ServerMetrics::default(),
             audit: Arc::default(),
             pressure: Pressure::default(),
@@ -310,6 +313,19 @@ impl Monitor {
         self.serving()?.engine.upgrade()
     }
 
+    /// Says why the start waits for room on the disk, or with `None` that it doesn't anymore. A restart wouldn't help,
+    /// so the server stays healthy meanwhile, but isn't ready.
+    pub fn wait_for_room(&self, why: Option<String>) {
+        *self.room.lock().unwrap_or_else(PoisonError::into_inner) = why;
+    }
+
+    fn room(&self) -> Option<String> {
+        self.room
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Fails if only a restart can make the server work again.
     pub(crate) fn health(&self) -> Result<(), &'static str> {
         self.fatal_problem().map_or(Ok(()), |(_, text)| Err(text))
@@ -335,6 +351,7 @@ impl Monitor {
     /// when there is space again.
     pub(crate) fn readiness(&self) -> Result<(), &'static str> {
         match *self.lock_phase() {
+            Phase::Starting if self.room().is_some() => return Err("waiting for room on the disk"),
             Phase::Starting => return Err("starting"),
             Phase::Stopping => return Err("stopping"),
             Phase::Running => {}
@@ -363,6 +380,9 @@ impl Monitor {
         line("build", &format_args!("{GIT_SHA} ({PROFILE})"));
         line("rustc", &RUSTC_VERSION);
         line("uptime_seconds", &self.started.elapsed().as_secs());
+        if let Some(why) = self.room() {
+            line("waiting_for_room", &why);
+        }
 
         if let (Some(serving), Some(engine)) = (self.serving(), self.engine()) {
             let limits = &serving.limits;
