@@ -24,6 +24,11 @@ nightly compiler, so they form their own workspace and the usual `cargo` command
 | `values` | Every codec gives back the exact bits of any values, the smallest one is used, and other bytes are refused or decoded in full |
 | `replication` | Messages between a primary and its replicas and between voters, and the files `REPLICATION` and `VOTES`, are read exactly as they would be written, or refused with a short message, and a newer file is told apart from damage |
 | `position` | The file `POSITION` of a backup, where its logs begin, is read exactly as it was written, or counts as damaged |
+| `gaps` | The notes of gaps are read exactly as they were stored, or not at all, and a file that can't be read is left as it is |
+| `users_file` | A users file is read without panicking, its errors are short and never repeat a hash of a password, and a pattern of metrics matches exactly the names that it stands for |
+| `requests` | A request in Nova's own protocol or in RESP is read without panicking, and a user who may use only some metrics may never send one that a user who may use all of them may not |
+| `status_head` | The head of a request to the status address, which comes before the login, is read without panicking, and a login in it is read as it was written |
+| `promql_evaluation` | Computing a query of Prometheus never panics, uses its data as promised, gives back all memory but that of its answer, and gives the same answer whether or not points that it no longer needs are left out |
 
 ## Running
 

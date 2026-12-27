@@ -282,6 +282,47 @@ pub fn hide_in(reply: &mut Reply, view: Option<&View>) {
     }
 }
 
+/// Each user of a users file with the patterns of its metrics, if it has some.
+pub type FuzzedUsers = Vec<(String, Option<Vec<String>>)>;
+
+/// Reads a users file, which `users_file` can name. Returns each user with the patterns of its metrics, if it has some,
+/// or the whole message of the error. This is only for fuzzing.
+#[doc(hidden)]
+pub fn fuzz_users_file(text: &str) -> Result<FuzzedUsers, String> {
+    let mut users = Users::new(None);
+    users.add(text).map_err(|error| format!("{error:#}"))?;
+    let users = users.metrics().map(|(name, patterns)| {
+        let patterns =
+            patterns.map(|patterns| patterns.0.iter().map(ToString::to_string).collect());
+        (name.to_owned(), patterns)
+    });
+    Ok(users.collect())
+}
+
+/// Returns whether a whole text matches a pattern in which `*` stands for any text. This is only for fuzzing.
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_matches_pattern(pattern: &str, text: &str) -> bool {
+    matches_pattern(pattern, text)
+}
+
+/// Returns whether a user that may use the metrics of those patterns that are valid may send a request, and whether
+/// one that may use every metric may. This is only for fuzzing.
+pub(crate) fn fuzz_check_metrics(request: &Request, patterns: &[&str]) -> (bool, bool) {
+    let view = |patterns: Vec<Box<str>>| View::new(Arc::new(MetricPatterns(patterns)), &[]);
+    let narrow = view(
+        patterns
+            .iter()
+            .filter_map(|pattern| MetricPatterns::read(pattern))
+            .collect(),
+    );
+    let wide = view(vec!["*".into()]);
+    (
+        check_metrics(request, &narrow).is_ok(),
+        check_metrics(request, &wide).is_ok(),
+    )
+}
+
 /// Returns whether a whole text matches a pattern in which `*` stands for any text.
 fn matches_pattern(pattern: &str, text: &str) -> bool {
     let mut parts = pattern.split('*');

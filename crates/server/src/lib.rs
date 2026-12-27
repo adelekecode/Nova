@@ -706,6 +706,13 @@ pub fn fuzz_http(text: &str) {
     http::read_everything(text);
 }
 
+#[doc(hidden)]
+pub use connection::fuzz_requests;
+#[doc(hidden)]
+pub use status::fuzz_head;
+#[doc(hidden)]
+pub use users::{fuzz_matches_pattern, fuzz_users_file};
+
 /// What clients speak at one of the addresses.
 #[derive(Clone, Copy)]
 enum Language {
