@@ -251,7 +251,8 @@ pub fn prepare(
     // Also true if an earlier start ended before the first log with positions, as its files are there.
     let had_data = state.role == Role::Primary && has_data(directory)?;
     // As it was read, the file is only made durable, which needs no room on a full disk.
-    if fs::read(&path).is_ok_and(|bytes| bytes == state.encode()) {
+    let stored = nova_engine::read_whole(&path, MAX_STATE_BYTES);
+    if stored.is_ok_and(|bytes| bytes == state.encode()) {
         make_durable(&path)?;
     } else {
         save_in(directory, &path, &state)?;
