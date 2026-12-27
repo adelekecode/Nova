@@ -6687,6 +6687,39 @@ async fn a_replica_getting_a_copy_for_a_lost_segment_doesnt_take_over_without_wr
     witness.stop().await;
 }
 
+/// A start that finds `REPLICATION` and `VOTES` as a killed start may have left them, in place but with their directory
+/// not yet synchronized, synchronizes them before it uses them, without writing them again. So nothing that the server
+/// acts on can go with a loss of power, and a restart on a full disk needs no room for them.
+#[test]
+fn a_start_makes_what_it_read_durable_without_writing_it_again() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use nova_replication::{
+        STATE_FILE_NAME, StreamId,
+        failover::{VOTES_FILE_NAME, VotersChecksum, Votes},
+    };
+
+    let directory = data_directory();
+    let voters: Vec<SocketAddr> = ["127.0.0.1:7001", "127.0.0.1:7002", "127.0.0.1:7003"]
+        .map(|address| address.parse().unwrap())
+        .into();
+    let settings = voter_settings(primary_settings(), &voters, voters[0]);
+    prepare(directory.path(), &settings).unwrap();
+    let state = directory.path().join(STATE_FILE_NAME);
+    let vote_file = directory.path().join(VOTES_FILE_NAME);
+    let checksum = VotersChecksum::of(&voters.iter().map(ToString::to_string).collect::<Vec<_>>());
+    std::fs::write(&vote_file, Votes::new(StreamId::NONE, checksum, 3).encode()).unwrap();
+    let file = |path: &Path| std::fs::metadata(path).unwrap().ino();
+    let before = file(&state);
+    super::MADE_DURABLE.with_borrow_mut(Vec::clear);
+
+    prepare(directory.path(), &settings).unwrap();
+    let made = super::MADE_DURABLE.with_borrow(Clone::clone);
+    assert!(made.contains(&state), "{made:?}");
+    assert!(made.contains(&vote_file), "{made:?}");
+    assert_eq!(file(&state), before, "REPLICATION was written again");
+}
+
 /// A copy that the replica needs lacks points that the replica has, by the copy's notes. The replica sets
 /// them aside in a file of its own, which is complete before the copy goes in place, and only once the disk has room
 /// for the file beside the copy. Then the copy goes in place, and the replica follows the primary again.

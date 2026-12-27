@@ -509,6 +509,13 @@ Nova has not had a release yet.
   files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.
   Where the system's limit is low, that leaves room for fewer connections than before, and the log says how many. Raise
   `LimitNOFILE`, or lower `max_concurrent_queries`, for more. [Open files](docs/OPERATIONS.md#open-files)
+- **A server with replication starts on a full disk.** Every start wrote the file `REPLICATION` again, so with no
+  space left at all the server ended, and someone had to start it again once there was room. Now a start only
+  synchronizes that file and `VOTES` with their directory, which needs no space. The first start with replication,
+  which has to store them and begin a log with positions, uses the space kept for a full disk, and otherwise waits
+  until more space is free, and goes on by itself within a second of that. See
+  [the guide](docs/guides/problems/disk-full.md#if-a-server-with-replication-waits-at-its-first-start).
+- **The error names the lock file when it can't be created**, as on a full disk, instead of the log.
 - **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
   until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
   deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies
