@@ -126,6 +126,8 @@ pub fn install(
     state: &mut ReplicationState,
 ) -> anyhow::Result<Option<Position>> {
     remove_all(&directory.join(PARTIAL_NAME))?;
+    nova_engine::remove_set_aside(directory)
+        .context("failed to delete what was left of a restored copy")?;
     let incoming = directory.join(INCOMING_NAME);
     let state_name = state_path
         .file_name()
@@ -152,6 +154,7 @@ pub fn install(
                 .context("failed to finish putting the copy from the primary in place")?;
             return Ok(About::read(&directory.join(COPIED_NAME))?.map(|about| about.position));
         }
+        remove_restored(directory)?;
         remove_all(&incoming)?;
         return Ok(None);
     };
@@ -216,7 +219,18 @@ pub fn install(
 /// Returns an error if it can't be deleted.
 pub fn remove_received(directory: &Path) -> anyhow::Result<()> {
     remove_all(&directory.join(PARTIAL_NAME))?;
+    remove_restored(directory)?;
     remove_all(&directory.join(INCOMING_NAME))
+}
+
+/// Deletes what was restored of a copy that isn't installed. Once the copy is being moved into place, part of the data
+/// is in it, and it stays.
+fn remove_restored(directory: &Path) -> anyhow::Result<()> {
+    if directory.join(nova_engine::MOVING_COPY_FILE_NAME).exists() {
+        return Ok(());
+    }
+    nova_engine::remove_restored_copy(directory)
+        .context("failed to delete what was restored of a copy")
 }
 
 fn remove_all(path: &Path) -> anyhow::Result<()> {
@@ -1072,12 +1086,28 @@ mod tests {
         let mut state = ReplicationState::new_primary().unwrap();
         state.role = Role::Replica;
 
-        // A copy that wasn't complete, and the empty directory of one that was put in place.
+        // A copy that wasn't complete, and the empty directory of one that was put in place, with what was restored of
+        // it and what a stop left while that was deleted.
+        let installing = directory.join(nova_engine::INSTALLING_DIRECTORY_NAME);
+        let set_aside = directory.join(nova_engine::SET_ASIDE_DIRECTORY_NAME);
         fs::create_dir_all(directory.join(PARTIAL_NAME).join(FILES_NAME)).unwrap();
         fs::create_dir_all(directory.join(INCOMING_NAME)).unwrap();
+        fs::create_dir_all(installing.join("segments")).unwrap();
+        fs::create_dir_all(set_aside.join("segments")).unwrap();
         assert_eq!(install(directory, &state_path, &mut state).unwrap(), None);
-        assert!(!directory.join(PARTIAL_NAME).exists());
-        assert!(!directory.join(INCOMING_NAME).exists());
+        for gone in [PARTIAL_NAME, INCOMING_NAME] {
+            assert!(!directory.join(gone).exists(), "{gone}");
+        }
+        assert!(!installing.exists() && !set_aside.exists());
+
+        // A server that isn't a replica deletes what was restored too, unless it is being moved into place.
+        fs::create_dir_all(installing.join("segments")).unwrap();
+        fs::write(directory.join(nova_engine::MOVING_COPY_FILE_NAME), b"").unwrap();
+        remove_received(directory).unwrap();
+        assert!(installing.exists());
+        fs::remove_file(directory.join(nova_engine::MOVING_COPY_FILE_NAME)).unwrap();
+        remove_received(directory).unwrap();
+        assert!(!installing.exists() && !set_aside.exists());
 
         // A complete copy of another stream stays, so that nothing is lost.
         let other = ReplicationState::new_primary().unwrap();

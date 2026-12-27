@@ -66,8 +66,8 @@ pub use commands::NEWEST_COMMAND;
 use commands::{Command, Record};
 pub use copies::{
     COPIES_DIRECTORY_NAME, CopyFile, INSTALLING_DIRECTORY_NAME,
-    MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, check_copy, checksum as file_checksum,
-    install_copy, remove_copies,
+    MOVING_FILE_NAME as MOVING_COPY_FILE_NAME, ReplicaCopy, SET_ASIDE_DIRECTORY_NAME, check_copy,
+    checksum as file_checksum, install_copy, remove_copies, remove_restored_copy, remove_set_aside,
 };
 pub use deletions::{DeleteRequest, MAX_DELETIONS};
 use deletions::{Deletions, Files, Hidden};

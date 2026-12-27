@@ -318,6 +318,81 @@ fn a_check_after_the_move_began_only_lets_it_finish() {
     }
 }
 
+/// A restore without its marker counts as finished only if it has every file of the copy. One that was partly deleted
+/// when a start stopped, as an earlier build could leave it whatever was deleted first, is restored again.
+#[test]
+fn a_restore_that_was_partly_deleted_is_restored_again() {
+    for lost in ["segments/MANIFEST", "segment", "RESTORING"] {
+        let (replica_directory, incoming, position) = replica_with_copy();
+        let replica = replica_directory.path();
+        let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
+        // A first start stops during its restore, and the next one while it deletes what that left.
+        check_copy(replica, &incoming).unwrap();
+        fs::write(installing.join(crate::restore::MARKER_FILE_NAME), b"").unwrap();
+        let untouched = installing.join("untouched");
+        fs::write(&untouched, b"").unwrap();
+        check_copy(replica, &incoming).unwrap();
+        assert!(
+            !untouched.exists(),
+            "{lost}: a restore with its marker is done again"
+        );
+        assert!(super::has_whole_copy(&installing, &incoming), "{lost}");
+        fs::write(&untouched, b"").unwrap();
+        check_copy(replica, &incoming).unwrap();
+        assert!(
+            untouched.exists(),
+            "{lost}: a whole restore isn't done again"
+        );
+        match lost {
+            "segment" => {
+                let (name, _) = segment_names(&installing).remove(0);
+                fs::remove_file(installing.join("segments").join(name)).unwrap();
+            }
+            // Only the marker went, which says nothing: the rest is whole.
+            "RESTORING" => {}
+            _ => fs::remove_file(installing.join(lost)).unwrap(),
+        }
+        check_copy(replica, &incoming).unwrap();
+        assert_eq!(untouched.exists(), lost == "RESTORING", "{lost}");
+        install_copy(replica, &incoming, &[]).unwrap();
+        let replica = Engine::open_with_options(replica, options(position)).unwrap();
+        assert_eq!(timestamps(&replica), [1, 2, 3], "{lost}");
+    }
+}
+
+/// What was restored is renamed before it is deleted, and what a stop left under that name is deleted before anything
+/// else. If that can't be deleted, nothing else is.
+#[test]
+fn a_restore_is_set_aside_before_it_is_deleted() {
+    let (replica_directory, incoming, position) = replica_with_copy();
+    let replica = replica_directory.path();
+    let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
+    let set_aside = replica.join(super::SET_ASIDE_DIRECTORY_NAME);
+    check_copy(replica, &incoming).unwrap();
+
+    // A file in the way, which can't be deleted as a directory.
+    fs::write(&set_aside, b"").unwrap();
+    assert!(super::remove_restored_copy(replica).is_err());
+    assert!(super::has_whole_copy(&installing, &incoming));
+    fs::remove_file(&set_aside).unwrap();
+
+    super::remove_restored_copy(replica).unwrap();
+    assert!(!installing.exists() && !set_aside.exists());
+    super::remove_restored_copy(replica).unwrap();
+
+    // What a stop left after the rename.
+    check_copy(replica, &incoming).unwrap();
+    fs::create_dir_all(set_aside.join("segments")).unwrap();
+    fs::write(set_aside.join("segments/MANIFEST"), b"half").unwrap();
+    check_copy(replica, &incoming).unwrap();
+    assert!(!set_aside.exists());
+    fs::create_dir(&set_aside).unwrap();
+    install_copy(replica, &incoming, &[]).unwrap();
+    assert!(!set_aside.exists() && !installing.exists());
+    let replica = Engine::open_with_options(replica, options(position)).unwrap();
+    assert_eq!(timestamps(&replica), [1, 2, 3]);
+}
+
 /// A full disk is still recognizable after an installation passed the error on, for a start that waits for room.
 #[test]
 fn a_full_disk_stays_in_the_chain_of_errors() {

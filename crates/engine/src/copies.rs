@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 
-use nova_storage::{Gap, StorageError, load_gaps, sync, uncovered};
+use nova_storage::{Backup, BackupFile, Gap, StorageError, load_gaps, sync, uncovered};
 use nova_storage::{Wal, WalError, WalFrame, WalRecord};
 use nova_types::{MetricName, NameKind, Point, Selector, SeriesKey};
 
@@ -30,6 +30,8 @@ pub const COPIES_DIRECTORY_NAME: &str = "replica-copies";
 pub const INSTALLING_DIRECTORY_NAME: &str = "installing";
 /// Exists while the old data is gone and the new data is being moved in.
 pub const MOVING_FILE_NAME: &str = "MOVING-COPY";
+/// What [`INSTALLING_DIRECTORY_NAME`] is renamed to before it is deleted. Nothing in it is ever used.
+pub const SET_ASIDE_DIRECTORY_NAME: &str = "installing.old";
 
 /// A copy of a database for a replica.
 #[derive(Clone, Debug)]
@@ -388,6 +390,7 @@ pub fn checksum(path: &Path) -> io::Result<(u64, u32)> {
 /// was restored of it is deleted then.
 pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
     name_in(directory, copy)?;
+    remove_set_aside(directory)?;
     // The copy was checked before the old data went, and what was restored is moving into place, so none of it is
     // restored again: an installation that was interrupted is only finished.
     if directory.join(MOVING_FILE_NAME).exists() {
@@ -395,11 +398,10 @@ pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
     }
     let installing = directory.join(INSTALLING_DIRECTORY_NAME);
     let restored = installing.exists() && !installing.join(MARKER_FILE_NAME).exists();
-    let is_empty = fs::read_dir(&installing).is_ok_and(|mut entries| entries.next().is_none());
-    if restored && !is_empty {
+    if restored && has_whole_copy(&installing, copy) {
         return Ok(());
     }
-    remove_restored(&installing)?;
+    remove_restored_copy(directory)?;
     let options = RestoreOptions {
         keep_expired: true,
         ..RestoreOptions::default()
@@ -408,15 +410,56 @@ pub fn check_copy(directory: &Path, copy: &Path) -> Result<(), EngineError> {
         Ok(_) => Ok(()),
         Err(error) => {
             // The error says what is wrong. A part that stays would only take space until the next copy.
-            let _ = remove_restored(&installing);
+            let _ = remove_restored_copy(directory);
             Err(error)
         }
     }
 }
 
-fn remove_restored(installing: &Path) -> Result<(), EngineError> {
-    match fs::remove_dir_all(installing) {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(at(installing, error)),
+/// Returns whether `installing` has every file in the list of the copy in `copy`, each segment as long as it was. One
+/// that was interrupted lacks some, and so can one that was partly deleted, whatever deleted it. One that was finished
+/// lacks some if segments were rewritten, and is only restored again then.
+fn has_whole_copy(installing: &Path, copy: &Path) -> bool {
+    let Ok(backup) = Backup::load(copy) else {
+        return false;
+    };
+    backup.files.iter().all(|entry| {
+        let path = entry.file.path(installing);
+        match entry.file {
+            BackupFile::Segment(_) => fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == entry.bytes),
+            _ => path.exists(),
+        }
+    })
+}
+
+/// Deletes what a restore of a copy left in `directory`, which a replica doesn't need. It gets another name first, in
+/// one step that is made durable, and only then is it deleted: what a stop in the middle leaves is never taken for a
+/// restore that was finished. If the rename fails, nothing is deleted.
+///
+/// # Errors
+///
+/// Returns an error if it can't be renamed or deleted.
+pub fn remove_restored_copy(directory: &Path) -> Result<(), EngineError> {
+    remove_set_aside(directory)?;
+    let installing = directory.join(INSTALLING_DIRECTORY_NAME);
+    match fs::rename(&installing, directory.join(SET_ASIDE_DIRECTORY_NAME)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        renamed => renamed.map_err(|error| at(&installing, error))?,
+    }
+    sync::directory(directory).map_err(|error| at(directory, error))?;
+    remove_set_aside(directory)
+}
+
+/// Deletes what [`remove_restored_copy`] renamed, if a stop came before it was deleted.
+///
+/// # Errors
+///
+/// Returns an error if it can't be deleted.
+pub fn remove_set_aside(directory: &Path) -> Result<(), EngineError> {
+    let set_aside = directory.join(SET_ASIDE_DIRECTORY_NAME);
+    match fs::remove_dir_all(&set_aside) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&set_aside, error)),
         _ => Ok(()),
     }
 }
@@ -444,6 +487,7 @@ pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), 
     let installing = directory.join(INSTALLING_DIRECTORY_NAME);
     let moving = directory.join(MOVING_FILE_NAME);
     let copy_name = name_in(directory, copy)?;
+    remove_set_aside(directory)?;
     if !moving.exists() {
         check_copy(directory, copy)?;
         // The old data goes first, so that nothing of it is mixed with the new.
