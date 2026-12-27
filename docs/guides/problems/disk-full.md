@@ -42,16 +42,20 @@ expired under the new limit, and no other expired points are deleted until then.
 ## If a server with replication waits at its first start
 
 ```text
-WARN the disk is full, so the start waits until there is room, and tries again every second free_bytes=0 needed=failed to write /var/lib/nova/REPLICATION: No space left on device (os error 28)
+WARN the disk is full, so the start waits until there is room, and tries again as soon as more is free free_bytes=0 needed=failed to write /var/lib/nova/REPLICATION: No space left on device (os error 28) retry_after_seconds=1
 ```
 
 The first time that a server starts with replication on, it has to store who it is in the file `REPLICATION`, and
 begin a new log. If the disk has no room for that, and the space that Nova keeps for a full disk is gone too, the
-server doesn't start, and doesn't end either: it waits, answers no clients, and tries again every second. `/ready` says
-"waiting for room on the disk", and the line above comes again every five minutes. Make room as above, and the start
-goes on by itself within a second. Stopping the server meanwhile is safe.
+server doesn't start, and doesn't end either: it waits, answers no clients, and looks at the free space every second.
+`/ready` says "waiting for room on the disk", and the line above comes again every five minutes. Make room as above,
+and the start goes on by itself within a second. Stopping the server meanwhile is safe, and so is systemd: it counts
+the start as done as soon as Nova runs, so it never ends one that waits.
 
-Later starts don't need this room: a server that has replicated before starts on a full disk, answers reads, and
+A replica that was stopped while it put a copy from its primary in place waits the same way when it starts again: it
+finishes putting the copy in place, which also needs a little room.
+
+Other starts don't need this room: a server that has replicated before starts on a full disk, answers reads, and
 refuses writes until there is space.
 
 ## When it is over

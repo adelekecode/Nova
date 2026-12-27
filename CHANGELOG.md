@@ -504,7 +504,7 @@ Nova has not had a release yet.
   space left at all the server ended, and someone had to start it again once there was room. Now a start only
   synchronizes that file and `VOTES` with their directory, which needs no space. The first start with replication,
   which has to store them and begin a log with positions, uses the space kept for a full disk, and otherwise waits
-  and tries again every second, until it goes on by itself. See
+  until more space is free, and goes on by itself within a second of that. See
   [the guide](docs/guides/problems/disk-full.md#if-a-server-with-replication-waits-at-its-first-start).
 - **The error names the lock file when it can't be created**, as on a full disk, instead of the log.
 - **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
