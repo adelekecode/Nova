@@ -15,7 +15,7 @@
 //!
 //! In a backup, which never changes, the generation is that of its manifest too.
 
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     Segment, StorageError,
@@ -72,14 +72,8 @@ pub struct Times {
 impl Times {
     /// Reads the file in a directory of segments. Returns `None` if there is none, or this build can't make sense of it.
     pub fn read(directory: &Path) -> Option<Self> {
-        let mut bytes = Vec::new();
-        let file = File::open(directory.join(FILE_NAME)).ok()?;
-        file.take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() <= MAX_BYTES)
-            .then(|| Self::decode(&bytes))
-            .flatten()
+        let bytes = crate::files::read_whole(&directory.join(FILE_NAME), MAX_BYTES as u64).ok()?;
+        Self::decode(&bytes)
     }
 
     /// Replaces the file, without waiting for the disk.
@@ -129,6 +123,10 @@ impl Times {
             next_number: reader.u64().ok()?,
             segments: BTreeMap::new(),
         };
+        // A number that no store gets to is as wrong as a damaged file. It isn't used, and the file is written again.
+        if times.next_number > crate::store::MAX_START_NUMBER + 1 {
+            return None;
+        }
         while !reader.is_empty() {
             let number = reader.u64().ok()?;
             let segment = SegmentTimes {

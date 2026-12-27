@@ -160,7 +160,12 @@ impl Refused {
     /// Returns an error if the file is there, but can't be read.
     pub fn read(directory: &Path) -> anyhow::Result<Option<Self>> {
         let path = directory.join(REFUSED_NAME);
-        match fs::read_to_string(&path) {
+        // The file has a line.
+        let text = nova_engine::read_whole(&path, 1 << 20).and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        });
+        match text {
             Ok(text) => Ok(Self::decode(&text)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),

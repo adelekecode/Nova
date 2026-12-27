@@ -111,7 +111,7 @@ pub fn set_aside(
         ..Summary::default()
     };
     let mut write = || -> anyhow::Result<()> {
-        let mut file = BufWriter::new(File::create(&temporary)?);
+        let mut file = BufWriter::new(nova_engine::create_replacing(&temporary)?);
         file.write_all(MAGIC)?;
         file.write_all(&after.to_le_bytes())?;
         let mut payloads = Vec::new();

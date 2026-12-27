@@ -1158,6 +1158,55 @@ async fn a_clock_that_was_ahead_holds_back_no_copy() {
     primary.stop().await;
 }
 
+/// A replica that waits after copies that failed their check says so, with how many, why, and when it joins again, and
+/// then follows its primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_that_waits_after_bad_copies_says_why_and_then_follows() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let (primary, replica) =
+        primary_and_replica(primary_directory.path(), replica_directory.path()).await;
+    replica.stop().await;
+    let wait_ms = 4000;
+    let bad = super::bad_copy::BadCopies {
+        copies: 2,
+        due_ms: super::refused::now_ms() + wait_ms,
+        wait_ms,
+        reason: "CORRUPT a segment doesn't match its checksum".to_owned(),
+    };
+    bad.write(replica_directory.path()).unwrap();
+
+    let replica = Server::start(replica_directory.path(), &replica_settings(&primary)).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    let shown = &ask(replica.address, &["REPLICA"]).await[0];
+    assert!(
+        shown.contains(" copy_failed_checks=2 ") && shown.contains(" copy_next_try_ms="),
+        "{shown}"
+    );
+    wait_until("the replica says why it waits", || {
+        hub.report().primary.is_some_and(|primary| {
+            primary.failure.is_some_and(|failure| {
+                failure.contains("failed its check") && failure.contains("checksum")
+            })
+        })
+    })
+    .await;
+    let status = hub.report().describe();
+    assert!(
+        status
+            .iter()
+            .any(|(name, text)| name == "copy_failed_check" && text.contains("copy number 2")),
+        "{status:?}"
+    );
+    assert!(hub.report().is_failing());
+    wait_until("the replica follows again", || hub.following().connected).await;
+    let report = hub.report();
+    let primary_report = report.primary.as_ref().unwrap();
+    assert!(primary_report.bad_copies.is_none() && primary_report.failure.is_none());
+    drop((hub, report));
+    replica.stop().await;
+    primary.stop().await;
+}
+
 /// A refusal belongs to the primary that sent the change. Another one may not have it, so the replica joins that one at
 /// once, without a copy, and keeps the count. A server that is not a replica forgets the refusal, after a promotion as
 /// well as at a start.
@@ -1298,15 +1347,16 @@ async fn a_replica_promoted_after_a_copy_is_ready_as_the_primary() {
         monitor,
     )
     .await;
-    // Its points came with the copy. It can hand over only once it is connected to the primary again.
-    let started = Instant::now();
-    while !ask(replica.address, &["REPLICA"]).await[0].contains(" connected=true ") {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "waited for: the replica is connected"
-        );
-        sleep(Duration::from_millis(5)).await;
-    }
+    // Its points came with the copy. It can hand over only once it is connected to the primary again, and it promotes
+    // without a warning only once the primary's first STATE told it how far behind it is.
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the replica heard the primary's state", || {
+        hub.report()
+            .primary
+            .is_some_and(|primary| primary.behind_changes.is_some())
+    })
+    .await;
+    drop(hub);
 
     // A load balancer sends writes to the new primary once it says that it is ready to be one.
     assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
@@ -5958,6 +6008,96 @@ async fn a_copy_waits_for_room_on_the_disk() {
     old.stop().await;
     new.stop().await;
     witness.stop().await;
+}
+
+/// Returns the bytes of the files of a copy that arrived, and those of its segments.
+fn copy_bytes(directory: &Path) -> (u64, u64) {
+    let (mut all, mut segments) = (0, 0);
+    let mut directories = vec![directory.join(super::copy::INCOMING_NAME).join("copy")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                directories.push(entry.path());
+                continue;
+            }
+            all += metadata.len();
+            if entry.path().extension().is_some_and(|kind| kind == "seg") {
+                segments += metadata.len();
+            }
+        }
+    }
+    (all, segments)
+}
+
+/// A copy whose segments its check restores as links needs room for itself and for its small files once more, not for
+/// two copies, and gets in place on a disk with no more room than that. After a copy failed its check because the disk
+/// was full, the next one needs room for two, so that the same copy doesn't come again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_needs_room_for_its_segments_only_once() {
+    for room_failed in [false, true] {
+        let Comeback {
+            old,
+            new,
+            witness,
+            places,
+        } = comeback(6, None, EngineOptions::default).await;
+        // Enough series that the segments, and not the small files, are most of the copy.
+        let requests: Vec<_> = (0..500)
+            .map(|series| format!("WRITE s{series} 1 {series}.5"))
+            .collect();
+        let requests: Vec<_> = requests.iter().map(String::as_str).collect();
+        assert!(
+            ask(new.address, &requests)
+                .await
+                .iter()
+                .all(|answer| answer == "OK")
+        );
+        let hub = Arc::clone(old.hub.as_ref().unwrap());
+        let failed = places.directory(0).join(super::copy::ROOM_FAILED_NAME);
+        if room_failed {
+            std::fs::write(&failed, b"").unwrap();
+        }
+        *hub.free_bytes.lock().unwrap() = Some(1);
+        let_rejoin(&old);
+        let mut needed = 0;
+        wait_until("the copy waits for room", || {
+            let room = hub.report().primary.and_then(|primary| primary.room);
+            room.is_some_and(|room| {
+                needed = room.needed;
+                room.free == 1
+            })
+        })
+        .await;
+        // Just the room that it says.
+        *hub.free_bytes.lock().unwrap() = Some(needed);
+        wait_until("the copy is complete", || hub.has_copy()).await;
+        let (all, segments) = copy_bytes(places.directory(0));
+        let min_free = hub.min_free_bytes();
+        let small = all - segments;
+        assert!(segments > small, "{segments} {small}");
+        if room_failed {
+            assert_eq!(needed, 2 * all + min_free);
+        } else {
+            assert_eq!(needed, all + small + min_free, "{all} {small} {min_free}");
+            // A disk with room for 1.3 copies is enough.
+            assert!(10 * (all + small) <= 13 * all, "{all} {small}");
+        }
+        drop(hub);
+        let old = places.restart(old, 0).await;
+        check_follows_new_primary(&places, &old, &new).await;
+        assert!(!failed.exists());
+        assert!(
+            !places
+                .directory(0)
+                .join(super::copy::INCOMING_NAME)
+                .exists()
+        );
+        old.stop().await;
+        new.stop().await;
+        witness.stop().await;
+    }
 }
 
 /// The new primary dies while the old one gets a copy from it. Nobody can take over by itself, since the old primary
