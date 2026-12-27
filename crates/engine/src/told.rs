@@ -81,11 +81,12 @@ fn without_directories(text: &str, path: &Path) -> String {
 }
 
 /// The files that have a name of their own.
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 15] = [
     "BACKUP",
     "DELETIONS",
     "DESCRIPTIONS",
     "GAPS",
+    "LAST_CHANGE",
     "LINK-TEST",
     "MANIFEST",
     "MOVING-COPY",
