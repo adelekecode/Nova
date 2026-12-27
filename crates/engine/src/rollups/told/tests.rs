@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
+    fs, io,
     path::Path,
     sync::{
         Arc,
@@ -16,7 +16,7 @@ use nova_types::Point;
 use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
-use super::{FinishedRound, LastRound, Unsaid};
+use super::{FinishedRound, Said, Unsaid};
 use crate::{
     Engine,
     checkpoint::{Stage, tests::is_long},
@@ -41,9 +41,16 @@ struct Pair {
 
 impl Pair {
     fn new() -> Self {
+        Self::new_with(forever(), |_| Ok(()))
+    }
+
+    /// Calls a function at every stage of the primary.
+    fn new_with(
+        setup: Setup,
+        call: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
         let directories = (tempdir().unwrap(), tempdir().unwrap());
-        let setup = forever();
-        let primary = setup.open_replicated(directories.0.path());
+        let primary = setup.open_replicated_with(directories.0.path(), call);
         let replica = open_replica(&setup, directories.1.path());
         Self {
             setup,
@@ -872,11 +879,11 @@ fn a_primary_writes_no_record_of_a_rollup_that_was_set_again() {
     let before = pair.primary.replication_position();
     let mut unsaid = [Unsaid {
         rule: &first,
-        last: LastRound::default(),
+        said: Said::default(),
         is_settled: true,
     }];
     pair.primary.shared.log_rounds(&mut unsaid).unwrap();
-    assert_eq!(unsaid[0].last.covered, 0);
+    assert_eq!(unsaid[0].said.last().covered, 0);
     assert_eq!(pair.primary.replication_position(), before);
 
     pair.open_primary_again();
@@ -1116,11 +1123,99 @@ fn a_record_that_waits_goes_with_the_next_points_but_not_past_a_command() {
     let pair = pair_with_waiting_record();
     let before = pair.primary.replication_position().unwrap();
     pair.primary.set_rollup(rollup("other", MINUTE)).unwrap();
-    assert_eq!(waiting(&pair.primary), 0);
+    // Another one is made after the command, and waits in its place.
+    roll(&pair.primary);
     write_values(&pair.primary, "busy", [(now + 1, 1.0)]);
-    assert_eq!(changes_after(&pair.primary, before).len(), 2);
+    let changes = changes_after(&pair.primary, before);
+    let records = self::records(&changes);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|round| round.name == "cpu:1m")
+            .count(),
+        1
+    );
     pair.send();
     pair.check("after another rollup");
+}
+
+/// A new log, a command, and a write that fails all lose the record that waits. Then the replica gets one with later
+/// points, and not only after another hour: until then, it would hide the values of the last period.
+#[test]
+fn a_record_that_was_lost_while_it_waited_is_made_again() {
+    for cause in ["a new log", "a command", "a write that fails"] {
+        let is_failing = Arc::new(AtomicBool::new(false));
+        let failing = Arc::clone(&is_failing);
+        // So few points start no segment, which would lead to a record at once.
+        let mut setup = forever();
+        setup.segment_points = 10_000;
+        let pair = Pair::new_with(setup, move |stage| match stage {
+            Stage::Append if failing.load(SeqCst) => Err(io::Error::other("the disk fails")),
+            _ => Ok(()),
+        });
+        let period = (pair.setup.clock.now().wall / HOUR + 1) * HOUR;
+        pair.setup
+            .clock
+            .advance(period - pair.setup.clock.now().wall);
+        write_values(
+            &pair.primary,
+            "cpu",
+            (0..8).map(|index| (period + index, 1.0)),
+        );
+        // The first round of a rollup takes all points that are there, while their last period still goes on.
+        pair.primary.set_rollup(rollup("cpu", HOUR)).unwrap();
+        settle(&pair.setup, &pair.primary);
+        settle(&pair.setup, &pair.primary);
+        let shown = |engine: &Engine| {
+            let values = engine.range(&key("cpu:1h:max"), period, period);
+            values.unwrap().len()
+        };
+        let write = |after: i64| {
+            let now = pair.setup.clock.now().wall;
+            write_values(&pair.primary, "busy", [(now + after, 1.0)]);
+        };
+        pair.setup.clock.advance(HOUR);
+        write(0);
+        roll(&pair.primary);
+        assert_eq!(waiting(&pair.primary), 1, "{cause}");
+        pair.send();
+        assert_eq!(shown(&pair.replica), 0, "{cause}");
+
+        let before = pair.primary.replication_position().unwrap();
+        let said = || {
+            let records = records(&changes_after(&pair.primary, before));
+            records
+                .iter()
+                .filter(|round| round.name == "cpu:1h")
+                .count()
+        };
+        match cause {
+            "a new log" => {
+                let shared = &pair.primary.shared;
+                shared.replace_log(&mut shared.lock_log());
+            }
+            "a command" => pair.primary.set_rollup(rollup("other", MINUTE)).unwrap(),
+            _ => {
+                is_failing.store(true, SeqCst);
+                let point = Point::new(period + 2 * HOUR, 1.0);
+                pair.primary.write(key("busy"), &point).unwrap_err();
+                is_failing.store(false, SeqCst);
+            }
+        }
+        assert_eq!(said(), 0, "{cause}");
+        // No time passes, and the series of the rollup get nothing.
+        roll(&pair.primary);
+        write(1);
+        assert_eq!(said(), 1, "{cause}");
+        pair.send();
+        assert_eq!(shown(&pair.replica), 1, "{cause}");
+        assert_eq!(shown(&pair.primary), 1, "{cause}");
+
+        // Now it is in the log, so nothing more is worth saying.
+        roll(&pair.primary);
+        write(2);
+        assert_eq!(said(), 1, "{cause}");
+    }
 }
 
 /// Otherwise it would have a change that its primary doesn't.

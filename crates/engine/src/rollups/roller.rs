@@ -16,7 +16,7 @@ use super::{
     RollupRule, SERIES_PER_LOCK,
     round::Halt,
     round::Round,
-    told::{LastRound, Unsaid},
+    told::{Said, Unsaid},
 };
 use crate::{
     EngineError, Shared,
@@ -158,8 +158,8 @@ pub struct Roller {
     work: HashMap<u64, Work>,
     /// The rollup with values that a deletion removed, and for which there was no room afterwards.
     missing: Option<String>,
-    /// What the last record of each rollup said. See [`Shared::log_rounds`].
-    told: HashMap<u64, LastRound>,
+    /// What the records of each rollup said. See [`Shared::log_rounds`].
+    told: HashMap<u64, Said>,
     /// The rollups with values that were calculated again after a deletion, which replicas don't know yet.
     settled: BTreeSet<u64>,
 }
@@ -309,21 +309,20 @@ impl Roller {
     fn tell(&mut self, rules: &[&RollupRule]) {
         let unsaid = rules.iter().map(|rule| Unsaid {
             rule,
-            last: self.told.get(&rule.number).copied().unwrap_or_default(),
+            said: self.told.remove(&rule.number).unwrap_or_default(),
             is_settled: self.settled.contains(&rule.number),
         });
         let mut unsaid: Vec<_> = unsaid.collect();
         if let Err(error) = self.shared.log_rounds(&mut unsaid) {
             debug!(%error, "couldn't log the finished rounds");
-            return;
         }
         for Unsaid {
             rule,
-            last,
+            said,
             is_settled,
         } in unsaid
         {
-            self.told.insert(rule.number, last);
+            self.told.insert(rule.number, said);
             if !is_settled {
                 self.settled.remove(&rule.number);
             }

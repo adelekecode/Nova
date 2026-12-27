@@ -12,7 +12,7 @@ mod roller;
 mod round;
 mod series;
 mod told;
-pub use told::{FinishedRound, Rounds};
+pub use told::{FinishedRound, Rounds, WaitingRound};
 
 use std::{
     collections::HashMap,

@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -58,6 +58,7 @@ struct Told {
 /// What the log said about the rollups, by their numbers.
 #[derive(Debug)]
 pub struct Rounds {
+    /// Held only briefly, and no other lock is taken meanwhile.
     told: Mutex<HashMap<u64, Told>>,
     /// The end of the log when it got its position. Every point that the server had then came before that.
     opened_at: AtomicU64,
@@ -158,11 +159,61 @@ impl LastRound {
     }
 }
 
+/// What the records of a rollup said so far, on the server that writes them.
+#[derive(Debug, Default)]
+pub struct Said {
+    /// What the last one in the log said.
+    logged: LastRound,
+    /// What the one says that waits for the next points, and whether it is in the log by now.
+    waiting: Option<(LastRound, Arc<AtomicBool>)>,
+}
+
+impl Said {
+    /// Finds out what became of the record that waited. It can have gone without getting into the log, with a command or
+    /// a new log, or because the write failed that took it along. Then the last one in the log counts again, so that
+    /// another record is made.
+    fn settle(&mut self) {
+        if let Some((last, is_logged)) = &mut self.waiting
+            // Otherwise the record still waits, or a write has it right now.
+            && let Some(is_logged) = Arc::get_mut(is_logged)
+        {
+            if *is_logged.get_mut() {
+                self.logged = *last;
+            }
+            self.waiting = None;
+        }
+    }
+
+    /// Returns what replicas know, or will know with the next points.
+    fn last(&self) -> LastRound {
+        self.waiting.as_ref().map_or(self.logged, |(last, _)| *last)
+    }
+}
+
+/// A record that goes into the log with the next points.
+pub struct WaitingRound {
+    number: u64,
+    frame: WalFrame,
+    is_logged: Arc<AtomicBool>,
+}
+
+/// Records that a write takes along.
+#[must_use = "they count as said only once they are in the log"]
+pub struct TakenRounds(Vec<Arc<AtomicBool>>);
+
+impl TakenRounds {
+    /// Notes that the write is in the log, with the records. The caller still holds the log.
+    pub fn note_logged(self) {
+        for is_logged in self.0 {
+            is_logged.store(true, Relaxed);
+        }
+    }
+}
+
 /// A rollup that may need a record.
 pub struct Unsaid<'a> {
     pub rule: &'a RollupRule,
-    /// What the last one said.
-    pub last: LastRound,
+    pub said: Said,
     /// Whether a deletion waited for this rollup and doesn't anymore, which is worth a record too.
     pub is_settled: bool,
 }
@@ -194,7 +245,7 @@ impl Shared {
         // Nothing expires later than the newest point, so without new ones, nothing waits for a later time.
         let shown = |complete: i64| newest.map_or(i64::MIN, |newest| newest.min(complete));
         let is_later = |files: &Files, unsaid: &Unsaid<'_>| {
-            let (rule, last) = (unsaid.rule, unsaid.last);
+            let (rule, last) = (unsaid.rule, unsaid.said.last());
             let every = rule.rollup.width_ms.max(COMPLETE_EVERY_MS);
             covered_by(files, rule.number).is_some_and(|(progress, covered)| {
                 let complete = shown(progress.complete);
@@ -203,6 +254,9 @@ impl Shared {
                     || last.hides_until(rule, complete)
             })
         };
+        for unsaid in &mut *rollups {
+            unsaid.said.settle();
+        }
         {
             let files = self.lock_files();
             let mut rollups = rollups.iter();
@@ -229,12 +283,15 @@ impl Shared {
             let Some(current) = current.filter(|current| !current.is_removed) else {
                 continue;
             };
+            // A write or a command can have come first.
+            unsaid.said.settle();
             let is_later = is_later(&files, unsaid);
+            let before = unsaid.said.last();
             let Some((progress, covered)) = covered_by(&files, number) else {
                 continue;
             };
             let is_settled = !self.has_waiting_values(&current.rollup.name, u64::MAX);
-            let is_urgent = covered > unsaid.last.covered || (unsaid.is_settled && is_settled);
+            let is_urgent = covered > before.covered || (unsaid.is_settled && is_settled);
             if !is_urgent && !is_later {
                 continue;
             }
@@ -242,51 +299,67 @@ impl Shared {
                 name: current.rollup.name.clone(),
                 set_at: current.set_at,
                 // Merges and removed segments can hide where the last one ended.
-                covered: covered.max(unsaid.last.covered),
+                covered: covered.max(before.covered),
                 complete: progress.complete,
                 frozen: progress.frozen,
                 // A deletion may come before one that waits.
                 is_settled: is_settled && is_urgent,
             };
             // The first record can't say yet what the values have, since nobody knows where earlier segments ended.
-            let has_new_values = covered > unsaid.last.covered || unsaid.last.complete == i64::MIN;
+            let has_new_values = covered > before.covered || before.complete == i64::MIN;
             let last = LastRound {
                 covered: round.covered,
                 complete: shown(round.complete),
-                newest: newest
-                    .filter(|_| has_new_values)
-                    .unwrap_or(unsaid.last.newest),
+                newest: newest.filter(|_| has_new_values).unwrap_or(before.newest),
             };
             let frame = WalFrame::with_command(&Command::FinishRound(round).encode()?)?;
-            log.waiting_rounds.retain(|(waiting, _)| *waiting != number);
+            log.waiting_rounds
+                .retain(|waiting| waiting.number != number);
             if is_urgent {
                 frames.push(frame);
                 said.push((unsaid, last));
             } else {
-                log.waiting_rounds.push((number, frame));
-                unsaid.last = last;
+                let is_logged = Arc::new(AtomicBool::new(false));
+                unsaid.said.waiting = Some((last, Arc::clone(&is_logged)));
+                log.waiting_rounds.push(WaitingRound {
+                    number,
+                    frame,
+                    is_logged,
+                });
             }
         }
         drop(files);
         // No file follows them, so in the fast mode they wait for the next synchronization, as writes do.
         self.append(&mut log, &frames)?;
         for (unsaid, last) in said {
-            unsaid.last = last;
+            unsaid.said = Said {
+                logged: last,
+                waiting: None,
+            };
             unsaid.is_settled = false;
         }
         Ok(())
     }
 
-    /// Adds the records that wait for the next points to those.
-    pub fn add_waiting_rounds(&self, log: &mut ActiveLog, points: &mut Vec<WalFrame>) {
-        if log.waiting_rounds.is_empty() || points.is_empty() {
-            return;
+    /// Adds the records that wait for the next points to those. The caller says once they are in the log.
+    pub fn add_waiting_rounds(
+        &self,
+        log: &mut ActiveLog,
+        points: &mut Vec<WalFrame>,
+    ) -> TakenRounds {
+        let mut taken = Vec::new();
+        if points.is_empty() {
+            return TakenRounds(taken);
         }
         let waiting = std::mem::take(&mut log.waiting_rounds);
         // A replica has only what its primary wrote.
         if !self.is_following() {
-            points.extend(waiting.into_iter().map(|(_, frame)| frame));
+            for round in waiting {
+                points.push(round.frame);
+                taken.push(round.is_logged);
+            }
         }
+        TakenRounds(taken)
     }
 
     /// Returns whether a deletion of a log up to `last_log` removed values of a rollup that nobody has calculated again.

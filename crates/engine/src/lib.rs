@@ -127,7 +127,7 @@ pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use rollups::{
     MAX_ROLLUPS, Rollup, RollupFunctions, RollupOutput, RollupStatus, SeriesRule, SeriesRules,
 };
-use rollups::{Roller, RollupSignals, Rollups};
+use rollups::{Roller, RollupSignals, Rollups, WaitingRound};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
@@ -252,8 +252,8 @@ struct ActiveLog {
     /// What waits for [`ActiveLog::unfinished`].
     after_unfinished: AfterUnfinished,
     /// Records of rollups that go into the log with the next points, so that they need no synchronization of their own,
-    /// with the number of each rollup. They hold only as long as nothing but points comes after them.
-    waiting_rounds: Vec<(u64, WalFrame)>,
+    /// one for each rollup at most. They hold only as long as nothing but points comes after them.
+    waiting_rounds: Vec<WaitingRound>,
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
@@ -1361,8 +1361,11 @@ impl Engine {
             return Err(writes);
         };
         let mut frames: Vec<_> = writes.into_iter().map(|write| write.frame).collect();
-        shared.add_waiting_rounds(&mut log, &mut frames);
+        let rounds = shared.add_waiting_rounds(&mut log, &mut frames);
         let result = shared.store(&mut log, &frames, resolved.accepted, resolved.created);
+        if result.is_ok() {
+            rounds.note_logged();
+        }
         Ok(DirectCommit {
             is_full: result.as_ref().is_ok_and(|is_full| *is_full),
             result: result.map(drop),
@@ -1508,9 +1511,8 @@ impl Shared {
         let mut frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
             .collect();
-        if origin != Origin::Replica {
-            shared.add_waiting_rounds(log, &mut frames);
-        }
+        let is_own = origin != Origin::Replica;
+        let rounds = is_own.then(|| shared.add_waiting_rounds(log, &mut frames));
         if let Some(mut memory) = memory {
             if let Some(full) = refused {
                 memory.warn_of_refusal(full);
@@ -1519,6 +1521,9 @@ impl Shared {
         }
 
         let is_full = shared.store(log, &frames, accepted, created)?;
+        if let Some(rounds) = rounds {
+            rounds.note_logged();
+        }
         // Taken away first, so that only this write tries if a new log can't be started. The next look notes it again.
         let is_wanted = shared.take_move_wanted(log);
         if is_full || is_wanted {
