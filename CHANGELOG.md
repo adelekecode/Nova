@@ -509,6 +509,10 @@ Nova has not had a release yet.
   files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.
   Where the system's limit is low, that leaves room for fewer connections than before, and the log says how many. Raise
   `LimitNOFILE`, or lower `max_concurrent_queries`, for more. [Open files](docs/OPERATIONS.md#open-files)
+- **A rollup keeps the values of a period that a deletion cut.** Such a period is calculated again from the points that
+  are left, which stay until then even if they have expired. If expired points of other series were removed first, the
+  rollup took the period for final and calculated nothing, so its values were missing. Now each period that a deletion
+  cut is calculated again, and queries by the name of the rollup have it in the meantime.
 - **A start of a new term goes on when the disk is full for a moment.** A server with replication begins a new log when
   its term or stream changed. If the disk had no space for it at that moment, the start was refused, and someone had to
   start the server again. Now it starts, answers queries, and holds writes back until the new log exists, which the next

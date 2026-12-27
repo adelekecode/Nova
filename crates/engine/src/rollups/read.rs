@@ -154,7 +154,7 @@ impl Engine {
         view.note_unknown_series(&read.name, query.range(), None);
         if late.is_some() {
             let rules = self.shared.rules.get();
-            let late = Late::new(&view, rule, &rules, late, self.shared.now().wall);
+            let late = Late::new(&self.shared, &view, rule, &rules, late);
             for series in view
                 .series()
                 .iter()

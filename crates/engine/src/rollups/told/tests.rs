@@ -27,7 +27,7 @@ use crate::{
     rollups::{
         RollupFunctions, RollupRule,
         late::tests::{Held, aggregate, check_name, create, destination},
-        tests::{MINUTE, forever, roll, rollup, settle, write_values},
+        tests::{MINUTE, failing_at, forever, roll, rollup, settle, write_values},
     },
 };
 
@@ -257,7 +257,9 @@ fn a_late_record_of_an_earlier_rollup_changes_nothing() {
 
 #[test]
 fn a_record_that_fits_nothing_changes_nothing_and_stops_nothing() {
-    let mut pair = Pair::new();
+    // No round of the primary is recorded, so that it writes no record of its own.
+    let call = failing_at(Stage::RollupWritten, &Arc::new(AtomicBool::new(true)));
+    let mut pair = Pair::new_with(forever(), call);
     pair.primary.set_rollup(rollup("cpu", MINUTE)).unwrap();
     write_days(&pair.primary, 0..2);
     pair.send();

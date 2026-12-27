@@ -989,6 +989,88 @@ fn a_read_starts_again_if_a_round_records_new_values_meanwhile() {
     assert_eq!(sums(&engine), expected, "after the round");
 }
 
+/// A deletion that cuts a period removes its values until they are calculated again. Its points stay until then, also if
+/// they have expired, but those of other series go. The rollup keeps one time for all series before which nothing changes
+/// anymore, and that can pass the period then.
+#[test]
+fn a_period_that_waits_after_a_deletion_is_read_while_points_of_others_go() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        retention: "3h",
+        segment_points: 1000,
+        ..Setup::default()
+    };
+    let is_held = Arc::new(AtomicBool::new(false));
+    let hold = {
+        let is_held = Arc::clone(&is_held);
+        move |stage| {
+            while stage == Stage::RollupRecalculation && is_held.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), hold);
+    engine.set_rollup(rollup("cpu", HOUR)).unwrap();
+    setup.clock.advance(11 * HOUR);
+    write_values(&engine, r#"cpu{n="0"}"#, [(START, 1.0)]);
+    let points = [(START, 2.0), (START + 30 * MINUTE, 3.0)];
+    write_values(&engine, r#"cpu{n="1"}"#, points);
+    // Enough points that stay, so that the segment isn't written again only because the first ones have expired.
+    write(
+        &engine,
+        r#"cpu{n="2"}"#,
+        (0..60).map(|minute| START + 10 * HOUR + minute * MINUTE),
+    );
+    write(&engine, "other", [START + 11 * HOUR]);
+    // A round can wait for as long as a period.
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    let status = &engine.rollups()[0];
+    assert_eq!(status.waiting_segments, 0, "{status:?}");
+    let check = |engine: &Engine, second: f64, when: &str| {
+        for (n, sum) in [("0", 1.0), ("1", second)] {
+            let labels = key(&format!(r#"cpu{{n="{n}"}}"#)).labels;
+            assert_eq!(
+                aggregate(
+                    engine,
+                    &format!(r#"cpu:1h{{n="{n}"}}"#),
+                    Function::Sum,
+                    HOUR
+                ),
+                [format!("{labels:?} {:?}", [Point::new(START, sum)])],
+                "{n} {when}"
+            );
+        }
+    };
+    check(&engine, 5.0, "before the deletion");
+    let frozen = || engine.rollups()[0].frozen;
+    assert_eq!(frozen(), None);
+
+    let held = Held(Arc::clone(&is_held));
+    is_held.store(true, Ordering::SeqCst);
+    let cut = (START + 30 * MINUTE, START + 31 * MINUTE);
+    engine
+        .delete_series(key(r#"cpu{n="1"}"#), cut.0, cut.1)
+        .unwrap();
+    check(&engine, 2.0, "after the deletion");
+    // Points that have expired for so long go, however few they are.
+    setup.clock.advance(MAX_OVERDUE_MS + HOUR);
+    write(&engine, "other", [setup.clock.now().wall]);
+    wait_until("the points of the other series", || {
+        let_it_run(&engine);
+        frozen().is_some_and(|frozen| frozen > START)
+    });
+    check(&engine, 2.0, "while its values wait");
+
+    drop(held);
+    settle(&setup, &engine);
+    check(&engine, 2.0, "once its values are calculated again");
+    drop(engine);
+    let engine = setup.open(directory.path());
+    check(&engine, 2.0, "after a restart");
+}
+
 /// A deletion that cuts a period removes its values, and the series with them if there are no others. The rollup
 /// calculates them again afterwards, as a round would. A read that finds the series with values before that, and looks
 /// at what waits for the rollup only afterwards, has to start again.
