@@ -5504,13 +5504,30 @@ impl Places {
     /// Starts the voter at `index` again, as the process does once a copy is complete, and lets a replaced server
     /// follow the new primary by itself.
     async fn restart(&self, server: Server, index: usize) -> Server {
+        self.restart_with(
+            server,
+            index,
+            &self.settings(index),
+            EngineOptions::default(),
+        )
+        .await
+    }
+
+    /// Does what [`Places::restart`] does, with other settings.
+    async fn restart_with(
+        &self,
+        server: Server,
+        index: usize,
+        settings: &ReplicationSettings,
+        options: EngineOptions,
+    ) -> Server {
         let monitor = Arc::clone(&server.monitor);
         server.stop().await;
         let started = Server::start_watched(
             bind_again(self.addresses[index]).await,
             self.directory(index),
-            &self.settings(index),
-            EngineOptions::default(),
+            settings,
+            options,
             monitor,
             None,
         );
@@ -6147,6 +6164,55 @@ async fn a_copy_needs_room_for_its_segments_only_once() {
         new.stop().await;
         witness.stop().await;
     }
+}
+
+/// A replica that keeps no room free checks a copy with that setting, not with the default, which keeps 5% of the disk
+/// free. Otherwise a copy that the disk has room for twice fails its check, and the same copy comes again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_is_checked_with_the_room_that_the_replica_keeps_free() {
+    let no_minimum = || EngineOptions {
+        disk: nova_engine::DiskLimits {
+            warn_free_bytes: Some(0),
+            min_free_bytes: Some(0),
+        },
+        ..EngineOptions::default()
+    };
+    let Comeback {
+        old,
+        new,
+        witness,
+        places,
+    } = comeback(6, None, no_minimum).await;
+    let directory = places.directory(0).to_owned();
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    assert_eq!(hub.min_free_bytes(), 0);
+    // A disk of 1 GiB, of which the default keeps 51 MiB free, with room for many copies, but not for that.
+    let free = 8 << 20;
+    let space = nova_engine::DiskSpace {
+        free_bytes: free,
+        size_bytes: 1 << 30,
+    };
+    nova_storage::pretend_disk_space(&directory, Some(space));
+    let_rejoin(&old);
+    wait_until("the copy is complete", || hub.has_copy()).await;
+    drop(hub);
+    let mut settings = places.settings(0);
+    settings.disk = no_minimum().disk;
+    let old = places.restart_with(old, 0, &settings, no_minimum()).await;
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    let failed = directory.join(super::copy::ROOM_FAILED_NAME);
+    wait_until("the copy is in place, or comes again", || {
+        hub.has_copy() || hub.role() == Role::Replica && !hub.lacks_data() && !failed.exists()
+    })
+    .await;
+    assert!(!hub.has_copy(), "the same copy came again");
+    assert!(!failed.exists(), "the copy failed its check for room");
+    drop(hub);
+    check_follows_new_primary(&places, &old, &new).await;
+    nova_storage::pretend_disk_space(&directory, None);
+    old.stop().await;
+    new.stop().await;
+    witness.stop().await;
 }
 
 /// The new primary dies while the old one gets a copy from it. Nobody can take over by itself, since the old primary

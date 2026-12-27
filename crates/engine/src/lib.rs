@@ -106,12 +106,12 @@ pub use nova_storage::{
     MisdescribedBlock, RepairOptions, RepairedSegment, SegmentCheck, StorageError, UnclearStart,
     UnknownRecords, check_backup, needs,
 };
+pub use nova_storage::{DiskSpace, can_link_in, disk_space, read_whole, sync::create_replacing};
 use nova_storage::{
     LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
     StoredRules, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
     store_rules, sync,
 };
-pub use nova_storage::{can_link_in, read_whole, sync::create_replacing};
 use nova_types::{
     InvalidLabels, LabelFilter, MetricName, Point, Retention, Selector, SeriesId, SeriesKey,
     is_stale_marker,

@@ -158,7 +158,12 @@ fn start(
     let state_path = directory.join(nova_replication::STATE_FILE_NAME);
     let started = catch_unwind(AssertUnwindSafe(|| {
         let mut state = super::super::read_state(&state_path)?.expect("a replica has a state");
-        install(directory, &state_path, &mut state)
+        install(
+            directory,
+            &state_path,
+            &mut state,
+            nova_engine::DiskLimits::default(),
+        )
     }));
     let changes = count.load(Ordering::Relaxed);
     match started {

@@ -350,7 +350,7 @@ fn join(setup: &Setup, primary: &Engine, directory: &Path) -> Engine {
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::copy(copy.path.join(&file.path), &target).unwrap();
     }
-    install_copy(directory, &incoming, &[]).unwrap();
+    install_copy(directory, &incoming, &[], crate::DiskLimits::default()).unwrap();
     let replica = setup.open_following_from(directory, copy.position);
     assert_eq!(replica.replication_position(), Some(copy.position));
     replica

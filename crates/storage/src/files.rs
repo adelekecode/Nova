@@ -301,6 +301,10 @@ pub struct DiskSpace {
 /// Returns an error if the path doesn't exist or the disk doesn't answer.
 #[cfg(unix)]
 pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(space) = pretended_space(path) {
+        return Ok(space);
+    }
     #[cfg(target_vendor = "apple")]
     let (block, free, size) = {
         // The function for other systems counts blocks in 32 bits here, which is wrong from 16 TiB on.
@@ -316,6 +320,36 @@ pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
         free_bytes: block.saturating_mul(free),
         size_bytes: block.saturating_mul(size),
     })
+}
+
+/// Disks that tests pretend to have, by the directories on them.
+#[cfg(any(test, feature = "test-hooks"))]
+static PRETENDED: std::sync::Mutex<Vec<(std::path::PathBuf, DiskSpace)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Makes [`disk_space`] tell `space` for `directory` and everything in it, or the truth again for `None`. Tests that run
+/// at once each pretend for their own directory.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn pretend_disk_space(directory: &Path, space: Option<DiskSpace>) {
+    let mut pretended = PRETENDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pretended.retain(|(path, _)| path != directory);
+    if let Some(space) = space {
+        pretended.push((directory.to_owned(), space));
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn pretended_space(path: &Path) -> Option<DiskSpace> {
+    let pretended = PRETENDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pretended
+        .iter()
+        .find(|(directory, _)| path.starts_with(directory))
+        .map(|(_, space)| *space)
 }
 
 /// Always returns an error of the kind [`io::ErrorKind::Unsupported`], since there is no way to look.

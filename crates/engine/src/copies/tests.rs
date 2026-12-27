@@ -4,7 +4,7 @@ use nova_types::{Point, SeriesKey};
 use tempfile::tempdir;
 
 use super::{COPIES_DIRECTORY_NAME, MOVING_FILE_NAME, check_copy, install_copy, remove_copies};
-use crate::{Engine, EngineOptions, ReplicationOptions, last_change, restore::restore};
+use crate::{DiskLimits, Engine, EngineOptions, ReplicationOptions, last_change, restore::restore};
 
 const STREAM: [u8; 16] = [6; 16];
 
@@ -78,7 +78,7 @@ fn a_copy_takes_the_place_of_a_replicas_data_and_the_stream_goes_on_after_it() {
     fs::write(replica.join(last_change::FILE_NAME), b"goes").unwrap();
     let incoming = replica.join("incoming").join("copy");
     receive(&copy, &incoming);
-    install_copy(replica, &incoming, &["REPLICATION"]).unwrap();
+    install_copy(replica, &incoming, &["REPLICATION"], DiskLimits::default()).unwrap();
     assert!(!replica.join("incoming").exists());
     assert!(!replica.join(last_change::FILE_NAME).exists());
     assert_eq!(fs::read(replica.join("REPLICATION")).unwrap(), b"stays");
@@ -123,7 +123,7 @@ fn an_interrupted_installation_is_finished_by_the_next_one() {
     fs::write(replica.join(MOVING_FILE_NAME), b"").unwrap();
     let first = fs::read_dir(&installing).unwrap().next().unwrap().unwrap();
     fs::rename(first.path(), replica.join(first.file_name())).unwrap();
-    install_copy(replica, &incoming, &[]).unwrap();
+    install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
     assert!(!replica.join(MOVING_FILE_NAME).exists());
     let replica = Engine::open_with_options(replica, options(copy.position)).unwrap();
     assert_eq!(timestamps(&replica), [1]);
@@ -157,8 +157,8 @@ fn a_damaged_copy_fails_its_check_and_changes_nothing() {
     fs::write(&path, &bytes).unwrap();
 
     for error in [
-        check_copy(replica, &incoming).unwrap_err(),
-        install_copy(replica, &incoming, &[]).unwrap_err(),
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap_err(),
+        install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap_err(),
     ] {
         assert!(
             error.to_string().contains("doesn't match its checksum"),
@@ -171,9 +171,9 @@ fn a_damaged_copy_fails_its_check_and_changes_nothing() {
     // Intact again, it is checked once, and put in place.
     bytes[last] ^= 1;
     fs::write(&path, &bytes).unwrap();
-    check_copy(replica, &incoming).unwrap();
+    check_copy(replica, &incoming, DiskLimits::default()).unwrap();
     assert!(replica.join(super::INSTALLING_DIRECTORY_NAME).exists());
-    install_copy(replica, &incoming, &[]).unwrap();
+    install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
     assert!(!replica.join("OLD").exists());
     let replica = Engine::open_with_options(replica, options(copy.position)).unwrap();
     assert_eq!(timestamps(&replica), [1]);
@@ -218,7 +218,7 @@ fn replica_with_copy() -> (tempfile::TempDir, std::path::PathBuf, u64) {
 fn a_checked_copy_lends_its_segments() {
     let (replica_directory, incoming, position) = replica_with_copy();
     let replica = replica_directory.path();
-    check_copy(replica, &incoming).unwrap();
+    check_copy(replica, &incoming, DiskLimits::default()).unwrap();
     let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
     let restored = segment_names(&installing);
     assert!(!restored.is_empty());
@@ -228,7 +228,7 @@ fn a_checked_copy_lends_its_segments() {
             "{restored:?}"
         );
     }
-    install_copy(replica, &incoming, &[]).unwrap();
+    install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
     assert!(!replica.join("incoming").exists());
     let names = segment_names(replica);
     assert!(names.iter().all(|(_, names)| *names == 1), "{names:?}");
@@ -242,7 +242,7 @@ fn without_links_a_checked_copy_is_copied() {
     let (replica_directory, incoming, position) = replica_with_copy();
     let replica = replica_directory.path();
     nova_storage::pretend_no_links(true);
-    let checked = check_copy(replica, &incoming);
+    let checked = check_copy(replica, &incoming, DiskLimits::default());
     nova_storage::pretend_no_links(false);
     checked.unwrap();
     let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
@@ -256,7 +256,7 @@ fn without_links_a_checked_copy_is_copied() {
         let segments = |root: &Path| fs::read(root.join("segments").join(name)).unwrap();
         assert_eq!(segments(&installing), segments(&incoming));
     }
-    install_copy(replica, &incoming, &[]).unwrap();
+    install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
     let replica = Engine::open_with_options(replica, options(position)).unwrap();
     assert_eq!(timestamps(&replica), [1, 2, 3]);
 }
@@ -274,7 +274,7 @@ fn an_interruption_after_the_links_changes_nothing_of_the_copy() {
             .iter()
             .map(|(name, _)| (name.clone(), received(name)))
             .collect();
-        check_copy(replica, &incoming).unwrap();
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap();
         let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
         if stops_moving {
             // The old data was gone, and some of the restored copy in place.
@@ -286,14 +286,14 @@ fn an_interruption_after_the_links_changes_nothing_of_the_copy() {
             fs::write(installing.join(crate::restore::MARKER_FILE_NAME), b"").unwrap();
             let (name, _) = &segment_names(&installing)[0];
             fs::remove_file(installing.join("segments").join(name)).unwrap();
-            check_copy(replica, &incoming).unwrap();
+            check_copy(replica, &incoming, DiskLimits::default()).unwrap();
             assert!(!installing.join(crate::restore::MARKER_FILE_NAME).exists());
             assert_eq!(segment_names(&installing).len(), before.len());
         }
         for (name, bytes) in &before {
             assert_eq!(&received(name), bytes);
         }
-        install_copy(replica, &incoming, &[]).unwrap();
+        install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
         assert!(!replica.join(MOVING_FILE_NAME).exists());
         let names = segment_names(replica);
         assert!(names.iter().all(|(_, names)| *names == 1), "{names:?}");
@@ -309,7 +309,7 @@ fn a_check_after_the_move_began_only_lets_it_finish() {
     for is_folder_gone in [false, true] {
         let (replica_directory, incoming, position) = replica_with_copy();
         let replica = replica_directory.path();
-        check_copy(replica, &incoming).unwrap();
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap();
         let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
         fs::write(replica.join(MOVING_FILE_NAME), b"").unwrap();
         for entry in fs::read_dir(&installing).unwrap() {
@@ -319,10 +319,10 @@ fn a_check_after_the_move_began_only_lets_it_finish() {
         if is_folder_gone {
             fs::remove_dir(&installing).unwrap();
         }
-        check_copy(replica, &incoming).unwrap();
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap();
         let restored = fs::read_dir(&installing).map_or(0, Iterator::count);
         assert_eq!(restored, 0);
-        install_copy(replica, &incoming, &[]).unwrap();
+        install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
         assert!(!installing.exists() && !replica.join(MOVING_FILE_NAME).exists());
         let replica = Engine::open_with_options(replica, options(position)).unwrap();
         assert_eq!(timestamps(&replica), [1, 2, 3]);
@@ -338,18 +338,18 @@ fn a_restore_that_was_partly_deleted_is_restored_again() {
         let replica = replica_directory.path();
         let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
         // A first start stops during its restore, and the next one while it deletes what that left.
-        check_copy(replica, &incoming).unwrap();
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap();
         fs::write(installing.join(crate::restore::MARKER_FILE_NAME), b"").unwrap();
         let untouched = installing.join("untouched");
         fs::write(&untouched, b"").unwrap();
-        check_copy(replica, &incoming).unwrap();
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap();
         assert!(
             !untouched.exists(),
             "{lost}: a restore with its marker is done again"
         );
         assert!(super::has_whole_copy(&installing, &incoming), "{lost}");
         fs::write(&untouched, b"").unwrap();
-        check_copy(replica, &incoming).unwrap();
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap();
         assert!(
             untouched.exists(),
             "{lost}: a whole restore isn't done again"
@@ -363,9 +363,9 @@ fn a_restore_that_was_partly_deleted_is_restored_again() {
             "RESTORING" => {}
             _ => fs::remove_file(installing.join(lost)).unwrap(),
         }
-        check_copy(replica, &incoming).unwrap();
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap();
         assert_eq!(untouched.exists(), lost == "RESTORING", "{lost}");
-        install_copy(replica, &incoming, &[]).unwrap();
+        install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
         let replica = Engine::open_with_options(replica, options(position)).unwrap();
         assert_eq!(timestamps(&replica), [1, 2, 3], "{lost}");
     }
@@ -379,7 +379,7 @@ fn a_restore_is_set_aside_before_it_is_deleted() {
     let replica = replica_directory.path();
     let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
     let set_aside = replica.join(super::SET_ASIDE_DIRECTORY_NAME);
-    check_copy(replica, &incoming).unwrap();
+    check_copy(replica, &incoming, DiskLimits::default()).unwrap();
 
     // What a stop left, in a directory whose names can't be changed. Anyone may change them as root, though.
     #[cfg(unix)]
@@ -403,13 +403,13 @@ fn a_restore_is_set_aside_before_it_is_deleted() {
     super::remove_restored_copy(replica).unwrap();
 
     // What a stop left after the rename.
-    check_copy(replica, &incoming).unwrap();
+    check_copy(replica, &incoming, DiskLimits::default()).unwrap();
     fs::create_dir_all(set_aside.join("segments")).unwrap();
     fs::write(set_aside.join("segments/MANIFEST"), b"half").unwrap();
-    check_copy(replica, &incoming).unwrap();
+    check_copy(replica, &incoming, DiskLimits::default()).unwrap();
     assert!(!set_aside.exists());
     fs::create_dir(&set_aside).unwrap();
-    install_copy(replica, &incoming, &[]).unwrap();
+    install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
     assert!(!set_aside.exists() && !installing.exists());
     let replica = Engine::open_with_options(replica, options(position)).unwrap();
     assert_eq!(timestamps(&replica), [1, 2, 3]);
@@ -441,7 +441,15 @@ fn a_copy_needs_replication_and_a_place_in_the_data_directory() {
     assert!(engine.make_copy().is_err());
     drop(engine);
     let elsewhere = tempdir().unwrap();
-    assert!(install_copy(directory.path(), elsewhere.path(), &[]).is_err());
+    assert!(
+        install_copy(
+            directory.path(),
+            elsewhere.path(),
+            &[],
+            DiskLimits::default()
+        )
+        .is_err()
+    );
 }
 
 fn note(series: Option<&str>, start: i64, end: i64) -> nova_storage::Gap {
