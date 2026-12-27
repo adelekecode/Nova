@@ -597,6 +597,10 @@ impl Engine {
     ///
     /// A change that can't be stored stops the rest: nothing after it is stored either, so that none is skipped.
     ///
+    /// After an error, some of the changes may be stored already: the error can come from making them durable, after
+    /// they were written. The caller goes on from [`Engine::replication_position`] and sends only what follows it, not
+    /// all of them again.
+    ///
     /// # Errors
     ///
     /// Returns an error if a payload isn't a valid write, or a change can't be stored now, as when the disk is full.
