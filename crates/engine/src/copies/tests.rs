@@ -291,25 +291,31 @@ fn an_interruption_after_the_links_changes_nothing_of_the_copy() {
     }
 }
 
-/// An installation that stopped after it moved everything, before it deleted the empty folder, is finished by the next
-/// attempt, which checks first: the copy isn't restored again over what is in place already.
+/// An installation that stopped after it moved everything, before or after it deleted the empty folder, is finished by
+/// the next attempt, which checks first: the copy isn't restored again over what is in place already.
 #[test]
 fn a_check_after_the_move_began_only_lets_it_finish() {
-    let (replica_directory, incoming, position) = replica_with_copy();
-    let replica = replica_directory.path();
-    check_copy(replica, &incoming).unwrap();
-    let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
-    fs::write(replica.join(MOVING_FILE_NAME), b"").unwrap();
-    for entry in fs::read_dir(&installing).unwrap() {
-        let entry = entry.unwrap();
-        fs::rename(entry.path(), replica.join(entry.file_name())).unwrap();
+    for is_folder_gone in [false, true] {
+        let (replica_directory, incoming, position) = replica_with_copy();
+        let replica = replica_directory.path();
+        check_copy(replica, &incoming).unwrap();
+        let installing = replica.join(super::INSTALLING_DIRECTORY_NAME);
+        fs::write(replica.join(MOVING_FILE_NAME), b"").unwrap();
+        for entry in fs::read_dir(&installing).unwrap() {
+            let entry = entry.unwrap();
+            fs::rename(entry.path(), replica.join(entry.file_name())).unwrap();
+        }
+        if is_folder_gone {
+            fs::remove_dir(&installing).unwrap();
+        }
+        check_copy(replica, &incoming).unwrap();
+        let restored = fs::read_dir(&installing).map_or(0, Iterator::count);
+        assert_eq!(restored, 0);
+        install_copy(replica, &incoming, &[]).unwrap();
+        assert!(!installing.exists() && !replica.join(MOVING_FILE_NAME).exists());
+        let replica = Engine::open_with_options(replica, options(position)).unwrap();
+        assert_eq!(timestamps(&replica), [1, 2, 3]);
     }
-    check_copy(replica, &incoming).unwrap();
-    assert_eq!(fs::read_dir(&installing).unwrap().count(), 0);
-    install_copy(replica, &incoming, &[]).unwrap();
-    assert!(!installing.exists() && !replica.join(MOVING_FILE_NAME).exists());
-    let replica = Engine::open_with_options(replica, options(position)).unwrap();
-    assert_eq!(timestamps(&replica), [1, 2, 3]);
 }
 
 /// A full disk is still recognizable after an installation passed the error on, for a start that waits for room.
