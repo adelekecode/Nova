@@ -6277,6 +6277,71 @@ async fn a_copy_is_checked_with_the_room_that_the_replica_keeps_free() {
     witness.stop().await;
 }
 
+/// A copy fails its check because the disk is full, although there was room for it when it came, as when something else
+/// fills the disk for a while. The next one comes as soon as the disk has room for it and its check, also with a little
+/// less room than when the copy failed. Only if copies keep failing that way does the replica wait, longer each time,
+/// and then it tries again without more room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_failed_for_room_comes_again_at_once_and_then_after_growing_pauses() {
+    let Comeback {
+        mut old,
+        new,
+        witness,
+        places,
+    } = comeback(6, None, EngineOptions::default).await;
+    // Only the check of a copy keeps all of the disk free: the room that the replica counts on doesn't.
+    let mut full = places.settings(0);
+    full.disk.min_free_bytes = Some(1 << 50);
+    let hub = Arc::clone(old.hub.as_ref().unwrap());
+    let free = hub.free_bytes().unwrap();
+    let_rejoin(&old);
+    wait_until("the copy is complete", || hub.has_copy()).await;
+    drop(hub);
+    let first_wait = super::bad_copy::FIRST_WAIT;
+    for failed in 1..=3_u32 {
+        old = places
+            .restart_with(old, 0, &full, EngineOptions::default())
+            .await;
+        let started = Instant::now();
+        let hub = Arc::clone(old.hub.as_ref().unwrap());
+        // A little less room than when the copy failed, which is all the more room it ever gets.
+        *hub.free_bytes.lock().unwrap() = Some(free - (u64::from(failed) << 20));
+        let waiting = hub
+            .bad_copies_waiting()
+            .map(|(bad, _)| (bad.copies, bad.wait_ms));
+        let wait = match failed {
+            1 => Duration::ZERO,
+            _ => first_wait * (1 << (failed - 2)),
+        };
+        if failed == 1 {
+            assert_eq!(waiting, None);
+        } else {
+            let wait_ms = u64::try_from(wait.as_millis()).unwrap();
+            assert_eq!(waiting, Some((failed, wait_ms)));
+        }
+        wait_until("another copy comes", || hub.has_copy()).await;
+        assert!(
+            started.elapsed() >= wait,
+            "{failed}: {:?}",
+            started.elapsed()
+        );
+        drop(hub);
+    }
+    // With room for its check, the last one goes in place.
+    let old = places.restart(old, 0).await;
+    check_follows_new_primary(&places, &old, &new).await;
+    assert!(
+        !places
+            .directory(0)
+            .join(super::copy::ROOM_FAILED_NAME)
+            .exists()
+    );
+    assert_eq!(old.hub.as_ref().unwrap().bad_copies_waiting(), None);
+    old.stop().await;
+    new.stop().await;
+    witness.stop().await;
+}
+
 /// The new primary dies while the old one gets a copy from it. Nobody can take over by itself, since the old primary
 /// lacks data, but a person can promote the old primary with its own data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
