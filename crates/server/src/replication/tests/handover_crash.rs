@@ -308,11 +308,15 @@ async fn two_primaries_until_replica_of(
     // It has writes of its own, which it sets aside, and it may need a copy, after which the process starts again.
     let started = tokio::time::Instant::now();
     let mut primary = primary;
-    while new_hub.old_primary_writes().is_some() {
+    // Until the new primary noticed, and the old one holds what the new one has, also after a copy.
+    while new_hub.old_primary_writes().is_some()
+        || primary.hub.as_ref().unwrap().has_copy()
+        || primary.timestamps("cpu") != replica.timestamps("cpu")
+    {
         assert!(writers(&[Some(&primary), Some(&replica)]) <= 1);
         assert!(
             started.elapsed() < Duration::from_secs(30),
-            "the new primary still says that the old one writes"
+            "the old primary doesn't follow, or the new one still says that it writes"
         );
         if primary.hub.as_ref().unwrap().has_copy() {
             primary.stop().await;
