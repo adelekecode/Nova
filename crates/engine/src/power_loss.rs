@@ -7,6 +7,8 @@
 //!
 //! The disk can also be full from any of these moments on.
 
+mod no_space_at_start;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,

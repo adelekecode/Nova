@@ -271,7 +271,8 @@ fn copies_wait_for_room_on_a_full_disk_and_are_written_once_there_is_some() {
     fs::write(copy_of(&paths[0]), &intact[0][..50]).unwrap();
     fs::remove_file(copy_of(&paths[1])).unwrap();
     let before = segment_files(directory.path());
-    // Writes go on, but there is no room for the copies.
+    // Writes go on, but there is no room for the copies. This has to come before the full disk: once writes were refused,
+    // they go on again only at 10,000 bytes free, 1.25 times the limit, and copies as small as these fit by then.
     setup.disk.set_free(8_001);
     let engine = setup.open(directory.path());
     write(&engine, "cpu", [START + 100]);

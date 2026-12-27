@@ -343,6 +343,13 @@ impl Signals {
         self.lock().stopping
     }
 
+    /// Returns whether the last attempt failed, the thread ended, or the engine closes: then waiting for the thread
+    /// may never end.
+    pub fn is_failing_or_stopping(&self) -> bool {
+        let state = self.lock();
+        state.failing || state.stopping
+    }
+
     /// Returns whether there were requests since the last call or wait.
     fn take_request(&self) -> bool {
         std::mem::take(&mut self.lock().requested)

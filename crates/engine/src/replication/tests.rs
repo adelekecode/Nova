@@ -1559,3 +1559,240 @@ fn a_change_is_described_as_the_commands_that_make_it_again() {
     assert!(lines[1..].iter().all(|line| line.timestamp.is_none()));
     assert!(super::describe_change(b"not a change").is_err());
 }
+
+/// How the checkpoint goes on in a test of a stop after a synchronization of the log before failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Checkpoint {
+    /// It waits until the test lets it go on.
+    Held,
+    /// It fails each time.
+    Fails,
+}
+
+/// An engine whose log before failed to synchronize, with changes 1 to 3 as a primary's writes or a replica's stored
+/// changes. Returns the engine and whether the checkpoint may go on.
+fn with_failed_previous(
+    directory: &Path,
+    checkpoint: Checkpoint,
+    store: impl Fn(&Engine, usize) -> Result<(), EngineError>,
+) -> (Engine, Arc<AtomicBool>) {
+    let (failing, going_on) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (fails, goes_on) = (Arc::clone(&failing), Arc::clone(&going_on));
+    let fail = hook(move |stage| {
+        if stage == Stage::PreviousLogSync && fails.swap(false, Ordering::SeqCst) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        if stage == Stage::SegmentBegins {
+            if checkpoint == Checkpoint::Fails {
+                return Err(io::Error::other("planned"));
+            }
+            let started = Instant::now();
+            while !goes_on.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    });
+    let fast = EngineOptions {
+        durability: Durability::Fast,
+        ..options(1 << 30)
+    };
+    let engine = Engine::open_with_hook(directory, fast, fail).unwrap();
+    for change in 0..3 {
+        store(&engine, change).unwrap();
+    }
+    failing.store(true, Ordering::SeqCst);
+    new_log(&engine);
+    let mut log = engine.shared.lock_log();
+    // Unless the thread that synchronizes was first.
+    let _ = engine.shared.finish_previous(&mut log);
+    drop(log);
+    assert!(engine.shared.has_failed_previous());
+    (engine, going_on)
+}
+
+/// Stores a change, and tries again while the log before is in doubt, as a client does.
+fn store_until_it_works(
+    engine: &Engine,
+    change: usize,
+    store: &impl Fn(&Engine, usize) -> Result<(), EngineError>,
+) {
+    let started = Instant::now();
+    while let Err(error) = store(engine, change) {
+        assert!(started.elapsed() < Duration::from_secs(20), "{error}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// After a synchronization of the log before failed, a stop once the disk has room again waits for the points to be
+/// in segments, and then succeeds: for a primary that keeps logs for replicas, and for a replica. While it waits, it
+/// holds no lock and starts no other log, writes go on, and the positions are all there at the next start.
+#[test]
+fn a_stop_after_the_log_before_failed_waits_for_segments_and_keeps_positions() {
+    let source_directory = tempdir().unwrap();
+    let source = Engine::open_with_options(source_directory.path(), options(1 << 30)).unwrap();
+    for timestamp in 1..=6 {
+        source
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    source.flush().unwrap();
+    let changes = changes_after(&source, 0);
+    for is_replica in [false, true] {
+        let store = |engine: &Engine, change: usize| -> Result<(), EngineError> {
+            if is_replica {
+                engine.apply_changes(&changes[change..=change]).map(|_| ())
+            } else {
+                let timestamp = i64::try_from(change).unwrap() + 1;
+                engine.write(key("cpu"), &Point::new(timestamp, 1.0))
+            }
+        };
+        let directory = tempdir().unwrap();
+        let (engine, going_on) = with_failed_previous(directory.path(), Checkpoint::Held, store);
+        let number = engine.shared.lock_log().number;
+        let (stopped, during) = thread::scope(|scope| {
+            let waited = scope.spawn(|| {
+                // The stop waits first, without the lock of the log.
+                thread::sleep(Duration::from_millis(200));
+                let during = engine.shared.lock_log().number;
+                going_on.store(true, Ordering::SeqCst);
+                // A replica's change that is refused takes a position all the same, see
+                // `a_replica_counts_no_change_that_it_refused`, so its changes come after the stop.
+                if !is_replica {
+                    for change in 3..6 {
+                        store_until_it_works(&engine, change, &store);
+                    }
+                }
+                during
+            });
+            let stopped = engine.flush();
+            (stopped, waited.join().unwrap())
+        });
+        if is_replica {
+            for change in 3..6 {
+                store(&engine, change).unwrap();
+            }
+        }
+        assert!(stopped.is_ok(), "replica {is_replica}: {stopped:?}");
+        assert!(!engine.shared.has_failed_previous());
+        // A refused write may begin a log, as on a full disk, but the stop doesn't.
+        assert_eq!(during, number, "replica {is_replica}");
+        engine.flush().unwrap();
+        assert_eq!(
+            engine.replication_position(),
+            Some(6),
+            "replica {is_replica}, before the stop"
+        );
+        drop(engine);
+        let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+        assert_eq!(
+            timestamps(&engine, "cpu"),
+            [1, 2, 3, 4, 5, 6],
+            "replica {is_replica}"
+        );
+        assert_eq!(
+            engine.replication_position(),
+            Some(6),
+            "replica {is_replica}"
+        );
+    }
+}
+
+/// A replica's change that it refused while the log before is in doubt takes no position: the replica's stream has
+/// to stay the primary's, change for change.
+#[test]
+#[should_panic(expected = "a refused change took a position")]
+fn a_replica_counts_no_change_that_it_refused() {
+    let source_directory = tempdir().unwrap();
+    let source = Engine::open_with_options(source_directory.path(), options(1 << 30)).unwrap();
+    for timestamp in 1..=4 {
+        source
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    source.flush().unwrap();
+    let changes = changes_after(&source, 0);
+    let store = |engine: &Engine, change: usize| {
+        engine.apply_changes(&changes[change..=change]).map(|_| ())
+    };
+    let directory = tempdir().unwrap();
+    let (engine, going_on) = with_failed_previous(directory.path(), Checkpoint::Held, store);
+    let refused = store(&engine, 3);
+    going_on.store(true, Ordering::SeqCst);
+    assert!(refused.is_err(), "the change wasn't refused");
+    store_until_it_works(&engine, 3, &store);
+    let position = engine.replication_position();
+    assert!(
+        position == Some(4),
+        "a refused change took a position: {position:?} after 4 changes"
+    );
+}
+
+/// A stop doesn't wait for a checkpoint that fails, nor longer than its limit for one that doesn't end, and then
+/// reports the failed synchronization as before.
+#[test]
+fn a_stop_after_the_log_before_failed_ends() {
+    let store = |engine: &Engine, change: usize| {
+        let timestamp = i64::try_from(change).unwrap() + 1;
+        engine.write(key("cpu"), &Point::new(timestamp, 1.0))
+    };
+    let directory = tempdir().unwrap();
+    let (engine, _going_on) = with_failed_previous(directory.path(), Checkpoint::Fails, store);
+    let started = Instant::now();
+    assert!(engine.flush().is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(engine);
+
+    let directory = tempdir().unwrap();
+    let (engine, going_on) = with_failed_previous(directory.path(), Checkpoint::Held, store);
+    let started = Instant::now();
+    assert!(engine.flush().is_err());
+    let took = started.elapsed();
+    let limit = crate::durability::FAILED_PREVIOUS_WAIT;
+    assert!(
+        took >= limit && took < limit + Duration::from_secs(2),
+        "{took:?}"
+    );
+    going_on.store(true, Ordering::SeqCst);
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    assert_eq!(timestamps(&engine, "cpu"), [1, 2, 3]);
+}
+
+/// A stop without a failure before starts no log and writes no segment.
+#[test]
+fn a_stop_without_a_failure_starts_no_log_and_writes_no_segment() {
+    fn files(directory: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut directories = vec![directory.to_owned()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path.clone());
+                }
+                found.push(path.display().to_string());
+            }
+        }
+        found.sort();
+        found
+    }
+    let directory = tempdir().unwrap();
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    for timestamp in 1..=3 {
+        engine
+            .write(key("cpu"), &Point::new(timestamp, 1.0))
+            .unwrap();
+    }
+    let (before, number) = (files(directory.path()), engine.shared.lock_log().number);
+    engine.flush().unwrap();
+    assert_eq!(files(directory.path()), before);
+    assert_eq!(engine.shared.lock_log().number, number);
+}

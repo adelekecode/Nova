@@ -30,6 +30,8 @@ use super::{
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
 mod handover_crash;
+#[cfg(unix)]
+mod no_space;
 
 struct Server {
     address: SocketAddr,
