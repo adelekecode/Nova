@@ -509,6 +509,10 @@ Nova has not had a release yet.
   files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.
   Where the system's limit is low, that leaves room for fewer connections than before, and the log says how many. Raise
   `LimitNOFILE`, or lower `max_concurrent_queries`, for more. [Open files](docs/OPERATIONS.md#open-files)
+- **A start of a new term goes on when the disk is full for a moment.** A server with replication begins a new log when
+  its term or stream changed. If the disk had no space for it at that moment, the start was refused, and someone had to
+  start the server again. Now it starts, answers queries, and holds writes back until the new log exists, which the next
+  write and the server itself try again.
 - **A server with replication starts on a full disk.** Every start wrote the file `REPLICATION` again, so with no
   space left at all the server ended, and someone had to start it again once there was room. Now a start only
   synchronizes that file and `VOTES` with their directory, which needs no space. The first start with replication,

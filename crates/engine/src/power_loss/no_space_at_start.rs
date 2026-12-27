@@ -67,6 +67,18 @@ fn read_all(engine: &Engine) -> Vec<Vec<i64>> {
         .collect()
 }
 
+/// Returns the number of the newest log in a data directory.
+fn newest_log(directory: &Path) -> u64 {
+    let names = fs::read_dir(directory).unwrap().filter_map(|entry| {
+        let name = entry.ok()?.file_name().into_string().ok()?;
+        name.strip_prefix("nova-")?
+            .strip_suffix(".wal")?
+            .parse()
+            .ok()
+    });
+    names.max().unwrap()
+}
+
 /// A database to start from, with points in segments and in the log.
 struct Template {
     directory: TempDir,
@@ -253,6 +265,52 @@ fn a_primary_goes_on_without_space_for_a_file() {
 fn a_primary_goes_on_after_the_disk_was_full() {
     let found = failures(true, Fault::From);
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// A start of a new term begins a new log. If the disk has no space for its name then, the start goes on all the same,
+/// and writes wait until the new log exists, which the next write tries again: nothing may go into the log before under
+/// the new term.
+#[test]
+fn a_start_of_a_new_term_goes_on_without_space_for_the_new_log() {
+    let template = Template::new(true);
+    let directory = template.copy();
+    let mut options = options(true);
+    let replication = options.replication.as_mut().unwrap();
+    replication.term = (replication.term.0 + 1, replication.term.1);
+    // The thread that synchronizes can try it again at any time after the start, so the log before is the template's.
+    let before = newest_log(template.directory.path());
+    let (no_space, watch) = NoSpace::watch(directory.path(), Fault::Never);
+    no_space.fail_next_where(|what, callers| {
+        what == "directory ."
+            && callers
+                .iter()
+                .any(|name| name.ends_with("::start_positions"))
+    });
+    let engine = Engine::open_with_options(directory.path(), options)
+        .unwrap_or_else(|error| panic!("refused: {error}; failed: {:?}", no_space.failed()));
+    let failed = no_space.failed();
+    assert!(
+        failed.is_some(),
+        "no synchronization failed: {:?}",
+        no_space.seen()
+    );
+    let timestamp = 1_000;
+    engine
+        .write(key(SERIES[0]), &Point::new(timestamp, 1.0))
+        .unwrap();
+    // It went into the new log.
+    assert!(engine.shared.lock_log().number > before);
+    let mut expected = template.expected.clone();
+    expected[0].push(timestamp);
+    assert_eq!(read_all(&engine), expected);
+    drop(engine);
+    drop(watch);
+    let engine = Engine::open_with_options(directory.path(), options).unwrap();
+    assert_eq!(
+        read_all(&engine),
+        expected,
+        "after the next start; failed: {failed:?}"
+    );
 }
 
 /// A stop soon after a synchronization of the log failed for lack of space, once the disk has room again. Every point

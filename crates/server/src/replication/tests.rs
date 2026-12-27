@@ -1192,17 +1192,33 @@ async fn a_replica_whose_confirmation_failed_goes_on_from_its_position() {
         });
         is_log && callers.iter().any(|name| name.ends_with("::apply_changes"))
     });
-    write(primary.address, "cpu", 3..=3).await;
-    wait_until("the failed synchronization", || no_space.failed().is_some()).await;
+    // Another thread can make a change durable before apply_changes asks for that, which then needs no space. So the
+    // primary writes until one synchronization of apply_changes failed.
+    let mut last = 2;
+    while no_space.failed().is_none() {
+        assert!(
+            last < 50,
+            "no synchronization of a change failed: {:?}",
+            no_space.seen()
+        );
+        last += 1;
+        write(primary.address, "cpu", last..=last).await;
+        wait_until("the change or the failed synchronization", || {
+            no_space.failed().is_some() || replica.timestamps("cpu").contains(&last)
+        })
+        .await;
+    }
     // The synchronization of the replica's log after it wrote the change.
     let failed = no_space.failed().unwrap();
     assert!(failed.starts_with("file nova-"), "{failed}");
     assert!(failed.contains("append_frames"), "{failed}");
-    write(primary.address, "cpu", 4..=6).await;
+    let end = last + 3;
+    write(primary.address, "cpu", last + 1..=end).await;
+    let expected: Vec<i64> = (1..=end).collect();
     let check = |replica: &Server, when: &str| {
         let position = primary.engine.replication_position();
         assert_eq!(replica.engine.replication_position(), position, "{when}");
-        assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4, 5, 6], "{when}");
+        assert_eq!(replica.timestamps("cpu"), expected, "{when}");
         assert_eq!(
             all_changes(&replica.engine),
             all_changes(&primary.engine),
@@ -1210,7 +1226,7 @@ async fn a_replica_whose_confirmation_failed_goes_on_from_its_position() {
         );
     };
     wait_until("the replica has every change", || {
-        replica.timestamps("cpu").len() == 6
+        replica.timestamps("cpu").len() == expected.len()
             && replica.engine.replication_position() == primary.engine.replication_position()
     })
     .await;
