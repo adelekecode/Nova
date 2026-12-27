@@ -69,17 +69,19 @@ pub struct Late<'v> {
     memory: &'v [Arc<Segment>],
     /// The first and the last timestamp of the periods to look at.
     range: Run,
+    is_following: bool,
 }
 
 impl<'v> Late<'v> {
     /// Looks at periods that start in a range.
     pub fn new(
+        shared: &Shared,
         view: &'v View,
         rule: &'v RollupRule,
         rules: &'v Rules,
         starts: Option<TimeRange>,
-        now: i64,
     ) -> Self {
+        let now = shared.now().wall;
         let place = view.place(rule.number);
         // Older values aren't kept.
         let kept = rule.first_whole_period(rule.rollup.retention.cutoff(now));
@@ -99,17 +101,35 @@ impl<'v> Late<'v> {
             disk: disk.collect(),
             memory,
             range,
+            is_following: shared.is_following(),
         }
     }
 
     /// Returns the start of the first period of a series whose points are all still there. The values of those before
     /// can't be calculated anymore.
     pub fn first_known(&self, key: &SeriesKey) -> i64 {
-        let mut start = self.place.frozen.max(kept_for(self.rule, self.rules, key));
+        self.first_kept(key)
+            .max(self.rule.first_whole_period(self.place.frozen))
+    }
+
+    /// Returns the start of the first period of a series that the rollup had all points of.
+    fn first_kept(&self, key: &SeriesKey) -> i64 {
+        let mut start = kept_for(self.rule, self.rules, key);
         if self.rule.source().is_some() {
             start = start.max(self.rule.first_series_period());
         }
         self.rule.first_whole_period(start)
+    }
+
+    /// Returns the start of the first period that can be calculated again if a deletion cut it. Until that is done, the
+    /// points that are left in it stay, also once they have expired. So it doesn't matter that points of other series
+    /// are gone, which [`Late::first_known`] can't tell apart. A replica may have to let them go to make room.
+    fn first_waiting(&self, key: &SeriesKey) -> i64 {
+        if self.is_following {
+            self.first_known(key)
+        } else {
+            self.first_kept(key)
+        }
     }
 
     /// Returns the periods of a series that have points which the rollup may lack, in order and without overlaps. The
@@ -119,9 +139,10 @@ impl<'v> Late<'v> {
         series: &VisibleSeries,
         execution: &mut Execution<'_>,
     ) -> Result<Vec<TimeRange>, QueryError> {
-        let (start, end) = self.range;
-        let start = start.max(self.first_known(series.key()));
-        if start > end {
+        let (first, end) = self.range;
+        let start = first.max(self.first_known(series.key()));
+        let first_waiting = first.max(self.first_waiting(series.key()));
+        if first_waiting > end {
             return Ok(Vec::new());
         }
         let mut found = Found {
@@ -130,9 +151,11 @@ impl<'v> Late<'v> {
             held: 0,
             execution,
         };
-        self.in_memory(series.id(), (start, end), &mut found)?;
+        if start <= end {
+            self.in_memory(series.id(), (start, end), &mut found)?;
+        }
         let mut touched = Vec::new();
-        for segment in &self.disk {
+        for segment in self.disk.iter().filter(|_| start <= end) {
             let Some(stored) = segment.get(series.key()) else {
                 continue;
             };
@@ -151,15 +174,20 @@ impl<'v> Late<'v> {
                 }
             }
         }
+        // Blocks can begin before the range.
+        for (first, _) in &mut found.runs {
+            *first = start.max(*first);
+        }
+        found.runs.retain(|(first, last)| first <= last);
         // A deletion has removed the values of periods that it covers in part, until they are calculated again.
         for deletion in self.view.deletions().waiting() {
             if deletion.target().includes(series.key()) {
                 let waiting = deletion.waiting_values();
                 for values in waiting.filter(|values| values.name == self.rule.rollup.name) {
-                    if values.recalculate_first {
+                    if values.recalculate_first && values.start >= first_waiting {
                         found.add((values.start, values.start))?;
                     }
-                    if values.recalculate_last {
+                    if values.recalculate_last && values.end >= first_waiting {
                         found.add((values.end, values.end))?;
                     }
                 }
@@ -171,10 +199,10 @@ impl<'v> Late<'v> {
         }
         let last = self.rule.period(end);
         let runs = joined(runs, self.rule.rollup.width_ms).into_iter();
-        let runs = runs.map(|(first, until)| (first.max(start), until.min(last)));
-        let runs: Vec<_> = runs.collect();
+        let runs = runs.map(|(first, until)| (first, until.min(last)));
+        let runs: Vec<_> = runs.filter(|(first, until)| first <= until).collect();
         // A stored value has more points than what is left if some can't be read.
-        let gaps = self.view.lost().of(series.key(), start, end);
+        let gaps = self.view.lost().of(series.key(), first_waiting, end);
         let gaps: Vec<_> = gaps
             .map(|((start, end), _)| (self.rule.period(start), self.rule.period(end)))
             .collect();

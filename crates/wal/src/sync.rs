@@ -241,7 +241,9 @@ pub mod watch {
 
     static WATCHERS: RwLock<Vec<Arc<Watcher>>> = RwLock::new(Vec::new());
 
-    /// Calls a function before anything is made durable, until the returned value is dropped.
+    /// Calls a function before anything is made durable, until the returned value is dropped. Dropping it doesn't wait
+    /// for a call that is still running on another thread, which can still answer once it is dropped: a test that
+    /// looks at what its function recorded ends what synchronizes first, such as its engine or server.
     pub fn watch(
         watcher: impl Fn(Synced<'_>) -> Option<io::Result<()>> + Send + Sync + 'static,
     ) -> Watch {
@@ -358,8 +360,12 @@ pub mod watch {
     }
 
     pub(super) fn ask(synced: Synced<'_>) -> Option<io::Result<()>> {
-        let watchers = WATCHERS.read().unwrap_or_else(PoisonError::into_inner);
-        let watchers = watchers.clone();
+        // Not while the list is locked: a slow watcher, which some tests have, would hold up synchronizations of all
+        // others, and every test that starts or ends watching.
+        let watchers = WATCHERS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         // All of them are called, even if the first one took care of it.
         let answers: Vec<_> = watchers
             .iter()

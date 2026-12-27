@@ -1499,6 +1499,9 @@ fn a_follower_gets_rollups_series_and_values_from_its_primary_and_calculates_not
     settle(&setup, &primary);
     let expected = minutes(&primary, "");
     assert_eq!(expected.len(), 2);
+    // A round can come before the clock moves on. How complete the values are after that goes into the log with the next
+    // points.
+    write_values(&primary, "cpu", [(START + 2 * MINUTE + 10, 1.0)]);
     let after = replica.replication_position().unwrap();
     let values = crate::replication::tests::changes_after(&primary, after);
     replica.apply_changes(&values).unwrap();

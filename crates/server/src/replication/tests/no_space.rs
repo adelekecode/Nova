@@ -215,7 +215,7 @@ async fn start_once(template: &Template, fault: Fault) -> (Outcome, Option<Strin
         Ok((server, ended)) => go_on(template, directory.path(), &no_space, server, ended).await,
     };
     drop(watch);
-    (outcome, no_space.failed(), count)
+    (outcome, all_failures(&no_space), count)
 }
 
 /// Checks a server that started, and starts it again as `main` does once a replica has a new copy. Then stops it, and
@@ -455,4 +455,11 @@ async fn a_replica_with_a_copy_starts_without_space_for_a_file() {
         primary.stop().await;
     }
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Returns every synchronization that failed, in order, or nothing if none did. The first is often of the background
+/// thread, and what refused comes later, while the disk stays full.
+fn all_failures(no_space: &NoSpace) -> Option<String> {
+    let failures = no_space.failures();
+    (!failures.is_empty()).then(|| failures.join("; then "))
 }

@@ -216,13 +216,12 @@ impl Engine {
             }
         };
         let rules = self.shared.rules.get();
-        let now = self.shared.now().wall;
         self.read_view(&view, |reader| {
             let newest = match &read.latest {
                 Some(point) => Some(point.timestamp),
                 None => newest_of(&source, reader, &mut execution)?,
             };
-            let late = Late::new(&view, rule, &rules, late, now);
+            let late = Late::new(&self.shared, &view, rule, &rules, late);
             // As in Redis, a period has ended once the source has a point after it. One whose points are partly gone
             // has too, since its value stays as it is.
             let open = newest.map(|newest| rule.period(newest));

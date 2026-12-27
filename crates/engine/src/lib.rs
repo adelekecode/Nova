@@ -2320,12 +2320,16 @@ impl Shared {
     ///
     /// Memory is moved to disk along the way, so that logs of any size can be replayed.
     fn replay(&self, logs: &[logs::LiveLog]) -> Result<(), EngineError> {
+        // Why the last log couldn't be made durable, if the disk is full.
+        let mut last_unsynced = None;
         for (position, log) in logs.iter().enumerate() {
+            let is_last = position + 1 == logs.len();
             // Its last writes may not be durable if the process ended before it synchronized them. A
             // later log must never outlive them.
             if log.end == LogEnd::Open {
                 self.reach(Stage::LogSync)?;
-                Wal::make_durable(&log.path)?;
+                let made_durable = Wal::make_durable(&log.path).map_err(EngineError::from);
+                put_off(made_durable, &log.path, is_last, &mut last_unsynced)?;
             }
             self.write_memory().start_log(log.number);
             let mut is_split = false;
@@ -2366,7 +2370,10 @@ impl Shared {
             let decision = recovery::decide(&report, log.end);
             match decision {
                 recovery::Decision::Intact => {}
-                recovery::Decision::Cut { at } => self.cut_log(&log.path, &report, at)?,
+                recovery::Decision::Cut { at } => {
+                    let cut = self.cut_log(&log.path, &report, at);
+                    put_off(cut, &log.path, is_last, &mut last_unsynced)?;
+                }
                 recovery::Decision::Keep { reason } => {
                     read_for_start(&log.path, log.end, unclear, |write| {
                         if write.is_after_damage {
@@ -2388,6 +2395,13 @@ impl Shared {
             let mut active = self.lock_log();
             if active.number == log.number && matches!(decision, recovery::Decision::Keep { .. }) {
                 active.wal.refuse_writes();
+            }
+            if let Some(error) = last_unsynced.take() {
+                // Another log that takes writes after it could outlive it.
+                if active.number != log.number {
+                    return Err(error);
+                }
+                active.is_suspect = true;
             }
             if active.number != log.number {
                 // The log couldn't be opened, and a new one took its place.
@@ -3444,6 +3458,30 @@ fn lock_directory(directory: &Path) -> Result<File, EngineError> {
             Err(EngineError::DataDirectoryLocked(directory.to_path_buf()))
         }
         Err(TryLockError::Error(error)) => Err(WalError::from(error).into()),
+    }
+}
+
+/// Lets a start go on with the last log on a disk that is full for a moment, if `result` is that the log couldn't be made
+/// durable then, and notes why in `unsynced`. The log counts as one whose synchronization failed: before anything is
+/// added, it is synchronized, and a new log begins after it, see `Shared::leave_suspect_log`. Until then, writes are
+/// refused. An earlier log can't wait like that.
+fn put_off(
+    result: Result<(), EngineError>,
+    path: &Path,
+    is_last: bool,
+    unsynced: &mut Option<EngineError>,
+) -> Result<(), EngineError> {
+    match result {
+        Err(error) if error.is_disk_full() && is_last => {
+            warn!(
+                %error,
+                log = %path.display(),
+                "failed to make the last log durable; writes are refused until it succeeds"
+            );
+            *unsynced = Some(error);
+            Ok(())
+        }
+        result => result,
     }
 }
 
