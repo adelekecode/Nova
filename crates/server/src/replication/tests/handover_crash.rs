@@ -308,11 +308,15 @@ async fn two_primaries_until_replica_of(
     // It has writes of its own, which it sets aside, and it may need a copy, after which the process starts again.
     let started = tokio::time::Instant::now();
     let mut primary = primary;
-    while new_hub.old_primary_writes().is_some() {
+    // Until the new primary noticed, and the old one holds what the new one has, also after a copy.
+    while new_hub.old_primary_writes().is_some()
+        || primary.hub.as_ref().unwrap().has_copy()
+        || primary.timestamps("cpu") != replica.timestamps("cpu")
+    {
         assert!(writers(&[Some(&primary), Some(&replica)]) <= 1);
         assert!(
             started.elapsed() < Duration::from_secs(30),
-            "the new primary still says that the old one writes"
+            "the old primary doesn't follow, or the new one still says that it writes"
         );
         if primary.hub.as_ref().unwrap().has_copy() {
             primary.stop().await;
@@ -636,13 +640,34 @@ async fn a_new_primary_says_when_it_cant_know_whether_the_old_one_writes() {
         .test
         .successor_cant_connect
         .store(true, Ordering::Relaxed);
-    let primary = start_again(old.path(), address).await;
     wait_until("the new primary says that it can't know", || {
         new_hub
             .old_primary_unknown()
-            .is_some_and(|(old, _)| old == address.to_string())
+            .is_some_and(|(old, why)| old == address.to_string() && why.contains("unusable"))
     })
     .await;
+    // The address works, but the old one is off: still unknown, for a reason that is up to date.
+    new_hub
+        .test
+        .successor_cant_connect
+        .store(false, Ordering::Relaxed);
+    wait_until("the new primary gives the new reason", || {
+        new_hub
+            .old_primary_unknown()
+            .is_some_and(|(_, why)| why.contains("could not connect"))
+    })
+    .await;
+    new_hub
+        .test
+        .successor_cant_connect
+        .store(true, Ordering::Relaxed);
+    wait_until("the address is unusable again", || {
+        new_hub
+            .old_primary_unknown()
+            .is_some_and(|(_, why)| why.contains("unusable"))
+    })
+    .await;
+    let primary = start_again(old.path(), address).await;
     assert_eq!(new_hub.old_primary_writes(), None);
     let shown = ask(replica.address, &["REPLICA"]).await.remove(0);
     assert!(
