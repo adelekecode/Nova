@@ -1047,7 +1047,7 @@ fn a_period_that_waits_after_a_deletion_is_read_while_points_of_others_go() {
     let frozen = || engine.rollups()[0].frozen;
     assert_eq!(frozen(), None);
 
-    let held = Held(Arc::clone(&is_held));
+    let recalculation = Held(Arc::clone(&is_held));
     is_held.store(true, Ordering::SeqCst);
     let cut = (START + 30 * MINUTE, START + 31 * MINUTE);
     engine
@@ -1063,7 +1063,7 @@ fn a_period_that_waits_after_a_deletion_is_read_while_points_of_others_go() {
     });
     check(&engine, 2.0, "while its values wait");
 
-    drop(held);
+    drop(recalculation);
     settle(&setup, &engine);
     check(&engine, 2.0, "once its values are calculated again");
     drop(engine);
