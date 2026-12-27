@@ -84,7 +84,7 @@ with four cores; a machine of your own may need less.
 | --- | --- |
 | Taking points | 2 to 4 µs of processor time for each point, in batches. So one core takes about 250,000 points per second, for taking them alone |
 | Moving points to disk, and merging | One thread of its own, apart from writes. About 10 µs for each series in each segment. Measured: 0.10 to 0.12 of a core at 10,000 points per second, and 0.27 to 0.55 at 66,667 points per second with 250,000 to 1,000,000 series |
-| Queries | `max_concurrent_queries` run at once, by default one less than the cores, but at least 4. Each uses one core |
+| Queries | `max_concurrent_queries` run at once, by default one less than the cores, but at least 4. Each uses one core. A query selects at most `max_query_series` series, 10,000 by default, and is refused with `SERIES_LIMIT` beyond that, even if it only groups them. Raise it if a dashboard groups more series of one metric |
 
 Each segment holds at most 10 seconds of points, so with many series, moving points to disk costs more than taking
 them. A segment has an entry for each series with a point in it, and merging writes those entries again. At 10,000
