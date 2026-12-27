@@ -242,10 +242,7 @@ mod tests {
         );
         assert_eq!(exact(1.0, 1.0, (1 << 53) - 1), None);
         assert_eq!(exact(-3.0, 0.25, 12), Some(0.0));
-        assert_eq!(
-            exact(two_to(900), two_to(900), 3),
-            Some(two_to(902))
-        );
+        assert_eq!(exact(two_to(900), two_to(900), 3), Some(two_to(902)));
         assert_eq!(exact(1.0, two_to(-60), 1), None);
         assert_eq!(exact(1.0, 0.1, 1), None);
         assert_eq!(exact(5e-324, 5e-324, 9), Some(5e-323));

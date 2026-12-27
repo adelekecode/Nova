@@ -235,7 +235,8 @@ fn examine(
     unclear: UnclearStart,
     keep: impl FnMut(IntactWrite<'_>) -> io::Result<()>,
 ) -> Result<(Reading, LogReport), WalError> {
-    let file = File::open(path)?;
+    // Only a regular file: a pipe with a log's name would make this wait.
+    let file = sync::open_regular(File::options().read(true), path)?;
     let len = file.metadata()?.len();
     let start = recognize(FrameReader::new(file).window()?);
     let is_unclear = matches!(start, Start::Unclear(_));
@@ -305,7 +306,7 @@ fn scan(
     mut keep: impl FnMut(IntactWrite<'_>) -> io::Result<()>,
 ) -> Result<LogReport, WalError> {
     let format = reading.format;
-    let mut reader = FrameReader::new(File::open(path)?);
+    let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
     let mut report = LogReport {
         is_salted: matches!(format, Format::Salted(_)),
         ..LogReport::default()
@@ -396,7 +397,7 @@ fn write_intact_writes(
     expected: &LogReport,
 ) -> Result<(), WalError> {
     let salt = random_salt()?;
-    let mut output = BufWriter::new(File::create(repaired)?);
+    let mut output = BufWriter::new(crate::sync::create_replacing(repaired)?);
     output.write_all(&encode_start(salt))?;
     // Both formats have the same fields, at other positions.
     let position = match reading.format {
@@ -450,7 +451,7 @@ fn keep_original(path: &Path) -> io::Result<PathBuf> {
 
 /// Copies a file without ever replacing an existing one.
 fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
-    let mut input = File::open(from)?;
+    let mut input = sync::open_regular(File::options().read(true), from)?;
     let mut output = OpenOptions::new().write(true).create_new(true).open(to)?;
     let copied = io::copy(&mut input, &mut output).and_then(|_| sync::file(&output));
     if copied.is_err() {
@@ -486,6 +487,25 @@ mod tests {
 
     fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
         repair_with(path, end, RepairOptions::default())
+    }
+
+    /// A pipe with a log's name gives an error at once, when a log is checked, repaired or read for its changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_log_is_not_waited_for() {
+        let directory = tempdir().unwrap();
+        let pipe = directory.path().join("00000000000000000001.wal");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        inspect(&pipe, LogEnd::Open, UnclearStart::Either).unwrap_err();
+        repair(&pipe, LogEnd::Open).unwrap_err();
+        crate::read_changes(&pipe, 0, u64::MAX, |_, _| true).unwrap_err();
+        crate::read_moments(&pipe, |_, _| true).unwrap_err();
     }
 
     fn record(timestamp: i64) -> WalRecord {

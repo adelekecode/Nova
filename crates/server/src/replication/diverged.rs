@@ -125,9 +125,13 @@ impl Diverged {
     /// Returns an error if the file is there, but can't be read.
     pub fn read(directory: &Path) -> anyhow::Result<Option<Self>> {
         let path = directory.join(DIVERGED_NAME);
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(Self::decode(&text)),
+        // A primary's address, three numbers, and a file name: far less than this.
+        match nova_engine::read_whole(&path, 64 << 10) {
+            Ok(bytes) => Ok(String::from_utf8(bytes)
+                .ok()
+                .and_then(|text| Self::decode(&text))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
             Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
         }
     }

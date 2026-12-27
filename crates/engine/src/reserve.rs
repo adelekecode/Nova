@@ -1,7 +1,7 @@
 //! Space on the disk that Nova keeps for itself, so that it can still free some once the disk is full.
 
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -56,7 +56,7 @@ impl Reserve {
     }
 
     fn write(&self, bytes: u64, mut go_on: impl FnMut() -> bool) -> io::Result<bool> {
-        let mut file = on_disk(|| File::create(&self.unfinished))?;
+        let mut file = on_disk(|| sync::create_replacing(&self.unfinished))?;
         let mut noise = Noise::new();
         let mut chunk = [0; CHUNK_BYTES];
         let mut left = bytes;

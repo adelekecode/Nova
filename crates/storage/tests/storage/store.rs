@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path, sync::Arc};
 
-use nova_storage::{Segment, SegmentStore, StorageError, segment_version};
+use nova_storage::{MAX_START_NUMBER, Segment, SegmentStore, StorageError, segment_version};
 use tempfile::tempdir;
 
 use crate::layout::{
@@ -375,6 +375,224 @@ fn a_file_stays_for_as_long_as_something_needs_it() {
     );
     drop(reopened);
     assert_eq!(names(directory.path()), [SECOND_INDEX, SECOND, "MANIFEST"]);
+}
+
+/// Writes both copies of a manifest of the first version, with any numbers.
+fn write_manifest(directory: &Path, generation: u64, segments: &[u64]) {
+    let mut bytes = b"NVMF\x01\0\0\0".to_vec();
+    let checksum = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    let mut body = generation.to_le_bytes().to_vec();
+    body.extend_from_slice(&0_u64.to_le_bytes());
+    for segment in segments {
+        body.extend_from_slice(&segment.to_le_bytes());
+    }
+    let checksum = crc32fast::hash(&body);
+    bytes.extend_from_slice(&body);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    for name in ["MANIFEST", "MANIFEST.2"] {
+        fs::write(directory.join(name), &bytes).unwrap();
+    }
+}
+
+/// Writes the file `TIMES` with a next number and no segments.
+fn write_times(directory: &Path, next_number: u64) {
+    let mut bytes = b"NVTM\x01\0\0\0".to_vec();
+    let checksum = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    let mut body = 0_u64.to_le_bytes().to_vec();
+    body.extend_from_slice(&next_number.to_le_bytes());
+    let checksum = crc32fast::hash(&body);
+    bytes.extend_from_slice(&body);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    fs::write(directory.join("TIMES"), bytes).unwrap();
+}
+
+#[test]
+fn numbers_that_no_store_gives_are_not_believed() {
+    let directory = tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segment = Arc::new(write_segment(&mut store, &one_point(1.0)));
+    store.commit(&[segment], 1).unwrap();
+    drop(store);
+
+    // Files named like segments, with numbers that no store gives, aren't from Nova: they are left alone, and a next
+    // number in `TIMES` that no store gives counts as little as a damaged file.
+    let foreign = [
+        "01152921504606846977.index",
+        "18446744073709551615.seg",
+        "18446744073709551615.seg.tmp",
+    ];
+    for name in foreign {
+        fs::write(path(name), b"").unwrap();
+    }
+    write_times(directory.path(), u64::MAX);
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let mut found = store.foreign_files().to_vec();
+    found.sort();
+    assert_eq!(found, foreign.map(path));
+    assert!(store.orphans().is_empty(), "{:?}", store.orphans());
+    store.remove_orphans().unwrap();
+    assert!(foreign.iter().all(|name| path(name).exists()));
+    // The same for the next number that the deletions give.
+    store.skip_segments_before(u64::MAX);
+    assert_eq!(store.next_segment(), 2);
+    let next = write_segment(&mut store, &one_point(2.0));
+    assert!(
+        next.path().ends_with("00000000000000000002.seg"),
+        "{}",
+        next.path().display()
+    );
+    drop((store, next));
+
+    // A manifest with such a number, or a generation that no manifest gets, is damaged.
+    for (generation, segments) in [(1, vec![MAX_START_NUMBER + 1]), (1 << 61, vec![1])] {
+        write_manifest(directory.path(), generation, &segments);
+        let error = SegmentStore::open(directory.path()).unwrap_err();
+        assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
+    }
+    write_manifest(directory.path(), 1, &[1, MAX_START_NUMBER]);
+    drop(SegmentStore::open(directory.path()).unwrap());
+}
+
+/// Writes a segment, makes it live, and replaces what was live before, as a checkpoint does. Returns its number.
+fn checkpoint(store: &mut SegmentStore) -> u64 {
+    let before = store.segments().to_vec();
+    let segment = Arc::new(write_segment(store, &one_point(1.0)));
+    store.commit(std::slice::from_ref(&segment), 1).unwrap();
+    store.remove(&before).unwrap();
+    store.numbers()[0]
+}
+
+/// A file named like a segment that isn't live, whatever its number, never leaves a store without numbers, and never
+/// gets a new segment's number: not at the end of the numbers, not just above the live segments, and not if it can't
+/// be removed.
+#[test]
+fn a_stray_file_never_uses_up_the_numbers_or_gets_used_again() {
+    let name = |number: u64| format!("{number:020}.seg");
+    let near = 3;
+    let strays = [1 << 60, (1 << 60) - 1, MAX_START_NUMBER + 5, near];
+    for (stray, removable) in strays
+        .iter()
+        .map(|&stray| (stray, true))
+        .chain([(near, false)])
+    {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(name(stray));
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        assert_eq!(checkpoint(&mut store), 1);
+        drop(store);
+        if removable {
+            fs::write(&path, b"not a segment").unwrap();
+        } else {
+            // A directory can't be removed as a file.
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("inside"), b"").unwrap();
+        }
+        let mut numbers = Vec::new();
+        for _ in 0..3 {
+            let is_there = path.exists();
+            let mut store = SegmentStore::open(directory.path()).unwrap();
+            let is_orphan = store.orphans().contains(&path);
+            let is_foreign = store.foreign_files().contains(&path);
+            let expected = (is_there && stray == near, is_there && stray != near);
+            assert_eq!((is_orphan, is_foreign), expected, "{stray}");
+            let removed = store.remove_orphans();
+            assert_eq!(removed.is_ok(), removable, "{stray}: {removed:?}");
+            numbers.push(checkpoint(&mut store));
+            numbers.push(checkpoint(&mut store));
+        }
+        // Each number once, never the stray's, and the stray is left alone unless it was a trace of this store.
+        assert!(
+            numbers.windows(2).all(|pair| pair[0] < pair[1]),
+            "{stray}: {numbers:?}"
+        );
+        assert!(
+            numbers
+                .iter()
+                .all(|&number| number != stray && number < 100),
+            "{stray}: {numbers:?}"
+        );
+        assert_eq!(path.exists(), stray != near || !removable, "{stray}");
+        if stray == near {
+            assert!(numbers[0] > near, "{numbers:?}");
+        }
+    }
+}
+
+/// A next number in `TIMES` that leaves no room is as wrong as a damaged file: it isn't used, and the file is written
+/// again with one that is.
+#[test]
+fn a_next_number_that_leaves_no_room_is_not_believed() {
+    for next in [MAX_START_NUMBER + 2, (1 << 60) - 5, (1 << 60) + 1] {
+        let directory = tempdir().unwrap();
+        let mut store = SegmentStore::open(directory.path()).unwrap();
+        assert_eq!(checkpoint(&mut store), 1);
+        drop(store);
+        write_times(directory.path(), next);
+        for expected in [2, 3] {
+            let mut store = SegmentStore::open(directory.path()).unwrap();
+            assert_eq!(store.next_segment(), expected, "{next}");
+            assert_eq!(checkpoint(&mut store), expected);
+        }
+    }
+    // The highest that a store believes.
+    let directory = tempdir().unwrap();
+    write_times(directory.path(), MAX_START_NUMBER + 1);
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(store.next_segment(), MAX_START_NUMBER + 1);
+}
+
+/// A live segment whose name a pipe has can't be read, and is kept like a damaged one, without waiting for the pipe.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_place_of_a_live_segment_is_not_waited_for() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(checkpoint(&mut store), 1);
+    drop(store);
+    let path = directory.path().join(FIRST);
+    fs::remove_file(&path).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let store = SegmentStore::open(directory.path()).unwrap();
+    let [unusable] = store.unusable() else {
+        panic!("{:?}", store.unusable());
+    };
+    assert_eq!(unusable.number, 1);
+    assert!(
+        unusable.error.to_string().contains("regular file"),
+        "{}",
+        unusable.error
+    );
+}
+
+/// A file that has the name of the next segment is left alone, and the segment gets the number after it.
+#[test]
+fn a_new_segment_never_takes_the_name_of_a_file() {
+    let directory = tempdir().unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(checkpoint(&mut store), 1);
+    let next = store.next_segment();
+    for (offset, suffix) in [(0, ".seg"), (1, ".seg.tmp"), (2, ".index")] {
+        let file = directory
+            .path()
+            .join(format!("{:020}{suffix}", next + offset));
+        fs::write(file, b"someone else's").unwrap();
+    }
+    assert_eq!(checkpoint(&mut store), next + 3);
+    for (offset, suffix) in [(0, ".seg"), (1, ".seg.tmp"), (2, ".index")] {
+        let file = directory
+            .path()
+            .join(format!("{:020}{suffix}", next + offset));
+        assert_eq!(fs::read(file).unwrap(), b"someone else's");
+    }
 }
 
 /// What can't be deleted stays listed, so that the next attempt finds it.

@@ -40,7 +40,7 @@ pub enum Right {
     Write,
     /// Delete points, and change how long they are kept.
     Admin,
-    /// Follow this server as a replica, which reads everything.
+    /// Follow this server as a replica, or vote, which reads everything and can move the role of the primary.
     Replicate,
 }
 

@@ -32,6 +32,9 @@ const RECORD_HEADER_BYTES: usize = 8;
 /// Shortest body, with an empty name and no labels.
 const MIN_BODY_BYTES: usize = 17;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Length of the longest file. Each description holds the names of a series, and the names of all series in a segment
+/// have the same bound. Its length is known before it is read.
+const MAX_FILE_BYTES: u64 = u32::MAX as u64;
 
 /// What a client said about one series. Whether it makes sense is up to the caller.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,7 +101,7 @@ pub(crate) fn read(
     path: &Path,
 ) -> Result<copies::Copies<(Vec<StoredDescription>, usize)>, StorageError> {
     let is_newer = |new: &(Vec<_>, _), old: &(Vec<_>, _)| new.0.len() > old.0.len();
-    copies::read(path, u64::MAX, decode, is_newer)
+    copies::read(path, MAX_FILE_BYTES, decode, is_newer)
 }
 
 /// Why a start stops when a copy that differs from the other couldn't be written again.
@@ -131,7 +134,7 @@ impl DescriptionFile {
         let mut cut = 0;
         let mut open = |path: PathBuf| {
             let error = |error| StorageError::io(&path, error);
-            let file = OpenOptions::new().append(true).open(&path).map_err(error)?;
+            let file = sync::open_regular(OpenOptions::new().append(true), &path).map_err(error)?;
             let found = file.metadata().map_err(error)?.len();
             // Both have the same records now, so the same length.
             if found > length {
@@ -175,7 +178,8 @@ impl DescriptionFile {
             Some(outputs) => outputs,
             none => {
                 let open = |path: &Path| {
-                    let file = OpenOptions::new().append(true).open(path).map_err(error)?;
+                    let file =
+                        sync::open_regular(OpenOptions::new().append(true), path).map_err(error)?;
                     Ok::<_, StorageError>(Output {
                         file,
                         length: HEADER_BYTES as u64,
@@ -268,9 +272,10 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<(Vec<StoredDescription>, usize), 
     while position < bytes.len() {
         let Some(body) = read_record(&bytes[position..]) else {
             // Nothing is written after a record that isn't durable, so what follows this one shows that it
-            // was complete at some time.
-            let mut later = position + 1..bytes.len();
-            if later.any(|start| read_record(&bytes[start..]).is_some()) {
+            // was complete at some time. Each record is written alone, so one that isn't durable is no longer
+            // than the longest.
+            let rest = &bytes[position..];
+            if rest.len() > RECORD_HEADER_BYTES + MAX_BODY_BYTES || has_record_after_start(rest) {
                 return Err(damaged("a description is damaged"));
             }
             break;
@@ -282,6 +287,44 @@ fn decode(path: &Path, bytes: &[u8]) -> Result<(Vec<StoredDescription>, usize), 
         position += RECORD_HEADER_BYTES + body.len();
     }
     Ok((descriptions, position))
+}
+
+/// Returns whether an intact record starts anywhere in some bytes after their first. The checksum of each part is
+/// found from those of two beginnings, so the work grows with the number of bytes and not with its square, which
+/// checking every part on its own would take. They are at most as many as a record has.
+fn has_record_after_start(bytes: &[u8]) -> bool {
+    // The checksum of each beginning of what follows the first byte.
+    let later = &bytes[1..];
+    let mut beginnings = Vec::with_capacity(later.len() + 1);
+    let mut hasher = crc32fast::Hasher::new();
+    beginnings.push(hasher.clone().finalize());
+    for chunk in later.chunks(1) {
+        hasher.update(chunk);
+        beginnings.push(hasher.clone().finalize());
+    }
+    // The checksum of the bytes from `start` to `end`, from those up to each: the one up to `end` is that of the
+    // part combined with the one up to `start`, which only `end - start` bytes of zeros follow.
+    let part_checksum = |start: usize, end: usize| {
+        let mut before = crc32fast::Hasher::new_with_initial_len(beginnings[start], start as u64);
+        before.combine(&crc32fast::Hasher::new_with_initial_len(
+            0,
+            (end - start) as u64,
+        ));
+        beginnings[end] ^ before.finalize()
+    };
+    (0..later.len()).any(|start| {
+        let mut reader = ByteReader::new(&later[start..]);
+        let (Ok(length), Ok(checksum)) = (reader.u32(), reader.u32()) else {
+            return false;
+        };
+        let Ok(length) = usize::try_from(length) else {
+            return false;
+        };
+        let body = start + RECORD_HEADER_BYTES;
+        (MIN_BODY_BYTES..=MAX_BODY_BYTES).contains(&length)
+            && later.len() - body >= length
+            && part_checksum(body, body + length) == checksum
+    })
 }
 
 /// Returns the body of the record at the start of some bytes, if there is an intact one.
@@ -475,6 +518,35 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(kept, ends[1], "every damaged original is kept");
+    }
+
+    /// What follows a record that isn't intact is looked through in time that grows with its length, also when it
+    /// looks like the start of a record at every few bytes.
+    #[test]
+    fn what_follows_a_damaged_record_is_looked_through_once() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        let mut bytes = crate::format::header(super::MAGIC, super::VERSION).to_vec();
+        // A possible length at every fourth byte and the next, and checksums that never match.
+        bytes.extend(b"\x00\x00\x08\x00".repeat(1 << 18));
+        write_both(&path, &bytes);
+        let started = std::time::Instant::now();
+        let (found, cut) = load(directory.path()).unwrap();
+        assert!(found.is_empty());
+        assert_eq!(cut, (bytes.len() - HEADER_BYTES) as u64);
+        // Checking each possible record on its own took minutes for this.
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
+
+        // More than one record can't follow one that isn't durable, since each is written alone.
+        let (mut file, _, _) = DescriptionFile::open(directory.path()).unwrap();
+        file.add(&some()).unwrap();
+        drop(file);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.resize(bytes.len() + MAX_BODY_BYTES + 9, 0xFF);
+        write_both(&path, &bytes);
+        let error = load(directory.path()).unwrap_err();
+        assert!(matches!(error, StorageError::Damaged { .. }), "{error}");
     }
 
     /// The process ended after the first copy had a record, and before the second had it.

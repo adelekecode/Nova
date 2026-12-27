@@ -123,6 +123,9 @@ failover](../docs/COMMANDS.md#automatic-failover), and cuts and restores the lin
 if two servers confirm writes at the same time, or if a confirmed write disappears. It needs Linux and root, and runs each
 week. `--trial` tries the script on any system, and cuts nothing.
 
+`scripts/peak_use.sh DIRECTORY COMMAND` runs a command and then prints the most that was used on the file system of a
+directory meanwhile. CI uses it to show how much of a disk in memory the tests of lost power need.
+
 ## Profiling
 
 Both scripts build Nova with debugging symbols in `target/profiling`, put it under load with
