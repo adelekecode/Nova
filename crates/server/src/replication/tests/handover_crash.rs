@@ -636,13 +636,34 @@ async fn a_new_primary_says_when_it_cant_know_whether_the_old_one_writes() {
         .test
         .successor_cant_connect
         .store(true, Ordering::Relaxed);
-    let primary = start_again(old.path(), address).await;
     wait_until("the new primary says that it can't know", || {
         new_hub
             .old_primary_unknown()
-            .is_some_and(|(old, _)| old == address.to_string())
+            .is_some_and(|(old, why)| old == address.to_string() && why.contains("unusable"))
     })
     .await;
+    // The address works, but the old one is off: still unknown, for a reason that is up to date.
+    new_hub
+        .test
+        .successor_cant_connect
+        .store(false, Ordering::Relaxed);
+    wait_until("the new primary gives the new reason", || {
+        new_hub
+            .old_primary_unknown()
+            .is_some_and(|(_, why)| why.contains("could not connect"))
+    })
+    .await;
+    new_hub
+        .test
+        .successor_cant_connect
+        .store(true, Ordering::Relaxed);
+    wait_until("the address is unusable again", || {
+        new_hub
+            .old_primary_unknown()
+            .is_some_and(|(_, why)| why.contains("unusable"))
+    })
+    .await;
+    let primary = start_again(old.path(), address).await;
     assert_eq!(new_hub.old_primary_writes(), None);
     let shown = ask(replica.address, &["REPLICA"]).await.remove(0);
     assert!(

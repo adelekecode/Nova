@@ -116,6 +116,13 @@ async fn heed(hub: &Arc<Hub>, predecessor: &Predecessor, called: Called, first: 
             false
         }
         Called::Again(why) => {
+            // Whether it accepts writes is still unknown, but the reason noted before may be out of date.
+            if let Some((address, _)) = hub.old_primary_unknown() {
+                hub.note_old_primary(Some(OldPrimary::Unknown {
+                    address,
+                    why: why.clone(),
+                }));
+            }
             // One line for a takeover, not one for each call.
             if first {
                 warn!(
