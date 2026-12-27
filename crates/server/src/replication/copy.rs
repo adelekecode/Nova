@@ -36,6 +36,8 @@ use super::{
 pub const PARTIAL_NAME: &str = "incoming.partial";
 /// The same directory once all of the copy is there and durable.
 pub const INCOMING_NAME: &str = "incoming";
+/// A copy that is deleted, under a name that only ever is: what is left of it after a crash is no copy.
+pub const DELETED_COPY_NAME: &str = "incoming.old";
 /// The files of the copy, in [`INCOMING_NAME`].
 const FILES_NAME: &str = "copy";
 /// What the primary said about the copy, in [`INCOMING_NAME`].
@@ -128,6 +130,7 @@ pub fn install(
     disk: nova_engine::DiskLimits,
 ) -> anyhow::Result<Option<Position>> {
     remove_all(&directory.join(PARTIAL_NAME))?;
+    remove_all(&directory.join(DELETED_COPY_NAME))?;
     nova_engine::remove_set_aside(directory)
         .context("failed to delete what was left of a restored copy")?;
     let incoming = directory.join(INCOMING_NAME);
@@ -157,7 +160,7 @@ pub fn install(
             return Ok(About::read(&directory.join(COPIED_NAME))?.map(|about| about.position));
         }
         remove_restored(directory)?;
-        remove_all(&incoming)?;
+        remove_copy(directory)?;
         return Ok(None);
     };
     if !state.stream.is_none() && state.stream != about.stream {
@@ -169,7 +172,7 @@ pub fn install(
     // Checked first, so that a copy that fails changes nothing of the data or the state. Restoring it can fail because it
     // was damaged after it arrived, or because this server can't take it: either way, a new copy is the way on.
     if let Err(error) = nova_engine::check_copy(directory, &incoming.join(FILES_NAME), disk) {
-        remove_all(&incoming)?;
+        remove_copy(directory)?;
         if error.code() == "DISK_FULL" {
             // Nothing is wrong with the copy. The next one waits until the disk has room for it and its check, and comes
             // as soon as it has. Its check may not count on links, which may be what failed, so that the same copy
@@ -222,7 +225,32 @@ pub fn install(
 pub fn remove_received(directory: &Path) -> anyhow::Result<()> {
     remove_all(&directory.join(PARTIAL_NAME))?;
     remove_restored(directory)?;
-    remove_all(&directory.join(INCOMING_NAME))
+    remove_copy(directory)
+}
+
+/// Deletes a copy that is complete, but isn't put in place. Its description makes it complete, and files are deleted in
+/// any order, so it is first renamed to [`DELETED_COPY_NAME`], durably: a crash while it is deleted leaves no copy that
+/// seems complete with files missing, which would fail its check as if it was damaged. Nothing is deleted if the rename
+/// fails.
+///
+/// # Errors
+///
+/// Returns an error if it can't be renamed or deleted.
+fn remove_copy(directory: &Path) -> anyhow::Result<()> {
+    let incoming = directory.join(INCOMING_NAME);
+    let deleted = directory.join(DELETED_COPY_NAME);
+    remove_all(&deleted)?;
+    match fs::rename(&incoming, &deleted) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to rename {}", incoming.display()));
+        }
+    }
+    nova_engine::durable::step(&deleted);
+    nova_engine::durable::directory(directory)
+        .with_context(|| format!("failed to sync {}", directory.display()))?;
+    remove_all(&deleted)
 }
 
 /// Deletes what was restored of a copy that isn't installed. Once the copy is being moved into place, part of the data
@@ -807,7 +835,7 @@ fn write_copy(
     );
     let partial = directory.join(PARTIAL_NAME);
     remove_all(&partial)?;
-    remove_all(&directory.join(INCOMING_NAME))?;
+    remove_copy(directory)?;
     // Once what an earlier copy left is gone, the copy beside the data must fit, before anything is written.
     hub.check_copy_room(files)?;
     hub.note_following(|following| following.room = None);
@@ -1183,6 +1211,8 @@ mod tests {
         fs::create_dir_all(directory.join(INCOMING_NAME)).unwrap();
         fs::create_dir_all(installing.join("segments")).unwrap();
         fs::create_dir_all(set_aside.join("segments")).unwrap();
+        fs::create_dir_all(directory.join(DELETED_COPY_NAME).join(FILES_NAME)).unwrap();
+        fs::write(directory.join(DELETED_COPY_NAME).join(ABOUT_NAME), b"").unwrap();
         assert_eq!(
             install(
                 directory,
@@ -1193,7 +1223,7 @@ mod tests {
             .unwrap(),
             None
         );
-        for gone in [PARTIAL_NAME, INCOMING_NAME] {
+        for gone in [PARTIAL_NAME, INCOMING_NAME, DELETED_COPY_NAME] {
             assert!(!directory.join(gone).exists(), "{gone}");
         }
         assert!(!installing.exists() && !set_aside.exists());
@@ -1227,6 +1257,47 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("another stream"), "{error}");
         assert!(incoming.join(ABOUT_NAME).exists());
+    }
+
+    /// A copy is renamed before it is deleted, so that no part of it can seem complete, and stays whole if it can't be.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_is_renamed_before_it_is_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let directory = directory.path();
+        let incoming = directory.join(INCOMING_NAME);
+        fs::create_dir_all(incoming.join(FILES_NAME)).unwrap();
+        fs::write(incoming.join(FILES_NAME).join("BACKUP"), b"").unwrap();
+        fs::write(incoming.join(ABOUT_NAME), b"").unwrap();
+        // Where no name can change, nothing is deleted.
+        let parent = directory.join("locked");
+        fs::create_dir(&parent).unwrap();
+        fs::rename(&incoming, parent.join(INCOMING_NAME)).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = remove_copy(&parent);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        // Root may change any name.
+        if !rustix::process::geteuid().is_root() {
+            assert!(refused.is_err());
+            assert!(parent.join(INCOMING_NAME).join(ABOUT_NAME).exists());
+            assert!(
+                parent
+                    .join(INCOMING_NAME)
+                    .join(FILES_NAME)
+                    .join("BACKUP")
+                    .exists()
+            );
+        }
+        // A copy that was deleted, and one that is deleted, are gone.
+        fs::create_dir_all(directory.join(DELETED_COPY_NAME).join(FILES_NAME)).unwrap();
+        fs::rename(parent.join(INCOMING_NAME), &incoming).ok();
+        remove_copy(directory).unwrap();
+        for gone in [INCOMING_NAME, DELETED_COPY_NAME] {
+            assert!(!directory.join(gone).exists(), "{gone}");
+        }
+        remove_copy(directory).unwrap();
     }
 
     /// A copy that fails its check changes nothing, is deleted, and makes the replica wait longer before each next one.

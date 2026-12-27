@@ -128,11 +128,29 @@ fn copy_all(from: &Path, to: &Path) {
 }
 
 /// Does what a start does with a copy, and stops it after the change with the number `stop_at`, if there are that
-/// many. Returns whether it stopped, how many changes there were, and the result if it didn't stop.
+/// many. Returns how many changes there were, and the result if it didn't stop.
 fn start(
     directory: &Path,
     stop_at: Option<usize>,
 ) -> (usize, Option<anyhow::Result<Option<Position>>>) {
+    stopping(stop_at, || install_in(directory))
+}
+
+/// Does what a start does with a copy.
+fn install_in(directory: &Path) -> anyhow::Result<Option<Position>> {
+    let state_path = directory.join(nova_replication::STATE_FILE_NAME);
+    let mut state = super::super::read_state(&state_path)?.expect("a replica has a state");
+    install(
+        directory,
+        &state_path,
+        &mut state,
+        nova_engine::DiskLimits::default(),
+    )
+}
+
+/// Runs `run`, and stops it after the change with the number `stop_at`, if there are that many. Returns how many changes
+/// there were, and the result if it didn't stop.
+fn stopping<T>(stop_at: Option<usize>, run: impl FnOnce() -> T) -> (usize, Option<T>) {
     let this = thread::current().id();
     let count = Arc::new(AtomicUsize::new(0));
     let change = {
@@ -155,16 +173,7 @@ fn start(
         change();
         (thread::current().id() == this).then_some(Ok(()))
     });
-    let state_path = directory.join(nova_replication::STATE_FILE_NAME);
-    let started = catch_unwind(AssertUnwindSafe(|| {
-        let mut state = super::super::read_state(&state_path)?.expect("a replica has a state");
-        install(
-            directory,
-            &state_path,
-            &mut state,
-            nova_engine::DiskLimits::default(),
-        )
-    }));
+    let started = catch_unwind(AssertUnwindSafe(run));
     let changes = count.load(Ordering::Relaxed);
     match started {
         Ok(result) => (changes, Some(result)),
@@ -293,6 +302,87 @@ fn all_stops(damaged: bool, least: usize) {
         failed.len(),
         failed.join("\n")
     );
+}
+
+/// Stops `delete` after each change, in a copy of a template with a copy that is complete, and starts again. Returns how
+/// many stops there were.
+fn stops_while_deleting(
+    template: &Template,
+    delete: impl Fn(&Path),
+    check: impl Fn(&Path, anyhow::Result<Option<Position>>, &str),
+) -> usize {
+    let mut first = 0;
+    for in_order in [false, true] {
+        watch::delete_in_order(in_order);
+        for stop in 0.. {
+            let directory = template.copy();
+            let (_, stopped) = stopping(Some(stop), || delete(directory.path()));
+            if stopped.is_some() {
+                nova_storage::pretend_disk_space(directory.path(), None);
+                break;
+            }
+            let (_, result) = start(directory.path(), None);
+            nova_storage::pretend_disk_space(directory.path(), None);
+            let case = format!("deleting in order {in_order}, a stop after {stop}");
+            check(directory.path(), result.unwrap(), &case);
+            assert_eq!(
+                super::super::bad_copy::BadCopies::read(directory.path())
+                    .unwrap()
+                    .copies,
+                0,
+                "{case}: a copy that is complete counts as damaged"
+            );
+            for name in [INCOMING_NAME, DELETED_COPY_NAME] {
+                assert!(
+                    !directory.path().join(name).exists(),
+                    "{case}: {name} is left"
+                );
+            }
+            first += 1;
+        }
+    }
+    watch::delete_in_order(false);
+    first
+}
+
+/// A copy that the disk is too full to check is deleted. The start after one that stopped while it deleted the copy
+/// counts no damaged copy, which would make the replica wait longer for the next one.
+#[test]
+fn a_copy_that_is_deleted_for_room_counts_as_no_damaged_copy_after_any_stop() {
+    let template = Template::new(false);
+    // The default keeps 51 MiB of this disk free.
+    let full = nova_engine::DiskSpace {
+        free_bytes: 1 << 20,
+        size_bytes: 1 << 30,
+    };
+    let stops = stops_while_deleting(
+        &template,
+        |directory| {
+            nova_storage::pretend_disk_space(directory, Some(full));
+            assert_eq!(install_in(directory).unwrap(), None);
+        },
+        |_, result, case| assert_eq!(result.unwrap(), None, "{case}"),
+    );
+    assert!(stops > 6, "{stops}");
+}
+
+/// A server that isn't a replica deletes a copy that came. Once it is a replica again, a start after one that stopped
+/// while it deleted the copy puts it in place, or counts no damaged copy.
+#[test]
+fn a_copy_that_a_server_deletes_counts_as_no_damaged_copy_after_any_stop() {
+    let template = Template::new(false);
+    let stops = stops_while_deleting(
+        &template,
+        |directory| remove_received(directory).unwrap(),
+        |_, result, case| {
+            let position = result.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            assert!(
+                position.is_none_or(|position| position.get() == template.position),
+                "{case}"
+            );
+        },
+    );
+    assert!(stops > 6, "{stops}");
 }
 
 #[test]
