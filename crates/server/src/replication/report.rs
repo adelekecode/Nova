@@ -64,6 +64,8 @@ pub struct Report {
     pub handover: Option<HandoverReport>,
     /// The address of the old primary that still accepts writes beside this new one, as it answered.
     pub old_primary_writes: Option<String>,
+    /// The address of the old primary of which this new one can't know whether it accepts writes, and why.
+    pub old_primary_unknown: Option<(String, String)>,
     /// The newest file in `replaced` with points that a copy from the primary lacked, and what it holds.
     pub lacked: Option<(String, String)>,
 }
@@ -358,6 +360,7 @@ impl Hub {
             replica_of: self.replica_of_differs(role),
             handover: (role == Role::HandingOver).then(|| self.handover_report()),
             old_primary_writes: self.old_primary_writes(),
+            old_primary_unknown: self.old_primary_unknown(),
             lacked: self.lacked(),
         }
     }
@@ -577,6 +580,16 @@ impl Report {
         }
         if let Some(old) = &self.old_primary_writes {
             line("old_primary_writes", two_primaries_text(old));
+        }
+        if let Some((old, why)) = &self.old_primary_unknown {
+            line(
+                "old_primary_unknown",
+                format!(
+                    "this server can't tell the old primary {old} that it took over, so it isn't known whether that one \
+                     still accepts writes: {why}. It calls again. REPLICA OF on the old one, naming this server, makes \
+                     sure"
+                ),
+            );
         }
         self.describe_rejoin(&mut line);
         if let Some(failover) = &self.failover {

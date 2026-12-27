@@ -801,12 +801,8 @@ impl Hub {
                 "the voters of automatic failover decide which server is the primary".to_owned(),
             )));
         }
-        if stream != state.stream {
-            return Ok(Err((
-                WireRefusal::OtherStream,
-                "this server belongs to another stream".to_owned(),
-            )));
-        }
+        // A primary answers that it accepts writes, whatever else doesn't fit: the caller has to know that. Every
+        // other refusal comes from a server that accepts no writes.
         if state.role == Role::Primary {
             let text = format!(
                 "this server is the primary of term {} and accepts writes, since it never began to hand over. Only \
@@ -829,6 +825,12 @@ impl Hub {
             return Ok(Err((
                 WireRefusal::NotPrimary,
                 format!("this server is {}", state.role.name()),
+            )));
+        }
+        if stream != state.stream {
+            return Ok(Err((
+                WireRefusal::OtherStream,
+                "this server belongs to another stream".to_owned(),
             )));
         }
         let (own, new) = (state.terms.as_slice(), terms.as_slice());
@@ -1026,6 +1028,9 @@ fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::D
     if let Some(old) = &report.old_primary_writes {
         field("old_primary_writes", old);
     }
+    if let Some((old, _)) = &report.old_primary_unknown {
+        field("old_primary_unknown", old);
+    }
     if let Some(handover) = &report.handover {
         let state = if handover.running_s.is_some() {
             "running"
@@ -1164,6 +1169,7 @@ mod tests {
             rejoin_failing: None,
             handover: None,
             old_primary_writes: None,
+            old_primary_unknown: None,
             set_aside: (0, 0),
             restored: (0, 0),
             replica_of: None,

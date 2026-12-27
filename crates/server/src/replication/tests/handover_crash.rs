@@ -615,3 +615,83 @@ async fn with_failover_a_primary_that_crashes_in_a_handover_has_no_rival() {
         witness.stop().await;
     }
 }
+
+/// A new primary that can't ask the old one, as with an address that can't be used, doesn't know whether that one
+/// accepts writes, and says so in `REPLICA` and `/status`. It calls on, and once the address works, it learns more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_primary_says_when_it_cant_know_whether_the_old_one_writes() {
+    let crashed = crash_during_handover(Crash::BeforeTheRoleIsStored, true).await;
+    assert!(crashed.took_over);
+    let Crashed {
+        old,
+        address,
+        replica,
+        replica_directory: _replica_directory,
+        took_over: _,
+        stored: _,
+    } = crashed;
+    let new_hub = Arc::clone(replica.hub.as_ref().unwrap());
+    new_hub.test.call_pause_ms.store(500, Ordering::Relaxed);
+    new_hub
+        .test
+        .successor_cant_connect
+        .store(true, Ordering::Relaxed);
+    let primary = start_again(old.path(), address).await;
+    wait_until("the new primary says that it can't know", || {
+        new_hub
+            .old_primary_unknown()
+            .is_some_and(|(old, _)| old == address.to_string())
+    })
+    .await;
+    assert_eq!(new_hub.old_primary_writes(), None);
+    let shown = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(
+        shown.contains(&format!(" old_primary_unknown={address}")),
+        "{shown}"
+    );
+    let status = new_hub.report().describe();
+    assert!(
+        status
+            .iter()
+            .any(|(name, text)| name == "old_primary_unknown"
+                && text.contains("isn't known whether that one still accepts writes")),
+        "{status:?}"
+    );
+    // The address works again: the old one answers that it accepts writes.
+    new_hub
+        .test
+        .successor_cant_connect
+        .store(false, Ordering::Relaxed);
+    wait_until("the new primary hears that the old one writes", || {
+        new_hub.old_primary_writes() == Some(address.to_string())
+    })
+    .await;
+    assert_eq!(new_hub.old_primary_unknown(), None);
+    drop(new_hub);
+    two_primaries_until_replica_of(primary, replica, old, address, Back::OldOnly).await;
+}
+
+/// A primary answers `SUCCESSOR` with `STILL_PRIMARY` also when the caller's stream or terms don't fit: only a server
+/// that accepts no writes answers `DIVERGED` or `OTHER_STREAM`, so the caller can count on those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_says_that_it_writes_whatever_the_successor_sends() {
+    let directory = data_directory();
+    let primary = Server::start(directory.path(), &primary_settings()).await;
+    let hub = Arc::clone(primary.hub.as_ref().unwrap());
+    let (stream, terms) = {
+        let state = hub.lock_state();
+        (state.stream, state.terms.clone())
+    };
+    let other = nova_replication::StreamId::from_bytes([7; 16]);
+    for (stream, terms) in [(other, terms.clone()), (stream, terms)] {
+        let answer = hub
+            .become_replaced_by_successor(stream, terms, "b")
+            .unwrap();
+        let (refusal, text) = answer.unwrap_err();
+        assert_eq!(refusal, nova_replication::Refusal::StillPrimary, "{text}");
+    }
+    assert_eq!(hub.role(), Role::Primary);
+    assert!(hub.refuse_changes().is_none());
+    drop(hub);
+    primary.stop().await;
+}

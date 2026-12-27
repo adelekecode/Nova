@@ -739,7 +739,7 @@ pub struct Hub {
     /// waits for is in its state.
     handover: Mutex<Option<RunningHandover>>,
     /// The old primary that still accepts writes, as it answered this new primary's `SUCCESSOR`.
-    old_primary_writes: Mutex<Option<String>>,
+    old_primary: Mutex<Option<OldPrimary>>,
     /// Whether this primary refused a `SUCCESSOR` already in this process, which it logs once.
     successor_refused: AtomicBool,
     /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
@@ -857,7 +857,7 @@ impl Hub {
             rejoin_to: watch::Sender::new(None),
             rejoin_failing: Mutex::default(),
             handover: Mutex::default(),
-            old_primary_writes: Mutex::default(),
+            old_primary: Mutex::default(),
             successor_refused: AtomicBool::new(false),
             #[cfg(test)]
             copy_held_at: std::sync::atomic::AtomicU8::new(0),
@@ -1293,23 +1293,39 @@ impl Hub {
         Ok(())
     }
 
-    /// Notes the address of the old primary that still accepts writes, or that none does.
-    fn note_old_primary_writes(&self, address: Option<String>) {
+    /// Notes what this new primary learned of the old one that it calls, or that there is nothing to say.
+    fn note_old_primary(&self, old: Option<OldPrimary>) {
         *self
-            .old_primary_writes
+            .old_primary
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = address;
+            .unwrap_or_else(PoisonError::into_inner) = old;
+    }
+
+    /// Returns what this new primary learned of the old one, while it is the primary.
+    fn old_primary(&self) -> Option<OldPrimary> {
+        if self.role() != Role::Primary {
+            return None;
+        }
+        self.old_primary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns the address of the old primary that still accepts writes beside this one, if it said so.
     pub fn old_primary_writes(&self) -> Option<String> {
-        if self.role() != Role::Primary {
-            return None;
+        match self.old_primary()? {
+            OldPrimary::Writes(address) => Some(address),
+            OldPrimary::Unknown { .. } => None,
         }
-        self.old_primary_writes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    }
+
+    /// Returns the address of the old primary of which it isn't known whether it accepts writes, and why.
+    pub fn old_primary_unknown(&self) -> Option<(String, String)> {
+        match self.old_primary()? {
+            OldPrimary::Unknown { address, why } => Some((address, why)),
+            OldPrimary::Writes(_) => None,
+        }
     }
 
     /// Notes that a handover began in this process, or that none runs anymore.
@@ -1603,6 +1619,15 @@ impl Hub {
     }
 }
 
+/// What a new primary learned of the old one that it calls with `SUCCESSOR`, which matters to a person.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OldPrimary {
+    /// It answered that it accepts writes, since it never began to hand over.
+    Writes(String),
+    /// Nobody could ask it, or it is an older build that can't be told: whether it accepts writes isn't known.
+    Unknown { address: String, why: String },
+}
+
 /// What a primary answers a replica that joined.
 enum Answer {
     Continue {
@@ -1686,6 +1711,8 @@ pub(super) struct TestHooks {
     pub promotion_save_delay_ms: AtomicU64,
     /// The longest pause between a new primary's calls to the old one, if tests make it shorter.
     pub call_pause_ms: AtomicU64,
+    /// Whether a new primary's calls to the old one find its address unusable, as with a certificate that can't be read.
+    pub successor_cant_connect: AtomicBool,
 }
 
 /// What tests make a server speak, as a build of another version.

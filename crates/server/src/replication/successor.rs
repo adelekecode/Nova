@@ -5,8 +5,9 @@
 //! after a restart. So the new primary calls it with `SUCCESSOR` until it answers, and only then forgets its address.
 //! The call only ends a wait: a primary that never began to hand over refuses it and goes on writing, since a copy of a
 //! replica's disk promoted elsewhere has the same stream and fitting terms. The new primary then says that two servers
-//! accept writes, and calls on, at most once a minute, until a person sent `REPLICA OF` to one of them. With automatic
-//! failover on, the voters decide.
+//! accept writes, and calls on, at most once a minute, until a person sent `REPLICA OF` to one of them. If it can't ask
+//! the old one, or the old one is an older build, it says that it doesn't know whether that one accepts writes. With
+//! automatic failover on, the voters decide.
 
 use std::{sync::Arc, time::Duration};
 
@@ -18,7 +19,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use super::{
-    Hub, PRIMARY_SILENCE,
+    Hub, OldPrimary, PRIMARY_SILENCE,
     frames::{Messages, send},
 };
 
@@ -48,8 +49,11 @@ pub(super) enum Called {
     Again(String),
     /// It is the primary and accepts writes, since it never began to hand over. A person decides.
     StillPrimary(String),
-    /// It can't learn it this way: it is an older build, or its history doesn't fit. A person decides.
-    Stop(String),
+    /// Nobody could ask it, or it is an older build that can't be told, so whether it accepts writes isn't known. That
+    /// may change, as when a certificate is replaced or the old one upgraded, so the calls go on.
+    Unknown(String),
+    /// It waits, so it accepts no writes, but its history doesn't fit this server's. A person decides.
+    Refuses(String),
 }
 
 /// Calls the server that this primary followed before it took over, until that one answers for good, or until the
@@ -78,63 +82,14 @@ pub async fn announce(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
             current = takeover;
             ended = false;
             pause = FIRST_PAUSE;
-            hub.note_old_primary_writes(None);
+            hub.note_old_primary(None);
         }
         // Calls that the old primary can't answer yet come with pauses that grow.
         let mut wait = FIRST_PAUSE;
         if let Some(predecessor) = predecessor.filter(|_| !ended) {
-            let address = predecessor.address.as_str();
-            let again = match call(&hub, &predecessor).await {
-                Called::Knows(answer) => {
-                    info!(
-                        old_primary = address,
-                        answer, "the old primary knows that this server took over"
-                    );
-                    forget(&hub, predecessor.term).await;
-                    ended = true;
-                    false
-                }
-                Called::Again(why) => {
-                    // One line for a takeover, not one for each call.
-                    if pause == FIRST_PAUSE {
-                        warn!(
-                            old_primary = address,
-                            why,
-                            "can't tell the old primary that this server took over yet. It calls again, with pauses \
-                             that grow to a minute"
-                        );
-                    } else {
-                        debug!(
-                            old_primary = address,
-                            why, "the old primary doesn't know yet"
-                        );
-                    }
-                    true
-                }
-                Called::StillPrimary(why) => {
-                    // Said once. It calls on only to notice when a person ended it.
-                    if hub.old_primary_writes().is_none() {
-                        warn!(
-                            old_primary = address,
-                            why,
-                            "the old primary still accepts writes, since it never began to hand over: two servers \
-                             accept writes. REPLICA OF there, naming this server, ends that"
-                        );
-                        hub.note_old_primary_writes(Some(predecessor.address.clone()));
-                    }
-                    true
-                }
-                Called::Stop(why) => {
-                    warn!(
-                        old_primary = address,
-                        why,
-                        "can't tell the old primary that this server took over. Until a person makes it follow this \
-                         one with REPLICA OF, it refuses writes"
-                    );
-                    ended = true;
-                    false
-                }
-            };
+            let called = call(&hub, &predecessor).await;
+            let again = heed(&hub, &predecessor, called, pause == FIRST_PAUSE).await;
+            ended = !again;
             if again {
                 wait = pause;
                 pause = next_pause(&hub, pause);
@@ -143,6 +98,80 @@ pub async fn announce(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
         tokio::select! {
             () = sleep(wait) => {}
             _ = shutdown.changed() => return,
+        }
+    }
+}
+
+/// Logs and notes what a call to the old primary found, the first for this takeover if `first`. Returns whether to
+/// call again.
+async fn heed(hub: &Arc<Hub>, predecessor: &Predecessor, called: Called, first: bool) -> bool {
+    let address = predecessor.address.as_str();
+    match called {
+        Called::Knows(answer) => {
+            info!(
+                old_primary = address,
+                answer, "the old primary knows that this server took over"
+            );
+            forget(hub, predecessor.term).await;
+            false
+        }
+        Called::Again(why) => {
+            // One line for a takeover, not one for each call.
+            if first {
+                warn!(
+                    old_primary = address,
+                    why,
+                    "can't tell the old primary that this server took over yet. It calls again, with pauses \
+                     that grow to a minute"
+                );
+            } else {
+                debug!(
+                    old_primary = address,
+                    why, "the old primary doesn't know yet"
+                );
+            }
+            true
+        }
+        Called::StillPrimary(why) => {
+            // Said once. It calls on only to notice when a person ended it.
+            if hub.old_primary_writes().is_none() {
+                warn!(
+                    old_primary = address,
+                    why,
+                    "the old primary still accepts writes, since it never began to hand over: two servers \
+                     accept writes. REPLICA OF there, naming this server, ends that"
+                );
+                hub.note_old_primary(Some(OldPrimary::Writes(predecessor.address.clone())));
+            }
+            true
+        }
+        Called::Unknown(why) => {
+            if hub
+                .old_primary_unknown()
+                .is_none_or(|(_, said)| said != why)
+            {
+                warn!(
+                    old_primary = address,
+                    why,
+                    "can't tell the old primary that this server took over, so it isn't known whether it \
+                     still accepts writes. It calls again; REPLICA OF there, naming this server, makes sure"
+                );
+            }
+            hub.note_old_primary(Some(OldPrimary::Unknown {
+                address: predecessor.address.clone(),
+                why,
+            }));
+            true
+        }
+        Called::Refuses(why) => {
+            warn!(
+                old_primary = address,
+                why,
+                "the old primary waits, so it refuses writes, but it can't follow this server. A person \
+                 decides, with REPLICA OF there"
+            );
+            hub.note_old_primary(None);
+            false
         }
     }
 }
@@ -158,7 +187,7 @@ async fn forget(hub: &Arc<Hub>, term: u64) {
         ),
         Err(error) => warn!(%error, "can't store that the old primary knows"),
     }
-    hub.note_old_primary_writes(None);
+    hub.note_old_primary(None);
 }
 
 /// The pause after `pause`: twice as long, up to [`MAX_PAUSE`].
@@ -179,13 +208,22 @@ fn next_pause(hub: &Hub, pause: Duration) -> Duration {
 
 /// Tells the old primary once that this server took over.
 pub(super) async fn call(hub: &Arc<Hub>, predecessor: &Predecessor) -> Called {
+    #[cfg(test)]
+    if hub
+        .test
+        .successor_cant_connect
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Called::Unknown("a test makes the address unusable".to_owned());
+    }
+    // A password or certificate file that can't be read now may be replaced, so this isn't final.
     let options = match (hub.connect)(&predecessor.address) {
         Ok(options) => options,
-        Err(error) => return Called::Stop(format!("{error:#}")),
+        Err(error) => return Called::Unknown(format!("its address can't be used: {error:#}")),
     };
     let (_, highest) = hub.versions();
     if highest < SUCCESSOR_VERSION {
-        return Called::Stop(
+        return Called::Unknown(
             "this server speaks no version of replication that has SUCCESSOR".to_owned(),
         );
     }
@@ -213,8 +251,9 @@ pub(super) async fn call(hub: &Arc<Hub>, predecessor: &Predecessor) -> Called {
             Called::Knows(format!("it refuses writes now; its last change is {last}"))
         }
         Ok(Ok(Some(Message::Refused { refusal, text }))) => match refusal {
+            // Only a server that waits answers so, after it refused if it is the primary.
             Refusal::Diverged | Refusal::OtherStream => {
-                Called::Stop(format!("{}: {text}", refusal.code()))
+                Called::Refuses(format!("{}: {text}", refusal.code()))
             }
             Refusal::StillPrimary => Called::StillPrimary(text),
             _ => Called::Again(format!("{}: {text}", refusal.code())),
@@ -229,8 +268,9 @@ pub(super) async fn call(hub: &Arc<Hub>, predecessor: &Predecessor) -> Called {
 /// What it means that the old primary refused `REPLICATE`.
 fn refused_at_start(answer: String) -> Called {
     if answer.contains("REPLICATION_VERSION") {
-        // An older build lets no new primary in. It learns it once it is upgraded, or from a person.
-        return Called::Stop(answer);
+        // An older build lets no new primary in, and stores no handover, so it may accept writes. It learns it once it
+        // is upgraded, or from a person.
+        return Called::Unknown(format!("it is an older build: {answer}"));
     }
     if answer.contains("NOT_PRIMARY") && !answer.contains("handing over") {
         // It is a replica or was replaced already: it accepts no writes, and knows of a primary.
@@ -248,7 +288,7 @@ mod tests {
         let refused = |answer: &str| refused_at_start(answer.to_owned());
         assert!(matches!(
             refused("ERR REPLICATION_VERSION the replica speaks version 2"),
-            Called::Stop(_)
+            Called::Unknown(_)
         ));
         assert!(matches!(
             refused("ERR NOT_PRIMARY this server is replaced; connect to b"),
