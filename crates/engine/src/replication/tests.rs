@@ -1659,8 +1659,8 @@ fn a_stop_after_the_log_before_failed_waits_for_segments_and_keeps_positions() {
                 thread::sleep(Duration::from_millis(200));
                 let during = engine.shared.lock_log().number;
                 going_on.store(true, Ordering::SeqCst);
-                // A replica's change that is refused takes a position all the same, see
-                // `a_replica_counts_no_change_that_it_refused`, so its changes come after the stop.
+                // A replica's change that is refused may be stored all the same, see
+                // `a_replica_goes_on_from_its_position_after_a_refused_change`, so its changes come after the stop.
                 if !is_replica {
                     for change in 3..6 {
                         store_until_it_works(&engine, change, &store);
@@ -1701,11 +1701,11 @@ fn a_stop_after_the_log_before_failed_waits_for_segments_and_keeps_positions() {
     }
 }
 
-/// A replica's change that it refused while the log before is in doubt takes no position: the replica's stream has
-/// to stay the primary's, change for change.
+/// A replica's change that is refused while the log before is in doubt can be stored all the same: the refusal comes
+/// from making it durable. The replica goes on from its position, as the server does, and so stores each change once,
+/// with the primary's positions.
 #[test]
-#[should_panic(expected = "a refused change took a position")]
-fn a_replica_counts_no_change_that_it_refused() {
+fn a_replica_goes_on_from_its_position_after_a_refused_change() {
     let source_directory = tempdir().unwrap();
     let source = Engine::open_with_options(source_directory.path(), options(1 << 30)).unwrap();
     for timestamp in 1..=4 {
@@ -1723,12 +1723,29 @@ fn a_replica_counts_no_change_that_it_refused() {
     let refused = store(&engine, 3);
     going_on.store(true, Ordering::SeqCst);
     assert!(refused.is_err(), "the change wasn't refused");
-    store_until_it_works(&engine, 3, &store);
-    let position = engine.replication_position();
-    assert!(
-        position == Some(4),
-        "a refused change took a position: {position:?} after 4 changes"
-    );
+    // Each change has the position after the one before, from 1.
+    let started = Instant::now();
+    loop {
+        let position = engine.replication_position().unwrap();
+        let next = usize::try_from(position).unwrap();
+        if next == changes.len() {
+            break;
+        }
+        if let Err(error) = engine.apply_changes(&changes[next..]) {
+            assert!(started.elapsed() < Duration::from_secs(20), "{error}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    engine.flush().unwrap();
+    let check = |engine: &Engine, when: &str| {
+        assert_eq!(engine.replication_position(), Some(4), "{when}");
+        assert_eq!(timestamps(engine, "cpu"), [1, 2, 3, 4], "{when}");
+        assert_eq!(changes_after(engine, 0), changes, "{when}");
+    };
+    check(&engine, "live");
+    drop(engine);
+    let engine = Engine::open_with_options(directory.path(), options(1 << 30)).unwrap();
+    check(&engine, "after a restart");
 }
 
 /// A stop doesn't wait for a checkpoint that fails, nor longer than its limit for one that doesn't end, and then
