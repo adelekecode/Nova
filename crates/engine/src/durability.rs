@@ -479,6 +479,27 @@ impl Shared {
             .is_some_and(|previous| previous.failed)
     }
 
+    /// After a synchronization of the log before failed, waits until its points are in segments and it is let go of,
+    /// but at most for `limit`, and not at all if the background thread fails or is gone. A new log began with the
+    /// failure, and its points are sealed, so only the thread's next checkpoint is needed: nothing starts another log.
+    /// Takes no lock while it waits, so writes and the checkpoint go on. Returns whether the log before is in doubt no
+    /// longer.
+    pub fn wait_for_failed_previous(&self, limit: Duration) -> bool {
+        if !self.has_failed_previous() {
+            return true;
+        }
+        let until = Instant::now() + limit;
+        self.signals.request();
+        while self.has_failed_previous() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.signals.is_failing_or_stopping() {
+                return false;
+            }
+            self.signals.wait_for_change(left.min(FAILED_PREVIOUS_LOOK));
+        }
+        true
+    }
+
     /// Lets go of the log before if a synchronization of it failed and the manifest no longer needs it, since its
     /// points are in segments. It never gets the mark. A start doesn't look at it then, as it begins before
     /// `first_log`. Doesn't need the log.
@@ -684,6 +705,14 @@ fn previous_failed(is_full: bool) -> WalError {
     )
     .into()
 }
+
+/// How often [`Shared::wait_for_failed_previous`] looks again, in case it missed the thread's news.
+const FAILED_PREVIOUS_LOOK: Duration = Duration::from_millis(50);
+
+/// How long [`Engine::flush`](crate::Engine::flush) waits at most for the points of a log whose synchronization
+/// failed to reach segments. A server waits as long for its connections to end when it stops, and the two together
+/// stay far below the time a service manager gives a stop.
+pub const FAILED_PREVIOUS_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a sync may go without a mark when no writes follow. See [`nova_storage::Mark`].
 pub const MARK_PERIOD: Duration = Duration::from_secs(1);

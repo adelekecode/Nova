@@ -1514,10 +1514,18 @@ impl Shared {
 impl Engine {
     /// Makes all acknowledged writes durable, whatever the mode is.
     ///
+    /// After a synchronization of a log failed, that log counts only once its points are in segments. This waits for
+    /// that first, for at most five seconds, so that a disk that has room again makes it durable instead of the failure
+    /// of the past being reported. Writes go on meanwhile.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the WAL cannot be synchronized.
+    /// Returns an error if the WAL cannot be synchronized, or if the points of a log whose synchronization failed
+    /// didn't reach segments in that time.
     pub fn flush(&self) -> Result<(), EngineError> {
+        // Without the lock of the log, which the checkpoint needs too.
+        self.shared
+            .wait_for_failed_previous(durability::FAILED_PREVIOUS_WAIT);
         let mut log = self.shared.lock_log();
         self.shared.sync_log(&mut log)?;
         let _waiting = self.shared.busy.on_disk();

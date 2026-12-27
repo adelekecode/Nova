@@ -500,6 +500,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A stop after the disk was full no longer ends with an error once there is room again.** After a log failed to
+  synchronize, its points count only once they are in segments. A stop that came before that reported the old failure,
+  although nothing was lost. Now the stop waits up to five seconds for the points to reach segments, and succeeds. It
+  reports the failure as before if the disk is still full, if the background thread fails, or if the time runs out. A
+  stop without such a failure is unchanged.
 - **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
   until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
   deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies
