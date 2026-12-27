@@ -27,7 +27,7 @@ use crate::{
     logins::{Account, Logins},
     pressure::Pressure,
     problems::Problem,
-    replication::{Hub, Report},
+    replication::{Hub, Report, two_primaries_text},
     rollups,
     slots::Slots,
     waiting::WaitingReads,
@@ -505,7 +505,14 @@ impl Monitor {
         }
         let mut problems = self.problems(status);
         if let Some(hub) = self.replication() {
-            problems.extend(replica_problem(&hub.report()));
+            let report = hub.report();
+            problems.extend(replica_problem(&report));
+            problems.extend(
+                report
+                    .old_primary_writes
+                    .as_deref()
+                    .map(|old| (Problem::TwoPrimaries, two_primaries_text(old))),
+            );
         }
         if engine.backup_directory().is_some() {
             let backups = engine.backup_status();

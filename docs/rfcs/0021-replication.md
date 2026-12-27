@@ -213,7 +213,7 @@ While a [copy](#the-copy) is being made, the logs since its beginning are kept b
 
 | Part | Contents |
 | --- | --- |
-| Header, 12 bytes | `NVRP`, the version 1, and the checksum of both, as in [RFC 0001](0001-segment-storage.md#conventions) |
+| Header, 12 bytes | `NVRP`, the version 1 or 2, and the checksum of both, as in [RFC 0001](0001-segment-storage.md#conventions) |
 | 1 | Role: 0 off, 1 primary, 2 replica, 3 handing over, 4 replaced, 5 installing a copy |
 | 1 | 1 if a replica was connected since the last start, otherwise 0 |
 | 16 | ID of this server, random |
@@ -221,7 +221,11 @@ While a [copy](#the-copy) is being made, the logs since its beginning are kept b
 | 4 and variable | Address of the primary, or of the successor, as text. Empty if there is none |
 | 4 | Number of terms, `u32` |
 | 8, 16, 8 | For each: number, ID, and the position at which it began |
+| 16, 4 and variable | Only in version 2: the ID and the name of the replica that asked to take over |
 | 4 | CRC-32 of everything after the header |
+
+Only a server that hands over to a replica writes version 2, so that it knows after a restart which replica it waits
+for. Every other state is written as version 1. An older build refuses version 2 as the file of a newer version.
 
 It is replaced like the manifest. **The manifest says that it must exist,** as for `RULES`. Without it, a replica would
 take itself for an ordinary server and accept writes.
@@ -252,6 +256,7 @@ Each message has a length (`u32`, at most 1 MiB), a kind (1 byte), its contents,
 | 3 `HAVE` | Replica | Which segments of an interrupted copy it has already |
 | 4 `TAKE_OVER` | Replica | [It is about to be promoted](#part-4-promoting-a-replica-n-44) |
 | 5 `REPLACED` | Replica | It was promoted, with its list of terms |
+| 6 `SUCCESSOR` | New primary | From version 2, the first message to the primary that it followed before: the ID of the stream, its list of terms, and its name. The answer is `CONFIRM` with the old primary's last position, or `REFUSED`; a primary that never began to hand over refuses with `STILL_PRIMARY` and goes on |
 | 10 `CONTINUE` | Primary | The list of terms, and the position after which changes follow |
 | 11 `COPY` | Primary | A copy follows instead: its position, and path, length, and checksum of every file |
 | 12 `DATA` | Primary | Number of the file, position in it, and at most 64 KiB |
@@ -547,7 +552,10 @@ REPLICA PROMOTE
 If step 4 takes longer than 30 seconds, the replica gives up and tells the primary, which accepts writes again.
 
 **If the connection breaks after step 3,** the old primary can't know whether step 5 happened. It then stays closed for
-writes, also after a restart, until it hears from the other or an operator decides. A server that refuses writes is
+writes, also after a restart, until it hears from the other or an operator decides. It hears from the other in either
+way: the replica follows it again in the same term, so it goes on as the primary, or the replica calls it as the new
+primary, so it is replaced; a person can make it follow with `REPLICA OF` or make it the primary with `REPLICA PROMOTE
+FORCE`, and time alone never lets it accept writes. A server that refuses writes is
 noticed at once. Two that accept them may not be noticed for days.
 
 ### Unplanned: the primary is gone
@@ -786,7 +794,8 @@ These came up while Part 1 was built, and the code follows them:
 | The replica says it before a promotion | Built: `REPLICA` shows `clock_off_ms` and `fits_primary=false`, `/status` shows `unfit_to_promote`, and the answer to `REPLICA PROMOTE` is `OK` followed by what differs |
 | A replica can't read a segment | Its primary may still have the segment's points, so the replica **asks for a new copy** once a try has failed for an hour, and only for a segment whose points can't be intact by what the tries found, as the engine counts tries before it gives a segment up (RFC 0020): a disk that is gone for a moment costs no copy. The file **`LOST-COPY`**, which the copy keeps, says whether a copy is asked for, and when the next may be: a day after the last, also across restarts, and never later than that wait from now, also if the clock was ahead when the time was set. An older build ignores it. The replica drops its connection, and joins again with the flag of `JOIN` that asks for a copy. Unlike `COPY_WANTED`, this doesn't count as lacking data: the replica keeps its data and answers reads until the copy is complete, still stands in elections, and a person or the voters can promote it meanwhile. Then it goes on with its own data, which lacks only that segment and what the primary confirmed since, the copy ends, and the request with it. The copy's notes say which points it lacks, and its files come in the order of their paths, so `GAPS` comes before any segment. If its notes say that it lacks points which the replica doesn't say it lacks, by series and time whatever the segments, the copy would take points that only the replica still has. The replica drops it then, before its segments come, keeps its data, warns once, follows the primary again, and asks again after a week at the earliest. This also catches points that the primary lost while it made the copy. Once the copy is in place, the request ends |
 | A replica refuses a change of its primary | It can't store anything after that change, which comes again each time it joins, so it **asks for a new copy**, which has the change, with the same file `COPY_WANTED`. Only a change counts that trying again can't change: a rule, rollup, or deletion that isn't valid, the limits on rules and rollups, which every server of a version shares, a rollup that exists already or doesn't exist, the name of a rollup that series of the replica use already, a change to the values of a rollup, and a deletion that cuts a period of a rollup whose points are gone on the replica. A disk or memory that is short or fails, the limits that the replica's settings set, and deletions that wait for their points are tried again, and a change that only a newer version can read keeps the replica where it is, since a copy can't help with any of them. The file **`REFUSED`**, which the copy keeps, says which change of which primary was refused and why, and counts the copies in a row. A refusal can come back after the copy: each server checks a new rollup against the series that it still has points for, and points expire by each server's own clock, and a newer primary can accept what an older replica refuses. So a refusal before the replica stored anything after the last one waits before the next copy, a minute, doubling up to an hour, and never longer than that, also if the clock was ahead when the time was set. Meanwhile the replica keeps its data and answers reads, and `REPLICA` and `/status` say which change was refused, why, and when the next copy comes. Another primary may not have the change, so a replica that follows another one joins it at once, and counts on if it sends the same change. The file goes once the replica stored a change after the refused one, and on a server that isn't a replica |
-| Not built yet | `REPLICA COPY DISCARD`, the new primary calling the old one every second, the wait of 5 seconds at a start, `min_replicas`, and a replica using the default limit that its primary sends; it compares it with its own instead. Without [automatic failover](0026-automatic-failover.md), other replicas don't follow a new primary by themselves |
+| The new primary calls the old one | Built, as the message **`SUCCESSOR`** of version 2 of the protocol, without automatic failover, where the voters tell the old primary. A server that took over keeps the address of the primary that it followed, and calls it until it answers, also after a restart, with pauses that double from a second to a minute; they start again from a second at a start and for a new takeover. The call ends only a wait: the old one must have stored "handing over". It checks that the stream is its own and that the caller's terms are its own with newer ones after them; then it stores the role "replaced" with the caller's name. A primary refuses the call with `STILL_PRIMARY`, stores nothing and goes on accepting writes, and the new primary shows in `/status`, `REPLICA` (`old_primary_writes`) and as a problem that two servers accept writes, until a person sends `REPLICA OF` to one of them. Only a server that waits answers `DIVERGED` or `OTHER_STREAM`, so these end the calls with the old one refusing writes. An older build refuses version 2 and stores no handover, and an address that can't be used, such as with a certificate that can't be read, means that nobody asked: then it isn't known whether the old one accepts writes, `/status` and `REPLICA` (`old_primary_unknown`) say so, and the calls go on, since an upgrade or a new certificate may change it. A server that hands over stores the replica that asked, in version 2 of `REPLICATION`, and lets that replica follow again once its handover no longer runs, if its last change is in a term of this server: it never wrote in one of its own, so the old primary goes on. While a handover runs, `REPLICA OF` is refused with the seconds to wait; after that it works as on a replaced server. `REPLICA` shows `handover`, `handover_to`, and `handover_term`, and `/status` says what the server waits for and what a person can do. Redis keeps the state of a `FAILOVER` only in memory, and a restart forgets it |
+| Not built yet | `REPLICA COPY DISCARD`, a primary stepping down when a new primary calls it with `SUCCESSOR`, the wait of 5 seconds at a start, `min_replicas`, and a replica using the default limit that its primary sends; it compares it with its own instead. Without [automatic failover](0026-automatic-failover.md), other replicas don't follow a new primary by themselves. A primary can't step down on `SUCCESSOR`, since a copy of a replica's disk promoted with `FORCE` on another machine has the same stream and fitting terms: only a person can tell the two apart, and Redis without Sentinel leaves the old master a master too |
 
 ## Alternatives
 

@@ -516,6 +516,14 @@ Nova has not had a release yet.
   until more space is free, and goes on by itself within a second of that. See
   [the guide](docs/guides/problems/disk-full.md#if-a-server-with-replication-waits-at-its-first-start).
 - **The error names the lock file when it can't be created**, as on a full disk, instead of the log.
+- **A primary that stopped while a replica took over no longer waits forever.** Before, it came back refusing writes and
+  `REPLICA OF`, and only `REPLICA PROMOTE FORCE` helped. Now it goes on as the primary once that replica follows it again
+  in the same term, and steps aside once the replica calls it as the new primary, which a new primary now does until the
+  old one answers, with pauses that grow from a second to a minute. A person can also make it follow the new primary
+  with `REPLICA OF`. It never accepts writes only because time has passed, and `REPLICA` and `/status` say what it waits
+  for. A primary that never began to hand over refuses that call and goes on accepting writes; the new primary then
+  says in `/status`, `REPLICA` and as a problem that two servers accept writes, until a person sends `REPLICA OF` to the
+  old one. With automatic failover, the voters decide, as before.
 - **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
   until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
   deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies

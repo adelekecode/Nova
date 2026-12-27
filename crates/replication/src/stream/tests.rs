@@ -42,6 +42,11 @@ fn every_kind() -> Vec<Message> {
         Message::Have(vec![file("segments/1.seg"), file("RULES")]),
         Message::TakeOver,
         Message::Replaced(terms()),
+        Message::Successor {
+            stream: StreamId::from_bytes([4; 16]),
+            terms: terms(),
+            name: "replica 1".to_owned(),
+        },
         Message::Continue {
             stream: StreamId::from_bytes([4; 16]),
             terms: terms(),
@@ -76,6 +81,10 @@ fn every_kind() -> Vec<Message> {
         Message::Refused {
             refusal: Refusal::Diverged,
             text: "the histories split after 48,210".to_owned(),
+        },
+        Message::Refused {
+            refusal: Refusal::StillPrimary,
+            text: "this server is the primary".to_owned(),
         },
         Message::Refused {
             refusal: Refusal::Other(200),

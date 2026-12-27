@@ -606,13 +606,15 @@ struct Stopped(task::JoinHandle<()>);
 
 /// Starts what replication does next to the connections: following a primary, and measuring the kept logs. Each is a
 /// task of its own, which ends with the server.
-fn start_replication_tasks(hub: Arc<Hub>, shutdown: &watch::Receiver<bool>) -> [Stopped; 3] {
+fn start_replication_tasks(hub: Arc<Hub>, shutdown: &watch::Receiver<bool>) -> [Stopped; 4] {
     let measuring = replication::measure(Arc::clone(&hub), shutdown.clone());
     let voting = replication::vote(Arc::clone(&hub), shutdown.clone());
+    let announcing = replication::announce(Arc::clone(&hub), shutdown.clone());
     let following = replication::follow(hub, shutdown.clone());
     [
         Stopped(task::spawn(measuring)),
         Stopped(task::spawn(voting)),
+        Stopped(task::spawn(announcing)),
         Stopped(task::spawn(following)),
     ]
 }

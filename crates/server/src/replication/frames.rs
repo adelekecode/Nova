@@ -36,6 +36,15 @@ fn tidy(message: Message) -> Message {
             name: shorten(join.name, MAX_NAME_CHARACTERS),
             ..join
         }),
+        Message::Successor {
+            stream,
+            terms,
+            name,
+        } => Message::Successor {
+            stream,
+            terms,
+            name: shorten(name, MAX_NAME_CHARACTERS),
+        },
         Message::Refused { refusal, text } => Message::Refused {
             refusal,
             text: heard(text),
