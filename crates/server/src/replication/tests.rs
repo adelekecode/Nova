@@ -29,6 +29,9 @@ use super::{
 };
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
+#[cfg(unix)]
+mod no_space;
+
 struct Server {
     address: SocketAddr,
     engine: Arc<Engine>,
