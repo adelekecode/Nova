@@ -52,6 +52,27 @@ impl Server {
         Self::start_on(listener, directory, settings, options)
     }
 
+    /// Starts a server whose copies are held at `at` (see [`Hub::copy_held_at`]) from its start on, before it joins.
+    async fn start_holding_copies(
+        directory: &Path,
+        settings: &ReplicationSettings,
+        options: EngineOptions,
+        at: u8,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let monitor = Arc::new(Monitor::default());
+        let limits = ServerLimits::default();
+        Self::start_limited(
+            listener,
+            directory,
+            settings,
+            options,
+            monitor,
+            limits,
+            |hub| hub.copy_held_at.store(at, Ordering::Relaxed),
+        )
+    }
+
     /// Starts a server on an address that was chosen before, as voters need.
     fn start_on(
         listener: TcpListener,
@@ -108,7 +129,19 @@ impl Server {
     ) -> Self {
         let limits = ServerLimits::default();
         Self::start_limited(
-            listener, directory, settings, options, monitor, limits, speaks,
+            listener,
+            directory,
+            settings,
+            options,
+            monitor,
+            limits,
+            |hub| {
+                if let Some(speaks) = speaks {
+                    *hub.test.speaks.lock().unwrap() = Some(speaks);
+                    hub.newest_record
+                        .store(speaks.newest_record, Ordering::Relaxed);
+                }
+            },
         )
     }
 
@@ -119,7 +152,7 @@ impl Server {
         options: EngineOptions,
         monitor: Arc<Monitor>,
         limits: ServerLimits,
-        speaks: Option<super::Speaks>,
+        before_join: impl FnOnce(&Hub),
     ) -> Self {
         let prepared = prepare(directory, settings).unwrap();
         let mut options = options;
@@ -127,10 +160,8 @@ impl Server {
         let engine = Arc::new(Engine::open_with_options(directory, options).unwrap());
         let hub = prepared.map(|prepared| Hub::start(prepared, &engine));
         // Before the replica joins, which the task below begins.
-        if let (Some(hub), Some(speaks)) = (&hub, speaks) {
-            *hub.test.speaks.lock().unwrap() = Some(speaks);
-            hub.newest_record
-                .store(speaks.newest_record, Ordering::Relaxed);
+        if let Some(hub) = &hub {
+            before_join(hub);
         }
         let address = listener.local_addr().unwrap();
         let access = Access::new(&Users::new(None)).unwrap();
@@ -501,7 +532,7 @@ async fn a_replica_says_that_its_primary_is_full_and_joins_once_there_is_a_place
         EngineOptions::default(),
         Arc::default(),
         limits,
-        None,
+        |_| {},
     );
     write(primary.address, "cpu", 1..=3).await;
     // The place of the connection that wrote is free a moment after it was closed.
@@ -2724,11 +2755,20 @@ async fn a_replica_with_values_of_its_own_follows_again_with_an_empty_directory(
     let others = primary.engine.change_checksum(other).unwrap();
     assert!(own.is_some() && others.is_some() && own != others);
 
-    let replica = Server::start_with(&directory, &settings, small_segments()).await;
-    wait_until("the primary refuses it", || {
-        primary_failure(&replica).is_some_and(|failure| failure.contains("DIVERGED"))
+    // A replica that is refused sets its changes aside and gets a copy by itself, and then ends to put it in place. Its
+    // copy waits here, so that it is still there to ask.
+    let replica = Server::start_holding_copies(&directory, &settings, small_segments(), 6).await;
+    let hub = Arc::clone(replica.hub.as_ref().unwrap());
+    wait_until("the copy waits", || {
+        hub.copy_reached.load(Ordering::Relaxed) == 6
     })
     .await;
+    assert!(
+        primary_failure(&replica).is_some_and(|failure| failure.contains("DIVERGED")),
+        "{:?}",
+        primary_failure(&replica)
+    );
+    drop(hub);
     let shown = &ask(replica.address, &["REPLICA"]).await[0];
     assert!(
         shown.contains("failure=") && shown.contains("DIVERGED"),

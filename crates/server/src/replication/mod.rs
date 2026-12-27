@@ -733,7 +733,8 @@ pub struct Hub {
     rejoin_to: watch::Sender<Option<(u64, String)>>,
     /// Why this replaced server can't follow that primary yet, and when it tries again.
     rejoin_failing: Mutex<Option<rejoin::Failing>>,
-    /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part.
+    /// Where tests hold a copy that is being written: 1 before it is renamed, 2 after, 3 at its first part, 6 before it
+    /// begins.
     #[cfg(test)]
     pub(super) copy_held_at: std::sync::atomic::AtomicU8,
     /// Where the copy that tests hold has arrived.
