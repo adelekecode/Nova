@@ -169,8 +169,25 @@ mod tests {
                 5 => whole * f64::MIN_POSITIVE,
                 6 => [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN]
                     [(self.next() % 5) as usize],
-                _ => whole * 2f64.powi(900),
+                _ => whole * two_to(900),
             }
+        }
+    }
+
+    /// A power of two, made from its bits. `powi` may be off by a little, and is under Miri.
+    fn two_to(power: i32) -> f64 {
+        let exponent = u64::try_from(1023 + power).unwrap();
+        assert!((1..2047).contains(&exponent));
+        f64::from_bits(exponent << 52)
+    }
+
+    /// The bits of a number, with every NaN the same: Rust doesn't promise a NaN's sign or payload, and Miri picks
+    /// them at random.
+    fn number_bits(number: f64) -> u64 {
+        if number.is_nan() {
+            f64::NAN.to_bits()
+        } else {
+            number.to_bits()
         }
     }
 
@@ -180,7 +197,7 @@ mod tests {
         } else {
             0
         };
-        (sum.total.to_bits(), correction, sum.value().to_bits())
+        (number_bits(sum.total), correction, number_bits(sum.value()))
     }
 
     /// Adding a value many times at once must give the same bits as adding it once after the other, also where
@@ -225,18 +242,15 @@ mod tests {
         );
         assert_eq!(exact(1.0, 1.0, (1 << 53) - 1), None);
         assert_eq!(exact(-3.0, 0.25, 12), Some(0.0));
-        assert_eq!(
-            exact(2f64.powi(900), 2f64.powi(900), 3),
-            Some(2f64.powi(902))
-        );
-        assert_eq!(exact(1.0, 2f64.powi(-60), 1), None);
+        assert_eq!(exact(two_to(900), two_to(900), 3), Some(two_to(902)));
+        assert_eq!(exact(1.0, two_to(-60), 1), None);
         assert_eq!(exact(1.0, 0.1, 1), None);
         assert_eq!(exact(5e-324, 5e-324, 9), Some(5e-323));
         assert_eq!(exact(f64::MAX, f64::MAX, 1), None);
         // A run longer than one could add one after the other.
         let mut sum = Sum::of(0.5);
         sum.add_repeated(0.25, 1 << 50);
-        assert_eq!(sum.value().to_bits(), (0.5 + 2f64.powi(48)).to_bits());
+        assert_eq!(sum.value().to_bits(), (0.5 + two_to(48)).to_bits());
     }
 
     /// These are stored in segments, so they must never change.

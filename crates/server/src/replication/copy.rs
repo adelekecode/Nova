@@ -26,7 +26,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    BEAT, CopyingFrom, Hub, PRIMARY_SILENCE, REPLICA_SILENCE,
+    BEAT, CopyingFrom, Hub, PRIMARY_SILENCE, REPLICA_SILENCE, aside,
     frames::{Messages, send},
     primary::{now_ms, refuse},
     save,
@@ -42,6 +42,9 @@ const FILES_NAME: &str = "copy";
 const ABOUT_NAME: &str = "ABOUT";
 /// The same, in the data directory, once the copy is in place. A replica tells its primary from it where it is.
 pub const COPIED_NAME: &str = "COPIED";
+/// Exists after a copy failed its check because the disk was full: the next one needs the room to check it without
+/// links. It goes with the data when a copy is in place.
+pub const ROOM_FAILED_NAME: &str = "COPY-ROOM-FAILED";
 /// How many bytes one message of a copy has at most.
 const PART_BYTES: usize = 64 * 1024;
 /// How many parts wait to be sent or written.
@@ -99,7 +102,8 @@ impl About {
     ///
     /// Returns an error if it is damaged or can't be read.
     pub fn read(path: &Path) -> anyhow::Result<Option<Self>> {
-        match fs::read(path) {
+        // Far more than the terms of any stream take.
+        match nova_engine::read_whole(path, 16 << 20) {
             Ok(bytes) => Self::decode(&bytes)
                 .map(Some)
                 .with_context(|| format!("{} is damaged", path.display())),
@@ -129,8 +133,8 @@ pub fn install(
         .unwrap_or(nova_replication::STATE_FILE_NAME);
     // What a voter stored has to outlive the data: a voter that forgot its vote could vote twice in a term. Changes that
     // only an old primary had stay too, and so does what a replica refused, which counts the copies that it cost, and
-    // when one that can't read a segment may ask for the next copy. The file that asks for this copy goes with the old
-    // data.
+    // when one that can't read a segment may ask for the next copy, and when one whose history split from its
+    // primary's may set its changes aside again. The file that asks for this copy goes with the old data.
     let keep = [
         state_name,
         COPIED_NAME,
@@ -139,6 +143,7 @@ pub fn install(
         super::aside::REPLACED_DIRECTORY,
         super::refused::REFUSED_NAME,
         super::lost::LOST_COPY_NAME,
+        super::diverged::DIVERGED_NAME,
     ];
     let Some(about) = About::read(&incoming.join(ABOUT_NAME))? else {
         if directory.join(nova_engine::MOVING_COPY_FILE_NAME).exists() {
@@ -155,6 +160,42 @@ pub fn install(
             "{} has a copy of another stream than this replica follows. Delete it to keep the data",
             incoming.display()
         );
+    }
+    // Checked first, so that a copy that fails changes nothing of the data or the state. Restoring it can fail because it
+    // was damaged after it arrived, or because this server can't take it: either way, a new copy is the way on.
+    if let Err(error) = nova_engine::check_copy(directory, &incoming.join(FILES_NAME)) {
+        remove_all(&incoming)?;
+        if error.code() == "DISK_FULL" {
+            // Nothing is wrong with the copy. The next one waits until the disk has room for it and its check, and comes
+            // as soon as it has. Its check may not count on links, which may be what failed, so that the same copy
+            // doesn't come again and again.
+            note_room_failed(directory);
+            warn!(
+                error = %error,
+                "the disk is too full to check the copy from the primary, so it is deleted. This replica keeps its data, \
+                 and joins the primary for a new copy once the disk has room for it"
+            );
+            return Ok(None);
+        }
+        let reason = format!("{} {error}", error.code());
+        let wait_s = match super::bad_copy::BadCopies::count_another(directory, &reason) {
+            Ok(bad) => bad.wait_ms / 1000,
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "can't count the copy that failed its check"
+                );
+                0
+            }
+        };
+        warn!(
+            error = %error,
+            code = error.code(),
+            wait_s,
+            "the copy from the primary fails its check, so it is deleted. This replica keeps its data, and joins the \
+             primary for a new copy after the wait"
+        );
+        return Ok(None);
     }
     // First, so that a crash after the old data is gone leaves a replica that knows where it is.
     write_durably(&directory.join(COPIED_NAME), &about.encode())?;
@@ -190,7 +231,7 @@ fn remove_all(path: &Path) -> anyhow::Result<()> {
 pub(super) fn write_durably(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let temporary = path.with_extension("new");
     let write = || -> io::Result<()> {
-        let mut file = File::create(&temporary)?;
+        let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
@@ -449,12 +490,13 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     // has.
     let checks_notes =
         hub.asks_for_lost() && !hub.wants_copy.load(std::sync::atomic::Ordering::Relaxed);
+    let bytes = total_bytes(&files)?;
     hub.note_copy(&about);
-    let _coming = Coming::new(&hub.copy_progress, files.iter().map(|file| file.len).sum());
+    let _coming = Coming::new(&hub.copy_progress, bytes);
     info!(
         position = %about.position,
         files = files.len(),
-        bytes = files.iter().map(|file| file.len).sum::<u64>(),
+        bytes,
         "receiving a copy of the database from the primary"
     );
     let (parts, received) = mpsc::channel(WAITING_PARTS);
@@ -523,13 +565,13 @@ impl Hub {
         });
     }
 
-    /// Holds a copy that is being written at the step `at`, while tests ask for that, for 20 seconds at most, so that a
-    /// test that fails meanwhile ends.
+    /// Holds a copy that is being written at the step `at`, while tests ask for that, for 45 seconds at most, so that a
+    /// test that fails meanwhile ends, and one can outlast how long the primary waits after the last part.
     #[cfg(test)]
     fn hold_copy(&self, at: u8) {
         use std::sync::atomic::Ordering;
         self.copy_reached.store(at, Ordering::Relaxed);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(45);
         while self.copy_held_at.load(Ordering::Relaxed) == at && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -551,7 +593,7 @@ impl std::fmt::Display for NoRoom {
         write!(
             formatter,
             "DISK_FULL the copy from the primary needs {} bytes with what min_free_disk_bytes keeps free, and the disk \
-             has {} bytes free. The data and the copy are on the disk at once until the copy is in place",
+             has {} bytes free. The data and the copy are on the disk at once until it is in place",
             self.needed, self.free
         )
     }
@@ -575,14 +617,45 @@ impl Hub {
     }
 
     /// Returns how many bytes the disk keeps free for deleting and moving data: `min_free_disk_bytes`.
-    fn min_free_bytes(&self) -> u64 {
+    pub(super) fn min_free_bytes(&self) -> u64 {
         self.engine
             .status()
             .disk
             .map_or(0, |disk| disk.minimum.bytes)
     }
 
-    /// Fails with [`NoRoom`] unless the disk has room for a copy of `bytes`.
+    /// Returns a [`NoRoom`] for a copy of `copy_bytes` that is written already, and is deleted now, and a file of `bytes`
+    /// beside it that doesn't fit.
+    fn no_room_beside(&self, copy_bytes: u64, bytes: u64) -> anyhow::Error {
+        let free = self.free_bytes().unwrap_or(0);
+        NoRoom {
+            needed: copy_bytes
+                .saturating_add(bytes)
+                .saturating_add(self.min_free_bytes()),
+            free: free.saturating_add(copy_bytes),
+            next_try_ms: None,
+        }
+        .into()
+    }
+
+    /// Fails with [`NoRoom`] unless the disk has room for a copy of `files`, and for its check, which restores it next
+    /// to the data before it takes the data's place. Restored segments are links to those of the copy where the file
+    /// system can do that, so only the small files take room twice. Without links, or after a copy failed its check
+    /// because the disk was full, all of it does.
+    fn check_copy_room(&self, files: &[CopiedFile]) -> anyhow::Result<()> {
+        let total = total_bytes(files)?;
+        let links = !self.directory().join(ROOM_FAILED_NAME).exists()
+            && nova_engine::can_link_in(self.directory());
+        let checked = if links {
+            let small = files.iter().filter(|file| !is_segment(&file.path));
+            small.map(|file| file.len).fold(0, u64::saturating_add)
+        } else {
+            total
+        };
+        self.check_room(total.saturating_add(checked))
+    }
+
+    /// Fails with [`NoRoom`] unless the disk has room for `bytes` more.
     fn check_room(&self, bytes: u64) -> anyhow::Result<()> {
         let needed = bytes.saturating_add(self.min_free_bytes());
         let free = self
@@ -598,6 +671,39 @@ impl Hub {
         }
         Ok(())
     }
+}
+
+/// Notes that a copy failed its check because the disk was full, so that the next one needs the room to check it
+/// without links. The note only saves a copy that would fail again: on a disk that was just full, a note that can't be
+/// written is worth a warning, and the replica goes on without it.
+fn note_room_failed(directory: &Path) {
+    let path = directory.join(ROOM_FAILED_NAME);
+    if let Err(error) = write_durably(&path, b"") {
+        warn!(
+            error = format!("{error:#}"),
+            "can't note that the copy failed its check because the disk was full, so the next copy may come with too \
+             little room for its check, and fail the same way"
+        );
+    }
+}
+
+/// Returns whether a path of a copy is that of a segment.
+fn is_segment(path: &str) -> bool {
+    // Nova names its segments itself, always in small letters.
+    path.strip_prefix("segments/").is_some_and(|name| {
+        !name.contains('/')
+            && Path::new(name)
+                .extension()
+                .is_some_and(|kind| kind == "seg")
+    })
+}
+
+/// Returns how many bytes the files of a copy have together, which no disk has room for if the sum is too large.
+fn total_bytes(files: &[CopiedFile]) -> anyhow::Result<u64> {
+    files
+        .iter()
+        .try_fold(0_u64, |total, file| total.checked_add(file.len))
+        .context("the files of the copy are larger than any disk")
 }
 
 /// Returns a path of a copy as one in the data directory, if it stays in there.
@@ -627,7 +733,7 @@ fn write_copy(
     remove_all(&partial)?;
     remove_all(&directory.join(INCOMING_NAME))?;
     // Once what an earlier copy left is gone, the copy beside the data must fit, before anything is written.
-    hub.check_room(files.iter().map(|file| file.len).sum())?;
+    hub.check_copy_room(files)?;
     hub.note_following(|following| following.room = None);
     let root = partial.join(FILES_NAME);
     fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;
@@ -701,7 +807,79 @@ fn write_copy(
     if !are_notes_checked {
         check_notes(hub, &root)?;
     }
+    if !checks_notes {
+        keep_what_the_copy_lacks(hub, directory, &root, files)?;
+    }
     finish_copy(hub, directory, about, files)
+}
+
+/// Sets aside the points of this replica that a copy lacks, by its notes, unless the replica says that it lacks them
+/// too. They go to a file in `replaced`, which is complete and on the disk before the copy is renamed, so before it
+/// goes in place. The copy is kept, since the replica needs it
+/// to follow. If the disk has no room for the file beside the copy and what `min_free_disk_bytes` keeps free, the copy
+/// is dropped, and the replica asks for it again once the disk has room for both.
+fn keep_what_the_copy_lacks(
+    hub: &Hub,
+    directory: &Path,
+    root: &Path,
+    files: &[CopiedFile],
+) -> anyhow::Result<()> {
+    let lacking = hub
+        .engine
+        .lacks_beyond(root)
+        .context("can't read the notes of the copy from the primary")?;
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    let copy_bytes: u64 = files.iter().map(|file| file.len).sum();
+    let bytes = aside::lacked_bytes(&hub.engine, &lacking)
+        .context("can't read the points that the copy from the primary lacks")?;
+    if bytes == 0 {
+        return Ok(());
+    }
+    #[cfg(test)]
+    hub.hold_copy(4);
+    if hub.check_room(bytes).is_err() {
+        return Err(hub.no_room_beside(copy_bytes, bytes));
+    }
+    let set_aside = match aside::set_aside_lacked(&hub.engine, directory, &lacking) {
+        Ok(set_aside) => set_aside,
+        Err(error) if is_disk_full(&error) => return Err(hub.no_room_beside(copy_bytes, bytes)),
+        Err(error) => {
+            return Err(
+                error.context("can't set aside the points that the copy from the primary lacks")
+            );
+        }
+    };
+    if let Some((path, summary)) = set_aside {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        warn!(
+            file = %path.display(),
+            "the copy from the primary may lack {} that this replica has, by the series and times that its notes name, \
+             so they are set aside before the copy goes in place. nova-server changes lists them",
+            summary.describe()
+        );
+        hub.note_lacked(&name, &summary);
+        #[cfg(test)]
+        hub.hold_copy(5);
+    }
+    ensure!(
+        hub.role() == Role::Replica,
+        "this server isn't a replica anymore, so it drops the copy"
+    );
+    Ok(())
+}
+
+/// Returns whether a disk had no room.
+fn is_disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::StorageFull)
+    })
 }
 
 /// Drops a copy whose notes say that it lacks points which this replica doesn't say it lacks: in place of the
@@ -743,7 +921,7 @@ fn finish_copy(
             Ok(found) => found,
             // An empty file has no parts.
             Err(error) if error.kind() == io::ErrorKind::NotFound && file.len == 0 => {
-                File::create(&path)?.sync_all()?;
+                nova_engine::create_replacing(&path)?.sync_all()?;
                 (0, crc32fast::hash(&[]))
             }
             Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
@@ -803,6 +981,50 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    /// The note that a copy failed for room only saves work: a note that can't be written doesn't stop the server.
+    #[test]
+    fn a_note_of_a_full_disk_that_cant_be_written_is_only_a_warning() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(ROOM_FAILED_NAME);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), b"").unwrap();
+        note_room_failed(directory.path());
+        assert!(path.is_dir());
+        fs::remove_dir_all(&path).unwrap();
+        note_room_failed(directory.path());
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn only_segments_of_a_copy_count_as_segments() {
+        assert!(is_segment("segments/00000000000000000001.seg"));
+        for path in [
+            "segments/MANIFEST",
+            "RULES",
+            "segments/x/1.seg",
+            "1.seg",
+            "segments/1.index",
+        ] {
+            assert!(!is_segment(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_files_of_a_copy_are_added_up_without_wrapping_around() {
+        let file = |len| CopiedFile {
+            path: "segments/MANIFEST".to_owned(),
+            len,
+            checksum: 0,
+        };
+        assert_eq!(total_bytes(&[file(1), file(2)]).unwrap(), 3);
+        assert_eq!(total_bytes(&[]).unwrap(), 0);
+        let error = total_bytes(&[file(u64::MAX), file(2)]).unwrap_err();
+        assert!(
+            error.to_string().contains("larger than any disk"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn only_paths_inside_the_data_directory_are_taken() {
@@ -871,5 +1093,39 @@ mod tests {
         let error = install(directory, &state_path, &mut state).unwrap_err();
         assert!(error.to_string().contains("another stream"), "{error}");
         assert!(incoming.join(ABOUT_NAME).exists());
+    }
+
+    /// A copy that fails its check changes nothing, is deleted, and makes the replica wait longer before each next one.
+    #[test]
+    fn a_copy_that_fails_its_check_is_deleted_and_changes_nothing() {
+        let directory = tempdir().unwrap();
+        let directory = directory.path();
+        let state_path = directory.join(nova_replication::STATE_FILE_NAME);
+        let mut state = ReplicationState::new_primary().unwrap();
+        state.role = Role::Replica;
+        let before = state.clone();
+        let about = About {
+            stream: state.stream,
+            terms: state.terms.clone(),
+            position: Position::new(3),
+            checksum: 0,
+        };
+        let incoming = directory.join(INCOMING_NAME);
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            // Not a copy that can be restored: its list of files is damaged.
+            fs::create_dir_all(incoming.join(FILES_NAME)).unwrap();
+            fs::write(incoming.join(FILES_NAME).join("BACKUP"), b"damaged").unwrap();
+            write_durably(&incoming.join(ABOUT_NAME), &about.encode()).unwrap();
+            assert_eq!(install(directory, &state_path, &mut state).unwrap(), None);
+            assert!(!incoming.exists());
+            assert!(!directory.join(COPIED_NAME).exists());
+            assert!(!state_path.exists());
+            assert_eq!(state, before);
+            let bad = super::super::bad_copy::BadCopies::read(directory).unwrap();
+            waits.push((bad.copies, bad.wait_ms));
+        }
+        assert_eq!(waits[0].0, 1);
+        assert_eq!(waits[1], (2, waits[0].1 * 2));
     }
 }

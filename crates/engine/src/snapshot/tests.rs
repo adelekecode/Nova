@@ -2,7 +2,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     ops::ControlFlow,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::atomic::{AtomicI64, Ordering::Relaxed},
     thread,
 };
 
@@ -285,14 +285,29 @@ fn series_that_are_created_during_the_search_are_found() {
 }
 
 /// Every batch writes the same to two metrics, so a difference would mean that they were read at different moments.
+///
+/// The writer goes on for a while in each round, but not until the round ends: every round would then have as much more
+/// to read as the one before took, and on a slow machine that soon takes longer than a query may.
 #[test]
 fn all_sets_show_the_same_moment() {
+    const BATCHES_PER_ROUND: i64 = 100;
+    /// Lets the writer end, also when a round fails.
+    struct Done<'a>(&'a AtomicI64);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(i64::MIN, Relaxed);
+        }
+    }
+
     let (engine, _directory) = engine(500);
-    let is_done = AtomicBool::new(false);
+    let allowed = AtomicI64::new(0);
     thread::scope(|scope| {
         scope.spawn(|| {
             for number in 0_i64.. {
-                if is_done.load(Relaxed) {
+                while (0..=number).contains(&allowed.load(Relaxed)) {
+                    thread::yield_now();
+                }
+                if allowed.load(Relaxed) < 0 {
                     break;
                 }
                 let points = ["left", "right"].map(|metric| {
@@ -302,7 +317,9 @@ fn all_sets_show_the_same_moment() {
                 engine.write_batch(points).unwrap();
             }
         });
+        let _done = Done(&allowed);
         for round in 0..60 {
+            allowed.fetch_add(BATCHES_PER_ROUND, Relaxed);
             let fits = |metric: &'static str| move |key: &SeriesKey| key.metric.as_str() == metric;
             let (left, right) = (fits("left"), fits("right"));
             let range = range(i64::MIN, i64::MAX);
@@ -317,7 +334,6 @@ fn all_sets_show_the_same_moment() {
             let right: BTreeMap<_, _> = right.collect();
             assert!(found[0] == right, "round {round}");
         }
-        is_done.store(true, Relaxed);
     });
 }
 

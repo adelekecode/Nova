@@ -70,12 +70,16 @@ pub use descriptions::{
     DescriptionFile, StoredDescription, descriptions_path, read_descriptions, store_no_descriptions,
 };
 pub use error::{BlockFault, DamagedBlock, StorageError};
-pub use files::{DiskSpace, disk_space};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use files::pretend_no_links;
+pub use files::{DiskSpace, LINK_TEST_NAME, can_link_in, disk_space, read_whole};
 pub use gaps::{
     Covered, FILE_NAME as GAPS_FILE_NAME, GAPS_FILE_BYTES, Gap, GapFault, GapSummary, MAX_GAPS,
     MAX_GAPS_BYTES, gaps_path, load_gaps, repeats_blocks, store_gaps, uncovered,
 };
 pub use index::{BlockStats, MAX_BLOCK_POINTS};
+pub use index_copy::{CopyCheck, CopyFault, CopyState};
 pub use lost::{
     FoundUnusable, find_unusable_segments, is_lost, keep_lost_files, remove_lost_segments,
 };
@@ -102,7 +106,8 @@ pub use segment::{
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{
-    ListedSegment, SegmentStore, UnusableSegment, live_segment_numbers, segment_number,
+    ListedSegment, MAX_SEGMENT_NUMBER, MAX_START_NUMBER, SegmentStore, UnusableSegment,
+    live_segment_numbers, segment_number,
 };
 pub use times::{SegmentTimes, backup_times};
 pub use waiting::{Tried, Waiting};

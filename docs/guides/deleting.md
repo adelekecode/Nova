@@ -94,7 +94,8 @@ and `DELETE` doesn't. So the two can find different series.
 | --- | --- |
 | `OK`, but the points are still there | The series has other labels than you named. `nova-cli LIST SERIES cpu` shows the exact names. `OK` also comes if there was nothing to delete |
 | `WRONG_ARITY` | The times or `ALL` are missing. Nova never deletes everything just because the range was left out |
-| `DELETION_LIMIT` | Too many deletions wait. Delete one long range instead of many single points, or try again later |
+| `DELETION_LIMIT` | Too many deletions wait until their points are gone from the files. Nova is making room, so try again after the time that the message names. Delete one long range instead of many single points, and one selector instead of many. If it stays like this, look for a [damaged file](../OPERATIONS.md#repairing-damaged-segments) or a [full disk](problems/waiting-for-room.md) in `/status` |
+| `CHECKPOINT_FAILED` | [Points can't be moved from memory to disk](problems/checkpoint-failed.md), which a deletion has to wait for. Nothing was deleted. Try again once the disk works |
 | `IO` | Nothing was deleted, but it can still take effect after a restart. Send it again |
 | `TS.CREATE` says that a deleted series exists | It counts as existing until its values have left the files |
 

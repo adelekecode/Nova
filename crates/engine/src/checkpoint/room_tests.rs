@@ -660,3 +660,58 @@ fn removing_is_tried_again_soon_while_writes_are_refused() {
         usize::try_from(written).unwrap()
     );
 }
+
+/// The background thread rests between attempts while points can't be moved to disk either, after a merge failed because
+/// the disk is full, and no write was refused yet.
+#[test]
+fn the_background_thread_rests_while_neither_merges_nor_checkpoints_work() {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let is_full = Arc::new(AtomicBool::new(false));
+    let engine = {
+        let is_full = Arc::clone(&is_full);
+        setup.open_with(directory.path(), move |stage| {
+            let fails = match stage {
+                Stage::Merging => true,
+                Stage::SegmentBegins => is_full.load(SeqCst),
+                _ => false,
+            };
+            if fails {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        })
+    };
+    fill_old(&engine);
+    write(
+        &engine,
+        "kept",
+        (0..POINTS).map(|index| START + 20 * HOUR + index),
+    );
+    wait_until("a failed merge", || engine.status().merge_failure.is_some());
+    is_full.store(true, SeqCst);
+    let mut written = 0;
+    while engine.status().checkpoint_failure.is_none() {
+        assert!(written < 5 * POINTS);
+        let timestamps = (written..written + POINTS).map(|index| START + 21 * HOUR + index);
+        write(&engine, "new", timestamps);
+        written += POINTS;
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Longer than until the next attempt to merge, which then finds that points can't be moved to disk.
+    thread::sleep(Duration::from_secs(3));
+    let before = engine.shared.signals.looks();
+    thread::sleep(Duration::from_secs(1));
+    let looks = engine.shared.signals.looks() - before;
+    // Whether removing points can make room is looked at every 5 ms in tests.
+    assert!((1..=300).contains(&looks), "{looks}");
+
+    is_full.store(false, SeqCst);
+    wait_until("the checkpoint", || {
+        engine.status().checkpoint_failure.is_none()
+    });
+    assert_eq!(
+        read(&engine, "new").len(),
+        usize::try_from(written).unwrap()
+    );
+}

@@ -23,6 +23,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 nova-wal = { workspace = true, features = ["earlier-format", "watch-sync"] }
+nova-storage = { workspace = true, features = ["test-hooks"] }
 proptest.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
