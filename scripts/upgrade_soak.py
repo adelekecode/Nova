@@ -37,8 +37,10 @@ The checks, for each pair:
   The table counts these.
 - Both servers hold the same points, and the primary none that wasn't sent.
 - A query of the rollup by its name has the sum and the count of each period, on both servers, as the points give
-  them.
-  Before half of the checks, the replica starts again.
+  them, read once. Before half of the checks, the replica starts again. In rounds that upgrade the replica first, the
+  upgraded replica is also asked while its primary is still the earlier build: each period that has ended has to be
+  right by the replica's own points, unless they changed during the read. A wrong period says whether all confirmed
+  points of it were there.
 - A second metric has a retention of `--retention`, and the first none, so that a missing point and an expired one
   don't look the same: points of the second that are older than the retention by a margin are gone on both, and its
   confirmed points that are younger by a margin are there.
@@ -621,17 +623,70 @@ class Pair:
             time.sleep(0.2)
         self.upgrade_replica(program, None)
 
+    def mid_check(self, server):
+        """While the primary is the earlier build, a query of the rollup by its name on `server` has the sum and the
+        count of each period that has ended, as its own points give them. A period whose points changed during the read
+        isn't judged. Each wrong period says whether all confirmed points of it were on the server."""
+        confirmed = self.writer.confirmed[POINTS]
+        if not confirmed.timestamps:
+            return
+        first = confirmed.timestamps[0]
+        start = first - first % ROLLUP_MS
+        # At least three periods that have ended, while the writer goes on.
+        while now_ms() < start + 4 * ROLLUP_MS:
+            time.sleep(0.2)
+        end = now_ms()
+        end -= end % ROLLUP_MS
+        before = server.points(POINTS, start, end - 1)
+        sums, counts = server.periods("SUM", start, end - 1), server.periods("COUNT", start, end - 1)
+        after = server.points(POINTS, start, end - 1)
+        stable = collections.defaultdict(lambda: [0.0, 0, True])
+        for points in (before, after):
+            for timestamp in points:
+                stable[timestamp - timestamp % ROLLUP_MS]
+        for timestamp in set(before) | set(after):
+            period = stable[timestamp - timestamp % ROLLUP_MS]
+            if before.get(timestamp) != after.get(timestamp):
+                period[2] = False
+            elif timestamp in before:
+                period[0] += before[timestamp]
+                period[1] += 1
+        wrong, judged = [], 0
+        for period in sorted(set(stable) | set(sums) | set(counts)):
+            total, count, is_stable = stable.get(period, (0.0, 0, True))
+            if not is_stable:
+                continue
+            judged += 1
+            # A period without points has no value.
+            if sums.get(period) == (total if count else None) and counts.get(period) == (count if count else None):
+                continue
+            wanted = confirmed.between(period, period + ROLLUP_MS - 1)
+            all_there = all(before.get(timestamp) == number for timestamp, number in wanted.items())
+            wrong.append(
+                f"period {period}: the query has {sums.get(period)} and {counts.get(period)}, its points {total:g} and "
+                f"{count}, {'all' if all_there else 'not all'} {len(wanted)} confirmed points of the period there"
+            )
+        print(f"{self.name}: while the primary is the earlier build, {judged} periods of the rollup on {server.name} "
+              f"judged, {len(wrong)} wrong", flush=True)
+        if wrong:
+            raise Failure(f"the rollup on {server.name} is wrong while the primary is the earlier build: "
+                          f"{'; '.join(wrong)}; its status: {server.rollup_status()}")
+
     def wrong_rollup(self, server, model, start, last):
         """What is wrong with the rollup on a server, or None."""
         sums, counts = server.periods("SUM", start, last), server.periods("COUNT", start, last)
         if self.options.break_check == "rollup":
             sums[next(iter(sums))] += 1
-        for period, (total, count) in sorted(model.items()):
-            if sums.get(period) != total or counts.get(period) != count:
-                return (
-                    f"the rollup on {server.name} has {sums.get(period)} and {counts.get(period)} for the period at "
-                    f"{period}, and its points {total:g} and {count}"
-                )
+        wrong = [
+            f"{sums.get(period)} and {counts.get(period)} for the period at {period}, and its points {total:g} and "
+            f"{count}"
+            for period, (total, count) in sorted(model.items())
+            if sums.get(period) != total or counts.get(period) != count
+        ]
+        if wrong:
+            # The check of the points came first: all points of every period are on both servers.
+            return (f"the rollup on {server.name} has {'; '.join(wrong)}, with all points of these periods on both "
+                    f"servers")
         if set(sums) - set(model) or set(counts) - set(model):
             return f"the rollup on {server.name} has periods without points"
         return None
@@ -792,6 +847,8 @@ class Run:
             time.sleep(writing)
             if pair.order == "replica first":
                 pair.upgrade_replica(options.new, kill)
+                # The primary is still the earlier build: a query of the rollup on the replica has to be right too.
+                pair.mid_check(pair.replica)
                 pair.switch(options.new, kill)
             else:
                 pair.upgrade_primary_first(options.new, kill)
