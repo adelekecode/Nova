@@ -268,10 +268,14 @@ fn own_callers() -> Vec<String> {
             .rsplit_once("::h")
             .filter(|(_, hash)| hash.len() == 16)
             .map_or(name, |(name, _)| name);
-        let is_own = name.starts_with("nova_")
-            && !name.starts_with("nova_wal::no_space")
-            && !name.starts_with("nova_wal::sync")
-            && !name.contains("{{closure}}");
+        // A method can be named after its type, as in `<nova_engine::Engine>::open`, depending on how the names in
+        // the program are written. So are those of traits, as in `<nova_engine::Engine as core::ops::Drop>::drop`.
+        let path = name.trim_start_matches('<');
+        let is_own = path.starts_with("nova_")
+            && !path.starts_with("nova_wal::no_space")
+            && !path.starts_with("nova_wal::sync")
+            && !name.contains("{{closure}}")
+            && !name.contains("{closure#");
         is_own.then(|| name.to_owned())
     });
     names.collect()

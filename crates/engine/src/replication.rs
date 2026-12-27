@@ -13,7 +13,7 @@ use std::{
 };
 
 use nova_storage::{Change, LogPosition, LogSync, Wal, WalError, WalFrame, read_changes};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared,
@@ -331,7 +331,8 @@ impl Shared {
     }
 
     /// Finds out where the log that takes writes is in the stream when the engine opens. If it doesn't say, or belongs to
-    /// another term, a new log begins. A command at the end of the last log that the files lack is carried out first.
+    /// another term, a new log begins, or before the next write if it can't now. A command at the end of the last log that
+    /// the files lack is carried out first.
     pub fn start_positions(&self, options: Option<ReplicationOptions>) -> Result<(), EngineError> {
         // Before a new term can start a new log, which would hide the last command.
         self.finish_last_command()?;
@@ -368,7 +369,13 @@ impl Shared {
             self.note_limit_change(&log);
             return Ok(());
         }
-        self.try_replace_log(&mut log)?;
+        // On a disk that is full for a moment, the start goes on, and so does everything but writes: they wait until the
+        // new log exists, so that nothing goes into this one under the new term. Writes and the thread that synchronizes
+        // try it again, as after a command that the log has, but not its file.
+        if let Err(error) = self.try_replace_log(&mut log) {
+            warn!(%error, "failed to begin the log of this term; writes wait until it works, and it is tried again");
+            log.after_unfinished.is_new_log_due = true;
+        }
         self.note_limit_change(&log);
         info!(
             position = log.position,
