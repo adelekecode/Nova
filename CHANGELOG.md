@@ -552,6 +552,12 @@ Nova has not had a release yet.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
+- **Servers with different changes notice it also when a log is gone.** When a replica connects, the primary compares
+  the last change of both. If either had deleted the log with that change, as with a small `replication_log_bytes`, it
+  compared only how many changes both had, and the replica went on although its data was different. Now a server notes
+  the checksum of that change before the log goes. If one of them still doesn't know it, as can happen once after an
+  upgrade, the replica goes on, and the primary writes a warning that this change wasn't compared. Nothing has to be done
+  then.
 - **The text of a query over HTTP counts as memory for as long as Nova holds it.** That is until its turn, so many
   queries that wait keep within the [memory for requests](docs/HTTP.md#memory-for-requests). A mistake in it
   is still answered at once. A request without `Content-Length` now gives back what it didn't need as soon as its body
@@ -580,8 +586,13 @@ Nova has not had a release yet.
   after them were missing from the destination of `TS.CREATERULE` and from queries by the name of a rollup, until the
   next round. Afterwards, `TS.RANGE` could also show the period that hadn't ended without `LATEST`. Now the periods that
   got points since the last round are calculated from the points, also when a point comes late, and only the points of
-  the source decide which period has ended, as in Redis. A replica still has old points in a rollup only once the
-  primary has sent the values.
+  the source decide which period has ended, as in Redis. A replica does the same: after each round, its primary tells
+  it which points the values have. So a replica that becomes the primary doesn't calculate them all again, and it keeps
+  expired points until the rollup has them, unless its disk is almost full.
+- **A replica no longer answers with the value of a part of a period.** Such a value is stored when a rollup is
+  calculated before its last period has ended. A replica took it for complete once newer points arrived, until its
+  primary sent the next one. Now it calculates such periods from its points, as its primary does. Once this
+  version has opened a database with replication and rollups, an earlier build can't open it reliably anymore.
 - **A rollup no longer lacks a period after a break.** If nothing was written for longer than points are kept, the last
   period from before could be missing from queries by the name of a rollup and from the destination of
   `TS.CREATERULE` once writes went on, for up to about 15 minutes, mostly after a restart. The value was stored all the

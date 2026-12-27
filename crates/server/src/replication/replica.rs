@@ -663,11 +663,12 @@ enum Joined {
     },
 }
 
-/// Connects to the primary, says where this replica is, and returns the first answer that isn't `STATE`.
+/// Connects to the primary, says where this replica is, and returns the first answer that isn't `STATE`, and whether this
+/// replica knows the checksum of its last change, or has none.
 async fn ask_to_join(
     hub: &Arc<Hub>,
     options: &nova_client::Options,
-) -> anyhow::Result<(Writer, Messages<Reader>, Option<Message>)> {
+) -> anyhow::Result<(Writer, Messages<Reader>, Option<Message>, bool)> {
     let (lowest, highest) = hub.versions();
     let switched = options
         .switch_protocol(&format!("REPLICATE {lowest} {highest}\n"))
@@ -691,10 +692,13 @@ async fn ask_to_join(
         let hub = Arc::clone(hub);
         tokio::task::spawn_blocking(move || hub.join_request()).await??
     };
+    let knows_checksum = join
+        .last
+        .is_none_or(|last| last.position == Position::ZERO || last.checksum != 0);
     send(&mut writer, &Message::Join(join)).await?;
     let mut messages = Messages::new(switched.reader, switched.input);
     let answer = answer(hub, &mut messages).await?;
-    Ok((writer, messages, answer))
+    Ok((writer, messages, answer, knows_checksum))
 }
 
 /// What another server answers a server that would follow it, for `REPLICA OF`.
@@ -713,7 +717,7 @@ pub(super) enum Probe {
 ///
 /// Fails when the other server can't be reached or answers nonsense.
 pub(super) async fn probe(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<Probe> {
-    let (_writer, _messages, answer) = ask_to_join(hub, options).await?;
+    let (_writer, _messages, answer, _) = ask_to_join(hub, options).await?;
     Ok(match answer {
         Some(Message::Continue { .. } | Message::Copy { .. }) => Probe::Fits,
         Some(Message::Diverged { terms, .. }) => Probe::Diverged(terms),
@@ -727,16 +731,20 @@ pub(super) async fn probe(hub: &Arc<Hub>, options: &nova_client::Options) -> any
 
 /// Connects to the primary, and says where this replica is.
 async fn join(hub: &Arc<Hub>, options: &nova_client::Options) -> anyhow::Result<Joined> {
-    let (mut writer, messages, answer) = ask_to_join(hub, options).await?;
+    let (mut writer, messages, answer, knows_checksum) = ask_to_join(hub, options).await?;
     match answer {
         Some(Message::Continue {
             stream,
             terms,
             after,
         }) => {
-            let hub = Arc::clone(hub);
-            tokio::task::spawn_blocking(move || hub.begin_following(stream, terms, after))
+            let following = Arc::clone(hub);
+            tokio::task::spawn_blocking(move || following.begin_following(stream, terms, after))
                 .await??;
+            // If only the primary lacks it, the primary says so.
+            if !knows_checksum {
+                hub.note_uncompared(&hub.name, after, "this server");
+            }
             Ok(Joined::Follow {
                 writer,
                 messages,

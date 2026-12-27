@@ -20,6 +20,9 @@ pub struct Needs {
     waiting: Vec<(Arc<Deletion>, DeletedValues)>,
     /// The last deletion that this knows.
     last_deletion: u64,
+    /// On a follower, the numbers of the rollups of which its primary says how far they are. Nobody would ever say
+    /// that the others don't need a point anymore, so nothing waits for them.
+    told: Option<HashSet<u64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -31,7 +34,13 @@ struct Progress {
 
 impl Needs {
     /// Collects them from the numbers of all segments, oldest first, and how many of these each rollup is done with.
-    pub fn new(segments: &[u64], rollups: &[RollupProgress], deletions: &Deletions) -> Self {
+    /// A follower gives those of which its primary says how far they are.
+    pub fn new(
+        segments: &[u64],
+        rollups: &[RollupProgress],
+        deletions: &Deletions,
+        told: Option<HashSet<u64>>,
+    ) -> Self {
         let progress = |rollup: &RollupProgress| {
             let done = segments.iter().zip(0..rollup.done_segments);
             let progress = Progress {
@@ -48,13 +57,20 @@ impl Needs {
             rollups: rollups.iter().map(progress).collect(),
             waiting: waiting.collect(),
             last_deletion: deletions.last_id(),
+            told,
         }
     }
 
-    /// Returns whether all of this still holds. A rollup never needs more than before, unless points are deleted.
-    pub fn include(&self, deletions: &Deletions) -> bool {
+    /// Returns whether all of this still holds. A rollup never needs more than before, unless points are deleted, or a
+    /// follower was told about it only now or isn't one anymore. `told` is as in [`Needs::new`].
+    pub fn include(&self, deletions: &Deletions, told: Option<&HashSet<u64>>) -> bool {
         let mut waiting = deletions.waiting();
-        !waiting.any(|deletion| deletion.id() > self.last_deletion)
+        let knows_all = match (&self.told, told) {
+            (None, _) => true,
+            (Some(before), Some(now)) => now.is_subset(before),
+            (Some(_), None) => false,
+        };
+        knows_all && !waiting.any(|deletion| deletion.id() > self.last_deletion)
     }
 
     /// Notes that a segment was written again. A rollup that was done with it is done with the new one, which has no
@@ -88,8 +104,13 @@ impl Needs {
         let Some(number) = segment_number(segment) else {
             return i64::MIN;
         };
-        let mut first = i64::MAX;
+        // What hasn't expired stays in any case, also if nothing waits for any of the rollups.
+        let mut first = cutoff(i64::MAX);
         for rule in rollups {
+            let is_ignored = |told: &HashSet<u64>| !told.contains(&rule.number);
+            if self.told.as_ref().is_some_and(is_ignored) {
+                continue;
+            }
             let progress = self.rollups.get(&rule.number);
             let Some(progress) = progress.filter(|progress| progress.done.contains(&number)) else {
                 return i64::MIN;
@@ -160,16 +181,23 @@ pub struct Notes {
 struct Note {
     /// Every point that arrived before this time is in this segment or an earlier one. Not set if nobody knows.
     closed: Option<i64>,
+    /// The position in the stream of replication after the last change in it. Not set if nobody knows.
+    end: Option<u64>,
     /// The numbers of rollups that have all of its points, or most of them. The manifest may not say so yet.
     covered: HashSet<u64>,
 }
 
 impl Notes {
     /// Notes when a new segment of memory stopped to take points.
-    pub fn add(&mut self, segment: &Segment, closed: Option<i64>) {
+    pub fn add(&mut self, segment: &Segment, closed: Option<i64>, end: Option<u64>) {
         if let Some(number) = segment_number(segment) {
             let covered = HashSet::new();
-            self.segments.insert(number, Note { closed, covered });
+            let note = Note {
+                closed,
+                end,
+                covered,
+            };
+            self.segments.insert(number, note);
         }
     }
 
@@ -182,6 +210,7 @@ impl Notes {
         // Their order is that of their times.
         let note = notes.reduce(|earlier, later| Note {
             closed: later.closed,
+            end: later.end,
             covered: &earlier.covered & &later.covered,
         });
         if let (Some(number), Some(note)) = (merged.and_then(segment_number), note) {
@@ -191,6 +220,11 @@ impl Notes {
 
     pub fn closed(&self, segment: &Segment) -> Option<i64> {
         self.get(segment)?.closed
+    }
+
+    /// Returns the position after the last change in a segment, if it is known.
+    pub fn end(&self, segment: &Segment) -> Option<u64> {
+        self.get(segment)?.end
     }
 
     pub fn is_covered(&self, segment: &Segment, rollup: u64) -> bool {

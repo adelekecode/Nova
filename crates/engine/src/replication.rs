@@ -18,7 +18,9 @@ use tracing::info;
 use crate::{
     ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared,
     commands::{Command, Record},
+    last_change::LastChange,
     logs,
+    rollups::Rounds,
 };
 
 /// How to give changes positions. See [`EngineOptions::replication`](crate::EngineOptions::replication).
@@ -211,20 +213,31 @@ pub struct Following {
     /// How many terms this engine began since it opened. Each begins the wait before points expire again, because the
     /// clock and the limits of a new primary only count from then on.
     terms_begun: AtomicU64,
+    /// What the log said about finished rounds of rollups.
+    pub rounds: Rounds,
 }
 
 impl Following {
-    pub const fn new(is_on: bool) -> Self {
+    pub fn new(is_on: bool) -> Self {
         Self {
             is_on: AtomicBool::new(is_on),
             primary_time: AtomicI64::new(i64::MIN),
             last_limit_change: AtomicU64::new(0),
             terms_begun: AtomicU64::new(0),
+            rounds: Rounds::default(),
         }
     }
 }
 
 impl Shared {
+    /// Returns how to keep logs for replicas, with replication.
+    pub fn keep_logs(&self) -> Option<logs::Keep<'_>> {
+        self.replication.get().map(|replication| logs::Keep {
+            bytes: replication.options.keep_log_bytes,
+            closed: &self.closed_logs,
+        })
+    }
+
     /// Makes everything in the log durable, and returns the position after it. With `close`, closes writes first.
     ///
     /// Some systems drop what they failed to write, and then report success. So a log that a failure may have cost
@@ -267,18 +280,6 @@ impl Shared {
         self.following.is_on.load(Relaxed)
     }
 
-    /// Shows the values of rollups that a follower has, as its primary does: up to the period of the newest point,
-    /// since nobody knows whether that one has ended.
-    pub fn show_followed_values(&self) {
-        let Some(newest) = self.newest() else {
-            return;
-        };
-        for rule in self.rules.get().rollups().active() {
-            rule.times.set_followed(true);
-            rule.times.show_until(rule.period(newest).saturating_sub(1));
-        }
-    }
-
     /// Notes that the log has a command that changes which points are kept.
     pub fn note_limit_change(&self, log: &ActiveLog) {
         let after = log.position.map_or(0, |position| position + log.changes);
@@ -292,6 +293,34 @@ impl Shared {
         }
         let time = self.following.primary_time.load(Relaxed);
         Some(time).filter(|time| *time > i64::MIN)
+    }
+
+    /// Notes that everything so far came before the end of the log.
+    fn note_opened(&self, log: &ActiveLog) {
+        if let Some(end) = log.end_position() {
+            self.following.rounds.open_at(end);
+        }
+    }
+
+    /// Returns the position after a command that is carried out next, or zero without replication.
+    pub(crate) fn position_after(
+        &self,
+        log: &ActiveLog,
+        record: Record<'_>,
+    ) -> Result<u64, EngineError> {
+        let is_logged = matches!(record, Record::Logged);
+        if !is_logged && self.replication.get().is_none() {
+            return Ok(0);
+        }
+        if let Some(end) = log.end_position() {
+            return Ok(end + u64::from(!is_logged));
+        }
+        // At a start, the last command is carried out before the log has its position.
+        let path = logs::path(&self.directory, log.number);
+        Ok(match Wal::read_position(&path)? {
+            Some(at) if is_logged => at.position + count_writes(&path)?,
+            _ => 0,
+        })
     }
 
     /// Notes where the log ends now, with replication. The caller holds the log.
@@ -318,9 +347,10 @@ impl Shared {
         log.term = options.term;
         if let Some(at) = at {
             log.position = Some(at.position);
-            log.changes = count_writes(&path)?;
+            (log.changes, log.last_change) = self.note_logged_rounds(log.number, options.stream)?;
             if at.term_number == options.term.0 && at.term_id == options.term.1 {
                 self.note_end(&log);
+                self.note_opened(&log);
                 self.note_limit_change(&log);
                 return Ok(());
             }
@@ -330,6 +360,7 @@ impl Shared {
             log.changes = 0;
         }
         self.note_end(&log);
+        self.note_opened(&log);
         if log.unfinished.is_some() {
             // A new log would hide the command from the next start. It begins once the command is carried out, and
             // nothing can be written before that.
@@ -522,12 +553,31 @@ impl Engine {
     }
 
     /// Returns the CRC-32 of the payload of the change at `position`, the last one of the first `position` changes, if
-    /// the logs still have it.
+    /// the logs still have it, or it is the last one of the newest log that was deleted.
     ///
     /// # Errors
     ///
     /// Returns an error if a log can't be read.
     pub fn change_checksum(&self, position: u64) -> Result<Option<u32>, EngineError> {
+        if let Some(checksum) = self.logged_checksum(position)? {
+            return Ok(Some(checksum));
+        }
+        let Some(replication) = self.shared.replication.get() else {
+            return Ok(None);
+        };
+        // Read each time, since it is only needed when servers connect, and changes rarely.
+        let last = nova_storage::on_disk(|| LastChange::read(&self.shared.directory));
+        let fits = last.filter(|last| {
+            last.stream == replication.options.stream
+                && last.position == position
+                && self
+                    .replication_position()
+                    .is_some_and(|end| position <= end)
+        });
+        Ok(fits.map(|last| last.checksum))
+    }
+
+    fn logged_checksum(&self, position: u64) -> Result<Option<u32>, EngineError> {
         let Some(after) = position.checked_sub(1) else {
             return Ok(None);
         };
@@ -591,9 +641,6 @@ impl Engine {
         }
         drop(log);
         let position = shared.trusted_position(false)?.unwrap_or(0);
-        if shared.is_following() {
-            shared.show_followed_values();
-        }
         Ok(position)
     }
 
@@ -756,6 +803,10 @@ pub(crate) fn command_text(command: &Command) -> String {
             let names: Vec<_> = series.iter().map(|(key, _)| key.to_string()).collect();
             format!("# described: {}", names.join(", "))
         }
+        Command::FinishRound(round) => format!(
+            "# the values of the rollup {} have every change up to {}",
+            round.name, round.covered
+        ),
     }
 }
 

@@ -121,8 +121,7 @@ impl<'v> Late<'v> {
     ) -> Result<Vec<TimeRange>, QueryError> {
         let (start, end) = self.range;
         let start = start.max(self.first_known(series.key()));
-        // Nothing says which points the values have that came from a primary.
-        if start > end || self.rule.times.is_followed() {
+        if start > end {
             return Ok(Vec::new());
         }
         let mut found = Found {
@@ -258,10 +257,6 @@ impl Shared {
     /// With a single source, it looks at that one. The values that a round has just written are older than that time as
     /// well, so in the segments that they are in, others tell nothing.
     pub fn may_have_late(&self, rule: &RollupRule, boundary: i64) -> bool {
-        // Nothing says which points the values have that came from a primary.
-        if rule.times.is_followed() {
-            return false;
-        }
         let memory = self.read_memory();
         memory.has_late_points(rule.number, boundary, rule.source())
             || memory.deletions().waiting().next().is_some()

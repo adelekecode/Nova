@@ -120,6 +120,9 @@ pub struct StoredRollup {
     pub retention_ms: u64,
     /// When it was created, in Unix milliseconds. Points that had expired by then may have been removed before.
     pub created: i64,
+    /// The position in the stream of replication after the change that added it, which tells it from another one with
+    /// the same name. Zero if nobody knows, as for one that was added without replication. It has an entry of its own.
+    pub set_at: u64,
     /// What is kept for each period, which is at least one function. [`RollupFunctions::AVG`] only with
     /// [`RollupOutput::Series`], which has exactly one.
     pub functions: RollupFunctions,
@@ -178,6 +181,7 @@ impl StoredRollup {
             width_ms,
             retention_ms,
             created,
+            set_at: 0,
             functions,
             output,
             selector: decode_text(reader)?,

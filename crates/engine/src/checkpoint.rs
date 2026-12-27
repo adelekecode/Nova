@@ -1428,7 +1428,7 @@ impl Checkpointer {
             };
             if let Some(segment) = &segment {
                 let notes = &mut self.shared.lock_files().notes;
-                notes.add(segment, sealed.closed);
+                notes.add(segment, sealed.closed, sealed.end);
             }
             self.uncommitted.extend(segment.clone());
             // The points can leave memory before the commit, because the logs still have them.
@@ -1546,8 +1546,7 @@ impl Checkpointer {
         }
         self.shared.release_failed_previous(first_log);
         while self.oldest_log < first_log {
-            let keep = self.shared.replication.get();
-            let keep = keep.map(|replication| replication.options.keep_log_bytes);
+            let keep = self.shared.keep_logs();
             let remove = || logs::retire(&self.shared.directory, self.oldest_log, keep);
             self.shared.with_reserve(|| Ok(remove()?))?;
             self.oldest_log += 1;
@@ -1577,16 +1576,20 @@ impl Checkpointer {
     /// Does the same, and includes what rollups still need.
     fn removable_with_needs(&mut self) -> Option<Cutoffs> {
         let cutoffs = self.removable()?;
-        // The primary calculates the values of a follower, and its own points are kept until it has.
-        if cutoffs.rollups().is_empty() || self.shared.is_following() {
+        let is_following = self.shared.is_following();
+        // A follower can't make its primary calculate values sooner, as a primary does itself on a disk that is almost
+        // full. The values come from there anyway, so room goes first.
+        if cutoffs.rollups().is_empty() || (is_following && self.shared.disk_shortage().is_some()) {
             return Some(cutoffs);
         }
+        let told = self.shared.rollups_told();
         let files = self.shared.lock_files();
         // A rollup can also be done with segments that can't be read anymore.
         let needs = Needs::new(
             files.store.live_numbers(),
             files.store.rollups(),
             &self.shared.deletions(),
+            told,
         );
         Some(cutoffs.with_needs(needs))
     }
@@ -2289,7 +2292,9 @@ impl Checkpointer {
         let mut files = self.shared.settled_files()?;
         let files = &mut *files;
         let needs = merged.cutoffs.as_ref().and_then(Cutoffs::needs);
-        let is_needed = needs.is_some_and(|needs| !needs.include(&self.shared.deletions()));
+        let told = self.shared.rollups_told();
+        let is_needed =
+            needs.is_some_and(|needs| !needs.include(&self.shared.deletions(), told.as_ref()));
         let inputs = merged.inputs.iter();
         let is_busy = inputs
             .clone()

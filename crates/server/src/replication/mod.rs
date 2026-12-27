@@ -72,12 +72,13 @@ const MAX_REPLICAS: usize = 8;
 const DEFAULT_LOG_BYTES: u64 = 4 << 30;
 /// The newest kind of record in a log that this version can store. 2 has batches with long names and labels
 /// ([RFC 0016](../../../../docs/rfcs/0016-longer-names-and-labels.md)), and 3 the command for a rollup from one series
-/// into another, as `TS.CREATERULE` makes it ([RFC 0019](../../../../docs/rfcs/0019-rollups.md)). A primary refuses a
-/// replica that knows fewer, since it may send such records at any time: replicas are upgraded first, then the primary.
+/// into another, as `TS.CREATERULE` makes it ([RFC 0019](../../../../docs/rfcs/0019-rollups.md)), and 4 the record of a
+/// finished round of a rollup. A primary refuses a replica that knows fewer, since it may send such records at any time:
+/// replicas are upgraded first, then the primary.
 /// Any change to what the log holds that an older server can't read raises it: a new kind of record, a new format of
 /// one, and also a new kind of command in a record of commands, or a new version of their format. The engine's test
 /// `every_kind_of_command_is_known_to_replication` fails when a kind of command is added.
-const NEWEST_RECORD: u8 = 3;
+const NEWEST_RECORD: u8 = 4;
 /// A connection ends if the primary sends nothing for this long.
 const PRIMARY_SILENCE: Duration = Duration::from_secs(10);
 /// A connection ends if a replica confirms nothing for this long.
@@ -1515,21 +1516,25 @@ impl Hub {
         Ok(match decision {
             Decision::Continue { after, check } => {
                 // The terms agree already. The checksum is a second check, which needs the change on both sides: a
-                // replica sends 0 when its data began with a copy whose last change it doesn't know, and a primary
-                // that kept no logs for replicas doesn't have it either.
-                let checksum = match check {
-                    Some(sent) if sent != 0 => engine.change_checksum(after.get())?,
-                    _ => None,
-                };
-                match (check, checksum) {
-                    (Some(sent), Some(own)) if sent != own => {
-                        Answer::Refuse(nova_replication::Refusal::Diverged)
-                    }
-                    _ => Answer::Continue {
-                        stream,
-                        terms,
-                        after,
+                // replica sends 0 when it doesn't know its last change, and a primary doesn't have it if it couldn't be
+                // noted before its log was deleted. It goes on then, since a copy would delete changes that only the
+                // replica has, if there are any.
+                let lacks_checksum = match check {
+                    None => None,
+                    Some(0) => Some(Lacks::Replica),
+                    Some(sent) => match self.checksum_of(stream, after.get())? {
+                        None => Some(Lacks::Primary),
+                        Some(own) if own == sent => None,
+                        Some(_) => {
+                            return Ok(Answer::Refuse(nova_replication::Refusal::Diverged));
+                        }
                     },
+                };
+                Answer::Continue {
+                    stream,
+                    terms,
+                    after,
+                    lacks_checksum,
                 }
             }
             Decision::Copy => Answer::Copy,
@@ -1567,6 +1572,43 @@ impl Hub {
         NEWEST_RECORD
     }
 
+    /// Returns the checksum of the change at a position, if this server knows it: from its logs, from the note of the last
+    /// change that it deleted, or from the copy that its data began with, whose last change is in none of its logs.
+    fn checksum_of(&self, stream: StreamId, position: u64) -> anyhow::Result<Option<u32>> {
+        let copied = || {
+            let copied = self.copied.as_ref()?;
+            let fits = copied.stream == stream && copied.position.get() == position;
+            // The server that sent the copy didn't know it either.
+            (fits && copied.checksum != 0).then_some(copied.checksum)
+        };
+        Ok(self.engine.change_checksum(position)?.or_else(copied))
+    }
+
+    /// Says that a replica goes on although one side doesn't know the checksum of its last change. Once for each time that
+    /// it joins.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests read what it said")
+    )]
+    fn note_uncompared(&self, replica: &str, position: Position, lacks_checksum: &str) {
+        warn!(
+            replica,
+            %position,
+            lacks_checksum,
+            "a replica goes on after its last change. Its position and term fit. Its contents weren't compared, since the \
+             checksum of that change isn't known on both sides anymore, as after an upgrade. Nothing is known to be \
+             wrong, and nothing has to be done. If you want to be sure, stop the replica, move its data directory \
+             aside and keep it, and start the replica with an empty one: it gets a new copy then. The old directory \
+             has every point that the replica had, in case the primary lacks some"
+        );
+        #[cfg(test)]
+        self.test
+            .uncompared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((position.get(), lacks_checksum.to_owned()));
+    }
+
     /// Returns what a replica sends when it joins. Reads its logs.
     fn join_request(&self) -> anyhow::Result<JoinRequest> {
         let (server, stream, terms) = {
@@ -1578,19 +1620,10 @@ impl Hub {
                 let checksum = if position == 0 {
                     0
                 } else {
-                    // The last change of a copy is in no log of this replica, and logs can be deleted. Without the
-                    // change it sends 0, and the primary compares only the terms. It still says where it is: without
-                    // that, the primary would take it for an empty replica, and send a copy in place of changes
-                    // that only this server has.
-                    self.engine
-                        .change_checksum(position)?
-                        .or_else(|| {
-                            self.copied
-                                .as_ref()
-                                .filter(|copied| copied.position.get() == position)
-                                .map(|copied| copied.checksum)
-                        })
-                        .unwrap_or(0)
+                    // If the checksum of its last change isn't known, it sends 0, and the primary compares only the
+                    // terms. It still says where it is: without that, the primary would take it for an empty replica,
+                    // and send a copy in place of changes that only this server has.
+                    self.checksum_of(stream, position)?.unwrap_or(0)
                 };
                 let position = Position::new(position);
                 let term = terms.term_of(position);
@@ -1689,9 +1722,18 @@ enum Answer {
         stream: StreamId,
         terms: Terms,
         after: Position,
+        /// Who doesn't know the checksum of the replica's last change, if it couldn't be compared.
+        lacks_checksum: Option<Lacks>,
     },
     Copy,
     Refuse(nova_replication::Refusal),
+}
+
+/// The server that doesn't know the checksum of a change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lacks {
+    Primary,
+    Replica,
 }
 
 /// Removes a replica from the list once its connection ends.
@@ -1768,6 +1810,8 @@ pub(super) struct TestHooks {
     pub call_pause_ms: AtomicU64,
     /// Whether a new primary's calls to the old one find its address unusable, as with a certificate that can't be read.
     pub successor_cant_connect: AtomicBool,
+    /// The positions of replicas that went on without a comparison, and who lacked the checksum.
+    pub uncompared: Mutex<Vec<(u64, String)>>,
 }
 
 /// What tests make a server speak, as a build of another version.

@@ -12,7 +12,12 @@ use nova_storage::{RollupProgress, Segment, WalError};
 use nova_types::{Selector, SeriesKey};
 use tracing::{debug, warn};
 
-use super::{RollupRule, SERIES_PER_LOCK, round::Halt, round::Round};
+use super::{
+    RollupRule, SERIES_PER_LOCK,
+    round::Halt,
+    round::Round,
+    told::{Said, Unsaid},
+};
 use crate::{
     EngineError, Shared,
     checkpoint::Stage,
@@ -153,6 +158,10 @@ pub struct Roller {
     work: HashMap<u64, Work>,
     /// The rollup with values that a deletion removed, and for which there was no room afterwards.
     missing: Option<String>,
+    /// What the records of each rollup said. See [`Shared::log_rounds`].
+    told: HashMap<u64, Said>,
+    /// The rollups with values that were calculated again after a deletion, which replicas don't know yet.
+    settled: BTreeSet<u64>,
 }
 
 impl Roller {
@@ -165,6 +174,8 @@ impl Roller {
             shared,
             work: HashMap::new(),
             missing: None,
+            told: HashMap::new(),
+            settled: BTreeSet::new(),
         };
         thread::Builder::new()
             .name("nova-rollup".into())
@@ -218,6 +229,9 @@ impl Roller {
 
     /// Returns what is wrong if there is no room for some values.
     fn refusal(&self) -> Option<String> {
+        if self.shared.is_following() {
+            return self.shared.overdue_round();
+        }
         if let Some(name) = &self.missing {
             return Some(format!(
                 "a limit on series leaves no room for values of the rollup `{name}` that have to be calculated again \
@@ -248,9 +262,11 @@ impl Roller {
         shared.finish_removing_rollups()?;
         shared.add_rollups_to_store()?;
         shared.update_rollup_places();
+        // Also one that isn't a replica anymore can have some left, and its own rounds go on from there.
+        shared.use_told_rounds()?;
         if shared.is_following() {
             // The values come from the primary, as writes, and only once it has calculated them.
-            shared.show_followed_values();
+            shared.show_complete_values();
             return Ok(false);
         }
         self.recalculate()?;
@@ -259,18 +275,25 @@ impl Roller {
             let rule = rules.rollups().get(number);
             rule.is_some_and(|rule| !rule.is_removed)
         });
+        let work = &self.work;
+        self.told.retain(|number, _| work.contains_key(number));
         let mut was_busy = false;
         loop {
             let mut is_busy = false;
             let mut failure = None;
+            let mut advanced = Vec::new();
             // One that fails must not keep the others from going on.
             for rule in rules.rollups().active() {
                 match self.advance(rule) {
-                    Ok(has_worked) => is_busy |= has_worked,
+                    Ok(has_worked) => {
+                        is_busy |= has_worked;
+                        advanced.push(&**rule);
+                    }
                     Err(halt @ Halt::Failed(_)) => failure = failure.or(Some(halt)),
                     Err(halt) => return Err(halt),
                 }
             }
+            self.tell(&advanced);
             if let Some(failure) = failure {
                 return Err(failure);
             }
@@ -279,6 +302,30 @@ impl Roller {
             }
             was_busy = true;
             self.recalculate()?;
+        }
+    }
+
+    /// Lets replicas know how far the rollups are, where that is new. If it fails, the next round tries again.
+    fn tell(&mut self, rules: &[&RollupRule]) {
+        let unsaid = rules.iter().map(|rule| Unsaid {
+            rule,
+            said: self.told.remove(&rule.number).unwrap_or_default(),
+            is_settled: self.settled.contains(&rule.number),
+        });
+        let mut unsaid: Vec<_> = unsaid.collect();
+        if let Err(error) = self.shared.log_rounds(&mut unsaid) {
+            debug!(%error, "couldn't log the finished rounds");
+        }
+        for Unsaid {
+            rule,
+            said,
+            is_settled,
+        } in unsaid
+        {
+            self.told.insert(rule.number, said);
+            if !is_settled {
+                self.settled.remove(&rule.number);
+            }
         }
     }
 
@@ -408,6 +455,10 @@ impl Roller {
             let number = rule.map(|rule| rule.number);
             shared.finish_recalculation(&mut files, deletion.id(), (&values.name, number))?;
             drop(files);
+            let mut rollups = rules.rollups().active();
+            if let Some(rule) = rollups.find(|rule| rule.rollup.name == values.name) {
+                self.settled.insert(rule.number);
+            }
             // Points may have waited for this before they can expire.
             shared.signals.request();
         }
@@ -430,7 +481,6 @@ impl Work {
             return Ok(());
         };
         self.complete = self.complete.max(complete);
-        rule.times.set_followed(false);
         if let Some(newest) = shared.newest() {
             rule.show_complete(self.complete, newest);
         }
@@ -458,18 +508,23 @@ impl Shared {
     /// Until then, values whose points have expired would be missing, since they can't be calculated.
     fn show_stored_values(&self) {
         self.show_frozen_values(self.lock_files().store.rollups());
-        if self.is_following() {
-            self.show_followed_values();
-            return;
-        }
+        self.show_complete_values();
+    }
+
+    /// Shows the values of the periods that ended before each rollup was complete, as the manifest has it. On a replica,
+    /// that is what its primary said last. Later periods can have values too, but maybe only of a part of their points,
+    /// since a round also stores the period that hasn't ended.
+    fn show_complete_values(&self) {
         let Some(newest) = self.newest() else {
             return;
         };
-        for rule in self.rules.get().rollups().active() {
-            let complete = self.complete_time(rule.number);
+        let rules = self.rules.get();
+        for progress in self.lock_files().store.rollups() {
             // A new rollup has caught up with nothing yet.
-            if complete > i64::MIN {
-                rule.show_complete(complete, newest);
+            if progress.complete > i64::MIN
+                && let Some(rule) = rules.rollups().get(progress.number)
+            {
+                rule.show_complete(progress.complete, newest);
             }
         }
     }
@@ -557,7 +612,7 @@ impl Shared {
     }
 
     /// Makes the values durable that were written so far.
-    fn sync_values(&self) -> Result<(), Halt> {
+    pub(super) fn sync_values(&self) -> Result<(), Halt> {
         Ok(self.sync_log(&mut self.lock_log())?)
     }
 

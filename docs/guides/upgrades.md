@@ -130,7 +130,11 @@ the old version all the same, only with a less clear message.
 ## 3. Upgrade servers with replicas
 
 **Upgrade the replicas first, and the primary last.** A newer primary can write kinds of records that an older replica
-can't read. A newer replica can always follow an older primary.
+can't read, such as the one that says how far a rollup is. A newer replica can always follow an older primary. Until
+that one is new too, the replica doesn't learn which values of a rollup are complete. A query of the rollup, such as
+`QUERY cpu:1m`, is still right, but takes longer with every hour, since it reads all points that came since. The values
+of a single function, such as `cpu:1m:max`, lack the newest periods on the replica until then. So upgrade the primary
+soon after its replicas.
 
 ### Without automatic failover
 

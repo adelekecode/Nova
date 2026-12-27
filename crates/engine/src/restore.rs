@@ -634,7 +634,7 @@ impl<'a> Restore<'a> {
 
         let newest = newest_point(backup, writer.numbers(), &unusable)?;
         let cutoffs = Cutoffs::new(rules.get(), now.min(newest));
-        let needs = Needs::new(writer.numbers(), writer.rollups(), &deletions);
+        let needs = Needs::new(writer.numbers(), writer.rollups(), &deletions, None);
         Ok(Self {
             backup,
             directory,

@@ -291,9 +291,35 @@ copy isn't in place or the primary refuses it again. If its logs lack some of th
 refused with its data untouched. Redis answers a replica whose history doesn't fit with a full copy, which discards what
 the replica had; Nova keeps it in a file first.
 
-A replica whose last change is in none of its logs, such as the last change of a copy, or of a server whose logs were
-deleted, sends 0 as its checksum. It still sends the term and position: without them, the primary would take it for a
-new replica, and its own changes would go without being set aside.
+Before a server deletes logs that it kept for replicas, it notes the checksum of the last change in them in the file
+`LAST_CHANGE`: the letters `NOVALAST`, the stream, the position, the checksum, and a CRC-32 of all that. A replica that
+has exactly this change can go on from the logs that are left, and a quiet server can have no other. The file is
+replaced by a new one, which is durable before the logs go. The note counts only for its stream and position, on a
+replica that joins and on a primary that is asked. No copy or backup includes it, and a copy that is put in place
+removes it. The same holds for logs that go early because the disk is short of space, and only one thread at a time
+deletes logs, so that the note is always about the change right before the oldest log that is left. If the note can't be
+written, as on a full disk, the logs go nevertheless, and it is written again in the room that they leave. If that fails
+too, the server writes a warning at once. To find the change, only the end of a log is read, since logs can go while the
+disk is busy. A server knows where it is for the logs that it closed since its last start, and reads an older one as a
+whole.
+
+A replica that has its last change neither in a log nor in a note, and not from a copy either, sends 0 as its checksum.
+It still sends the term and position: without them, the primary would take it for a new replica, and its own changes
+would go without being set aside.
+
+**If one side doesn't know the checksum,** the replica goes on, since its stream, term and position fit. The primary
+writes one warning for each time that it joins, with the name of the replica, the position, and which of the two lacks
+the checksum. The replica writes one only if it lacks the checksum itself, since `CONTINUE` doesn't say whether the
+primary compared it. That can be added once the protocol needs a version 2 for another reason. The warning says that the
+contents of the last change weren't compared, that nothing is known to be wrong, and that nothing has to be done.
+Whoever wants to be sure moves the data directory of the replica aside, keeps it, and starts the replica with an empty
+one. This can happen after an upgrade from a version without the note, to a replica that is exactly at the end of the
+logs that one of the two deleted. The first logs that a server deletes after the upgrade leave a note, so from then on
+it only happens if a note couldn't be written or was damaged. Nova doesn't send a copy there by itself. A copy would
+delete changes that only the replica has, if there are any, and nobody would see it, which `DIVERGED` is there to
+prevent. It would also send the whole database to each replica after an upgrade, almost always for nothing. Redis goes
+on there as well: it compares its replication ID and the offset, and never the contents. A primary whose data began with
+a copy knows the checksum of the last change in it from the copy.
 
 The primary sends nothing for 10 seconds, or the replica confirms nothing for 30: the connection is closed. The replica
 tries again after one second, and after at most 10.
@@ -305,13 +331,13 @@ around, the primary could send a kind of record that the replica doesn't know. S
 and the primary refuses it at once if it may use others, and not days later when the first one comes.
 
 **Built:** the `JOIN` of a replica carries the newest kind of record that it can store. 1 is the batches that every
-build knows, 2 adds those with [long names](0016-longer-names-and-labels.md#log), and 3 the command for a rule from one
-series into another of [`TS.CREATERULE`](0019-rollups.md#part-3-tscreaterule). A primary refuses a replica that
-knows fewer kinds than it may write, before it decides anything else, also before a copy, with `REFUSED` and the code
-`REPLICA_TOO_OLD` (byte 4). The text names the primary's version, and says that replicas are upgraded before their
-primary. The replica keeps its data, answers reads, and tries again after a second and after at most 10, as after a
-lost connection, so it follows by itself once it is upgraded. An older build reads the code as its own
-`REPLICATION_VERSION`, with the same text.
+build knows, 2 adds those with [long names](0016-longer-names-and-labels.md#log), 3 the command for a rule from one
+series into another of [`TS.CREATERULE`](0019-rollups.md#part-3-tscreaterule), and 4 the [record of a finished
+round](0019-rollups.md#on-a-replica) of a rollup. A primary refuses a replica that knows fewer kinds than it may write,
+before it decides anything else, also before a copy, with `REFUSED` and the code `REPLICA_TOO_OLD` (byte 4). The text
+names the primary's version, and says that replicas are upgraded before their primary. The replica keeps its data,
+answers reads, and tries again after a second and after at most 10, as after a lost connection, so it follows by itself
+once it is upgraded. An older build reads the code as its own `REPLICATION_VERSION`, with the same text.
 
 The promise, from the first release with replication on: a replica can follow a primary of the same or the previous
 minor version. With that, an upgrade needs no more than the seconds of a [planned
@@ -473,11 +499,10 @@ can be wrong without anyone having noticed, because neither counted until then. 
 
 Only the primary calculates them. Their values arrive as ordinary writes.
 
-A replica may not delete points of which a later primary would still need values. The primary sends the [frozen
-time](0019-rollups.md#which-points-can-expire) of each rollup before it deletes anything, and the replica only deletes
-points before it. When it is promoted, it calculates all periods after the frozen time again. This costs one pass over
-these points. It can't go wrong, because a value is always calculated from the whole period and written over the old
-one.
+A replica may not delete points of which a later primary would still need values. After each round, the primary
+[records in the log](0019-rollups.md#on-a-replica) which changes the values of a rollup have, and the replica only
+deletes points that they have. When it is promoted, it calculates what came after the last record. It can't go wrong,
+because a value is always calculated from the whole period and written over the old one.
 
 ## Part 3: Reading from replicas (N-43)
 
@@ -780,7 +805,7 @@ These came up while Part 1 was built, and the code follows them:
 | Commands in the log | A command is a change of its own, with the marker `F8 FF`, a version, and then its kind and parts: the series or selector as text, the range, or the limit in milliseconds. Replaying a log at a start skips commands, because they were carried out when they were written, and a replica stores a command exactly as it came, so that both logs have the same changes. Only a server with replication writes them, and only a rule that changes something gets one |
 | The next start carries out the last record | It carries out a deletion only if the list of deletions lacks one that begins at that log, and it keeps a deletion in that list as long as its log is the last one, even if its points are gone. Otherwise a start could not tell a deletion that was never stored from one that is finished |
 | `ROLLUP SET` is sent as a command | Its command also carries the **time the rollup was created**, on the primary's clock, because a rollup only covers points from then on. `ROLLUP REMOVE` and `TS.CREATE` are commands too. With replication, `TS.CREATE` holds the log for a moment, so that nothing comes in between |
-| A replica calculates rollups like a primary | It **calculates none**. Its values arrive as writes once the primary has calculated them, so both have the same values. A replica shows them up to the period of its newest point, as a primary does. After a promotion, the new primary calculates again from where it has values |
+| A replica calculates rollups like a primary | It **calculates none**. Its values arrive as writes once the primary has calculated them, so both have the same values. After each round, the log gets a [record](0019-rollups.md#on-a-replica) of how far it went, so a replica reads its values like a primary and calculates what came later from the points when it is asked. After a promotion, the new primary goes on after the last record |
 | Points expire on a replica by its own clock | They expire by the **primary's clock**, which comes with `STATE` every second, and only once the replica has every change of a limit that the primary had made by then (`last_limit_change`). Until a replica has heard from its primary, nothing expires. Otherwise a replica could remove points that the primary still has, under a limit that it hadn't received yet |
 | `max_replica_lag_ms` has no limit by default | It is **0 by default**, which sets no limit, as `replication_log_bytes = 0` and other settings do |
 | Both sides show the distance in seconds | The primary measures it by its own clock: it notes which change it had each second, and a replica that confirmed a change is behind since the primary had the next one. `nova_replication_copies_total` counts the copies since the process started |

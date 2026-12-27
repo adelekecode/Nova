@@ -35,7 +35,7 @@ use crate::{
 
 const EVERYTHING: (i64, i64) = (i64::MIN, i64::MAX);
 
-fn create(engine: &Engine, series: &str) {
+pub fn create(engine: &Engine, series: &str) {
     let description = Description {
         retention: None,
         labels: Vec::new(),
@@ -52,7 +52,7 @@ fn looks_for_old_points(engine: &Engine, series: &str) -> bool {
 }
 
 /// Reads the destination of a rule as `TS.RANGE` does.
-fn destination(engine: &Engine, series: &str, latest: bool) -> Vec<(i64, f64)> {
+pub fn destination(engine: &Engine, series: &str, latest: bool) -> Vec<(i64, f64)> {
     let result = engine
         .query_destination(
             &key(series),
@@ -121,7 +121,7 @@ impl Model {
     }
 }
 
-fn aggregate(engine: &Engine, selector: &str, function: Function, width: i64) -> Vec<String> {
+pub fn aggregate(engine: &Engine, selector: &str, function: Function, width: i64) -> Vec<String> {
     let operation = Operation::Aggregate(Aggregation {
         function,
         bucket_width: Some(width),
@@ -142,7 +142,7 @@ fn aggregate(engine: &Engine, selector: &str, function: Function, width: i64) ->
 }
 
 /// Checks that a query by the name of a rollup agrees with one over the points.
-fn check_name(engine: &Engine, name: &str, width: i64, when: &str) {
+pub fn check_name(engine: &Engine, name: &str, width: i64, when: &str) {
     for function in [
         Function::Min,
         Function::Max,
@@ -1152,7 +1152,8 @@ fn a_read_keeps_rounds_from_being_recorded_after_a_few_attempts() {
     assert_eq!(sums(&engine), expected, "afterwards");
 }
 
-/// A replica removes points by itself, so it has to show their values by itself too.
+/// A replica removes points by itself once its primary has said that the rollups have them. Until then, and afterwards,
+/// it has to show their values.
 #[test]
 fn the_last_period_stays_on_a_replica_whose_points_expire() {
     use crate::replication::tests::changes_after;
@@ -1179,6 +1180,13 @@ fn the_last_period_stays_on_a_replica_whose_points_expire() {
         .unwrap();
     replica.note_primary_time(setup.clock.now().wall);
     expected.push(NEWER);
+    settle(&setup, &replica);
+    check_last_period(&replica, &expected, "before the record");
+    settle(&setup, &primary);
+    let after = replica.replication_position().unwrap();
+    replica
+        .apply_changes(&changes_after(&primary, after))
+        .unwrap();
     let_points_go(&replica, &expected);
     drop(replica);
     replica = setup.open_following(directories.1.path());
@@ -1234,7 +1242,7 @@ fn values_never_disappear_or_show_twice_while_rounds_go_on() {
 }
 
 /// Holds up the thread that calculates rollups until it is dropped.
-struct Held(Arc<AtomicBool>);
+pub(in crate::rollups) struct Held(pub Arc<AtomicBool>);
 
 impl Drop for Held {
     fn drop(&mut self) {

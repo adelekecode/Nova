@@ -4,7 +4,7 @@ use nova_types::{Point, SeriesKey};
 use tempfile::tempdir;
 
 use super::{COPIES_DIRECTORY_NAME, MOVING_FILE_NAME, check_copy, install_copy, remove_copies};
-use crate::{Engine, EngineOptions, ReplicationOptions, restore::restore};
+use crate::{Engine, EngineOptions, ReplicationOptions, last_change, restore::restore};
 
 const STREAM: [u8; 16] = [6; 16];
 
@@ -48,6 +48,9 @@ fn a_copy_takes_the_place_of_a_replicas_data_and_the_stream_goes_on_after_it() {
             .write(key("cpu"), &Point::new(timestamp, 1.0))
             .unwrap();
     }
+    // What a server notes about its own last change stays with it.
+    let noted = primary_directory.path().join(last_change::FILE_NAME);
+    fs::write(noted, b"the primary's").unwrap();
     let copy = primary.make_copy().unwrap();
     assert_eq!(copy.position, 3);
     assert_eq!(Some(copy.checksum), primary.change_checksum(3).unwrap());
@@ -56,6 +59,11 @@ fn a_copy_takes_the_place_of_a_replicas_data_and_the_stream_goes_on_after_it() {
             .starts_with(primary_directory.path().join(COPIES_DIRECTORY_NAME))
     );
     assert!(!copy.files.is_empty());
+    assert!(
+        copy.files
+            .iter()
+            .all(|file| !file.path.contains(last_change::FILE_NAME))
+    );
     // The primary goes on, and the copy stays as it was.
     primary.write(key("cpu"), &Point::new(4, 1.0)).unwrap();
     assert_eq!(timestamps(&primary), [1, 2, 3, 4]);
@@ -66,10 +74,13 @@ fn a_copy_takes_the_place_of_a_replicas_data_and_the_stream_goes_on_after_it() {
     old.write(key("cpu"), &Point::new(100, 1.0)).unwrap();
     drop(old);
     fs::write(replica.join("REPLICATION"), b"stays").unwrap();
+    // The last change of the data that goes.
+    fs::write(replica.join(last_change::FILE_NAME), b"goes").unwrap();
     let incoming = replica.join("incoming").join("copy");
     receive(&copy, &incoming);
     install_copy(replica, &incoming, &["REPLICATION"]).unwrap();
     assert!(!replica.join("incoming").exists());
+    assert!(!replica.join(last_change::FILE_NAME).exists());
     assert_eq!(fs::read(replica.join("REPLICATION")).unwrap(), b"stays");
 
     let replica = Engine::open_with_options(replica, options(copy.position)).unwrap();

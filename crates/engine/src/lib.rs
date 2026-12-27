@@ -17,6 +17,7 @@ mod files;
 mod gaps;
 #[cfg(test)]
 mod give_up_tests;
+mod last_change;
 mod latest;
 mod logs;
 pub use logs::{KEPT_DIRECTORY_NAME, kept_bytes as kept_log_bytes};
@@ -81,6 +82,7 @@ use durability::{Busy, LockedLog, Unsynced, Waiter};
 pub use durability::{Durability, UnknownDurability};
 pub use files::Bytes;
 use gaps::GapBook;
+use last_change::{ClosedLogs, Place};
 pub use latest::{Latest, LatestRead};
 pub use losses::{Loss, Losses, WaitingSegment, find_losses};
 use memory::{Memory, Segment};
@@ -126,7 +128,7 @@ pub use retention::{MAX_RETENTION_RULES, RetentionRule};
 pub use rollups::{
     MAX_ROLLUPS, Rollup, RollupFunctions, RollupOutput, RollupStatus, SeriesRule, SeriesRules,
 };
-use rollups::{Roller, RollupSignals, Rollups};
+use rollups::{Roller, RollupSignals, Rollups, WaitingRound};
 pub use segments::{SegmentInspection, inspect_segments, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
@@ -218,6 +220,8 @@ struct Shared {
     hook: Hook,
     /// Set if changes have positions for replication.
     replication: OnceLock<Replication>,
+    /// With it: where the last changes of the logs are that aren't written anymore.
+    closed_logs: Arc<ClosedLogs>,
     /// What replication needs to know about the primary, and about changes of limits.
     following: Following,
     /// Held for its lock, and declared last so the log closes before the lock is released.
@@ -241,6 +245,8 @@ struct ActiveLog {
     position: Option<u64>,
     /// How many changes were added to the log, as far as this engine knows. Only counts with replication.
     changes: u64,
+    /// Where the last of them is, if there are any.
+    last_change: Option<Place>,
     /// The number and ID of the term that new logs belong to. Only counts with replication.
     term: (u64, [u8; 16]),
     /// The command that is in the log, but whose file couldn't be stored, or all deletions that failed together. They
@@ -248,6 +254,9 @@ struct ActiveLog {
     unfinished: Option<Vec<Command>>,
     /// What waits for [`ActiveLog::unfinished`].
     after_unfinished: AfterUnfinished,
+    /// Records of rollups that go into the log with the next points, so that they need no synchronization of their own,
+    /// one for each rollup at most. They hold only as long as nothing but points comes after them.
+    waiting_rounds: Vec<WaitingRound>,
     /// Set while only a primary may change anything, as while this server hands over to a replica. See
     /// [`Engine::close_writes`].
     is_closed: bool,
@@ -327,12 +336,14 @@ impl ActiveLog {
             is_suspect: false,
             position,
             changes: 0,
+            last_change: None,
             term,
             unfinished: None,
             after_unfinished: AfterUnfinished {
                 retry: None,
                 is_new_log_due: false,
             },
+            waiting_rounds: Vec::new(),
             is_closed: false,
             doubted_before: 0,
         }
@@ -1156,7 +1167,8 @@ impl Engine {
         let bytes = wal.file_bytes()?;
 
         let signals = Arc::new(Signals::default());
-        let disk = watch_disk(directory, disk_limits, &signals, &mut hook)?;
+        let closed_logs = Arc::new(ClosedLogs::default());
+        let disk = watch_disk(directory, disk_limits, &signals, &closed_logs, &mut hook)?;
 
         let active = ActiveLog::new(number, wal, bytes, None, (0, [0; 16]));
         let replicating = Replication::lock_for(replication, &active, previous.as_ref());
@@ -1191,6 +1203,7 @@ impl Engine {
             failures: Mutex::default(),
             hook,
             replication: replicating,
+            closed_logs,
             following: Following::new(is_following),
             _directory_lock: directory_lock,
         });
@@ -1350,8 +1363,12 @@ impl Engine {
         let Some(resolved) = existing.or_else(|| Self::try_create(shared, &writes)) else {
             return Err(writes);
         };
-        let frames: Vec<_> = writes.into_iter().map(|write| write.frame).collect();
+        let mut frames: Vec<_> = writes.into_iter().map(|write| write.frame).collect();
+        let rounds = shared.add_waiting_rounds(&mut log, &mut frames);
         let result = shared.store(&mut log, &frames, resolved.accepted, resolved.created);
+        if result.is_ok() {
+            rounds.note_logged();
+        }
         Ok(DirectCommit {
             is_full: result.as_ref().is_ok_and(|is_full| *is_full),
             result: result.map(drop),
@@ -1494,9 +1511,11 @@ impl Shared {
             refused,
         } = resolved;
         let is_accepted = writes.into_iter().zip(&results);
-        let frames: Vec<_> = is_accepted
+        let mut frames: Vec<_> = is_accepted
             .filter_map(|(write, result)| result.is_ok().then_some(write.frame))
             .collect();
+        let is_own = origin != Origin::Replica;
+        let rounds = is_own.then(|| shared.add_waiting_rounds(log, &mut frames));
         if let Some(mut memory) = memory {
             if let Some(full) = refused {
                 memory.warn_of_refusal(full);
@@ -1505,6 +1524,9 @@ impl Shared {
         }
 
         let is_full = shared.store(log, &frames, accepted, created)?;
+        if let Some(rounds) = rounds {
+            rounds.note_logged();
+        }
         // Taken away first, so that only this write tries if a new log can't be started. The next look notes it again.
         let is_wanted = shared.take_move_wanted(log);
         if is_full || is_wanted {
@@ -2310,7 +2332,7 @@ impl Shared {
                         && !memory.has_room(memory::POINT_BYTES)
                         && memory.is_worth_sealing();
                     if memory.is_full() || is_over {
-                        memory.seal(None, None);
+                        memory.seal(None, None, None);
                         drop(memory);
                         is_split = true;
                         self.signals.request();
@@ -2345,7 +2367,7 @@ impl Shared {
                 return Err(error.into());
             }
             if position + 1 < logs.len() {
-                self.write_memory().seal(Some(log.number + 1), None);
+                self.write_memory().seal(Some(log.number + 1), None, None);
                 self.signals.request();
                 self.wait_for_room(memory::POINT_BYTES, false);
                 continue;
@@ -2356,7 +2378,7 @@ impl Shared {
             }
             if active.number != log.number {
                 // The log couldn't be opened, and a new one took its place.
-                self.write_memory().seal(Some(active.number), None);
+                self.write_memory().seal(Some(active.number), None, None);
                 self.signals.request();
             } else if let Err(error) = self.leave_earlier_log(&mut active) {
                 // Queries work without it, and so does what can free space on a full disk.
@@ -2541,7 +2563,12 @@ impl Shared {
             } else if let Some(replication) = self.replication.get() {
                 replication.notify();
             }
-            log.changes += frames.len() as u64;
+            let changes = frames.len() as u64;
+            log.changes += changes;
+            log.last_change = Some(Place {
+                offset: before,
+                changes,
+            });
             self.note_end(log);
             metrics.log_append_seconds.record(started.elapsed());
             metrics.log_append_writes.record(frames.len());
@@ -2686,15 +2713,20 @@ impl Shared {
         } else {
             log.doubted_before
         };
+        let (closed_number, last_change) = (log.number, log.last_change);
         *log = ActiveLog::new(number, wal, bytes, position, log.term);
         (log.unfinished, log.after_unfinished, log.is_closed) = (unfinished, after, is_closed);
         log.doubted_before = doubted_before;
         let pending = PendingLog::of(previous.as_ref());
         *self.lock_previous() = previous;
         if let Some(replication) = self.replication.get() {
+            if let (Some(place), Some(position)) = (last_change, position) {
+                self.closed_logs.add(closed_number, place, position);
+            }
             replication.note_new_log(log, pending);
         }
-        self.write_memory().seal(Some(number), Some(closed));
+        self.write_memory()
+            .seal(Some(number), Some(closed), position);
         self.signals.request();
         Ok(())
     }
@@ -2790,7 +2822,11 @@ impl Shared {
             if let Some(call) = &self.hook.room_from_write {
                 call();
             }
-            let freed = make_room(&self.directory, disk.room_needed().unwrap_or(1));
+            let freed = make_room(
+                &self.directory,
+                &self.closed_logs,
+                disk.room_needed().unwrap_or(1),
+            );
             disk.add_freed(freed);
             return disk.shortage();
         }
@@ -3403,6 +3439,7 @@ fn watch_disk(
     directory: &Path,
     limits: DiskLimits,
     signals: &Arc<Signals>,
+    closed_logs: &Arc<ClosedLogs>,
     hook: &mut Hook,
 ) -> Result<Option<DiskWatch>, EngineError> {
     let look: Box<dyn Fn() -> io::Result<DiskUse> + Send + Sync> = {
@@ -3414,9 +3451,9 @@ fn watch_disk(
     let _ = hook;
     #[cfg(test)]
     let look = hook.disk.take().unwrap_or(look);
-    let kept = directory.to_owned();
+    let (kept, closed) = (directory.to_owned(), Arc::clone(closed_logs));
     let room: Box<dyn Fn(u64) -> u64 + Send + Sync> =
-        Box::new(move |needed| make_room(&kept, needed));
+        Box::new(move |needed| make_room(&kept, &closed, needed));
     #[cfg(test)]
     let room = hook.room_from_thread.take().unwrap_or(room);
     let woken = Arc::clone(signals);
@@ -3425,8 +3462,8 @@ fn watch_disk(
 
 /// Deletes the oldest kept logs, for restores to a moment and for replicas, until `needed` bytes are free. The oldest
 /// go first: replicas that are behind need the newest. A replica that is reading one of them gets a copy instead.
-fn make_room(directory: &Path, needed: u64) -> u64 {
-    match logs::delete_oldest_kept(directory, needed) {
+fn make_room(directory: &Path, closed: &ClosedLogs, needed: u64) -> u64 {
+    match logs::delete_oldest_kept(directory, closed, needed) {
         Ok((0, _)) => 0,
         Ok((freed, logs)) => {
             warn!(
