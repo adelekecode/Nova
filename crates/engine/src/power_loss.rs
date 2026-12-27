@@ -1402,6 +1402,11 @@ fn look(engine: &Engine) -> Seen {
     seen
 }
 
+/// How long [`wait_until_idle`] waits. A database of a few points settles within a second, but eight of them recover at
+/// once here, each with its own background thread, and in a run with a sanitizer, on four cores beside other tests,
+/// some took longer than 30 seconds. One that never settles still ends the test, only later.
+const IDLE_LIMIT: Duration = Duration::from_secs(120);
+
 /// Waits until the background thread has nothing left to do, not even to remove deleted points from files, or only
 /// to try again what failed.
 fn wait_until_idle(engine: &Engine) {
@@ -1413,7 +1418,7 @@ fn wait_until_idle(engine: &Engine) {
     };
     let wait_until = |is_true: &dyn Fn() -> bool| {
         while !is_true() && !has_failed() {
-            assert!(started.elapsed() < Duration::from_secs(30));
+            assert!(started.elapsed() < IDLE_LIMIT);
             thread::sleep(Duration::from_millis(1));
         }
     };
@@ -1427,7 +1432,8 @@ fn wait_until_idle(engine: &Engine) {
 /// The same as [`wait_until_idle`], but says what the background thread still does instead of ending the test.
 fn settle(engine: &Engine) -> Result<(), String> {
     let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_until_idle(engine)));
-    waited.map_err(|_| format!("never idle: {:?}", engine.status()))
+    let signals = engine.shared.signals.describe();
+    waited.map_err(|_| format!("never idle: {signals}, {:?}", engine.status()))
 }
 
 struct Test {
