@@ -187,7 +187,7 @@ impl fmt::Display for BlockFault {
 mod tests {
     use std::{io, path::Path};
 
-    use super::{BlockFault, StorageError};
+    use super::{BlockFault, DamagedBlock, StorageError};
 
     #[test]
     fn each_fault_of_a_block_says_what_is_wrong() {
@@ -208,5 +208,36 @@ mod tests {
         assert_eq!(code(io::ErrorKind::StorageFull), "DISK_FULL");
         assert_eq!(code(io::ErrorKind::QuotaExceeded), "DISK_FULL");
         assert_eq!(code(io::ErrorKind::PermissionDenied), "IO");
+    }
+
+    #[test]
+    fn an_error_about_a_file_names_it_with_its_whole_path() {
+        let path = Path::new("data/segments/1.seg");
+        let block = DamagedBlock {
+            path: path.to_owned(),
+            series: "cpu".parse().unwrap(),
+            block: 0,
+            bytes: 0..1,
+            fault: BlockFault::Checksum,
+        };
+        let version = 9;
+        let errors = [
+            StorageError::io(path, io::Error::from(io::ErrorKind::NotFound)),
+            StorageError::damaged(path, "checksum mismatch"),
+            StorageError::DamagedBlock(block),
+            StorageError::UnsupportedVersion {
+                path: path.to_owned(),
+                version,
+            },
+            StorageError::MissingSegment(path.to_owned()),
+            StorageError::MissingManifest(path.to_owned()),
+            StorageError::NoBackup(path.to_owned()),
+            StorageError::BackupExists(path.to_owned()),
+            StorageError::BackupRunning(path.to_owned()),
+        ];
+        for error in errors {
+            assert_eq!(error.path(), Some(path), "{error}");
+        }
+        assert_eq!(StorageError::InvalidInput("no points").path(), None);
     }
 }

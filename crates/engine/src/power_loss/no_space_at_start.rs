@@ -9,6 +9,7 @@
 use std::{
     fmt::Write as _,
     fs,
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -431,12 +432,16 @@ fn start_full_from_replay(replication: bool, last: Last) -> (Outcome, Vec<String
         Last::AsItIs => {}
         Last::Torn => {
             let name = format!("nova-{:020}.wal", newest_log(directory.path()));
-            let log = directory.path().join(name);
-            let mut bytes = fs::read(&log).unwrap();
+            let mut log = fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(directory.path().join(name))
+                .unwrap();
             // Part of a write that the system didn't keep in full.
-            let end = bytes[bytes.len() - 20..].to_vec();
-            bytes.extend_from_slice(&end);
-            fs::write(&log, bytes).unwrap();
+            let mut end = [0; 20];
+            log.seek(SeekFrom::End(-20)).unwrap();
+            log.read_exact(&mut end).unwrap();
+            log.write_all(&end).unwrap();
         }
         Last::Split => options.limits = limits(1),
     }
@@ -482,7 +487,8 @@ fn assert_goes_on(last: Last, step: &str) {
 /// log is synchronized and a new one begins.
 #[test]
 fn a_start_goes_on_when_its_last_log_finds_no_space() {
-    assert_goes_on(Last::AsItIs, "Shared::replay");
+    // How the type before it is written depends on the build.
+    assert_goes_on(Last::AsItIs, "::replay");
 }
 
 /// The start can't make the cut of a torn last log durable. It goes on as with any last log that it couldn't make durable.
