@@ -126,6 +126,7 @@ impl UnpublishedFile {
         self.output
             .flush()
             .and_then(|()| on_disk(|| fs::rename(&self.temporary, &self.path)))
+            .inspect(|()| sync::step(&self.path))
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         self.renamed = true;
         Ok(())
@@ -140,6 +141,7 @@ impl UnpublishedFile {
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         *may_be_in_place = true;
         on_disk(|| fs::rename(&self.temporary, &self.path))
+            .inspect(|()| sync::step(&self.path))
             .map_err(|error| StorageError::io(&self.temporary, error))?;
         self.renamed = true;
         sync_parent(&self.path)
@@ -256,7 +258,9 @@ pub(crate) fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
     if NO_LINKS.with(std::cell::Cell::get) {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
-    on_disk(|| fs::hard_link(from, to))
+    on_disk(|| fs::hard_link(from, to))?;
+    sync::step(to);
+    Ok(())
 }
 
 /// The name of the file that [`can_link_in`] tries a link with.

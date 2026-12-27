@@ -447,6 +447,7 @@ pub fn remove_restored_copy(directory: &Path) -> Result<(), EngineError> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         renamed => renamed.map_err(|error| at(&installing, error))?,
     }
+    sync::step(&installing);
     sync::directory(directory).map_err(|error| at(directory, error))?;
     remove_set_aside(directory)
 }
@@ -458,7 +459,7 @@ pub fn remove_restored_copy(directory: &Path) -> Result<(), EngineError> {
 /// Returns an error if it can't be deleted.
 pub fn remove_set_aside(directory: &Path) -> Result<(), EngineError> {
     let set_aside = directory.join(SET_ASIDE_DIRECTORY_NAME);
-    match fs::remove_dir_all(&set_aside) {
+    match sync::remove_tree(&set_aside) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&set_aside, error)),
         _ => Ok(()),
     }
@@ -501,16 +502,14 @@ pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), 
                 continue;
             }
             let path = entry.path();
-            let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
-            removed.map_err(|error| at(&path, error))?;
+            sync::remove_tree(&path).map_err(|error| at(&path, error))?;
         }
         sync::directory(directory).map_err(|error| at(directory, error))?;
         sync::create_replacing(&moving)
-            .and_then(|_| sync::parent(&moving))
+            .and_then(|_| {
+                sync::step(&moving);
+                sync::parent(&moving)
+            })
             .map_err(|error| at(&moving, error))?;
     }
     if installing.exists() {
@@ -518,17 +517,22 @@ pub fn install_copy(directory: &Path, copy: &Path, keep: &[&str]) -> Result<(), 
             let entry = entry.map_err(|error| at(&installing, error))?;
             let target = directory.join(entry.file_name());
             fs::rename(entry.path(), &target).map_err(|error| at(&target, error))?;
+            sync::step(&target);
         }
         sync::directory(directory).map_err(|error| at(directory, error))?;
         fs::remove_dir(&installing).map_err(|error| at(&installing, error))?;
+        sync::step(&installing);
     }
     let copy_root = directory.join(&copy_name);
-    match fs::remove_dir_all(&copy_root) {
+    match sync::remove_tree(&copy_root) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(at(&copy_root, error)),
         _ => {}
     }
     fs::remove_file(&moving)
-        .and_then(|()| sync::directory(directory))
+        .and_then(|()| {
+            sync::step(&moving);
+            sync::directory(directory)
+        })
         .map_err(|error| at(&moving, error))?;
     Ok(())
 }

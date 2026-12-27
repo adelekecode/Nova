@@ -484,6 +484,7 @@ fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
         file.write_all(&state.encode())?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
+        nova_engine::durable::step(path);
         if let Some(directory) = path.parent() {
             File::open(directory)?.sync_all()?;
         }

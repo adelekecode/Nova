@@ -370,11 +370,22 @@ fn a_restore_is_set_aside_before_it_is_deleted() {
     let set_aside = replica.join(super::SET_ASIDE_DIRECTORY_NAME);
     check_copy(replica, &incoming).unwrap();
 
-    // A file in the way, which can't be deleted as a directory.
-    fs::write(&set_aside, b"").unwrap();
-    assert!(super::remove_restored_copy(replica).is_err());
-    assert!(super::has_whole_copy(&installing, &incoming));
-    fs::remove_file(&set_aside).unwrap();
+    // What a stop left, in a directory whose names can't be changed. Anyone may change them as root, though.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = set_aside.join("segments");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("MANIFEST"), b"half").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let is_root = fs::write(locked.join("probe"), b"").is_ok();
+        if !is_root {
+            assert!(super::remove_restored_copy(replica).is_err());
+            assert!(super::has_whole_copy(&installing, &incoming));
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&set_aside).unwrap();
+    }
 
     super::remove_restored_copy(replica).unwrap();
     assert!(!installing.exists() && !set_aside.exists());
