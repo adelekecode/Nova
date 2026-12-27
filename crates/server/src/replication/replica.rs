@@ -157,6 +157,12 @@ async fn follow_while_replica(
             return;
         };
         retarget.mark_unchanged();
+        // After a copy that failed its check, the next one waits.
+        match wait_after_bad_copies(hub, promotions, retarget, shutdown).await {
+            Some(true) => continue,
+            Some(false) => return,
+            None => {}
+        }
         // After a refusal that came back after a copy, the next copy waits, and so does joining, which would only bring
         // the change again.
         if let Some(wait) = copy_after_refusal(hub).await {
@@ -227,6 +233,25 @@ async fn follow_while_replica(
         }
         pause = (pause * 2).min(MAX_PAUSE);
     }
+}
+
+/// Waits while copies that failed their check hold back the next one, if they do. Returns whether to go on then, or
+/// `None` without a wait.
+async fn wait_after_bad_copies(
+    hub: &Arc<Hub>,
+    promotions: &mut mpsc::Receiver<Promotion>,
+    retarget: &mut watch::Receiver<u64>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<bool> {
+    let wait = hub.bad_copies.wait(refused::now_ms())?;
+    let failure = hub.bad_copies.describe(refused::now_ms());
+    hub.note_following(|following| following.failure = failure);
+    if !pause_unless_stopped(hub, wait, None, promotions, retarget, shutdown).await {
+        return Some(false);
+    }
+    // Joining says what goes on from here.
+    hub.note_following(|following| following.failure = None);
+    Some(true)
 }
 
 /// Waits for `pause` while not connected, and with `room`, no longer than until the disk has that many bytes free.

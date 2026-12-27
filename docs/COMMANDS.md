@@ -522,7 +522,8 @@ its clock is ahead of the primary's, behind if negative. `fits_primary=false` me
 primary's by more than a minute, or its default `retention` from the primary's; `/status` says which. A primary adds one
 `replica=<name>,<confirmed position>,<changes behind>,<ms behind>` for each replica. A replica whose copy from the
 primary doesn't fit on its disk adds `copy_needs_bytes`, `copy_free_bytes` and `copy_next_try_ms`, a Unix time in
-milliseconds. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
+milliseconds. One that waits after copies that failed their check adds `copy_failed_checks`, how many in a row, and
+`copy_next_try_ms`, and says why in its failure. A replaced server that can't follow the new primary yet adds `rejoin_failing` with the code, and
 `rejoin_next_try_ms` unless only a person can go on. A server that hands over adds `handover=running` while a replica
 takes over, or `handover=waiting` once it can't know whether one did, with `handover_to`, the replica's name, and
 `handover_term`, the term in which that replica follows it again if it didn't take over. A new primary adds

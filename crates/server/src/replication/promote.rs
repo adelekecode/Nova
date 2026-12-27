@@ -810,7 +810,8 @@ impl Hub {
                 state.terms.last().number
             );
             if !self
-                .successor_refused
+                .successor
+                .refused
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 warn!(
@@ -970,7 +971,8 @@ fn without_spaces(name: &str) -> String {
         .collect()
 }
 
-/// The fields of `REPLICA` about a copy from the primary: one that comes, and one that waits for room.
+/// The fields of `REPLICA` about a copy from the primary: one that comes, one that waits for room, and the wait after
+/// copies that failed their check.
 fn copy_fields(
     primary: &super::report::PrimaryReport,
     field: &mut impl FnMut(&str, &dyn std::fmt::Display),
@@ -985,6 +987,10 @@ fn copy_fields(
         if let Some(next) = room.next_try_ms {
             field("copy_next_try_ms", &next);
         }
+    }
+    if let Some((bad, next)) = &primary.bad_copies {
+        field("copy_failed_checks", &bad.copies);
+        field("copy_next_try_ms", next);
     }
 }
 

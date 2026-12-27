@@ -153,6 +153,9 @@ pub struct PrimaryReport {
     pub not_following_ms: Option<u64>,
     /// While a copy from the primary comes: how many of its bytes are written, and how many it has in all.
     pub copy: Option<(u64, u64)>,
+    /// The copies in a row that failed their check, and when the replica joins the primary for a new one, as a Unix
+    /// time in milliseconds. Only while it waits for that.
+    pub bad_copies: Option<(super::bad_copy::BadCopies, u64)>,
 }
 
 /// Returns for how many milliseconds a replica hasn't followed its primary, if it doesn't now: with a failure, or
@@ -323,6 +326,13 @@ impl Hub {
                         .as_ref()
                         .filter(|_| !following.connected || following.failure.is_some())
                         .map(|refused| refused.describe(super::refused::now_ms()))
+                        .or_else(|| {
+                            // Says how long it waits still.
+                            let waits = !following.connected && following.failure.is_some();
+                            waits
+                                .then(|| self.bad_copies.describe(super::refused::now_ms()))
+                                .flatten()
+                        })
                         .or_else(|| following.failure.clone()),
                     diverged,
                 ) {
@@ -341,6 +351,7 @@ impl Hub {
                 room: following.room.clone(),
                 not_following_ms: not_following_ms(&following, heard_ms_ago),
                 copy,
+                bad_copies: self.bad_copies_waiting(),
             }
         });
         let (set_aside, restored) = self.replaced_files();
@@ -573,24 +584,22 @@ impl Report {
                     ),
                 );
             }
+            if let Some((bad, next)) = &primary.bad_copies {
+                let next = i64::try_from(*next).unwrap_or(i64::MAX);
+                line(
+                    "copy_failed_check",
+                    format!(
+                        "{}. It was copy number {} in a row that failed; this replica joins the primary for a new copy at \
+                         {}",
+                        bad.reason,
+                        bad.copies,
+                        nova_engine::UtcTime::from_millis(next)
+                    ),
+                );
+            }
             line("copies", self.copies.to_string());
         }
-        if let Some(handover) = &self.handover {
-            line("handover", handover.describe());
-        }
-        if let Some(old) = &self.old_primary_writes {
-            line("old_primary_writes", two_primaries_text(old));
-        }
-        if let Some((old, why)) = &self.old_primary_unknown {
-            line(
-                "old_primary_unknown",
-                format!(
-                    "this server can't tell the old primary {old} that it took over, so it isn't known whether that one \
-                     still accepts writes: {why}. It calls again. REPLICA OF on the old one, naming this server, makes \
-                     sure"
-                ),
-            );
-        }
+        self.describe_takeover(&mut line);
         self.describe_rejoin(&mut line);
         if let Some(failover) = &self.failover {
             line("failover", failover.mode.to_string());
@@ -621,6 +630,26 @@ impl Report {
             }
         }
         lines
+    }
+
+    /// Describes what a server that hands over waits for, and what a new primary knows of the old one.
+    fn describe_takeover(&self, line: &mut impl FnMut(&str, String)) {
+        if let Some(handover) = &self.handover {
+            line("handover", handover.describe());
+        }
+        if let Some(old) = &self.old_primary_writes {
+            line("old_primary_writes", two_primaries_text(old));
+        }
+        if let Some((old, why)) = &self.old_primary_unknown {
+            line(
+                "old_primary_unknown",
+                format!(
+                    "this server can't tell the old primary {old} that it took over, so it isn't known whether that one \
+                     still accepts writes: {why}. It calls again. REPLICA OF on the old one, naming this server, makes \
+                     sure"
+                ),
+            );
+        }
     }
 
     /// Describes why a replaced server doesn't follow the new primary yet, and the files in `replaced`.
@@ -731,6 +760,12 @@ impl Report {
                 "Full copies that this replica received. If it rises often, replication_log_bytes is too small on \
                  the primary.",
                 self.copies,
+            );
+            text.gauge(
+                "nova_replication_failed_copies",
+                "Copies from the primary in a row that failed their check, while this replica waits to ask for the next. \
+                 0 otherwise.",
+                primary.bad_copies.as_ref().map_or(0, |(bad, _)| bad.copies),
             );
             if let Some((written, all)) = primary.copy {
                 text.gauge(
@@ -863,6 +898,7 @@ mod tests {
             room: None,
             not_following_ms: None,
             copy: None,
+            bad_copies: None,
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    fmt, fs,
+    fmt,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -132,17 +132,12 @@ impl Backup {
     /// version, or can't be read.
     pub fn load(directory: &Path) -> Result<Self, StorageError> {
         let path = directory.join(FILE_NAME);
-        let len = match fs::metadata(&path) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+        let bytes = match crate::files::read_whole_or_damaged(&path, MAX_FILE_BYTES, |_| ()) {
+            Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
                 return Err(StorageError::NoBackup(directory.to_owned()));
             }
-            Err(error) => return Err(StorageError::io(&path, error)),
+            bytes => bytes?,
         };
-        if len > MAX_FILE_BYTES {
-            return Err(StorageError::damaged(&path, "file is too long"));
-        }
-        let bytes = fs::read(&path).map_err(|error| StorageError::io(&path, error))?;
         decode(&path, &bytes)
     }
 

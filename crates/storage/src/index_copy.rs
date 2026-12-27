@@ -36,6 +36,9 @@ use crate::{
 const MAGIC: [u8; 4] = *b"NVIX";
 pub(crate) const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 32;
+/// Length of the longest copy of the index of a segment that is missing. The index of a segment of version 1 has a
+/// length with 32 bits, and the names in one of version 2 have the same bound.
+pub const MAX_BYTES: u64 = 2 * u32::MAX as u64;
 /// The extension that a copy has instead of the segment's.
 pub const EXTENSION: &str = "index";
 
@@ -69,6 +72,13 @@ impl Image {
     /// The length of the segment.
     pub const fn segment_len(&self) -> u64 {
         self.len
+    }
+
+    /// Returns whether the bytes from `start` to `end` are all in the start or all in the end that this holds.
+    #[must_use]
+    pub fn holds(&self, start: u64, end: u64) -> bool {
+        let within = |from: u64, len: usize| start >= from && end - from <= len as u64;
+        start <= end && (within(0, self.head.len()) || within(self.tail_start, self.tail.len()))
     }
 
     /// Fills a buffer from a position in the segment.
@@ -197,12 +207,15 @@ pub fn compare(
     // Errors such as too many open files say nothing about the copy.
     let state_of = |error: io::Error| match error.kind() {
         ErrorKind::NotFound => Ok(CopyState::Faulty(CopyFault::Missing)),
-        ErrorKind::UnexpectedEof => Ok(CopyState::Faulty(CopyFault::Different)),
+        ErrorKind::UnexpectedEof | ErrorKind::InvalidData | ErrorKind::IsADirectory => {
+            Ok(CopyState::Faulty(CopyFault::Different))
+        }
         _ if is_unreadable(&error) => Ok(CopyState::Faulty(CopyFault::Different)),
         _ => Err(StorageError::io(&path, error)),
     };
     let opened = crate::watch::on_disk(|| {
-        let copy = File::open(&path)?;
+        // Only a regular file: a pipe would make this wait. Anything else in its place is rewritten.
+        let copy = nova_wal::sync::open_regular(File::options().read(true), &path)?;
         let bytes = copy.metadata()?.len();
         Ok((copy, bytes))
     });
@@ -266,18 +279,30 @@ pub fn compare(
     )
 }
 
-/// Reads the copy of a segment's index.
+/// Reads the copy of a segment's index. The file is checked part by part before it is read into memory, so that a
+/// damaged or foreign one takes no more memory than a part.
 ///
 /// # Errors
 ///
 /// Returns an error if it can't be read or is damaged, or has a version this build doesn't know.
-pub fn read(segment: &Path) -> Result<Image, StorageError> {
+pub fn read(segment: &Path, max_bytes: u64) -> Result<Image, StorageError> {
     let path = copy_path(segment);
-    let bytes = fs::read(&path).map_err(|error| StorageError::io(&path, error))?;
+    let (file, file_len) = crate::files::open_regular_or_damaged(&path, max_bytes)?;
     let damaged = |reason| StorageError::damaged(&path, reason);
-    let (header, rest) = bytes
-        .split_first_chunk::<HEADER_BYTES>()
-        .ok_or_else(|| damaged("file is too short to be a copy of an index"))?;
+    let read_at = |buffer: &mut [u8], offset: u64| {
+        crate::files::read_exact_at(&file, buffer, offset).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                damaged("file is shorter than it was a moment ago")
+            } else {
+                StorageError::io(&path, error)
+            }
+        })
+    };
+    if file_len < copy_bytes(0, 0) {
+        return Err(damaged("file is too short to be a copy of an index"));
+    }
+    let mut header = [0; HEADER_BYTES];
+    read_at(&mut header, 0)?;
     let number = |range: std::ops::Range<usize>| {
         let mut found = [0; 8];
         found[..range.len()].copy_from_slice(&header[range]);
@@ -297,20 +322,50 @@ pub fn read(segment: &Path) -> Result<Image, StorageError> {
         });
     }
     let (len, head_len, tail_len) = (number(8..16), number(16..20), number(20..28));
-    let (contents, checksum) = rest
-        .split_last_chunk::<4>()
-        .ok_or_else(|| damaged("file is too short to be a copy of an index"))?;
-    if Some(contents.len() as u64) != head_len.checked_add(tail_len) {
+    let contents_len = file_len - copy_bytes(0, 0);
+    if Some(contents_len) != head_len.checked_add(tail_len) {
         return Err(damaged("file does not have the length it was written with"));
     }
-    if u32::from_le_bytes(*checksum) != crc32fast::hash(contents) {
+    if len
+        .checked_sub(tail_len)
+        .is_none_or(|tail_start| head_len > tail_start)
+    {
+        return Err(damaged("the parts of the segment overlap"));
+    }
+    let mut checksum = [0; 4];
+    read_at(&mut checksum, file_len - 4)?;
+    let checksum = u32::from_le_bytes(checksum);
+    // First in parts, so that nothing is kept unless all of it is right.
+    let mut hasher = crc32fast::Hasher::new();
+    let mut part = vec![0; usize::try_from(contents_len.min(READ_PART_BYTES)).unwrap_or(0)];
+    let mut offset = 0;
+    while offset < contents_len {
+        let count = usize::try_from((contents_len - offset).min(READ_PART_BYTES)).unwrap_or(0);
+        read_at(&mut part[..count], HEADER_BYTES as u64 + offset)?;
+        hasher.update(&part[..count]);
+        offset += count as u64;
+    }
+    if hasher.finalize() != checksum {
         return Err(damaged("checksum mismatch"));
     }
-    // Both lengths add up to that of `contents`, so they fit.
-    let (head, tail) = contents.split_at(usize::try_from(head_len).unwrap_or(usize::MAX));
-    Image::new(len, head.to_vec(), tail.to_vec())
-        .ok_or_else(|| damaged("the parts of the segment overlap"))
+    drop(part);
+    // The lengths fit in memory, as the parts have been read. They are checked again, since the file could change.
+    let as_len = |len: u64| usize::try_from(len).map_err(|_| damaged("file is too long"));
+    let mut head = vec![0; as_len(head_len)?];
+    let mut tail = vec![0; as_len(tail_len)?];
+    read_at(&mut head, HEADER_BYTES as u64)?;
+    read_at(&mut tail, HEADER_BYTES as u64 + head_len)?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&head);
+    hasher.update(&tail);
+    if hasher.finalize() != checksum {
+        return Err(damaged("file changed while it was read"));
+    }
+    Image::new(len, head, tail).ok_or_else(|| damaged("the parts of the segment overlap"))
 }
+
+/// How much of a copy is read at once to check it before it is read into memory.
+const READ_PART_BYTES: u64 = 1 << 20;
 
 /// Removes the copy of a segment's index, if there is one.
 pub fn remove(segment: &Path) {
@@ -325,8 +380,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        CopyCheck, CopyFault, CopyState, HEADER_BYTES, Image, PART_BYTES, compare, copy_bytes,
-        copy_path, read, write,
+        CopyCheck, CopyFault, CopyState, HEADER_BYTES, Image, MAX_BYTES, PART_BYTES, compare,
+        copy_bytes, copy_path, read, write,
     };
     use crate::StorageError;
 
@@ -342,7 +397,7 @@ mod tests {
         write(&segment, &image).unwrap();
         let written = std::fs::metadata(copy_path(&segment)).unwrap().len();
         assert_eq!(written, copy_bytes(3, 4));
-        let copy = read(&segment).unwrap();
+        let copy = read(&segment, MAX_BYTES).unwrap();
         assert_eq!(copy.segment_len(), 20);
         let mut buffer = [0; 3];
         copy.read_exact_at(&mut buffer, 0).unwrap();
@@ -368,7 +423,7 @@ mod tests {
             let mut bytes = intact.clone();
             bytes[position] ^= 0x10;
             std::fs::write(&path, &bytes).unwrap();
-            let error = read(&segment).unwrap_err();
+            let error = read(&segment, MAX_BYTES).unwrap_err();
             assert!(
                 matches!(error, StorageError::Damaged { .. }),
                 "{position}: {error}"
@@ -376,14 +431,17 @@ mod tests {
         }
         for len in 0..intact.len() {
             std::fs::write(&path, &intact[..len]).unwrap();
-            let error = read(&segment).unwrap_err();
+            let error = read(&segment, MAX_BYTES).unwrap_err();
             assert!(
                 matches!(error, StorageError::Damaged { .. }),
                 "{len}: {error}"
             );
         }
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(read(&segment), Err(StorageError::Io { .. })));
+        assert!(matches!(
+            read(&segment, MAX_BYTES),
+            Err(StorageError::Io { .. })
+        ));
     }
 
     #[test]
@@ -461,7 +519,7 @@ mod tests {
             let checksum = crc32fast::hash(&bytes[..28]);
             bytes[28..HEADER_BYTES].copy_from_slice(&checksum.to_le_bytes());
             std::fs::write(&path, &bytes).unwrap();
-            read(&segment).unwrap_err()
+            read(&segment, MAX_BYTES).unwrap_err()
         };
         let newer = rewrite(&|bytes| bytes[4] = 2);
         assert!(matches!(
@@ -470,5 +528,55 @@ mod tests {
         ));
         let overlapping = rewrite(&|bytes| bytes[8] = 4);
         assert!(overlapping.to_string().contains("overlap"), "{overlapping}");
+    }
+
+    /// A copy longer than a part is checked in parts, wherever the damage is, and one whose lengths claim more than
+    /// the file has is refused before anything is read.
+    #[test]
+    fn a_long_copy_is_checked_in_parts() {
+        let directory = tempdir().unwrap();
+        let segment = directory.path().join("00000000000000000001.seg");
+        let path = copy_path(&segment);
+        let head: Vec<u8> = (0..3_000_000_u32)
+            .map(|value| value.to_le_bytes()[0])
+            .collect();
+        let tail = vec![7; 1_500_000];
+        let len = 10_000_000;
+        write(
+            &segment,
+            &Image::new(len, head.clone(), tail.clone()).unwrap(),
+        )
+        .unwrap();
+        let copy = read(&segment, MAX_BYTES).unwrap();
+        let mut found = vec![0; 4];
+        copy.read_exact_at(&mut found, 2_999_996).unwrap();
+        assert_eq!(found, head[2_999_996..]);
+        copy.read_exact_at(&mut found, len - 4).unwrap();
+        assert_eq!(found, tail[..4]);
+        let intact = std::fs::read(&path).unwrap();
+        for position in [HEADER_BYTES, 1 << 20, (5 << 20) / 2, intact.len() - 5] {
+            let mut bytes = intact.clone();
+            bytes[position] ^= 1;
+            std::fs::write(&path, &bytes).unwrap();
+            let error = read(&segment, MAX_BYTES).unwrap_err();
+            assert!(
+                error.to_string().contains("checksum"),
+                "{position}: {error}"
+            );
+        }
+        // The header says that the parts are as long as they can be.
+        let mut bytes = intact[..HEADER_BYTES].to_vec();
+        bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[20..28].copy_from_slice(&(u64::MAX - u64::from(u32::MAX)).to_le_bytes());
+        let checksum = crc32fast::hash(&bytes[..28]);
+        bytes[28..].copy_from_slice(&checksum.to_le_bytes());
+        bytes.extend_from_slice(&[0; 64]);
+        std::fs::write(&path, &bytes).unwrap();
+        let error = read(&segment, MAX_BYTES).unwrap_err();
+        assert!(error.to_string().contains("length"), "{error}");
+        // A file longer than any copy isn't opened to be read.
+        let error = read(&segment, 63).unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
     }
 }
