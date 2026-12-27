@@ -480,6 +480,8 @@ pub async fn receive_copy<R: AsyncRead + Unpin>(
     else {
         bail!("the primary sent no copy");
     };
+    #[cfg(test)]
+    hub.hold_copy_before(6).await;
     let about = About {
         stream,
         terms,
@@ -578,6 +580,18 @@ impl Hub {
             terms: about.terms.clone(),
             copy: Some((about.position, now_ms())),
         });
+    }
+
+    /// Holds a copy before it begins, while tests ask for that at the step `at`, as [`Self::hold_copy`] does, but
+    /// without keeping a thread. Until then the replica says why it can't follow, as before the copy.
+    #[cfg(test)]
+    async fn hold_copy_before(&self, at: u8) {
+        use std::sync::atomic::Ordering;
+        self.copy_reached.store(at, Ordering::Relaxed);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while self.copy_held_at.load(Ordering::Relaxed) == at && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// Holds a copy that is being written at the step `at`, while tests ask for that, for 45 seconds at most, so that a

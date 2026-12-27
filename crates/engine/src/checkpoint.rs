@@ -188,6 +188,9 @@ pub enum Stage {
     /// A merged segment that the manifest couldn't list for lack of space was given up. Only counted.
     #[cfg(test)]
     MergeGivenUp,
+    /// A merge has chosen its inputs, and is about to claim them. Only counted.
+    #[cfg(test)]
+    MergeChosen,
     /// The notes about the points of a segment that is given up are stored.
     #[cfg(test)]
     GiveUpNoted,
@@ -989,7 +992,11 @@ impl Checkpointer {
         let mut due = gaps.due(now);
         let is_notes_due = self.notes_at <= now;
         if is_notes_due {
-            self.notes_at = now + NOTES_PERIOD;
+            #[cfg(not(test))]
+            let period = NOTES_PERIOD;
+            #[cfg(test)]
+            let period = self.shared.hook.notes_period.unwrap_or(NOTES_PERIOD);
+            self.notes_at = now + period;
             let noted = gaps.notes().into_iter().filter(|gap| gap.block.is_some());
             due.extend(noted.map(|gap| Suspect {
                 gap,
@@ -2112,6 +2119,8 @@ impl Checkpointer {
         let started = Instant::now();
         let series = inputs.iter().map(|input| input.series().len()).sum();
         let _working = Working::start(&self.shared, series);
+        #[cfg(test)]
+        let _ = self.shared.reach(Stage::MergeChosen);
         let (mut merge, deletions) = {
             let mut files = self.shared.lock_files();
             if !files.notes.allow_merge(&files.store, &inputs) {
@@ -2405,6 +2414,8 @@ mod relief_tests;
 #[cfg(test)]
 mod around_lost_tests;
 #[cfg(test)]
+mod meanwhile_tests;
+#[cfg(test)]
 mod room_tests;
 
 #[cfg(test)]
@@ -2629,13 +2640,78 @@ pub mod tests {
     }
 
     /// Lets warnings and information be formatted from now on, in every thread, and prints nothing. Otherwise, no test
-    /// would run the code that describes a failure or a recovery.
+    /// would run the code that describes a failure or a recovery. [`Logged`] keeps what some threads log.
     pub fn format_warnings() {
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::INFO)
-            .with_writer(std::io::sink);
+            .with_ansi(false)
+            .with_writer(|| LogWriter);
         // Another test may have done this already.
         let _ = subscriber.try_init();
+    }
+
+    /// The threads whose lines are kept, and where. Each thread has an id of its own, which isn't used again.
+    type Watched = Vec<(thread::ThreadId, std::sync::Weak<Mutex<Vec<String>>>)>;
+
+    static WATCHED: Mutex<Watched> = Mutex::new(Vec::new());
+
+    fn watched() -> std::sync::MutexGuard<'static, Watched> {
+        let mut watched = WATCHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        watched.retain(|(_, lines)| lines.strong_count() > 0);
+        watched
+    }
+
+    /// Gets each line that is logged, in the thread that logs it, and keeps it if that thread is watched.
+    struct LogWriter;
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let id = thread::current().id();
+            let watched = watched();
+            let lines = watched.iter().find(|(watched, _)| *watched == id);
+            if let Some(lines) = lines.and_then(|(_, lines)| lines.upgrade()) {
+                let line = String::from_utf8_lossy(bytes).into_owned();
+                lines.lock().unwrap().push(line);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What some threads logged since they were watched. The logger is the same for every test, so each test watches the
+    /// threads of its own engine. Clones share the lines, which are forgotten with the last one.
+    #[derive(Clone)]
+    pub struct Logged(Arc<Mutex<Vec<String>>>);
+
+    impl Logged {
+        pub fn new() -> Self {
+            format_warnings();
+            Self(Arc::default())
+        }
+
+        /// Keeps what the calling thread logs from now on. A hook calls this in the thread that it is called in.
+        pub fn watch_this_thread(&self) {
+            let id = thread::current().id();
+            let mut watched = watched();
+            if !watched.iter().any(|(watched, _)| *watched == id) {
+                watched.push((id, Arc::downgrade(&self.0)));
+            }
+        }
+
+        /// Returns the lines that have `message`.
+        pub fn lines(&self, message: &str) -> Vec<String> {
+            let lines = self.0.lock().unwrap();
+            lines
+                .iter()
+                .filter(|line| line.contains(message))
+                .cloned()
+                .collect()
+        }
     }
 
     /// A copy of a data directory as a crash at some stage would leave it.
@@ -2717,7 +2793,11 @@ pub mod tests {
                 // Nothing has happened yet that isn't in an earlier image.
                 if matches!(
                     stage,
-                    Stage::Append | Stage::SpaceNeeded | Stage::LogCreating | Stage::SegmentBegins
+                    Stage::Append
+                        | Stage::SpaceNeeded
+                        | Stage::LogCreating
+                        | Stage::SegmentBegins
+                        | Stage::MergeChosen
                 ) {
                     return Ok(());
                 }
