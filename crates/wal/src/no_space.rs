@@ -22,6 +22,10 @@ use std::{
 
 use crate::sync::watch::{Synced, Watch, watch};
 
+/// Says whether a synchronization is the one to fail, by what it is about and by the functions of Nova that asked for it,
+/// the innermost first. See [`NoSpace::fail_next_where`].
+type Condition = Box<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+
 /// Which synchronizations fail, counting only those that need space.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
@@ -106,6 +110,8 @@ pub struct NoSpace {
     is_stopped: AtomicBool,
     /// Whether the next synchronization that needs space fails, as [`Self::fail_next`] says.
     fails_next: AtomicBool,
+    /// What the next synchronization to fail has to be, as [`Self::fail_next_where`] says.
+    fails_next_where: Mutex<Option<Condition>>,
 }
 
 impl NoSpace {
@@ -126,6 +132,7 @@ impl NoSpace {
             has_room: AtomicBool::new(false),
             is_stopped: AtomicBool::new(false),
             fails_next: AtomicBool::new(false),
+            fails_next_where: Mutex::new(None),
         });
         let watched = Arc::clone(&no_space);
         let watch = watch(move |synced| watched.call(synced));
@@ -148,6 +155,17 @@ impl NoSpace {
     /// Makes the next synchronization that needs space fail, once, whatever the fault says.
     pub fn fail_next(&self) {
         self.fails_next.store(true, SeqCst);
+    }
+
+    /// Makes the next synchronization that needs space and meets `condition` fail, once, whatever the fault says. The
+    /// condition gets what it is about, such as `file nova-00000000000000000001.wal` or `directory segments`, and the
+    /// functions of Nova that asked for it, the innermost first. Others go on as before, so that other threads, which
+    /// can synchronize at any time, don't take the failure that a test means.
+    pub fn fail_next_where(
+        &self,
+        condition: impl Fn(&str, &[String]) -> bool + Send + Sync + 'static,
+    ) {
+        *lock(&self.fails_next_where) = Some(Box::new(condition));
     }
 
     /// Lets every synchronization succeed from now on, and counts none.
@@ -197,7 +215,16 @@ impl NoSpace {
         let count = seen.len();
         seen.push(what.clone());
         drop(seen);
-        let fails = self.fails_next.swap(false, SeqCst)
+        let mut chosen = lock(&self.fails_next_where);
+        let is_chosen = chosen
+            .as_ref()
+            .is_some_and(|condition| condition(&what, &own_callers()));
+        if is_chosen {
+            *chosen = None;
+        }
+        drop(chosen);
+        let fails = is_chosen
+            || self.fails_next.swap(false, SeqCst)
             || !self.has_room.load(SeqCst)
                 && match self.fault {
                     Fault::Never => false,
@@ -220,8 +247,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Returns the functions of Nova that asked for a synchronization, the innermost first.
+/// Returns the first functions of Nova that asked for a synchronization, the innermost first.
 fn callers() -> String {
+    let names = own_callers();
+    names
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" < ")
+}
+
+/// Returns all functions of Nova that asked for a synchronization, the innermost first.
+fn own_callers() -> Vec<String> {
     let trace = Backtrace::force_capture().to_string();
     let names = trace.lines().filter_map(|line| {
         let (number, name) = line.trim().split_once(": ")?;
@@ -234,8 +272,7 @@ fn callers() -> String {
             && !name.starts_with("nova_wal::no_space")
             && !name.starts_with("nova_wal::sync")
             && !name.contains("{{closure}}");
-        is_own.then_some(name)
+        is_own.then(|| name.to_owned())
     });
-    let names: Vec<_> = names.take(5).collect();
-    names.join(" < ")
+    names.collect()
 }
