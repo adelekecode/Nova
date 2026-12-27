@@ -1808,8 +1808,17 @@ fn a_stop_without_a_failure_starts_no_log_and_writes_no_segment() {
             .write(key("cpu"), &Point::new(timestamp, 1.0))
             .unwrap();
     }
+    // The background thread writes files of its own after a start, such as the space that it keeps.
+    let signals = &engine.shared.signals;
+    crate::retention::tests::wait_until("the background thread", || signals.is_idle());
     let (before, number) = (files(directory.path()), engine.shared.lock_log().number);
     engine.flush().unwrap();
-    assert_eq!(files(directory.path()), before);
+    let after = files(directory.path());
+    let came: Vec<_> = after.iter().filter(|file| !before.contains(file)).collect();
+    let went: Vec<_> = before.iter().filter(|file| !after.contains(file)).collect();
+    assert!(
+        came.is_empty() && went.is_empty(),
+        "came {came:?}, went {went:?}"
+    );
     assert_eq!(engine.shared.lock_log().number, number);
 }
