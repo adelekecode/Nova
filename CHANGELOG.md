@@ -535,7 +535,8 @@ Nova has not had a release yet.
   keep failing, and `REPLICA`, `/status` and a metric say how many failed, why, and when it asks again. The check
   needs room only for the copy's small files, since its segments are restored as second names of the copy's files
   where the file system has hard links. A copy that can't be checked only because the disk is full is asked for again
-  once the disk has room for it and a check without links.
+  once the disk has room for it and a check without links, and only if that keeps failing does the replica wait longer
+  each time, from a minute up to an hour. The check keeps the same space free as the database, `min_free_disk_bytes`.
   [How copies work](docs/OPERATIONS.md#an-old-primary-after-a-takeover)
 - **Lengths and counts in files are checked before memory is taken for them.** A file is read whole only once it is
   known to be a regular file of a length that it can have, and a number that Nova never writes makes a file count as

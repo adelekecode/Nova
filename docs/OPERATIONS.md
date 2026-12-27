@@ -564,7 +564,8 @@ replica has a write. It then:
 **The copy needs room for a second copy of the data**, beside the first, which goes only once the copy is in place.
 Its check restores it next to the data, with segments that are second names (hard links) of the copy's own files, so
 that only its small files take room once more. A file system without hard links needs room for the copy twice, and
-so does the copy after one that failed its check because the disk was full.
+so does the copy after one that failed its check because the disk was full. If the check of that copy fails for the same
+reason, the replica waits a minute before the next one, doubling up to an hour, and then asks again.
 Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `copy_free_bytes`, `/status` shows
 `copy_waits_for_room`, and the server asks again after a minute, then after two, up to once an hour, or as soon as the
 disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
