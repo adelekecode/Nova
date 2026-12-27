@@ -45,8 +45,8 @@ const ABOUT_NAME: &str = "ABOUT";
 /// The same, in the data directory, once the copy is in place. A replica tells its primary from it where it is.
 pub const COPIED_NAME: &str = "COPIED";
 /// Exists after a copy failed its check because the disk was full: the next one needs the room to check it without
-/// links, and more room than the one that failed had, which the file says in bytes if it could find out. It goes with
-/// the data when a copy is in place.
+/// links. It counts such copies in a row, as [`super::bad_copy::BadCopies`] counts damaged ones, so that the replica
+/// waits longer after each one but the first. It goes with the data when a copy is in place.
 pub const ROOM_FAILED_NAME: &str = "COPY-ROOM-FAILED";
 /// How many bytes one message of a copy has at most.
 const PART_BYTES: usize = 64 * 1024;
@@ -175,13 +175,14 @@ pub fn install(
         remove_copy(directory)?;
         if error.code() == "DISK_FULL" {
             // Nothing is wrong with the copy. The next one waits until the disk has room for it and its check, and comes
-            // as soon as it has. Its check may not count on links, which may be what failed, so that the same copy
-            // doesn't come again and again.
-            note_room_failed(directory, free_bytes_in(directory).ok());
+            // as soon as it has. Its check may not count on links, which may be what failed. Only if copies keep failing
+            // this way does the replica wait longer each time, so that the same copy doesn't come again and again.
+            let wait_s = note_room_failed(directory, &format!("{} {error}", error.code()));
             warn!(
                 error = %error,
+                wait_s,
                 "the disk is too full to check the copy from the primary, so it is deleted. This replica keeps its data, \
-                 and joins the primary for a new copy once the disk has room for it"
+                 and joins the primary for a new copy once the disk has room for it, and the wait is over"
             );
             return Ok(None);
         }
@@ -704,13 +705,9 @@ impl Hub {
         let total = total_bytes(files)?;
         let small = files.iter().filter(|file| !is_segment(&file.path));
         let small = small.map(|file| file.len).fold(0, u64::saturating_add);
-        let failed = room_failed(self.directory());
-        let links = failed == RoomFailed::No && nova_engine::can_link_in(self.directory());
-        let room = match failed {
-            RoomFailed::Yes(room) => room,
-            RoomFailed::No => None,
-        };
-        let needed = copy_room(total, small, links, room, self.min_free_bytes());
+        let links = !self.directory().join(ROOM_FAILED_NAME).exists()
+            && nova_engine::can_link_in(self.directory());
+        let needed = copy_room(total, small, links, self.min_free_bytes());
         let free = self
             .free_bytes()
             .context("failed to find out how much room the disk has")?;
@@ -743,47 +740,30 @@ impl Hub {
     }
 }
 
-/// Notes that a copy failed its check because the disk was full, so that the next one needs the room to check it
-/// without links. The note only saves a copy that would fail again: on a disk that was just full, a note that can't be
-/// written is worth a warning, and the replica goes on without it.
-fn note_room_failed(directory: &Path, free: Option<u64>) {
-    let path = directory.join(ROOM_FAILED_NAME);
-    let room = free.map(|free| format!("{free}\n")).unwrap_or_default();
-    if let Err(error) = write_durably(&path, room.as_bytes()) {
-        warn!(
-            error = format!("{error:#}"),
-            "can't note that the copy failed its check because the disk was full, so the next copy may come with too \
-             little room for its check, and fail the same way"
-        );
+/// Counts a copy that failed its check because the disk was full, so that the next one needs the room to check it
+/// without links, and after more such copies in a row, waits longer. The note only saves a copy that would fail again:
+/// on a disk that was just full, a note that can't be written is worth a warning, and the replica goes on without it.
+/// Returns how many seconds the replica waits.
+fn note_room_failed(directory: &Path, reason: &str) -> u64 {
+    match super::bad_copy::BadCopies::count_another_for_room(directory, reason) {
+        Ok(failed) => failed.wait_ms / 1000,
+        Err(error) => {
+            warn!(
+                error = format!("{error:#}"),
+                "can't note that the copy failed its check because the disk was full, so the next copy may come with \
+                 too little room for its check, and fail the same way"
+            );
+            0
+        }
     }
-}
-
-/// Whether a copy failed its check because the disk was full.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RoomFailed {
-    No,
-    /// With the room that the copy had, if the note says it. A note that can't be read says nothing more than that it is
-    /// there.
-    Yes(Option<u64>),
-}
-
-fn room_failed(directory: &Path) -> RoomFailed {
-    let path = directory.join(ROOM_FAILED_NAME);
-    if !path.exists() {
-        return RoomFailed::No;
-    }
-    let read = nova_engine::read_whole(&path, 64).ok();
-    RoomFailed::Yes(read.and_then(|bytes| String::from_utf8(bytes).ok()?.trim().parse().ok()))
 }
 
 /// Returns how many bytes the disk needs free for a copy of `total` bytes, whose files other than segments have `small`,
 /// and its check, which restores it next to the data before it takes the data's place. Restored segments are links to
-/// those of the copy if `links`, so only the small files take room twice. After a copy with `failed` bytes of room failed
-/// its check, the next one waits until there is more, since the same copy would fail the same way.
-fn copy_room(total: u64, small: u64, links: bool, failed: Option<u64>, min_free: u64) -> u64 {
+/// those of the copy if `links`, so only the small files take room twice.
+fn copy_room(total: u64, small: u64, links: bool, min_free: u64) -> u64 {
     let checked = if links { small } else { total };
-    let needed = total.saturating_add(checked).saturating_add(min_free);
-    failed.map_or(needed, |failed| needed.max(failed.saturating_add(1)))
+    total.saturating_add(checked).saturating_add(min_free)
 }
 
 /// Returns how many bytes the disk of `directory` has free for Nova.
@@ -1093,38 +1073,19 @@ mod tests {
         let path = directory.path().join(ROOM_FAILED_NAME);
         fs::create_dir(&path).unwrap();
         fs::write(path.join("inside"), b"").unwrap();
-        note_room_failed(directory.path(), Some(5));
+        assert_eq!(note_room_failed(directory.path(), "DISK_FULL"), 0);
         assert!(path.is_dir());
         fs::remove_dir_all(&path).unwrap();
-        note_room_failed(directory.path(), Some(5));
+        assert_eq!(note_room_failed(directory.path(), "DISK_FULL"), 0);
         assert!(path.is_file());
     }
 
-    /// The note says how much room the copy that failed had, if that was known. Without it, or from a build that wrote
-    /// none, the note is still there.
-    #[test]
-    fn a_note_of_a_full_disk_says_how_much_room_there_was() {
-        let directory = tempdir().unwrap();
-        let directory = directory.path();
-        assert_eq!(room_failed(directory), RoomFailed::No);
-        note_room_failed(directory, Some(12_345));
-        assert_eq!(room_failed(directory), RoomFailed::Yes(Some(12_345)));
-        note_room_failed(directory, None);
-        assert_eq!(room_failed(directory), RoomFailed::Yes(None));
-        fs::write(directory.join(ROOM_FAILED_NAME), b"no number").unwrap();
-        assert_eq!(room_failed(directory), RoomFailed::Yes(None));
-    }
-
-    /// A copy needs room for itself and its check, and after one failed its check for room, more room than it had.
+    /// A copy needs room for itself and its check, with links once more only for its small files.
     #[test]
     fn the_room_for_a_copy_counts_its_check() {
-        // With links only the small files take room twice, without them all of it does.
-        assert_eq!(copy_room(100, 10, true, None, 5), 115);
-        assert_eq!(copy_room(100, 10, false, None, 5), 205);
-        // The same room as the copy that failed isn't enough, whatever the rest says.
-        assert_eq!(copy_room(100, 10, false, Some(1_000), 5), 1_001);
-        assert_eq!(copy_room(100, 10, false, Some(50), 5), 205);
-        assert_eq!(copy_room(u64::MAX, 10, false, Some(u64::MAX), 5), u64::MAX);
+        assert_eq!(copy_room(100, 10, true, 5), 115);
+        assert_eq!(copy_room(100, 10, false, 5), 205);
+        assert_eq!(copy_room(u64::MAX, 10, false, 5), u64::MAX);
     }
 
     #[test]
