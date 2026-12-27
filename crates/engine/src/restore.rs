@@ -231,7 +231,11 @@ pub(crate) fn restore_copy(
         directory,
         options,
         None,
-        |_| Ok(()),
+        // Each step is one that a test may stop after.
+        |_| {
+            sync::step(directory);
+            Ok(())
+        },
         true,
     )
 }
@@ -307,16 +311,7 @@ fn restore_with(
         check_room(bytes, directory, options.disk)?;
     }
 
-    sync::create_directory(directory, MARKER_FILE_NAME).map_err(|error| at(directory, error))?;
-    // First of all, so that the directory is never taken for a database without points.
-    let marker = directory.join(MARKER_FILE_NAME);
-    let created = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker);
-    created
-        .and_then(|_| sync::parent(&marker))
-        .map_err(|error| at(&marker, error))?;
+    let marker = create_marker(directory)?;
     let lock = lock_directory(directory)?;
     // Before the files that need it.
     nova_storage::needs::note(directory, nova_storage::needs::needed(backup))
@@ -345,9 +340,31 @@ fn restore_with(
     }
     reach(Step::Manifest)?;
     fs::remove_file(&marker)
-        .and_then(|()| sync::parent(&marker))
+        .and_then(|()| {
+            sync::step(&marker);
+            sync::parent(&marker)
+        })
         .map_err(|error| at(&marker, error))?;
     Ok(report)
+}
+
+/// Creates `directory` with the marker in it, first of all, so that the directory is never taken for a database without
+/// points. Returns the marker.
+fn create_marker(directory: &Path) -> Result<PathBuf, EngineError> {
+    sync::create_directory(directory, MARKER_FILE_NAME).map_err(|error| at(directory, error))?;
+    sync::step(directory);
+    let marker = directory.join(MARKER_FILE_NAME);
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker);
+    created
+        .and_then(|_| {
+            sync::step(&marker);
+            sync::parent(&marker)
+        })
+        .map_err(|error| at(&marker, error))?;
+    Ok(marker)
 }
 
 /// What is damaged in a backup that is restored nevertheless.

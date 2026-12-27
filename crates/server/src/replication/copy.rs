@@ -234,7 +234,7 @@ fn remove_restored(directory: &Path) -> anyhow::Result<()> {
 }
 
 fn remove_all(path: &Path) -> anyhow::Result<()> {
-    match fs::remove_dir_all(path) {
+    match nova_engine::durable::remove_tree(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(error).context(format!("failed to delete {}", path.display()))
         }
@@ -249,6 +249,7 @@ pub(super) fn write_durably(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
+        nova_engine::durable::step(path);
         sync_parent(path)
     };
     write().with_context(|| format!("failed to write {}", path.display()))
@@ -1159,3 +1160,7 @@ mod tests {
         assert_eq!(waits[1], (2, waits[0].1 * 2));
     }
 }
+
+#[cfg(test)]
+#[path = "install_stops_tests.rs"]
+mod install_stops_tests;

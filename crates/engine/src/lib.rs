@@ -98,6 +98,8 @@ use nova_query::{
     SystemClock, TimeRange,
 };
 pub use nova_storage::NEWEST_SEGMENT_VERSION;
+/// Makes files and their names durable, for the server's own files.
+pub use nova_storage::sync as durable;
 pub use nova_storage::{
     Backup, BackupFault, CheckedBackup, CheckedSegment, DamagedRange, EarlierValues,
     GAPS_FILE_NAME, Gap, GapFault, LiveSegment, LogRepair, LogReport, LogStart, LostBlock,

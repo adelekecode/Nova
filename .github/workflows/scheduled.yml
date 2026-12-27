@@ -160,13 +160,15 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'long-tests'
     name: Long tests of crashes, power loss, and random cases
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     env:
       NOVA_LONG_TESTS: 1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - run: cargo test --locked -p nova-engine -p nova-promql
+      # A start that puts a copy in place, stopped after each change and then again after each change of the next start.
+      - run: cargo test --locked -p nova-server --lib install_stops_tests
 
   # The same answers to random queries. The output has a number to repeat a run with.
   prometheus:
