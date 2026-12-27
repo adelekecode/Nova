@@ -157,7 +157,7 @@ fn start_once(template: &Template, fault: Fault) -> (Outcome, Option<String>, us
         }
     };
     drop(watch);
-    (outcome, no_space.failed(), count)
+    (outcome, all_failures(&no_space), count)
 }
 
 /// Checks that a start went on with all points, and that writes go on once there is space again, which there is by
@@ -399,4 +399,100 @@ fn a_stop_right_after_the_first_start_with_replication_makes_the_points_durable(
         }
     }
     assert!(found.is_empty(), "of {count}: {found:#?}");
+}
+
+/// Returns every synchronization that failed, in order, or nothing if none did. The first is often of the background
+/// thread, and what refused comes later, while the disk stays full.
+fn all_failures(no_space: &NoSpace) -> Option<String> {
+    let failures = no_space.failures();
+    (!failures.is_empty()).then(|| failures.join("; then "))
+}
+
+/// What a start finds of the last log.
+#[derive(Clone, Copy, Debug)]
+enum Last {
+    /// The log as the template left it.
+    AsItIs,
+    /// The log with a torn end, which the start cuts.
+    Torn,
+    /// More points in the log than a segment in memory takes, so that the start moves some to disk on the way and begins
+    /// a new log.
+    Split,
+}
+
+/// Starts in a copy of the template on a disk that is full from the moment the start makes the last log durable, when
+/// the background thread can already be at work, as in a slow start. From then on, everything needs space, as if all of
+/// it had changed in the meantime. Returns the outcome once there is room again, and what failed.
+fn start_full_from_replay(replication: bool, last: Last) -> (Outcome, Vec<String>) {
+    let template = Template::new(replication);
+    let directory = template.copy();
+    let mut options = template.options;
+    match last {
+        Last::AsItIs => {}
+        Last::Torn => {
+            let name = format!("nova-{:020}.wal", newest_log(directory.path()));
+            let log = directory.path().join(name);
+            let mut bytes = fs::read(&log).unwrap();
+            // Part of a write that the system didn't keep in full.
+            let end = bytes[bytes.len() - 20..].to_vec();
+            bytes.extend_from_slice(&end);
+            fs::write(&log, bytes).unwrap();
+        }
+        Last::Split => options.limits = limits(1),
+    }
+    let (no_space, watch) = NoSpace::watch(directory.path(), Fault::From(0));
+    let starting = thread::current().id();
+    let full = std::sync::Arc::clone(&no_space);
+    let hook = crate::checkpoint::tests::hook(move |stage| {
+        if matches!(stage, crate::checkpoint::Stage::LogSync) && thread::current().id() == starting
+        {
+            full.take_nothing_as_durable();
+        }
+        Ok(())
+    });
+    let opened = Engine::open_with_hook(directory.path(), options, hook);
+    no_space.make_room();
+    let outcome = match opened {
+        Err(error) => Outcome::Refused(error.to_string()),
+        Ok(engine) => check(&template, &engine),
+    };
+    drop(watch);
+    (outcome, no_space.failures())
+}
+
+/// Asserts that starts with and without replication go on when `last` finds no space, and that `step` was among what
+/// failed, so that the test didn't miss it.
+fn assert_goes_on(last: Last, step: &str) {
+    for replication in [false, true] {
+        let (outcome, failures) = start_full_from_replay(replication, last);
+        let case = format!("{last:?}, replication {replication}");
+        match outcome {
+            Outcome::Fine => {}
+            Outcome::Refused(error) => panic!("{case}: refused: {error}; failed: {failures:#?}"),
+            Outcome::Wrong(error) => panic!("{case}: {error}; failed: {failures:#?}"),
+        }
+        assert!(
+            failures.iter().any(|failure| failure.contains(step)),
+            "{case}: nothing of {step} failed: {failures:#?}"
+        );
+    }
+}
+
+/// The start can't make the last log durable. It goes on with it all the same, and before the next write is added, the
+/// log is synchronized and a new one begins.
+#[test]
+fn a_start_goes_on_when_its_last_log_finds_no_space() {
+    assert_goes_on(Last::AsItIs, "Shared::replay");
+}
+
+/// The start can't make the cut of a torn last log durable. It goes on as with any last log that it couldn't make durable.
+#[test]
+fn a_start_goes_on_when_the_cut_of_its_torn_last_log_finds_no_space() {
+    assert_goes_on(Last::Torn, "cut_log");
+}
+
+/// The start moves points to disk on the way, and can't begin the new log after the last one.
+#[test]
+fn a_start_that_splits_its_last_log_goes_on_without_space() {
+    assert_goes_on(Last::Split, "replace_log");
 }

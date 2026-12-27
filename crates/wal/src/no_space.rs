@@ -26,6 +26,9 @@ use crate::sync::watch::{Synced, Watch, watch};
 /// the innermost first. See [`NoSpace::fail_next_where`].
 type Condition = Box<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
 
+/// How many failures [`NoSpace::failures`] keeps. A disk that stays full can fail many attempts of the same work.
+const MAX_FAILURES: usize = 20;
+
 /// Which synchronizations fail, counting only those that need space.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
@@ -102,8 +105,8 @@ pub struct NoSpace {
     durable: Mutex<HashMap<u64, Look>>,
     /// What needed space so far.
     seen: Mutex<Vec<String>>,
-    /// What failed first, and where it was asked for.
-    failed: Mutex<Option<String>>,
+    /// What failed, in order, with the thread and the functions that asked for it. At most [`MAX_FAILURES`].
+    failed: Mutex<Vec<String>>,
     /// Whether [`Self::make_room`] was called.
     has_room: AtomicBool,
     /// Whether [`Self::stop`] was called.
@@ -147,6 +150,12 @@ impl NoSpace {
         *lock(&self.durable) = durable;
     }
 
+    /// Takes nothing as durable, as after the files were copied without synchronizing them: every synchronization of
+    /// a file or directory needs space until it succeeded once.
+    pub fn take_nothing_as_durable(&self) {
+        lock(&self.durable).clear();
+    }
+
     /// Lets every synchronization succeed from now on.
     pub fn make_room(&self) {
         self.has_room.store(true, SeqCst);
@@ -186,6 +195,12 @@ impl NoSpace {
 
     /// Returns which synchronization failed first, if one did, and which functions asked for it.
     pub fn failed(&self) -> Option<String> {
+        lock(&self.failed).first().cloned()
+    }
+
+    /// Returns all synchronizations that failed, in order, up to [`MAX_FAILURES`] of them. A failure of one thread can be
+    /// followed by one of another, such as a start that goes on while the disk stays full.
+    pub fn failures(&self) -> Vec<String> {
         lock(&self.failed).clone()
     }
 
@@ -236,8 +251,10 @@ impl NoSpace {
             return None;
         }
         let mut failed = lock(&self.failed);
-        if failed.is_none() {
-            *failed = Some(format!("{what}, from {}", callers()));
+        if failed.len() < MAX_FAILURES {
+            let thread = std::thread::current();
+            let thread = thread.name().unwrap_or("a thread without a name");
+            failed.push(format!("{what} on {thread}, from {}", callers()));
         }
         Some(Err(io::ErrorKind::StorageFull.into()))
     }
