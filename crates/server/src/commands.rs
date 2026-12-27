@@ -5,12 +5,13 @@ use std::{
     num::NonZeroUsize,
 };
 
-use nova_engine::{Engine, EngineError, PreparedWrite, PreviewError};
+use nova_engine::{Engine, EngineError, PreparedWrite, PreviewError, text_for_clients};
 use nova_protocol::{
     BackupCommand, Command, DeleteCommand, ListCommand, ParseError, PreviewCommand, QueryCommand,
     RetentionCommand, RetentionList, RollupCommand, TopCommand, resp::Reply,
     timeseries::TimeSeriesError, write_retention_list,
 };
+use nova_query::QueryError;
 use nova_types::{Point, Selector, SeriesKey};
 
 use crate::{
@@ -43,6 +44,12 @@ impl Refusal {
             code,
             message: one_line(message.to_string()),
         }
+    }
+
+    /// Answers a command that only administrators have. Unlike the answers to reads and writes, it says where a file
+    /// is that can't be read or written.
+    pub fn for_admin(error: EngineError) -> Self {
+        Self::new(error.code(), error)
     }
 
     /// Returns this as clients of Redis expect it, with the code as the first word.
@@ -93,10 +100,17 @@ impl From<ParseError> for Refusal {
 
 impl From<EngineError> for Refusal {
     fn from(error: EngineError) -> Self {
-        Self::new(error.code(), error)
+        Self::new(error.code(), text_for_clients(&error))
     }
 }
 
+impl From<QueryError> for Refusal {
+    fn from(error: QueryError) -> Self {
+        Self::new(error.code(), text_for_clients(&error))
+    }
+}
+
+/// Previews are for administrators, as in [`Refusal::for_admin`].
 impl From<PreviewError> for Refusal {
     fn from(error: PreviewError) -> Self {
         Self::new(error.code(), error)
@@ -105,7 +119,10 @@ impl From<PreviewError> for Refusal {
 
 impl From<CommitError> for Refusal {
     fn from(error: CommitError) -> Self {
-        Self::new(error.code(), error)
+        match error {
+            CommitError::Failed(error) => Self::new(error.code(), text_for_clients(&*error)),
+            CommitError::Stopped => Self::new(error.code(), error),
+        }
     }
 }
 
@@ -313,7 +330,7 @@ async fn execute_retention(
     };
     let database = (engine, &*services.monitor);
     let is_known = services.changes.change_rule(command, database, work);
-    if is_known.await?? {
+    if is_known.await?.map_err(Refusal::for_admin)? {
         Ok(Reply::ok())
     } else {
         Err(unknown_rule())

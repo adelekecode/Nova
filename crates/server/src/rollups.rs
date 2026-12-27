@@ -58,7 +58,7 @@ pub async fn execute(
     };
     let database = (&services.engine, &*services.monitor);
     let changed = services.changes.change_rule(change, database, work);
-    changed.await??;
+    changed.await?.map_err(Refusal::for_admin)?;
     Ok(Reply::ok())
 }
 
@@ -91,7 +91,7 @@ pub async fn execute_rule(command: RuleCommand, services: &Services) -> Result<R
         Err(EngineError::UnknownRollup(_)) => {
             Err(Refusal::new("ERR", "TSDB: compaction rule does not exist"))
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(Refusal::for_admin(error)),
     }
 }
 

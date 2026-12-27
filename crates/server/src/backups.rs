@@ -34,7 +34,8 @@ pub async fn execute(command: BackupCommand, engine: &SharedEngine) -> Result<Re
         engine.back_up(directory, name.as_deref())
     })
     .await
-    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))?;
+    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+    .map_err(Refusal::for_admin)?;
     let name = report.path.file_name().unwrap_or_default();
     Ok(Reply::Bulk(write_backup(&CompleteBackup {
         name: name.to_string_lossy().into_owned(),

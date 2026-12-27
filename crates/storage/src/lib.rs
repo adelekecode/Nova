@@ -100,8 +100,8 @@ pub use restore::RestoreWriter;
 pub use rollups::{DeletedValues, RollupFunctions, RollupOutput, RollupProgress, StoredRollup};
 pub use rules::{StoredRule, StoredRules, load_rules, rules_path, store_rules};
 pub use segment::{
-    BlockPoints, NEWEST_VERSION as NEWEST_SEGMENT_VERSION, OpenFiles, Segment, SegmentBlock,
-    SegmentFile, SegmentReport, SegmentSeries, segment_version, verify_segment,
+    BlockPoints, MAX_OPEN_FILES, NEWEST_VERSION as NEWEST_SEGMENT_VERSION, OpenFiles, Segment,
+    SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, segment_version, verify_segment,
 };
 pub use segment_copy::{CopiedSegment, copy_segment};
 pub use segment_writer::SegmentWriter;

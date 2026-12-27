@@ -457,9 +457,10 @@ async fn until_copied(
 
 /// Decides the numbers of the limits that depend on the machine.
 fn fixed(limits: ServerLimits) -> ServerLimits {
+    let queries = limits.concurrent_queries().number;
     ServerLimits {
-        max_concurrent_queries: Some(limits.concurrent_queries().number),
-        max_connections: open_files::make_room(limits.max_connections),
+        max_concurrent_queries: Some(queries),
+        max_connections: open_files::make_room(limits.max_connections, queries),
         ..limits
     }
 }

@@ -155,12 +155,13 @@ impl<'a> Round<'a> {
         count_late: bool,
     ) -> Result<Vec<Run>, Halt> {
         let frozen = self.shared.frozen_time(self.rule.number);
-        let mut files = OpenFiles::default();
         let mut runs = Vec::new();
         for segment in segments {
             let Some(series) = segment.get(key) else {
                 continue;
             };
+            // Only one file at a time, next to those that a query has open.
+            let mut files = OpenFiles::default();
             for block in series.blocks(i64::MIN, i64::MAX) {
                 if count_late && block.stats().start < frozen {
                     self.count_late(&block, frozen, &mut files);

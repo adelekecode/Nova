@@ -353,6 +353,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Errors of reads and writes name a file without saying where it is.** When a file can't be read or written, the answer
+  has its name and the reason, such as `I/O error on 00000000000000000017.seg: Too many open files`, in every protocol.
+  The log has the whole path, at most once a minute for each file, and `left_out` counts the errors in between. Answers to
+  commands that need the right `admin`, and `/status`, still have paths. [Error codes](docs/COMMANDS.md#formats-and-limits)
 - **Writes go on while a new log begins.** Nova begins a new log when the old one is full, and also for some commands.
   Before, all writes waited until the old log was on the disk. Now the new log takes them meanwhile, so with `fast` they
   don't wait for that. With `always` and `group`, a write is still confirmed only once both logs are durable up to it.
@@ -500,6 +504,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Many queries at once can't use up Nova's open files.** Each query opens up to 17 files, but only connections had
+  handles set aside for them. With many connections and a low limit for open files, queries failed with `Too many open
+  files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.
+  Where the system's limit is low, that leaves room for fewer connections than before, and the log says how many. Raise
+  `LimitNOFILE`, or lower `max_concurrent_queries`, for more. [Open files](docs/OPERATIONS.md#open-files)
 - **A replica gets a new copy by itself when the one it received fails its check.** Until now, it couldn't start
   until someone deleted the copy. Now the copy is checked before anything of the data changes, and one that fails is
   deleted while the replica keeps its data. It waits a minute before the next copy, doubling up to an hour while copies
