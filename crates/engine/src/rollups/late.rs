@@ -69,7 +69,6 @@ pub struct Late<'v> {
     memory: &'v [Arc<Segment>],
     /// The first and the last timestamp of the periods to look at.
     range: Run,
-    is_following: bool,
 }
 
 impl<'v> Late<'v> {
@@ -101,7 +100,6 @@ impl<'v> Late<'v> {
             disk: disk.collect(),
             memory,
             range,
-            is_following: shared.is_following(),
         }
     }
 
@@ -112,24 +110,16 @@ impl<'v> Late<'v> {
             .max(self.rule.first_whole_period(self.place.frozen))
     }
 
-    /// Returns the start of the first period of a series that the rollup had all points of.
+    /// Returns the start of the first period of a series that the rollup had all points of. If a deletion cut one from then
+    /// on, the points that are left in it stay until it is calculated again, also once they have expired. So it doesn't
+    /// matter that points of other series are gone, which [`Late::first_known`] can't tell apart. A replica that has to let
+    /// them go takes the period off the list first, see [`Shared::give_up_waiting_values`].
     fn first_kept(&self, key: &SeriesKey) -> i64 {
         let mut start = kept_for(self.rule, self.rules, key);
         if self.rule.source().is_some() {
             start = start.max(self.rule.first_series_period());
         }
         self.rule.first_whole_period(start)
-    }
-
-    /// Returns the start of the first period that can be calculated again if a deletion cut it. Until that is done, the
-    /// points that are left in it stay, also once they have expired. So it doesn't matter that points of other series
-    /// are gone, which [`Late::first_known`] can't tell apart. A replica may have to let them go to make room.
-    fn first_waiting(&self, key: &SeriesKey) -> i64 {
-        if self.is_following {
-            self.first_known(key)
-        } else {
-            self.first_kept(key)
-        }
     }
 
     /// Returns the periods of a series that have points which the rollup may lack, in order and without overlaps. The
@@ -141,7 +131,7 @@ impl<'v> Late<'v> {
     ) -> Result<Vec<TimeRange>, QueryError> {
         let (first, end) = self.range;
         let start = first.max(self.first_known(series.key()));
-        let first_waiting = first.max(self.first_waiting(series.key()));
+        let first_waiting = first.max(self.first_kept(series.key()));
         if first_waiting > end {
             return Ok(Vec::new());
         }

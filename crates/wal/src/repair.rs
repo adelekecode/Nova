@@ -9,7 +9,8 @@ use std::{
 };
 
 use crate::{
-    DAMAGED_START, HEADER_BYTES, LogEnd, Mark, UNFINISHED_IN_CLOSED_LOG, Wal, WalError, WalRecord,
+    DAMAGED_START, HEADER_BYTES, LogEnd, LogPosition, Mark, UNFINISHED_IN_CLOSED_LOG, Wal,
+    WalError, WalRecord,
     format::{Format, START_BYTES, Start, encode_start, field, random_salt, recognize},
     frames::{Frame, FrameReader, parse},
     payload, sync,
@@ -75,7 +76,21 @@ impl LogReport {
     }
 }
 
-/// An intact write, as [`read_for_start`] passes it on.
+/// Something intact in a log, as [`read_for_start`] passes it on.
+#[derive(Debug)]
+pub enum Intact<'a> {
+    Write(IntactWrite<'a>),
+    /// What a command holds, and where its frame begins.
+    Command {
+        offset: u64,
+        command: Vec<u8>,
+    },
+    /// Where the log begins in the stream of replication.
+    Position(LogPosition),
+}
+
+/// An intact write.
+#[derive(Debug)]
 pub struct IntactWrite<'a> {
     /// Where its frame begins.
     pub offset: u64,
@@ -160,7 +175,8 @@ pub fn inspect(path: &Path, end: LogEnd, unclear: UnclearStart) -> Result<LogRep
     Ok(examine(path, end, unclear, |_| Ok(()))?.1)
 }
 
-/// Reads a log at a start, without changing it, and passes each intact write to `apply`. Then reports what is in it.
+/// Reads a log at a start, without changing it, and passes everything intact but marks to `apply`, in order. Then reports
+/// what is in it.
 ///
 /// # Errors
 ///
@@ -169,10 +185,10 @@ pub fn read_for_start(
     path: &Path,
     end: LogEnd,
     unclear: UnclearStart,
-    mut apply: impl FnMut(IntactWrite<'_>),
+    mut apply: impl FnMut(Intact<'_>),
 ) -> Result<LogReport, WalError> {
-    let report = examine(path, end, unclear, |write| {
-        apply(write);
+    let report = examine(path, end, unclear, |intact| {
+        apply(intact);
         Ok(())
     });
     Ok(report?.1)
@@ -233,7 +249,7 @@ fn examine(
     path: &Path,
     end: LogEnd,
     unclear: UnclearStart,
-    keep: impl FnMut(IntactWrite<'_>) -> io::Result<()>,
+    keep: impl FnMut(Intact<'_>) -> io::Result<()>,
 ) -> Result<(Reading, LogReport), WalError> {
     // Only a regular file: a pipe with a log's name would make this wait.
     let file = sync::open_regular(File::options().read(true), path)?;
@@ -298,12 +314,12 @@ fn examine(
     Ok((reading, report))
 }
 
-/// Reads a whole log, passing the intact frames to `keep`.
+/// Reads a whole log, passing the intact frames but marks to `keep`.
 fn scan(
     path: &Path,
     end: LogEnd,
     reading: Reading,
-    mut keep: impl FnMut(IntactWrite<'_>) -> io::Result<()>,
+    mut keep: impl FnMut(Intact<'_>) -> io::Result<()>,
 ) -> Result<LogReport, WalError> {
     let format = reading.format;
     let mut reader = FrameReader::new(sync::open_regular(File::options().read(true), path)?);
@@ -331,12 +347,12 @@ fn scan(
                 report.damage.extend(damage.take());
                 report.writes += 1;
                 report.points += records.len() as u64;
-                keep(IntactWrite {
+                keep(Intact::Write(IntactWrite {
                     offset,
                     is_after_damage: !report.damage.is_empty(),
                     records,
                     bytes: &window[..len],
-                })?;
+                }))?;
                 (len, None)
             }
             // Inside a damaged range, stray bytes can look like the start of a frame.
@@ -361,8 +377,14 @@ fn scan(
             }
             // A repaired log can lack writes, so it can't say where it is in the stream. Replicas then get a copy. The
             // effects of commands are in other files already.
-            Frame::Position { len, .. } | Frame::Command { len, .. } => {
+            Frame::Position { len, position } => {
                 report.damage.extend(damage.take());
+                keep(Intact::Position(position))?;
+                (len, None)
+            }
+            Frame::Command { len, command } => {
+                report.damage.extend(damage.take());
+                keep(Intact::Command { offset, command })?;
                 (len, None)
             }
             Frame::Unknown { len } => {
@@ -404,7 +426,10 @@ fn write_intact_writes(
         Format::Plain => 4,
         Format::Salted(_) => 0,
     };
-    scan(path, end, reading, |write| {
+    scan(path, end, reading, |intact| {
+        let Intact::Write(write) = intact else {
+            return Ok(());
+        };
         let frame = write.bytes;
         let [len, checksum] = [position, position + 4].map(|position| field(frame, position));
         output.write_all(&Format::Salted(salt).header(len, checksum))?;

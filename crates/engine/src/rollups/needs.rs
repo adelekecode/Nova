@@ -20,8 +20,8 @@ pub struct Needs {
     waiting: Vec<(Arc<Deletion>, DeletedValues)>,
     /// The last deletion that this knows.
     last_deletion: u64,
-    /// On a follower, the numbers of the rollups of which its primary says how far they are. Nobody would ever say
-    /// that the others don't need a point anymore, so nothing waits for them.
+    /// On a follower, the numbers of the rollups whose rounds points wait for. For the others, only the periods wait that
+    /// have to be calculated again. See [`Shared::rollups_waited_for`](crate::Shared::rollups_waited_for).
     told: Option<HashSet<u64>>,
 }
 
@@ -34,7 +34,7 @@ struct Progress {
 
 impl Needs {
     /// Collects them from the numbers of all segments, oldest first, and how many of these each rollup is done with.
-    /// A follower gives those of which its primary says how far they are.
+    /// A follower gives those whose rounds points wait for.
     pub fn new(
         segments: &[u64],
         rollups: &[RollupProgress],
@@ -62,7 +62,7 @@ impl Needs {
     }
 
     /// Returns whether all of this still holds. A rollup never needs more than before, unless points are deleted, or a
-    /// follower was told about it only now or isn't one anymore. `told` is as in [`Needs::new`].
+    /// follower waits for it only now or isn't one anymore. `told` is as in [`Needs::new`].
     pub fn include(&self, deletions: &Deletions, told: Option<&HashSet<u64>>) -> bool {
         let mut waiting = deletions.waiting();
         let knows_all = match (&self.told, told) {
@@ -107,6 +107,13 @@ impl Needs {
         // What hasn't expired stays in any case, also if nothing waits for any of the rollups.
         let mut first = cutoff(i64::MAX);
         for rule in rollups {
+            // First, since these are calculated from what is left, whoever does that. If only some of their points went,
+            // nobody would notice that the value is wrong.
+            for (deletion, values) in &self.waiting {
+                if values.name == rule.rollup.name && deletion.target().includes(key) {
+                    first = first.min(first_waiting(rule, values));
+                }
+            }
             let is_ignored = |told: &HashSet<u64>| !told.contains(&rule.number);
             if self.told.as_ref().is_some_and(is_ignored) {
                 continue;
@@ -116,18 +123,17 @@ impl Needs {
                 return i64::MIN;
             };
             first = first.min(rule.period(cutoff(progress.complete)));
-            for (deletion, values) in &self.waiting {
-                if values.name == rule.rollup.name && deletion.target().includes(key) {
-                    let start = if values.recalculate_first {
-                        values.start
-                    } else {
-                        rule.period(values.end)
-                    };
-                    first = first.min(start);
-                }
-            }
         }
         first
+    }
+}
+
+/// Returns the start of the first period that a deletion cut and that has to be calculated again.
+pub fn first_waiting(rule: &RollupRule, values: &DeletedValues) -> i64 {
+    if values.recalculate_first {
+        values.start
+    } else {
+        rule.period(values.end)
     }
 }
 

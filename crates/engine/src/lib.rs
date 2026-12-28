@@ -19,6 +19,7 @@ mod gaps;
 mod give_up_tests;
 mod last_change;
 mod latest;
+mod logged;
 mod logs;
 pub use logs::{KEPT_DIRECTORY_NAME, kept_bytes as kept_log_bytes};
 mod losses;
@@ -84,6 +85,7 @@ pub use files::Bytes;
 use gaps::GapBook;
 use last_change::{ClosedLogs, Place};
 pub use latest::{Latest, LatestRead};
+use logged::{LogNotes, Logged};
 pub use losses::{Loss, Losses, WaitingSegment, find_losses};
 use memory::{Memory, Segment};
 pub use memory::{MemoryFull, MemoryLimits};
@@ -108,7 +110,7 @@ pub use nova_storage::{
 };
 pub use nova_storage::{DiskSpace, can_link_in, disk_space, read_whole, sync::create_replacing};
 use nova_storage::{
-    LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
+    Intact, LogEnd, OpenFiles, RequiredFiles, Segment as DiskSegment, SegmentBlock, SegmentStore,
     StoredRules, Wal, WalError, WalFrame, WalRecord, damaged, heal_copies, read_for_start,
     store_rules, sync,
 };
@@ -1222,8 +1224,8 @@ impl Engine {
             roller: None,
         };
         engine.shared.note_missing(&missing)?;
-        engine.shared.replay(&logs)?;
-        engine.shared.start_positions(replication)?;
+        let logged = engine.shared.replay(&logs)?;
+        engine.shared.start_positions(replication, &logged)?;
         engine.shared.write_memory().limit_series(limits.series);
         engine.shared.sync_after_start();
         engine.roller = Some(Roller::start(Arc::clone(&engine.shared))?);
@@ -2319,8 +2321,10 @@ impl Shared {
 
     /// Reads logs into memory, in order.
     ///
-    /// Memory is moved to disk along the way, so that logs of any size can be replayed.
-    fn replay(&self, logs: &[logs::LiveLog]) -> Result<(), EngineError> {
+    /// Memory is moved to disk along the way, so that logs of any size can be replayed. Returns what else those without
+    /// damage say.
+    fn replay(&self, logs: &[logs::LiveLog]) -> Result<Logged, EngineError> {
+        let mut logged = Logged::new();
         // Why the last log couldn't be made durable, if the disk is full.
         let mut last_unsynced = None;
         for (position, log) in logs.iter().enumerate() {
@@ -2360,8 +2364,12 @@ impl Shared {
             };
             // Usually, nothing is damaged, and the log is read once.
             let unclear = UnclearStart::Either;
-            let report = read_for_start(&log.path, log.end, unclear, |write| {
-                if !write.is_after_damage {
+            let mut notes = LogNotes::default();
+            let report = read_for_start(&log.path, log.end, unclear, |intact| {
+                notes.add(&intact);
+                if let Intact::Write(write) = intact
+                    && !write.is_after_damage
+                {
                     apply(write.records);
                 }
             })?;
@@ -2370,14 +2378,16 @@ impl Shared {
             }
             let decision = recovery::decide(&report, log.end);
             match decision {
-                recovery::Decision::Intact => {}
+                recovery::Decision::Intact => notes.keep(log, &report, &mut logged),
                 recovery::Decision::Cut { at } => {
                     let cut = self.cut_log(&log.path, &report, at);
                     put_off(cut, &log.path, is_last, &mut last_unsynced)?;
                 }
                 recovery::Decision::Keep { reason } => {
-                    read_for_start(&log.path, log.end, unclear, |write| {
-                        if write.is_after_damage {
+                    read_for_start(&log.path, log.end, unclear, |intact| {
+                        if let Intact::Write(write) = intact
+                            && write.is_after_damage
+                        {
                             apply(write.records);
                         }
                     })?;
@@ -2421,7 +2431,7 @@ impl Shared {
             // So that the background thread reads them again when someone deletes them.
             self.signals.request();
         }
-        Ok(())
+        Ok(logged)
     }
 
     /// Reads the notes about damaged logs again, for the status, and returns whether there are any. If the directory

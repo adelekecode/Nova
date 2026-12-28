@@ -8,7 +8,7 @@ use std::{
 };
 
 use nova_storage::{
-    DamagedRange, LogEnd, LogReport, LogStart, Mark, UnclearStart, Wal, WalError, WalFrame,
+    DamagedRange, Intact, LogEnd, LogReport, LogStart, Mark, UnclearStart, Wal, WalError, WalFrame,
     inspect, read_for_start,
     sync::watch::{Synced, watch},
 };
@@ -216,8 +216,10 @@ fn written(durability: Durability, count: i64) -> (tempfile::TempDir, Vec<u64>) 
     drop(engine);
     let mut positions = Vec::new();
     let path = logs::path(copy.path(), 0);
-    read_for_start(&path, LogEnd::Open, UnclearStart::Refuse, |write| {
-        positions.push(write.offset);
+    read_for_start(&path, LogEnd::Open, UnclearStart::Refuse, |intact| {
+        if let Intact::Write(write) = intact {
+            positions.push(write.offset);
+        }
     })
     .unwrap();
     (copy, positions)

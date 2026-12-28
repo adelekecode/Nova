@@ -15,12 +15,17 @@ use std::{
     time::Duration,
 };
 
-use nova_storage::{Change, RollupProgress, Segment, WalFrame, read_changes};
+use nova_storage::{RollupProgress, Segment, WalFrame};
 use tracing::{debug, warn};
 
-use super::{RollupRule, round::Halt};
+use super::{RollupRule, needs::first_waiting, round::Halt};
 use crate::{
-    ActiveLog, EngineError, Shared, commands::Command, deletions::Files, last_change::Place, logs,
+    ActiveLog, EngineError, Shared,
+    commands::Command,
+    deletions::Files,
+    last_change::Place,
+    logged::{LogNotes, Logged},
+    logs,
     retention::Cutoffs,
 };
 
@@ -230,6 +235,68 @@ impl Shared {
     pub fn rollups_told(&self) -> Option<HashSet<u64>> {
         let is_following = self.is_following();
         is_following.then(|| self.following.rounds.in_use())
+    }
+
+    /// Returns the rollups whose rounds expired points of a follower wait for, or `None` if this isn't one, so that they
+    /// wait for all.
+    ///
+    /// Nobody would ever say that a rollup doesn't need a point anymore if the primary doesn't say how far it is. And a
+    /// follower can't make its primary calculate values sooner, as a primary does itself on a disk that is almost full.
+    /// The values come from there anyway, so room goes first then.
+    pub fn rollups_waited_for(&self) -> Option<HashSet<u64>> {
+        let told = self.rollups_told()?;
+        let is_short = self.disk_shortage().is_some();
+        Some(if is_short { HashSet::new() } else { told })
+    }
+
+    /// Makes a follower whose disk is almost full stop waiting for the values of periods that a deletion cut, if their
+    /// points have expired and only wait for that. It stores this before any of the points go: otherwise, it would
+    /// calculate a wrong value from those that are left if it became the primary. The values still come from its primary.
+    /// Returns whether there were any.
+    pub fn give_up_waiting_values(&self, expired: &Cutoffs) -> Result<bool, EngineError> {
+        if !self.is_following()
+            || self.disk_shortage().is_none()
+            || self.deletions().waiting().next().is_none()
+        {
+            return Ok(false);
+        }
+        let mut files = self.settled_files()?;
+        if files.notes.is_backup_starting {
+            return Ok(false);
+        }
+        let mut found = Vec::new();
+        for deletion in self.deletions().waiting() {
+            for values in deletion.waiting_values() {
+                let mut rules = expired.rollups().active();
+                let Some(rule) = rules.find(|rule| rule.rollup.name == values.name) else {
+                    continue;
+                };
+                let first = first_waiting(rule, values);
+                let mut series = files
+                    .store
+                    .segments()
+                    .iter()
+                    .flat_map(|segment| segment.series());
+                let is_kept = series.any(|series| {
+                    let last = expired.of(series.key()).saturating_sub(1);
+                    first <= last
+                        && deletion.target().includes(series.key())
+                        && series.blocks(first, last).len() > 0
+                });
+                if is_kept {
+                    found.push((deletion.id(), values.name.clone(), rule.number));
+                }
+            }
+        }
+        for (id, name, number) in &found {
+            self.finish_recalculation(&mut files, *id, (name, Some(*number)))?;
+            warn!(
+                rollup = name,
+                "the disk is almost full, so expired points go before the rollup has calculated the periods again that a \
+                 deletion cut; until the primary sends their values, these periods have none"
+            );
+        }
+        Ok(!found.is_empty())
     }
 
     /// Writes a record of how far each of these rollups is, for replicas, and notes what it said. Those of which nobody
@@ -443,13 +510,14 @@ impl Shared {
     }
 
     /// Finds the records in the logs that a start replays, since what they said is lost otherwise until the next ones.
-    /// Returns how many changes the last log has, and where the last one is.
+    /// Returns how many changes the last log has, and where the last one is. Only logs that `logged` lacks are read.
     ///
     /// The last log must belong to a stream. In others, positions mean something else.
     pub fn note_logged_rounds(
         &self,
         last_log: u64,
         stream: [u8; 16],
+        logged: &Logged,
     ) -> Result<(u64, Option<Place>), EngineError> {
         let has_rollups = self.rules.get().rollups().has_any();
         let first = if has_rollups {
@@ -457,47 +525,37 @@ impl Shared {
         } else {
             last_log
         };
-        let (mut changes, mut last_change) = (0, None);
+        let mut last = (0, None);
         for number in first..=last_log {
-            let path = logs::path(&self.directory, number);
-            if number < last_log && !path.exists() {
-                continue;
-            }
-            let (mut position, mut rounds) = (None, Vec::new());
-            (changes, last_change) = (0, None);
-            let mut offset = 0;
-            let read = read_changes(&path, 0, u64::MAX, |after, change| {
-                match change {
-                    Change::Position(at) => {
-                        position = Some(at.position).filter(|_| at.stream == stream);
-                    }
-                    Change::Write(_) => {
-                        let command = change.command().filter(|_| has_rollups);
-                        let command = command.filter(|command| Command::is_round(command));
-                        if let Some(Ok(Command::FinishRound(round))) = command.map(Command::decode)
-                        {
-                            rounds.push((round, changes));
-                        }
-                        changes += 1;
-                        last_change = Some(Place { offset, changes: 1 });
-                    }
+            let read;
+            let notes = if let Some(notes) = logged.get(&number) {
+                notes
+            } else {
+                let path = logs::path(&self.directory, number);
+                if number < last_log && !path.exists() {
+                    continue;
                 }
-                offset = after;
-                true
-            });
-            match read {
-                Ok(_) => {}
-                // The replay has dealt with it.
-                Err(error) if number < last_log => warn!(%error, log = number, "a log has damage"),
-                Err(error) => return Err(error.into()),
-            }
-            for (round, before) in rounds {
-                if let Some(position) = position {
-                    self.note_round(&round, position + before, number);
+                let (notes, result) = LogNotes::read(&path);
+                match result {
+                    Ok(()) => {}
+                    // The replay has dealt with it.
+                    Err(error) if number < last_log => {
+                        warn!(%error, log = number, "a log has damage");
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                read = notes;
+                &read
+            };
+            last = (notes.changes, notes.last_change);
+            let position = notes.position.filter(|at| at.stream == stream);
+            if let Some(at) = position.filter(|_| has_rollups) {
+                for (round, before) in &notes.rounds {
+                    self.note_round(round, at.position + before, number);
                 }
             }
         }
-        Ok((changes, last_change))
+        Ok(last)
     }
 
     /// Does what the records said, as far as that is possible now: records which segments the rollups are done with, and

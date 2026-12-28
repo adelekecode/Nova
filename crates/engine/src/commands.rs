@@ -16,6 +16,7 @@ use crate::{
     ActiveLog, Description, EngineError, RetentionRule, Rollup, RollupFunctions, RollupOutput,
     Shared, WalError,
     deletions::{Request, deletion_of},
+    logged::Logged,
     logs,
     replication::command_text,
     rollups::{FinishedRound, Rollups, series_of},
@@ -293,6 +294,11 @@ impl Command {
     /// Returns whether an encoded command deletes points.
     fn is_encoded_deletion(encoded: &[u8]) -> bool {
         matches!(encoded.first(), Some(&(DELETE_SERIES | DELETE_MATCHING)))
+    }
+
+    /// Returns whether two encoded commands that follow each other directly can have been carried out together.
+    pub fn are_joined(before: &[u8], after: &[u8]) -> bool {
+        Self::is_encoded_deletion(before) && Self::is_encoded_deletion(after)
     }
 
     /// Returns whether it deletes points, which starts a new log.
@@ -573,12 +579,14 @@ impl Shared {
     /// Carries out the last change of the last log if it is a command that the files lack, because the process ended
     /// in between. Deletions that were carried out together are the last changes together: the file lacks all of them, or
     /// none.
-    pub fn finish_last_command(&self) -> Result<(), EngineError> {
+    pub fn finish_last_command(&self, logged: &Logged) -> Result<(), EngineError> {
         let mut log = self.lock_log();
-        let path = logs::path(&self.directory, log.number);
-        let payloads = Wal::last_commands(path, |before, after| {
-            Command::is_encoded_deletion(before) && Command::is_encoded_deletion(after)
-        })?;
+        let payloads = if let Some(notes) = logged.get(&log.number) {
+            notes.last_commands.clone()
+        } else {
+            let path = logs::path(&self.directory, log.number);
+            Wal::last_commands(path, Command::are_joined)?
+        };
         let commands = payloads.iter().map(|payload| Command::decode(payload));
         let commands = commands.collect::<Result<Vec<_>, _>>()?;
         let Some(last) = commands.last() else {
