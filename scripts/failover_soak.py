@@ -99,11 +99,12 @@ def clock(seconds):
 
 class Server(partition.Server):
     expiry_delay_ms = upgrade_soak.EXPIRY_DELAY_MS
+    segment_age_ms = upgrade_soak.SEGMENT_AGE_MS
 
     def settings(self):
         # Points move to disk and expire soon, so that expired points leave the segments while the run goes on.
         return (super().settings() + f"expiry_delay_ms = {self.expiry_delay_ms}\n"
-                f"max_segment_age_ms = {upgrade_soak.SEGMENT_AGE_MS}\n")
+                f"max_segment_age_ms = {self.segment_age_ms}\n")
 
     def reader(self):
         """The same server as the upgrade soak sees one, to write, delete and read the rollup."""
@@ -207,13 +208,17 @@ class Rollups:
         self.check_expiring_rollup(named, confirmed.timestamps[0], confirmed.timestamps[-1])
         # How often a replica carried out a deletion that cut periods whose points it had removed in part, so that it
         # has no values for them until those of its primary come.
-        cut = sum(
-            1 for voter in self.soak.data_voters()
-            for line in (self.soak.servers[voter].directory / "nova.log").read_text(errors="replace").splitlines()
-            if upgrade_soak.CUT_WITHOUT_VALUES in line
-        )
-        print(f"a server logged {cut} times that a deletion cut periods whose points had expired there in part"
-              if cut else "a deletion never cut periods whose points had expired in part on a server", flush=True)
+        cut = {
+            voter: sum(
+                1 for line in (self.soak.servers[voter].directory / "nova.log").read_text(errors="replace").splitlines()
+                if upgrade_soak.CUT_WITHOUT_VALUES in line
+            )
+            for voter in self.soak.data_voters()
+        }
+        print("a deletion cut periods whose points had expired there in part: " + ", ".join(
+            f"voter {voter} ({self.soak.servers[voter].segment_age_ms} ms in memory) {count} times"
+            for voter, count in cut.items()) if any(cut.values()) else
+            "a deletion never cut periods whose points had expired in part on a server", flush=True)
 
 
 class Soak(partition.Cluster):
@@ -228,6 +233,7 @@ class Soak(partition.Cluster):
                         for voter in range(3)]
         for voter, server in enumerate(self.servers):
             server.expiry_delay_ms = options.expiry_delays[voter % len(options.expiry_delays)]
+            server.segment_age_ms = options.segment_ages[voter % len(options.segment_ages)]
         self.stopping = threading.Event()
         self.writers = [partition.Writer(voter, server.address, self.stopping)
                         for voter, server in enumerate(self.servers)]
@@ -532,6 +538,10 @@ def main():
     parser.add_argument("--no-witness", action="store_true", help="three servers with data instead of two and a witness")
     parser.add_argument("--seed", type=int, default=None, help="for the faults, to repeat a run")
     parser.add_argument("--retention", default="30s", help="of the metric with a rollup and deletions")
+    parser.add_argument("--segment-ages", default=str(upgrade_soak.SEGMENT_AGE_MS),
+                        type=lambda text: [int(part) for part in text.split(",")],
+                        help="max_segment_age_ms of each voter in turn, such as 2000,10000: a replica whose segments "
+                             "reach the disk sooner than its primary's can remove expired points first")
     parser.add_argument("--expiry-delays", default=str(upgrade_soak.EXPIRY_DELAY_MS),
                         type=lambda text: [int(part) for part in text.split(",")],
                         help="expiry_delay_ms of each voter in turn, such as 1000,8000: a replica whose delay is "
@@ -549,6 +559,9 @@ def main():
     delays = [options.expiry_delays[voter % len(options.expiry_delays)] for voter in range(3)]
     print("expiry delays: " + ", ".join(f"voter {voter} {delay} ms" for voter, delay in enumerate(delays))
           + ("" if len(set(delays)) > 1 else ", the same everywhere"), flush=True)
+    ages = [options.segment_ages[voter % len(options.segment_ages)] for voter in range(3)]
+    print("most time that points stay in memory: " + ", ".join(f"voter {voter} {age} ms" for voter, age in enumerate(ages))
+          + ("" if len(set(ages)) > 1 else ", the same everywhere"), flush=True)
 
     soak = Soak(options, work)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
