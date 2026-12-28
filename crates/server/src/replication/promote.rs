@@ -280,6 +280,26 @@ impl Hub {
                 ));
             }
         }
+        if !force {
+            // The primary would hand over, and this replica couldn't take over: the primary stays the primary.
+            let hub = Arc::clone(self);
+            let tried = tokio::task::spawn_blocking(move || hub.try_storage())
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|tried| tried)
+                .map_err(|error| format!("{error:#}"));
+            if let Some(voting) = self.voting.as_ref() {
+                voting.note_trial(tried.as_ref().err().cloned());
+            }
+            if let Err(error) = tried {
+                return Err(Refusal::new(
+                    "PROMOTE_FAILED",
+                    format!(
+                        "this replica can't store what taking over needs, so the primary stays the primary: {error}"
+                    ),
+                ));
+            }
+        }
         if through_voters && force {
             // The primary is gone, or the person decided not to wait for it: the voters still choose.
             let (term, id) = self.stand(true).await?;
