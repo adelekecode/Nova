@@ -71,6 +71,9 @@ pub struct Wal {
     ends_with_mark: bool,
     /// See [`Wal::refuse_writes`].
     is_kept: bool,
+    /// The time in its marks, if a test gives it.
+    #[cfg(feature = "watch-sync")]
+    given_ms: Option<i64>,
 }
 
 /// How far a log was synchronized. It is shared with its [`LogSync`].
@@ -83,6 +86,14 @@ struct Synced {
     /// Whether such a failure was for lack of space, and whether one was for another reason.
     has_failed_for_space: AtomicBool,
     has_failed_otherwise: AtomicBool,
+}
+
+/// Returns the time of the system, in Unix milliseconds.
+fn system_ms() -> i64 {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
 }
 
 impl Synced {
@@ -487,6 +498,10 @@ impl Wal {
         let mut wal = Self::with(file, format, len);
         // Its last mark can be from long before this start, so the first write gets one of its own.
         wal.ends_with_mark = len > START_BYTES as u64;
+        #[cfg(feature = "watch-sync")]
+        {
+            wal.given_ms = sync::watch::given(path, false).map(|given| given.time_ms);
+        }
         Ok(wal)
     }
 
@@ -509,6 +524,8 @@ impl Wal {
             marked: synced,
             ends_with_mark: false,
             is_kept: false,
+            #[cfg(feature = "watch-sync")]
+            given_ms: None,
         }
     }
 
@@ -540,7 +557,15 @@ impl Wal {
         if file_len(path)?.is_some() && Self::has_writes(path)? {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
-        let salt = format::random_salt()?;
+        #[cfg(feature = "watch-sync")]
+        let given = sync::watch::given(path, true);
+        #[cfg(feature = "watch-sync")]
+        let (salt, time_ms) = match given {
+            Some(given) => (given.salt, given.time_ms),
+            None => (format::random_salt()?, system_ms()),
+        };
+        #[cfg(not(feature = "watch-sync"))]
+        let (salt, time_ms) = (format::random_salt()?, system_ms());
         let unfinished = repair::with_suffix(path, UNFINISHED_LOG_SUFFIX);
         // After an attempt whose synchronization failed, the system can have dropped its pages for good, even if the next
         // one succeeds. So each attempt begins with a new file.
@@ -558,12 +583,9 @@ impl Wal {
             start.extend_from_slice(&payload);
         }
         if let Some(follows) = follows {
-            let time = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
             let payload = payload::encode_mark(Mark {
                 synced: start.len() as u64,
-                time_ms: i64::try_from(time.as_millis()).unwrap_or(i64::MAX),
+                time_ms,
                 is_last: false,
                 previous: None,
                 follows: Some(follows),
@@ -586,6 +608,10 @@ impl Wal {
         wal.synced.len.store(wal.len, Ordering::Relaxed);
         wal.marked = wal.len;
         wal.ends_with_mark = follows.is_some();
+        #[cfg(feature = "watch-sync")]
+        {
+            wal.given_ms = given.map(|given| given.time_ms);
+        }
         Ok(wal)
     }
 
@@ -988,14 +1014,15 @@ impl Wal {
 
     /// Returns what a mark would say now, or `None` if the log can't have marks.
     fn next_mark(&self, is_last: bool) -> Option<Mark> {
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+        #[cfg(feature = "watch-sync")]
+        let time_ms = self.given_ms.unwrap_or_else(system_ms);
+        #[cfg(not(feature = "watch-sync"))]
+        let time_ms = system_ms();
         let synced = self.synced.len.load(Ordering::Relaxed);
         let can_mark = !self.synced.has_failed.load(Ordering::Relaxed) && self.takes_writes();
-        can_mark.then(|| Mark {
+        can_mark.then_some(Mark {
             synced,
-            time_ms: i64::try_from(time.as_millis()).unwrap_or(i64::MAX),
+            time_ms,
             is_last,
             previous: None,
             follows: None,

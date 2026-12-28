@@ -60,8 +60,9 @@ before. [The limits](.github/workflows/ci.yml) are at the end of the coverage jo
 
 Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, ThreadSanitizer, and the long tests of crashes, power
 loss, and random cases, and measures [slow disks](scripts/README.md#slow-disks). Other runs of those tests check one
-state of each kind and fewer random cases; set `NOVA_LONG_TESTS=1` to run them all. To run them for a branch, start the workflows "Scheduled checks"
-and "Slow disks" by hand.
+state of each kind and fewer random cases; set `NOVA_LONG_TESTS=1` to run them all. To run them for a branch, start the
+workflows "Scheduled checks" and "Slow disks" by hand. The tests of power loss print `NOVA_TEST_SEED`; set it to the
+same number to get the same states again.
 
 ## Other tools
 
