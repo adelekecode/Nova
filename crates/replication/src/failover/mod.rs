@@ -335,6 +335,12 @@ impl Node {
             && now < self.primary_seen_at + timing.lease_ms + timing.extra_ms
     }
 
+    /// Returns for how long no primary reached this voter, which is the time since it started if none did.
+    #[must_use]
+    pub const fn primary_silent_ms(&self, now: Millis) -> Millis {
+        now.saturating_sub(self.primary_seen_at)
+    }
+
     /// Returns the voters that refused it in its last candidacy, and why, until it wins or follows a primary.
     pub fn refusals(&self) -> impl Iterator<Item = (usize, Reason)> + '_ {
         self.refused

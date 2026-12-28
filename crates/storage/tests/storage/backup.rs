@@ -581,3 +581,30 @@ fn a_restore_links_only_segments_that_are_as_the_list_says() {
         }
     }
 }
+
+/// Where a segment can't become a link, as on a file system without them, it is copied instead, and is the same as the
+/// backup's. Here a file in the way of the link takes the place of such a file system.
+#[cfg(unix)]
+#[test]
+fn a_segment_that_cant_be_linked_is_copied() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (directory, backup) = backup();
+    let target = tempdir().unwrap();
+    let mut writer = RestoreWriter::start(directory.path(), target.path(), 0).unwrap();
+    writer.link_checked_segments();
+    let segment = backup
+        .files
+        .iter()
+        .find(|entry| matches!(entry.file, BackupFile::Segment(_)))
+        .unwrap();
+    let (from, to) = (
+        segment.file.path(directory.path()),
+        segment.file.path(target.path()),
+    );
+    fs::write(&to, b"in the way").unwrap();
+    writer.copy(segment).unwrap();
+    assert_eq!(fs::read(&to).unwrap(), fs::read(&from).unwrap());
+    let (from, to) = (fs::metadata(&from).unwrap(), fs::metadata(&to).unwrap());
+    assert_ne!(from.ino(), to.ino());
+}

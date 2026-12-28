@@ -2,7 +2,11 @@ Nova is young. Much of it works well and is tested hard, and some things that yo
 
 ## Keep another copy
 
-**The console makes no backups.** When Nova says that a point is stored, it survives a crash or a restart of the database. If the whole machine fails at once, the points of about the last second can be lost, and if its disk is lost, so is your data. If you delete a database, nobody can bring it back.
+**Don't let the console be the only place for numbers that you can't lose.** When Nova says that a point is stored, it survives a crash or a restart of the database. If the whole machine fails at once, the points of about the last second can be lost.
+
+In case the server loses its disk, a console can back up every database once a night, encrypted, if whoever runs it has set that up. A database whose files are gone then comes back from its last backup by itself, and the console tells you the time of that backup. Points that were written after it are missing. Without a backup, the database starts empty.
+
+These backups are for accidents of the server, and not for a mistake of your own: you can't make, download, or restore one. If you delete a database, nobody can bring it back, and its backups are deleted after about 8 days.
 
 So use Nova for numbers that you could do without, or that you have somewhere else as well. The formats of its files will still change before the first release.
 
@@ -10,7 +14,7 @@ So use Nova for numbers that you could do without, or that you have somewhere el
 
 | Missing | What it means for you |
 | --- | --- |
-| Backups | To keep a copy of every point, ask for them with your own program and store them. **Export** on the [Data page](query-data#export) saves the rows that are loaded, which is enough for a small metric. |
+| Backups of your own | To keep a copy of every point, ask for them with your own program and store them. **Export** on the [Data page](query-data#export) saves the rows that are loaded, which is enough for a small metric. |
 | Deleting single points | You can replace a wrong value by [writing the same time again](write#one-value-for-each-moment). Everything else expires by itself, or goes with the whole database. [A Nova of your own](deleting) can delete points. |
 | Choosing how long points are kept | Every database keeps them for {{limits.retention_ms}}. [A Nova of your own](retention) has limits for everything, or for some series. |
 | Rollups | A value per hour that stays when the points expire is only possible in [a Nova of your own](rollups). |

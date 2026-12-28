@@ -24,6 +24,9 @@ mod manifest;
 mod merge;
 pub mod needs;
 pub mod position;
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub mod read_faults;
 mod repair;
 mod restore;
 mod rollups;
@@ -86,7 +89,7 @@ pub use lost::{
 pub use manifest::RequiredFiles;
 pub use merge::{Keep, SegmentMerge};
 pub use nova_wal::{
-    Change, DamagedRange, IntactWrite, LogEnd, LogPosition, LogRepair, LogReport, LogStart,
+    Change, DamagedRange, Intact, IntactWrite, LogEnd, LogPosition, LogRepair, LogReport, LogStart,
     LogSync, Mark, Moment, MomentsEnd, Previous, RepairOptions, UNFINISHED_LOG_SUFFIX,
     UnclearStart, UnknownRecords, Wal, WalError, WalFrame, WalRecord, cut, inspect, read_changes,
     read_for_start, read_moments, repair, sync,
@@ -94,7 +97,7 @@ pub use nova_wal::{
 pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LossNotes, LostBlock,
     MigratedSegment, MisdescribedBlock, RepairedSegment, SegmentCheck, check_segments,
-    live_segments, migrate_segment, repair_segments,
+    check_segments_with, live_segments, migrate_segment, repair_segments,
 };
 pub use restore::RestoreWriter;
 pub use rollups::{DeletedValues, RollupFunctions, RollupOutput, RollupProgress, StoredRollup};
@@ -103,7 +106,7 @@ pub use segment::{
     BlockPoints, MAX_OPEN_FILES, NEWEST_VERSION as NEWEST_SEGMENT_VERSION, OpenFiles, Segment,
     SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, segment_version, verify_segment,
 };
-pub use segment_copy::{CopiedSegment, copy_segment};
+pub use segment_copy::{CopiedSegment, LackingBlock, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{
     ListedSegment, MAX_SEGMENT_NUMBER, MAX_START_NUMBER, SegmentStore, UnusableSegment,

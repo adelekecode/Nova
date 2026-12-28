@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    fs, io,
+    fs,
+    io::{self, Write as _},
     path::Path,
     sync::{
         Arc,
@@ -22,6 +23,8 @@ use crate::{
     checkpoint::{Stage, tests::is_long},
     commands::Command,
     copies::install_copy,
+    logged::READ_AGAIN,
+    logs,
     replication::tests::changes_after,
     retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, wait_until},
     rollups::{
@@ -334,6 +337,54 @@ fn a_replica_knows_after_a_restart_and_goes_on_as_a_primary() {
     assert!(now_done >= done - 1, "{now_done} of {done}");
 }
 
+/// Every start in the tests compares what it noted with what the log has. This checks that it relies on that, and
+/// reads the log again if something was wrong with it.
+#[test]
+fn a_start_reads_a_log_again_only_if_it_was_damaged() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        segment_points: 10,
+        ..forever()
+    };
+    let engine = setup.open_replicated(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    for hour in 0..5 {
+        for minute in 0..4 {
+            let time = START + hour * HOUR + minute * MINUTE;
+            write_values(&engine, "cpu", [(time, 1.0), (time + 1, 2.0)]);
+        }
+        settle(&setup, &engine);
+    }
+    engine.delete_series(key("cpu"), START, START + 1).unwrap();
+    write_values(&engine, "cpu", [(START, 3.0)]);
+    // The values that the deletion removed are calculated again in the background. The log gets a record of that
+    // afterwards, at the end of the same round.
+    assert!(engine.finish_deleted_values(Duration::from_secs(60)));
+    roll(&engine);
+    let state = |engine: &Engine| {
+        let log = engine.shared.lock_log();
+        let position = log.position.map(|position| position + log.changes);
+        (log.number, position)
+    };
+    let before = state(&engine);
+    assert!(before.1.is_some_and(|position| position > 20));
+    drop(engine);
+
+    for is_cut in [false, true, false] {
+        if is_cut {
+            // As a write that was interrupted leaves it.
+            let path = logs::path(directory.path(), before.0);
+            let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+            log.write_all(&[1, 2, 3]).unwrap();
+        }
+        READ_AGAIN.set(0);
+        let engine = setup.open_replicated(directory.path());
+        assert_eq!(READ_AGAIN.get(), usize::from(is_cut));
+        assert_eq!(state(&engine), before, "{is_cut}");
+        drop(engine);
+    }
+}
+
 /// Returns how many points the segments have that the first rollup is done with.
 fn points_done(engine: &Engine) -> u64 {
     let files = engine.shared.lock_files();
@@ -415,11 +466,22 @@ fn a_replica_knows_when_a_deletion_is_dealt_with() {
 }
 
 /// Returns a primary and a replica whose points expire after a day, with a rollup that keeps its values.
-fn expiring() -> (Setup, Engine, Engine, (TempDir, TempDir)) {
+fn expiring() -> Servers {
+    expiring_with(|_| Ok(()), |_| Ok(()))
+}
+
+type Servers = (Setup, Engine, Engine, (TempDir, TempDir));
+
+/// Does what [`expiring`] does, and calls a function at every stage of the primary, and one at every stage of the
+/// replica.
+fn expiring_with(
+    on_primary: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    on_replica: impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+) -> Servers {
     let directories = (tempdir().unwrap(), tempdir().unwrap());
     let setup = Setup::default();
-    let primary = setup.open_replicated(directories.0.path());
-    let replica = setup.open_following(directories.1.path());
+    let primary = setup.open_replicated_with(directories.0.path(), on_primary);
+    let replica = setup.open_following_with(directories.1.path(), on_replica);
     primary.set_rollup(rollup("cpu", MINUTE)).unwrap();
     (setup, primary, replica, directories)
 }
@@ -656,12 +718,17 @@ fn set_free(setup: &Setup, bytes: u64, engines: [&Engine; 2]) {
     }
 }
 
-/// Returns what [`expiring`] does, and the start of a minute with points of 1, 2, 4, 8, and 16. All but the last have
-/// expired and are gone from the replica, although no record said that the rollup has them. Its primary is older and
-/// writes none, or the disk of the replica is almost full.
-fn half_expired(is_older: bool) -> (Setup, Engine, Engine, (TempDir, TempDir), i64) {
+/// Returns what [`expiring`] does, and the start of a minute with points of 1, 2, 4, 8, and 16. The replica has their
+/// values, but no record said so. If its primary is older, it never wrote one.
+fn with_minute(is_older: bool) -> (Setup, Engine, Engine, (TempDir, TempDir), i64) {
+    with_minute_on(expiring(), is_older)
+}
+
+fn with_minute_on(
+    (setup, primary, replica, directories): Servers,
+    is_older: bool,
+) -> (Setup, Engine, Engine, (TempDir, TempDir), i64) {
     let case = if is_older { "older" } else { "full" };
-    let (setup, primary, replica, directories) = expiring();
     // Expires with the points of `cpu` that were written together with it. Those can be merged with others that stay, and
     // such a segment is only written again soon if more of it goes than stays.
     let write_with_more = |points: [(i64, f64); 4]| {
@@ -701,7 +768,21 @@ fn half_expired(is_older: bool) -> (Setup, Engine, Engine, (TempDir, TempDir), i
     settle(&setup, &primary);
     assert!(send_all(&primary, &replica, false) > 0, "{case}");
     assert_eq!(count(&replica, "cpu"), 12, "{case}");
+    (setup, primary, replica, directories, minute)
+}
 
+/// Returns what [`with_minute`] does, after all points of the minute but the last have expired and are gone from the
+/// replica. Its primary is older, or the disk of the replica is almost full.
+fn half_expired(is_older: bool) -> (Setup, Engine, Engine, (TempDir, TempDir), i64) {
+    half_expired_on(expiring(), is_older)
+}
+
+fn half_expired_on(
+    servers: Servers,
+    is_older: bool,
+) -> (Setup, Engine, Engine, (TempDir, TempDir), i64) {
+    let case = if is_older { "older" } else { "full" };
+    let (setup, primary, replica, directories, minute) = with_minute_on(servers, is_older);
     // Written by the primary, or the replica would take its next change for one that it has.
     let now = minute + 30_000 + DAY;
     let points = (0..4).map(|index| (now - 3 + index, 0.0));
@@ -763,34 +844,492 @@ fn a_stored_value_counts_when_some_points_of_its_period_have_expired() {
     }
 }
 
+/// Gives a replica what it lacks up to the first deletion.
+fn send_deletion(primary: &Engine, replica: &Engine) {
+    let changes = changes_after(primary, replica.replication_position().unwrap());
+    let is_deletion = |payload: &Vec<u8>| {
+        let frame = WalFrame::from_payload(payload).unwrap();
+        let command = frame
+            .command()
+            .map(|command| Command::decode(command).unwrap());
+        command.is_some_and(|command| command.deletes())
+    };
+    let deletion = changes.iter().position(is_deletion).unwrap();
+    replica.apply_changes(&changes[..=deletion]).unwrap();
+}
+
+fn sums(engine: &Engine) -> Vec<String> {
+    aggregate(engine, "cpu:1m", Function::Sum, MINUTE)
+}
+
+fn has_waiting(engine: &Engine) -> bool {
+    engine.shared.deletions().waiting().count() > 0
+}
+
 /// A primary keeps whole periods, so it can calculate a value again after a deletion for which a replica lacks points. The
-/// replica stores nothing then, and says that it needs a copy, since what it has left would give a wrong value.
+/// replica carries the deletion out all the same. It never calculates that period, since what it has left would give a
+/// wrong value, and takes the one of its primary, also after a restart in between.
 #[test]
-fn a_deletion_in_a_period_whose_points_have_expired_on_a_replica_needs_a_copy() {
-    for is_older in [true, false] {
-        let (setup, primary, replica, _directories, minute) = half_expired(is_older);
+fn a_replica_carries_out_a_deletion_in_a_period_whose_points_have_expired_there() {
+    for (is_older, is_restarted) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("older primary: {is_older}, restarted: {is_restarted}");
+        let (setup, primary, mut replica, directories, minute) = half_expired(is_older);
         set_free(&setup, 1 << 40, [&primary, &replica]);
+        assert_eq!(
+            sums(&replica),
+            minutes(&[(START, 4.0), (minute, 31.0)]),
+            "{case}"
+        );
         primary
             .delete_series(key("cpu"), minute + 45_000, minute + MINUTE - 1)
             .unwrap();
-        let sums = |engine| aggregate(engine, "cpu:1m", Function::Sum, MINUTE);
-        let expected = |sum| {
-            let points = [Point::new(START, 4.0), Point::new(minute, sum)];
-            [format!("{:?} {points:?}", key("cpu").labels)]
-        };
 
-        let changes = changes_after(&primary, replica.replication_position().unwrap());
-        let error = replica.apply_changes(&changes).unwrap_err();
-        assert!(error.needs_copy(), "older: {is_older}, {error}");
-        assert!(replica.replication_position() < primary.replication_position());
-        assert_eq!(sums(&replica), expected(31.0), "older: {is_older}");
+        // The value of all points goes with the deletion.
+        let without = minutes(&[(START, 4.0)]);
+        send_deletion(&primary, &replica);
+        assert_eq!(sums(&replica), without, "{case}");
+        assert!(!has_waiting(&replica), "{case}");
+        if is_restarted {
+            drop(replica);
+            replica = setup.open_following(directories.1.path());
+        }
+        let_it_run(&replica);
+        roll(&replica);
+        assert_eq!(sums(&replica), without, "{case}");
 
         settle(&setup, &primary);
-        let directory = tempdir().unwrap();
-        let replica = join(&setup, &primary, directory.path());
-        assert_eq!(sums(&primary), expected(15.0), "older: {is_older}");
-        assert_eq!(sums(&replica), expected(15.0), "older: {is_older}");
+        let right = minutes(&[(START, 4.0), (minute, 15.0)]);
+        assert_eq!(sums(&primary), right, "{case}");
+        send_all(&primary, &replica, !is_older);
+        assert_eq!(sums(&replica), right, "{case}");
+        assert_eq!(
+            replica.replication_position(),
+            primary.replication_position(),
+            "{case}"
+        );
+        replica.set_following(false);
+        settle(&setup, &replica);
+        assert_eq!(sums(&replica), right, "{case}, as the primary");
     }
+}
+
+/// If a replica becomes the primary before the value of such a period came, the period has none. One that the same deletion
+/// cut and whose points are all there is calculated as ever.
+#[test]
+fn a_new_primary_calculates_only_the_cut_periods_that_it_has_all_points_of() {
+    for is_older in [true, false] {
+        let (setup, primary, replica, directories, minute) = half_expired(is_older);
+        set_free(&setup, 1 << 40, [&primary, &replica]);
+        let later = minute + 10 * MINUTE;
+        write_values(
+            &primary,
+            "cpu",
+            [(later + 10_000, 5.0), (later + 40_000, 7.0)],
+        );
+        settle(&setup, &primary);
+        send_all(&primary, &replica, !is_older);
+        // One of the points that the replica still has of the first period stays.
+        primary
+            .delete_series(key("cpu"), minute + 50_500, later + 30_000)
+            .unwrap();
+        send_deletion(&primary, &replica);
+        let expected = minutes(&[(START, 4.0), (later, 7.0)]);
+        assert_eq!(sums(&replica), expected, "older: {is_older}");
+        assert!(has_waiting(&replica), "older: {is_older}");
+
+        replica.set_following(false);
+        settle(&setup, &replica);
+        assert!(!has_waiting(&replica), "older: {is_older}");
+        assert_eq!(sums(&replica), expected, "older: {is_older}");
+        drop(replica);
+        let replica = setup.open_replicated(directories.1.path());
+        settle(&setup, &replica);
+        assert_eq!(sums(&replica), expected, "older: {is_older}, restarted");
+    }
+}
+
+/// A replica can end between the record of a deletion in its log and the list of deletions. The next start carries it out
+/// again, as a replica or as the primary, and knows as well which periods it can't calculate.
+#[test]
+fn a_start_carries_out_such_a_deletion_again_in_either_role() {
+    for is_following in [true, false] {
+        let is_failing = Arc::new(AtomicBool::new(false));
+        let call = failing_at(Stage::DeletionStored, &is_failing);
+        let servers = expiring_with(|_| Ok(()), call);
+        let (setup, primary, replica, directories, minute) = half_expired_on(servers, true);
+        primary
+            .delete_series(key("cpu"), minute + 45_000, minute + MINUTE - 1)
+            .unwrap();
+        is_failing.store(true, SeqCst);
+        let changes = changes_after(&primary, replica.replication_position().unwrap());
+        let error = replica.apply_changes(&changes).unwrap_err();
+        assert_eq!(error.code(), "IO", "{error}");
+        assert_eq!(replica.shared.deletions().iter().count(), 0);
+        drop(replica);
+
+        let replica = if is_following {
+            setup.open_following(directories.1.path())
+        } else {
+            setup.open_replicated(directories.1.path())
+        };
+        assert_eq!(replica.shared.deletions().iter().count(), 1);
+        assert!(!has_waiting(&replica), "following: {is_following}");
+        settle(&setup, &replica);
+        let without = minutes(&[(START, 4.0)]);
+        assert_eq!(sums(&replica), without, "following: {is_following}");
+        if is_following {
+            settle(&setup, &primary);
+            send_all(&primary, &replica, false);
+            let right = minutes(&[(START, 4.0), (minute, 15.0)]);
+            assert_eq!(sums(&replica), right);
+        }
+    }
+}
+
+/// If the list of deletions can't be stored at first, points can expire before the next attempt. What counts is what is
+/// there when it is stored.
+#[test]
+fn points_can_expire_before_a_deletion_is_stored() {
+    let is_failing = Arc::new(AtomicBool::new(false));
+    let call = failing_at(Stage::DeletionStored, &is_failing);
+    let servers = expiring_with(|_| Ok(()), call);
+    let (setup, primary, replica, _directories, minute) = with_minute_on(servers, true);
+    let now = minute + 30_000 + DAY;
+    write_values(&primary, "now", (0..4).map(|index| (now - 3 + index, 0.0)));
+    send_all(&primary, &replica, false);
+    primary
+        .delete_series(key("cpu"), minute + 50_000, minute + 50_000)
+        .unwrap();
+    is_failing.store(true, SeqCst);
+    let changes = changes_after(&primary, replica.replication_position().unwrap());
+    assert_eq!(replica.apply_changes(&changes).unwrap_err().code(), "IO");
+    setup.clock.advance(now - setup.clock.now().wall);
+    replica.note_primary_time(setup.clock.now().wall);
+    wait_until("the first half to go", || {
+        replica.shared.signals.request();
+        count(&replica, "cpu") <= 4
+    });
+    is_failing.store(false, SeqCst);
+    wait_until("the deletion", || {
+        replica.shared.retry_unfinished();
+        replica.shared.deletions().iter().count() == 1
+    });
+    assert!(!has_waiting(&replica));
+    let without = minutes(&[(START, 4.0)]);
+    assert_eq!(sums(&replica), without);
+    replica.set_following(false);
+    settle(&setup, &replica);
+    assert_eq!(sums(&replica), without, "as the primary");
+}
+
+/// A value that the primary calculated before a deletion, but didn't store yet, never comes after it: the primary
+/// calculates it again. So whatever comes to a replica after the deletion is right.
+#[test]
+fn no_value_from_before_a_deletion_comes_after_it() {
+    let (is_held, is_reached) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pause = {
+        let (is_held, is_reached) = (Arc::clone(&is_held), Arc::clone(&is_reached));
+        move |stage| {
+            while stage == Stage::RollupCalculated && is_held.load(SeqCst) {
+                is_reached.store(true, SeqCst);
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let servers = expiring_with(pause, |_| Ok(()));
+    let (setup, primary, replica, _directories, minute) = half_expired_on(servers, true);
+    // A point that arrives late makes the primary calculate the value again, with the point of 16.
+    is_held.store(true, SeqCst);
+    let held = Held(Arc::clone(&is_held));
+    write_values(&primary, "cpu", [(minute + 35_000, 100.0)]);
+    thread::scope(|scope| {
+        scope.spawn(|| settle(&setup, &primary));
+        wait_until("the value with all points", || is_reached.load(SeqCst));
+        primary
+            .delete_series(key("cpu"), minute + 45_000, minute + MINUTE - 1)
+            .unwrap();
+        drop(held);
+    });
+    let right = minutes(&[(START, 4.0), (minute, 115.0)]);
+    assert_eq!(sums(&primary), right);
+
+    send_deletion(&primary, &replica);
+    let without = minutes(&[(START, 4.0)]);
+    assert_eq!(sums(&replica), without);
+    let mut last = without.to_vec();
+    for change in changes_after(&primary, replica.replication_position().unwrap()) {
+        replica.apply_changes(&[change]).unwrap();
+        let found = sums(&replica);
+        assert!(found == last || found == right, "{found:?}");
+        last = found;
+    }
+    assert_eq!(last, right);
+}
+
+/// A deletion leaves periods without a value until they are calculated again, so that comes before the next rollup, however
+/// many have rounds to do.
+#[test]
+fn values_that_a_deletion_removed_come_before_the_rounds_of_other_rollups() {
+    let directory = tempdir().unwrap();
+    let setup = forever();
+    let is_held = Arc::new(AtomicBool::new(false));
+    // Whether the first round of `b` is over, and how many rounds stored values.
+    let (is_reached, stored) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let order = Arc::new(AtomicUsize::new(usize::MAX));
+    let call = {
+        let (is_held, is_reached) = (Arc::clone(&is_held), Arc::clone(&is_reached));
+        let (stored, order) = (Arc::clone(&stored), Arc::clone(&order));
+        move |stage| {
+            match stage {
+                Stage::RollupCalculated if is_reached.load(SeqCst) => {
+                    stored.fetch_add(1, SeqCst);
+                }
+                Stage::RollupCalculated => {
+                    while is_held.load(SeqCst) {
+                        is_reached.store(true, SeqCst);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Stage::RollupRecalculation => {
+                    order.fetch_min(stored.load(SeqCst), SeqCst);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), call);
+    let names = ["a", "b", "c", "d"];
+    for name in names {
+        engine.set_rollup(rollup(name, MINUTE)).unwrap();
+        write_values(&engine, name, [(START, 1.0), (START + 1, 2.0)]);
+    }
+    settle(&setup, &engine);
+    is_held.store(true, SeqCst);
+    let held = Held(Arc::clone(&is_held));
+    for name in names {
+        write_values(
+            &engine,
+            name,
+            [(START + HOUR, 1.0), (START + HOUR + 1, 2.0)],
+        );
+    }
+    thread::scope(|scope| {
+        scope.spawn(|| settle(&setup, &engine));
+        wait_until("the first round", || is_reached.load(SeqCst));
+        engine.delete_series(key("d"), START, START).unwrap();
+        drop(held);
+    });
+    assert_eq!(order.load(SeqCst), 0, "other rounds came first");
+    let sums = aggregate(&engine, "d:1m", Function::Sum, MINUTE);
+    assert_eq!(sums, minutes(&[(START, 2.0), (START + HOUR, 3.0)]));
+}
+
+/// Before a primary hands over, it calculates what deletions removed, since the replica may lack the points.
+#[test]
+fn a_primary_can_wait_for_the_values_that_deletions_removed() {
+    let is_held = Arc::new(AtomicBool::new(false));
+    let pause = {
+        let is_held = Arc::clone(&is_held);
+        move |stage| {
+            while stage == Stage::RollupRecalculation && is_held.load(SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let servers = expiring_with(pause, |_| Ok(()));
+    let (setup, primary, replica, _directories, minute) = half_expired_on(servers, true);
+    assert!(
+        primary.finish_deleted_values(Duration::ZERO),
+        "nothing waits"
+    );
+    is_held.store(true, SeqCst);
+    let held = Held(Arc::clone(&is_held));
+    primary
+        .delete_series(key("cpu"), minute + 45_000, minute + MINUTE - 1)
+        .unwrap();
+    assert!(!primary.finish_deleted_values(Duration::from_millis(50)));
+    drop(held);
+    assert!(primary.finish_deleted_values(Duration::from_secs(60)));
+
+    primary.set_following(true);
+    let last = primary.close_writes().unwrap();
+    send_all(&primary, &replica, false);
+    assert_eq!(replica.replication_position(), Some(last));
+    replica.set_following(false);
+    settle(&setup, &replica);
+    let right = minutes(&[(START, 4.0), (minute, 15.0)]);
+    assert_eq!(sums(&replica), right);
+}
+
+/// Returns the sums of the minutes that have some, as a query by the name of the rollup gives them.
+fn minutes(sums: &[(i64, f64)]) -> [String; 1] {
+    let points = sums.iter().map(|&(start, sum)| Point::new(start, sum));
+    [format!(
+        "{:?} {:?}",
+        key("cpu").labels,
+        points.collect::<Vec<_>>()
+    )]
+}
+
+/// A deletion can cut a period on a replica before its points expire there. If only some of them went then, a server that
+/// becomes the primary would calculate a wrong value from the others, also in place of a right one that has come.
+#[test]
+fn a_replica_never_calculates_a_period_that_a_deletion_cut_from_a_part_of_its_points() {
+    for (is_older, has_value) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("older primary: {is_older}, with the value: {has_value}");
+        let (setup, primary, replica, directories, minute) = with_minute(is_older);
+        assert_eq!(
+            sums(&replica),
+            minutes(&[(START, 4.0), (minute, 31.0)]),
+            "{case}"
+        );
+
+        // The point of 16. What is left after half a minute expires has a sum of 0.
+        primary
+            .delete_series(key("cpu"), minute + 50_000, minute + 50_000)
+            .unwrap();
+        if has_value {
+            settle(&setup, &primary);
+            send_all(&primary, &replica, false);
+        } else {
+            send_deletion(&primary, &replica);
+        }
+        let right = minutes(&[(START, 4.0), (minute, 15.0)]);
+        assert_eq!(sums(&replica), right, "{case}");
+
+        let now = minute + 30_000 + DAY;
+        let points = (0..4).map(|index| (now - 3 + index, 0.0));
+        write_values(&replica, "now", points);
+        if !is_older {
+            // Too little for writes, but a segment can still be written again to remove points from it.
+            set_free(&setup, 7_999, [&primary, &replica]);
+        }
+        setup.clock.advance(now - setup.clock.now().wall);
+        replica.note_primary_time(setup.clock.now().wall);
+        let expected = if is_older {
+            for _ in 0..5 {
+                let_it_run(&replica);
+                assert_eq!(sums(&replica), right, "{case}, after some points expired");
+            }
+            assert!(has_waiting(&replica), "{case}");
+            right
+        } else {
+            // Nothing else makes room, so they go in the end, but not before this server knows that it can't calculate
+            // the value anymore.
+            let expected = if has_value {
+                right.clone()
+            } else {
+                minutes(&[(START, 4.0)])
+            };
+            wait_until("the points to go", || {
+                replica.shared.signals.request();
+                let found = sums(&replica);
+                assert!(found == right || found == expected, "{case}: {found:?}");
+                count(&replica, "cpu") <= 4
+            });
+            assert!(!has_waiting(&replica), "{case}");
+            assert_eq!(sums(&replica), expected, "{case}, after some points went");
+            set_free(&setup, 1 << 40, [&primary, &replica]);
+            expected
+        };
+
+        replica.set_following(false);
+        settle(&setup, &replica);
+        assert_eq!(sums(&replica), expected, "{case}, as the primary");
+        assert!(!has_waiting(&replica), "{case}");
+        drop(replica);
+        let replica = setup.open_replicated(directories.1.path());
+        assert_eq!(sums(&replica), expected, "{case}, after a restart");
+    }
+}
+
+/// While the values of a period that a deletion cut are on their way, a replica calculates them from the points, also if
+/// expired points of other series went, which moves the one time before which the values of the rollup are final.
+#[test]
+fn a_replica_reads_a_period_that_a_deletion_cut_while_points_of_others_go() {
+    let is_held = Arc::new(AtomicBool::new(false));
+    let pause = {
+        let is_held = Arc::clone(&is_held);
+        move |stage| {
+            while stage == Stage::RollupRecalculation && is_held.load(SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    };
+    let setup = Setup {
+        segment_points: 2000,
+        ..forever()
+    };
+    let pair = Pair::new_with(setup, pause);
+    pair.primary.set_rollup(rollup("cpu", HOUR)).unwrap();
+    pair.setup.clock.advance(11 * HOUR);
+    // So many that their segment is written again once they have expired.
+    let many = (0..600).map(|second| {
+        (
+            START + i64::from(second) * 1000,
+            f64::from(second * 7919 % 1009),
+        )
+    });
+    let many: Vec<_> = many.collect();
+    let first: f64 = many.iter().map(|(_, value)| value).sum();
+    write_values(&pair.primary, r#"cpu{n="0"}"#, many);
+    let points = [(START, 2.0), (START + 30 * MINUTE, 3.0)];
+    write_values(&pair.primary, r#"cpu{n="1"}"#, points);
+    write_values(&pair.primary, "other", [(START + 11 * HOUR, 0.0)]);
+    // A round can wait for as long as a period.
+    pair.setup.clock.advance(HOUR);
+    pair.settle();
+    // The replica is done with the first points once a record covers the values that it got after them.
+    write_values(&pair.primary, r#"cpu{n="2"}"#, [(START + 11 * HOUR, 0.0)]);
+    pair.setup.clock.advance(HOUR);
+    pair.settle();
+    let (done, is_told) = places(&pair.replica)[0];
+    assert!(done > 0 && is_told, "{done}");
+    let check = |engine: &Engine, second: f64, when: &str| {
+        for (n, sum) in [("0", first), ("1", second)] {
+            let selector = format!(r#"cpu:1h{{n="{n}"}}"#);
+            let labels = key(&format!(r#"cpu{{n="{n}"}}"#)).labels;
+            let expected = [format!("{labels:?} {:?}", [Point::new(START, sum)])];
+            let found = aggregate(engine, &selector, Function::Sum, HOUR);
+            assert_eq!(found, expected, "{n} {when}");
+        }
+    };
+    check(&pair.replica, 5.0, "before the deletion");
+    let frozen = || pair.replica.rollups()[0].frozen;
+    assert_eq!(frozen(), None);
+
+    let held = Held(Arc::clone(&is_held));
+    is_held.store(true, SeqCst);
+    let cut = (START + 30 * MINUTE, START + 31 * MINUTE);
+    let series = key(r#"cpu{n="1"}"#);
+    pair.primary.delete_series(series, cut.0, cut.1).unwrap();
+    pair.send();
+    check(&pair.replica, 2.0, "after the deletion");
+    pair.primary
+        .set_retention(key_selector("cpu"), "3h".parse().unwrap())
+        .unwrap();
+    pair.send();
+    pair.replica.note_primary_time(pair.setup.clock.now().wall);
+    wait_until("the points of the other series", || {
+        let_it_run(&pair.replica);
+        frozen().is_some_and(|frozen| frozen > START)
+    });
+    check(&pair.replica, 2.0, "while its values wait");
+
+    drop(held);
+    settle(&pair.setup, &pair.primary);
+    pair.send();
+    check(&pair.replica, 2.0, "once its values have come");
 }
 
 /// The first values of a series and the record of the primary's round can come while a read by the name of the rollup has

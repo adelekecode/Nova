@@ -51,12 +51,16 @@ pub fn memory_for(text: &str, is_json: bool) -> usize {
     /// isn't used. A series that is no longer known still has a little memory until the points are stored.
     const POINT: usize =
         2 * size_of::<(u32, Point)>() + size_of::<Series>() + size_of::<Known>() + 32;
+    /// The fewest bytes that a point takes, as in `a 1` and the line after it, or `[1,1],` in JSON.
+    const SHORTEST_POINT: usize = 4;
     // There is a comma in each point, and one between two of them.
     let points = if is_json {
         count(text, b',') / 2
     } else {
         count(text, b'\n')
     };
+    // Empty lines, or commas alone, have no points.
+    let points = points.min(text.len() / SHORTEST_POINT);
     2 * text.len() + (points + 1) * POINT
 }
 
@@ -493,6 +497,16 @@ mod tests {
             let expected = super::memory_for(&text, false);
             assert!(memory <= expected, "{memory} {expected}");
             assert!(expected <= 2 * text.len() + 200 * (text.lines().count() + 1));
+        }
+        // A text without points takes no more than one with as many as can be in it.
+        let most = super::memory_for(&"a 1\n".repeat(1 << 16), false);
+        for (text, is_json) in [("\n", false), (" \n", false), (",", true)] {
+            let text = text.repeat((1 << 18) / text.len());
+            assert!(
+                super::memory_for(&text, is_json) <= most,
+                "{:?}",
+                &text[..1]
+            );
         }
     }
 

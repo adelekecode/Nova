@@ -115,6 +115,8 @@ pub struct NoSpace {
     fails_next: AtomicBool,
     /// What the next synchronization to fail has to be, as [`Self::fail_next_where`] says.
     fails_next_where: Mutex<Option<Condition>>,
+    /// What every synchronization to fail has to be, as [`Self::fail_every_where`] says.
+    fails_every_where: Mutex<Option<Condition>>,
 }
 
 impl NoSpace {
@@ -136,18 +138,11 @@ impl NoSpace {
             is_stopped: AtomicBool::new(false),
             fails_next: AtomicBool::new(false),
             fails_next_where: Mutex::new(None),
+            fails_every_where: Mutex::new(None),
         });
         let watched = Arc::clone(&no_space);
         let watch = watch(move |synced| watched.call(synced));
         (no_space, watch)
-    }
-
-    /// Takes what is in the directory now as durable, for what was made durable without asking the watch, such as with
-    /// [`File::sync_all`].
-    pub fn take_as_durable(&self) {
-        let mut durable = HashMap::new();
-        look_at_all(&self.roots[0], &mut durable);
-        *lock(&self.durable) = durable;
     }
 
     /// Takes nothing as durable, as after the files were copied without synchronizing them: every synchronization of
@@ -175,6 +170,16 @@ impl NoSpace {
         condition: impl Fn(&str, &[String]) -> bool + Send + Sync + 'static,
     ) {
         *lock(&self.fails_next_where) = Some(Box::new(condition));
+    }
+
+    /// Makes every synchronization that needs space and meets `condition` fail, whatever the fault says, until
+    /// [`Self::make_room`] or [`Self::stop`]. The condition gets the same as that of [`Self::fail_next_where`]. This is a
+    /// disk that has no space for one kind of file, which is tried again and again.
+    pub fn fail_every_where(
+        &self,
+        condition: impl Fn(&str, &[String]) -> bool + Send + Sync + 'static,
+    ) {
+        *lock(&self.fails_every_where) = Some(Box::new(condition));
     }
 
     /// Lets every synchronization succeed from now on, and counts none.
@@ -238,6 +243,11 @@ impl NoSpace {
             *chosen = None;
         }
         drop(chosen);
+        let is_chosen = is_chosen
+            || !self.has_room.load(SeqCst)
+                && lock(&self.fails_every_where)
+                    .as_ref()
+                    .is_some_and(|condition| condition(&what, &own_callers()));
         let fails = is_chosen
             || self.fails_next.swap(false, SeqCst)
             || !self.has_room.load(SeqCst)
@@ -264,12 +274,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Returns the first functions of Nova that asked for a synchronization, the innermost first.
+/// Returns the first functions of Nova that asked for a synchronization, the innermost first. There are enough of them
+/// to reach the caller of a log, whose own functions are up to six.
 fn callers() -> String {
     let names = own_callers();
     names
         .iter()
-        .take(5)
+        .take(8)
         .cloned()
         .collect::<Vec<_>>()
         .join(" < ")
@@ -277,23 +288,124 @@ fn callers() -> String {
 
 /// Returns all functions of Nova that asked for a synchronization, the innermost first.
 fn own_callers() -> Vec<String> {
-    let trace = Backtrace::force_capture().to_string();
-    let names = trace.lines().filter_map(|line| {
-        let (number, name) = line.trim().split_once(": ")?;
-        number.parse::<usize>().ok()?;
+    own_functions(&Backtrace::force_capture().to_string())
+}
+
+/// Returns the functions of Nova in a printed backtrace, but not those that watch synchronizations.
+///
+/// With optimization, a function that became a part of its caller has only its last name there, such as `replay`. The
+/// line after it says where its code is, so such a name gets the name of that file, as in `lib.rs::replay`.
+fn own_functions(trace: &str) -> Vec<String> {
+    let mut lines = trace.lines().map(str::trim).peekable();
+    let mut names = Vec::new();
+    while let Some(line) = lines.next() {
+        let Some((number, name)) = line.split_once(": ") else {
+            continue;
+        };
+        if number.parse::<usize>().is_err() {
+            continue;
+        }
+        let place = lines.next_if(|line| line.starts_with("at "));
         let name = name
             .rsplit_once("::h")
             .filter(|(_, hash)| hash.len() == 16)
             .map_or(name, |(name, _)| name);
+        if name.contains("{{closure}}") || name.contains("{closure#") {
+            continue;
+        }
         // A method can be named after its type, as in `<nova_engine::Engine>::open`, depending on how the names in
         // the program are written. So are those of traits, as in `<nova_engine::Engine as core::ops::Drop>::drop`.
         let path = name.trim_start_matches('<');
-        let is_own = path.starts_with("nova_")
-            && !path.starts_with("nova_wal::no_space")
-            && !path.starts_with("nova_wal::sync")
-            && !name.contains("{{closure}}")
-            && !name.contains("{closure#");
-        is_own.then(|| name.to_owned())
-    });
-    names.collect()
+        if path.starts_with("nova_") {
+            if !path.starts_with("nova_wal::no_space") && !path.starts_with("nova_wal::sync") {
+                names.push(name.to_owned());
+            }
+            continue;
+        }
+        let last = name.split('<').next().unwrap_or_default();
+        if last.is_empty() || last.contains("::") {
+            continue;
+        }
+        // Nova's own files are in the folder of its crates, or relative to that of the crate that is tested.
+        let file = place
+            .and_then(|place| place.strip_prefix("at "))
+            .filter(|file| file.contains("/crates/") || file.starts_with("./"))
+            .and_then(|file| file.split(':').next());
+        if let Some(file) = file
+            && !file.ends_with("wal/src/no_space.rs")
+            && !file.ends_with("wal/src/sync.rs")
+        {
+            let file = file.rsplit('/').next().unwrap_or(file);
+            names.push(format!("{file}::{last}"));
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+
+    use tempfile::tempdir;
+
+    use super::{Fault, NoSpace, own_functions};
+
+    /// Only what changed since it was last made durable needs space, and each such synchronization is listed once.
+    #[test]
+    fn synchronizations_of_what_changed_are_listed_in_order() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("log");
+        let (no_space, _watch) = NoSpace::watch(directory.path(), Fault::Never);
+        crate::sync::directory(directory.path()).unwrap();
+        assert_eq!(no_space.count(), 0);
+
+        fs::write(&path, "one").unwrap();
+        let file = File::open(&path).unwrap();
+        for _ in 0..2 {
+            crate::sync::file(&file).unwrap();
+            crate::sync::directory(directory.path()).unwrap();
+        }
+        assert_eq!(no_space.seen(), ["file log", "directory ."]);
+        assert_eq!(no_space.count(), 2);
+    }
+
+    /// The names of functions are written in several ways, and those of functions that became a part of their caller
+    /// have no path at all.
+    #[test]
+    fn functions_of_nova_are_found_however_they_are_named() {
+        let trace = "\
+   0: std::backtrace::Backtrace::create
+             at /rustc/7e1d/library/std/src/backtrace.rs:356:13
+   1: own_callers
+             at /home/me/Nova/crates/wal/src/no_space.rs:280:17
+   2: nova_wal::sync::file
+   3: file
+             at /home/me/Nova/crates/wal/src/sync.rs:23:27
+   4: make_durable<&std::path::PathBuf>
+             at /home/me/Nova/crates/wal/src/lib.rs:759:9
+   5: find_map<nova_wal::sync::watch::Synced>
+             at /rustc/7e1d/library/core/src/slice/iter/macros.rs:361:38
+   6: replay
+             at ./src/lib.rs:2336:36
+   7: {closure#0}
+             at ./src/lib.rs:2300:1
+   8: <nova_engine::Shared>::start_positions
+             at ./src/replication.rs:340:1
+   9: nova_engine::Engine::open::h0123456789abcdef
+  10: <nova_engine::Engine as core::ops::Drop>::drop
+  11: nova_engine::tests::{{closure}}
+  12: main
+note: some details are left out
+note: see the documentation";
+        assert_eq!(
+            own_functions(trace),
+            [
+                "lib.rs::make_durable",
+                "lib.rs::replay",
+                "<nova_engine::Shared>::start_positions",
+                "nova_engine::Engine::open",
+                "<nova_engine::Engine as core::ops::Drop>::drop",
+            ]
+        );
+    }
 }

@@ -15,7 +15,8 @@ removes what is old.
   and a repair.
 - A deletion applies to everything written before it and to nothing written after it, even at the same timestamp.
 - A query sees all of what a deletion removes, or none of it.
-- The values are gone from Nova's files within 24 hours.
+- The values are gone from Nova's files within 24 hours, except from the logs that are kept for replicas or for
+  restores.
 - Databases that delete nothing are as fast as before, and earlier builds can still open them.
 
 ## Non-goals
@@ -23,6 +24,9 @@ removes what is old.
 - Undoing a deletion.
 - Deleting by value, such as everything above 100.
 - Removing points from backups, or from the copies that `nova-server repair` keeps.
+- Removing points from the logs in `kept-logs/`, which came later, for [replicas](0021-replication.md#keeping-logs) and
+  for [restores](0020-backup-and-restore.md). They go by size and not by age, so they can have deleted points for
+  longer.
 - `TS.DEL` for Redis clients. See [Open questions](#open-questions).
 
 ## Commands
@@ -281,11 +285,12 @@ Reading one million points in 1,000 series, with deletions that were spread over
 
 ### A possible next step
 
-While it holds the lock that writes need, a deletion synchronizes the disk several times: the end of the old log, the
-new log and its directory, its record in the log with replication, and both copies of `DELETIONS` with their
-directory. On 2026-12-24, `nova-bench --flood churn`, a debug build on an Apple laptop for 3 seconds, deleted about 18
-times a second with `DELETE MATCHING ... ALL`, and the 95th percentile of the other clients' writes rose to 60-70 ms.
-A release build hasn't measured this yet.
+While it holds the lock that writes need, a deletion synchronizes the disk several times: the new log and its directory,
+and both copies of `DELETIONS` with their directory. With replication or an archive of logs, the end of the old log and
+the deletion's record in the new one come before `DELETIONS`. Otherwise the old log is synchronized [in the
+background](0012-full-and-slow-disks.md#a-new-log-without-waiting). On 2026-12-24, `nova-bench --flood churn`, a debug
+build on an Apple laptop for 3 seconds, deleted about 18 times a second with `DELETE MATCHING ... ALL`, and the 95th
+percentile of the other clients' writes rose to 60-70 ms. A release build hasn't measured this yet.
 
 Storing `DELETIONS` after the lock is released would leave writes waiting only for the new log and the record. A start
 would then have to carry out a deletion whose record isn't the only change of its log, because writes could follow it

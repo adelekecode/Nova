@@ -454,6 +454,15 @@ fn numbers_that_no_store_gives_are_not_believed() {
     }
     write_manifest(directory.path(), 1, &[1, MAX_START_NUMBER]);
     drop(SegmentStore::open(directory.path()).unwrap());
+
+    // One with the highest generation can be read, and isn't replaced by one that can't.
+    write_manifest(directory.path(), 1 << 60, &[1]);
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let error = store.commit(&[], 2).unwrap_err();
+    assert!(matches!(error, StorageError::InvalidInput(_)), "{error}");
+    drop(store);
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!((store.generation(), store.numbers()), (1 << 60, vec![1]));
 }
 
 /// Writes a segment, makes it live, and replaces what was live before, as a checkpoint does. Returns its number.

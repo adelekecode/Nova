@@ -424,18 +424,14 @@ mod tests {
             bytes[position] ^= 0x10;
             std::fs::write(&path, &bytes).unwrap();
             let error = read(&segment, MAX_BYTES).unwrap_err();
-            assert!(
-                matches!(error, StorageError::Damaged { .. }),
-                "{position}: {error}"
-            );
+            let is_damage = matches!(error, StorageError::Damaged { .. });
+            assert!(is_damage, "{position}: {error}");
         }
         for len in 0..intact.len() {
             std::fs::write(&path, &intact[..len]).unwrap();
             let error = read(&segment, MAX_BYTES).unwrap_err();
-            assert!(
-                matches!(error, StorageError::Damaged { .. }),
-                "{len}: {error}"
-            );
+            let is_damage = matches!(error, StorageError::Damaged { .. });
+            assert!(is_damage, "{len}: {error}");
         }
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(
@@ -460,7 +456,8 @@ mod tests {
         // Compares until the end, and returns how often that stopped.
         let check = |stops: bool| {
             let mut check = CopyCheck::default();
-            for stopped in 0.. {
+            let mut stopped = 0;
+            loop {
                 let mut reads = 0;
                 let state = compare(
                     &path,
@@ -479,8 +476,8 @@ mod tests {
                 if state != CopyState::Unfinished {
                     return (state, stopped);
                 }
+                stopped += 1;
             }
-            unreachable!()
         };
         // The start, two full parts, and the rest.
         assert_eq!(check(true), (CopyState::Intact, 3));
@@ -522,18 +519,21 @@ mod tests {
             };
             compare(&path, (7, 2, 4), &mut CopyCheck::default(), || false, read)
         };
-        let fault = || match check().unwrap() {
-            CopyState::Faulty(fault) => fault.to_string(),
-            state => panic!("{state:?}"),
-        };
-        assert_eq!(fault(), "it is missing");
+        let missing = CopyState::Faulty(CopyFault::Missing);
+        assert_eq!(check().unwrap(), missing);
+        assert_eq!(CopyFault::Missing.to_string(), "it is missing");
         write(&path, &image).unwrap();
         assert_eq!(check().unwrap(), CopyState::Intact);
         let intact = std::fs::read(&copy).unwrap();
         for len in 0..intact.len() {
             std::fs::write(&copy, &intact[..len]).unwrap();
-            assert_eq!(fault(), "it is damaged, or of another segment", "{len}");
+            let different = CopyState::Faulty(CopyFault::Different);
+            assert_eq!(check().unwrap(), different, "{len}");
         }
+        assert_eq!(
+            CopyFault::Different.to_string(),
+            "it is damaged, or of another segment"
+        );
         // Links in a circle can't be opened, which isn't damage, so nothing takes the place of the copy.
         #[cfg(unix)]
         {
@@ -596,10 +596,8 @@ mod tests {
             bytes[position] ^= 1;
             std::fs::write(&path, &bytes).unwrap();
             let error = read(&segment, MAX_BYTES).unwrap_err();
-            assert!(
-                error.to_string().contains("checksum"),
-                "{position}: {error}"
-            );
+            let is_checksum = error.to_string().contains("checksum");
+            assert!(is_checksum, "{position}: {error}");
         }
         // The header says that the parts are as long as they can be.
         let mut bytes = intact[..HEADER_BYTES].to_vec();

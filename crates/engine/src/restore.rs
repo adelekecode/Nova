@@ -3,6 +3,7 @@
 //! `docs/rfcs/0020-backup-and-restore.md` describes the steps, and what is left out.
 
 use std::{
+    collections::HashMap,
     fmt,
     fs::{self, OpenOptions},
     io::{self, ErrorKind},
@@ -12,8 +13,8 @@ use std::{
 
 use nova_storage::{
     Backup, BackupEntry, BackupFault, BackupFile, CheckedBackup, FaultReason, Gap, GapFault,
-    RestoreWriter, Segment as DiskSegment, SegmentTimes, StorageError, StoredRules, Wal, WalError,
-    backup_times, check_backup, disk_space, load_gaps, load_rules, store_gaps,
+    RestoreWriter, RollupProgress, Segment as DiskSegment, SegmentTimes, StorageError, StoredRules,
+    Wal, WalError, backup_times, check_backup, disk_space, load_gaps, load_rules, store_gaps,
     store_no_descriptions, store_rules, sync,
 };
 use nova_types::{Retention, Selector, SeriesKey};
@@ -26,8 +27,8 @@ use crate::{
     files::{Bytes, at},
     is_hidden, lock_directory, logs,
     required::LimitFile,
-    retention::{Cutoffs, SharedRules},
-    rollups::{Frozen, Needs},
+    retention::{Cutoffs, Rules, SharedRules},
+    rollups::{Frozen, Lacking, Needs},
     system_time,
 };
 
@@ -447,14 +448,45 @@ fn sort_segments(backup: &Path, segments: &[u64]) -> (Vec<u64>, Vec<u64>, Vec<(P
     (damaged, unusable, left_out)
 }
 
-/// Returns the time of the newest point in the segments of a backup that can be opened.
-fn newest_point(backup: &Path, numbers: &[u64], unusable: &[u64]) -> Result<i64, EngineError> {
+/// Returns which points have expired by the time of the newest one in the segments of a backup that can be opened, and
+/// what rollups still need of them.
+fn find_expired(
+    backup: &Path,
+    (numbers, unusable): (&[u64], &[u64]),
+    rollups: &[RollupProgress],
+    deletions: &Deletions,
+    rules: Arc<Rules>,
+    now: i64,
+) -> Result<(Cutoffs, Needs), EngineError> {
     let mut newest = i64::MIN;
-    for &number in numbers.iter().filter(|number| !unusable.contains(number)) {
-        let segment = DiskSegment::open(BackupFile::Segment(number).path(backup))?;
-        newest = newest.max(segment.span().map_or(i64::MIN, |(_, last)| last));
+    let lacking = rollups
+        .iter()
+        .map(|rollup| (rollup.number, Lacking::new(rollup.complete)));
+    let mut lacking: HashMap<_, _> = lacking.collect();
+    for (position, number) in (0..).zip(numbers) {
+        if unusable.contains(number) {
+            continue;
+        }
+        let segment = DiskSegment::open(BackupFile::Segment(*number).path(backup))?;
+        let Some((oldest, last)) = segment.span() else {
+            continue;
+        };
+        newest = newest.max(last);
+        for rollup in rollups
+            .iter()
+            .filter(|rollup| rollup.done_segments <= position)
+        {
+            let rule = rules.rollups().get(rollup.number);
+            let mut series = segment.series();
+            if rule.is_some_and(|rule| series.any(|series| rule.selects(series.key())))
+                && let Some(lacking) = lacking.get_mut(&rollup.number)
+            {
+                lacking.add(None, Some(oldest), now);
+            }
+        }
     }
-    Ok(newest)
+    let needs = Needs::new(numbers, rollups, &lacking, deletions, None);
+    Ok((Cutoffs::new(rules, now.min(newest)), needs))
 }
 
 /// Returns the note of a segment of a backup that can't be opened. A backup has no copy of its index, so nothing says
@@ -649,9 +681,9 @@ impl<'a> Restore<'a> {
             }
         }
 
-        let newest = newest_point(backup, writer.numbers(), &unusable)?;
-        let cutoffs = Cutoffs::new(rules.get(), now.min(newest));
-        let needs = Needs::new(writer.numbers(), writer.rollups(), &deletions, None);
+        let live = (writer.numbers(), &*unusable);
+        let (cutoffs, needs) =
+            find_expired(backup, live, writer.rollups(), &deletions, rules.get(), now)?;
         Ok(Self {
             backup,
             directory,

@@ -19,7 +19,7 @@ use super::{
     told::{Said, Unsaid},
 };
 use crate::{
-    EngineError, Shared,
+    Engine, EngineError, Shared,
     checkpoint::Stage,
     deletions::Deletion,
     durability::{BackgroundWatch, Waiter},
@@ -37,6 +37,8 @@ const REFUSED_PERIOD: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(60)
 };
+/// How often [`Engine::finish_deleted_values`] looks again.
+const DELETED_VALUES_LOOK: Duration = Duration::from_millis(5);
 /// Most segments whose points are calculated together.
 pub const SEGMENTS_PER_ROUND: usize = if cfg!(test) { 3 } else { 16 };
 
@@ -128,6 +130,9 @@ struct Work {
     /// Like [`RollupProgress::complete`](nova_storage::RollupProgress::complete), but without the series for which
     /// there is no room.
     complete: i64,
+    /// Up to when points had arrived at the last look, by the clock at that time. Unlike `complete`, this goes back with
+    /// the clock, so a period ends as soon as ever once a clock that was ahead is right again.
+    arrived: i64,
     /// Series whose values could not be created, because a limit is reached.
     refused: BTreeSet<SeriesKey>,
     /// When they were last tried.
@@ -158,6 +163,8 @@ pub struct Roller {
     work: HashMap<u64, Work>,
     /// The rollup with values that a deletion removed, and for which there was no room afterwards.
     missing: Option<String>,
+    /// The last deletion when values were calculated again.
+    recalculated: u64,
     /// What the records of each rollup said. See [`Shared::log_rounds`].
     told: HashMap<u64, Said>,
     /// The rollups with values that were calculated again after a deletion, which replicas don't know yet.
@@ -174,6 +181,7 @@ impl Roller {
             shared,
             work: HashMap::new(),
             missing: None,
+            recalculated: 0,
             told: HashMap::new(),
             settled: BTreeSet::new(),
         };
@@ -284,6 +292,10 @@ impl Roller {
             let mut advanced = Vec::new();
             // One that fails must not keep the others from going on.
             for rule in rules.rollups().active() {
+                // Until then, a deletion leaves periods without a value, and rounds of many rollups take long.
+                if shared.deletions().last_id() > self.recalculated {
+                    self.recalculate()?;
+                }
                 match self.advance(rule) {
                     Ok(has_worked) => {
                         is_busy |= has_worked;
@@ -336,12 +348,16 @@ impl Roller {
             return Ok(false);
         };
         let now = shared.now();
-        let work = self.work.entry(rule.number).or_insert_with(|| Work {
-            complete: shared.complete_time(rule.number),
-            refused: BTreeSet::new(),
-            refused_at: Instant::now(),
-            is_unrecorded: false,
-            last_round: now.steady,
+        let work = self.work.entry(rule.number).or_insert_with(|| {
+            let complete = shared.complete_time(rule.number);
+            Work {
+                complete,
+                arrived: complete,
+                refused: BTreeSet::new(),
+                refused_at: Instant::now(),
+                is_unrecorded: false,
+                last_round: now.steady,
+            }
         });
         let is_open = |left: &LeftSegment| !left.is_covered;
         let Some(first) = left.segments.iter().position(is_open) else {
@@ -359,18 +375,20 @@ impl Roller {
                 work.is_unrecorded = true;
                 result?;
             }
+            work.arrived = work.arrived.max(left.arrived.unwrap_or(i64::MIN));
             work.finish(&shared, rule, left.arrived)?;
             return Ok(false);
         };
 
         let is_catching_up = work.complete == i64::MIN;
-        let has_ended = |time| rule.period(time) > rule.period(work.complete);
+        // An earlier one is there only after the clock was set back.
+        let is_another = |time| rule.period(time) != rule.period(work.arrived);
         let width = Duration::from_millis(rule.rollup.width_ms.unsigned_abs());
         let is_low = shared.disk_shortage().is_some();
         let is_due = is_catching_up
             || is_low
-            || left.arrived.is_none_or(has_ended)
-            // In case that the clock was set back.
+            || left.arrived.is_none_or(is_another)
+            // In case that the clock was set back within a period.
             || now.steady.saturating_sub(work.last_round) >= width;
         // Moving points to disk needs the same space, and frees memory.
         let has_to_wait = is_low && shared.read_memory().sealed_count() > 0;
@@ -412,6 +430,7 @@ impl Roller {
             Some(_) if is_catching_up => None,
             Some(_) => left.segments[first + next.len() - 1].closed,
         };
+        work.arrived = complete.unwrap_or(work.arrived);
         work.finish(&shared, rule, complete)?;
         Ok(true)
     }
@@ -421,6 +440,7 @@ impl Roller {
         self.missing = None;
         let shared = &self.shared;
         let deletions = shared.deletions();
+        self.recalculated = deletions.last_id();
         let waiting = deletions.waiting().flat_map(|deletion| {
             let values = deletion.waiting_values();
             values.map(move |values| (deletion, values))
@@ -463,6 +483,34 @@ impl Roller {
             shared.signals.request();
         }
         Ok(())
+    }
+}
+
+impl Engine {
+    /// Waits until the values of rollups are calculated again that the deletions so far have removed although some of
+    /// their points are left, but no longer than `limit`. Returns whether they are.
+    ///
+    /// A primary does this before it hands over to a replica. That can have removed the expired points among them already,
+    /// and then it can't calculate these values itself.
+    #[must_use]
+    pub fn finish_deleted_values(&self, limit: Duration) -> bool {
+        let shared = &self.shared;
+        let last = shared.deletions().last_id();
+        let is_waiting = || {
+            let deletions = shared.deletions();
+            let mut waiting = deletions.waiting();
+            waiting.any(|deletion| deletion.id() <= last)
+        };
+        let until = Instant::now() + limit;
+        while is_waiting() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            shared.rollup_signals.request();
+            thread::sleep(left.min(DELETED_VALUES_LOOK));
+        }
+        true
     }
 }
 
@@ -584,13 +632,13 @@ impl Shared {
             if !series.any(|series| rule.selects(series.key())) {
                 left.is_covered = true;
                 let notes = &mut self.lock_files().notes;
-                notes.cover(&left.segment, rule.number);
+                notes.note_unconcerned(&left.segment, rule.number);
             }
         }
         Some(Left { segments, arrived })
     }
 
-    fn complete_time(&self, number: u64) -> i64 {
+    pub(super) fn complete_time(&self, number: u64) -> i64 {
         let files = self.lock_files();
         let mut progress = files.store.rollups().iter();
         let progress = progress.find(|progress| progress.number == number);

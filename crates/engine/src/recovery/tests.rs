@@ -8,14 +8,14 @@ use std::{
 };
 
 use nova_storage::{
-    DamagedRange, LogEnd, LogReport, LogStart, Mark, UnclearStart, Wal, WalError, WalFrame,
+    DamagedRange, Intact, LogEnd, LogReport, LogStart, Mark, UnclearStart, Wal, WalError, WalFrame,
     inspect, read_for_start,
     sync::watch::{Synced, watch},
 };
 use nova_types::{Point, SeriesKey};
 use tempfile::tempdir;
 
-use super::{Decision, Note, decide, has_note};
+use super::{Decision, NOTE_SUFFIX, Note, decide, has_note, with_suffix};
 use crate::{
     Durability, Engine, EngineOptions,
     checkpoint::{
@@ -216,8 +216,10 @@ fn written(durability: Durability, count: i64) -> (tempfile::TempDir, Vec<u64>) 
     drop(engine);
     let mut positions = Vec::new();
     let path = logs::path(copy.path(), 0);
-    read_for_start(&path, LogEnd::Open, UnclearStart::Refuse, |write| {
-        positions.push(write.offset);
+    read_for_start(&path, LogEnd::Open, UnclearStart::Refuse, |intact| {
+        if let Intact::Write(write) = intact {
+            positions.push(write.offset);
+        }
     })
     .unwrap();
     (copy, positions)
@@ -578,4 +580,29 @@ fn a_log_that_is_still_read_is_never_deleted_for_room() {
             .is_none()
     );
     assert!(has_note(&logs::path(directory.path(), 4)));
+}
+
+/// A note is about the log in its name. What it says itself never leads to a file in another directory, also when
+/// the disk is full and the files of the oldest note are deleted for room.
+#[test]
+fn a_note_never_leads_to_a_file_elsewhere() {
+    let outer = tempdir().unwrap();
+    let directory = outer.path().join("data");
+    fs::create_dir(&directory).unwrap();
+    let elsewhere = outer.path().join(format!("elsewhere{NOTE_SUFFIX}"));
+    fs::write(&elsewhere, b"not Nova's").unwrap();
+    let log = logs::path(&directory, 1);
+    let mut note = Note::missing(&log, 1);
+    note.bytes = 7;
+    note.store(&directory).unwrap();
+    let path = with_suffix(&log, NOTE_SUFFIX);
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text.replace(&format!("log {}", note.log), "log ../elsewhere");
+    fs::write(&path, text).unwrap();
+
+    assert_eq!(super::note_of(&log).unwrap().log, note.log);
+    let removed = super::remove_oldest_kept(&directory).unwrap().unwrap();
+    assert_eq!(removed.log, note.log);
+    assert!(!path.exists());
+    assert!(elsewhere.exists());
 }

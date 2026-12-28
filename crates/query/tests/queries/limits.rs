@@ -7,7 +7,7 @@ use nova_query::{
 use crate::support::{
     TestChunk, TestClock, TestSource, aggregation, grouped, key, query, run_with,
 };
-use nova_types::Point;
+use nova_types::{Point, SeriesKey};
 
 /// Two series with two chunks of two points each.
 fn source() -> TestSource {
@@ -84,6 +84,76 @@ fn chunks_too_large_for_memory_are_not_read() {
     let error = run_with(&query((0, 99), Operation::Points), &source, &limits).unwrap_err();
 
     assert_eq!(error.code(), "MEMORY_LIMIT");
+}
+
+/// The list of the series that a query finds counts before the source makes it. If there isn't room for it, the
+/// source isn't asked at all.
+#[test]
+fn the_list_of_series_counts_before_it_is_made() {
+    let one = || vec![TestChunk::new(&[(0, 1.0)])];
+    let hosts: Vec<String> = (0..100).map(|host| host.to_string()).collect();
+    let mut source = TestSource::new(
+        hosts
+            .iter()
+            .map(|host| (key(&[("host", host)]), one()))
+            .collect(),
+    );
+    let cancellation = Cancellation::new();
+    let shown = Rc::new(Cell::new(None));
+    let (seen, held) = (Rc::clone(&shown), cancellation.clone());
+    source.on_find = Box::new(move || seen.set(Some(held.memory_bytes())));
+    let list = 100 * size_of::<(SeriesKey, usize)>() as u64;
+    let points = query((0, 99), Operation::Points);
+
+    execute(
+        &points,
+        &source,
+        &Limits::default(),
+        &SystemClock,
+        &cancellation,
+    )
+    .unwrap();
+    assert!(shown.get().unwrap() >= list, "{:?} of {list}", shown.get());
+
+    shown.set(None);
+    let limits = Limits {
+        max_memory_bytes: list - 1,
+        ..Limits::default()
+    };
+    let refused = execute(&points, &source, &limits, &SystemClock, &cancellation);
+    assert_eq!(refused.unwrap_err().code(), "MEMORY_LIMIT");
+    assert_eq!(shown.get(), None, "the source was asked to find the series");
+}
+
+/// A query that is refused holds nothing any more, also if it was refused while it held memory.
+#[test]
+fn a_refused_query_gives_back_all_its_memory() {
+    let points: Vec<(i64, f64)> = (0..1_000).map(|point| (point, 1.0)).collect();
+    let mut source = TestSource::single(vec![TestChunk::new(&points)]);
+    let cancellation = Cancellation::new();
+    let most = Rc::new(Cell::new(0));
+    let (seen, held) = (Rc::clone(&most), cancellation.clone());
+    source.on_read = Box::new(move || seen.set(seen.get().max(held.memory_bytes())));
+    let limits = Limits {
+        // Room to read the chunk, but not for its points in the answer.
+        max_memory_bytes: 1_000 * 16 + 1_000,
+        ..Limits::default()
+    };
+    let refused = execute(
+        &query((0, 9_999), Operation::Points),
+        &source,
+        &limits,
+        &SystemClock,
+        &cancellation,
+    );
+    assert_eq!(refused.unwrap_err().code(), "MEMORY_LIMIT");
+    assert!(most.get() > 0);
+    assert_eq!(cancellation.memory_bytes(), 0);
+
+    // An answer keeps what it holds counted.
+    let sum = query((0, 9_999), aggregation(Function::Sum, None));
+    execute(&sum, &source, &limits, &SystemClock, &cancellation).unwrap();
+    assert!(cancellation.memory_bytes() > 0);
 }
 
 #[test]

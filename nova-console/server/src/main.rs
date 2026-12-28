@@ -23,6 +23,7 @@ mod design;
 mod ending;
 mod error;
 mod gateway;
+mod history;
 mod instances;
 mod jobs;
 mod limits;

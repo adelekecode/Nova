@@ -181,7 +181,9 @@ starts right away.
 ### How fast
 
 With a rule, points that it selects stay in memory for at most 10 minutes, instead of until memory is full. Then
-they move to disk, and the rollup follows. This makes more small segments, which are merged as usual.
+they move to disk, and the rollup follows. This makes more small segments, which are merged as usual. Since
+`max_segment_age_ms` came, all points move to disk 10 seconds after they arrive by default, so the 10 minutes and the
+15 minutes below only matter if that is set to 0. Otherwise a value usually appears within a minute.
 
 Each rule has a **complete time**: every point that arrived before it is in the rollup. It is
 
@@ -265,7 +267,10 @@ For **deleting** points of a series that a rollup selects, four conditions are a
    points stay on disk for up to two days longer, since the next round has to come first as well.
 3. **Nothing that could still be on its way.** The time is calculated from the complete time of the rule, if that
    is earlier than the clock. A point that was within the limit when it arrived is therefore in the rollup before
-   anything of its period is deleted.
+   anything of its period is deleted. The complete time alone says that only while the clock never goes back. So
+   segments also note the earliest time that the clock had when one of their points arrived, and it counts as well for
+   each segment that the rule isn't done with. After a restart, or if that time is still to come, nobody knows when
+   the points arrived. Then their own timestamps count.
 4. **No period that waits** to be calculated again after a [deletion](#deleting-points).
 
 Since segments are done soon after their periods end, points that are a week old practically never wait. They do
@@ -283,6 +288,15 @@ In both, points can go whose period the replica would otherwise calculate itself
 also if other points of the period are left, since its primary calculated it from all of them. Removing points moves
 the frozen time in the same change of the manifest, and only periods that lie entirely after it are calculated. That
 includes the period that the limit of the retention falls into.
+
+**Periods that a deletion cut** are different, since the deletion removed their stored value, and the one that becomes the
+primary calculates them from what is left. So their points always wait on a replica too, also before the first record.
+That takes at most two periods for each series, rollup and deletion, and what expires after them meanwhile. If the disk is
+almost full, everything else goes first. If that isn't enough by the next look, a minute later, the replica takes these
+periods off its list, says so in its log, and only then lets the points go. It has to, since it takes no values from its
+primary until there is room. From then on, it calculates nothing for them: their values come from the primary, and if it
+becomes the primary before that, they have none. Redis replicas evict nothing by themselves either, and take more memory
+than their limit instead.
 
 A record of a quiet rollup waits for the next points of the primary. So if the primary gets none for long, the last points
 that expired can stay on the disk of a replica until then. Reads don't show them. If a replica has such points, and hears
@@ -339,10 +353,17 @@ This is about `DELETE` (RFC 0013). Someone who deletes points expects that they 
   `ROLLUP_FROZEN`, deletes nothing, and names a range that works: the next larger one that consists of whole
   periods of every rule concerned. If there is none, it names `ALL`. Redis refuses this too.
 
-A replica can lack points of such a period that its primary still has, because it removed them [earlier than its
-primary](#which-points-can-expire). It can't carry out the deletion of its primary then, and asks for [a new
-copy](0021-replication.md), which has it already. It could take the change and wait for the value of the primary. But if
-it became the primary before that came, it would calculate the value from what it has left, and nobody would notice.
+**Only the server that a client asks refuses it.** A replica carries out whatever its primary accepted, as Redis replicas
+do, and so does a start with a deletion that its log has. Each server removes expired points at its own pace, so a replica
+can lack points of such a period that its primary still has. Then it removes the values of the period as well, but doesn't
+note that they have to be calculated again, since what it has left would give a wrong value, and nobody would notice. The
+primary calculates the new value and sends it as a write after the deletion. Until then, the period has no value on the
+replica, which says so in its log, once for each deletion. Other periods that the same deletion cut wait as usual.
+
+If the replica becomes the primary before the value has come, the period keeps none. So a primary that hands over in a
+planned promotion first calculates what deletions have removed, for at most 2 seconds, while it still accepts writes.
+Which periods a server can calculate is decided while the files are locked, in the same step that stores the deletion, so
+it always fits the points that are there.
 
 Deleting a whole series always works, and removes all of its values from rollups.
 
@@ -467,6 +488,7 @@ two places, so what is on either side can be merged.
 | A block of points is damaged | Periods that need it are skipped and keep the value that they had. This is logged and counted. All others go on. Queries for these points fail anyway |
 | A damaged segment is repaired | What is done stays done, so the values still include the points that were lost. Only if another point of such a period arrives late, its values are calculated from what is left |
 | The clock jumps ahead | Reads don't go beyond the newest point. Periods can become visible before they are complete only if timestamps are ahead too. Nothing is deleted early, as in RFC 0008 |
+| The clock is set back | Rounds go on by the new time at once. Points that arrive from then on are in the rollup before anything of their period is deleted, even if the complete time is still to come |
 | `RULES` is damaged | The server doesn't start, as before |
 | The server was off for a month | Points from the logs are first put into the rollups, also if they expired meanwhile, and then deleted |
 
@@ -686,6 +708,6 @@ These were decided on 24 December 2026, for part 3:
 ## Open questions
 
 - A rule for every metric at once, such as one value per minute of everything. It needs selectors without a metric.
-- Whether 10 minutes in memory is right, or should be a setting.
+- Whether 10 minutes in memory is right, or should be a setting. It only matters with `max_segment_age_ms = 0`.
 - Whether each limit should have a frozen time of its own within a rule, so that one series with a short limit
   doesn't affect the others. It can be added without changing what the commands mean.

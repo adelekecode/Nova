@@ -12,7 +12,7 @@ pub const MAX_WIDE: usize = MAX_GAPS / 2;
 /// Most bytes that notes without a block take in the file.
 const MAX_WIDE_BYTES: u64 = (MAX_GAPS_BYTES - GAPS_FILE_BYTES) / 2;
 /// Most notes of blocks that a backup keeps as they are.
-const MAX_NARROW: usize = MAX_GAPS - MAX_WIDE;
+pub const MAX_NARROW: usize = MAX_GAPS - MAX_WIDE;
 /// Most bytes that they take.
 const MAX_NARROW_BYTES: u64 = MAX_GAPS_BYTES - GAPS_FILE_BYTES - MAX_WIDE_BYTES;
 

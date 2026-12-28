@@ -32,7 +32,7 @@ use crate::EngineError;
 mod end;
 mod fit;
 
-pub use fit::{MAX_WIDE, fit, fit_apart};
+pub use fit::{MAX_NARROW, MAX_WIDE, fit, fit_apart};
 
 /// When the background thread reads a block that may be lost again, after it was found and after the last attempt.
 pub const CHECKS: [Duration; 2] = if cfg!(test) {
@@ -489,7 +489,7 @@ pub fn read_again(segment: &DiskSegment, suspect: &Suspect) -> Result<bool, Stor
 }
 
 /// Describes the points of a block as a note, or returns `None` if it isn't from a store.
-fn gap_of(block: &SegmentBlock, fault: GapFault, noticed_ms: i64) -> Option<Gap> {
+pub(crate) fn gap_of(block: &SegmentBlock, fault: GapFault, noticed_ms: i64) -> Option<Gap> {
     let stats = block.stats();
     let summary = stats.sum.zip(stats.last).map(|(sum, last)| GapSummary {
         count: u64::from(stats.count),

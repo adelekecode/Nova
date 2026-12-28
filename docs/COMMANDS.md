@@ -324,15 +324,16 @@ than that first value, and the rule is refused if one of them isn't, with its ti
 name of the destination, with the source as its selector, and `ROLLUP REMOVE` of that name works like `TS.DELETERULE`:
 the destination keeps its values, and can be written again. Its limit is that of the destination when the rule was made.
 `TS.RANGE`, `TS.GET`, and `TS.MGET` show the value of each period as soon as the source has a later point, and with
-`LATEST` also that of the period so far. `RANGE`, `QUERY`, and PromQL only read what the rollup has stored, so there a
-value can appear up to 15 minutes after its period has ended, and a point that arrives late can take the length of a
-period longer to count. Redis deletes the rule when the destination is deleted, and Nova refuses `DELETE` of the
-destination with `ROLLUP_OUTPUT` until `TS.DELETERULE`. `DELETE` of points of the source does what Redis does after
-`TS.DEL`: the values of periods that lie entirely in the range go at once, and the others are calculated again from the
-points that are left. If points of such a period are gone already, the deletion is refused with `ROLLUP_FROZEN` and
-deletes nothing, as Redis refuses it. The points of the destination from before the rule stay. A rollup with a name
-keeps its own rule, which is the same: its values follow a deletion, and a deletion that cuts a period whose points are
-gone is refused with a range that works.
+`LATEST` also that of the period so far. `RANGE`, `QUERY`, and PromQL only read what the rollup has stored. A rollup
+reads points once they are on disk, which is 10 seconds after they arrive by default, so there a value usually appears
+within a minute after its period has ended. With `max_segment_age_ms = 0`, it can take up to 15 minutes. A point that
+arrives late can take the length of a period longer to count. Redis deletes the rule when the destination is deleted,
+and Nova refuses `DELETE` of the destination with `ROLLUP_OUTPUT` until `TS.DELETERULE`. `DELETE` of points of the
+source does what Redis does after `TS.DEL`: the values of periods that lie entirely in the range go at once, and the
+others are calculated again from the points that are left. If points of such a period are gone already, the deletion is
+refused with `ROLLUP_FROZEN` and deletes nothing, as Redis refuses it. The points of the destination from before the
+rule stay. A rollup with a name keeps its own rule, which is the same: its values follow a deletion, and a deletion that
+cuts a period whose points are gone is refused with a range that works.
 
 ## Deleting points
 
@@ -366,8 +367,9 @@ doesn't show it, but `DELETE MATCHING cpu{!room} ALL` **deletes its points**.
   answer is also `OK` if there was nothing to delete.
 - It applies to everything that was written before it, and to nothing after it. New points at the same times are kept.
 - Queries see all that a deletion removes, or nothing of it.
-- The values are [gone from the files](OPERATIONS.md#deleted-points) within 24 hours. Until then, a series without any
-  other points is still [listed](#lists), although `QUERY` doesn't find it anymore.
+- The values are [gone from the files](OPERATIONS.md#deleted-points) within 24 hours, except from logs that are kept for
+  replicas or for restores, which go by size. Until then, a series without any other points is still [listed](#lists),
+  although `QUERY` doesn't find it anymore.
 - Also until then, such a series counts as existing for Redis clients: `TS.CREATE` is refused, and `TS.ADD` stores the
   point, but not the `LABELS` and `RETENTION` that come with it.
 - If the answer is `IO`, nothing is deleted. In rare cases, the deletion takes effect after all when the server starts
@@ -589,7 +591,8 @@ The primary confirms a write before any replica has it, as Redis does. So what a
 
 `REPLICA PROMOTE`, sent to a replica, makes it the primary without losing a write:
 
-1. The replica asks its primary to hand over. The primary refuses writes from then on, with `READ_ONLY`.
+1. The replica asks its primary to hand over. If a deletion has just cut periods of rollups, the primary first calculates
+   their values, for at most 2 seconds. From then on, it refuses writes with `READ_ONLY`.
 2. The primary sends its last changes, and the replica stores them.
 3. The replica begins a new term, accepts writes, and answers `OK`.
 4. The old primary hears of it, and refuses writes with `REPLACED` from then on, also after a restart.

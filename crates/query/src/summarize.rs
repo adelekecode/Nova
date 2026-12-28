@@ -109,9 +109,10 @@ pub fn summarize<S: Source>(
             periods: periods.collect(),
         });
     }
+    let (explain, incomplete) = budget.answer();
     Ok(Summaries {
         series: results,
-        explain: budget.explain,
-        incomplete: budget.incomplete,
+        explain,
+        incomplete,
     })
 }
