@@ -138,7 +138,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ inputs.measure == 'compare-builds' && 0 || 1 }}
+          # As text, since the number 0 counts as false here. 0 fetches the whole history, which has the other commit.
+          fetch-depth: ${{ inputs.measure == 'compare-builds' && '0' || '1' }}
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
         with:
