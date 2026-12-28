@@ -67,7 +67,7 @@ These are meant to be so ([RFC 0026](../rfcs/0026-automatic-failover.md)):
 
 ## Meant to be so
 
-- The rights of a user are for the whole database, and not for single series.
+- The rights of a user are for every metric, or for some with `metrics`, and not for series with certain labels.
 - Errors of the disk name the file, so clients with a login can learn where the data is.
 - Everyone who can read can make Nova work hard. Each query has limits for memory and time, and only some run at once, but
   nobody is stopped from sending many.
