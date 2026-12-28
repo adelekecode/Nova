@@ -9,8 +9,8 @@ missing. Replication and failover are off unless you turn them on. In any case, 
 or a wrong value reaches the other server too.
 
 Here all three run on one machine, to try it. [On three machines](#on-three-machines) says what changes for real use.
-You need three terminals, and `curl`. [RFC 0021](../rfcs/0021-replication.md) and [RFC
-0026](../rfcs/0026-automatic-failover.md) explain how it works.
+You need four terminals, one for each server and one for commands, and `curl`. [RFC 0021](../rfcs/0021-replication.md)
+and [RFC 0026](../rfcs/0026-automatic-failover.md) explain how it works.
 
 ## Settings
 
@@ -54,15 +54,6 @@ voters = ["127.0.0.1:7422", "127.0.0.1:7432", "127.0.0.1:7442"]
   server keeps the role that it has, which changes with every takeover. `/status` shows `replica_of_setting` then, which
   says what the server does instead. On a primary that took over, that is normal and nothing has to be done. Only a
   replica that follows another server is told how `REPLICA OF` would make it follow the named one.
-- If a primary should be a replica after all, for example because `replica_of` was added to a server that already had
-  data: when the named server follows this one, [hand over](#hand-over-on-purpose) with `REPLICA PROMOTE` sent to the
-  named server, and nothing is lost. Otherwise send this one `REPLICA OF <address>`; with automatic failover on, the
-  answer is `FAILOVER_ON` instead. What only this server has isn't dropped silently: it writes those changes to a file
-  in the directory `replaced` of its data directory, says how many and over which time in its answer and in the log,
-  and gets a copy of the other server's data, which goes in place at its next restart. `nova-server changes <file>`
-  shows them, so you can send again what still matters. If its logs don't have all of them anymore, the answer is
-  `CHANGES_LOST` and nothing changes. [Following another primary](../COMMANDS.md#following-another-primary) has the
-  details.
 - `replica_name` is how a primary lists its replica. Both servers have one, since both can be either.
 - The witness has no data, but needs a data directory of its own, for its votes.
 
@@ -76,15 +67,22 @@ nova-server --config witness.toml check-config
 
 ## Start them
 
-Start each one in a terminal of its own:
+Start each one in a terminal of its own, and leave it running:
 
 ```bash
 nova-server --config witness.toml
+```
+
+```bash
 nova-server --config db-1.toml
+```
+
+```bash
 nova-server --config db-2.toml
 ```
 
-db-1 takes writes once a majority of the voters, two of three, confirms it. `/ready?role=primary` answers only on a
+db-1 takes writes once a majority of the voters, two of three, confirms it. It asks them again and again, and each
+answer lets it accept writes for a few seconds more. This time is its *lease*. `/ready?role=primary` answers only on a
 primary that may take writes, as a load balancer for writes would ask. This waits until it does:
 
 ```text
@@ -183,6 +181,9 @@ Start db-2 again. It finds out that db-1 took over, and follows it, which takes 
 
 ```bash
 nova-server --config db-2.toml
+```
+
+```bash
 sleep 5
 ```
 
@@ -200,6 +201,17 @@ old primary may have confirmed writes that never reached the new one. It writes 
 data directory, gets a full copy of the new primary's data, and follows. [An old primary after a
 takeover](../OPERATIONS.md#an-old-primary-after-a-takeover) says what to do with that file, and why the copy needs free
 room for a second copy of the data.
+
+## When a primary should follow another one
+
+If a primary should be a replica after all, for example because `replica_of` was added to a server that already had
+data: when the named server follows this one, [hand over](#hand-over-on-purpose) with `REPLICA PROMOTE` sent to the
+named server, and nothing is lost. Otherwise send this one `REPLICA OF <address>`; with automatic failover on, the
+answer is `FAILOVER_ON` instead. What only this server has isn't dropped silently: it writes those changes to a file in
+the directory `replaced` of its data directory, says how many and over which time in its answer and in the log, and gets
+a copy of the other server's data, which goes in place at its next restart. `nova-server changes <file>` shows them, so
+you can send again what still matters. If its logs don't have all of them anymore, the answer is `CHANGES_LOST` and
+nothing changes. [Following another primary](../COMMANDS.md#following-another-primary) has the details.
 
 ## Update one server at a time
 

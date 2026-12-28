@@ -20,14 +20,22 @@ There are also packages of our own. They write points in batches, keep them whil
 | TypeScript and JavaScript | [With words of its own](typescript/package/README.md), so you don't have to know any command of Nova or Redis |
 | Python | [A small one](python/package/README.md) on top of redis-py |
 
-Programs in Rust can use [`nova-client`](../crates/client/README.md), which speaks Nova's own protocol. Programs in other
-languages can also use [HTTP](../docs/HTTP.md), and [Prometheus](../docs/PROMETHEUS.md) can send its data to Nova.
+Programs in Rust can use [`nova-client`](../crates/client/README.md), which speaks Nova's own protocol. You can also do
+without a client:
+
+- **[HTTP](../docs/HTTP.md)** fits a language without a good Redis client, a shell script, and a small device that sends
+  something now and then. It needs an address of its own, `http_listen`.
+- **[Lines over TCP](../docs/COMMANDS.md#how-a-connection-works)** need nothing but a connection: each command is one
+  line, and so is each answer.
+- **[Prometheus](../docs/PROMETHEUS.md)** can send what it collects to Nova, without a program of yours.
 
 ## Before the first program
 
 [Start a server](../README.md#quick-start). If you start it with Docker, it has a password, which is in the file `.env`.
 Give it to your client as you would for Redis, for example `redis.Redis(..., password=...)` in Python. The user is
 `default`, which you don't have to name. A server that you start with `cargo run` has none.
+
+If the client can't connect, [this guide](../docs/guides/not-connecting.md) says what each message means.
 
 ## What an error looks like
 

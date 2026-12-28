@@ -15,8 +15,9 @@ Everything that `/metrics` says. [Monitoring](OPERATIONS.md#monitoring) explains
 | `nova_backup_last_success_timestamp_seconds` | It is too long ago for you |
 
 A **counter** only grows, and starts from 0 when the server starts, so look at its `rate`. A **gauge** goes up and down.
-A **histogram** has three metrics, whose names end with `_bucket`, `_count`, and `_sum`. An **info** is always 1, and its
-labels say something. Names in braces, such as `{part}`, are labels. Until version 1.0, metrics can still be renamed.
+A **histogram** has three metrics, whose names end with `_bucket`, `_count`, and `_sum`. An **info** is always 1, and
+its labels say something. Names in braces, such as `{part}`, are labels. Words such as *segment*, *block*, and *log* are
+explained in [ARCHITECTURE.md](../ARCHITECTURE.md#words). Until version 1.0, metrics can still be renamed.
 
 ## The server
 
@@ -40,9 +41,10 @@ labels say something. Names in braces, such as `{part}`, are labels. Until versi
 | `nova_commands_in_progress` | gauge | Commands that run or wait, by `command` |
 | `nova_errors_total` | counter | Error responses, by `command` and `code` |
 
-Writes wait in one queue, so `nova_commands_in_progress` for `write` and `batch` is the length of that queue plus the
-group that is being stored. Errors that end a connection have `command="none"`, and requests that Nova couldn't
-understand have `command="invalid"`. [COMMANDS.md](COMMANDS.md#formats-and-limits) says what each `code` means.
+Writes wait in one queue, and those that wait together are stored as one *group*. So `nova_commands_in_progress` for
+`write` and `batch` is the length of that queue plus the group that is being stored. Errors that end a connection have
+`command="none"`, and requests that Nova couldn't understand have `command="invalid"`.
+[COMMANDS.md](COMMANDS.md#formats-and-limits) says what each `code` means.
 
 ## Queries and reads
 
@@ -76,7 +78,7 @@ understand have `command="invalid"`. [COMMANDS.md](COMMANDS.md#formats-and-limit
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `nova_http_connections` | gauge | Those of them that use [HTTP](HTTP.md) |
+| `nova_http_connections` | gauge | Open connections that use [HTTP](HTTP.md) |
 | `nova_http_body_bytes{part}` | gauge | Memory that is reserved for the requests over HTTP, by `part`: `bodies` that arrive, and the `points` in them until those are stored. This and the next four are missing without `http_listen` |
 | `nova_http_body_limit_bytes{part}` | gauge | The most that all of them may reserve [together](HTTP.md#memory-for-requests). Less while memory is short on the machine. A request that needs more goes on alone |
 | `nova_http_bodies_without_room_total{part}` | counter | Requests that waited because others had this memory |
@@ -184,7 +186,7 @@ Only for users with [limits](OPERATIONS.md#users) of their own.
 | `nova_copies_healed_total` | counter | Copies of small files, such as the manifest, that were missing, damaged, or older at the start, and were written again from the other copy |
 | `nova_segments_given_up_total` | counter | Segments whose files stayed missing or damaged for so long that they were given up while the server ran |
 | `nova_index_copies_repaired_total` | counter | Copies of the indexes of segments that were damaged, or of other segments, and were written again from the segments |
-| `nova_unusable_segments` | gauge | Those of them that can't be read |
+| `nova_unusable_segments` | gauge | Segments on the disk that can't be read |
 | `nova_gaps`, `nova_points_missing` | gauge | Blocks that can't be read, and the points in them |
 | `nova_segments_to_give_up`, `nova_give_up_hours_left` | gauge | Segments that can't be read and whose failed tries count toward giving them up, and the fewest hours of tries left before one is, or 0 |
 

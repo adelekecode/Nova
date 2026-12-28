@@ -57,7 +57,8 @@ users_file = "nova-users.toml"
 ```
 
 On a server, use full paths. As a [service](../OPERATIONS.md#as-a-service), the files go in `/etc/nova`, belonging to
-`root:nova` with mode `0640`. Check the settings, and start:
+`root:nova` with mode `0640`. With Docker, [these lines](../OPERATIONS.md#on-a-network-that-you-dont-control) go in
+`compose.yaml` instead. Check the settings, and start:
 
 ```bash
 nova-server --config nova.toml check-config

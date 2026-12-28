@@ -69,7 +69,7 @@ public class Guide {
       System.out.println("warmest " + (answer.get(1).equals("1") ? answer.get(5) : "unknown"));
       if (answer.contains("INCOMPLETE")) {
         System.out.println("The server can't read some of the points.");
-        }
+      }
 
       // Keep temperatures for 30 days.
       send(nova, "RETENTION", "SET", "temperature", "30d");
@@ -79,9 +79,9 @@ public class Guide {
         nova.tsGet("temperature{room=\"attic\"}");
       } catch (JedisDataException error) {
         System.out.println("error " + error.getMessage());
-        }
-        }
-        }
+      }
+    }
+  }
 
   // What the server refused has an error in its place, which Jedis doesn't throw.
   static void check(List<?> answers) {

@@ -79,6 +79,15 @@ read](problems/segments-missing.md), and says so on `/status`.
 | `RULES is missing` or `RULES is damaged` | The [limits](expiry.md) and rollups are gone. Nova would delete points too early | [Bring the limits back](#bring-the-limits-back) |
 | `DESCRIPTIONS is missing` or `DESCRIPTIONS is damaged` | The same for what [Redis clients](redis.md) set with `TS.CREATE` | [Bring the limits back](#bring-the-limits-back) |
 
+## 3. Check that it works
+
+```sh
+nova-cli PING
+```
+
+`PONG` means that Nova accepts commands. If it has a `status_listen`, look at `/status` too: lines that start with
+`problem:` say what isn't whole, each with [its page](problems/README.md).
+
 ## Restore a backup
 
 Put it in a new directory, and keep the old one until everything works:
@@ -117,12 +126,3 @@ rollup was added after it, Nova says again that `RULES` is missing, and the back
 5. Start Nova, and [set the limits again](expiry.md).
 
 For the other file, write `DESCRIPTIONS` in place of `RULES`.
-
-## 3. Check that it works
-
-```sh
-nova-cli PING
-```
-
-`PONG` means that Nova accepts commands. If it has a `status_listen`, look at `/status` too: lines that start with
-`problem:` say what isn't whole, each with [its page](problems/README.md).
