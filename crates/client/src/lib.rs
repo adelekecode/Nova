@@ -70,8 +70,9 @@
 //!
 //! # Security
 //!
-//! [`Options::password`] logs in to a server that has one. **Connections aren't encrypted**, so others in the same
-//! network can read the password and the data. Use them only in a network that you trust.
+//! [`Options::password`] logs in to a server that has one. **Connections are only encrypted with the feature `tls` and
+//! `Options::encryption`,** which takes an `Encryption` that says which servers to trust. Without it, others in the same
+//! network can read the password and the data, so use such connections only in a network that you trust.
 
 mod batch;
 mod connection;

@@ -248,6 +248,11 @@ jobs:
       - run: >
           python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus"
           --nova target/release/nova-server --databases 60 --queries 2000
+      - name: Compare series that end, with stale markers
+        if: ${{ !cancelled() }}
+        run: >
+          python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus"
+          --nova target/release/nova-server --markers --databases 30 --queries 2000
 
   # Automatic failover with real processes while the network between the servers fails: links are cut, lost in one
   # direction, lossy, or change at random, and clients write throughout. Namespaces and iptables need root, so this

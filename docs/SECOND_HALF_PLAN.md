@@ -614,7 +614,9 @@ A request larger than 16 KiB in the log is stored in parts, which is only safe b
 ### N-29: Answer PromQL queries
 
 **Done.** [RFC 0018](rfcs/0018-promql.md) has the design, and [PROMQL.md](PROMQL.md) lists what is supported. CI asks
-Nova and a real Prometheus the same random queries for every change, and more of them each week.
+Nova and a real Prometheus the same random queries for every change, and more of them each week, also about series that
+end with a stale marker. **Missing** are two tests of the RFC with material of the Prometheus project: its test files with
+data and answers, of which only the examples of its parser are used, and its official test for compatibility.
 
 **Goal:** Dashboards made for Prometheus work with Nova, as far as a documented list says.
 
