@@ -1590,13 +1590,10 @@ impl Checkpointer {
     /// Does the same, and includes what rollups still need.
     fn removable_with_needs(&mut self) -> Option<Cutoffs> {
         let cutoffs = self.removable()?;
-        let is_following = self.shared.is_following();
-        // A follower can't make its primary calculate values sooner, as a primary does itself on a disk that is almost
-        // full. The values come from there anyway, so room goes first.
-        if cutoffs.rollups().is_empty() || (is_following && self.shared.disk_shortage().is_some()) {
+        if cutoffs.rollups().is_empty() {
             return Some(cutoffs);
         }
-        let told = self.shared.rollups_told();
+        let told = self.shared.rollups_waited_for();
         let files = self.shared.lock_files();
         // A rollup can also be done with segments that can't be read anymore.
         let needs = Needs::new(
@@ -1741,6 +1738,7 @@ impl Checkpointer {
         let mut blocked = self.damaged.clone();
         let mut first_error = None;
         let given_up = self.given_up;
+        let mut has_removed = false;
         // Until the rules or the clock change, or the plan is out of date. Without limits, only deleted points are
         // removed.
         while self.given_up == given_up
@@ -1757,6 +1755,7 @@ impl Checkpointer {
             let whole = plan.whole(&segments);
             if !whole.is_empty() {
                 self.remove_or_release(&plan, &segments, &whole)?;
+                has_removed = true;
                 continue;
             }
             if self.is_failing() {
@@ -1788,6 +1787,7 @@ impl Checkpointer {
             match self.merge_or_skip(vec![Arc::clone(&input)], &keep) {
                 Ok(Attempt::Over(replacement)) => {
                     blocked.extend(self.damaged.iter().cloned());
+                    has_removed = true;
                     // The plan and this share what rollups need.
                     drop(keep);
                     if let Some(replacement) = replacement {
@@ -1809,6 +1809,13 @@ impl Checkpointer {
                     first_error.get_or_insert(error);
                 }
             }
+        }
+        // Only once nothing else makes room. After something did, the next look knows whether that was enough.
+        if !has_removed
+            && let Some(expired) = &expired
+            && self.shared.give_up_waiting_values(expired)?
+        {
+            self.expiry_at = Instant::now();
         }
         first_error.map_or(Ok(Look::Over), Err)
     }
@@ -2308,7 +2315,7 @@ impl Checkpointer {
         let mut files = self.shared.settled_files()?;
         let files = &mut *files;
         let needs = merged.cutoffs.as_ref().and_then(Cutoffs::needs);
-        let told = self.shared.rollups_told();
+        let told = self.shared.rollups_waited_for();
         let is_needed =
             needs.is_some_and(|needs| !needs.include(&self.shared.deletions(), told.as_ref()));
         let inputs = merged.inputs.iter();

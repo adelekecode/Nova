@@ -284,6 +284,15 @@ also if other points of the period are left, since its primary calculated it fro
 the frozen time in the same change of the manifest, and only periods that lie entirely after it are calculated. That
 includes the period that the limit of the retention falls into.
 
+**Periods that a deletion cut** are different, since the deletion removed their stored value, and the one that becomes the
+primary calculates them from what is left. So their points always wait on a replica too, also before the first record.
+That takes at most two periods for each series, rollup and deletion, and what expires after them meanwhile. If the disk is
+almost full, everything else goes first. If that isn't enough by the next look, a minute later, the replica takes these
+periods off its list, says so in its log, and only then lets the points go. It has to, since it takes no values from its
+primary until there is room. From then on, it calculates nothing for them: their values come from the primary, and if it
+becomes the primary before that, they have none. Redis replicas evict nothing by themselves either, and take more memory
+than their limit instead.
+
 A record of a quiet rollup waits for the next points of the primary. So if the primary gets none for long, the last points
 that expired can stay on the disk of a replica until then. Reads don't show them. If a replica has such points, and hears
 nothing about their rollup for two periods, and at least a day, its `/status` says so.

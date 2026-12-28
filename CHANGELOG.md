@@ -512,7 +512,9 @@ Nova has not had a release yet.
 - **A rollup keeps the values of a period that a deletion cut.** Such a period is calculated again from the points that
   are left, which stay until then even if they have expired. If expired points of other series were removed first, the
   rollup took the period for final and calculated nothing, so its values were missing. Now each period that a deletion
-  cut is calculated again, and queries by the name of the rollup have it in the meantime.
+  cut is calculated again, and queries by the name of the rollup have it in the meantime. A replica keeps these points as
+  well, and answers the same way. Only if its disk is almost full and nothing else makes room does it let them go, and then
+  it takes the value from its primary instead of calculating it from the points that are left.
 - **A start goes on when it can't make its last log durable on a full disk.** A start makes the last log durable,
   and cuts the end of one that was torn, before it goes on. On a disk that was full at that moment, the start was
   refused, and someone had to start the server again. Now it starts and answers queries, and writes are refused until
