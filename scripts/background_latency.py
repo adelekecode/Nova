@@ -60,6 +60,10 @@ IDLE_TURN = 0.001
 TOOK = re.compile(r"\btook=(?P<number>[\d.]+)(?P<unit>ns|µs|us|ms|s)\b")
 EXPIRED = re.compile(r"\bexpired=(\d+)")
 UNITS = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
+# Each time the rollup stored values, which holds the log that writes need.
+STORED = re.compile(
+    r"^(?P<time>\d{4}-\d\d-\d\dT[\d:.]+Z)\s+DEBUG\s+\S+: stored values of a rollup\b.*\bseries=(?P<series>\d+)"
+    r".*\bvalues=(?P<values>\d+).*\bheld=(?P<number>[\d.]+)(?P<unit>ns|µs|us|ms|s)\b")
 
 
 def series(number):
@@ -153,6 +157,34 @@ def windows(log_path):
     return sorted(found, key=lambda window: window[1])
 
 
+def stores(log_path):
+    """Each time the rollup held the log to store values, as (start, end, series, values)."""
+    found = []
+    for text in log_path.read_text(errors="replace").splitlines():
+        match = STORED.match(text)
+        if match:
+            end = datetime.datetime.fromisoformat(match["time"].replace("Z", "+00:00")).timestamp()
+            held = float(match["number"]) * UNITS[match["unit"]]
+            found.append((end - held, end, int(match["series"]), int(match["values"])))
+    return found
+
+
+def store_summary(requests, held):
+    """How long the rollup held the log to store values, and how many of the slowest writes it covered."""
+    if not held:
+        return "The rollup's log doesn't say how long it held the log to store values."
+    lengths = sorted(end - start for start, end, _, _ in held)
+    values = sorted(count for _, _, _, count in held)
+    writes = sorted((waited, due) for kind, due, waited in requests if kind == "write")
+    slowest = writes[-max(1, len(writes) // 1000):]
+    starts = sorted(held)
+    covered = sum(any(start - MARGIN <= due <= end for start, end, _, _ in starts) for _, due in slowest)
+    return (f"The rollup stored values {len(held):,} times, {values[len(values) // 2]:,} values each in the median and "
+            f"{values[-1]:,} at most, and held the log for {milliseconds(lengths[len(lengths) // 2])} in the median "
+            f"and {milliseconds(lengths[-1])} at most. Of the {len(slowest):,} slowest writes, the 0.1% of all, "
+            f"{covered:,} were due while it held the log or up to {MARGIN * 1000:.0f} ms before.")
+
+
 def classify(requests, found):
     """Puts each request into the kinds of work that ran when it was due, or into `none`."""
     starts = [start for _, start, _ in found]
@@ -190,7 +222,11 @@ def milliseconds(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("nova_server", type=pathlib.Path)
-    parser.add_argument("--seconds", type=int, default=360)
+    # Long enough for at least 2,000 writes during the turns of the rollup thread, and 200 writes and reads while
+    # expired points are removed. In a run of 360 s on Linux, the rollup's turns took 1 s in all, with 622 writes, and
+    # removing expired points 0.4 s, with 228 writes and 150 reads. Points of the run itself expire from 3 minutes on,
+    # so a run of 1,500 s has about 7 times as long for that.
+    parser.add_argument("--seconds", type=int, default=1500)
     parser.add_argument("--writers", type=int, default=2)
     parser.add_argument("--write-rate", type=float, default=300, help="requests per second of each writer")
     parser.add_argument("--readers", type=int, default=2)
@@ -301,6 +337,7 @@ def main():
         failures.append(f"{refused} requests were refused")
     if not alive:
         failures.append("Nova ended during the run")
+    lines += ["", store_summary(requests, [held for held in stores(log_path) if held[1] >= start_at])]
     lines += ["", "Passed." if not failures else "Failed: " + "; ".join(failures) + "."]
     text = "\n".join(lines) + "\n"
     (work / "table.md").write_text(text)
