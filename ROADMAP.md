@@ -208,8 +208,10 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] APIs for cardinality discovery and top label values
 - [x] Long names and labels: 12,288 bytes and 256 labels for a series, with any text in names and values
   ([RFC 0016](docs/rfcs/0016-longer-names-and-labels.md))
-- [ ] Protections against adversarial label explosions. Limits on series, labels, and memory exist, and [a
-  benchmark](benchmarks/README.md) shows their effect. Its results aren't published yet
+- [x] Protections against adversarial label explosions. Limits on series, labels, and memory refuse a flood of new
+  series: [on Linux](benchmarks/results/2026-12-29-label-flood/README.md), each kind of flood was refused at the same
+  number of series, with memory at most 0.71 times the limit, while other clients went on writing and reading. They
+  notice it, with up to 37% fewer writes, and 65% if the flood also deletes, which needs the right `admin`
 
 **Exit criteria**
 
