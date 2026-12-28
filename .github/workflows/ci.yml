@@ -247,8 +247,8 @@ jobs:
           node-version: 24.24.0
       - run: cargo build --locked -p nova-server
       - run: cargo build --locked --manifest-path nova-console/server/Cargo.toml
-      # It starts a Postgres of its own, from the programs that this image has.
-      - run: node --test --test-concurrency=1 nova-console/server/test/console.test.mjs nova-console/server/test/admin.test.mjs nova-console/server/test/ending.test.mjs nova-console/server/test/restore.test.mjs nova-console/server/test/failing.test.mjs nova-console/server/test/keeping.test.mjs nova-console/server/test/activity.test.mjs nova-console/server/test/answers.test.mjs nova-console/server/test/assistant.test.mjs nova-console/server/test/access.test.mjs nova-console/server/test/account.test.mjs
+      # Every file there, one after the other. They start a Postgres of their own, from the programs that this image has.
+      - run: node --test --test-concurrency=1 "nova-console/server/test/*.test.mjs"
         env:
           NOVA_SERVER: ${{ github.workspace }}/target/debug/nova-server
 
