@@ -266,7 +266,7 @@ impl RestoreWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error if the manifest can't be written.
+    /// Returns an error if the manifest can't be written, or if that of the backup has the highest generation.
     pub fn finish(mut self, first_log: u64) -> Result<(), StorageError> {
         for rollup in &mut self.manifest.rollups {
             // Some of the segments that it was done with can have been left out.
@@ -275,7 +275,7 @@ impl RestoreWriter {
             rollup.done_segments = kept.count() as u64;
         }
         let manifest = Manifest {
-            generation: self.manifest.generation.saturating_add(1),
+            generation: self.manifest.next_generation()?,
             first_log,
             required: RequiredFiles::existing(&self.directory)?,
             segments: self.segments,

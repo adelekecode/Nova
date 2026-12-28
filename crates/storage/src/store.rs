@@ -812,11 +812,7 @@ impl SegmentStore {
         rollups: Vec<RollupProgress>,
     ) -> Result<(), StorageError> {
         let manifest = Manifest {
-            generation: self
-                .manifest
-                .generation
-                .checked_add(1)
-                .ok_or(StorageError::InvalidInput("generations are used up"))?,
+            generation: self.manifest.next_generation()?,
             first_log,
             segments,
             required: self.manifest.required.with(self.required_next),

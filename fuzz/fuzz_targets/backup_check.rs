@@ -78,8 +78,11 @@ fuzz_target!(|input: &[u8]| {
         7 => live.push(u64::from(count) + 1),
         _ => {}
     }
-    let mut manifest = layout::manifest(input.number(), input.number(), &live);
-    let manifest_is_right = live == numbers && !input.edits().apply(&mut manifest);
+    let generation = input.number();
+    let mut manifest = layout::manifest(generation, input.number(), &live);
+    let is_edited = input.edits().apply(&mut manifest);
+    // A manifest with a higher generation than any store gets to is damaged.
+    let manifest_is_right = live == numbers && !is_edited && generation <= 1 << 60;
     files.push((BackupFile::Manifest, manifest));
     let mut has_others = false;
     for (file, magic) in OTHERS {
