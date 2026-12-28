@@ -598,7 +598,7 @@ fn delete(engine: &Engine, range: (i64, i64)) -> Result<(), EngineError> {
 /// a deletion that cuts a period whose points are gone here, can never be stored, but a new copy, which has the change,
 /// helps.
 #[test]
-fn a_replica_needs_a_copy_for_a_rollup_or_deletion_that_its_own_data_refuses() {
+fn a_replica_needs_a_copy_for_a_rollup_that_its_own_series_refuse_but_not_for_a_deletion() {
     use crate::replication::tests::changes_after;
 
     let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
@@ -642,11 +642,12 @@ fn a_replica_needs_a_copy_for_a_rollup_or_deletion_that_its_own_data_refuses() {
     });
     let before = primary.replication_position().unwrap();
     delete(&primary, (START + HOUR, START + 2 * HOUR)).unwrap();
-    let error = replica
+    replica
         .apply_changes(&changes_after(&primary, before))
-        .unwrap_err();
+        .unwrap();
+    // It accepts none like it from a client.
+    let error = delete(&replica, (START, START + HOUR)).unwrap_err();
     assert_eq!(error.code(), "ROLLUP_FROZEN", "{error}");
-    assert!(error.needs_copy());
 
     // A failing disk is no reason for a copy.
     assert!(!EngineError::DiskFull(0).needs_copy());

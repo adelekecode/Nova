@@ -19,7 +19,7 @@ use super::{
     told::{Said, Unsaid},
 };
 use crate::{
-    EngineError, Shared,
+    Engine, EngineError, Shared,
     checkpoint::Stage,
     deletions::Deletion,
     durability::{BackgroundWatch, Waiter},
@@ -37,6 +37,8 @@ const REFUSED_PERIOD: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(60)
 };
+/// How often [`Engine::finish_deleted_values`] looks again.
+const DELETED_VALUES_LOOK: Duration = Duration::from_millis(5);
 /// Most segments whose points are calculated together.
 pub const SEGMENTS_PER_ROUND: usize = if cfg!(test) { 3 } else { 16 };
 
@@ -158,6 +160,8 @@ pub struct Roller {
     work: HashMap<u64, Work>,
     /// The rollup with values that a deletion removed, and for which there was no room afterwards.
     missing: Option<String>,
+    /// The last deletion when values were calculated again.
+    recalculated: u64,
     /// What the records of each rollup said. See [`Shared::log_rounds`].
     told: HashMap<u64, Said>,
     /// The rollups with values that were calculated again after a deletion, which replicas don't know yet.
@@ -174,6 +178,7 @@ impl Roller {
             shared,
             work: HashMap::new(),
             missing: None,
+            recalculated: 0,
             told: HashMap::new(),
             settled: BTreeSet::new(),
         };
@@ -284,6 +289,10 @@ impl Roller {
             let mut advanced = Vec::new();
             // One that fails must not keep the others from going on.
             for rule in rules.rollups().active() {
+                // Until then, a deletion leaves periods without a value, and rounds of many rollups take long.
+                if shared.deletions().last_id() > self.recalculated {
+                    self.recalculate()?;
+                }
                 match self.advance(rule) {
                     Ok(has_worked) => {
                         is_busy |= has_worked;
@@ -421,6 +430,7 @@ impl Roller {
         self.missing = None;
         let shared = &self.shared;
         let deletions = shared.deletions();
+        self.recalculated = deletions.last_id();
         let waiting = deletions.waiting().flat_map(|deletion| {
             let values = deletion.waiting_values();
             values.map(move |values| (deletion, values))
@@ -463,6 +473,34 @@ impl Roller {
             shared.signals.request();
         }
         Ok(())
+    }
+}
+
+impl Engine {
+    /// Waits until the values of rollups are calculated again that the deletions so far have removed although some of
+    /// their points are left, but no longer than `limit`. Returns whether they are.
+    ///
+    /// A primary does this before it hands over to a replica. That can have removed the expired points among them already,
+    /// and then it can't calculate these values itself.
+    #[must_use]
+    pub fn finish_deleted_values(&self, limit: Duration) -> bool {
+        let shared = &self.shared;
+        let last = shared.deletions().last_id();
+        let is_waiting = || {
+            let deletions = shared.deletions();
+            let mut waiting = deletions.waiting();
+            waiting.any(|deletion| deletion.id() <= last)
+        };
+        let until = Instant::now() + limit;
+        while is_waiting() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            shared.rollup_signals.request();
+            thread::sleep(left.min(DELETED_VALUES_LOOK));
+        }
+        true
     }
 }
 
