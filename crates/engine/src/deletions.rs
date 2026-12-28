@@ -17,11 +17,12 @@ use std::{
 use nova_index::Matcher;
 use nova_query::TimeRange;
 use nova_storage::{
-    DeletedValues, RequiredFiles, RollupOutput, Segment as DiskSegment, SegmentStore,
-    StoredDeletion, StoredTarget, Wal, load_deletions, segment_number, store_deletions,
+    DeletedValues, RequiredFiles, RollupOutput, RollupProgress, Segment as DiskSegment,
+    SegmentStore, StoredDeletion, StoredTarget, Wal, load_deletions, segment_number,
+    store_deletions,
 };
 use nova_types::{LabelSet, MetricName, Selector, SeriesKey};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     ActiveLog, Engine, EngineError, Shared, WalError,
@@ -853,9 +854,38 @@ impl<'a> Request<'a> {
         }
     }
 
-    fn deletion(
+    /// Returns the values to delete as they are stored, and the names of the rollups with periods whose points are gone
+    /// here. A client's own deletion is refused if there are any.
+    fn values_to_store(
         &self,
         values: &ValuesToDelete,
+        progress: &[RollupProgress],
+    ) -> Result<(Vec<DeletedValues>, Vec<String>), EngineError> {
+        match self.record {
+            Record::New => {
+                values.check_frozen(progress)?;
+                Ok((values.to_stored(), Vec::new()))
+            }
+            // Whoever wrote it to a log first has checked that, and this server's log must have the same changes. But each
+            // server removes expired points by itself, so this one can be ahead.
+            Record::Given(_) | Record::Logged => Ok(values.to_stored_if_known(progress)),
+        }
+    }
+
+    fn warn_of_unknown(&self, rollups: &[String]) {
+        warn!(
+            target = %self.target,
+            start = self.start,
+            end = self.end,
+            rollups = rollups.join(", "),
+            "a deletion cut periods of rollups whose points have expired here in part, so this server doesn't calculate \
+             their values again; until those of its primary come, these periods have none"
+        );
+    }
+
+    fn deletion(
+        &self,
+        values: Vec<DeletedValues>,
         time: i64,
         first_log: u64,
         first_segment: u64,
@@ -868,7 +898,7 @@ impl<'a> Request<'a> {
             start: self.start,
             end: self.end,
             target: Arc::clone(&self.target),
-            values: values.to_stored(),
+            values,
             of_values: Vec::new(),
         }
     }
@@ -1033,7 +1063,7 @@ impl Shared {
         // If the first has no room, the list stays as it is for the second, and so on. So if none has room by itself, none
         // is carried out, and no log is started for them.
         let has_room = |(request, values): (&Request<'_>, &ValuesToDelete)| {
-            draft.has_room_for(&request.deletion(values, time, 0, 0))
+            draft.has_room_for(&request.deletion(values.to_stored(), time, 0, 0))
         };
         if is_crowded() {
             return Err(EngineError::CheckpointFailed);
@@ -1051,11 +1081,17 @@ impl Shared {
         }
         let mut files = self.settled_files()?;
         let first_segment = files.store.next_segment();
+        // The deletions with periods whose points are gone here, with the names of their rollups.
+        let mut unknown = Vec::new();
         for (request, values) in requests.iter().zip(&values) {
             // Nothing can expire anymore that is needed to calculate some values again.
-            let result = values.check_frozen(files.store.rollups()).and_then(|()| {
-                let deletion = request.deletion(values, time, log.number, first_segment);
+            let stored = request.values_to_store(values, files.store.rollups());
+            let result = stored.and_then(|(stored, rollups)| {
+                let deletion = request.deletion(stored, time, log.number, first_segment);
                 let has_room = draft.add(deletion)?;
+                if has_room && !rollups.is_empty() {
+                    unknown.push((request, rollups));
+                }
                 has_room.then_some(()).ok_or_else(|| self.refuse_for_room())
             });
             let is_last = result.is_err() && matches!(request.record, Record::Given(_));
@@ -1107,6 +1143,9 @@ impl Shared {
         {
             self.metrics.deletions.increment();
             info!(%target, start, end, "deleted points");
+        }
+        for (request, rollups) in unknown {
+            request.warn_of_unknown(&rollups);
         }
         self.signals.request();
         self.rollup_signals.request();

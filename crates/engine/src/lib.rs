@@ -1023,7 +1023,8 @@ impl EngineError {
     /// These depend on the version, or on what this server has and has removed, and trying again doesn't change them:
     /// a rule, rollup, or deletion that isn't valid; the limits on rules and rollups, which are the same for every
     /// server of a version; a rollup that exists already or doesn't exist; the name of a rollup that series here use
-    /// already; a change to the values of a rollup; and a deletion of values of a rollup whose points are gone here.
+    /// already; and a change to the values of a rollup. A deletion that cuts a period of a rollup whose points are gone
+    /// here is carried out if a primary sent it.
     ///
     /// Everything else stays as it is, and the replica tries again: a disk or memory that is short or fails, the limits
     /// that this server's settings set, deletions that wait for their points to be removed, and a change that this

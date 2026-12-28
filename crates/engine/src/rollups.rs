@@ -1051,6 +1051,30 @@ impl ValuesToDelete {
         self.rules.iter().map(stored).collect()
     }
 
+    /// Returns what the file of deletions holds on a server that doesn't decide whether to carry the deletion out, since
+    /// its primary did, or its log has it. If points are gone here that a period would have to be calculated again from,
+    /// that isn't asked for: whatever is left would give a wrong value. The values of the period go all the same, and
+    /// the primary sends new ones. Returns the names of the rollups with such periods as well.
+    pub fn to_stored_if_known(
+        &self,
+        progress: &[RollupProgress],
+    ) -> (Vec<DeletedValues>, Vec<String>) {
+        let mut stored = self.to_stored();
+        let mut unknown = Vec::new();
+        for (rule, values) in self.rules.iter().zip(&mut stored) {
+            let mut progress = progress.iter();
+            let progress = progress.find(|progress| progress.number == rule.number);
+            let frozen = progress.map_or(i64::MIN, |progress| progress.frozen);
+            let (first, last) = (values.recalculate_first, values.recalculate_last);
+            values.recalculate_first &= values.start >= frozen;
+            values.recalculate_last &= values.end >= frozen;
+            if (first, last) != (values.recalculate_first, values.recalculate_last) {
+                unknown.push(values.name.clone());
+            }
+        }
+        (stored, unknown)
+    }
+
     /// Fails if a value would have to be calculated again whose points are gone.
     pub fn check_frozen(&self, progress: &[RollupProgress]) -> Result<(), EngineError> {
         for (rule, values) in self.rules.iter().zip(self.to_stored()) {

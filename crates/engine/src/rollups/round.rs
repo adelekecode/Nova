@@ -19,6 +19,8 @@ use super::{
     RollupRule,
     late::{Run, add_touched, joined},
 };
+#[cfg(test)]
+use crate::checkpoint::Stage;
 use crate::{
     EngineError, Origin, PreparedWrite, Shared, deletions::Deletions, retention::Cutoffs,
     view::View,
@@ -434,6 +436,8 @@ impl<'a> Round<'a> {
         let mut attempts = 0;
         while !self.waiting.is_empty() {
             self.check()?;
+            #[cfg(test)]
+            self.shared.reach(Stage::RollupCalculated)?;
             let written = {
                 let mut log = self.shared.lock_log();
                 if self.shared.is_following() {

@@ -589,7 +589,8 @@ The primary confirms a write before any replica has it, as Redis does. So what a
 
 `REPLICA PROMOTE`, sent to a replica, makes it the primary without losing a write:
 
-1. The replica asks its primary to hand over. The primary refuses writes from then on, with `READ_ONLY`.
+1. The replica asks its primary to hand over. If a deletion has just cut periods of rollups, the primary first calculates
+   their values, for at most 2 seconds. From then on, it refuses writes with `READ_ONLY`.
 2. The primary sends its last changes, and the replica stores them.
 3. The replica begins a new term, accepts writes, and answers `OK`.
 4. The old primary hears of it, and refuses writes with `REPLACED` from then on, also after a restart.

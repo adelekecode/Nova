@@ -203,6 +203,9 @@ pub enum Stage {
     /// A rollup is about to calculate again the periods that a deletion cut.
     #[cfg(test)]
     RollupRecalculation,
+    /// Values of a rollup were calculated, and are about to be stored.
+    #[cfg(test)]
+    RollupCalculated,
 }
 
 /// What writers and the background thread tell each other.

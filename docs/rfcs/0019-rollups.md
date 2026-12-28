@@ -348,10 +348,17 @@ This is about `DELETE` (RFC 0013). Someone who deletes points expects that they 
   `ROLLUP_FROZEN`, deletes nothing, and names a range that works: the next larger one that consists of whole
   periods of every rule concerned. If there is none, it names `ALL`. Redis refuses this too.
 
-A replica can lack points of such a period that its primary still has, because it removed them [earlier than its
-primary](#which-points-can-expire). It can't carry out the deletion of its primary then, and asks for [a new
-copy](0021-replication.md), which has it already. It could take the change and wait for the value of the primary. But if
-it became the primary before that came, it would calculate the value from what it has left, and nobody would notice.
+**Only the server that a client asks refuses it.** A replica carries out whatever its primary accepted, as Redis replicas
+do, and so does a start with a deletion that its log has. Each server removes expired points at its own pace, so a replica
+can lack points of such a period that its primary still has. Then it removes the values of the period as well, but doesn't
+note that they have to be calculated again, since what it has left would give a wrong value, and nobody would notice. The
+primary calculates the new value and sends it as a write after the deletion. Until then, the period has no value on the
+replica, which says so in its log, once for each deletion. Other periods that the same deletion cut wait as usual.
+
+If the replica becomes the primary before the value has come, the period keeps none. So a primary that hands over in a
+planned promotion first calculates what deletions have removed, for at most 2 seconds, while it still accepts writes.
+Which periods a server can calculate is decided while the files are locked, in the same step that stores the deletion, so
+it always fits the points that are there.
 
 Deleting a whole series always works, and removes all of its values from rollups.
 

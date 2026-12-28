@@ -518,6 +518,10 @@ Nova has not had a release yet.
   cut is calculated again, and queries by the name of the rollup have it in the meantime. A replica keeps these points as
   well, and answers the same way. Only if its disk is almost full and nothing else makes room does it let them go, and then
   it takes the value from its primary instead of calculating it from the points that are left.
+- **A replica carries out every deletion that its primary accepted.** Each server removes expired points at its own pace.
+  If the replica had already removed some that a deletion near the retention limit cut a rollup's period from, it refused
+  the deletion and got a new copy of the whole database. Now it carries it out and takes the new value of the period from
+  its primary. In a planned promotion, the primary first calculates such values, for at most 2 seconds.
 - **A start goes on when it can't make its last log durable on a full disk.** A start makes the last log durable,
   and cuts the end of one that was torn, before it goes on. On a disk that was full at that moment, the start was
   refused, and someone had to start the server again. Now it starts and answers queries, and writes are refused until
