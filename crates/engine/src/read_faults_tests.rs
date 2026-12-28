@@ -8,11 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_storage::read_faults::{Failing, fail_reads};
+use nova_storage::{
+    Gap, GapFault,
+    read_faults::{Failing, fail_reads},
+};
 use tempfile::tempdir;
 
 use crate::{
-    DiskLimits, DiskSegment, Engine, EngineOptions, Hook, ReplicationOptions,
+    DiskLimits, DiskSegment, Engine, EngineOptions, ReplicationOptions,
     checkpoint::{
         Stage,
         tests::{hook, limits, wait_until_idle},
@@ -181,7 +184,31 @@ fn a_backup_reads_a_block_again_and_counts_one_it_cant_read() {
         assert_eq!(report.contents.damaged_blocks(), damaged, "{failing:?}");
         let checked = nova_storage::check_backup(&report.path).unwrap();
         assert!(checked.is_intact(), "{:?}", checked.faults);
+        // Its notes say which block it lacks, so that a restore can say which times are missing.
+        let (_, notes) = nova_storage::load_gaps(&report.path).unwrap();
+        let about_it = notes.iter().filter(|note| is_first_block(note, &merged));
+        assert_eq!(about_it.count(), usize::from(damaged > 0), "{failing:?}");
+        // The database notes it too, as a query does.
+        if damaged > 0 {
+            let is_noted = || {
+                engine
+                    .shared
+                    .gaps
+                    .notes()
+                    .iter()
+                    .any(|note| is_first_block(note, &merged))
+            };
+            wait_until("a note", is_noted);
+        }
     }
+}
+
+/// Whether a note is about the first block of a segment, and says that the disk can't read it.
+fn is_first_block(note: &Gap, segment: &Path) -> bool {
+    let opened = DiskSegment::open(segment).unwrap();
+    note.segment == nova_storage::segment_number(&opened).unwrap()
+        && note.block == Some(first_block(segment).start)
+        && note.fault == GapFault::Unreadable
 }
 
 /// A copy for a replica reads a block again after a read that fails once, and the replica has every point. One whose
@@ -224,6 +251,15 @@ fn a_copy_for_a_replica_reads_a_block_again_and_says_what_it_lacks() {
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::copy(copy.path.join(&file.path), &target).unwrap();
         }
+        // The copy's notes say what it lacks, so that a replica that has these points keeps them.
+        let (_, notes) = nova_storage::load_gaps(&incoming).unwrap();
+        let about_it = notes.iter().filter(|note| is_first_block(note, &path));
+        assert_eq!(about_it.count(), usize::from(missing > 0), "{failing:?}");
+        let other = tempdir().unwrap();
+        let other = Engine::open_with_limits(other.path(), limits(POINTS)).unwrap();
+        write(&other, "cpu", 0..i64::try_from(2 * POINTS).unwrap());
+        let lacked = other.lacks_beyond(&incoming).unwrap();
+        assert_eq!(lacked.len(), usize::from(missing > 0), "{failing:?}");
         check_copy(replica, &incoming, DiskLimits::default()).unwrap();
         install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
         let replica = Engine::open_with_options(replica, options(copy.position)).unwrap();
@@ -256,12 +292,7 @@ fn a_bad_sector_sets_its_segment_apart_and_others_merge() {
     let directory = tempdir().unwrap();
     let paths = segments(directory.path());
     let fault = fail_reads(&paths[0], first_block(&paths[0]), Failing::Always);
-    // Notes of lost blocks are read again once a day, here at once.
-    let hook = Hook {
-        notes_period: Some(Duration::from_millis(50)),
-        ..Hook::default()
-    };
-    let engine = Engine::open_with_hook(directory.path(), limits(POINTS), hook).unwrap();
+    let engine = Engine::open_with_limits(directory.path(), limits(POINTS)).unwrap();
     wait_until("a failed merge", || engine.status().merge_failure.is_some());
     let failure = engine.status().merge_failure.unwrap();
     let name = paths[0].file_name().unwrap().to_str().unwrap();
@@ -301,4 +332,32 @@ fn segments_set_apart_while_the_disk_was_gone_merge_once_it_is_back() {
     wait_until_idle(&engine);
     assert_eq!(read(&engine, "cpu"), all_points());
     wait_until("no failure", || engine.status().merge_failure.is_none());
+}
+
+/// A note of a block that the disk couldn't read is read again after a pause that grows, not only once a day. So once
+/// the disk reads it again, its points are back in answers by themselves, also while nothing merges the segment.
+#[test]
+fn points_that_the_disk_reads_again_are_back_without_a_restart() {
+    let directory = tempdir().unwrap();
+    let paths = segments(directory.path());
+    let fault = fail_reads(&paths[0], first_block(&paths[0]), Failing::Always);
+    let no_merges = |stage| match stage {
+        Stage::Merging => Err(io::Error::other("nothing is merged")),
+        _ => Ok(()),
+    };
+    let engine = Engine::open_with_hook(directory.path(), limits(POINTS), hook(no_merges)).unwrap();
+    let all = all_points();
+    let found = read(&engine, "cpu");
+    assert!(found.len() < all.len());
+    let is_noted = || {
+        let notes = engine.shared.gaps.notes();
+        notes.iter().any(|note| is_first_block(note, &paths[0]))
+    };
+    wait_until("a note", is_noted);
+    // Read again a few times while the disk still can't.
+    thread::sleep(Duration::from_millis(200));
+    assert!(is_noted());
+    drop(fault);
+    wait_until("every point", || read(&engine, "cpu") == all);
+    assert!(!is_noted());
 }
