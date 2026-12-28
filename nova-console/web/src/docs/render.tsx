@@ -8,7 +8,7 @@ import { FIGURES } from "./figures.tsx";
 import { textOf, type Block, type Inline } from "./markdown.ts";
 
 const FORMATS: Partial<Record<keyof Limits, (value: number) => string>> = {
-  memory_bytes: bytes, disk_bytes: bytes, request_bytes: bytes,
+  memory_bytes: bytes, disk_bytes: bytes, request_bytes: bytes, answer_bytes: bytes,
   retention_ms: (value) => `${count(value / 86_400_000)} days`,
   query_ms: (value) => `${count(value / 1000)} seconds`,
 };

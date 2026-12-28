@@ -4,6 +4,7 @@ mod account;
 mod activity;
 mod admin;
 mod alerts;
+mod answers;
 mod assistant;
 mod auth;
 mod backup;
@@ -30,8 +31,10 @@ mod news;
 mod overview;
 mod reports;
 mod restore;
+mod room;
 mod sample;
 mod secret;
+mod slow;
 mod storage;
 mod time;
 mod together;
@@ -96,6 +99,17 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
     let config = Config::load()?;
+    let (answers, memory) = room::choose();
+    let answers = config.answers_memory_bytes.unwrap_or(answers);
+    room::set(answers);
+    match memory {
+        Some(memory) => info!(
+            "answers can use {} of the {} MiB of memory here",
+            answers >> 20,
+            memory >> 20
+        ),
+        None => info!("answers can use {} MiB of memory", answers >> 20),
+    }
     let postgres = db::connect(&config.database_url, config.database_ca_file.as_deref()).await?;
     let cache = cache::Cache::load(&postgres)
         .await
@@ -180,7 +194,7 @@ async fn main() -> anyhow::Result<()> {
     let stopped = async move {
         tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
     };
-    axum::serve(listener, router(Arc::clone(&app)))
+    axum::serve(slow::Impatient(listener), router(Arc::clone(&app)))
         .with_graceful_shutdown(stopped)
         .await?;
     info!("stopping all databases");

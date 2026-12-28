@@ -48,7 +48,7 @@ Asking again is always safe. So is writing again, if every point has a [`time`](
 | `TOO_MANY_POINTS` | 413 | The request has more than {{limits.points_per_request}} points |
 | `SERIES_LIMIT` | 422 | The database has as many series as it can, or a question is about too many |
 | `SERIES_MEMORY_LIMIT` | 422 | Series and their names fill the memory, so no new one can begin. Points for the others are still stored. [Use fewer series, or shorter names](naming#how-long-names-can-be) |
-| `SCAN_LIMIT`, `RESULT_LIMIT` | 422 | A question needs to read too many points, or its answer would have too many |
+| `SCAN_LIMIT`, `RESULT_LIMIT` | 422 | A question needs to read too many points, or its answer would have too many or be [too long](limits#questions) |
 | `DEADLINE_EXCEEDED` | 422 | A question took too long |
 | `TOO_MANY_REQUESTS` | 429 | More [requests per second](limits#requests) than allowed |
 | `INTERNAL` | 500 | Something is broken on our side, and our log says what. Send the same again a little later |
@@ -56,6 +56,7 @@ Asking again is always safe. So is writing again, if every point has a [`time`](
 | `MEMORY_LIMIT` | 422 | A question needs too much memory. Ask about a shorter time or fewer series, or for one value `every` hour instead of every minute |
 | `MEMORY_SHORT` | 503 | Our server has little memory left at the moment, so no new series can begin. A request with new series is refused as a whole, so send it again later. Points for the others are still stored |
 | `MEMORY_LIMIT` | 503 | There is no room in the memory at the moment, for points or for an answer. Send the same again a little later |
+| `BUSY` | 503 | Too many large answers are on their way at the moment. Send the same again a little later, or ask for fewer points |
 | `DISK_FULL` | 503 | The disk of our server is almost full. This goes away without you |
 | `IO` | 503 | The database couldn't use its files on our server. Send the same again a little later |
 | `DATABASE_FULL` | 507 | All [disk space](limits#space) is used |

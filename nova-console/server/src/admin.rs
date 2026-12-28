@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     App,
+    assistant::requests_of_all,
     auth::{self, Account, Returned},
     cache::PAYING,
     config::Admins,
@@ -288,13 +289,14 @@ pub async fn overview(
     for row in &databases {
         *states.entry(name_of(&app, row.get(0))).or_default() += 1;
     }
-    let asked: i64 = client
+    let assistant = client
         .query_one(
-            "SELECT coalesce(sum(asked), 0)::bigint FROM assistant_questions WHERE day = current_date",
+            "SELECT coalesce(sum(asked), 0)::bigint, coalesce(sum(requests), 0)::bigint
+             FROM assistant_questions WHERE day = current_date",
             &[],
         )
-        .await?
-        .get(0);
+        .await?;
+    let (asked, requests): (i64, i64) = (assistant.get(0), assistant.get(1));
     let postgres_bytes: i64 = client
         .query_one("SELECT pg_database_size(current_database())", &[])
         .await?
@@ -345,7 +347,7 @@ pub async fn overview(
             })),
             "has_github": config.github.is_some(),
             "assistant": config.claude.as_ref().map(|claude| json!({
-                "asked": asked, "limit": claude.questions_per_day,
+                "asked": asked, "requests": requests, "limit": requests_of_all(claude.questions_per_day),
             })),
             "billing": config.billing.as_ref().map(|billing| json!({
                 "is_sandbox": billing.is_sandbox, "has_discord": billing.discord.is_some(),

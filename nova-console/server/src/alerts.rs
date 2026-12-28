@@ -15,7 +15,7 @@ use axum::{
     http::StatusCode,
 };
 use deadpool_postgres::Transaction;
-use nova_client::{Aggregation, Function, Operation, Selector, SeriesResult};
+use nova_client::{Selector, SeriesResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -29,6 +29,7 @@ use crate::{
     databases::{check_name, check_owner, find_running},
     error::{ApiError, ApiResult, Body},
     instances::Instance,
+    room::Share,
     time::{self, DAY, MINUTE},
     together::together,
 };
@@ -166,33 +167,23 @@ async fn read(
     rule: &Rule,
     selector: &Selector,
     now: i64,
+    room: &Share,
 ) -> anyhow::Result<Vec<Reading>> {
     let (from, operation) = match (rule.condition, rule.function) {
         // A day back, so that a series that stopped is still known.
-        (Condition::Missing, _) => (now - DAY, Operation::Last(1)),
-        (_, How::Last) => (now - rule.window_ms, Operation::Last(1)),
-        (_, how) => {
-            let function = match how {
-                How::Avg => Function::Avg,
-                How::Min => Function::Min,
-                How::Max => Function::Max,
-                How::Sum => Function::Sum,
-                How::Count => Function::Count,
-                How::Rate | How::Last => Function::Rate,
-            };
-            let operation = Operation::Aggregate(Aggregation {
-                function,
-                bucket_width: None,
-                group_by: None,
-            });
-            (now - rule.window_ms, operation)
-        }
+        (Condition::Missing, _) => (now - DAY, "LAST 1"),
+        (_, How::Last) => (now - rule.window_ms, "LAST 1"),
+        (_, How::Avg) => (now - rule.window_ms, "AVG"),
+        (_, How::Min) => (now - rule.window_ms, "MIN"),
+        (_, How::Max) => (now - rule.window_ms, "MAX"),
+        (_, How::Sum) => (now - rule.window_ms, "SUM"),
+        (_, How::Count) => (now - rule.window_ms, "COUNT"),
+        (_, How::Rate) => (now - rule.window_ms, "RATE"),
     };
-    let mut results = instance
-        .client
-        .query(selector, from..=now, operation)
-        .await?
-        .series;
+    let mut held = room.begin();
+    let command = format!("QUERY {selector} {from} {now} {operation}");
+    let results = instance.query(&command, &mut held).await;
+    let mut results = results.map_err(|error| anyhow::anyhow!(error.message))?;
     results.truncate(MOST_SERIES);
     Ok(results
         .iter()
@@ -310,7 +301,7 @@ async fn check(app: &Arc<App>, stored: Stored, now: i64) {
     let Ok(selector) = stored.rule.selector.parse::<Selector>() else {
         return;
     };
-    let readings = match read(&instance, &stored.rule, &selector, now).await {
+    let readings = match read(&instance, &stored.rule, &selector, now, Share::of_console()).await {
         Ok(readings) => readings,
         Err(error) => {
             warn!(alert = %stored.id, %error, "an alert couldn't be checked");
@@ -556,7 +547,7 @@ pub async fn preview(
         "Preview".clone_into(&mut rule.name);
     }
     let selector = rule.check()?;
-    let readings = read(&instance, &rule, &selector, time::now())
+    let readings = read(&instance, &rule, &selector, time::now(), &instance.answers)
         .await
         .map_err(|error| ApiError::invalid(format!("Nova couldn't answer: {error}")))?;
     let breached = readings

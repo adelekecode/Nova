@@ -9,9 +9,11 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tracing::{error, warn};
+use uuid::Uuid;
 
 use crate::{
     App,
+    assistant::{self, Counted},
     command::{self, Access},
     config::Claude,
     error::{ApiError, ApiResult},
@@ -22,13 +24,39 @@ use crate::{
 /// Fast and capable enough for questions about data, at half the price of Opus.
 const MODEL: &str = "claude-sonnet-5-5";
 /// Rounds of looking at the data before Claude has to answer.
-const STEPS: usize = 6;
+pub const STEPS: usize = 6;
 /// Thinking counts towards this, too.
 const MAX_TOKENS: u32 = 24_000;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Why a question has no answer, and whether it still counts for the person who asked.
+pub struct Failure {
+    pub error: ApiError,
+    /// It does if the question was too much, and not if the assistant or the console failed.
+    pub counts: bool,
+}
+
+impl From<ApiError> for Failure {
+    fn from(error: ApiError) -> Self {
+        Self {
+            error,
+            counts: false,
+        }
+    }
+}
+
+impl Failure {
+    fn that_counts(error: ApiError) -> Self {
+        Self {
+            error,
+            counts: true,
+        }
+    }
+}
+
 /// What one conversation needs.
 pub struct Talk<'a> {
+    pub user: Uuid,
     /// Comes first and never changes, so Claude can reuse it cheaply.
     pub guide: &'static str,
     pub schema: Value,
@@ -43,7 +71,7 @@ pub async fn converse(
     claude: &Claude,
     talk: &Talk<'_>,
     messages: &mut Vec<Value>,
-) -> ApiResult<Value> {
+) -> Result<Value, Failure> {
     let tools = json!([{
         "name": "run_query",
         "description": "Runs one Nova command that only reads, such as QUERY, LIST, or TOP, and returns a short \
@@ -74,12 +102,12 @@ pub async fn converse(
                 "format": { "type": "json_schema", "schema": talk.schema },
             },
         });
-        let answer = send(app, claude, &body).await?;
+        let answer = send(app, claude, talk.user, &body).await?;
         // Passed back unchanged, thinking included, as Claude needs it to go on.
         let content = answer["content"].clone();
         messages.push(json!({ "role": "assistant", "content": content }));
         if answer["stop_reason"] != "tool_use" {
-            return written(&content);
+            return Ok(written(&content)?);
         }
         let asked: Vec<(String, String)> = content
             .as_array()
@@ -115,9 +143,9 @@ pub async fn converse(
         messages.push(json!({ "role": "user", "content": results }));
         (talk.progress)("Thinking about what it found".to_owned());
     }
-    Err(unavailable(
+    Err(Failure::that_counts(unavailable(
         "The assistant needed too many steps. Try to ask for one thing at a time.",
-    ))
+    )))
 }
 
 async fn look(instance: &Instance, command: &str) -> Result<String, String> {
@@ -141,7 +169,13 @@ fn written(content: &Value) -> ApiResult<Value> {
 }
 
 /// Asks Claude once.
-async fn send(app: &App, claude: &Claude, body: &Value) -> ApiResult<Value> {
+async fn send(app: &App, claude: &Claude, user: Uuid, body: &Value) -> Result<Value, Failure> {
+    // Before it is sent, so that requests at the same time can't be more than the limits allow.
+    let request = match assistant::count_request(app, user, claude.questions_per_day).await? {
+        Counted::Request(request) => request,
+        Counted::TooManyOfPerson => return Err(Failure::that_counts(assistant::no_more())),
+        Counted::TooManyOfAll => return Err(assistant::no_more().into()),
+    };
     let answer = app
         .http
         .post(format!(
@@ -154,30 +188,50 @@ async fn send(app: &App, claude: &Claude, body: &Value) -> ApiResult<Value> {
         .timeout(ANSWER_TIMEOUT)
         .json(body)
         .send()
-        .await
-        .map_err(|problem| {
+        .await;
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(problem) => {
+            // If it was sent, Claude may have worked on it, and that costs the same as an answer.
+            if problem.is_connect() {
+                request.uncount(app).await;
+            }
             warn!(error = %problem.without_url(), "Claude can't be reached");
-            unavailable("The assistant didn't answer in time. Please try again.")
-        })?;
+            return Err(
+                unavailable("The assistant didn't answer in time. Please try again.").into(),
+            );
+        }
+    };
     let status = answer.status();
-    let body: Value = answer.json().await.unwrap_or_default();
-    if !status.is_success() {
-        let reason = body["error"]["message"].as_str().unwrap_or("no reason");
-        error!(%status, reason, "Claude refused a request");
-        return Err(match status.as_u16() {
-            429 | 500.. => unavailable("The assistant is busy. Please try again in a moment."),
-            _ => unavailable("The assistant doesn't work at the moment. Commands work as always."),
-        });
+    if status.is_success() {
+        return read(answer.json().await);
     }
+    // Claude did nothing for it.
+    request.uncount(app).await;
+    let body: Value = answer.json().await.unwrap_or_default();
+    let reason = body["error"]["message"].as_str().unwrap_or("no reason");
+    error!(%status, reason, "Claude refused a request");
+    let error = match status.as_u16() {
+        429 | 500.. => unavailable("The assistant is busy. Please try again in a moment."),
+        _ => unavailable("The assistant doesn't work at the moment. Commands work as always."),
+    };
+    Err(error.into())
+}
+
+fn read(body: Result<Value, reqwest::Error>) -> Result<Value, Failure> {
+    let body = body.map_err(|problem| {
+        warn!(error = %problem.without_url(), "Claude's answer broke off");
+        unavailable("The assistant didn't answer in time. Please try again.")
+    })?;
     match body["stop_reason"].as_str() {
-        Some("refusal") => Err(ApiError::new(
+        Some("refusal") => Err(Failure::that_counts(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "ASSISTANT_REFUSED",
             "The assistant can't answer this. Try to ask about your data in another way.",
-        )),
-        Some("max_tokens") => Err(unavailable(
+        ))),
+        Some("max_tokens") => Err(Failure::that_counts(unavailable(
             "The answer became too long. Try to ask for one thing at a time.",
-        )),
+        ))),
         _ => Ok(body),
     }
 }

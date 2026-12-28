@@ -32,6 +32,8 @@ pub struct Limits {
     pub query_series: usize,
     pub query_points_read: usize,
     pub query_points_returned: usize,
+    /// The text of an answer, in which a table repeats labels for each point.
+    pub answer_bytes: usize,
     pub query_ms: u64,
     /// For each person and day.
     pub assistant_questions: i32,
@@ -79,6 +81,7 @@ pub const FREE: Limits = Limits {
     query_series: 1_000,
     query_points_read: 20_000_000,
     query_points_returned: 100_000,
+    answer_bytes: 64 * 1024 * 1024,
     query_ms: 10_000,
     assistant_questions: 40,
     saved_queries: 50,
@@ -104,6 +107,7 @@ pub const PRO: Limits = Limits {
     query_series: 5_000,
     query_points_read: 100_000_000,
     query_points_returned: 500_000,
+    answer_bytes: 64 * 1024 * 1024,
     query_ms: 20_000,
     assistant_questions: 50,
     saved_queries: 200,
