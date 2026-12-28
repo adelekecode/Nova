@@ -1646,40 +1646,70 @@ impl Test {
         })
     }
 
-    /// Recovers all images. Returns the problems with how often each occurred, and further images.
-    fn recover_all(
+    /// Recovers all images. Returns the problems with how often each occurred.
+    fn recover_all(&self, images: &[Image]) -> BTreeMap<String, usize> {
+        self.recover_with(images, None)
+    }
+
+    /// Recovers all images, and also what losing power during each recovery leaves. That is recovered at once, and not
+    /// collected first, since a long run has so many of these images that they would take tens of gigabytes.
+    fn recover_with(
         &self,
         images: &[Image],
-        collect: bool,
-    ) -> (BTreeMap<String, usize>, Vec<Image>) {
+        further: Option<&Mutex<Further>>,
+    ) -> BTreeMap<String, usize> {
         let next = AtomicUsize::new(0);
-        let results = Mutex::new((BTreeMap::new(), Vec::new(), Known::default()));
+        let problems = Mutex::new(BTreeMap::new());
+        let note = |problem: Option<String>| {
+            if let Some(problem) = problem {
+                *problems.lock().unwrap().entry(problem).or_default() += 1;
+            }
+        };
         thread::scope(|scope| {
             // Most of the time, each waits for the background thread of its database.
             for _ in 0..8 {
                 scope.spawn(|| {
                     let mut directory = None;
                     while let Some(image) = images.get(next.fetch_add(1, SeqCst)) {
-                        let (problem, found, left) = self.recover(image, collect, directory);
+                        let (problem, found, left) =
+                            self.recover(image, further.is_some(), directory);
                         directory = left;
-                        let mut results = results.lock().unwrap();
-                        let (problems, images, seen) = &mut *results;
-                        if let Some(problem) = problem {
-                            *problems.entry(problem).or_default() += 1;
-                        }
+                        note(problem);
+                        let Some(further) = further else { continue };
                         for image in found.after_losing_power {
-                            // Nothing is lost a second time, so this says everything about it.
-                            let tree = image.state.tree(&HashSet::new(), &Fates::new());
-                            if seen.insert(&tree, image.progress) {
-                                images.push(image);
+                            if further.lock().unwrap().is_wanted(&image) {
+                                let (problem, _, left) = self.recover(&image, false, directory);
+                                directory = left;
+                                note(problem);
                             }
                         }
                     }
                 });
             }
         });
-        let (problems, images, _) = results.into_inner().unwrap();
-        (problems, images)
+        problems.into_inner().unwrap()
+    }
+}
+
+/// The images that losing power during a recovery left.
+#[derive(Default)]
+struct Further {
+    known: Known,
+    kinds: HashSet<Progress>,
+    /// How many different ones there were, also of those that weren't wanted.
+    count: usize,
+}
+
+impl Further {
+    /// Returns whether to recover an image: every new one in a long run, and otherwise the first of each kind.
+    fn is_wanted(&mut self, image: &Image) -> bool {
+        // Nothing is lost a second time, so this says everything about it.
+        let tree = image.state.tree(&HashSet::new(), &Fates::new());
+        if !self.known.insert(&tree, image.progress) {
+            return false;
+        }
+        self.count += 1;
+        keeps(&mut self.kinds, image.progress)
     }
 }
 
@@ -1738,20 +1768,15 @@ fn nothing_confirmed_is_lost_with_the_power() {
 
     let images = disk.lock().images.take().unwrap();
     assert!(images.after_losing_power.len() > 100);
-    let (mut problems, mut again) =
-        test.recover_all(&of_each_kind(images.after_losing_power), true);
+    let further = Mutex::default();
+    let again = Some(&further);
+    let mut problems = test.recover_with(&of_each_kind(images.after_losing_power), again);
     // A process that is killed leaves things that can be seen but are not durable. Then the power is lost
     // while the next one recovers the database, or after that.
-    let (after_a_crash, more) = test.recover_all(&of_each_kind(images.after_a_crash), true);
-    problems.extend(after_a_crash);
-    again.extend(more);
-    assert!(
-        again.len() > if is_long() { 300 } else { 20 },
-        "{}",
-        again.len()
-    );
-    let (while_recovering, _) = test.recover_all(&of_each_kind(again), false);
-    problems.extend(while_recovering);
+    problems.extend(test.recover_with(&of_each_kind(images.after_a_crash), again));
+    let count = further.into_inner().unwrap().count;
+    println!("{count} images after losing power while recovering");
+    assert!(count > if is_long() { 300 } else { 20 }, "{count}");
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -1856,7 +1881,7 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
         "{}",
         images.len()
     );
-    let (problems, _) = test.recover_all(&of_each_kind(images), false);
+    let problems = test.recover_all(&of_each_kind(images));
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -2196,7 +2221,7 @@ fn room_is_made_with_the_power(
          old log at once",
         images.len()
     );
-    let (problems, _) = test.recover_all(&images, false);
+    let problems = test.recover_all(&images);
     assert!(problems.is_empty(), "{problems:#?}");
     Runs { freed, given_up }
 }
@@ -2315,7 +2340,7 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     drop(watch);
     let images = disk.lock().images.take().unwrap();
     let removed = test.removed_newer_logs.load(SeqCst);
-    let (problems, _) = test.recover_all(&images.after_losing_power, false);
+    let problems = test.recover_all(&images.after_losing_power);
     let removed = test.removed_newer_logs.load(SeqCst) - removed;
     println!(
         "{durability}: {} images, {} problems, newer logs removed {removed} times",
