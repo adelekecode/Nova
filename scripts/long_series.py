@@ -4,8 +4,9 @@
     python3 scripts/long_series.py target/release/nova-server
 
 RFC 0016 has a table of how many series of 12,288 bytes fit. For each kind in it, this starts a server with an empty
-directory and creates such series until one is refused. It fails if the refusal isn't SERIES_MEMORY_LIMIT, if a series that
-exists takes no more points then, or if the process ever took more than 1.3 times `max_memory_bytes`.
+directory and creates such series until one is refused, and does the same with ordinary series to compare. It fails if
+the refusal isn't SERIES_MEMORY_LIMIT, if a series that exists takes no more points then, or if the process ever took
+more than 1.3 times `max_memory_bytes`.
 
 "counted" is `nova_memory_bytes`, which Nova compares with that limit. "taken" is the memory of the process: the physical
 footprint on macOS, which `/usr/bin/time -l` shows too, and the resident memory on Linux. Both are also given for each
@@ -45,7 +46,20 @@ def many_values(number):
     return fill([(f"{index:03}", f"{number:08}".ljust(42, "v")) for index in range(256)], 0)
 
 
-KINDS = {"most of it shared": shared, "one long value": one_long_value, "256 values": many_values}
+def ordinary(number):
+    """5 labels of 12 to 36 bytes, as servers have them, of which one is different in every series."""
+    host = f"web-{number % 1_000:04}.lagos.example"
+    pod = f"checkout-7f9c6d5b8-{number:08}-x2k4q"
+    labels = f'host="{host}",instance="{host}:9100",namespace="payments-eu-west",pod="{pod}",service="checkout-api"'
+    return f"ordinary{number // 50_000}{{{labels}}}"
+
+
+KINDS = {
+    "most of it shared": shared,
+    "one long value": one_long_value,
+    "256 values": many_values,
+    "5 ordinary labels": ordinary,
+}
 
 
 def fill(labels, at):
@@ -80,7 +94,8 @@ class Server:
                 ports.append(free.getsockname()[1])
         self.address, self.status = ("127.0.0.1", ports[0]), f"127.0.0.1:{ports[1]}"
         environment = {name: value for name, value in os.environ.items() if not name.startswith("NOVA_")}
-        environment |= {"NOVA_MAX_MEMORY_BYTES": str(limit)}
+        # Only the memory should limit the series, and not that many have a value of their own for the same label.
+        environment |= {"NOVA_MAX_MEMORY_BYTES": str(limit), "NOVA_MAX_VALUES_PER_LABEL": "1000000"}
         command = [program, "--listen", f"127.0.0.1:{ports[0]}", "--status-listen", self.status]
         self.log = folder / "nova.log"
         with self.log.open("wb") as log:
