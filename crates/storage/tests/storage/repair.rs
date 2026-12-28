@@ -941,6 +941,15 @@ mod read_faults {
         assert_eq!(faults, [(GapFault::Unreadable, 1)]);
         let store = SegmentStore::open(directory).unwrap();
         assert_eq!(visible(&store), merged([&without(&sample(), (&series, 0))]));
+        // The original stays, with the block, until a person deletes it.
+        let kept = directory.join(format!(
+            "{}.damaged-1",
+            segment.file_name().unwrap().to_str().unwrap()
+        ));
+        assert_eq!(
+            fs::read(kept).unwrap(),
+            layout::segment(NEWEST, &sample(), &SMALLEST)
+        );
     }
 
     /// A sector that goes bad after the check stops the repair before anything changes, and names the file. Once the
