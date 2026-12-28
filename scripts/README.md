@@ -210,7 +210,8 @@ the waits while each of these ran with those while none did. Nova's debug log gi
 the writing part of the capacity run with two builds on one machine, taking turns, and tables their processor time and
 starts. On shared machines one build varies too much between runs to compare two runs on different machines.
 
-The workflow `benchmarks.yml`, started by hand, runs any of these on Linux.
+The workflow `capacity.yml`, started by hand with `measure` set to `flood`, `background` or `compare-builds`, runs
+these on Linux.
 
 ## Hours and days
 

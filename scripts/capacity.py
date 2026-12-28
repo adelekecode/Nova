@@ -386,7 +386,8 @@ CORES_MARGIN = 1.3
 # The start after a clean stop, in seconds, the lowest and highest of the four runs. It grows with the series and the
 # segments they are in, but the segments that `settle` leaves vary, and the time for each series in each segment
 # varied from 1.1 to 2.6 µs, so the limit is by size, as the guide plans it. One start of 500,000 series took 8.8 s
-# (run 52123914376) and is left out; a start like it fails. Margin 30%, so that a start twice as slow fails.
+# (run 52123914376), with 12 segments where the other runs had 3 to 7, and is left out; a start like it fails. Margin
+# 30%, so that a start twice as slow fails.
 START_SECONDS = {250_000: (3.3, 4.8), 500_000: (3.3, 4.7), 1_000_000: (7.8, 9.0)}
 START_MARGIN = 1.3
 

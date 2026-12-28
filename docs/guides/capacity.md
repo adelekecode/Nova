@@ -2,8 +2,8 @@
 
 This guide works out what a server needs for a given load, from four numbers that you know or can estimate. It ends
 with two examples. The measurements come from shared machines with four cores, GitHub's ubuntu-24.04 runners, with
-the release build of `nova-server` and [scripts/capacity.py](../../scripts/capacity.py), which checks each number
-against this guide. A machine of your own may need less.
+the release build of `nova-server` and [scripts/capacity.py](../../scripts/capacity.py), which checks most of these
+numbers against this guide. A machine of your own may need less.
 
 ## What you need to know
 
@@ -55,8 +55,9 @@ Twice the limit leaves room for more queries and larger answers than these.
 
 A start reads the index of every segment, and looks up each series in it, so its time grows with the series, and
 with the segments that they are in. After a clean stop, 250,000 series in 9 or 10 segments took 3.3 to 4.8 seconds,
-500,000 in 3 to 6 took 3.3 to 4.7, once 8.8, and 1,000,000 in 4 to 7 took 7.8 to 9.0. Plan about 5 seconds for up to
-500,000 series and 10 for 1,000,000. See [RFC 0025](../rfcs/0025-store-the-index.md).
+500,000 in 3 to 6 took 3.3 to 4.7, and 1,000,000 in 4 to 7 took 7.8 to 9.0. Once merging had left 12 segments of
+500,000 series, a start took 8.8. Plan about 5 seconds for up to 500,000 series and 10 for 1,000,000, and more while
+`disk_segments` in `/status`, or the metric `nova_segments`, is high. See [RFC 0025](../rfcs/0025-store-the-index.md).
 
 ## Disk
 

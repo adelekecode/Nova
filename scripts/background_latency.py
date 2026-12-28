@@ -5,15 +5,16 @@
     python3 scripts/background_latency.py target/release/nova-server --work /var/tmp/background
 
 Nova runs with points kept for 3 minutes, expired points deleted after 1 second, segments moved to disk after 2 seconds
-and a rollup of every 10 seconds, so that its background thread moves points to disk, merges segments, removes expired
-points and calculates the rollup again and again. It first writes nearly 3 minutes of points into the past, so that
-they expire during the run, from about 10 seconds in. Then for `--seconds`, writers send a batch of 10 points of 2,000 series on a fixed schedule,
-and readers ask for the last 10 seconds of a random series, also on a schedule. Each request's wait counts from when it
-was due, so a stall can't hide the requests that had to wait for it.
+and a rollup of every 10 seconds, so that its background threads move points to disk, merge segments, remove expired
+points and calculate the rollup again and again. It first writes nearly 3 minutes of points into the past, so that
+they expire during the run, from about 10 seconds in. Then for `--seconds`, writers send a batch of 10 points of 2,000
+series on a fixed schedule, and readers ask for the last 10 seconds of a random series, also on a schedule. Each
+request's wait counts from when it was due, so a stall can't hide the requests that had to wait for it.
 
 Nova's log says when each piece of background work ended and how long it took: a segment moved to disk, a merge (an
-expiry if it removed expired points), and a round of the rollup. A request falls into a kind of work if it was due while
-one of that kind ran, and into `none` if nothing ran within 50 ms of it.
+expiry if it removed expired points), and each turn of the thread `nova-rollup` that did something, from calculating
+and storing the values to recording the round and telling replicas. A request falls into a kind of work if it was due
+while one of that kind ran, and into `none` if nothing ran within 50 ms of it.
 
 The criterion was set before the first run. For writes and for reads, and for each kind of work, the 99th percentile
 while it runs may be at most one and a half times that with none running, or 1 ms more, whichever is more. The run fails
@@ -52,7 +53,10 @@ LEAST_REQUESTS = 200
 KINDS = ["moved to disk", "merge", "expiry", "rollup"]
 LOG = re.compile(
     r"^(?P<time>\d{4}-\d\d-\d\dT[\d:.]+Z)\s+DEBUG\s+\S+: (?P<what>merged segments|wrote a segment|"
-    r"calculated the values of a rollup)\b(?P<rest>.*)$")
+    r"the rollup thread worked)\b(?P<rest>.*)$")
+BUSY = re.compile(r"\bbusy=(true|false)\b")
+# A turn of the rollup thread that found nothing to do and took less than this did nothing that could hold up others.
+IDLE_TURN = 0.001
 TOOK = re.compile(r"\btook=(?P<number>[\d.]+)(?P<unit>ns|µs|us|ms|s)\b")
 EXPIRED = re.compile(r"\bexpired=(\d+)")
 UNITS = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
@@ -142,6 +146,9 @@ def windows(log_path):
             kind = "expiry" if expired and int(expired.group(1)) > 0 else "merge"
         else:
             kind = "rollup"
+            busy = BUSY.search(text)
+            if busy and busy.group(1) == "false" and length < IDLE_TURN:
+                continue
         found.append((kind, end - length, end))
     return sorted(found, key=lambda window: window[1])
 
@@ -260,8 +267,8 @@ def main():
     lines = [
         f"Machine: {options.machine}, {os.cpu_count()} processors, {platform.platform()}.",
         f"{options.writers} writers at {options.write_rate:g} batches of {BATCH} points a second each, "
-        f"{options.readers} readers at {options.read_rate:g} reads of 10 seconds a second each, for {options.seconds} s. "
-        "Waits count from when a request was due.",
+        f"{options.readers} readers at {options.read_rate:g} reads of 10 seconds a second each, "
+        f"for {options.seconds} s. Waits count from when a request was due.",
         "",
         "| While | Pieces of work | Their time | Writes | p50 | p99 | p99.9 | Longest | Reads | p50 | p99 | p99.9 "
         "| Longest |",

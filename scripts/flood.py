@@ -137,9 +137,9 @@ def spread(values, unit=""):
 def phase_value(run_result, phase, kind, field):
     result = run_result["report"]["results"][0]
     phases = result.get("phases")
-    # Without a flood there are no thirds: the whole measurement stands for each.
+    # Without a flood there are no thirds: the whole measurement stands for each. Its writes are the result itself.
     if phases is None:
-        part = result.get(kind)
+        part = result.get(kind, result if kind == "writes" else None)
     else:
         part = phases[phase].get(kind)
     return None if not part else part[field]
