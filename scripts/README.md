@@ -129,8 +129,9 @@ with SIGSTOP for longer than its lease. Besides the checks of `partition.py`, a 
 a server that was replaced has to follow the new primary by itself, and the term may rise only as far as the fault
 explains. A metric with a retention, a rollup and deletions, as in the long pair of `upgrade_soak.py`, has to have the
 right values on every server with data at the end. The table shows how long each takeover took, and the warnings in the
-logs. `--expiry-delays 1000,8000` gives the servers different expiry delays, so that a replica removes expired points
-before its primary does; the run says how often a deletion then cut periods whose points were gone in part. `--break`
+logs. `--segment-ages 2000,10000` gives the servers different `max_segment_age_ms`, so that a replica can remove
+expired points before its primary does, and `--expiry-delays` does the same for `expiry_delay_ms`; the run says how
+often a deletion cut periods whose points were gone in part. `--break`
 breaks one check on purpose, and the run must then fail.
 
 `scripts/peak_use.sh DIRECTORY COMMAND` runs a command and then prints the most that was used on the file system of a

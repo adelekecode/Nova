@@ -71,6 +71,7 @@ LEASE_SECONDS = 4.0
 FAULTS = {
     "pause the primary past its lease": 4,
     "delete, then pause the primary past its lease": 3,
+    "restart the replica, delete, then pause the primary": 3,
     "pause the primary briefly": 1,
     "kill the primary": 2,
     "kill the other server with data": 1,
@@ -99,11 +100,12 @@ def clock(seconds):
 
 class Server(partition.Server):
     expiry_delay_ms = upgrade_soak.EXPIRY_DELAY_MS
+    segment_age_ms = upgrade_soak.SEGMENT_AGE_MS
 
     def settings(self):
         # Points move to disk and expire soon, so that expired points leave the segments while the run goes on.
         return (super().settings() + f"expiry_delay_ms = {self.expiry_delay_ms}\n"
-                f"max_segment_age_ms = {upgrade_soak.SEGMENT_AGE_MS}\n")
+                f"max_segment_age_ms = {self.segment_age_ms}\n")
 
     def reader(self):
         """The same server as the upgrade soak sees one, to write, delete and read the rollup."""
@@ -207,13 +209,17 @@ class Rollups:
         self.check_expiring_rollup(named, confirmed.timestamps[0], confirmed.timestamps[-1])
         # How often a replica carried out a deletion that cut periods whose points it had removed in part, so that it
         # has no values for them until those of its primary come.
-        cut = sum(
-            1 for voter in self.soak.data_voters()
-            for line in (self.soak.servers[voter].directory / "nova.log").read_text(errors="replace").splitlines()
-            if upgrade_soak.CUT_WITHOUT_VALUES in line
-        )
-        print(f"a server logged {cut} times that a deletion cut periods whose points had expired there in part"
-              if cut else "a deletion never cut periods whose points had expired in part on a server", flush=True)
+        cut = {
+            voter: sum(
+                1 for line in (self.soak.servers[voter].directory / "nova.log").read_text(errors="replace").splitlines()
+                if upgrade_soak.CUT_WITHOUT_VALUES in line
+            )
+            for voter in self.soak.data_voters()
+        }
+        print("a deletion cut periods whose points had expired there in part: " + ", ".join(
+            f"voter {voter} ({self.soak.servers[voter].segment_age_ms} ms in memory) {count} times"
+            for voter, count in cut.items()) if any(cut.values()) else
+            "a deletion never cut periods whose points had expired in part on a server", flush=True)
 
 
 class Soak(partition.Cluster):
@@ -228,6 +234,7 @@ class Soak(partition.Cluster):
                         for voter in range(3)]
         for voter, server in enumerate(self.servers):
             server.expiry_delay_ms = options.expiry_delays[voter % len(options.expiry_delays)]
+            server.segment_age_ms = options.segment_ages[voter % len(options.segment_ages)]
         self.stopping = threading.Event()
         self.writers = [partition.Writer(voter, server.address, self.stopping)
                         for voter, server in enumerate(self.servers)]
@@ -265,19 +272,38 @@ class Soak(partition.Cluster):
         third = next(voter for voter in range(3) if voter not in (before, other))
         servers = self.servers
         started, started_wall = time.monotonic(), time.time()
+        began_wall = started_wall
         # Whether another server has to take over (True), mustn't (False), or may (None), and how far the term may rise.
         expect, rises = None, 1
         if self.options.break_check == "quiet":
             # The primary is paused where the third voter should be, so another server takes over where nobody may.
             kind, expect, rises = "pause the primary past its lease", False, 0
         note = ""
-        if kind == "delete, then pause the primary past its lease":
+        if kind in ("delete, then pause the primary past its lease",
+                    "restart the replica, delete, then pause the primary"):
             # A deletion about as old as the retention, so that it cuts periods whose points the replica may have
-            # removed in part, and the primary goes away before the replica has their values from it.
+            # removed in part, and the primary goes away before the replica has their values from it. A replica that
+            # has just started removes expired points before its primary does, so the second kind restarts it first.
+            # The primary goes at once in both: the values follow the deletion within milliseconds.
             deleter = self.rollups.deleter
-            start = upgrade_soak.now_ms() - self.random.randint(deleter.retention_ms - 3_000, deleter.retention_ms + 3_000)
+            restart = kind.startswith("restart")
+            if restart:
+                servers[other].kill()
+                time.sleep(self.random.uniform(1, 4))
+                servers[other].start()
+                # A started replica removed expired points after 3 to 8 s in the cases seen.
+                time.sleep(self.random.uniform(4, 8))
+                # Older than the retention, where the restarted replica has removed points that its primary may still
+                # keep: in the one case seen first, the range was 17 to 24 s past the retention.
+                low, high = deleter.retention_ms + 5_000, deleter.retention_ms + 25_000
+            else:
+                low, high = deleter.retention_ms - 3_000, deleter.retention_ms + 3_000
+            start = upgrade_soak.now_ms() - self.random.randint(low, high)
             end = start + self.random.randint(300, 8_000)
             reason = deleter.delete(start, end) if self.rollups.current == before else "not sent"
+            if restart:
+                # The takeover is timed from the pause, not from the restart before it.
+                started, started_wall = time.monotonic(), time.time()
             servers[before].pause()
             outcome = "done" if reason is None else "unknown" if reason in upgrade_soak.MAYBE_DONE else "refused"
             if reason != "not sent":
@@ -353,9 +379,9 @@ class Soak(partition.Cluster):
             path = servers[other].directory / "nova.log"
             lines = path.read_text(errors="replace").splitlines() if path.exists() else []
             cut = sum(1 for line in lines if upgrade_soak.CUT_WITHOUT_VALUES in line
-                      and (upgrade_soak.log_time(line) or 0) >= started_wall)
+                      and (upgrade_soak.log_time(line) or 0) >= began_wall)
             note = f"  {note}; voter {other} logged {cut} cut periods without values"
-        print(f"fault {number:>3}: {kind:<46} {shown:>8}  term {term} -> {term + rose}  "
+        print(f"fault {number:>3}: {kind:<52} {shown:>8}  term {term} -> {term + rose}  "
               f"{time.monotonic() - started:.1f} s{note}", flush=True)
         self.rows.append((kind, taken, rose))
 
@@ -485,7 +511,7 @@ class Soak(partition.Cluster):
             self.check_nothing_lost(writes, primary, settled)
 
     def table(self):
-        print(f"{'fault':<46} {'times':>5} {'takeovers':>9} {'shortest':>8} {'median':>8} {'longest':>8} "
+        print(f"{'fault':<52} {'times':>5} {'takeovers':>9} {'shortest':>8} {'median':>8} {'longest':>8} "
               f"{'term rises':>10}")
         by_kind = collections.defaultdict(list)
         for kind, taken, rose in self.rows:
@@ -496,7 +522,7 @@ class Soak(partition.Cluster):
                 continue
             times = sorted(taken for taken, _ in rows if taken is not None)
             shown = [f"{value:.2f}" for value in (times[0], statistics.median(times), times[-1])] if times else ["-"] * 3
-            print(f"{kind:<46} {len(rows):>5} {len(times):>9} {shown[0]:>8} {shown[1]:>8} {shown[2]:>8} "
+            print(f"{kind:<52} {len(rows):>5} {len(times):>9} {shown[0]:>8} {shown[1]:>8} {shown[2]:>8} "
                   f"{sum(rose for _, rose in rows):>10}")
         warnings, copies = collections.Counter(), collections.Counter()
         for server in self.servers:
@@ -532,6 +558,10 @@ def main():
     parser.add_argument("--no-witness", action="store_true", help="three servers with data instead of two and a witness")
     parser.add_argument("--seed", type=int, default=None, help="for the faults, to repeat a run")
     parser.add_argument("--retention", default="30s", help="of the metric with a rollup and deletions")
+    parser.add_argument("--segment-ages", default=str(upgrade_soak.SEGMENT_AGE_MS),
+                        type=lambda text: [int(part) for part in text.split(",")],
+                        help="max_segment_age_ms of each voter in turn, such as 2000,10000: a replica whose segments "
+                             "reach the disk sooner than its primary's can remove expired points first")
     parser.add_argument("--expiry-delays", default=str(upgrade_soak.EXPIRY_DELAY_MS),
                         type=lambda text: [int(part) for part in text.split(",")],
                         help="expiry_delay_ms of each voter in turn, such as 1000,8000: a replica whose delay is "
@@ -549,6 +579,9 @@ def main():
     delays = [options.expiry_delays[voter % len(options.expiry_delays)] for voter in range(3)]
     print("expiry delays: " + ", ".join(f"voter {voter} {delay} ms" for voter, delay in enumerate(delays))
           + ("" if len(set(delays)) > 1 else ", the same everywhere"), flush=True)
+    ages = [options.segment_ages[voter % len(options.segment_ages)] for voter in range(3)]
+    print("most time that points stay in memory: " + ", ".join(f"voter {voter} {age} ms" for voter, age in enumerate(ages))
+          + ("" if len(set(ages)) > 1 else ", the same everywhere"), flush=True)
 
     soak = Soak(options, work)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
