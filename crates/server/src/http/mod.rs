@@ -1476,7 +1476,8 @@ mod tests {
         assert!(answer.contains("NOPERM"), "{answer}");
     }
 
-    /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are.
+    /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are. What is made of
+    /// the text counts as well, which for many short parameters is many times as much.
     #[tokio::test]
     async fn parameters_for_prometheus_count_until_it_is_their_turn() {
         let limits = ServerLimits {
@@ -1516,7 +1517,10 @@ mod tests {
         for (path, form, _) in &forms {
             streams.push(ask(path, form).await);
         }
-        let sent: usize = forms.iter().map(|(_, form, _)| form.len()).sum();
+        let sent = forms
+            .iter()
+            .map(|(_, form, _)| form.len() + super::text::parsed_bytes(form));
+        let sent: usize = sent.sum();
         let held = || reserved(&server);
         let is_counted = async {
             while held() != sent {

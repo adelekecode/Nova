@@ -336,7 +336,32 @@ struct Growing<'a> {
 /// The body of a request, which has arrived completely.
 pub struct Received {
     pub bytes: Vec<u8>,
-    _room: Room,
+    room: Room,
+}
+
+impl Received {
+    /// Takes `bytes` more of the memory, for what is made of the body. This waits for them as
+    /// [`reserve`](Pool::reserve) does.
+    pub async fn grow(
+        &mut self,
+        bytes: usize,
+        memory: &Pool,
+        wait: Duration,
+        pressure: &Pressure,
+    ) -> Result<(), Failure> {
+        let own = self.room.bytes;
+        let taken = timeout(
+            wait,
+            memory.wait_for(bytes, own, pressure, std::future::pending()),
+        );
+        match taken.await {
+            Ok(Some(_)) => {
+                self.room.bytes += bytes;
+                Ok(())
+            }
+            _ => Err(memory.no_room()),
+        }
+    }
 }
 
 /// What has arrived of a body, if nothing was reserved for it yet. It is at most a few kilobytes more than was needed.
@@ -414,7 +439,7 @@ impl RequestBody {
             bytes.shrink_to_fit();
             drop(room.split_off(bytes.len()));
         }
-        Ok(Received { bytes, _room: room })
+        Ok(Received { bytes, room })
     }
 
     /// Reads only as much as needed for the first few bytes. There are fewer if the body is shorter.
