@@ -644,6 +644,8 @@ Nova has not had a release yet.
   still being sent, and asked again a second later.
 - **Writes go on while a rollup makes its values durable.** With `durability = "fast"`, every write waited for the disk
   once for each rollup and period before.
+- **After a failure of the disk, a rollup counts its values as stored only once they are in segments.** Until then, it
+  doesn't record that it is done with their points.
 - **Writes and queries no longer wait for every series when points begin to move to disk.** Before, Nova gave back unused
   memory of all series at once then, and nothing else went on meanwhile, so the wait grew with the number of series.
   Now a background thread does that for a few series at a time.

@@ -16,7 +16,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::{
     MAX_ROLLUPS, Rollup, RollupFunctions, RollupRule, RollupStatus, late::tests::check_model,
-    roller::SEGMENTS_PER_ROUND,
+    roller::SEGMENTS_PER_ROUND, round::Halt,
 };
 use crate::{
     Durability, Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, Origin,
@@ -441,6 +441,46 @@ fn writes_are_refused_after_a_round_found_the_disk_failing() {
         (counted - f64::from(points + 1)).abs() < 0.5,
         "{points} and 1 points: {counts:?}"
     );
+}
+
+/// After a failure, the system can report success although it dropped values. A round counts them only once the points of
+/// that log are in segments, also after a new log took the place of that one.
+#[test]
+fn values_in_a_log_that_failed_count_only_once_they_are_in_segments() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        durability: Durability::Fast,
+        ..forever()
+    };
+    let failing: Arc<Mutex<Vec<Stage>>> = Arc::default();
+    let call = {
+        let failing = Arc::clone(&failing);
+        move |stage| {
+            if failing.lock().unwrap().contains(&stage) {
+                return Err(io::Error::other("the disk fails"));
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), call);
+    let shared = &engine.shared;
+    let is_refused = |because: &str| match shared.sync_values() {
+        Err(Halt::Failed(failure)) => assert!(failure.contains(because), "{failure}"),
+        other => panic!("{other:?}"),
+    };
+    write(&engine, "cpu", [1]);
+    *failing.lock().unwrap() = vec![Stage::LogSync, Stage::SegmentBegins];
+    is_refused("the disk fails");
+    // The log is replaced now, but its points can't move to a segment.
+    *failing.lock().unwrap() = vec![Stage::SegmentBegins];
+    is_refused("in segments");
+    let is_replaced = |log: &crate::ActiveLog| !log.is_suspect && log.doubted_before == log.number;
+    assert!(is_replaced(&shared.lock_log()));
+    is_refused("in segments");
+
+    failing.lock().unwrap().clear();
+    wait_until("the segment", || shared.sync_values().is_ok());
+    assert_eq!(engine.disk_segment_count(), 1);
 }
 
 #[test]

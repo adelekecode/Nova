@@ -621,16 +621,17 @@ impl Shared {
 
         let started = Instant::now();
         let waiting = self.busy.wait(Waiter::Syncer);
-        let result = self
-            .reach(Stage::LogSync)
-            .and_then(|()| syncer.sync())
-            // One at the same time, from a thread that held the log, may have failed, and then this one proves nothing.
-            .and_then(|()| check_previous(&syncer));
+        let result = self.reach(Stage::LogSync).and_then(|()| syncer.sync());
         drop(waiting);
         let mut log = self.lock_log();
+        let has_succeeded = result.is_ok();
+        // One at the same time, from a thread that held the log, may have failed. The system can tell only one of the
+        // two, so this one proves nothing then. That thread has noted it, since it noted it before it let go of the log.
+        let result = result.and_then(|()| check_previous(&syncer));
+        let is_noted = has_succeeded && result.is_err() && log.is_suspect;
         // Otherwise the log was synchronized and replaced in the meantime, and its points are moving to
         // a segment.
-        if log.number == number {
+        if log.number == number && !is_noted {
             self.finish_sync(&mut log, started, &result);
             // Writes that follow would add it anyway, but there may be none for a while.
             if result.is_ok() && !is_for_values {

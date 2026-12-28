@@ -660,8 +660,22 @@ impl Shared {
     }
 
     /// Makes the values durable that were written so far. Writes go on meanwhile.
+    ///
+    /// After a failure, a log can lack some of them although the system reports success later. Then they are durable
+    /// only once the points of that log are in segments, and until then, this fails.
     pub(super) fn sync_values(&self) -> Result<(), Halt> {
-        Ok(self.sync_beside_writes(true)?)
+        self.sync_beside_writes(true)?;
+        let log = self.lock_log();
+        let (is_suspect, doubted_before) = (log.is_suspect, log.doubted_before);
+        drop(log);
+        if is_suspect || self.lock_files().store.first_log() < doubted_before {
+            self.signals.request();
+            return Err(Halt::Failed(
+                "a failure may have cost the log some values, so the round is recorded only once they are in segments"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Records with which segments a rollup is done. Returns false if that isn't possible now, or not worthwhile because
