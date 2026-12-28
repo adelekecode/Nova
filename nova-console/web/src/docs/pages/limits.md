@@ -45,8 +45,12 @@ After a pause, twice as many requests can come at once. Beyond that, the answer 
 | --- | --- |
 | Series | A question can be about {{limits.query_series}} |
 | Reading | It can look at {{limits.query_points_read}} points |
-| Answer | It can have {{limits.query_points_returned}} points |
+| Answer | It can have {{limits.query_points_returned}} points and {{limits.answer_bytes}} of text |
 | Time | It can take {{limits.query_ms}} |
 | The assistant | {{limits.assistant_questions}} questions a day for each account |
 
-A question that needs more is refused. It is never answered in part without telling you. To make one smaller, ask for a shorter time, use [a filter](filters), or take [longer steps](time#choose-a-step).
+A question that needs more is refused. It is never answered in part without telling you. To make one smaller, ask for a shorter time, use [a filter](filters), or take [longer steps](time#choose-a-step). [As a table](ask#the-answer-as-a-table), an answer repeats the labels in each row, so it reaches the limit for text sooner.
+
+Our server also has room for only so many large answers at the same time. If there is none, the answer is [`BUSY`](errors) after a few seconds. Read answers as they arrive: a connection that takes less than 64 KB in 30 seconds is closed, and so is one that isn't done after 5 minutes.
+
+What counts as a question to the assistant is explained in [Queries](query-data#what-counts-as-a-question).

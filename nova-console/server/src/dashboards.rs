@@ -6,6 +6,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::Response,
 };
 use deadpool_postgres::Transaction;
 use futures_util::future::join_all;
@@ -15,12 +16,13 @@ use uuid::Uuid;
 
 use crate::{
     App,
+    answers::{Answer, Page, Shown, limit_charts},
     auth::User,
     command::{self, Access},
     databases::{check_name, check_owner, find_running},
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE},
-    limits::Limits,
+    limits::{Limits, MOST},
     time::{self, DAY, MINUTE},
     together::together,
 };
@@ -254,7 +256,7 @@ pub async fn answers(
     user: User,
     Path((id, dashboard)): Path<(Uuid, Uuid)>,
     Query(period): Query<Period>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let instance = find_running(&app, &user, id).await?;
     let length = period
         .range
@@ -270,30 +272,26 @@ pub async fn answers(
     drop(client);
     let charts = read_charts(row.ok_or_else(ApiError::not_found)?.get(0))?;
     let answers = charts.iter().map(|chart| answer(&instance, chart, length));
-    let answers = together(QUERIES_AT_ONCE, answers.collect()).await;
-    Ok(Json(Value::Array(answers)))
+    let mut answers = together(QUERIES_AT_ONCE, answers.collect()).await;
+    limit_charts(&mut answers, MOST.answer_bytes).await;
+    Page::Charts(answers).send().await
 }
 
 /// What a chart shows. Its commands run at the same time, and the first problem is the chart's.
-pub async fn answer(instance: &Instance, chart: &Chart, length: Option<i64>) -> Value {
+pub async fn answer(instance: &Instance, chart: &Chart, length: Option<i64>) -> Shown {
     let commands = std::iter::once(&chart.command).chain(&chart.also);
     let found = join_all(commands.map(|command| answer_one(instance, command, length))).await;
-    let mut answers = Vec::new();
-    for result in found {
-        match result {
-            Ok(answer) => answers.push(answer),
-            Err(problem) => return json!({ "command": chart.command, "error": problem }),
-        }
+    Shown {
+        command: chart.command.clone(),
+        found: found.into_iter().collect(),
     }
-    let first = answers.remove(0);
-    json!({ "command": chart.command, "answer": first, "also": answers })
 }
 
 async fn answer_one(
     instance: &Instance,
     command: &str,
     length: Option<i64>,
-) -> Result<command::Answer, String> {
+) -> Result<Answer, String> {
     let asked = match length {
         Some(length) => command::with_period(command, length),
         None => command.to_owned(),
