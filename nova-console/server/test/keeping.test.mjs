@@ -261,7 +261,7 @@ test("a night that was missed is made up for, and what fails is tried again in t
   await stopConsole();
   // A day of ten minutes, whose night was a moment ago, so that the next one is far away.
   const day = 600_000, hour = Math.floor((Date.now() % day) / (day / 24));
-  const others = [damaged, broken, stopped].map(({ id }) => `'${id}'`);
+  const others = [damaged, broken, stopped, deleted].map(({ id }) => `'${id}'`);
   sql(`UPDATE databases SET backup_at = now() - interval '1 day', good_backup_at = now() - interval '1 day'; UPDATE databases SET backup_at = now() + interval '1 hour' WHERE id IN (${others})`);
   const startedAt = Date.now(), from = backupsOf(healthy);
   storage.mode = "refusing";
@@ -296,19 +296,19 @@ test("without room for its backup, a database goes on, and its last good one is 
   // As much as has to stay free anyway.
   await startConsole(true, { TEST_FREE_BYTES: `${64 * 1024 * 1024}` });
   await inState(healthy, "running");
-  const nights = (log) => log.split("\n").filter((line) => line.includes("the backups of tonight are finished")).length;
-  await until("a night", () => nights(log) > 0);
-  const { reports, server: { backups } } = await admin("overview?range=24h");
-  assert.ok(backups.last.failed > 0);
-  assert.ok(reports.some(({ database, what, reason }) => database === healthy.id && what === "It wasn't backed up" && /isn't enough free space/.test(reason)), JSON.stringify(reports));
+  // Not always in the first night, which can come before it is due.
+  await until("a report about the free space", async () => (await admin("overview?range=24h")).reports.some(({ database, what, reason }) =>
+    database === healthy.id && what === "It wasn't backed up" && /isn't enough free space/.test(reason)));
+  await until("a night that failed", async () => (await admin("overview?range=24h")).server.backups.last?.failed > 0);
   // The admin sees which one it is and how old its last backup is, also long after the reports are gone.
   assert.deepEqual([(await inAdmin(healthy)).is_backup_old, (await admin("overview?range=24h")).faults.old_backups], [false, 0]);
-  sql(`UPDATE backup_night SET waiting_since = now() - interval '9 days'; UPDATE databases SET backup_at = now() - interval '2 days', good_backup_at = now() - interval '2 days' WHERE id = '${healthy.id}'`);
-  const old = await inAdmin(healthy);
-  assert.equal(old.is_backup_old, true);
-  assert.ok(Math.abs(Date.now() - 2 * 86_400_000 - old.last_backup) < 60_000);
-  const { faults } = await admin("overview?range=24h");
-  assert.deepEqual([faults.old_backups, faults.oldest_backup], [1, old.last_backup]);
+  // Every night notes the real time again, and a night is short here, so one can come in between.
+  await until("an old backup in both lists", async () => {
+    sql(`UPDATE backup_night SET waiting_since = now() - interval '9 days'; UPDATE databases SET backup_at = now() - interval '2 days', good_backup_at = now() - interval '2 days' WHERE id = '${healthy.id}'`);
+    const old = await inAdmin(healthy), { faults } = await admin("overview?range=24h");
+    return old.is_backup_old && Math.abs(Date.now() - 2 * 86_400_000 - old.last_backup) < 60_000
+      && faults.old_backups === 1 && faults.oldest_backup === old.last_backup;
+  });
   await until("enough nights", () => Date.now() - startedAt > (KEPT_DAYS + 3) * DAY);
   const left = backupsOf(healthy);
   assert.ok(left.length > 0 && left.every((name) => timeOf(name) < startedAt), `${left}`);
