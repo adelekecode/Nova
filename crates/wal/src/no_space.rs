@@ -115,6 +115,8 @@ pub struct NoSpace {
     fails_next: AtomicBool,
     /// What the next synchronization to fail has to be, as [`Self::fail_next_where`] says.
     fails_next_where: Mutex<Option<Condition>>,
+    /// What every synchronization to fail has to be, as [`Self::fail_every_where`] says.
+    fails_every_where: Mutex<Option<Condition>>,
 }
 
 impl NoSpace {
@@ -136,6 +138,7 @@ impl NoSpace {
             is_stopped: AtomicBool::new(false),
             fails_next: AtomicBool::new(false),
             fails_next_where: Mutex::new(None),
+            fails_every_where: Mutex::new(None),
         });
         let watched = Arc::clone(&no_space);
         let watch = watch(move |synced| watched.call(synced));
@@ -175,6 +178,16 @@ impl NoSpace {
         condition: impl Fn(&str, &[String]) -> bool + Send + Sync + 'static,
     ) {
         *lock(&self.fails_next_where) = Some(Box::new(condition));
+    }
+
+    /// Makes every synchronization that needs space and meets `condition` fail, whatever the fault says, until
+    /// [`Self::make_room`] or [`Self::stop`]. The condition gets the same as that of [`Self::fail_next_where`]. This is a
+    /// disk that has no space for one kind of file, which is tried again and again.
+    pub fn fail_every_where(
+        &self,
+        condition: impl Fn(&str, &[String]) -> bool + Send + Sync + 'static,
+    ) {
+        *lock(&self.fails_every_where) = Some(Box::new(condition));
     }
 
     /// Lets every synchronization succeed from now on, and counts none.
@@ -238,6 +251,11 @@ impl NoSpace {
             *chosen = None;
         }
         drop(chosen);
+        let is_chosen = is_chosen
+            || !self.has_room.load(SeqCst)
+                && lock(&self.fails_every_where)
+                    .as_ref()
+                    .is_some_and(|condition| condition(&what, &own_callers()));
         let fails = is_chosen
             || self.fails_next.swap(false, SeqCst)
             || !self.has_room.load(SeqCst)

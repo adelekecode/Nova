@@ -507,6 +507,10 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
+  full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
+  the next restart. Now the file is removed again when writing it fails.
+
 - **A new `audit_file` is on the disk before its first line is confirmed.** The name of a new file was synchronized
   after its first line, so a loss of power could take the line with it although the client had its answer. And if
   synchronizing the name failed, the file stayed, and the next line was confirmed in it without trying again. Now the
