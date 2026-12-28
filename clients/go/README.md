@@ -6,7 +6,8 @@ Use [go-redis](https://github.com/redis/go-redis), the usual Redis client:
 go get github.com/redis/go-redis/v9
 ```
 
-This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)):
+This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Use a new one: it
+writes to `temperature` and `clicks`, and **deletes what is older than 30 days** in `temperature`.
 
 ```go
 package main
@@ -124,7 +125,9 @@ error ERR TSDB: the key does not exist
 - **Use `Pipelined`, not `TxPipelined`.** Nova has no transactions.
 - **With a password**, set `Password` in `redis.Options`, and `Username` for a [user](../../docs/OPERATIONS.md#users) of
   its own. [Encrypted connections](../../docs/OPERATIONS.md#encryption) have a port of their own: set `Addr` to it, and
-  `TLSConfig: &tls.Config{}`.
+  `TLSConfig: &tls.Config{}`. For a certificate that you [made
+  yourself](../../docs/guides/network.md#2-make-a-certificate), read `cert.pem` with `os.ReadFile`, add it to a
+  `pool := x509.NewCertPool()` with `pool.AppendCertsFromPEM(...)`, and use `&tls.Config{RootCAs: pool}`.
 - **An error of `TSMAdd` doesn't mean that nothing was stored.** It is that of the first point that was refused, such as
   for a wrong name. The others are stored.
 - **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for each

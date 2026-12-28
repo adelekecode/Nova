@@ -97,6 +97,9 @@ nova-server check-backup /backups/nova/<backup>
 nova-server restore /backups/nova/<backup> --data-dir /var/lib/nova-restored
 ```
 
+As a service, [restore as the user `nova`](../OPERATIONS.md#restoring-a-backup) into the place of the old directory
+instead, since the service may write nowhere else.
+
 Then start Nova with `data_dir` set to the new directory. What was written after the backup is missing. If the server
 [kept its logs](../OPERATIONS.md#restoring-to-a-chosen-moment), a restore can bring that back too. [Back up and
 restore](backups.md) goes through all of it.
@@ -113,10 +116,13 @@ the files, without their contents.
 cp /backups/nova/<backup>/RULES /var/lib/nova/RULES
 ```
 
-The file has to belong to the user that runs Nova. Limits that were changed after the backup are as they were then. If a
+As a service, copy it with `sudo install -o nova -g nova -m 600` in place of `cp`, so that the file belongs to the user
+that runs Nova. Limits that were changed after the backup are as they were then. If a
 rollup was added after it, Nova says again that `RULES` is missing, and the backup is too old for this.
 
-**Without one**, give up what was in it. This keeps every point:
+**Without one**, give up what was in it. This keeps every point. As a service, begin each command with
+`sudo -u nova /usr/local/bin/`, as in `sudo -u nova /usr/local/bin/nova-server repair`. As another user, it would leave
+files that Nova can't write.
 
 1. If the file is damaged and not missing, move `RULES` and `RULES.2` out of the data directory.
 2. `nova-server repair --without RULES --data-dir /var/lib/nova` says what is lost, and changes nothing.

@@ -80,7 +80,7 @@ ERR NOPERM this needs the right `read`, which your user doesn't have
 
 Then do the same from another machine, with a copy of `cert.pem` and the server's address. With a certificate that every
 client knows, write `--tls` in place of `--tls-ca cert.pem`. The guides for [Python, TypeScript, Go, and
-Java](../../clients/README.md) show the same settings in a program.
+Java](../../clients/README.md) say how a program trusts `cert.pem` and logs in.
 
 If it works here but not from there, a firewall is in between. Open port 7425 only for the machines that need it.
 [When a client can't connect](not-connecting.md) explains each message.

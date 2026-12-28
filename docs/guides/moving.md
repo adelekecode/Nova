@@ -67,6 +67,12 @@ sudo systemctl start nova-server
 same: make one after the programs stopped writing, copy its directory in any way, and [restore
 it](../OPERATIONS.md#restoring-a-backup) on the new machine.
 
+**With Docker,** the data is in a volume. Install Nova on the new machine, and stop both. On the old one, [pack the
+volume into a file](installing.md#copy-the-data-with-docker), without the update at the end. Bring that file to the same
+place on the new machine, next to the directory `Nova`, and [unpack it
+there](installing.md#go-back-to-the-copy-with-docker). Clients also need the old password: it is in the file `.env`,
+which git doesn't have.
+
 ## 3. Start it at the new place, and compare
 
 ```bash
