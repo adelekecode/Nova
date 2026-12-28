@@ -653,7 +653,7 @@ fn a_command_that_a_refused_start_names_helps() {
                 panic!("without {lost:?}, still refused after the command: {error}")
             });
             let points = engine.range(&series("cpu"), 0, 1_000).unwrap();
-            assert_eq!(points.iter().count(), 2);
+            assert_eq!(points.len(), 2);
             let is_lost = |file: &str| lost.contains(&file);
             assert_eq!(engine.retention_rules().is_empty(), is_lost("RULES"));
             assert_eq!(engine.rollups().is_empty(), is_lost("RULES"));
