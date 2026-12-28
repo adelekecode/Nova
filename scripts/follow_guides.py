@@ -19,8 +19,10 @@ Times and other long numbers can differ. A line `...` stands for any lines. It s
 such as 7422 or 7423, because the commands would change the data of that server. redis-cli is needed for the guide about Redis.
 Installing is left out, because it needs the network.
 
-scripts/follow_guides.py --show <guide> <heading> prints the commands of the first block of `bash` below a heading. The
-workflow for the container image runs those for Docker.
+scripts/follow_guides.py --show <guide> <heading> [<kind> [<number>]] prints the first block of `bash` below a heading,
+or the block of another kind with that number, counted from 1. The guide can also be a path from the top of the
+repository, such as docs/OPERATIONS.md. The workflow for the container image runs those for Docker, and the one for
+pull requests those for a service.
 """
 
 import os
@@ -90,14 +92,25 @@ def refuse_other_servers(ports=PORTS):
                 sys.exit(f"something else uses port {port}. Stop it first, because the guides write and delete points")
 
 
-def commands_below(name, heading):
-    """The first block of `bash` below a heading, and before the next one."""
-    text = (GUIDES / f"{name}.md").read_text()
-    section = re.search(rf"^#+ {re.escape(heading)}\n(.*?)(?=^#+ |\Z)", text, re.M | re.S)
-    found = [lines for kind, lines in blocks(section[1]) if kind == "bash"] if section else []
-    if not found:
-        sys.exit(f"{name}.md has no commands below '{heading}'")
-    return "\n".join(found[0])
+def commands_below(name, heading, wanted="bash", number=1):
+    """The block of a kind with a number, counted from 1, below a heading and before the next one."""
+    path = GUIDES.parent.parent / name if name.endswith(".md") else GUIDES / f"{name}.md"
+    # A line in a block of code that starts with `#`, such as a comment in a script, isn't a heading.
+    section, inside, in_code = [], False, False
+    for line in path.read_text().splitlines(keepends=True):
+        if line.startswith("```"):
+            in_code = not in_code
+        elif not in_code and re.match(r"#+ ", line):
+            if inside:
+                break
+            inside = line.rstrip("\n") == f"{line.split()[0]} {heading}"
+            continue
+        if inside:
+            section.append(line)
+    found = [lines for kind, lines in blocks("".join(section)) if kind == wanted]
+    if len(found) < number:
+        sys.exit(f"{path.name} has no block {number} of {wanted} below '{heading}'")
+    return "\n".join(found[number - 1])
 
 
 def ports(command, directory):
@@ -700,8 +713,9 @@ PROBLEMS = {
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    if sys.argv[1] == "--show" and len(sys.argv) == 4:
-        print(commands_below(*sys.argv[2:]))
+    if sys.argv[1] == "--show" and 4 <= len(sys.argv) <= 6:
+        name, heading, *rest = sys.argv[2:]
+        print(commands_below(name, heading, *rest[:1], *[int(number) for number in rest[1:]]))
         return
     programs, names = Path(sys.argv[1]).resolve(), sys.argv[2:]
     failures = []
