@@ -49,7 +49,9 @@ The checks, for each pair:
   of it by its name has the sum and the count of each period of both, as the confirmed points give them less those
   that a deletion took, also for periods whose points have expired since. A deletion refused with `ROLLUP_FROZEN`, since
   points of the period are gone already, changes nothing. The rollup may take a little while to show what a deletion
-  left.
+  left. A period at an end of a deletion may have no value, but never a different one, if a replica logged that the
+  deletion cut periods whose points it had partly removed, and became the primary shortly after, before the value of
+  its primary came. The output counts these.
 - No write goes without a confirmation for longer than `--max-wait` seconds, and none is refused for a reason that isn't
   expected: a server that is stopped, hands over, was replaced, or is a replica. The table counts refusals by reason.
 
@@ -71,6 +73,7 @@ import array
 import bisect
 import collections
 import contextlib
+import datetime
 import os
 import pathlib
 import random
@@ -242,6 +245,51 @@ def log_message(line):
         return None
     message = re.sub(r"\d+", "N", re.split(r" \w+=", match[2], maxsplit=1)[0])
     return f"{match[1]} {message[:150]}"
+
+
+# What a replica logs when a deletion cuts periods whose points it has removed in part: it takes their values from its
+# primary, and has none until they come.
+CUT_WITHOUT_VALUES = "a deletion cut periods of rollups whose points have expired here in part"
+# How long before it becomes the primary a server may have logged that, for such a period to stay without a value.
+EXCUSE_SECONDS = 15.0
+
+
+def log_time(line):
+    """The moment of a line of a server's log, in seconds of the wall clock, or None."""
+    try:
+        return datetime.datetime.fromisoformat(line.split(" ", 1)[0].rstrip("Z")).replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def periods_without_values(paths):
+    """The periods of the rollup of the metric with a retention, for its first series, that may have no value for good:
+    a deletion cut them on a replica that had removed some of their points, and the replica became the primary within
+    EXCUSE_SECONDS, or was the primary already, before the value of its primary came. Only the two periods at the ends
+    of such a deletion are meant; those wholly inside it have no value anyway."""
+    periods = set()
+    for path in paths:
+        role, waiting = None, []
+        for line in path.read_text(errors="replace").splitlines() if path.exists() else []:
+            at = log_time(line)
+            found = re.search(r'replication is on role="(\w+)"', line)
+            if found:
+                role = found[1]
+            elif "this server is the primary now" in line:
+                role = "primary"
+                periods.update(cut for began, cut in waiting if at is not None and at - began <= EXCUSE_SECONDS)
+                waiting = []
+            elif "follows another primary" in line or "following the primary" in line:
+                role = "replica"
+            if CUT_WITHOUT_VALUES in line and EXPIRING in line and EXPIRING_ROLLUP in line:
+                start, end = int(re.search(r" start=(-?\d+)", line)[1]), int(re.search(r" end=(-?\d+)", line)[1])
+                cut = {start - start % ROLLUP_MS, end - end % ROLLUP_MS}
+                if role == "primary":
+                    periods.update(cut)
+                elif at is not None:
+                    waiting.extend((at, period) for period in cut)
+    return periods
 
 
 # What a server logs when it restarts itself to put a new copy from its primary in place.
@@ -953,7 +1001,8 @@ class Pair:
         has ended, for both series, as the confirmed points give them less those that a done deletion covered: also
         for periods whose points have expired since. A period isn't judged if a write or a deletion in it got no
         answer, or a point of it was set aside. A done deletion that `replaced/` names was set aside too, so it
-        didn't happen. The rollup may take a while to show what a deletion left."""
+        didn't happen. The rollup may take a while to show what a deletion left. A period that
+        `periods_without_values` names may have no value, but not a different one."""
         writer, deleter = self.writer, self.deleter
         done, unsure = [], []
         for start, end, outcome, *_ in deleter.deletions:
@@ -970,6 +1019,9 @@ class Pair:
         end = last - last % ROLLUP_MS
         judged = skipped = 0
         settled_after = 0.0
+        # Missing, never different: periods that a deletion cut on a replica shortly before it became the primary.
+        may_lack = periods_without_values(server.data.parent / "nova.log" for server in self.rollup_servers())
+        lacking = set()
         for series in (EXPIRING, EXPIRING_OTHER):
             labels = series[series.index("{"):]
             model = collections.defaultdict(lambda: [0.0, 0])
@@ -992,6 +1044,12 @@ class Pair:
                     sums = server.periods("SUM", start, end - 1, f"{EXPIRING_ROLLUP}{labels}")
                     counts = server.periods("COUNT", start, end - 1, f"{EXPIRING_ROLLUP}{labels}")
                     periods = (set(model) | set(sums) | set(counts)) - skip
+                    lack = {
+                        period for period in periods
+                        if series == EXPIRING and period in may_lack and period in model
+                        and sums.get(period) is None and counts.get(period) is None
+                    }
+                    periods -= lack
                     wrong = [
                         f"{sums.get(period)} and {counts.get(period)} for the period at {period}, where the confirmed "
                         f"points give {model[period][0]:g} and {model[period][1]}"
@@ -1012,6 +1070,7 @@ class Pair:
                     time.sleep(1.0)
                 settled_after = max(settled_after, time.monotonic() - began)
                 judged += len(periods)
+                lacking.update((server.name, period) for period in lack)
             skipped += len(skip & set(range(start, end, ROLLUP_MS)))
         refused = sum(1 for deletion in deleter.deletions if deletion[2] == "refused")
         passed = sum(1 for start, _, outcome, _, frozen in deleter.deletions if frozen is not None and frozen > start)
@@ -1019,7 +1078,8 @@ class Pair:
             f"{self.name}: {len(deleter.deletions)} deletions, {len(done)} done, {refused} refused "
             f"({dict(deleter.refusals)}), {len(unsure)} without answer, {passed} done where the rollup's final time "
             f"passed the start right after; {judged} periods of the rollup of the metric "
-            f"with a retention judged on both servers, {skipped} not judged; it showed them right after "
+            f"with a retention judged on the servers with data, {skipped} not judged, {len(lacking)} without a value "
+            f"since a deletion cut them on a replica shortly before it became the primary; it showed them right after "
             f"{settled_after:.1f} s; the rollup on {self.rollup_servers()[0].name}: "
             f"{self.rollup_servers()[0].rollup_status(EXPIRING_ROLLUP)}",
             flush=True,
