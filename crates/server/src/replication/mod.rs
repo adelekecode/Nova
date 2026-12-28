@@ -1055,7 +1055,6 @@ pub struct Hub {
 
 impl Hub {
     /// Starts replication for an engine that was opened with [`Prepared::set_options`].
-    #[expect(clippy::too_many_lines, reason = "it sets every field of the hub")]
     pub fn start(prepared: Prepared, engine: &SharedEngine) -> Arc<Self> {
         let Prepared {
             path,
