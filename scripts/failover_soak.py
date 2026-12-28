@@ -283,8 +283,8 @@ class Soak(partition.Cluster):
                     "restart the replica, delete, then pause the primary"):
             # A deletion about as old as the retention, so that it cuts periods whose points the replica may have
             # removed in part, and the primary goes away before the replica has their values from it. A replica that
-            # has just started removes expired points before its primary does, so the second kind restarts it first,
-            # and waits until it carried out the deletion before the primary goes.
+            # has just started removes expired points before its primary does, so the second kind restarts it first.
+            # The primary goes at once in both: the values follow the deletion within milliseconds.
             deleter = self.rollups.deleter
             restart = kind.startswith("restart")
             if restart:
@@ -301,13 +301,6 @@ class Soak(partition.Cluster):
             start = upgrade_soak.now_ms() - self.random.randint(low, high)
             end = start + self.random.randint(300, 8_000)
             reason = deleter.delete(start, end) if self.rollups.current == before else "not sent"
-            if restart and reason is None:
-                path = servers[other].directory / "nova.log"
-                carried = f"start={start} end={end}"
-                with contextlib.suppress(Failure):
-                    self.wait("the replica carries out the deletion", 5, lambda: any(
-                        "deleted points" in line and carried in line
-                        for line in path.read_text(errors="replace").splitlines()))
             if restart:
                 # The takeover is timed from the pause, not from the restart before it.
                 started, started_wall = time.monotonic(), time.time()
