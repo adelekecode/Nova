@@ -1,6 +1,6 @@
 # Alerts for Nova's own metrics, as rules for Prometheus. Prometheus checks them and not Nova, so that they work while
 # Nova has a problem. To use them elsewhere, copy this file and name it under `rule_files` in the settings of Prometheus.
-# RFC 0006 says what each metric means: docs/rfcs/0006-health-and-metrics.md
+# What each metric means: docs/METRICS.md
 groups:
   - name: nova
     rules:
