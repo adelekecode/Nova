@@ -526,9 +526,9 @@ impl RequestBody {
                     )
                     .await?;
                     // Nothing was read meanwhile, so the client gets that time back.
-                    let waited = asked.elapsed();
-                    until += waited;
-                    held_until = held_until.map(|held_until| held_until + waited);
+                    let pause = asked.elapsed();
+                    until += pause;
+                    held_until = held_until.map(|held_until| held_until + pause);
                     bytes.reserve_exact(bytes_wanted.saturating_sub(bytes.len()));
                 }
             }
