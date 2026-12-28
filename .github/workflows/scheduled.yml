@@ -174,17 +174,34 @@ jobs:
   long-tests:
     # A manual start may pick this job alone. The weekly schedule runs every job.
     if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'long-tests'
-    name: Long tests of crashes, power loss, and random cases
+    name: Long tests of ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 80
+    strategy:
+      # A failure or a machine that gives out in one must not hide what the other finds.
+      fail-fast: false
+      matrix:
+        include:
+          # The last one is a start that puts a copy in place, stopped after each change and then again after each change
+          # of the next start.
+          - name: crashes and random cases
+            tests: |
+              cargo test --locked -p nova-engine -p nova-promql -- --skip power_loss::
+              cargo test --locked -p nova-server --lib install_stops_tests
+          - name: power loss
+            tests: |
+              cargo test --locked -p nova-engine --lib power_loss::
     env:
       NOVA_LONG_TESTS: 1
+      TESTS: ${{ matrix.tests }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
-      - run: cargo test --locked -p nova-engine -p nova-promql
-      # A start that puts a copy in place, stopped after each change and then again after each change of the next start.
-      - run: cargo test --locked -p nova-server --lib install_stops_tests
+      # With the memory and the disk that are left, since the machine stops without a word when one of them is used up.
+      - run: |
+          (while sleep 30; do echo "left: $(free -m | awk '/^Mem/ {print $7}') MiB of memory, $(df -m --output=avail . | tail -n 1) MiB on the disk"; done) &
+          trap "kill $!" EXIT
+          bash -e -c "$TESTS"
 
   # The same answers to random queries. The output has a number to repeat a run with.
   prometheus:
