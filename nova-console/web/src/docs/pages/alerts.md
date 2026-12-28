@@ -29,7 +29,7 @@ When the condition no longer holds, the alert is resolved, and you are told that
 
 Choose **Channels** on the page **Alerts**. A channel is a Discord channel, a Slack channel, or the address of your own program, which is called a webhook. All databases of your account can use it.
 
-**Send a test** shows whether messages arrive. Try it before you rely on a channel, because [a message that doesn't arrive isn't sent again](limits#alerts).
+**Send a test** shows whether messages arrive. Try it before you rely on a channel. If a message can't be delivered for the moment, [Nova tries again for some minutes](limits#alerts), and **Recent activity** shows whether it arrived.
 
 ## What a webhook gets
 
@@ -38,6 +38,7 @@ Nova sends a `POST` with JSON to your address:
 ```json
 {
   "type": "alert.fired",
+  "id": "5d2f6c1e-93b7-4f0a-a1c8-27e4b06d9f53",
   "alert": {
     "id": "0b6f2a52-6d0e-4c55-9a57-3d1f0c9e8b21",
     "name": "Kitchen too hot",
@@ -54,6 +55,7 @@ Nova sends a `POST` with JSON to your address:
       "state": "firing"
     }
   ],
+  "more": 0,
   "at": 1798459200000,
   "url": "https://console.example/app/7c1e4d90-2f3b-4a68-8e15-b94d6a0c7f32/alerts"
 }
@@ -62,9 +64,11 @@ Nova sends a `POST` with JSON to your address:
 | Field | Meaning |
 | --- | --- |
 | `type` | `alert.fired` if at least one series started firing, `alert.resolved` if all of them stopped, and `test` for **Send a test** |
-| `changes` | Every series that changed since the last check, so one message can have several. The `state` of each is `firing` or `resolved` |
+| `id` | The same whenever this message is sent again. If your program knows it already, it can ignore the message |
+| `changes` | Every series that changed, with its newest state, `firing` or `resolved`. One message can have several |
 | `value` | What the alert compared. For **Stops reporting**, the milliseconds since the last point. It is `null` if the series had no points left |
-| `at` | When the message was made, in milliseconds since 1970 |
+| `more` | How many changes weren't listed because the message would be too large. It is almost always `0` |
+| `at` | When Nova found this, in milliseconds since 1970 |
 | `url` | The page **Alerts** of this database |
 
 Answer with a status from 200 to 299 within 10 seconds. If your program needs longer, answer first and work afterwards.

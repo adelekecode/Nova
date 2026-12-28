@@ -28,6 +28,7 @@ mod instances;
 mod jobs;
 mod limits;
 mod live;
+mod messages;
 mod news;
 mod overview;
 mod reports;
@@ -179,6 +180,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(cache::keep(Arc::clone(&app)));
     tokio::spawn(backup::keep(Arc::clone(&app)));
     tokio::spawn(alerts::keep(Arc::clone(&app)));
+    tokio::spawn(messages::keep(Arc::clone(&app)));
     tokio::spawn(usage::record(Arc::clone(&app)));
 
     let listener = tokio::net::TcpListener::bind(app.config.listen)
@@ -203,7 +205,8 @@ async fn main() -> anyhow::Result<()> {
     app.activity.finish().await;
     let _ = usage::store(&instances).await;
     let _ = app.cache.store(&app.postgres).await;
-    instances.stop_all().await;
+    // Both can take a while, and the platform doesn't wait for long.
+    tokio::join!(instances.stop_all(), messages::finish());
     Ok(())
 }
 
