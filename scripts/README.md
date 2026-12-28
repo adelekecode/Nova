@@ -3,6 +3,15 @@
 Small helpers for development. They fail clearly, document what they need, and change nothing outside
 `target/` unless this page says so. Building and testing only need standard Cargo commands.
 
+| To | Use |
+| --- | --- |
+| Install Nova on a server | [`install.sh`](#installing-as-a-service) |
+| Check a change before a pull request | [`check_versions.py`](#versions), [`check_protocol.py`](#answers-that-stay-the-same), [`licenses.py`](#licenses), [`follow_guides.py`](#guides), [`cli_terminal.py`](#nova-cli-in-a-terminal) |
+| See whether a change made Nova faster | [`compare_benches.py`](#comparing-two-revisions), [`compare_local.py`](#comparing-writes-on-this-machine), [`restart.py`](#starting-again) |
+| Find out where time and memory go | [`flamegraph.sh`, `allocations.sh`](#profiling), [`capacity.py`](#capacity) |
+| Test for hours, with faults | [`soak.py`, `failover_soak.py`](#hours-and-days), [`partition.py`](#networks-that-fail), [`upgrade_soak.py`](#upgrades), [`memory_pressure.py`](#little-memory), [`slow_disk.sh`](#slow-disks) |
+| Compare with Prometheus, or test with other programs | [`compare_prometheus.py`](#comparing-promql-with-prometheus), [`prometheus.py`](#prometheus), [`grafana_check.py`](#grafana), [`kubernetes_check.py`](#kubernetes) |
+
 ## Installing as a service
 
 `sudo scripts/install.sh NOVA_SERVER [NOVA_CLI]` is the one script here that changes the system: it adds the user
@@ -129,8 +138,9 @@ with SIGSTOP for longer than its lease. Besides the checks of `partition.py`, a 
 a server that was replaced has to follow the new primary by itself, and the term may rise only as far as the fault
 explains. A metric with a retention, a rollup and deletions, as in the long pair of `upgrade_soak.py`, has to have the
 right values on every server with data at the end. The table shows how long each takeover took, and the warnings in the
-logs. `--expiry-delays 1000,8000` gives the servers different expiry delays, so that a replica removes expired points
-before its primary does; the run says how often a deletion then cut periods whose points were gone in part. `--break`
+logs. `--segment-ages 2000,10000` gives the servers different `max_segment_age_ms`, so that a replica can remove
+expired points before its primary does, and `--expiry-delays` does the same for `expiry_delay_ms`; the run says how
+often a deletion cut periods whose points were gone in part. `--break`
 breaks one check on purpose, and the run must then fail.
 
 `scripts/peak_use.sh DIRECTORY COMMAND` runs a command and then prints the most that was used on the file system of a
@@ -167,6 +177,13 @@ write for 30 seconds, if a confirmed point is missing afterwards, or if a read o
 answered. Reads of all points may be refused with `MEMORY_LIMIT` while memory is short. It needs Linux with control
 groups version 2 and root, and runs in CI. `--trial` tries the script on any system, without the limit and the other
 program.
+
+`sudo python3 scripts/slow_readers.py target/release/nova-server` runs Nova alone in 1 GiB and sends it 1,000 queries
+at once from clients that take their answers at 1 KiB a second. It notes what Nova counts (`nova_memory_bytes`,
+`nova_waiting_bytes`), what jemalloc holds, Nova's resident memory, and the group's `anon`, `kernel` and `sock`, the
+memory of Nova's sockets in the kernel, which Nova can't count itself. It fails if the kernel stops Nova, if Nova
+doesn't answer afterwards, or if `anon + kernel + sock` goes over the group's limit. The workflow `capacity.yml` runs
+it with `measure: slow-readers`. `--trial` tries the script on any system, without the group.
 
 ## Capacity
 

@@ -164,6 +164,9 @@ pub enum Stage {
     LogSync,
     /// The log before the one that takes writes is about to be synchronized through its end.
     PreviousLogSync,
+    /// Nothing says yet that a backup would fail, so it is about to wait.
+    #[cfg(test)]
+    BackupWaits,
     /// Everything that a backup needs is before the active log.
     BackupCut,
     /// A backup knows which segments, rules, deletions, and descriptions it has.
@@ -1516,9 +1519,13 @@ impl Checkpointer {
 
     /// Moves every sealed segment to disk, oldest first.
     fn checkpoint(&mut self) -> Result<(), EngineError> {
+        // First, because the disk can fail or be slow, and then memory is needed most.
+        self.shared.release_unused();
         // An earlier attempt may have stopped between these steps.
         self.commit()?;
         loop {
+            // Others can have been sealed while the last one was written.
+            self.shared.release_unused();
             let Some(sealed) = self.shared.read_memory().oldest_sealed() else {
                 return Ok(());
             };

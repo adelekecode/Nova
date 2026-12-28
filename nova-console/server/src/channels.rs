@@ -258,7 +258,15 @@ pub async fn test(
         )
     })?;
     let link = format!("{}/app", app.config.web_origin());
-    let body = match kind {
+    let body = test_message(kind, &link);
+    send(&app, kind, &url, &secret, &body)
+        .await
+        .map_err(|problem| ApiError::invalid(format!("The message wasn't accepted: {problem}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn test_message(kind: Kind, link: &str) -> Value {
+    match kind {
         Kind::Discord => json!({
             "username": "Nova",
             "embeds": [{
@@ -272,11 +280,7 @@ pub async fn test(
             "text": format!("*Alerts from Nova arrive here*\nThis is a test. When an alert fires or resolves, it is told in this channel. <{link}|Open Nova>"),
         }),
         Kind::Webhook => json!({ "type": "test", "at": time::now(), "url": link }),
-    };
-    send(&app, kind, &url, &secret, &body)
-        .await
-        .map_err(|problem| ApiError::invalid(format!("The message wasn't accepted: {problem}")))?;
-    Ok(StatusCode::NO_CONTENT)
+    }
 }
 
 /// Tells each channel of a rule what changed. A channel that fails is noted, and the others are still told.
@@ -434,6 +438,17 @@ fn shown(condition: Condition, value: Option<f64>) -> String {
     }
 }
 
+/// What the header `X-Nova-Signature` says about a message that is sent at this time.
+fn signature(secret: &str, seconds: i64, body: &[u8]) -> Result<String, String> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
+        .map_err(|error| error.to_string())?;
+    mac.update(format!("{seconds}.").as_bytes());
+    mac.update(body);
+    let bytes = mac.finalize().into_bytes();
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("t={seconds},v1={hex}"))
+}
+
 async fn send(app: &App, kind: Kind, url: &str, secret: &str, body: &Value) -> Result<(), String> {
     let url = Url::parse(url).map_err(|_| "the address is invalid".to_owned())?;
     let bytes = serde_json::to_vec(body).map_err(|error| error.to_string())?;
@@ -442,19 +457,10 @@ async fn send(app: &App, kind: Kind, url: &str, secret: &str, body: &Value) -> R
         Kind::Webhook => {
             let client = pinned(&url).await?;
             let seconds = time::now() / 1000;
-            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
-                .map_err(|error| error.to_string())?;
-            mac.update(format!("{seconds}.").as_bytes());
-            mac.update(&bytes);
-            let signature: String = mac
-                .finalize()
-                .into_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let signature = signature(secret, seconds, &bytes)?;
             client
                 .post(url.as_str())
-                .header("x-nova-signature", format!("t={seconds},v1={signature}"))
+                .header("x-nova-signature", signature)
         }
     };
     let answer = request
@@ -813,5 +819,63 @@ mod tests {
     fn times_are_written_for_discord() {
         assert_eq!(iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso(1_797_350_400_000), "2026-12-15T16:00:00Z");
+    }
+
+    /// The docs show people what a webhook gets, and they write programs that rely on it.
+    #[test]
+    fn a_webhook_gets_what_the_docs_say() {
+        let page = include_str!("../../web/src/docs/pages/alerts.md");
+        let blocks = |language: &str| -> Vec<&str> {
+            page.split(&format!("```{language}\n"))
+                .skip(1)
+                .map(|rest| rest.split("\n```").next().unwrap())
+                .collect()
+        };
+        let [fired, test] = blocks("json")[..] else {
+            panic!("the page has two examples of messages")
+        };
+        let fired: Value = serde_json::from_str(fired).unwrap();
+        let text = |name: &str| fired.pointer(name).unwrap().as_str().unwrap();
+        let notice = Notice {
+            alert: text("/alert/id").parse().unwrap(),
+            name: text("/alert/name").to_owned(),
+            sentence: text("/alert/condition").to_owned(),
+            condition: Condition::Above,
+            database: text("/database/id").parse().unwrap(),
+            database_name: text("/database/name").to_owned(),
+            changes: vec![Change {
+                series: text("/changes/0/series").to_owned(),
+                value: fired["changes"][0]["value"].as_f64(),
+                is_firing: true,
+            }],
+            named: 10,
+        };
+        // Everything but the time, which is a number of milliseconds in both.
+        let same = |mut sent: Value, shown: &Value| {
+            assert_eq!(sent["at"].to_string().len(), shown["at"].to_string().len());
+            sent["at"] = shown["at"].clone();
+            assert_eq!(sent, *shown);
+            sent
+        };
+        same(message(Kind::Webhook, &notice, text("/url")), &fired);
+        let mut resolved = notice;
+        resolved.changes[0].is_firing = false;
+        let resolved = message(Kind::Webhook, &resolved, "");
+        for word in [&resolved["type"], &resolved["changes"][0]["state"]] {
+            assert!(page.contains(&format!("`{}`", word.as_str().unwrap())));
+        }
+
+        // The message to try a program with is the one of "Send a test", byte by byte, and its signature is right.
+        let shown: Value = serde_json::from_str(test).unwrap();
+        let sent = same(
+            test_message(Kind::Webhook, shown["url"].as_str().unwrap()),
+            &shown,
+        );
+        assert_eq!(sent.to_string(), test);
+        let secret = page.split("The secret is `").nth(1).unwrap();
+        let secret = secret.split('`').next().unwrap();
+        let seconds = shown["at"].as_i64().unwrap() / 1000;
+        let header = signature(secret, seconds, test.as_bytes()).unwrap();
+        assert_eq!(blocks("text"), [format!("X-Nova-Signature: {header}")]);
     }
 }

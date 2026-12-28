@@ -586,6 +586,9 @@ Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `c
 disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
 full can't follow by itself after such a takeover.
 
+**`replica-copies/` in the data directory belongs to Nova.** A primary makes the copies for its replicas there, and
+deletes those that it doesn't need anymore. Don't keep anything of your own in it.
+
 **A copy is checked before it takes the place of the data**, at the start that puts it in place. One that fails the
 check, for example because the replica's disk damaged it after it arrived, is deleted, and the replica keeps its data
 and its place in the stream, answers reads, and gets a new copy from its primary. It waits a minute before it joins
@@ -671,6 +674,15 @@ without it as well, with a warning. Each database needs a directory of its own.
 [`BACKUP START`](COMMANDS.md#backups) answers once the backup is complete, which can take hours for a large database.
 Writes and queries go on meanwhile. Nova only starts a backup if there is enough space, and gives it up rather than let a
 disk run full. A backup that isn't complete has a name that ends with `.partial`, and the next one removes it.
+
+**While a primary makes a copy for a replica, the backup waits for it,** and starts once the copy is made. If you give
+no name, the backup is named after the time of your command, not after its start. It has everything that was confirmed
+before it started, so after a wait it has more than its name says. Nova refuses a name that is taken, or a backup that
+can't fit, before the wait, and checks both again after it.
+
+**A backup goes on when its client goes away, also one that still waits.** So a lost connection or `Ctrl+C` in
+`nova-cli` doesn't end it, and until it has ended, another `BACKUP START` is refused with `BACKUP_RUNNING`. `BACKUP
+STATUS` shows whether it waits or runs, and how it ended. No command cancels it, but stopping the server gives it up.
 
 **A backup doesn't have your settings, passwords, and certificates.** Save these separately. It isn't encrypted
 either, so protect it like the database.
@@ -1229,7 +1241,7 @@ the directory, or write `./~/` to use it.
 | `replication` | `false` | true or false | Give changes positions, keep logs for replicas, and let them connect with REPLICATE. Off by default. See docs/rfcs/0021-replication.md |
 | `replication_log_bytes` | `automatic` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for replicas that were away, once their points are in segments. The default is 4 GiB, but at most a tenth of the disk. With 0, replicas that were away need a new copy |
 | `log_archive_max_bytes` | `0` | a whole number, also with a unit: KiB, MiB, GiB, KB, MB, or GB | How many bytes of logs to keep for restores to a chosen moment, once their points are in segments, in kept-logs in the data directory. When space runs short, the oldest go first, before writes are refused. 0, the default, archives none, and leaves those of an earlier archive until space runs short |
-| `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty data directory: after the first start, the stored role counts |
+| `replica_of` | not set | a host and a port, such as 127.0.0.1:7422 | Address of the primary that this server follows, such as 10.0.0.5:7422. Its host is a name, an IPv4 address, or an IPv6 address in brackets, without white space, control characters, or =. It only counts for an empty data directory: after the first start, the stored role counts |
 | `replica_name` | not set | a name, such as db-2 | How the primary shows this replica. The name of the machine by default |
 | `max_replica_lag_ms` | `0` | a whole number | How far behind its primary a replica can be, in milliseconds, and still count as ready on /ready. 0, the default, sets no limit. Queries are answered either way |
 | `primary_user` | not set | a user name, such as replica | The user as which a replica logs in to its primary. It needs the right replicate |

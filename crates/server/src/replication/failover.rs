@@ -223,8 +223,9 @@ impl Plan {
                     .then(|| {
                         make(address).with_context(|| {
                             format!(
-                                "with failover on, this server may have to follow the voter {address}, with the \
-                                 settings for a primary"
+                                "with failover on, this server may have to follow the voter {} of voters, with the \
+                                 settings for a primary",
+                                index + 1
                             )
                         })
                     })
@@ -1630,7 +1631,12 @@ async fn new_primary(
 ) {
     let plan = &voting.plan;
     let address = primary_address(&plan.voters, chosen, address);
-    info!(term, primary = %address, place = chosen + 1, "the voters have a new primary");
+    info!(
+        term,
+        primary = address,
+        place = chosen + 1,
+        "the voters have a new primary"
+    );
     if voting.promotes() && chosen != plan.me {
         voting.note_takeover_over();
         if let Some(stand) = task.standing.take_if(|stand| term > stand.since) {

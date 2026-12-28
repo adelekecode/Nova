@@ -1,301 +1,400 @@
 # Nova architecture
 
-Nova takes inspiration from Redis's engineering philosophy—small command execution, append-only
-durability, and operational simplicity—without copying Redis or treating time-series data as
-ordinary key/value records.
+How Nova works inside, for people who want to understand it, change it, or judge whether its promises can hold. It
+describes what Nova does today. You don't need to have used Nova, but it helps to run through the
+[quick start](README.md#quick-start) first.
 
-This document separates what Nova does **today** from the architecture it is **working toward**.
+- **To understand it,** read from the top. [Follow a write](#follow-a-write) and [follow a read](#follow-a-read) are the
+  two paths that explain most of the rest.
+- **To find something in the code,** go to [the crates](#crate-boundaries), which say where to begin reading.
+- **For the reasons behind a design,** each part links its [RFC](docs/rfcs/README.md).
+  [Where to read on](#where-to-read-on) has all of them by topic.
 
 ## Design principles
 
-1. Do as little as possible for each request and each point, and keep foreground command execution small and
-   predictable. Nova should be fast by itself on any machine, so this comes before tuning for a disk.
+1. Do as little as possible for each request and each point, and keep the path of a command small and predictable. Nova
+   should be fast by itself on any machine, so this comes before tuning for a disk.
 2. Acknowledge writes only after the configured durability boundary is satisfied.
 3. Bound memory, queues, requests, and background work.
 4. Optimize layouts for time-ordered numerical data.
-5. Move compression, compaction, snapshots, and replication off the command path.
+5. Keep compression, merging, backups, and replication off the path of a command.
 6. Prefer explicit, versioned, testable formats over opaque serialization.
 7. Add concurrency only when measurements show it improves the target workload.
-8. Treat crash recovery and observability as product features.
+8. Treat crash recovery and observability as product features. Nova starts again by itself, whatever happened to it, unless
+   it would then show or delete the wrong points.
 
-## Current architecture
+Nova takes the way of working from Redis: one small server, short commands, and a log that is only appended to. It doesn't
+copy Redis, and it doesn't treat time series as ordinary keys and values.
 
-```text
-client
-  |
-  v
-TCP line protocol -> parser -> engine with a single writer
-                                  |
-                                  +-> append + sync checksummed WAL (sync later if fast)
-                                  |
-                                  +-> ordered in-memory series
-```
-
-The TCP server accepts connections concurrently and passes their writes to a single writer. The
-writer appends every waiting write to the WAL, synchronizes once, updates the visible in-memory
-index, and then acknowledges them all. This is group commit: writes that arrive during one
-synchronization share the next. The writer never waits for more writes, so grouping adds no delay
-of its own. If a group fails, all of it is rolled back and every write in it is refused.
-
-Startup opens the segments on disk and replays the logs they don't cover yet. Range reads combine disk and
-memory, and do not wait for a synchronization in progress.
-
-Points in memory are divided into segments. New points go to the active segment, where each series has
-a column of timestamps and one of values. A point older than the newest of its series goes to a small
-ordered map instead, so it never has to move the points after it. Once the active segment holds 1,000,000
-points or 64 MiB, it is sealed: it never changes again, and reads use it without a lock. When the same
-timestamp is in several segments, the newest segment wins.
-
-Sealing also starts a new log. A background thread writes the sealed segment to an immutable file, lists
-it in the manifest, and only then deletes the old log. Writes that reach the memory limit wait for this
-thread, and are refused if the disk is failing. [RFC 0001](docs/rfcs/0001-segment-storage.md) explains
-why no step can lose an acknowledged write. When it has nothing to move, the same thread merges small
-files into larger ones, as [RFC 0004](docs/rfcs/0004-merging-segments.md) describes. Reads that need the
-disk run on separate threads, so they don't hold up other connections.
-
-A query finds its series in the label index, takes a fixed view of memory and disk, and then runs without
-any lock, so writes go on. At most four queries run at once, and each is limited in time, memory, and the
-points it reads and returns. [RFC 0005](docs/rfcs/0005-serving-queries.md) describes this.
-
-The server counts and times commands, log synchronizations, checkpoints, and merges. It can report them
-over HTTP on a separate address, together with its health.
-[RFC 0006](docs/rfcs/0006-health-and-metrics.md) describes this.
-
-This is a correctness baseline. It is not yet the target storage layout or a final claim about the
-best scheduling model.
-
-## Target architecture
+## The parts
 
 ```text
-                  RESP3 / HTTP / Prometheus / native clients
-                                      |
-                                      v
-                            network + protocol layer
-                                      |
-                                      v
-                         serialized command executor
-                              /               \
-                             v                 v
-                       write engine         query engine
-                             \                 /
-                              v               v
-                         time-series engine + index
-                                      |
-                         mutable in-memory segments
-                                      |
-                         seal · compress · checksum
-                                      |
-                         immutable disk segments
-                                      |
-                      compact · retain · downsample
-                                      |
-                           object storage tiers
-
-          background: WAL · snapshots · compression · compaction · replication
+ nova-cli, nova-client    Redis clients     curl, programs    Prometheus, Grafana    replicas
+        |                      |                  |                    |                 |
+  Nova's protocol             RESP              HTTP            remote write, PromQL     |
+        |                      |                  |                    |                 |
+        +----------------------+--------+---------+--------------------+-----------------+
+                                        |
+                                        v
+                 server: logins and rights, limits, one task for each connection
+                               |                            |
+                            writes                        reads
+                               v                            v
+                      one writer (groups)        queries, a few at a time
+                               |                            |
+             - - - - - - - - - | - - - - engine - - - - - - | - - - - - - - - -
+                               v                            v
+                      log  ->  memory  <-----------  fixed view of memory and disk
+                       |         |                          |
+                       |         v  checkpoint              |
+                       |      segments on disk  <-----------+
+                       |         ^
+                       |         |  in the background: merge, expire, delete, roll up
+                       v
+                   replicas, backups
 ```
 
-## Write path
+Everything is one process, `nova-server`, with one data directory. There is no cluster to set up, and a second server is
+either independent or a [replica](#replication-and-failover).
 
-```text
-receive -> parse -> validate -> resolve series -> append WAL -> memory segment -> acknowledge
-                                                                  |
-                                                                  v
-                                                     seal and flush in background
-```
+## Words
 
-With `fast`, the default, writes are acknowledged first and synchronized by a background thread, and losing power
-can undo the last second of them. Otherwise they are synchronized before they are acknowledged, either each on its own
-(`always`) or in groups (`group`). [RFC 0007](docs/rfcs/0007-durability-modes.md) describes
-what each mode guarantees, also when the disk is slow or fails.
+These words have one meaning in the code, the documents, and the log messages:
 
-There is one writer. On a laptop, splitting writes among several logs is slower, because their
+| Word | Means |
+| --- | --- |
+| **Point** | A timestamp in milliseconds, an `i64`, and a value, an `f64`. A series has at most one point for each timestamp, and the one written last wins |
+| **Series** | A metric name with a set of labels, such as `cpu.usage{host="web-01",region="lagos"}`. The order of labels doesn't matter |
+| **Log** | The file to which every change is appended before anything else happens, also called WAL. There are several, with increasing numbers, and only the newest takes writes |
+| **Segment** | Points of many series that belong together because they were written at about the same time. The *active* segment in memory takes writes. A *sealed* one never changes again. One on disk is a compressed file |
+| **Block** | Up to 4,096 points of one series in a segment on disk, compressed, with a checksum of its own. The unit in which points are read, and in which they are lost if a disk damages something |
+| **Checkpoint** | Moving a sealed segment from memory to a file, after which its log isn't needed anymore |
+| **Manifest** | The small file that says which segments count. What it doesn't list doesn't exist |
+| **Merge** | Writing several small segments as one larger one |
+| **Synchronize** | Asking the system to put a file on the disk for good, with `fsync` or its like. Only then does it survive a loss of power |
+| **Durable** | On the disk for good. *Confirmed* or *acknowledged* means that the client got its `OK`, which can be earlier, see [durability](#when-is-a-write-safe) |
+| **Gap** | A note about points that can't be read, because a disk damaged or lost them. Answers say that these are missing |
+| **View** | What one query sees: memory and disk as they were at one moment |
+| **Rollup** | Values per period, such as the average of each minute, which Nova calculates from the points and keeps as series of their own |
+| **Position, term, voter, lease** | See [replication and failover](#replication-and-failover) |
+
+## Follow a write
+
+A client sends `WRITE cpu{host="web-01"} 1700000000000 42.5`.
+
+1. **The connection reads it** ([`server/src/connection.rs`](crates/server/src/connection.rs)). Each connection is a task.
+   The first bytes tell whether the client speaks Nova's own protocol or that of Redis, and
+   [`crates/protocol`](crates/protocol/src/lib.rs) turns the text into a `Command`. HTTP has an address of its own, and
+   leads to the same place.
+2. **The server decides whether it may.** Is this user logged in, with the right for this command and this metric? Is this
+   server a replica, which refuses writes?
+3. **The write goes to the writer** ([`server/src/writer.rs`](crates/server/src/writer.rs)). There is one for the whole
+   server. It takes everything that waits as one *group*, so writes that arrive during one synchronization share the next.
+   It never waits for more to arrive, so grouping adds no delay of its own. This is group commit, see
+   [decision 0001](docs/adr/0001-group-commit.md). If nothing else is waiting and the durability is `fast`, the
+   connection stores the write itself, which saves waking another thread.
+4. **The engine checks and resolves it** ([`Engine::commit`](crates/engine/src/lib.rs)). It finds the series in the index
+   or creates it, within the limits on series and memory. A write that isn't possible is refused here, alone, and the rest
+   of the group goes on.
+5. **It is appended to the log.** Each record has its length and two checksums, one for the points and one for the header.
+6. **It is synchronized,** now or a little later, depending on the durability.
+7. **It becomes visible in memory,** and the client gets `OK`.
+
+If a group can't be written to the log, for example because the disk is full, the log is cut back to where it was, and
+every write of the group is refused. So a client never gets an `OK` for something that the log doesn't have.
+
+### When is a write safe?
+
+| `durability` | The client gets `OK` | If only Nova ends | If the machine loses power |
+| --- | --- | --- | --- |
+| `fast`, the default | Once the log was written. A thread synchronizes it within `max_unsynced_ms`, a second | Nothing is lost | Up to the last second can be lost, without holes: Nova has exactly the state of an earlier moment |
+| `group` | Once the log was synchronized. Writes that wait share it | Nothing is lost | Nothing is lost |
+| `always` | The same, with a synchronization for each write | Nothing is lost | Nothing is lost |
+
+[RFC 0007](docs/rfcs/0007-durability-modes.md) has the details, also for a disk that is slow or fails.
+
+### One writer
+
+There is one log and one writer, not one for each core. On a laptop, several logs are slower, because their
 synchronizations compete for the disk ([decision 0002](docs/adr/0002-single-writer.md)). This has to be
 [measured again](benchmarks/comparison/README.md#what-has-to-be-measured-again) on a server.
 
-## Read path
+## Follow a read
 
-```text
-query -> plan -> label index -> prune by time -> scan memory + disk -> aggregate -> merge -> return
-```
+A client sends `QUERY cpu{region="lagos"} 0 1800000000000 AVG EVERY 60000 BY host`.
 
-The planner should select only relevant series and segments. Segment metadata enables time
-pruning and aggregate pushdown. Decoders operate directly on compressed blocks where practical.
-Every query receives memory, time, and result limits.
+1. **It waits for its turn** ([`server/src/queries.rs`](crates/server/src/queries.rs)). By default one query fewer than
+   there are cores runs at once, at least four, and no more than memory allows. Each runs on a thread of its own. A short
+   read of one series, such as `TS.GET`, runs on the thread of its connection instead.
+2. **The index finds the series** ([`crates/index`](crates/index/src/lib.rs)). It has a sorted list of series for each
+   metric and each label with its value, and intersects those that the query names. Conditions that leave series out and
+   regular expressions come last, on what is left.
+3. **The query takes a view** ([`engine/src/view.rs`](crates/engine/src/view.rs)): the segments in memory and on disk, and
+   what has expired or was deleted, as they are at this moment. From here on it holds no lock, so writes go on, and no
+   file that it needs disappears before it is done.
+4. **It reads only the blocks that it needs.** A segment's index says for each block which series it belongs to, its first
+   and last timestamp, and its smallest, largest, and total value. A block outside of the time is skipped. For one that is
+   inside as a whole, the stored totals can be enough, and it isn't read at all.
+5. **It combines them** ([`crates/query`](crates/query/src/lib.rs)). The same timestamp can be in several segments, and the
+   newest segment wins. Then the points are aggregated, by group and by period.
+6. **The answer says what it lacks.** Points that can't be read are left out, and the answer ends with `INCOMPLETE` and
+   where they are missing. The setting `incomplete_answers` makes it an error instead.
 
-## Series and segments
+Every query has limits on time, memory, series, and the points that it reads and returns. It checks them *before* it uses
+something, and fails as a whole when it reaches one. [RFC 0002](docs/rfcs/0002-query-semantics.md) defines what each query
+means, and [RFC 0005](docs/rfcs/0005-serving-queries.md) how they are served.
 
-A series is identified by a metric name and a canonical set of labels:
+## Memory
 
-```text
-cpu.usage{host="web-01", region="lagos", rack="4"}
-```
+[`engine/src/memory.rs`](crates/engine/src/memory.rs) has the index of all series, the active segment, the sealed ones, and
+the list of segments on disk with their indexes. In the active segment, each series has a column of timestamps and one of
+values. A point that arrives far too late goes to a small sorted map instead, so that it doesn't move the points after it.
 
-Each series owns a sequence of bounded time segments:
+The active segment is sealed after 1,000,000 points, 64 MiB, or ten seconds, whichever comes first. A new log begins at
+the same moment, so each sealed segment has exactly the points of the logs before.
 
-```text
-series
-├── mutable segment
-├── immutable segment
-├── immutable segment
-└── ...
-```
+`max_memory_bytes` limits all of this together. When it is reached, writes wait until points have moved to disk or
+segments were merged, and are refused if that doesn't help. Queries, answers that clients don't take, and requests that
+have only partly arrived have limits of their own. If the machine itself runs short of memory, Nova makes the ones that it
+can do without smaller ([`server/src/pressure.rs`](crates/server/src/pressure.rs)).
+[The capacity guide](docs/guides/capacity.md) says what a server needs.
 
-Segments store timestamps and values in separate sequential buffers. This reduces allocation
-overhead, improves cache locality, and makes column-specific compression possible.
+## What is on the disk
 
-The initial size—whether 4,096 points or another byte/point threshold—will be selected through
-benchmarks rather than fixed by intuition.
+A data directory looks like this. **Don't change or delete anything in it by hand,** unless a guide says so:
 
-## Compression
+| File or directory | What it has | Without it |
+| --- | --- | --- |
+| `nova.lock` | Nothing. The server locks it, so that a second one can't use the same directory | It is made again |
+| `nova.wal`, `nova-<number>.wal` | The logs whose points aren't all in segments yet | Those writes are lost |
+| `segments/<number>.seg` | A segment: compressed blocks, and an index of them at the end | Its points are missing, and answers say so |
+| `segments/<number>.index` | A copy of that index, for when the segment is damaged | It is made again |
+| `segments/MANIFEST` | Which segments count, which logs they replace, and how far each rollup is | The database doesn't open |
+| `segments/TIMES` | The first and last timestamp of each segment | Answers know less exactly what is missing if a segment is lost |
+| `RULES` | The limits of `RETENTION SET`, and the rollups | The database doesn't open if it had any |
+| `DESCRIPTIONS` | Labels and limits that Redis clients gave to series | The same |
+| `DELETIONS` | Deletions whose points are still in some files | The same |
+| `GAPS` | The notes about points that can't be read | The same |
+| `NEEDS` | The oldest version of Nova that can read these files | Nova finds out from the files themselves |
+| `segments/WAITING` | For how long Nova has tried to read a segment that it can't read | It counts again from the start |
+| `RESERVE` | Nothing: space that Nova keeps, so that it can still free some on a full disk | It is made again |
+| `RESTORING` | A note that a restore isn't finished. Such a directory doesn't open | That is how it should be |
+| `damaged/` | Damaged files and parts of files, for people to look at | Nothing |
 
-Candidate timestamp encodings include delta and delta-of-delta. Candidate value encodings include
-Gorilla-style XOR, whole numbers with a power of ten for decimal values, run-length encoding for repeats, and
-plain values when compression would add cost without benefit. Labels and metadata may use dictionary encoding.
+With [replication](#replication-and-failover) there are more:
 
-Codecs are block-scoped, checksummed, versioned, and selected using representative datasets.
-Corrupt or unknown blocks fail safely.
+| File or directory | What it has |
+| --- | --- |
+| `REPLICATION` | Whether this server is a primary or a replica, of which history, and its terms |
+| `VOTES`, `FAILOVER_OFF` | For whom this voter voted, and whether failover is turned off |
+| `kept-logs/` | Logs whose points are in segments, kept for replicas that were away, and to restore to a chosen moment |
+| `LAST_CHANGE` | The checksum of the last change of the newest deleted log, by which servers compare their histories |
+| `replaced/` | Changes that only an old primary had, and points that a new copy lacked. A person decides what to do with them |
+| `replica-copies/` | On a primary: a copy that is being sent |
+| `incoming.partial/`, `incoming/`, `installing/` | On a replica: a copy that is arriving, has arrived, and is being put in place |
 
-## Labels and indexing
+`MANIFEST`, `RULES`, `DESCRIPTIONS`, and `DELETIONS` exist twice, the second time with `.2` at the end. Both have the same
+content, and a start uses the one that is intact ([`storage/src/copies.rs`](crates/storage/src/copies.rs)). Files that end
+in `.tmp`, `.new`, or `.partial` weren't finished, and the next start removes them. Every file has a version in its first
+bytes, and Nova refuses to open one that a later version made.
 
-Nova's target index maps label pairs to candidate series IDs:
+The formats are specified byte by byte: segments in [RFC 0001](docs/rfcs/0001-segment-storage.md) and
+[RFC 0014](docs/rfcs/0014-segment-format-2.md), the encodings of points in
+[`compression/FORMAT.md`](crates/compression/FORMAT.md), and logs in [RFC 0003](docs/rfcs/0003-labels.md#salted-logs).
+The others are described at the top of their source file in `crates/storage/src`.
 
-```text
-host=web-01  -> {series 1, series 9, series 20}
-region=lagos -> {series 1, series 2, series 9}
-```
+### Why no step loses a write
 
-Set intersection answers compound selectors without scanning every series. Cardinality budgets,
-persistent index recovery, tombstones, and index garbage collection are part of the design—not
-afterthoughts.
+Files are never changed in place. A segment is written under a temporary name, synchronized, and renamed. Then a new
+manifest that lists it takes the place of the old one in a single step. Only after that is the log deleted. A crash between
+any two steps leaves either the old state or the new one, and perhaps a file that nothing lists, which the next start
+removes. Merges, deletions, and restores work in the same way.
+[RFC 0001](docs/rfcs/0001-segment-storage.md) goes through each step.
 
-## Persistence and recovery
+## Starting again
 
-The current WAL frame is:
+1. **Lock the directory,** and check that this version can read its files.
+2. **Read the small files:** the manifest, then rules, descriptions, deletions, and gaps. A damaged copy is replaced by the
+   intact one.
+3. **Open the segments** and read their indexes. One that can't be opened is noted, and Nova goes on without it and keeps
+   trying.
+4. **Read each log that segments don't replace yet,** once, and put its points back into memory.
+5. **Finish what was interrupted,** such as a deletion that is in the log and not in its file.
+6. **Accept connections,** and do the rest in the background.
 
-```text
-magic[4] | payload_length[u32] | crc32[u32] | payload
-```
+An end of the log that was never synchronized is cut off, since nothing promised to keep it. If a log is damaged *before*
+that, confirmed writes are missing. Then Nova keeps every intact write and the original file, and says so in `/status`
+([`engine/src/recovery.rs`](crates/engine/src/recovery.rs)). It refuses to start only if it would otherwise show or delete
+the wrong points, for example without the file of deletions.
 
-The payload contains a metric length, UTF-8 metric bytes, any labels, an `i64` millisecond timestamp, and the
-raw IEEE-754 bits of an `f64`, all using little-endian integers.
+The index of series isn't stored but built again at each start, for the reasons in
+[RFC 0025](docs/rfcs/0025-store-the-index.md). So the number of a series changes with each start, and nothing on disk or
+sent to a replica may use it.
 
-If an append fails, for example because the disk is full, Nova truncates the log back to the end of
-the last durable frame before accepting another write. If that rollback fails, writes are refused
-until it succeeds, so an acknowledged frame never follows a partial one.
+`nova-server repair` handles damage while the server is stopped, as [Running Nova](docs/OPERATIONS.md#a-damaged-log)
+describes. It uses the same code for reading as a start.
 
-On startup, an incomplete final frame is treated as an interrupted append and truncated. Anything
-else that isn't an intact frame stops startup with the file unchanged. The checksum does not cover
-the length field, so before truncating, Nova also checks that the apparent tail holds neither a
-complete payload with a damaged length nor any intact frame.
+## In the background
 
-`nova-server repair` handles such logs offline. It reads them with the same parser as startup, skips
-forward from damage to the next intact frame, and writes the intact frames to a new file. That file
-is synchronized and replayed as a check before it atomically replaces the log, and the original is
-kept under another name. Frames are independent upserts, so dropping a damaged one affects only the
-points it held: an earlier value for the same timestamp becomes visible again.
+One thread, `nova-checkpoint`, does all work on segments, one thing at a time and in this order
+([`engine/src/checkpoint.rs`](crates/engine/src/checkpoint.rs)):
 
-A repair writes a log with a newer format, which Nova reads and continues like any other. It has a start of 4,108 bytes with
-a random number, the salt, and each entry has a checksum over its header, so Nova always knows where it ends.
-[RFC 0003](docs/rfcs/0003-labels.md#salted-logs) describes it.
+1. **Checkpoint:** writes sealed segments to disk, since writes may be waiting for their memory.
+2. **Merge:** takes up to eight neighbors of about the same size, so that a point is written again about once for each
+   level. Segments of 512 MiB or more aren't merged again. A segment with a damaged block is left alone, since merging would
+   turn known damage into points that are silently missing ([RFC 0004](docs/rfcs/0004-merging-segments.md)).
+3. **Remove:** deletes segments whose points have all expired, and writes others again without what expired or was deleted.
 
-A frame that matches its checksum, but holds something that only a newer version knows, isn't damage. A repair refuses
-to drop it unless `--drop-unknown-records` is given. The marker that replaces the contents of log 0 only counts as the first
-frame of a log, since Nova never writes it anywhere else.
+Expired and deleted points disappear from answers at once, because each view leaves them out. What the thread removes later
+is only the space that they take. For expiry it waits until the clock and the limits have been steady for a while, so that
+a mistake can be undone ([RFC 0008](docs/rfcs/0008-data-expiry.md)). A deletion begins a new log, which separates what was
+written before from what comes after ([RFC 0013](docs/rfcs/0013-deleting-points.md)).
 
-Power loss during a synchronization can persist parts of an unacknowledged group out of order. Nova cuts off the
-end of the log after the last synchronization by itself when it starts. With the durability `fast`, this also
-removes writes that were acknowledged but not synchronized.
+**Rollups** have a thread of their own ([`engine/src/rollups/roller.rs`](crates/engine/src/rollups/roller.rs)). It reads
+segments on disk that a rollup doesn't have yet, calculates each period that they touch again from all of its points, and
+writes the values like a client does. A point waits for every rollup that needs it before it is removed
+([RFC 0019](docs/rfcs/0019-rollups.md)).
 
-Damaged segments are repaired by the same command. Their index has its own checksum and says where each block is,
-so a repair copies the intact blocks to a new segment and never searches damaged bytes. If the index is wrong about
-the points of a block whose checksum matches, the repair keeps them and describes them again. The new segment takes the
-place of the old one in the manifest, since the order of segments decides which value of a timestamp wins. Without
-a readable index, the repair is refused.
+**On a full disk,** Nova refuses writes before the last space is gone, keeps a reserve, and uses it to remove what makes
+room ([RFC 0012](docs/rfcs/0012-full-and-slow-disks.md)).
 
-The target recovery chain is:
+### Threads and tasks
 
-```text
-manifest -> immutable segments -> replay recent WAL tail -> serve
-```
+| Name | Does |
+| --- | --- |
+| Threads of the runtime | All connections, replication, voting, and timers, as tasks of [Tokio](https://tokio.rs) |
+| Threads for blocking work | The writer, which has one for itself, one for each query that runs, backups, and files of replication |
+| `nova-log-sync` | Synchronizes the log with `fast`, notes in it how far it is durable, and seals segments that are old enough |
+| `nova-checkpoint` | Everything on segments, see above |
+| `nova-rollup` | Rollups |
+| `nova-disk` | Asks how much space is left, and frees some, such as kept logs, before writes have to be refused |
+| `nova-audit` | Writes `audit_file`, if it is set |
 
-This bounds recovery time. The index of series is created again at each start, for the reasons in
-[RFC 0025](docs/rfcs/0025-store-the-index.md). WAL truncation only occurs after the corresponding checkpoint and
-segments are durable.
+Nothing that can block, such as reading a file or waiting for a lock that is held for long, may happen on a thread of the
+runtime.
 
-## Data expiry
+### Locks of the engine
 
-Every series has a limit on the age of its points, from a setting or from a stored rule. Reads calculate the
-first timestamp that is still visible and leave out the rest, so a point disappears on time whether or not it was
-deleted. A background thread later deletes whole segments, or writes them again without what has expired. It
-removes older versions of a point before newer ones, so no tombstones are needed. It only deletes when the clock
-and the limits have been steady for a while, and never relative to a time later than the newest point.
-[RFC 0008](docs/rfcs/0008-data-expiry.md) has the details.
+Whoever changes the engine has to take its locks in this order: the **log**, the **files** (rules and deletions), the
+**records of rollups** (`round_records`), and then the **memory**. The comments on `Shared` in
+[`engine/src/lib.rs`](crates/engine/src/lib.rs) say what each one protects. Two rules follow from them:
 
-## Deleting points
+- The log is locked for the whole of a commit, and writers can wait for the checkpoint thread meanwhile. So that thread
+  never waits for the log.
+- The memory is locked only briefly. Reading files, matching regular expressions, sorting, and copying happen outside of
+  it.
 
-A deletion starts a new log, which separates everything written before it from everything after it, and is then
-stored in a file of its own. Reads hide its points in all older logs and segments. Segments that are written later
-leave them out, and their higher numbers say so. The same background thread as for expiry rewrites the remaining
-segments within a day, and then drops the deletion. [RFC 0013](docs/rfcs/0013-deleting-points.md) has the details.
+## How clients connect
 
-## Background work
+| Interface | Address | Code | Described in |
+| --- | --- | --- | --- |
+| Nova's own protocol, one line for each request | `listen`, `tls_listen` | `crates/protocol`, `server/src/connection.rs` | [Commands](docs/COMMANDS.md) |
+| The protocol of Redis, with its commands for time series and Nova's own | The same | `protocol/src/resp.rs`, `server/src/redis.rs`, `server/src/timeseries.rs` | [Redis](docs/REDIS.md), [RFC 0009](docs/rfcs/0009-redis-clients.md) |
+| HTTP, with lines or JSON | `http_listen` | `server/src/http/` | [HTTP](docs/HTTP.md), [RFC 0015](docs/rfcs/0015-http.md) |
+| Remote write and PromQL of Prometheus | `http_listen`, below `/prometheus/` | `crates/prometheus`, `crates/promql`, `crates/prometheus-api` | [Prometheus](docs/PROMETHEUS.md), [PromQL](docs/PROMQL.md) |
+| Health, problems, and metrics | `status_listen` | `server/src/status.rs`, `server/src/monitor.rs` | [Monitoring](docs/OPERATIONS.md#monitoring), [RFC 0006](docs/rfcs/0006-health-and-metrics.md) |
 
-Foreground execution should not perform unbounded compression, compaction, retention, snapshot,
-or replication work. Background workers receive explicit concurrency, I/O, memory, and queue
-budgets. When those budgets are exhausted, Nova applies observable backpressure.
+All of them end in the same few functions of the engine, so a point that came from Prometheus can be read with `QUERY`. The
+engine knows none of these protocols, and CI checks that it doesn't depend on PromQL.
 
-## Replication and distribution
+Passwords, users with rights, and encryption are the server's work too. The engine doesn't know who asks.
+[RFC 0010](docs/rfcs/0010-passwords-and-encryption.md) describes them, and
+[where a security review can start](docs/policies/security-review.md) what protects each entrance.
 
-A primary streams its log to replicas ([RFC 0021](docs/rfcs/0021-replication.md)). Every change has a position, and
-every promotion begins a new term, so two servers can tell whether they share a history. A replica that was away
-catches up from the logs that the primary keeps, or gets a copy of the whole database when they are gone. Writes don't
-wait for replicas, so a replica can be slightly behind, and the last moments before a failure can be missing on it.
+## Backups
 
-Automatic failover ([RFC 0026](docs/rfcs/0026-automatic-failover.md)) uses votes and leases among three or more voters,
-one of which can be a witness without data. A primary confirms writes only while a majority confirms its lease. Both are
-off by default. `crates/replication` decides without a network or a disk, so a simulation can test it with lost messages,
-cuts, and crashes, and `crates/server/src/replication` moves the bytes.
+`BACKUP START` copies a database in use. It begins a new log, so that everything until then is in files that don't change
+anymore, and then copies these in peace. A restore checks the whole backup before it creates a database from it. With the
+logs that a server keeps, it can also stop at a chosen moment. [RFC 0020](docs/rfcs/0020-backup-and-restore.md) has the
+steps, and [Running Nova](docs/OPERATIONS.md#backups) the commands.
 
-Sharding, cluster membership, and consensus are intentionally deferred until the single-node
-storage and recovery model is stable. Consensus may coordinate metadata; it is not a
-substitute for designing correct local persistence.
+## Replication and failover
+
+Both are off by default, and [automatic failover](docs/rfcs/0026-automatic-failover.md) isn't ready to be relied on yet.
+
+**Replication** ([RFC 0021](docs/rfcs/0021-replication.md)): a primary sends its log to up to eight replicas, which store
+the changes in the same order in a log of their own, and answer reads.
+
+- Every change has a **position**, a number that counts all changes of this database.
+- Every promotion begins a new **term**. With the terms and the positions where they began, two servers can tell whether
+  they share a history, or where it split.
+- Writes don't wait for replicas. So a replica can be slightly behind, and the last moments before a failure can be missing
+  on it.
+- A replica that was away goes on from the logs in `kept-logs/`, or gets a copy of the whole database if those are gone.
+
+**Failover** ([RFC 0026](docs/rfcs/0026-automatic-failover.md)): three or more **voters** watch each other. One of them can
+be a **witness**, which votes and has no data.
+
+- The primary asks the voters again and again to confirm its **lease**, the right to accept writes for a few seconds. If a
+  majority doesn't confirm it, the primary stops accepting writes by itself.
+- Once a lease has run out, a replica can ask for votes. A majority elects at most one server in a term, so two never accept
+  writes at the same time, as long as their clocks run at about the same speed.
+
+`crates/replication` decides all of this without a network or a disk, so tests can lose messages, cut connections, and stop
+servers at every step. `server/src/replication/` moves the bytes.
 
 ## Crate boundaries
 
-```text
-crates/
-├── server        Process lifecycle, networking, and command scheduling
-├── protocol      Wire command and response parsing
-├── engine        Write/read semantics and in-memory state
-├── storage       Segment files, merging, and the manifest of live segments
-├── index         Series identity, label lookup, and limits on series
-├── query         Query planning, aggregation, and limits
-├── promql        Reading and checking queries in the language of Prometheus
-├── metrics       Counters, histograms, and the text format for monitoring systems
-├── wal           Append-only log format, synchronization, repair, and replay
-├── compression   Timestamp, value, and metadata codecs for segments
-├── replication   Messages, terms, votes, and leases of replication and failover
-├── types         Shared domain types and validation
-├── cli           User and operator command-line client
-├── client        Client library for Rust programs: connections, batches, and repeated requests
-└── bench         Load generator, result comparison, and microbenchmarks
-```
+| Crate | Responsible for | Begin reading at | Uses |
+| --- | --- | --- | --- |
+| `types` | Names, labels, series, points, and the checks on them | `src/lib.rs` | |
+| `compression` | Encodings of timestamps, values, and names | `FORMAT.md` | |
+| `metrics` | Counters, histograms, and their text format | `src/lib.rs` | |
+| `wal` | The log: format, synchronizing, reading, repairing | `src/lib.rs` | `types` |
+| `storage` | Segments, the manifest, and all other files of a database | `src/store.rs`, `src/segment.rs` | `compression`, `wal` |
+| `index` | Finding series by labels, and limits on series | `src/index.rs` | `types` |
+| `query` | What queries mean, and running them on any source of points | `src/execute.rs` | `types` |
+| `engine` | Everything that makes these a database: writes, views, checkpoints, expiry, deletions, rollups, backups | `src/lib.rs`, then `src/memory.rs`, `src/checkpoint.rs`, `src/view.rs` | `storage`, `index`, `query`, `metrics` |
+| `protocol` | Reading commands and writing answers, for Nova's protocol and that of Redis | `src/lib.rs` | `query`, `types` |
+| `prometheus` | Reading what Prometheus sends | `src/lib.rs` | `types` |
+| `promql` | Reading, checking, and computing queries in PromQL | `src/lib.rs` | `types` |
+| `prometheus-api` | Answering requests as Prometheus does, so that Grafana can use Nova | `src/lib.rs` | `engine`, `promql` |
+| `replication` | Messages, terms, votes, and leases, without a network or a disk | `src/lib.rs` | |
+| `server` | The program `nova-server`: connections, logins, limits, settings, HTTP, replication, status | `src/main.rs`, `src/connection.rs`, `src/writer.rs` | `engine`, `protocol`, and the four above |
+| `client` | The library for Rust programs | `src/lib.rs` | `protocol` |
+| `cli` | The program `nova-cli` | `src/main.rs`, `src/session.rs` | `client` |
+| `bench` | Load generator, comparison of results, and microbenchmarks | `src/main.rs`, [benchmarks](benchmarks/README.md) | `client`, `engine`, `server` |
 
-The log's records are specified in [RFC 0003](docs/rfcs/0003-labels.md), and the formats of segments
-in [RFC 0001](docs/rfcs/0001-segment-storage.md), [RFC 0014](docs/rfcs/0014-segment-format-2.md), and
-[`compression/FORMAT.md`](crates/compression/FORMAT.md).
-Query results are defined in [RFC 0002](docs/rfcs/0002-query-semantics.md).
+Three rules keep them apart:
 
-More client crates should be introduced when real implementations
-need independent ownership—not merely to make the workspace appear larger.
+- **What decides doesn't read files or talk to a network,** where that is possible. `query`, `promql`, and `replication` can
+  be tested with plain values for that reason.
+- **Files of a database are synchronized through `nova_wal::sync` only,** so that tests of lost power know what is on the
+  disk. Clippy refuses the original calls in `wal`, `storage`, `engine`, and `server`.
+- **No crate has `unsafe` code.** The workspace forbids it. Only dependencies have some.
 
-## Non-goals before 1.0
+A new crate needs an owner of its own, and not only a name. Outside of the workspace are the [fuzz targets](fuzz/README.md)
+and the website in `nova-console`.
+
+## What isn't there
+
+- **Dividing the data among several servers,** and members of a cluster that find each other. One server has all series.
+- **Old points in object storage.**
+- **Writes that wait for a replica.** Replication is always asynchronous.
+- **One query on several cores.** [RFC 0024](docs/rfcs/0024-queries-on-several-cores.md) proposes it.
+
+The [roadmap](ROADMAP.md) says what is planned. These aren't goals before 1.0:
 
 - General-purpose relational transactions
-- Distributed consensus before local durability is proven
 - Every query language at once
 - Performance claims without reproducible evidence
 - Compatibility that compromises clear time-series semantics
 
-See [ROADMAP.md](ROADMAP.md) for the implementation order and exit criteria.
+## Where to read on
 
+| Topic | Documents |
+| --- | --- |
+| Files and recovery | [0001 Segment storage](docs/rfcs/0001-segment-storage.md), [0014 Segment format, version 2](docs/rfcs/0014-segment-format-2.md), [0004 Merging](docs/rfcs/0004-merging-segments.md), [0023 Upgrades and older files](docs/rfcs/0023-upgrades.md) |
+| Writes and disks | [0007 Durability modes](docs/rfcs/0007-durability-modes.md), [0012 Full and slow disks](docs/rfcs/0012-full-and-slow-disks.md), decisions [0001](docs/adr/0001-group-commit.md) and [0002](docs/adr/0002-single-writer.md) |
+| Series and labels | [0003 Labels in commands and the log](docs/rfcs/0003-labels.md), [0016 Longer names](docs/rfcs/0016-longer-names-and-labels.md), [0011 Listing names](docs/rfcs/0011-listing-names.md), [0025 Store the index, or not](docs/rfcs/0025-store-the-index.md) |
+| Queries | [0002 Query semantics](docs/rfcs/0002-query-semantics.md), [0005 Serving queries](docs/rfcs/0005-serving-queries.md), [0018 PromQL](docs/rfcs/0018-promql.md), decision [0003](docs/adr/0003-reading-blocks.md) |
+| Points that go away | [0008 Data expiry](docs/rfcs/0008-data-expiry.md), [0013 Deleting points](docs/rfcs/0013-deleting-points.md), [0019 Rollups](docs/rfcs/0019-rollups.md), [0027 Previews and a record](docs/rfcs/0027-previews-and-record.md) |
+| Interfaces | [0009 Redis clients](docs/rfcs/0009-redis-clients.md), [0015 HTTP](docs/rfcs/0015-http.md), [0017 Data from Prometheus](docs/rfcs/0017-receive-data-from-prometheus.md), [0022 Protocol versions](docs/rfcs/0022-protocol-versions.md) |
+| Running it | [0006 Health and metrics](docs/rfcs/0006-health-and-metrics.md), [0010 Passwords and encryption](docs/rfcs/0010-passwords-and-encryption.md), [0020 Backup and restore](docs/rfcs/0020-backup-and-restore.md) |
+| Several servers | [0021 Replication](docs/rfcs/0021-replication.md), [0026 Automatic failover](docs/rfcs/0026-automatic-failover.md) |
+
+An RFC was written before its code, so it can describe more than one way. Where it matters, a section such as "What was
+built" says what became of it. If an RFC and the code differ and nothing explains why, that is a mistake in one of them:
+please report it.
+
+To change something, go on with [CONTRIBUTING.md](CONTRIBUTING.md).

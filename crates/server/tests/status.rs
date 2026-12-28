@@ -1083,7 +1083,9 @@ async fn clients_learn_which_file_failed_and_not_where_it_is() {
         "{rule}"
     );
 
-    process.signal("-TERM");
+    // Everything that is looked for was written before the answers. ThreadSanitizer, which also runs this test, holds
+    // back a signal that asks the server to stop, for as long as its first thread sleeps.
+    process.kill();
     let (_, output) = process.wait_for_exit();
     let lines = output.lines().filter(|line| {
         line.contains("a read or a write of a client failed")

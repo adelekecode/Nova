@@ -475,10 +475,14 @@ command. The words are its name, the number of points, its size in bytes, how ma
 again, and how many segments the backup lacks because the server couldn't read them. Servers before the last word
 leave it out. Programs should accept more words after these.
 
-- **The name** is the time in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`, but can't start
-  with a dot or end with `.partial`. A client can't choose another directory.
-- Only one backup can run at a time.
-- If the connection is lost, the backup goes on. `BACKUP STATUS` tells how it ended.
+- **The name** is the time of the command in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`,
+  but can't start with a dot or end with `.partial`. A client can't choose another directory.
+- **Only one backup can run at a time.** A second one is refused with `BACKUP_RUNNING`. While a primary makes a copy of
+  the database for a replica, a backup is accepted and starts as soon as the copy is made. A name that can't be or is
+  taken, and a lack of room that the wait can't change, are refused at once. One backup can wait like that, and
+  replicas that ask for a copy meanwhile come after it. A server that stops forgets a backup that waits, as it gives up
+  one that runs.
+- If the connection is lost, the backup goes on, or waits on. `BACKUP STATUS` tells how it ended.
 - **Most client libraries give up long before that**, and some send the command again. Use `nova-cli`, which waits, or
   set a longer time limit for this command. With a name of your own, a command that is sent twice can't make a second
   backup.
@@ -491,9 +495,11 @@ BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_
 
 | Field | Meaning |
 | --- | --- |
-| `running` | The name of the backup that is being made, or `none` |
+| `running` | The name of the backup that is being made, or `none`. A copy for a replica has a name such as `copy-2026-12-14T021500Z` |
 | `running_since` | When it started |
 | `copied_bytes`, `total_bytes` | How far it is. The second is 0 until all points are in files |
+| `waiting` | The name of a backup that was accepted, but hasn't started yet |
+| `waiting_since`, `waiting_for` | Since when, and for what: `replica_copy`, a copy that is being made for a replica |
 | `last` | The name of the last one since the server started, or `none` |
 | `last_ended`, `last_took_ms` | When it ended, and how long it took |
 | `last_result` | `complete`, or the code of the error |
@@ -871,7 +877,7 @@ identifier that a client can match on without parsing the human-readable message
 | `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
 | `NO_BACKUP_DIRECTORY` | The server has no [`backup_dir`](OPERATIONS.md#backups), so there are no backups |
 | `INVALID_INPUT` | A [backup](#backups) can't have this name |
-| `BACKUP_RUNNING`, `BACKUP_EXISTS` | Another backup is being made, or there is one with this name |
+| `BACKUP_RUNNING`, `BACKUP_EXISTS` | Another backup is being made or waits already, or there is one with this name. A backup during a copy for a replica [waits](#backups) instead |
 | `BACKUP_DISK_FULL` | There is too little space for the backup, or the database needs it. Nothing is left of the backup |
 | `BACKUP_FAILED` | Points can't be moved to disk, so the backup would miss some. [What to do](OPERATIONS.md#other-ways-to-copy-a-database) |
 | `BACKUP_STOPPED` | The server is stopping, so the backup was given up |

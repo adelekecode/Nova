@@ -85,13 +85,7 @@ impl BackupWriter {
         check_name(name)?;
         let lock = lock(directory)?;
         let leftovers = remove_leftovers(directory)?;
-        let path = directory.join(name);
-        let exists = path
-            .try_exists()
-            .map_err(|error| StorageError::io(&path, error))?;
-        if exists {
-            return Err(StorageError::BackupExists(path));
-        }
+        let path = Self::check_free(directory, name)?;
         let partial = directory.join(format!("{name}{PARTIAL_SUFFIX}"));
         let builder = &mut DirBuilder::new();
         // It has everything that is in the database.
@@ -118,6 +112,38 @@ impl BackupWriter {
             .create(&segments)
             .map_err(|error| StorageError::io(&segments, error))?;
         Ok(writer)
+    }
+
+    /// Returns where a backup with this name goes, if there can be one. This changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidInput`] if the name isn't allowed, or [`StorageError::BackupExists`] if there is a
+    /// backup with this name.
+    pub fn check_free(directory: &Path, name: &str) -> Result<PathBuf, StorageError> {
+        check_name(name)?;
+        let path = directory.join(name);
+        let exists = path
+            .try_exists()
+            .map_err(|error| StorageError::io(&path, error))?;
+        if exists {
+            return Err(StorageError::BackupExists(path));
+        }
+        Ok(path)
+    }
+
+    /// Returns how much room [`BackupWriter::start`] can make at most, by removing what interrupted backups left. What
+    /// can't be read counts as nothing.
+    #[must_use]
+    pub fn leftover_bytes(directory: &Path) -> u64 {
+        let entries = fs::read_dir(directory).into_iter().flatten().flatten();
+        let is_partial = |entry: &fs::DirEntry| {
+            let name = entry.file_name();
+            name.to_str()
+                .is_some_and(|name| name.ends_with(PARTIAL_SUFFIX))
+        };
+        let partial = entries.filter(is_partial);
+        partial.map(|entry| bytes_in(&entry.path())).sum()
     }
 
     /// Returns directories of interrupted backups that could not be removed, or that have files which are not from
@@ -375,6 +401,19 @@ fn check_name(name: &str) -> Result<(), StorageError> {
         ));
     }
     Ok(())
+}
+
+/// Returns the size of all files in a directory and those in it. Links aren't followed, and what can't be read counts as
+/// nothing.
+#[must_use]
+pub fn bytes_in(directory: &Path) -> u64 {
+    let entries = fs::read_dir(directory).into_iter().flatten().flatten();
+    let bytes = |entry: fs::DirEntry| match entry.metadata() {
+        Ok(metadata) if metadata.is_dir() => bytes_in(&entry.path()),
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        _ => 0,
+    };
+    entries.map(bytes).sum()
 }
 
 /// The system releases the lock when the file is closed, also after a crash.

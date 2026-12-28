@@ -196,7 +196,10 @@ Nova has not had a release yet.
   Grafana, and has an assistant that writes queries from plain words. An answer can have 64 MiB of text, and all
   answers together have a limit for their memory, `ANSWERS_MEMORY_BYTES`. A question to the assistant that failed
   without being too much doesn't count for the person who asked. The history of alerts goes back 30 days, and to
-  16 MiB for each database, or 128 with Pro.
+  16 MiB for each database, or 128 with Pro. The documentation has a page about alerts, with what a webhook gets and
+  how to check its signature, and the form for a webhook links to it. Whoever runs it can have every database backed up
+  each night, encrypted. A database that loses its files gets its newest backup back by itself, and one that ever had a
+  backup never starts empty unless its owner chooses that.
   [How to run and host it](nova-console/README.md)
 - The programs and the container image come with the licenses of everything in them, in `THIRD-PARTY-LICENSES.txt`.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
@@ -545,6 +548,12 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A primary's address has a host and a port, and nothing else.** `replica_of`, `REPLICA OF`, and the voters refuse an
+  address with white space, control characters, or `=`, an empty host, or a port that isn't a number up to 65535. A
+  refused `replica_of` stores nothing, so the next start with a right one works. A replica whose `REPLICATION` names
+  such an address from before starts as a replica that follows no primary, says so in `REPLICA` and `/status`, and
+  follows again after `REPLICA OF`.
+
 - **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
   full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
   the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
@@ -640,6 +649,19 @@ Nova has not had a release yet.
   copies of damaged logs that it could delete, and if there were none or deleting them failed, it looked again at once.
   The same happened when neither merging segments nor moving points from memory to disk worked. Now it waits between
   attempts.
+- **A backup isn't refused anymore because a replica joins.** While a primary made a copy for a replica, `BACKUP START`
+  failed with `BACKUP_RUNNING`, so the backup of a night could be missing. Now it waits until the copy is made, and
+  `BACKUP STATUS` says so with `waiting`, `waiting_since` and `waiting_for`. A name that is taken, or a lack of room, is
+  still refused at once.
+- **Two replicas can get their first copy in the same second.** The second one was refused before if the first copy was
+  still being sent, and asked again a second later.
+- **Writes go on while a rollup makes its values durable.** With `durability = "fast"`, every write waited for the disk
+  once for each rollup and period before.
+- **After a failure of the disk, a rollup counts its values as stored only once they are in segments.** Until then, it
+  doesn't record that it is done with their points.
+- **Writes and queries no longer wait for every series when points begin to move to disk.** Before, Nova gave back unused
+  memory of all series at once then, and nothing else went on meanwhile, so the wait grew with the number of series.
+  Now a background thread does that for a few series at a time.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

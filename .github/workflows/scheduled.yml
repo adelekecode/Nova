@@ -190,9 +190,11 @@ jobs:
               cargo test --locked -p nova-server --lib install_stops_tests
           - name: power loss
             tests: |
-              cargo test --locked -p nova-engine --lib power_loss::
+              cargo test --locked -p nova-engine --lib power_loss:: -- --skip lost_with_the_power_at_any_moment
     env:
       NOVA_LONG_TESTS: 1
+      # Another one each time, and the same if a run is repeated.
+      NOVA_TEST_SEED: ${{ github.run_id }}
       TESTS: ${{ matrix.tests }}
     steps:
       - uses: actions/checkout@v4
@@ -202,6 +204,34 @@ jobs:
           (while sleep 30; do echo "left: $(free -m | awk '/^Mem/ {print $7}') MiB of memory, $(df -m --output=avail . | tail -n 1) MiB on the disk"; done) &
           trap "kill $!" EXIT
           bash -e -c "$TESTS"
+
+  # The test that loses power at any moment has far more states than the others, so several machines divide its steps.
+  # Each says which ones it has, and all parts together are everything, since the number of parts is the number of jobs.
+  long-power-loss:
+    # A manual start may pick this job alone. The weekly schedule runs every job.
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'long-tests'
+    name: Long test of power loss at any moment, part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    env:
+      NOVA_LONG_TESTS: 1
+      NOVA_TEST_SEED: ${{ github.run_id }}
+      NOVA_TEST_PART: ${{ strategy.job-index }}
+      NOVA_TEST_PARTS: ${{ strategy.job-total }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      # Cargo is content if no test has this name, so the last line makes sure that one did.
+      - shell: bash
+        run: |
+          (while sleep 30; do echo "left: $(free -m | awk '/^Mem/ {print $7}') MiB of memory, $(df -m --output=avail . | tail -n 1) MiB on the disk"; done) &
+          trap "kill $!" EXIT
+          cargo test --locked -p nova-engine --lib lost_with_the_power_at_any_moment 2>&1 | tee power-loss.txt
+          grep -q 'test result: ok. 1 passed' power-loss.txt
 
   # The same answers to random queries. The output has a number to repeat a run with.
   prometheus:

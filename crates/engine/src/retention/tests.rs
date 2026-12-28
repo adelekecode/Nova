@@ -17,7 +17,7 @@ use tempfile::tempdir;
 
 use super::{MAX_RETENTION_RULES, MAX_RULE_PATTERNS, Moment, RetentionRule, Rules, Settling};
 use crate::{
-    Engine, EngineError, EngineOptions, Hook,
+    Durability, Engine, EngineError, EngineOptions, Hook,
     checkpoint::{
         Stage,
         tests::{damage_block, hook, is_long, limits, write_both},
@@ -190,6 +190,7 @@ pub struct Setup {
     pub notes_period: Option<Duration>,
     /// See [`EngineOptions::give_up_hours`].
     pub give_up_hours: Option<u32>,
+    pub durability: Durability,
 }
 
 impl Default for Setup {
@@ -204,6 +205,7 @@ impl Default for Setup {
             copies_retry: None,
             notes_period: None,
             give_up_hours: EngineOptions::default().give_up_hours,
+            durability: Durability::default(),
         }
     }
 }
@@ -290,6 +292,7 @@ impl Setup {
             replication,
             is_following,
             give_up_hours: self.give_up_hours,
+            durability: self.durability,
             ..EngineOptions::default()
         };
         let clock = self.clock.clone();

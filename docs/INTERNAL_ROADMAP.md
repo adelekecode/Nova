@@ -4,17 +4,21 @@ Working notes for in-progress and near-term development on the `dev` branch. Thi
 granular, fast-moving implementation tasks that don't belong in the public-facing `ROADMAP.md`
 (which is organized by capability milestone and exit criteria for external contributors).
 
+**The counts, the table of milestones, and the lists of what is built are those of 2026-12-14,** and aren't brought up to
+date. [`ROADMAP.md`](../ROADMAP.md) has what is done today, and [the plan for the second half](SECOND_HALF_PLAN.md) what is
+left of each issue.
+
 ## Path to 50%
 
-On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). On 2026-12-14, 98 of 162 are
-done (60%), and 4 more are built and tested but not used by the server yet.
+On 2026-12-12, before this plan, 26 of the 161 items in `ROADMAP.md` were done (16%). On 2026-12-14, 98 of 162 were
+done (60%), and 4 more were built and tested but not used by the server yet.
 Half is 81 items. Finishing the feasible parts of Milestones 0 and 2 to 7 reaches about 94, and makes
 Nova a complete single-node database: bounded memory, compressed files on disk, labels, and real
 queries.
 
 The count measures checklist items, not effort. Everything distributed is in the second half.
 
-### Milestones
+### Milestones on 2026-12-14
 
 | Milestone | Done | Not connected | Outcome | Plan |
 | --- | ---: | ---: | --- | --- |
@@ -54,7 +58,7 @@ engine or server, so they are built in order.
 | N-12 | Crash matrix for flush and checkpoint, with before and after benchmarks | 3, 4 | tests, `bench` | N-08 |
 | N-13 | Merge small segments, so that their number and indexes stay bounded | 8 | `engine`, `storage` | N-08 |
 
-N-01 to N-14 are built. N-14 is data expiry (Milestone 8). Of the second half, these are too:
+On 2026-12-14, N-01 to N-14 were built. N-14 is data expiry (Milestone 8). Of the second half, these were too:
 
 - N-15: Redis clients can use Nova, with the most-used `TS.*` commands (Milestone 9).
 - N-16: packages that install Nova in one step. Nothing is published yet.
@@ -72,8 +76,8 @@ N-01 to N-14 are built. N-14 is data expiry (Milestone 8). Of the second half, t
 - N-32, in part: coverage limits, random tests, and fuzz targets. A complete weekly run on GitHub is left.
 - N-31: checking and repairing segments.
 
-Begun, and not merged yet: N-33, segment format 2. The designs of N-22, N-26,
-and N-28 are accepted.
+Begun then, and not merged yet: N-33, segment format 2. The designs of N-22, N-26,
+and N-28 were accepted.
 
 [The plan for the second half](SECOND_HALF_PLAN.md) divides the 80 items that were open before N-14 into issues N-14 to N-47,
 and says which can be built at the same time. It also covers what is left from the issues above.

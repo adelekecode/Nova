@@ -78,6 +78,8 @@ pub struct Memory {
     active: Segment,
     /// Oldest first.
     sealed: VecDeque<Sealed>,
+    /// How many segments were sealed so far.
+    sealed_so_far: u64,
     /// Oldest first.
     disk: Arc<Vec<Arc<DiskSegment>>>,
     disk_points: usize,
@@ -206,6 +208,10 @@ pub struct Sealed {
     pub closed: Option<i64>,
     /// The position in the stream of replication after its last change, if that is known.
     pub end: Option<u64>,
+    /// Whether its buffers can still have space for more points, which [`Memory::release_unused`] gives back.
+    has_unused: bool,
+    /// Tells it from the others that are or were sealed.
+    number: u64,
 }
 
 /// A live segment that can't be read.
@@ -411,6 +417,7 @@ impl Memory {
             index: SeriesIndex::new(IndexLimits::NONE),
             active: Segment::default(),
             sealed: VecDeque::new(),
+            sealed_so_far: 0,
             disk: Arc::default(),
             disk_points: 0,
             disk_index_bytes: 0,
@@ -903,20 +910,57 @@ impl Memory {
     }
 
     /// Seals the active segment, even if it is empty. See [`Sealed::next_log`] and [`Sealed::closed`].
+    ///
+    /// This takes as long for a million series as for one, since writes and queries wait for it. So the space that the
+    /// buffers have left over stays until [`Memory::release_unused`].
     pub fn seal(&mut self, next_log: Option<u64>, closed: Option<i64>, end: Option<u64>) {
         let next = Segment {
             log: next_log.unwrap_or(self.active.log),
             ..Segment::default()
         };
-        let mut segment = std::mem::replace(&mut self.active, next);
-        segment.release_unused();
+        let segment = std::mem::replace(&mut self.active, next);
+        self.sealed_so_far += 1;
         self.sealed.push_back(Sealed {
+            has_unused: !segment.is_empty(),
+            number: self.sealed_so_far,
             segment: Arc::new(segment),
             next_log,
             since: Instant::now(),
             closed,
             end,
         });
+    }
+
+    /// Returns the sealed segments whose buffers can still have unused space, with their numbers.
+    pub fn with_unused(&self) -> Vec<(u64, Arc<Segment>)> {
+        let unused = self.sealed.iter().filter(|sealed| sealed.has_unused);
+        unused
+            .map(|sealed| (sealed.number, Arc::clone(&sealed.segment)))
+            .collect()
+    }
+
+    fn sealed_mut(&mut self, number: u64) -> Option<&mut Sealed> {
+        self.sealed
+            .iter_mut()
+            .find(|sealed| sealed.number == number)
+    }
+
+    /// Gives back the space that the buffers of some series in a sealed segment reserved for more points. Returns
+    /// `false` and does nothing if the segment isn't there anymore, and while something else reads it, since it can't
+    /// change then.
+    pub fn release_unused(&mut self, number: u64, series: &[SeriesId]) -> bool {
+        let sealed = self.sealed_mut(number);
+        let segment = sealed.and_then(|sealed| Arc::get_mut(&mut sealed.segment));
+        segment
+            .map(|segment| segment.release_unused(series))
+            .is_some()
+    }
+
+    /// Notes that the buffers of a sealed segment have no unused space anymore.
+    pub fn note_no_unused(&mut self, number: u64) {
+        if let Some(sealed) = self.sealed_mut(number) {
+            sealed.has_unused = false;
+        }
     }
 
     /// Returns whether one of some series has points that aren't on disk yet.
@@ -1295,14 +1339,18 @@ impl Segment {
         bytes
     }
 
-    /// Gives back the space that was reserved for more points.
-    fn release_unused(&mut self) {
-        for buffer in self.series.values_mut() {
+    /// Gives back the space that was reserved for more points of some series. The table of the series has none to give
+    /// back: it doubles only when it has to, and nothing leaves it.
+    fn release_unused(&mut self, series: &[SeriesId]) {
+        for id in series {
+            let Some(buffer) = self.series.get_mut(id) else {
+                continue;
+            };
+            let before = buffer.bytes();
             buffer.timestamps.shrink_to_fit();
             buffer.values.shrink_to_fit();
+            self.buffer_bytes -= before - buffer.bytes();
         }
-        self.series.shrink_to_fit();
-        self.buffer_bytes = self.series.values().map(Buffer::bytes).sum();
     }
 
     fn bytes(&self) -> usize {
@@ -1452,6 +1500,7 @@ mod tests {
         let buffer = segment.series.entry(id).or_default();
         assert!(buffer.late.insert(timestamp, value).is_none());
         segment.points += 1;
+        segment.buffer_bytes += super::LATE_POINT_BYTES;
     }
 
     /// Several clients that write at once send many points a little late, which go between the others.
@@ -1681,17 +1730,61 @@ mod tests {
     }
 
     #[test]
-    fn sealed_segments_have_no_unused_space() {
-        let limits = MemoryLimits {
-            segment_bytes: 64 * 1024,
-            ..MemoryLimits::default()
-        };
-        let mut memory = Memory::new(limits);
-        for timestamp in 0..100_000 {
+    fn sealed_segments_give_back_unused_space_in_parts() {
+        let mut memory = Memory::new(MemoryLimits::default());
+        let ids: Vec<_> = (0..100).map(SeriesId).collect();
+        // One more than a power of two, so that each buffer has much left over.
+        for timestamp in 0..1025 {
+            for &id in &ids {
+                insert(&mut memory, id, timestamp, 1.0);
+            }
+        }
+        insert_late(&mut memory, ids[0], -5, 2.0);
+        memory.seal(None, None, None);
+        let before = memory.bytes();
+        let unused = memory.with_unused();
+        assert_eq!(unused.len(), 1);
+        let number = unused[0].0;
+        // A query that reads the segment keeps it as it is.
+        assert!(!memory.release_unused(number, &ids));
+        assert_eq!(memory.bytes(), before);
+        drop(unused);
+
+        assert!(memory.release_unused(number, &ids[..50]));
+        let half = memory.bytes();
+        assert!(half < before);
+        // Series that the segment doesn't have don't matter.
+        assert!(memory.release_unused(number, &ids[50..]));
+        assert!(memory.release_unused(number, &[SeriesId(1000)]));
+        memory.note_no_unused(number);
+        assert!(memory.with_unused().is_empty());
+        assert!(!memory.release_unused(number + 1, &ids));
+
+        // Both parts gave back the same, and what is counted is what the buffers have.
+        assert_eq!(half - memory.bytes(), before - half);
+        let segment = &memory.sealed()[0];
+        let counted: usize = segment.series.values().map(super::Buffer::bytes).sum();
+        assert_eq!(segment.buffer_bytes, counted);
+        assert!(counted < 100 * 1025 * 16 + 100, "{counted}");
+        assert_eq!(read(&memory, ids[0], -5, 2000).len(), 1026);
+        assert_eq!(read(&memory, ids[99], -5, 2000).len(), 1025);
+    }
+
+    /// Writes and queries wait while a segment is sealed, so that must not touch each series.
+    #[test]
+    fn sealing_leaves_the_buffers_of_the_series_alone() {
+        let mut memory = Memory::new(MemoryLimits::default());
+        for timestamp in 0..5 {
             insert(&mut memory, SeriesId(0), timestamp, 1.0);
         }
-        // 16 bytes for each point, and a little for each segment and the active one.
-        assert!(memory.bytes() < 1_800_000, "{}", memory.bytes());
+        let capacity = |segment: &Segment| segment.series[&SeriesId(0)].timestamps.capacity();
+        let before = capacity(memory.active());
+        assert!(before > 5);
+        memory.seal(None, None, None);
+        assert_eq!(capacity(&memory.sealed()[0]), before);
+        // An empty one has nothing to give back.
+        memory.seal(None, None, None);
+        assert_eq!(memory.with_unused().len(), 1);
     }
 
     #[test]

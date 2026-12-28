@@ -317,9 +317,10 @@ pub async fn keep(app: Arc<App>) {
 }
 
 const KEYS: &str = "SELECT key_hash, id, database_id, can_read, can_write FROM api_keys";
-/// While a renewal is retried, people keep what they paid for.
+/// Everybody with a subscription that gives access, once, however many they have. While a renewal is retried, people
+/// keep what they paid for.
 pub const PAYING: &str =
-    "SELECT user_id FROM subscriptions WHERE status IN ('trialing', 'active', 'past_due')";
+    "SELECT user_id FROM main_subscriptions WHERE status IN ('trialing', 'active', 'past_due')";
 const SESSIONS: &str = "SELECT token_hash, (extract(epoch FROM expires_at) * 1000)::bigint,
         users.id, login, name, avatar_url
     FROM sessions JOIN users ON users.id = user_id WHERE expires_at > now()";

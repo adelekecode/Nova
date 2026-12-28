@@ -57,6 +57,8 @@ struct Loss {
     at: i64,
     /// The time of the backup that is in its place. `None` if it started empty.
     restored_from: Option<i64>,
+    /// The time of a newer backup, if that one couldn't be read.
+    newer_backup: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -78,6 +80,7 @@ const COLUMNS: &str =
     "id, name, (extract(epoch FROM created_at) * 1000)::bigint AS created_at, is_running,
      (extract(epoch FROM lost_at) * 1000)::bigint AS lost_at,
      (extract(epoch FROM restored_from) * 1000)::bigint AS restored_from, is_loss_seen,
+     (extract(epoch FROM CASE WHEN newer_backup_at > restored_from THEN newer_backup_at END) * 1000)::bigint AS newer_backup_at,
      (extract(epoch FROM damaged_since) * 1000)::bigint AS damaged_since,
      (extract(epoch FROM good_backup_at) * 1000)::bigint AS good_backup_at,
      kept_problem IS NULL AS is_kept";
@@ -138,6 +141,7 @@ async fn describe(app: &App, row: &Row) -> Database {
             .map(|at| Loss {
                 at,
                 restored_from: row.get("restored_from"),
+                newer_backup: row.get("newer_backup_at"),
             }),
         damage,
         kept_backup,
