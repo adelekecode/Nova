@@ -101,7 +101,13 @@ Compare the numbers from step 5 as well, and write a point to a database of your
    `a database didn't start` have been there for long.
 
 **Going back by one version keeps every backup readable.** A server writes a new format of backups only from the version
-after the one that could first read it. If you go back further, it may only restore older backups.
+after the one that could first read it. If you go back further, it may only restore older backups. The format that
+begins with `NOVABAK2` is read by every server that has the migration `0018_newer_backups.sql`. So one that writes it
+must not be deployed before a server with that migration has run here: `SELECT max(version) FROM migrations` in Postgres
+then says 18 or more.
+
+**Let databases that wait for their backup come back first.** The admin site lists them. An older version may not wait
+for a backup as long as this one does, and start such a database empty.
 
 **Postgres stays as it is.** An update only adds tables and columns, which the older server leaves alone. Don't put an
 older copy of it back: databases, keys and accounts made since then would be missing.

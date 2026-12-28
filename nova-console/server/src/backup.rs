@@ -219,10 +219,11 @@ async fn keep_night(app: &App, backups: &Backups, since: i64, next: i64, is_firs
 /// The databases that were there at that time and have no backup since then.
 async fn due(app: &App, since: i64) -> anyhow::Result<Vec<Uuid>> {
     let client = app.postgres.get().await?;
+    // An older server only notes the good ones, in case one ran here for a while.
     let query = "SELECT id FROM databases
                  WHERE created_at < to_timestamp($1::bigint / 1000.0)
-                     AND (backup_at IS NULL OR backup_at < to_timestamp($1::bigint / 1000.0))
-                 ORDER BY backup_at NULLS FIRST";
+                     AND (greatest(backup_at, good_backup_at) < to_timestamp($1::bigint / 1000.0)) IS NOT FALSE
+                 ORDER BY greatest(backup_at, good_backup_at) NULLS FIRST";
     let rows = client.query(query, &[&since]).await?;
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }

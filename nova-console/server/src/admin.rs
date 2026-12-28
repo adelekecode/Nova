@@ -361,7 +361,7 @@ pub async fn overview(
 /// Whether a database has no backup from the last night, although there were nights with backups. It doesn't matter here
 /// how good that backup is.
 const HAS_OLD_BACKUP: &str =
-    "(coalesce(backup_at, databases.created_at) < now() - interval '36 hours'
+    "(coalesce(greatest(backup_at, good_backup_at), databases.created_at) < now() - interval '36 hours'
       AND EXISTS (SELECT 1 FROM backup_night WHERE waiting_since < now() - interval '36 hours'))";
 
 /// How many databases somebody has to look at although they may run. The list of databases says more about each.
@@ -377,7 +377,7 @@ async fn faults(client: &tokio_postgres::Client) -> ApiResult<Value> {
                     count(lost_at) FILTER (WHERE lost_at > now() - $1::integer * interval '1 day' AND restored_from IS NOT NULL),
                     count(lost_at) FILTER (WHERE lost_at > now() - $1::integer * interval '1 day' AND restored_from IS NULL),
                     count(*) FILTER (WHERE {HAS_OLD_BACKUP}),
-                    (extract(epoch FROM min(coalesce(backup_at, created_at)) FILTER (WHERE {HAS_OLD_BACKUP})) * 1000)::bigint
+                    (extract(epoch FROM min(coalesce(greatest(backup_at, good_backup_at), created_at)) FILTER (WHERE {HAS_OLD_BACKUP})) * 1000)::bigint
              FROM databases"),
             &[&LOSS_IS_NEWS],
         )
@@ -529,8 +529,8 @@ pub async fn databases(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<
                     (extract(epoch FROM kept_problem_since) * 1000)::bigint,
                     (extract(epoch FROM lost_at) * 1000)::bigint,
                     (extract(epoch FROM restored_from) * 1000)::bigint,
-                    (extract(epoch FROM newer_backup_at) * 1000)::bigint,
-                    (extract(epoch FROM backup_at) * 1000)::bigint, {HAS_OLD_BACKUP}
+                    (extract(epoch FROM CASE WHEN newer_backup_at > restored_from THEN newer_backup_at END) * 1000)::bigint,
+                    (extract(epoch FROM greatest(backup_at, good_backup_at)) * 1000)::bigint, {HAS_OLD_BACKUP}
              FROM databases JOIN users ON users.id = user_id ORDER BY databases.created_at DESC LIMIT $1"),
             &[&ROWS],
         )

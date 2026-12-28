@@ -6,7 +6,9 @@
 -- migration can remove the table and the triggers.
 
 -- Waits for what is being stored at the moment, and holds up everything else until both triggers are there. In the
--- order in which deleting an account takes them.
+-- order in which deleting an account takes them. The next migrations change `databases` in the same transaction, so
+-- that one comes first.
+LOCK TABLE databases IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE users, subscriptions IN SHARE ROW EXCLUSIVE MODE;
 
 CREATE TABLE billing_subscriptions (

@@ -80,7 +80,7 @@ const COLUMNS: &str =
     "id, name, (extract(epoch FROM created_at) * 1000)::bigint AS created_at, is_running,
      (extract(epoch FROM lost_at) * 1000)::bigint AS lost_at,
      (extract(epoch FROM restored_from) * 1000)::bigint AS restored_from, is_loss_seen,
-     (extract(epoch FROM newer_backup_at) * 1000)::bigint AS newer_backup_at,
+     (extract(epoch FROM CASE WHEN newer_backup_at > restored_from THEN newer_backup_at END) * 1000)::bigint AS newer_backup_at,
      (extract(epoch FROM damaged_since) * 1000)::bigint AS damaged_since,
      (extract(epoch FROM good_backup_at) * 1000)::bigint AS good_backup_at,
      kept_problem IS NULL AS is_kept";
