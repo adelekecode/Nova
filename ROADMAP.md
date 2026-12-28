@@ -307,11 +307,10 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has [a
   page](docs/guides/problems/README.md) that says what to do. [The guide to capacity](docs/guides/capacity.md) marks
   the numbers that still have to be measured
-- [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
-  power, full and slow disks, and memory pressure are tested. Tests of
+- [x] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
+  power, full and slow disks, and memory pressure are tested with every change. The weekly job adds
   [clocks that jump forward and back](crates/server/tests/clock.rs) and
-  [slow, stalled, and cut links](crates/server/tests/network.rs) are written. The weekly job runs them on Mondays, and
-  they passed when it was started by hand on 25 December
+  [slow, stalled, and cut links](crates/server/tests/network.rs), and first passed them by schedule on 28 December
 - [ ] Release candidates and long-running upgrade tests
 
 **Exit criteria**
