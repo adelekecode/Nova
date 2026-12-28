@@ -85,6 +85,9 @@ and `DELETE` doesn't. So the two can find different series.
 - New points at the same times are kept. A deletion only applies to what was written before it.
 - The values leave the files within 24 hours. `deletions_waiting` in [`/status`](../OPERATIONS.md#monitoring) is 0 when
   that is done.
+- **Old logs can have them for longer.** With replicas, or with an archive for restores to a chosen moment, the server
+  keeps logs in `kept-logs/` in the data directory, and deletes them by size and not by age. `deletions_waiting` doesn't
+  count those. [Deleted points](../OPERATIONS.md#deleted-points) says which settings limit them.
 - **Copies still have the points:** your own backups, and files that `nova-server repair` has kept. Delete them there
   too if you have to, for example because the law requires it.
 

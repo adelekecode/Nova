@@ -7,8 +7,11 @@ production or sensitive data.
 
 - Only connections to `tls_listen`, and with `http_tls` and `status_tls`, are encrypted. Anyone between a client and another
   address can read the password and all data, so keep that on `127.0.0.1` or a network that you trust.
-- The rights of users are for the whole database. Whoever can read or write one series can do so with all. A user
-  that you removed can still log in for up to 20 seconds.
+- The rights of users are for every metric, unless `metrics` in the [file of users](docs/OPERATIONS.md#users) limits
+  them to some. They can't be limited to series with certain labels, so whoever can read or write one series of a metric
+  can do so with all of them. A user that you removed can still log in for up to 20 seconds.
+- Deleted values can stay in the logs that are kept for replicas and for restores, longer than the 24 hours in which
+  they leave the other files. See [Deleted points](docs/OPERATIONS.md#deleted-points).
 - The status address needs no password on this machine, and elsewhere only for `/metrics` and `/status`. None of it shows
   points or names of series.
 - Files are not encrypted. Protect the data directory with file permissions.

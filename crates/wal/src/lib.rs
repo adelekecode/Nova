@@ -969,7 +969,8 @@ impl Wal {
     }
 
     /// Adds a mark that says that the log is complete. Nova does this before a new log replaces this one, and
-    /// synchronizes the log after it. If writes follow nonetheless, because that failed, a later mark says so again.
+    /// synchronizes this one afterwards, usually while the new one takes writes. If writes follow nonetheless, because
+    /// that failed, a later mark says so again.
     ///
     /// # Errors
     ///
