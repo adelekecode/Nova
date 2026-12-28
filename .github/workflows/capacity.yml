@@ -6,6 +6,10 @@
 # 250,000 series at 10,000 points per second, with max_segment_age_ms at 10, 30 and 60 seconds, six jobs. Each also
 # ends Nova with SIGKILL after one and a half times the age, halfway between two moves, which is what a crash finds on
 # average, and times the start that replays the logs.
+#
+# With `measure: slow-readers` it runs scripts/slow_readers.py instead: 1,000 queries at once from clients that read
+# their answers slowly, with Nova alone in a control group of 1 GiB, and the memory that Nova counts, that jemalloc
+# holds, and that the kernel holds for Nova's sockets.
 name: Capacity
 
 on:
@@ -20,6 +24,7 @@ on:
         options:
           - guide
           - segment-age
+          - slow-readers
         default: guide
 
 permissions:
@@ -28,6 +33,7 @@ permissions:
 jobs:
   measure:
     name: ${{ matrix.series }} series under ${{ matrix.memory }} GiB${{ matrix.age && format(', segments after {0} ms', matrix.age) || '' }}
+    if: inputs.measure != 'slow-readers'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -73,3 +79,29 @@ jobs:
             ${{ runner.temp }}/capacity/samples.csv
             ${{ runner.temp }}/capacity/phases.json
             ${{ runner.temp }}/capacity/nova.log
+
+  slow-readers:
+    name: 1,000 queries at once from clients that read slowly, under 1 GiB
+    if: inputs.measure == 'slow-readers'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      # On Linux, the release build has jemalloc, as the published one.
+      - run: cargo build --release --locked -p nova-server
+      # About 7 minutes: the clients read slowly for 3, and then read the rest.
+      - run: sudo python3 scripts/slow_readers.py target/release/nova-server --work "$RUNNER_TEMP/slow"
+      - name: Keep the table, the samples and the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slow-readers
+          path: |
+            ${{ runner.temp }}/slow/table.md
+            ${{ runner.temp }}/slow/samples.csv
+            ${{ runner.temp }}/slow/clients.json
+            ${{ runner.temp }}/slow/nova.log
