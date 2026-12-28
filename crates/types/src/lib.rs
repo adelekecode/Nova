@@ -6,6 +6,7 @@ mod marker;
 mod retention;
 mod runs;
 mod series;
+pub mod slot;
 mod sum;
 
 use std::{borrow::Borrow, fmt, sync::Arc};
