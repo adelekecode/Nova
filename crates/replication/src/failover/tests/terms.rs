@@ -223,7 +223,7 @@ fn false_terms_dont_keep_a_group_from_getting_a_primary() {
         let mut sim = start(seed);
         let damaged = usize::try_from(seed % 2).unwrap();
         restart_with(&mut sim, damaged, |slot| {
-            slot.history.term += 10 * MAX_TERM_STEP
+            slot.history.term += 10 * MAX_TERM_STEP;
         });
         a_primary_comes_each_time(&mut sim, &format!("seed {seed}, damaged file"), 3, 15_000);
         // A witness pushed to the last term votes for nobody, so the servers with data elect each other: the primary

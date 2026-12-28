@@ -630,53 +630,33 @@ impl Hub {
             let command = admin::Text::new(format_args!("PROMOTED BY VOTERS term={number}"));
             audit.record(admin::Client::default(), command, "OK");
         }
-        {
-            // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data, also
-            // when it was replaced or handed over. A crash leaves what the next start finishes.
-            let mark = self
-                .copy_mark
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let forgotten = super::rejoin::forget_copy(self.directory(), &mut |step| {
-                #[cfg(test)]
-                self.crash_at(step + 2)?;
-                #[cfg(not(test))]
-                let _ = step;
-                Ok(())
-            });
+        // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data, also when it
+        // was replaced or handed over. A crash leaves what the next start finishes.
+        let mark = self
+            .copy_mark
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let forgotten = super::rejoin::forget_copy(self.directory(), &mut |step| {
             #[cfg(test)]
-            if let Err(error) = &forgotten
-                && error.to_string().contains(CRASH)
-            {
-                anyhow::bail!(CRASH);
-            }
-            if let Err(error) = forgotten {
-                warn!(
-                    error = format!("{error:#}"),
-                    "can't delete what a copy from the old primary left. The next start does"
-                );
-            }
-            drop(mark);
-            self.wants_copy
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            self.end_lost_copy();
-            *self.lock_copying_from() = None;
-            // A change that it refused belongs to the old primary.
-            match super::diverged::Diverged::remove(self.directory()) {
-                Ok(()) => self.note_following(|following| following.diverged = None),
-                Err(error) => warn!(
-                    error = format!("{error:#}"),
-                    "can't delete the count of set-asides for a primary that refused this server. The next one does"
-                ),
-            }
-            match super::refused::Refused::remove(self.directory()) {
-                Ok(()) => self.note_following(|following| following.refused = None),
-                Err(error) => warn!(
-                    error = format!("{error:#}"),
-                    "can't delete the note of a change that this server refused. It tries again"
-                ),
-            }
+            self.crash_at(step + 2)?;
+            #[cfg(not(test))]
+            let _ = step;
+            Ok(())
+        });
+        #[cfg(test)]
+        if let Err(error) = &forgotten
+            && error.to_string().contains(CRASH)
+        {
+            anyhow::bail!(CRASH);
         }
+        if let Err(error) = forgotten {
+            warn!(
+                error = format!("{error:#}"),
+                "can't delete what a copy from the old primary left. The next start does"
+            );
+        }
+        drop(mark);
+        self.forget_following();
         let start = self.engine.start_term(term.number, term.id.to_bytes())?;
         ensure!(
             start == at.get(),
@@ -687,6 +667,29 @@ impl Hub {
         self.set_read_only(false);
         info!(term = term.number, position = %at, "this server is the primary now");
         Ok(term)
+    }
+
+    /// Forgets what this server noted as a replica, now that it is the primary, and goes on with its old data.
+    fn forget_following(&self) {
+        self.wants_copy
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.end_lost_copy();
+        *self.lock_copying_from() = None;
+        // A change that it refused belongs to the old primary.
+        match super::diverged::Diverged::remove(self.directory()) {
+            Ok(()) => self.note_following(|following| following.diverged = None),
+            Err(error) => warn!(
+                error = format!("{error:#}"),
+                "can't delete the count of set-asides for a primary that refused this server. The next one does"
+            ),
+        }
+        match super::refused::Refused::remove(self.directory()) {
+            Ok(()) => self.note_following(|following| following.refused = None),
+            Err(error) => warn!(
+                error = format!("{error:#}"),
+                "can't delete the note of a change that this server refused. It tries again"
+            ),
+        }
     }
 
     /// Stops accepting writes because a replica takes over, and returns the last change, which is durable. Returns

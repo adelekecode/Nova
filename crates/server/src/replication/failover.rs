@@ -1687,6 +1687,7 @@ async fn follow_elected(
 ) {
     #[cfg(test)]
     while hub
+        .test
         .holds_voters_word
         .load(std::sync::atomic::Ordering::Relaxed)
     {

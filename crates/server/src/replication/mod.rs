@@ -970,15 +970,6 @@ pub struct Hub {
     /// How often a handover ended without the replica taking over, for tests.
     #[cfg(test)]
     pub(super) handovers_failed: AtomicU64,
-    /// Whether tests keep this server from acting on the primary that the voters chose.
-    #[cfg(test)]
-    pub(super) holds_voters_word: AtomicBool,
-    /// Whether tests keep this primary from acting on a replica's word that it took over.
-    #[cfg(test)]
-    pub(super) holds_replicas_word: AtomicBool,
-    /// How often this primary acted on a replica's word that it took over, for tests.
-    #[cfg(test)]
-    pub(super) replicas_words: AtomicU64,
 }
 
 impl Hub {
@@ -1072,12 +1063,6 @@ impl Hub {
             rejoin_crashes_after: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             handovers_failed: AtomicU64::new(0),
-            #[cfg(test)]
-            holds_voters_word: AtomicBool::new(false),
-            #[cfg(test)]
-            holds_replicas_word: AtomicBool::new(false),
-            #[cfg(test)]
-            replicas_words: AtomicU64::new(0),
         });
         hub.hear_of_durable_changes();
         info!(
@@ -2024,6 +2009,12 @@ pub(super) struct TestHooks {
     pub trial_panics: AtomicBool,
     /// How long each trial takes at least, as on a slow disk that works.
     pub trial_ms: AtomicU64,
+    /// Whether tests keep this server from acting on the primary that the voters chose.
+    pub holds_voters_word: AtomicBool,
+    /// Whether tests keep this primary from acting on a replica's word that it took over.
+    pub holds_replicas_word: AtomicBool,
+    /// How often this primary acted on a replica's word that it took over.
+    pub replicas_words: AtomicU64,
 }
 
 /// What tests make a server speak, as a build of another version.

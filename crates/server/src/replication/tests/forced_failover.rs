@@ -175,15 +175,7 @@ async fn a_promotion_that_cant_be_stored(what: &'static str) {
     }
     // What the other server stored says the same.
     other.stop().await;
-    let other_index = 1 - taker;
-    let settings = voters_settings(FailoverMode::On, true, &addresses, other_index);
-    let listener = bind_again(addresses[other_index]).await;
-    let again = Server::start_on(
-        listener,
-        directories[other_index].path(),
-        &settings,
-        EngineOptions::default(),
-    );
+    let again = restart(&addresses, directories[1 - taker].path(), 1 - taker).await;
     assert_ne!(again.hub.as_ref().unwrap().role(), Role::Primary, "{what}");
     write(new.address, "cpu", 7..=7).await;
     wait_until("the restarted server follows", || {

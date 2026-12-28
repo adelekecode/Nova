@@ -3002,7 +3002,7 @@ async fn the_old_primary_names_its_successor_when_the_replica_tells_it_first() {
         directories: _directories,
     } = voters_ready_to_promote().await;
     let hub = Arc::clone(primary.hub.as_ref().unwrap());
-    hub.holds_voters_word.store(true, Ordering::Relaxed);
+    hub.test.holds_voters_word.store(true, Ordering::Relaxed);
     assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
     wait_until("the replica's word arrives", || {
         hub.role() == Role::Replaced
@@ -3010,7 +3010,7 @@ async fn the_old_primary_names_its_successor_when_the_replica_tells_it_first() {
     .await;
     let named = hub.primary_address();
     assert_ne!(named, addresses[1].to_string());
-    hub.holds_voters_word.store(false, Ordering::Relaxed);
+    hub.test.holds_voters_word.store(false, Ordering::Relaxed);
     let successor = addresses[1].to_string();
     wait_until("the voters' word arrives", || {
         hub.primary_address() == successor
@@ -3042,17 +3042,17 @@ async fn the_old_primary_names_its_successor_when_the_voters_tell_it_first() {
         directories: _directories,
     } = voters_ready_to_promote().await;
     let hub = Arc::clone(primary.hub.as_ref().unwrap());
-    hub.holds_replicas_word.store(true, Ordering::Relaxed);
+    hub.test.holds_replicas_word.store(true, Ordering::Relaxed);
     assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
     let successor = addresses[1].to_string();
     wait_until("the voters' word arrives", || {
         hub.role() == Role::Replaced && hub.primary_address() == successor
     })
     .await;
-    assert_eq!(hub.replicas_words.load(Ordering::Relaxed), 0);
-    hub.holds_replicas_word.store(false, Ordering::Relaxed);
+    assert_eq!(hub.test.replicas_words.load(Ordering::Relaxed), 0);
+    hub.test.holds_replicas_word.store(false, Ordering::Relaxed);
     wait_until("the replica's word arrives", || {
-        hub.replicas_words.load(Ordering::Relaxed) == 1
+        hub.test.replicas_words.load(Ordering::Relaxed) == 1
     })
     .await;
     assert_eq!(hub.primary_address(), successor);
