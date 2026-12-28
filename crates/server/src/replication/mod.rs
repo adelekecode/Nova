@@ -250,21 +250,7 @@ pub fn prepare(
     }
     // Before anything is stored: once the file has the role, `replica_of` no longer counts, so an address that can't be
     // followed would stay.
-    let (mut follow, mut unusable_address) = (None, None);
-    if state.role == Role::Replica {
-        if !is_stored {
-            let checked = client_options(&state.address, settings)
-                .context("replica_of names the primary that this server follows")?;
-            follow = Some(checked);
-        } else if let Err(error) = check_address(&state.address) {
-            unusable_address = Some(format!(
-                "the address of the primary in {STATE_FILE_NAME} can't be followed: {error:#}. This replica follows no \
-                 primary until REPLICA OF names one"
-            ));
-        } else {
-            follow = Some(client_options(&state.address, settings)?);
-        }
-    }
+    let (follow, unusable_address) = follow_at_start(&state, settings, is_stored)?;
     let mut failover = failover::plan(directory, &settings.failover)?;
     if let Some(plan) = &mut failover
         && state.role != Role::Witness
@@ -293,13 +279,9 @@ pub fn prepare(
     let lost_copy = lost::at_start(directory, state.role, installed)?;
     let bad_copies = bad_copy::at_start(directory, state.role);
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
-    if let Some(failure) = &unusable_address {
-        warn!(%failure, "a replica can't follow its primary");
+    if unusable_address.is_some() {
         // Only in memory, so that `INFO`, `REPLICA`, and refusals don't show it. The file keeps it until `REPLICA OF`.
         state.address.clear();
-    }
-    if state.role != Role::Replica {
-        follow = None;
     }
     let connect: Connect = {
         let settings = settings.clone();
@@ -314,9 +296,10 @@ pub fn prepare(
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory))
             .max(settings.archive_bytes),
+        // A copy can have changed the role.
+        follow: follow.filter(|_| state.role == Role::Replica),
         path,
         state,
-        follow,
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
         copied,
         had_data,
@@ -548,6 +531,33 @@ fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
         nova_engine::durable::parent(path)
     };
     write().with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// How a replica connects to the primary in its state at a start, or why it can't. An address from `replica_of` is
+/// refused with an error, since nothing is stored yet. One that the file has already is left there, and the replica
+/// follows no primary until `REPLICA OF` names one.
+fn follow_at_start(
+    state: &ReplicationState,
+    settings: &ReplicationSettings,
+    is_stored: bool,
+) -> anyhow::Result<(Option<nova_client::Options>, Option<String>)> {
+    if state.role != Role::Replica {
+        return Ok((None, None));
+    }
+    if !is_stored {
+        let checked = client_options(&state.address, settings)
+            .context("replica_of names the primary that this server follows")?;
+        return Ok((Some(checked), None));
+    }
+    if let Err(error) = check_address(&state.address) {
+        let failure = format!(
+            "the address of the primary in {STATE_FILE_NAME} can't be followed: {error:#}. This replica follows no \
+             primary until REPLICA OF names one"
+        );
+        warn!(%failure, "a replica can't follow its primary");
+        return Ok((None, Some(failure)));
+    }
+    Ok((Some(client_options(&state.address, settings)?), None))
 }
 
 /// How a replica connects to its primary. Every address that it may follow comes here before it is stored.
@@ -900,6 +910,7 @@ pub struct Hub {
 
 impl Hub {
     /// Starts replication for an engine that was opened with [`Prepared::set_options`].
+    #[expect(clippy::too_many_lines, reason = "it sets every field of the hub")]
     pub fn start(prepared: Prepared, engine: &SharedEngine) -> Arc<Self> {
         let Prepared {
             path,
