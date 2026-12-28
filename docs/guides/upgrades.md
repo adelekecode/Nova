@@ -177,7 +177,8 @@ the primary. [Upgrading](../COMMANDS.md#upgrading) in the reference has the deta
 ## 4. If the new version doesn't start
 
 Read the last lines of the log first. With a service, `journalctl -u nova-server -n 50` shows them, and with Docker
-`docker compose logs nova`. The message says what is wrong.
+`docker compose logs nova`. The message says what is wrong. After an upgrade, it is mostly one of these, and [When Nova
+doesn't start](not-starting.md) has all others.
 
 | You see | Reason, and what to do |
 | --- | --- |

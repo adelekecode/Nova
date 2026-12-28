@@ -16,6 +16,8 @@ process ends, even after a crash, so a leftover `nova.lock` is harmless and neve
 Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
 ones up to five seconds to finish, then performs a final flush and exits.
 
+If the server doesn't start, [this guide](guides/not-starting.md) has the messages and what to do.
+
 ### As a service
 
 On Linux with systemd, `scripts/install.sh` installs Nova as a service that starts with the machine. It is in the
@@ -129,12 +131,13 @@ again.
 The file `RULES` in the data directory holds the limits that clients set, and `DESCRIPTIONS` those that [Redis
 clients](REDIS.md) gave a series with `TS.CREATE` or `TS.ADD`, with its labels. They are a part of every
 [backup](#backups): without them, only the setting applies, and points that should be kept for longer are deleted. So
-once a database has one of these files, the server doesn't start if it is missing (`MISSING_RULES` or
-`MISSING_DESCRIPTIONS`) or damaged. Earlier builds refuse to open such a database.
+once a database has one of these files, the server doesn't start without it (`MISSING_RULES` or `MISSING_DESCRIPTIONS`).
+Nova keeps a second copy of each, whose name ends in `.2`, and writes a missing or damaged one again from the other. So
+this only happens if both are gone or damaged. Earlier builds refuse to open such a database.
 
 Restore the file from a backup. If there is none, you can give up what was in it:
 
-1. If it is damaged, move it out of the data directory.
+1. If it is damaged, move both copies out of the data directory.
 2. Run `nova-server repair --without RULES` with the settings of the server, or `--without DESCRIPTIONS` for the other
    file. This says what is lost and changes nothing. With `--apply`, it puts an empty file in the place of the missing one.
 3. Start the server with a `retention` that is long enough, and set the limits again. Labels of series that Redis clients
@@ -162,8 +165,9 @@ others. The values can stay longer if
 their points and series still count in `nova_points` and `nova_series`. Each deletion is logged with its series and range.
 
 The file `DELETIONS` in the data directory holds those that wait, and is a part of every [backup](#backups). Once
-there has been a deletion, the server doesn't start without it, since deleted points would be visible again. If it is
-lost or damaged, restore the data directory from a backup. Earlier builds refuse to open such a database.
+there has been a deletion, the server doesn't start without it, since deleted points would be visible again. Nova keeps
+a second copy, `DELETIONS.2`, and writes a missing or damaged one again from the other. If both are lost or damaged,
+restore the data directory from a backup. Earlier builds refuse to open such a database.
 
 Deleting doesn't reach copies: older backups, and the originals that [`repair`](#repairing-damaged-segments) keeps,
 still have the points. Delete those yourself if you have to.

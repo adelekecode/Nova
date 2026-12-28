@@ -107,6 +107,6 @@ the last files stay. `segment_file_bytes` in [`/status`](../OPERATIONS.md#monito
 | New points disappear at once | Their timestamps are probably in seconds. Nova counts in milliseconds, so they look like points from 1970. Write them again with the right times |
 | A limit doesn't apply to a series | Another limit with more conditions does. `RETENTION` lists them. A limit that a Redis client gave a series with `TS.CREATE` comes before all others, and isn't in that list |
 | `UNKNOWN_RULE` when removing | `REMOVE` needs exactly the conditions that `RETENTION` shows |
-| The server doesn't start, with `MISSING_RULES` | The file with the limits is gone. [What to do](../OPERATIONS.md#data-expiry) |
+| The server doesn't start, with `MISSING_RULES` | Both copies of the file with the limits are gone. [What to do](not-starting.md#bring-the-limits-back) |
 
 To remove certain points now, and not by their age, [delete them](deleting.md).

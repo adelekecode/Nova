@@ -7,6 +7,8 @@ the page that helps:
 curl -s http://127.0.0.1:7423/status
 ```
 
+If Nova doesn't run at all, [When Nova doesn't start](../not-starting.md) has the messages and what to do.
+
 | Problem | Is data at risk? | First step |
 | --- | --- | --- |
 | **The server has to be restarted** | | |

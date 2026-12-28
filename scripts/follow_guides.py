@@ -288,8 +288,141 @@ def upgrades(guide):
     yield from migrate_as_shown(guide)
 
 
+def files_in(directory):
+    """The contents of every file, without the lock, which each start opens."""
+    found = [path for path in directory.rglob("*") if path.is_file() and path.name != "nova.lock"]
+    return {str(path.relative_to(directory)): path.read_bytes() for path in found}
+
+
+def not_starting(guide):
+    """Each start fails for real, with a message that the guide lists, and removes no file. What the guide says to do
+    helps then."""
+    page = guide.path.name
+    listed = re.findall(r"`([^`]+)`", "\n".join(re.findall(r"^\| (`.*?) \| ", guide.path.read_text(), re.M)))
+    root = guide.directory
+    # Without a shell around it, a server that starts after all is ended too.
+    start = "exec nova-server --no-banner"
+    # These need a disk that Linux made read-only, or files from a later version.
+    unseen = {"Read-only file system", "the log has records from a newer version of Nova", "uses unsupported format version"}
+    whole, backup = root / "whole", root / "backups" / "one"
+    backup.parent.mkdir()
+    guide.start("nova-server --data-dir whole --backup-dir backups --max-segment-points 2")
+    send([f"WRITE cpu {second}000 {second}" for second in range(1, 8)])
+    send(["RETENTION SET cpu 900y", "DELETE cpu 1000 1000"])
+    for series in ("mem", "disk"):
+        # As a Redis client sends it.
+        words = ["TS.CREATE", series, "RETENTION", "1000"]
+        with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as connection:
+            connection.sendall(f"*{len(words)}\r\n{''.join(f'${len(word)}\r\n{word}\r\n' for word in words)}".encode())
+            answer = connection.recv(100)
+        assert answer == b"+OK\r\n", answer
+    guide.run("nova-cli BACKUP START one")
+
+    def fails(message, directory, options="", listen=7432):
+        """What is wrong if this start doesn't fail with this message."""
+        if message not in listed:
+            yield f"{page}: doesn't list `{message}`"
+        unseen.add(message)
+        path = root / directory
+        before = files_in(path) if path.is_dir() else {}
+        try:
+            output, status = guide.run(f"{start} --listen 127.0.0.1:{listen} --data-dir {directory} {options}")
+        except subprocess.TimeoutExpired:
+            yield f"{page}: a start in {directory} goes on, but should say `{message}`"
+            return
+        shown = re.escape(message).replace("…", r"\S+")
+        if status == 0 or not re.search(shown, output):
+            yield f"{page}: a start in {directory} should say `{message}`\n--- Nova\n{output}"
+        if path.is_dir() and not before.keys() <= files_in(path).keys():
+            yield f"{page}: a start that said `{message}` removed files"
+
+    def database(name, change=None):
+        shutil.copytree(whole, root / name)
+        if change:
+            change(root / name)
+        return name
+
+    def remove(*names):
+        return lambda directory: [(directory / name).unlink() for name in names]
+
+    def damage(*names):
+        # Near the start, because an incomplete end can be a write that never finished.
+        return lambda directory: [flip(directory / name, 25, 1) for name in names]
+
+    yield from fails("is already in use by another Nova instance", "whole")
+    yield from fails("another program uses 127.0.0.1:7422 already", "other", listen=7422)
+    guide.stop()
+
+    (root / "wrong.toml").write_text("max_serie = 5\n")
+    yield from fails("is not a setting", "other", "--config wrong.toml")
+    yield from fails("unexpected argument", "other", "--max-serie 5")
+    yield from fails("must be", "other", "--retention 30x")
+    yield from fails("can't use the config file", "other", "--config none.toml")
+    yield from fails("tls_cert_file can't be used", "other",
+                     "--tls-listen 127.0.0.1:7433 --tls-cert-file none.pem --tls-key-file none.key")  # fmt: skip
+    output, status = guide.run("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost"
+                               " -days 5 -keyout key.pem -out cert.pem")  # fmt: skip
+    assert status == 0, output
+    yield from fails("tls_key_file can't be used", "other",
+                     "--tls-listen 127.0.0.1:7433 --tls-cert-file cert.pem --tls-key-file none.key")  # fmt: skip
+    (root / "users.toml").write_text("[team]\nrights = 5\n")
+    yield from fails("users_file can't be used", "other", "--users-file users.toml")
+    yield from fails("failed to look up", "other", "--status-listen no-such-host.invalid:7433")
+    if os.geteuid() != 0:
+        (root / "foreign").mkdir(mode=0o500)
+        yield from fails("Permission denied", "foreign")
+
+    needs = lambda directory: (directory / "NEEDS").write_text("nova 99.0.0\n")  # noqa: E731
+    yield from fails("this database needs Nova … or later", database("needs", needs))
+    yield from fails("is a backup and not a data directory", "backups/one")
+    unfinished = lambda directory: (directory / "RESTORING").touch()  # noqa: E731
+    yield from fails("because the restore didn't finish", database("unfinished", unfinished))
+
+    lists = ("segments/MANIFEST", "segments/MANIFEST.2")
+    yield from fails("holds segments but no manifest", database("no-list", remove(*lists)))
+    yield from fails("MANIFEST is damaged", database("bad-list", damage(*lists)))
+    without_segments = lambda directory: shutil.rmtree(directory / "segments")  # noqa: E731
+    yield from fails("segments, which are missing", database("no-segments", without_segments))
+    for name in ("DELETIONS", "RULES", "DESCRIPTIONS"):
+        both = (name, f"{name}.2")
+        yield from fails(f"{name} is damaged", database(f"bad-{name}", damage(*both)))
+        yield from fails(f"{name} is missing", database(f"no-{name}", remove(*both)))
+        guide.start(f"nova-server --data-dir {database(f'half-{name}', remove(name))}")
+        guide.stop()
+
+    def works(directory, expected):
+        guide.start(f"nova-server --data-dir {directory}")
+        output, _ = guide.run("nova-cli RANGE cpu 0 100000")
+        if "(6 points)" not in output:
+            yield f"{page}: {directory} lacks points\n{output}"
+        output, _ = guide.run("nova-cli RETENTION")
+        if ("cpu" in output) != expected:
+            yield f"{page}: {directory} has the wrong limits\n{output}"
+        guide.stop()
+
+    shutil.copy(backup / "RULES", root / "no-RULES" / "RULES")
+    yield from works("no-RULES", True)
+    for name in ("RULES", "DESCRIPTIONS"):
+        directory = root / f"bad-{name}"
+        remove(name, f"{name}.2")(directory)
+        before = files_in(directory)
+        output, _ = guide.run(f"nova-server repair --without {name} --data-dir {directory.name}")
+        if "Nothing was changed" not in output or files_in(directory) != before:
+            yield f"{page}: repair --without {name} without --apply\n{output}"
+        output, status = guide.run(f"nova-server repair --without {name} --data-dir {directory.name} --apply")
+        if status != 0:
+            yield f"{page}: repair --without {name} --apply\n{output}"
+        yield from works(directory.name, name != "RULES")
+    output, status = guide.run("nova-server restore backups/one --data-dir restored")
+    if status != 0:
+        yield f"{page}: restore\n{output}"
+    yield from works("restored", True)
+    for message in set(listed) - unseen:
+        yield f"{page}: nothing checks `{message}`"
+
+
 # Claims of a guide that one version of Nova can't show in its blocks.
-CHECKS = {"upgrades.md": upgrades}
+CHECKS = {"upgrades.md": upgrades, "not-starting.md": not_starting}
 
 
 # The pages about problems: each check makes the problem for real, does what the page says, and expects the line that

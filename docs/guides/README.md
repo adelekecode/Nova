@@ -9,6 +9,7 @@ every detail: [commands](../COMMANDS.md), [running a server](../OPERATIONS.md), 
 | [Change settings](settings.md) | How to write a file with settings, check it, and see what is in effect |
 | [Keep data for a limited time](expiry.md) | How old points disappear by themselves, and how to undo a mistake |
 | [Delete points](deleting.md) | How to remove a wrong value, a series, or everything from a test |
+| [When Nova doesn't start](not-starting.md) | How to find the reason, and what to do for each message |
 | [When the disk is full](full-disk.md) | How to notice it early, and how to make room |
 | [Back up and restore](backups.md) | How to make a backup, check it, and restore it |
 | [Plan memory, disk, and processors](capacity.md) | What a server needs for a number of series, points, and days |
