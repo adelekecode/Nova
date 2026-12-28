@@ -571,6 +571,9 @@ Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `c
 disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
 full can't follow by itself after such a takeover.
 
+**`replica-copies/` in the data directory belongs to Nova.** A primary makes the copies for its replicas there, and
+deletes those that it doesn't need anymore. Don't keep anything of your own in it.
+
 **A copy is checked before it takes the place of the data**, at the start that puts it in place. One that fails the
 check, for example because the replica's disk damaged it after it arrived, is deleted, and the replica keeps its data
 and its place in the stream, answers reads, and gets a new copy from its primary. It waits a minute before it joins
