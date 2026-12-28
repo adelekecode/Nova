@@ -58,7 +58,7 @@ What counts as a question to the assistant is explained in [Queries](query-data#
 
 ## Alerts
 
-An alert watches a metric, and sends a message when it fires and when it is over. Its messages can go to Discord, to Slack, or to a webhook, which is an address of your own that gets them as JSON.
+[An alert](alerts) watches a metric, and sends a message when it fires and when it is over. Its messages can go to Discord, to Slack, or to a webhook, which is an address of your own that gets them as JSON.
 
 | | |
 | --- | --- |

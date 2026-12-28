@@ -36,6 +36,7 @@ mod room;
 mod sample;
 mod secret;
 mod slow;
+mod space;
 mod storage;
 mod time;
 mod together;

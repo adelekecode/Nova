@@ -29,10 +29,10 @@ const withBackups = {
 let github, storage, postgres, server, log = "";
 
 /** With `hasNights`, a night comes every few seconds. Without, the next one is hours away. */
-async function startConsole(hasNights) {
+async function startConsole(hasNights, more = {}) {
   log = "";
   const far = (new Date().getUTCHours() + 12) % 24;
-  const settings = { ...withBackups, ADMIN_GITHUB_IDS: "1", ADMIN_URL: "http://localhost:4445", ...(hasNights ? { TEST_DAY_MS: `${DAY}` } : { BACKUP_HOUR: `${far}` }) };
+  const settings = { ...withBackups, ADMIN_GITHUB_IDS: "1", ADMIN_URL: "http://localhost:4445", ...(hasNights ? { TEST_DAY_MS: `${DAY}` } : { BACKUP_HOUR: `${far}` }), ...more };
   server = await startServer({
     port: 4447, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4448, settings, log: (text) => (log += text.replace(/\x1b\[\d*m/g, "")),
   }).catch((error) => assert.fail(`${error.message}\n${log}`));
@@ -203,6 +203,17 @@ test("the admin site tells of the same databases, and of backups that can't be l
   const { damaged_since: none, kept_backup: neither } = await inAdmin(healthy);
   assert.deepEqual([none, neither], [null, null]);
 
+  // A night in which the storage accepts everything and keeps nothing changes nothing about the good backup.
+  const goodAt = () => sql(`SELECT extract(epoch FROM good_backup_at) FROM databases WHERE id = '${healthy.id}'`);
+  storage.mode = "forgetful";
+  const nightEnded = async () => (await admin("overview?range=24h")).server.backups.last;
+  const night = (await nightEnded()).at;
+  await until("the next night", async () => (await nightEnded()).at > night);
+  const before = goodAt(), second = (await nightEnded()).at;
+  await until("one more night", async () => (await nightEnded()).at > second);
+  assert.ok((await nightEnded()).failed > 0);
+  assert.equal(goodAt(), before);
+
   storage.mode = "refusing";
   await until("a night without the storage", async () => (await inAdmin(damaged)).kept_problem);
   await until("the end of that night", async () => (await admin("overview?range=24h")).server.backups.last.failed > 0);
@@ -244,4 +255,69 @@ test("restoring the last good backup brings everything back", async () => {
   assert.deepEqual(await valuesIn(broken), [1, 2]);
   assert.equal((await about(broken)).loss.restored_from, timeOf(lastGood.get(broken)));
   await until("a whole database", async () => (await about(damaged)).damage === null);
+});
+
+test("a night that was missed is made up for, and what fails is tried again in the same night", async () => {
+  await stopConsole();
+  // A day of ten minutes, whose night was a moment ago, so that the next one is far away.
+  const day = 600_000, hour = Math.floor((Date.now() % day) / (day / 24));
+  const others = [damaged, broken, stopped, deleted].map(({ id }) => `'${id}'`);
+  sql(`UPDATE databases SET backup_at = now() - interval '1 day', good_backup_at = now() - interval '1 day'; UPDATE databases SET backup_at = now() + interval '1 hour' WHERE id IN (${others})`);
+  const startedAt = Date.now(), from = backupsOf(healthy);
+  storage.mode = "refusing";
+  await startConsole(true, { TEST_DAY_MS: `${day}`, BACKUP_HOUR: `${hour}` });
+  const ends = () => log.split("\n").filter((line) => line.includes("the backups of tonight are finished"));
+  await until("a first attempt", () => ends().length > 0);
+  assert.match(ends()[0], /done=0 failed=1/);
+  // Nobody stops a database for a storage that takes nothing.
+  assert.equal(log.split("\n").filter((line) => line.includes("a database is running") && line.includes(healthy.id)).length, 1);
+  storage.mode = "normal";
+  await until("a second attempt", () => ends().length > 1);
+  assert.match(ends()[1], /done=1 failed=0/);
+  const made = backupsOf(healthy).filter((name) => !from.includes(name));
+  assert.equal(made.length, 1, `${made}`);
+  assert.ok(timeOf(made[0]) >= startedAt - 1000);
+
+  // After one more start, there is nothing to make up for.
+  await stopConsole();
+  await startConsole(true, { TEST_DAY_MS: `${day}`, BACKUP_HOUR: `${hour}` });
+  await inState(healthy, "running");
+  await sleep(4000);
+  assert.deepEqual(ends(), []);
+});
+
+test("without room for its backup, a database goes on, and its last good one is kept", async () => {
+  // One that is lost and waits, whose only backup is none that counts as good.
+  const waiting = await databaseOf("waiting", 9);
+  await stopConsole();
+  await byHand("backup", waiting.id);
+  rmSync(folderOf(waiting), { recursive: true });
+  const startedAt = Date.now();
+  // As much as has to stay free anyway.
+  await startConsole(true, { TEST_FREE_BYTES: `${64 * 1024 * 1024}` });
+  await inState(healthy, "running");
+  // Not always in the first night, which can come before it is due.
+  await until("a report about the free space", async () => (await admin("overview?range=24h")).reports.some(({ database, what, reason }) =>
+    database === healthy.id && what === "It wasn't backed up" && /isn't enough free space/.test(reason)));
+  await until("a night that failed", async () => (await admin("overview?range=24h")).server.backups.last?.failed > 0);
+  // The admin sees which one it is and how old its last backup is, also long after the reports are gone.
+  assert.deepEqual([(await inAdmin(healthy)).is_backup_old, (await admin("overview?range=24h")).faults.old_backups], [false, 0]);
+  // Every night notes the real time again, and a night is short here, so one can come in between.
+  await until("an old backup in both lists", async () => {
+    sql(`UPDATE backup_night SET waiting_since = now() - interval '9 days'; UPDATE databases SET backup_at = now() - interval '2 days', good_backup_at = now() - interval '2 days' WHERE id = '${healthy.id}'`);
+    const old = await inAdmin(healthy), { faults } = await admin("overview?range=24h");
+    return old.is_backup_old && Math.abs(Date.now() - 2 * 86_400_000 - old.last_backup) < 60_000
+      && faults.old_backups === 1 && faults.oldest_backup === old.last_backup;
+  });
+  await until("enough nights", () => Date.now() - startedAt > (KEPT_DAYS + 3) * DAY);
+  const left = backupsOf(healthy);
+  assert.ok(left.length > 0 && left.every((name) => timeOf(name) < startedAt), `${left}`);
+  // It never stopped for a backup that there is no room for.
+  const starts = log.split("\n").filter((line) => line.includes("a database is running") && line.includes(healthy.id));
+  assert.equal(starts.length, 1, starts.join("\n"));
+  assert.equal((await inState(waiting, "restoring")).loss, null);
+  await stopConsole();
+  await startConsole(false);
+  await inState(waiting, "running");
+  assert.deepEqual(await valuesIn(waiting), [9]);
 });

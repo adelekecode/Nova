@@ -440,6 +440,8 @@ function LossNote({
           {loss!.restored_from === null
             ? "It started again without its old points. New ones are stored as always."
             : `It was restored from its backup of ${moment(loss!.restored_from)}. Points that were written after that are missing, and those that were deleted after it are back.`}
+          {loss!.newer_backup !== null &&
+            ` There is a newer backup, of ${moment(loss!.newer_backup)}, but it couldn't be read.`}
           {Boolean(error) && ` ${messageOf(error)}`}
         </p>
         <button
