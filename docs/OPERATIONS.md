@@ -657,6 +657,15 @@ without it as well, with a warning. Each database needs a directory of its own.
 Writes and queries go on meanwhile. Nova only starts a backup if there is enough space, and gives it up rather than let a
 disk run full. A backup that isn't complete has a name that ends with `.partial`, and the next one removes it.
 
+**While a primary makes a copy for a replica, the backup waits for it,** and starts once the copy is made. If you give
+no name, the backup is named after the time of your command, not after its start. It has everything that was confirmed
+before it started, so after a wait it has more than its name says. Nova refuses a name that is taken, or a backup that
+can't fit, before the wait, and checks both again after it.
+
+**A backup goes on when its client goes away, also one that still waits.** So a lost connection or `Ctrl+C` in
+`nova-cli` doesn't end it, and until it has ended, another `BACKUP START` is refused with `BACKUP_RUNNING`. `BACKUP
+STATUS` shows whether it waits or runs, and how it ended. No command cancels it, but stopping the server gives it up.
+
 **A backup doesn't have your settings, passwords, and certificates.** Save these separately. It isn't encrypted
 either, so protect it like the database.
 

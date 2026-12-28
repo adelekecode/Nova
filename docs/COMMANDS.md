@@ -473,13 +473,14 @@ command. The words are its name, the number of points, its size in bytes, how ma
 again, and how many segments the backup lacks because the server couldn't read them. Servers before the last word
 leave it out. Programs should accept more words after these.
 
-- **The name** is the time in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`, but can't start
-  with a dot or end with `.partial`. A client can't choose another directory.
+- **The name** is the time of the command in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`,
+  but can't start with a dot or end with `.partial`. A client can't choose another directory.
 - **Only one backup can run at a time.** A second one is refused with `BACKUP_RUNNING`. While a primary makes a copy of
-  the database for a replica, a backup is accepted and starts as soon as the copy is made. One backup can wait like
-  that, and replicas that ask for a copy meanwhile come after it. A server that stops forgets a backup that waits, as
-  it gives up one that runs.
-- If the connection is lost, the backup goes on. `BACKUP STATUS` tells how it ended.
+  the database for a replica, a backup is accepted and starts as soon as the copy is made. A name that can't be or is
+  taken, and a lack of room that the wait can't change, are refused at once. One backup can wait like that, and
+  replicas that ask for a copy meanwhile come after it. A server that stops forgets a backup that waits, as it gives up
+  one that runs.
+- If the connection is lost, the backup goes on, or waits on. `BACKUP STATUS` tells how it ended.
 - **Most client libraries give up long before that**, and some send the command again. Use `nova-cli`, which waits, or
   set a longer time limit for this command. With a name of your own, a command that is sent twice can't make a second
   backup.
