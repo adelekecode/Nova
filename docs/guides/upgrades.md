@@ -66,6 +66,8 @@ data_dir = "/var/lib/nova"
 backup_dir = "/backups/nova"
 ```
 
+As a service, Nova also has to [be allowed to write](../OPERATIONS.md#backups) there.
+
 `BACKUP START` answers once the backup is complete, which can take hours for a large database. Writes and queries go on
 meanwhile. **Go on only if the last three lines of the answer say 0:** they count damaged blocks, segments that can't be
 opened again, and segments that the backup lacks. `check-backup` reads every byte, and shows when the backup was made
@@ -177,7 +179,8 @@ the primary. [Upgrading](../COMMANDS.md#upgrading) in the reference has the deta
 ## 4. If the new version doesn't start
 
 Read the last lines of the log first. With a service, `journalctl -u nova-server -n 50` shows them, and with Docker
-`docker compose logs nova`. The message says what is wrong.
+`docker compose logs nova`. The message says what is wrong. After an upgrade, it is mostly one of these, and [When Nova
+doesn't start](not-starting.md) has all others.
 
 | You see | Reason, and what to do |
 | --- | --- |
@@ -273,6 +276,8 @@ Needs 4.1 KiB of free space at most, and 115.2 GiB can be used.
 Afterwards, Nova 0.1.0 or later is needed.
 Nothing was changed. Add --apply to start.
 ```
+
+As a service, write [`sudo -u nova`](../OPERATIONS.md#as-a-service) in front, or files of root can stop the next start.
 
 This shows each kind of file, its format, and what it would do, how much free space that needs, and which version is
 needed afterwards. It changes nothing. To do it, stop the server, and add `--apply`. It works only on a database that no

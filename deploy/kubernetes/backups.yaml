@@ -1,0 +1,97 @@
+# A disk for backups, and a backup every night. README.md in this directory says what else is needed.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nova-backups
+  labels:
+    app.kubernetes.io/name: nova-backups
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      # Room for all backups that are kept at the same time. Each has the size of the database.
+      storage: 100Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nova-backup
+  labels:
+    app.kubernetes.io/name: nova-backups
+spec:
+  schedule: "15 2 * * *"
+  # A database makes one backup at a time.
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # A backup that failed is made again the next night. What failed is in the log of the pod.
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: nova-backups
+        spec:
+          restartPolicy: Never
+          # Otherwise Kubernetes sets variables such as NOVA_PORT, which nova-cli takes for its own.
+          enableServiceLinks: false
+          automountServiceAccountToken: false
+          # The disk belongs to one machine at a time: the one where the primary runs.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: nova
+                      app.kubernetes.io/component: primary
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          # First the backup, which the server itself writes to its disk for backups. If there is none, or if something is
+          # damaged, this fails, and the next step doesn't run. So the last good backup is never deleted.
+          initContainers:
+            - name: backup
+              image: nova:dev
+              command: ["nova-cli", "--host", "nova", "BACKUP", "START"]
+              env:
+                - name: NOVA_PASSWORD_FILE
+                  value: /etc/nova/password
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: secret
+                  mountPath: /etc/nova
+                  readOnly: true
+          # Then it deletes backups that are older than 7 days. Those with a name of your own stay.
+          containers:
+            - name: delete-old
+              image: busybox:1.37
+              command:
+                - sh
+                - -c
+                - find /backups -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' -mtime +7 -exec rm -r {} +
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: secret
+              secret:
+                secretName: nova
+                defaultMode: 0440
+            - name: backups
+              persistentVolumeClaim:
+                claimName: nova-backups

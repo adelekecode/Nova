@@ -1,7 +1,13 @@
 # Running Nova
 
-How to start, configure, watch, and repair a server. [COMMANDS.md](COMMANDS.md) describes what clients
-can send, and the [guides](guides/README.md) go through common tasks step by step.
+How to start, configure, watch, and repair a server. [COMMANDS.md](COMMANDS.md) describes what clients can send, and the
+[guides](guides/README.md) go through common tasks step by step. Words such as *segment*, *block*, *checkpoint*, and
+*log* are explained in [ARCHITECTURE.md](../ARCHITECTURE.md#words), and so is [every
+file](../ARCHITECTURE.md#what-is-on-the-disk) of the data directory.
+
+The commands here are for an [installed](guides/installing.md) Nova. From a copy of the repository, write `cargo run
+--release -p nova-server --` in place of `nova-server`, and the same with `nova-cli`. [With the service](#as-a-service)
+and [with Docker](#with-docker), some need a little more, which stands there.
 
 ## Starting and stopping
 
@@ -15,6 +21,9 @@ process ends, even after a crash, so a leftover `nova.lock` is harmless and neve
 
 Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
 ones up to five seconds to finish, then performs a final flush and exits.
+
+If the server doesn't start, [this guide](guides/not-starting.md) has the messages and what to do. Another one is for
+[clients that can't connect](guides/not-connecting.md).
 
 ### As a service
 
@@ -63,6 +72,19 @@ With `systemctl edit`, `MemoryMax=2G` gives Nova a limit, which it [follows by i
 such as `password_file` or `tls_key_file`, have to be readable by the group `nova`: put them in `/etc/nova`, and let them
 belong to `root:nova` with mode `0640`.
 
+**Commands of `nova-server` that open the data directory**, such as `repair`, `migrate`, `restore`, `segments`, and
+`changes`, belong to the user `nova`, like all files there. So write `sudo -u nova` in front, and the whole path, since
+some systems don't look in `/usr/local/bin` for it:
+
+```sh
+sudo systemctl stop nova-server
+sudo -u nova /usr/local/bin/nova-server repair --config /etc/nova/nova.toml
+sudo systemctl start nova-server
+```
+
+As root, a repair leaves files that Nova can't write, and then it doesn't start. If that has happened, `sudo chown -R
+nova:nova /var/lib/nova` helps.
+
 To remove Nova, stop the service, and delete the unit and the programs. The data stays in `/var/lib/nova`:
 
 ```bash
@@ -70,6 +92,26 @@ sudo systemctl disable --now nova-server
 sudo rm /etc/systemd/system/nova-server.service /usr/local/bin/nova-server /usr/local/bin/nova-cli
 sudo systemctl daemon-reload
 ```
+
+### With Docker
+
+[Install Nova](guides/installing.md#with-docker) says how to start it. In the directory with `compose.yaml`:
+
+- **`nova-cli`** is in the container that runs: `docker compose exec nova nova-cli`.
+- **`nova-server`** with a command, such as `repair`, needs a container of its own while the server is stopped. It has
+  the same settings and the same data:
+
+  ```sh
+  docker compose stop nova
+  docker compose run --rm nova repair
+  docker compose up --detach --wait
+  ```
+
+  `check-config` and `check-backup` don't need the stop.
+- **Settings** are variables under `environment`: `NOVA_` and the name of the [setting](#configuration-file) in capital
+  letters, such as `NOVA_RETENTION: 30d`. `docker compose up --detach --wait` uses them.
+- **Files** that Nova reads have to be in a directory that `volumes` names, and the user 65532 has to be able to read
+  them. The image has no shell.
 
 ### On Kubernetes
 
@@ -108,7 +150,7 @@ mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 Nova keeps every point unless you set a limit, which counts from the timestamp of each point:
 
 ```bash
-cargo run --release -p nova-server -- --retention 30d
+nova-server --retention 30d
 ```
 
 The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. Clients can set other limits for some series with
@@ -129,12 +171,13 @@ again.
 The file `RULES` in the data directory holds the limits that clients set, and `DESCRIPTIONS` those that [Redis
 clients](REDIS.md) gave a series with `TS.CREATE` or `TS.ADD`, with its labels. They are a part of every
 [backup](#backups): without them, only the setting applies, and points that should be kept for longer are deleted. So
-once a database has one of these files, the server doesn't start if it is missing (`MISSING_RULES` or
-`MISSING_DESCRIPTIONS`) or damaged. Earlier builds refuse to open such a database.
+once a database has one of these files, the server doesn't start without it (`MISSING_RULES` or `MISSING_DESCRIPTIONS`).
+Nova keeps a second copy of each, whose name ends in `.2`, and writes a missing or damaged one again from the other. So
+this only happens if both are gone or damaged. Earlier builds refuse to open such a database.
 
 Restore the file from a backup. If there is none, you can give up what was in it:
 
-1. If it is damaged, move it out of the data directory.
+1. If it is damaged, move both copies out of the data directory.
 2. Run `nova-server repair --without RULES` with the settings of the server, or `--without DESCRIPTIONS` for the other
    file. This says what is lost and changes nothing. With `--apply`, it puts an empty file in the place of the missing one.
 3. Start the server with a `retention` that is long enough, and set the limits again. Labels of series that Redis clients
@@ -162,11 +205,13 @@ others. The values can stay longer if
 their points and series still count in `nova_points` and `nova_series`. Each deletion is logged with its series and range.
 
 The file `DELETIONS` in the data directory holds those that wait, and is a part of every [backup](#backups). Once
-there has been a deletion, the server doesn't start without it, since deleted points would be visible again. If it is
-lost or damaged, restore the data directory from a backup. Earlier builds refuse to open such a database.
+there has been a deletion, the server doesn't start without it, since deleted points would be visible again. Nova keeps
+a second copy, `DELETIONS.2`, and writes a missing or damaged one again from the other. If both are lost or damaged,
+restore the data directory from a backup. Earlier builds refuse to open such a database.
 
 Deleting doesn't reach copies: older backups, and the originals that [`repair`](#repairing-damaged-segments) keeps,
-still have the points. Delete those yourself if you have to.
+still have the points. Delete those yourself if you have to. [This
+list](guides/deleting.md#if-somebody-asks-you-to-delete-their-data) has every place.
 [RFC 0013](rfcs/0013-deleting-points.md) has the details.
 
 ## On a network that you don't control
@@ -203,6 +248,28 @@ password_file = "/etc/nova/password"
    address of a port that should stay private, as in `127.0.0.1:7422:7422`, because Docker opens ports past firewalls
    such as `ufw`.
 
+**With Docker,** put `cert.pem` and `key.pem` into a directory that only the user of the container can read, and add
+the rest to `compose.yaml`. The password stays as it is, in `.env`:
+
+```sh
+sudo install -d -o 65532 -g 65532 -m 700 /etc/nova-docker
+sudo install -o 65532 -g 65532 -m 400 cert.pem key.pem /etc/nova-docker
+```
+
+```yaml
+    environment:
+      NOVA_TLS_LISTEN: 0.0.0.0:7425
+      NOVA_TLS_CERT_FILE: /etc/nova/cert.pem
+      NOVA_TLS_KEY_FILE: /etc/nova/key.pem
+    ports:
+      - "7425:7425"
+    volumes:
+      - /etc/nova-docker:/etc/nova:ro
+```
+
+Add these lines to the ones that are there, and leave `127.0.0.1:7422:7422` as it is. Name the directory under `volumes`
+and not the two files, or Nova doesn't see new ones after you replace them.
+
 At the start, the log names every address that Nova listens on. Check from another machine that only the ones you meant
 answer. What this still doesn't protect against is listed in the [security policy](../SECURITY.md).
 
@@ -212,8 +279,8 @@ Nova only listens on an address that other machines can reach if it has a passwo
 with it:
 
 ```bash
-(umask 077; cargo run --release -p nova-server -- password > nova-password)
-cargo run --release -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
+(umask 077; nova-server password > nova-password)
+nova-server --listen 0.0.0.0:7422 --password-file nova-password
 ```
 
 With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The data doesn't depend on it,
@@ -248,9 +315,9 @@ Nova, give each a user of its own that can only do what it needs. Then a stolen 
 anything, and you can replace one without touching the others:
 
 ```bash
-(umask 077; cargo run --release -p nova-server -- password --user sensors --rights write >> nova-users.toml)
-(umask 077; cargo run --release -p nova-server -- password --user grafana --rights read >> nova-users.toml)
-cargo run --release -p nova-server -- --users-file nova-users.toml
+(umask 077; nova-server password --user sensors --rights write >> nova-users.toml)
+(umask 077; nova-server password --user grafana --rights read >> nova-users.toml)
+nova-server --users-file nova-users.toml
 ```
 
 Each command makes a password and prints it in a comment, with what the server needs to know:
@@ -393,7 +460,9 @@ which logins and commands were refused. Nova keeps this in two or three places:
 - **In memory,** at most `audit_memory_bytes`. A quarter of it is for refusals, so that whoever guesses passwords can't
   push out the rest.
 - **In its log,** where each entry is a line with the target `nova::audit`.
-- **In a file,** if you set `audit_file`, such as to `/var/log/nova/audit.json`. It outlives a restart.
+- **In a file,** if you set `audit_file`, such as to `/var/log/nova/audit.json`. It outlives a restart. The
+  [service](#as-a-service) may only write in `/var/lib/nova`, so add `LogsDirectory=nova` below `[Service]` with `sudo
+  systemctl edit nova-server` first: systemd then makes `/var/log/nova` for its user and allows it.
 
 The file has one JSON object per line, for the commands and not for refusals:
 
@@ -462,6 +531,25 @@ Nobody knows that certificate, so each client needs the file `cert.pem` as one t
 Building Nova with encryption needs a C compiler, which Rust needs on most systems anyway. Without one, build with
 `--no-default-features --features http`.
 
+### With Certbot
+
+Certbot's files can only be read by root, so the user `nova` needs a copy, also after each renewal. Certbot runs every
+program in this directory after a renewal. Save this as `/etc/letsencrypt/renewal-hooks/deploy/nova`, with your name in
+place of `nova.example`:
+
+```sh
+#!/bin/sh
+set -eu
+from=/etc/letsencrypt/live/nova.example
+install -o root -g nova -m 640 "$from/privkey.pem" /etc/nova/key.pem.new
+install -o root -g nova -m 640 "$from/fullchain.pem" /etc/nova/cert.pem.new
+mv /etc/nova/key.pem.new /etc/nova/key.pem
+mv /etc/nova/cert.pem.new /etc/nova/cert.pem
+```
+
+Make it executable with `sudo chmod 755`, and run it once by hand. Nova uses the new files [within 20
+seconds](#changes-without-a-restart).
+
 ## Changes without a restart
 
 The server looks every 10 seconds at the files in `password_file`, `users_file`, `tls_cert_file`, and `tls_key_file`. If
@@ -480,7 +568,7 @@ Nova can answer HTTP requests about itself on a separate address. This is off by
 [writing and querying over HTTP](HTTP.md):
 
 ```bash
-cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
+nova-server --status-listen 127.0.0.1:7423
 ```
 
 | Path | Answer |
@@ -504,6 +592,22 @@ scrape_configs:
       password_file: /etc/prometheus/nova-password
 ```
 
+By hand, `curl` asks for the password of the user `default`, or of any other with the right `read`:
+
+```sh
+curl -u default http://127.0.0.1:7423/status
+```
+
+**With Docker,** the address isn't open until you add it to `compose.yaml`. `127.0.0.1` in front of the port keeps it on
+this computer, but Nova can't see that, so the login is needed:
+
+```yaml
+    environment:
+      NOVA_STATUS_LISTEN: 0.0.0.0:7423
+    ports:
+      - "127.0.0.1:7423:7423"
+```
+
 `/health` and `/ready` stay open for load balancers. At most 64 connections to this address are open at a time. If
 another comes, Nova closes the one that has waited the longest without a complete request, so clients that send nothing
 can't keep a load balancer from its answer. With `status_tls = true`, every request has to use `https://`. With
@@ -517,7 +621,7 @@ send `localhost` in the header `Host`, or allow any name with `status_allow_with
 A full disk doesn't change the first two, because reads still work. To find out about it, alert on
 `nova_failing`. With many series, also alert on `nova_memory_short` and `nova_series_nearly_full`, which are 1 before
 or while writes are refused for that reason. `nova_memory_level` is above 0 while [memory is short on the
-machine](#when-memory-gets-short). [RFC 0006](rfcs/0006-health-and-metrics.md) lists every metric, and
+machine](#when-memory-gets-short). [METRICS.md](METRICS.md) lists every metric, and
 [deploy/grafana](../deploy/grafana/README.md#alerts) has these alerts as rules for Prometheus.
 
 ### Clients held up by a limit
@@ -604,10 +708,11 @@ Without automatic failover, a primary that stopped while a replica took over com
 `handover=waiting` in `REPLICA`, since it can't know whether the replica did. It goes on as the primary once that
 replica follows it again, and steps aside once the replica, as the new primary, calls it, which a new primary does with
 pauses that grow from a second to a minute. A primary that stopped before it began to hand over comes back as the
-primary and refuses that call. If the replica was forced meanwhile, both accept writes until a person sends
-`REPLICA OF <new primary>` to the old one; the new primary shows that as the problem
-[two servers accept writes](guides/problems/two-primaries.md). If neither can happen, `/status` says what a person can do: `REPLICA OF <new primary>`, or `REPLICA PROMOTE
-FORCE` if no other server took over. It never accepts writes only because time has passed.
+primary and refuses that call. If the replica was forced meanwhile, both accept writes until a person sends `REPLICA OF
+<new primary>` to the old one; the new primary shows that as the problem [two servers accept
+writes](guides/problems/two-primaries.md). If neither can happen, `/status` says what a person can do: `REPLICA OF <new
+primary>`, or `REPLICA PROMOTE FORCE` if no other server took over. It never accepts writes only because time has
+passed.
 
 ### Disk space
 
@@ -660,12 +765,31 @@ backup on the same one is lost with it:
 
 ```bash
 mkdir -p /backups/nova
-cargo run --release -p nova-server -- --backup-dir /backups/nova
-cargo run --release -p nova-cli -- BACKUP START
+nova-server --backup-dir /backups/nova
+nova-cli BACKUP START
 ```
 
 The directory has to exist, so that nothing is written to the wrong disk when the right one is away. The server starts
 without it as well, with a warning. Each database needs a directory of its own.
+
+**As a [service](#as-a-service),** Nova may only write in `/var/lib/nova`, so the directory needs three things. It has
+to belong to the user `nova`:
+
+```sh
+sudo install -d -o nova -g nova -m 700 /backups/nova
+sudo systemctl edit nova-server
+```
+
+The editor that opens gets these lines. The `-` lets Nova start while the directory is away:
+
+```ini
+[Service]
+ReadWritePaths=-/backups/nova
+```
+
+And `/etc/nova/nova.toml` gets `backup_dir = "/backups/nova"`. Then run `sudo systemctl restart nova-server`, and make a
+first backup, since `check-config` doesn't notice if one of the three is missing. A directory under `/home` doesn't
+work, because the service can't see it.
 
 [`BACKUP START`](COMMANDS.md#backups) answers once the backup is complete, which can take hours for a large database.
 Writes and queries go on meanwhile. Nova only starts a backup if there is enough space, and gives it up rather than let a
@@ -686,20 +810,33 @@ either, so protect it like the database.
 ### Every night
 
 With this script, `cron` makes a backup every night and keeps those of the last 7 days. Nova itself never deletes a
-backup.
+backup. Save it as `nova-backup`:
 
 ```bash
 #!/bin/sh
 set -eu
 backups=/backups/nova
 # This ends the script unless the backup is complete and without damage. So the last good one is never deleted.
-nova-cli BACKUP START > /dev/null
+/usr/local/bin/nova-cli BACKUP START > /dev/null
 find "$backups" -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' -mtime +7 -exec rm -r {} +
 ```
+
+Put it in place, and open the timetable of the user that the backups belong to, which is `nova` for a service:
+
+```sh
+sudo install -m 755 nova-backup /usr/local/bin/nova-backup
+sudo crontab -u nova -e
+```
+
+This line runs it every night at 2:15. Leave out the variable if Nova has no password:
 
 ```text
 15 2 * * * NOVA_PASSWORD_FILE=/etc/nova/password /usr/local/bin/nova-backup
 ```
+
+The user has to be able to read that file. Run it once by hand to see whether it works: `sudo -u nova
+NOVA_PASSWORD_FILE=/etc/nova/password /usr/local/bin/nova-backup`. `cron` doesn't look in `/usr/local/bin` by itself,
+hence the whole paths.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -722,14 +859,16 @@ With [Docker](../README.md#with-docker), make a directory that the user 65532 ca
       - /backups/nova:/backups
 ```
 
-In the script, the command is then `docker compose exec -T nova nova-cli BACKUP START`, run where `compose.yaml` is.
+In the script, the command is then `docker compose exec -T nova nova-cli BACKUP START`, after a `cd` to where
+`compose.yaml` is. Put its line into the timetable of root, with `sudo crontab -e`. It needs no password, since the
+container has it.
 
 ### Restoring a backup
 
 A backup is only good if it can be restored, so check one from time to time, above all after copying it elsewhere:
 
 ```bash
-cargo run --release -p nova-server -- check-backup /backups/nova/2026-12-14T021500Z
+nova-server check-backup /backups/nova/2026-12-14T021500Z
 ```
 
 This reads every byte, and shows when the backup was made and what is in it. If it has no limits although you set
@@ -739,9 +878,35 @@ To restore it, stop the server and choose a data directory that is empty or does
 server:
 
 ```bash
-cargo run --release -p nova-server -- restore /backups/nova/2026-12-14T021500Z --data-dir ./nova-data-restored
-cargo run --release -p nova-server -- --data-dir ./nova-data-restored
+nova-server restore /backups/nova/2026-12-14T021500Z --data-dir ./nova-data-restored
+nova-server --data-dir ./nova-data-restored
 ```
+
+**As a service,** put the old data directory aside, and restore as the user `nova` into its place:
+
+```sh
+sudo systemctl stop nova-server
+sudo mv /var/lib/nova /var/lib/nova-old
+sudo install -d -o nova -g nova -m 700 /var/lib/nova
+sudo -u nova /usr/local/bin/nova-server restore /backups/nova/2026-12-14T021500Z \
+  --config /etc/nova/nova.toml --data-dir /var/lib/nova
+sudo systemctl start nova-server
+```
+
+**With Docker,** restore into a new volume, so that the old one stays. In `compose.yaml`, write `data-restored:/data` in
+place of `data:/data`, and add `data-restored:` below `data:` at the end of the file. Then, where the backup is
+`/backups/nova/2026-12-14T021500Z` outside of the container:
+
+```sh
+docker compose down
+docker compose run --rm nova restore /backups/2026-12-14T021500Z
+docker compose up --detach --wait
+```
+
+**With replicas,** a restored database begins a history of its own, so the others can't go on with their data.
+[Two servers that take over from each other](guides/pairs.md#restore-a-backup) start again together. Without automatic
+failover, restore on the primary, and start each replica with an empty data directory: it gets a copy.
+[Kubernetes](../deploy/kubernetes/README.md#restore-one) has steps of its own.
 
 This checks the backup first, and never changes it. Keep the old data directory until you know that everything is
 there. If the restore is interrupted, the server refuses the new directory. Delete it, and start again.
@@ -954,7 +1119,7 @@ that newer version instead.
 nobody needs to run it. Stop the server first:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data
+nova-server repair --data-dir ./nova-data
 ```
 
 This changes nothing. `--apply` writes a new log with every intact write, including those after the damage. The
@@ -967,7 +1132,7 @@ changes no log and exits with 1. If a newer version has used this database, repa
 records out as well, read the list first, which shows everything that would be dropped:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data --apply --drop-unknown-records
+nova-server repair --data-dir ./nova-data --apply --drop-unknown-records
 ```
 
 This also keeps the original log, so nothing is lost for good. Nova never does this by itself.
@@ -979,13 +1144,16 @@ Logs of earlier versions have no such start, but the first start of this version
 `--apply` changes nothing either. If an earlier version of Nova wrote this log, look at what it has like this:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data --assume-log-format earlier
+nova-server repair --data-dir ./nova-data --assume-log-format earlier
 ```
 
 For any other log, use `current` and not `earlier`. Then add `--apply`. With the wrong format, the result would be wrong too,
 but the original is kept in any case.
 
 ## Repairing damaged segments
+
+The commands here are for the user that runs Nova. [As a service](#as-a-service), write `sudo -u nova` in front, and
+[with Docker](#with-docker) `docker compose run --rm nova` in place of `nova-server`.
 
 **Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
 `<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,
@@ -1022,7 +1190,7 @@ block that reads well the second time points to memory or a disk that isn't reli
 The same command finds and repairs damaged blocks for good. Stop the server first:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data
+nova-server repair --data-dir ./nova-data
 ```
 
 A segment is made of blocks, each with up to 4,096 points of one series. The command reads every block and lists the
@@ -1113,7 +1281,7 @@ Points          At most:
 Then name the segment:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data --accept-loss 17
+nova-server repair --data-dir ./nova-data --accept-loss 17
 ```
 
 This only says what would be given up. With `--apply`, answers no longer say that these points may be missing. What to
@@ -1145,7 +1313,7 @@ With the server stopped, this lists every segment in use, oldest first, with its
 points, and its first and last time. `--series` adds the points, times, and bytes of each series:
 
 ```bash
-cargo run --release -p nova-server -- segments --series --data-dir ./nova-data
+nova-server segments --series --data-dir ./nova-data
 ```
 
 Where two segments have a point for the same series and time, the one that is listed later is used. The command only
@@ -1397,7 +1565,8 @@ In eight runs of the test, Nova itself mostly used about 230 MiB, and 390 MiB at
 120 to 150 MiB. The rest is the program, its threads, queries, and memory that was freed but is kept for later. So
 [plan for twice `max_memory_bytes`](guides/capacity.md#memory), 512 MiB here.
 
-**What gets refused first**, as memory gets short, always with a code and the connection kept open:
+**What gets refused first**, as memory gets short, always with a code. The connection stays open, except after
+`REQUEST_TOO_LARGE`:
 
 1. Large answers and requests over HTTP wait longer for room, and can get `MEMORY_LIMIT` (level 1). Over HTTP, it comes
    with the status 503, after which Prometheus sends the same again.
@@ -1445,7 +1614,7 @@ other programs on it.
 Check the settings without starting the server, for example before you restart it with a new file:
 
 ```bash
-cargo run --release -p nova-server -- check-config --config nova.toml
+nova-server check-config --config nova.toml
 ```
 
 This does everything that the server does before it opens the database, such as reading the password and looking up the

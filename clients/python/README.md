@@ -26,8 +26,11 @@ end = day + 60 * minute - 1  # The end of the first hour.
 # Write a point. The series doesn't have to exist.
 series.add(kitchen, day, 20)
 
-# Write several points in one command.
-series.madd([(kitchen, day + minute, 21), (kitchen, day + 2 * minute, 25), (cellar, day, 12)])
+# Write several points in one command. A point that wasn't stored has an error in its place, which isn't raised.
+several = [(kitchen, day + minute, 21), (kitchen, day + 2 * minute, 25), (cellar, day, 12)]
+for stored in series.madd(several):
+    if isinstance(stored, redis.ResponseError):
+        raise stored
 
 # Write thousands of points. The pipeline has to be one without a transaction.
 pipeline = series.pipeline(transaction=False)
@@ -47,9 +50,11 @@ for row in series.mget(["room=(kitchen,cellar)"]):
     for name, (labels, timestamp, value) in row.items():
         print("newest", name, value)
 
-# Use Nova's own commands. This one combines all rooms.
-answer = nova.execute_command("QUERY", "temperature", day, end, "MAX", "COMBINED")
-print("warmest", answer.split()[-1])
+# Use Nova's own commands. This one combines all rooms: SERIES 1 temperature 1 <time> <value>, or SERIES 0.
+answer = nova.execute_command("QUERY", "temperature", day, end, "MAX", "COMBINED").split()
+print("warmest", answer[5] if answer[1] == "1" else "unknown")
+if "INCOMPLETE" in answer:
+    print("The server can't read some of the points.")
 
 # Keep temperatures for 30 days.
 nova.execute_command("RETENTION", "SET", "temperature", "30d")
@@ -80,9 +85,23 @@ To write many points that arrive one by one, or to read the answers to `QUERY` a
 
 - **Always use `pipeline(transaction=False)`**, both for `nova` and for `series`. Nova has no transactions, and
   redis-py asks for one unless you say so. You then get an error, although the points were written.
-- **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
-  one. redis-py relies on this: when the connection is lost, it connects again and repeats the command, up to
-  10 times. Afterwards you get a `redis.ConnectionError`, and can repeat it yourself.
+- **With a password**, use `redis.Redis(..., password="...")`, and `username="..."` for a
+  [user](../../docs/OPERATIONS.md#users) of its own. [Encrypted connections](../../docs/OPERATIONS.md#encryption) have a
+  port of their own: `redis.Redis(host="nova.example", port=7425, ssl=True, ...)`.
+- **`madd` raises nothing if single points are refused**, such as for a wrong name. The others are stored. A pipeline
+  raises the first error after it has carried out the rest.
+- **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for
+  each one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the server
+  can't read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them.
+  Splitting at spaces only works while no label's value has one, so for queries `BY` a label, use our package.
+  [Queries](../../docs/COMMANDS.md#queries) has all of it.
+- **Rights.** A [user](../../docs/OPERATIONS.md#users) needs `write` to write, `read` to read, and `admin` for
+  `RETENTION SET` as above. `NOPERM` says that one is missing.
+- **With [replicas](../README.md#replicas),** give the client an address that always leads to the primary. A replica
+  answers writes with the error `READONLY`.
+- **A point can be written again.** The same time and value change nothing, and another value replaces the old one, so
+  let one program write each series. redis-py relies on this: when the connection is lost, it connects again and repeats
+  the command, up to 10 times. Afterwards you get a `redis.ConnectionError`, and can repeat it yourself.
 - **Give long queries more time** with `redis.Redis(..., socket_timeout=70)`. redis-py 8.2 otherwise gives up on an answer
   after 5 seconds and sends the query again, up to 10 times.
 - **Send the time with every point** if you want that. With `"*"`, the server takes its present time, so writing

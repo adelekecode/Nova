@@ -26,6 +26,8 @@ monitoring, look from time to time:
 curl -s http://127.0.0.1:7423/status
 ```
 
+[With Docker, or from another machine](../OPERATIONS.md#monitoring), it needs a little more.
+
 Lines that start with `problem:` say what is wrong, and name [the page](problems/README.md) that helps.
 
 ## Make room
@@ -62,6 +64,14 @@ Stop the server, copy the data directory, and start with the new path:
 ```bash
 cp -a nova-data /mnt/larger/nova-data
 nova-server --data-dir /mnt/larger/nova-data
+```
+
+**As a service,** Nova may only write in `/var/lib/nova`. Copy as root with `cp -a`, which keeps the owner, and allow
+the new directory with `sudo systemctl edit nova-server`:
+
+```ini
+[Service]
+ReadWritePaths=/mnt/larger/nova-data
 ```
 
 Check with `nova-cli INFO` that the number of points is the same as before. Change `data_dir` in your settings, and only
@@ -101,8 +111,10 @@ OK
 
 ## How much space do you need?
 
-A point takes 3 to 7 bytes on disk for typical data. With 1,000 points per second, that is 8 to 18 GB for 30 days. Keep
-10 GB free on top of that: Nova merges small files into larger ones, and needs room for a new file of up to 4 GiB
-meanwhile.
+A point takes 2 to 7 bytes on disk for typical data: its time and value 1.4 to 2, or about 6 if values have all their
+digits, and the rest is for the names of series, which count more with fewer points in each. With 1,000 points per
+second, that is 5 to 18 GB for 30 days. [Plan memory, disk, and processors](capacity.md#disk) calculates it for your
+data. Keep 10 GB free on top of that: Nova merges small files into larger ones, and needs room for a new file of up to 4
+GiB meanwhile.
 
 [Disk space](../OPERATIONS.md#disk-space) in the reference has the details.

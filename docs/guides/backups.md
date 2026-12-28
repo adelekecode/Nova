@@ -93,6 +93,8 @@ The database is complete. Before you start the server:
 ...
 ```
 
+[As a service, with Docker, and with replicas](../OPERATIONS.md#restoring-a-backup), the steps are others.
+
 Start the server with the restored directory, and look:
 
 ```bash
@@ -112,6 +114,8 @@ back, and limits that were shortened later have their old length. Points that ha
 aren't restored.
 
 ## Make one every night
+
+A service has to [be allowed to write](../OPERATIONS.md#backups) into the directory for backups first.
 
 [Running a server](../OPERATIONS.md#every-night) has a script for `cron` that makes a backup every night and deletes
 those older than 7 days, but never the last good one. Backups that stop working are rarely noticed, so let your

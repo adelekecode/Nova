@@ -78,6 +78,13 @@ HTTP* for a server without `http_listen`.
 | `NovaMachineShortOfMemory` | [Memory is short on the machine](../../docs/OPERATIONS.md#when-memory-gets-short), so that new series and large queries are refused |
 | `NovaConnectionsNearlyFull` | There are 80% of the connections that Nova may have. Nothing is refused yet |
 | `NovaRollupBehind` | A rollup is more than two days behind. One with a value per day is up to a day behind without any problem |
+| `NovaLogDamaged` | A log was damaged, so confirmed writes [can be missing](../../docs/guides/problems/damaged-log.md) |
+| `NovaBlocksDamaged` | [Blocks of points can't be read](../../docs/guides/problems/damaged-blocks.md). It goes on until they are restored, have expired, or their loss was accepted |
+| `NovaSegmentsUnreadable` | [Segments can't be read](../../docs/guides/problems/segments-missing.md) for 5 minutes |
+| `NovaBackupOld` | The newest complete [backup](../../docs/OPERATIONS.md#every-night) is more than 36 hours old, or there is none. Only for a server with `backup_dir` |
+| `NovaBackupFailed` | A backup failed in the last hour |
+| `NovaBackupDamaged` | The newest backup lacks points that were damaged in the database |
+| `NovaCertificateExpires` | The [certificate](../../docs/guides/problems/certificate.md) expires in less than 14 days |
 
 These are for [two servers that take over from each other](../../docs/guides/pairs.md#on-three-machines). They never
 fire for a server without replication, which doesn't have their metrics:
@@ -88,6 +95,7 @@ fire for a server without replication, which doesn't have their metrics:
 | `NovaReplicaBehind` | A replica has been more than 10 seconds behind for a minute. It would not take over by itself. Change it if you change `max_failover_lag_ms` |
 | `NovaVoterUnreachable` | A server has reached fewer than all three voters for a minute: one more failure, and nobody takes over |
 | `NovaTookOver` | A server took over in the last 10 minutes, and the old primary may have set writes aside. It fires after `REPLICA PROMOTE` too |
+| `NovaTwoPrimaries` | [Two servers accept writes](../../docs/guides/problems/two-primaries.md) for a minute. It counts by `job`, so give each group of servers a job of its own in Prometheus |
 
 In this setup, Prometheus checks them, and sends what fires to Nova as the metric `ALERTS`, which the first dashboard
 can show. Nobody is told yet: for that, add an

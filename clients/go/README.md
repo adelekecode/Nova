@@ -82,13 +82,18 @@ func main() {
 		fmt.Println("newest", name, newest[1])
 	}
 
-	// Use Nova's own commands. This one combines all rooms.
+	// Use Nova's own commands. This one combines all rooms: SERIES 1 temperature 1 <time> <value>, or SERIES 0.
 	answer, err := nova.Do(ctx, "QUERY", "temperature", day, end, "MAX", "COMBINED").Text()
 	if err != nil {
 		log.Fatal(err)
 	}
 	words := strings.Fields(answer)
-	fmt.Println("warmest", words[len(words)-1])
+	if words[1] == "1" {
+		fmt.Println("warmest", words[5])
+	}
+	if slices.Contains(words, "INCOMPLETE") {
+		fmt.Println("The server can't read some of the points.")
+	}
 
 	// Keep temperatures for 30 days.
 	if err := nova.Do(ctx, "RETENTION", "SET", "temperature", "30d").Err(); err != nil {
@@ -117,9 +122,23 @@ error ERR TSDB: the key does not exist
 ## Good to know
 
 - **Use `Pipelined`, not `TxPipelined`.** Nova has no transactions.
-- **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
-  one. go-redis relies on this: when the connection is lost, it connects again and repeats the command, up to
-  3 times (`MaxRetries`). Afterwards you get the error, and can repeat it yourself.
+- **With a password**, set `Password` in `redis.Options`, and `Username` for a [user](../../docs/OPERATIONS.md#users) of
+  its own. [Encrypted connections](../../docs/OPERATIONS.md#encryption) have a port of their own: set `Addr` to it, and
+  `TLSConfig: &tls.Config{}`.
+- **An error of `TSMAdd` doesn't mean that nothing was stored.** It is that of the first point that was refused, such as
+  for a wrong name. The others are stored.
+- **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for each
+  one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the server can't
+  read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them. Splitting at
+  spaces only works while no label's value has one, so for queries `BY` a label, use [HTTP with
+  JSON](../../docs/HTTP.md). [Queries](../../docs/COMMANDS.md#queries) has all of it.
+- **Rights.** A [user](../../docs/OPERATIONS.md#users) needs `write` to write, `read` to read, and `admin` for
+  `RETENTION SET` as above. `NOPERM` says that one is missing.
+- **With [replicas](../README.md#replicas),** give the client an address that always leads to the primary. A replica
+  answers writes with the error `READONLY`.
+- **A point can be written again.** The same time and value change nothing, and another value replaces the old one, so
+  let one program write each series. go-redis relies on this: when the connection is lost, it connects again and repeats
+  the command, up to 3 times (`MaxRetries`). Afterwards you get the error, and can repeat it yourself.
 - **Send the time with every point** if you want that. With `"*"`, the server takes its present time, so writing
   again can add a second point.
 - `TSMGet` and `TSMRange` give the answer as it arrives. With `Protocol: 2`, values in it are text.

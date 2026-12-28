@@ -18,7 +18,7 @@ status_listen = "127.0.0.1:7423"
 | --- | --- |
 | `data_dir` | Where the data is. On a server, use a full path such as `/var/lib/nova`, or the place depends on where you start Nova |
 | `retention` | Points disappear once they are 30 days old. Leave it out to [keep everything](expiry.md) |
-| `max_memory_bytes` | Memory for points and series. [Plan for twice as much](capacity.md#memory). The default is 2 GiB, which is too much for a machine with less than 4 GiB |
+| `max_memory_bytes` | Memory for points and series. [Plan for twice as much](capacity.md#memory). The default is 2 GiB. On Linux, Nova takes a quarter of the memory instead if that is less. On other systems, set it yourself on a machine with less than 8 GiB |
 | `status_listen` | An address that tells how the server is doing, for you and for monitoring |
 
 [All settings](../OPERATIONS.md#configuration-file) are in the reference, with their defaults.
@@ -66,6 +66,14 @@ memory_bytes: 0 of 1073741824
 Change the file, check it, and restart the server: Ctrl-C or `SIGTERM`, and then the same command again. Nova reads its
 settings only when it starts. Only [passwords, users, and certificates](../OPERATIONS.md#changes-without-a-restart) can
 change while it runs. Confirmed points are kept, and `nova-cli` and most clients connect again by themselves.
+
+**As a [service](../OPERATIONS.md#as-a-service),** the file is `/etc/nova/nova.toml`. Check it as the user that Nova
+runs as, since that user has to be able to read every file that it names:
+
+```sh
+sudo -u nova /usr/local/bin/nova-server --config /etc/nova/nova.toml check-config
+sudo systemctl restart nova-server
+```
 
 ## One setting in three places
 

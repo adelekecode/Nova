@@ -554,6 +554,8 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A configuration file can name `primary_password_file` and `voters_password_file`.** Nova took both for passwords
+  and refused the file, so they only worked as options and variables.
 - **A primary's address has a host and a port, and nothing else.** `replica_of`, `REPLICA OF`, and the voters refuse an
   address with white space, control characters, or `=`, an empty host, or a port that isn't a number up to 65535. A
   refused `replica_of` stores nothing, so the next start with a right one works. A replica whose `REPLICATION` names
