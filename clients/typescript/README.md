@@ -26,12 +26,13 @@ const end = day + 60 * minute - 1; // The end of the first hour.
 // Write a point. The series doesn't have to exist.
 await nova.ts.add(kitchen, day, 20);
 
-// Write several points in one command.
-await nova.ts.mAdd([
+// Write several points in one command. A point that wasn't stored has an error in its place, which isn't thrown.
+const stored: unknown[] = await nova.ts.mAdd([
   { key: kitchen, timestamp: day + minute, value: 21 },
   { key: kitchen, timestamp: day + 2 * minute, value: 25 },
   { key: cellar, timestamp: day, value: 12 },
 ]);
+for (const answer of stored) if (answer instanceof Error) throw answer;
 
 // Write thousands of points. The client sends together what you ask for at the same time.
 const seconds = Array.from({ length: 3600 }, (_, second) => second);
@@ -52,10 +53,12 @@ for (const [name, { sample }] of Object.entries(await nova.ts.mGet("room=(kitche
   console.log("newest", name, sample?.value);
 }
 
-// Use Nova's own commands. All words have to be text. This one combines all rooms.
-const answer = await nova.sendCommand(
-  ["QUERY", "temperature", String(day), String(end), "MAX", "COMBINED"]);
-console.log("warmest", String(answer).split(" ").at(-1));
+// Use Nova's own commands. All words have to be text. This one combines all rooms: SERIES 1 temperature 1 <time>
+// <value>, or SERIES 0.
+const answer = String(await nova.sendCommand(
+  ["QUERY", "temperature", String(day), String(end), "MAX", "COMBINED"])).split(" ");
+console.log("warmest", answer[1] === "1" ? answer[5] : "unknown");
+if (answer.includes("INCOMPLETE")) console.log("The server can't read some of the points.");
 
 // Keep temperatures for 30 days.
 await nova.sendCommand(["RETENTION", "SET", "temperature", "30d"]);
@@ -89,6 +92,15 @@ Redis, writes in batches, and keeps points while the server is away.
 
 - **Don't use `multi()` with `exec()`.** Nova has no transactions. `Promise.all`, as above, or `multi()` with
   `execAsPipeline()` sends many commands at once.
+- **With a password**, use `createClient({ url, password: "..." })`, and `username: "..."` for a
+  [user](../../docs/OPERATIONS.md#users) of its own. [Encrypted connections](../../docs/OPERATIONS.md#encryption) have a
+  port of their own: `rediss://nova.example:7425`, with two `s`.
+- **`mAdd` doesn't reject its promise if single points are refused**, such as for a wrong name. The others are stored.
+- **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for
+  each one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the server
+  can't read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them.
+  Splitting at spaces only works while no label's value has one, so for queries `BY` a label, use our package.
+  [Queries](../../docs/COMMANDS.md#queries) has all of it.
 - **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
   one. When the connection is lost, the client connects again by itself, and commands wait until it has. Those
   that were already sent are rejected, and you can repeat them.

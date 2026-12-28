@@ -40,17 +40,17 @@ public class Guide {
       nova.tsAdd(kitchen, day, 20);
 
       // Write several points in one command.
-      nova.tsMAdd(
+      check(nova.tsMAdd(
           Map.entry(kitchen, new TSElement(day + minute, 21)),
           Map.entry(kitchen, new TSElement(day + 2 * minute, 25)),
-          Map.entry(cellar, new TSElement(day, 12)));
+          Map.entry(cellar, new TSElement(day, 12))));
 
       // Write thousands of points in one pipeline.
       try (var pipeline = nova.pipelined()) {
         for (int second = 0; second < 3600; second++) {
           pipeline.tsAdd("clicks", day + second * 1000, 2);
         }
-        pipeline.sync();
+        check(pipeline.syncAndReturnAll());
       }
 
       // Read a range, averages per hour, and sums per half an hour.
@@ -64,9 +64,12 @@ public class Guide {
       new TreeMap<>(found).forEach((name, newest) ->
           System.out.println("newest " + name + " " + newest.getElement().getValue()));
 
-      // Use Nova's own commands. This one combines all rooms.
-      String[] answer = send(nova, "QUERY", "temperature", day, end, "MAX", "COMBINED").split(" ");
-      System.out.println("warmest " + answer[answer.length - 1]);
+      // Use Nova's own commands. This one combines all rooms: SERIES 1 temperature 1 <time> <value>, or SERIES 0.
+      var answer = List.of(send(nova, "QUERY", "temperature", day, end, "MAX", "COMBINED").split(" "));
+      System.out.println("warmest " + (answer.get(1).equals("1") ? answer.get(5) : "unknown"));
+      if (answer.contains("INCOMPLETE")) {
+        System.out.println("The server can't read some of the points.");
+        }
 
       // Keep temperatures for 30 days.
       send(nova, "RETENTION", "SET", "temperature", "30d");
@@ -76,6 +79,15 @@ public class Guide {
         nova.tsGet("temperature{room=\"attic\"}");
       } catch (JedisDataException error) {
         System.out.println("error " + error.getMessage());
+        }
+        }
+        }
+
+  // What the server refused has an error in its place, which Jedis doesn't throw.
+  static void check(List<?> answers) {
+    for (Object answer : answers) {
+      if (answer instanceof JedisDataException error) {
+        throw error;
       }
     }
   }
@@ -106,6 +118,18 @@ error ERR TSDB: the key does not exist
 ## Good to know
 
 - **Use `pipelined()`, not `multi()`.** Nova has no transactions.
+- **With a password**, use `RedisClient.create("localhost", 7422, "default", "...")`, where `default` is the user unless
+  you have [others](../../docs/OPERATIONS.md#users). [Encrypted connections](../../docs/OPERATIONS.md#encryption) have a
+  port of their own: `RedisClient.create("rediss://user:password@nova.example:7425")`, with two `s`.
+- **Look at the answers of `tsMAdd` and of a pipeline**, as `check` does above. If single points are refused, such as
+  for a wrong name, nothing is thrown, and the others are stored. Take the answers of `tsMAdd` as `Object`: although it
+  promises a `List<Long>`, an error in it is a `JedisDataException`, so `for (Long time : answers)` ends with a
+  `ClassCastException`. After `pipeline.sync()`, only `get()` on each `Response` shows an error.
+- **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for each
+  one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the server can't
+  read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them. Splitting at
+  spaces only works while no label's value has one, so for queries `BY` a label, use [HTTP with
+  JSON](../../docs/HTTP.md). [Queries](../../docs/COMMANDS.md#queries) has all of it.
 - **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
   one. This matters here because `RedisClient` doesn't repeat a command by itself. When the connection is lost, you
   get a `JedisConnectionException`. Repeat the command, and the client connects again. After a restart of the server
