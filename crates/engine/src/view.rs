@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, RwLockReadGuard},
 };
 
-use nova_index::{IndexError, Patterns};
+use nova_index::{IndexError, Patterns, SeriesIndex};
 use nova_metrics::Counter;
 use nova_query::{
     ChunkInfo, Columns, Contents, Execution, Incomplete, Operation, Query, QueryError, Runs,
@@ -112,6 +112,9 @@ impl View {
     /// Comparing many series with the selectors of deletions can take long. So this uses `earlier` ones, from
     /// shortly before, and adds those that are newer. If one was removed since, none of the segments has its
     /// points anymore.
+    ///
+    /// Each list it makes counts toward the memory of the query before it is made: what the index finds, the series
+    /// that are kept, and the entries of the view, which count until the query ends.
     pub fn open<'a>(
         query: &Query,
         execution: &mut Execution,
@@ -121,13 +124,13 @@ impl View {
     ) -> Result<Self, QueryError> {
         execution.check()?;
         let visible = |key: &SeriesKey| Visible::new(key, cutoffs, earlier);
-        let (memory, ids) = match query.selection() {
+        let (memory, ids, listed) = match query.selection() {
             Selection::Matching(selector) => {
                 let patterns = Patterns::compile(selector).map_err(index_error)?;
                 let is_costly = cutoffs.is_costly_for(&selector.metric)
                     || earlier.has_selectors(&selector.metric);
-                let prepared = if patterns.is_empty() && !is_costly {
-                    HashMap::new()
+                let (prepared, prepared_bytes) = if patterns.is_empty() && !is_costly {
+                    (HashMap::new(), 0)
                 } else {
                     prepare(selector, &patterns, visible, execution, &read_memory)?
                 };
@@ -138,24 +141,43 @@ impl View {
                     None => patterns.matches(key).then(|| visible(key)),
                 };
                 let memory = read_memory();
-                let ids = memory.index.select_without_patterns(selector);
-                let found = ids.into_iter().filter_map(|id| {
-                    let key = memory.index.shared_key(id)?;
-                    let visible = visible(id, &key)?;
-                    Some((id, key, visible))
-                });
-                let found: Vec<_> = found.collect();
-                (memory, found)
+                let (ids, ids_bytes) = select(&memory.index, selector, execution)?;
+                let listed = list_bytes::<(SeriesId, Arc<SeriesKey>, Visible)>(ids.len());
+                execution.hold_memory(listed)?;
+                let mut found = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let Some(key) = memory.index.shared_key(id) else {
+                        continue;
+                    };
+                    let Some(visible) = visible(id, &key) else {
+                        continue;
+                    };
+                    execution.hold_memory(deletions_bytes(&visible.deletions))?;
+                    found.push((id, key, visible));
+                }
+                execution.release_memory(ids_bytes + prepared_bytes);
+                (memory, found, listed)
             }
             Selection::Series(keys) => {
-                let visible: Vec<_> = keys.iter().map(visible).collect();
+                let visible_bytes = list_bytes::<Visible>(keys.len());
+                execution.hold_memory(visible_bytes)?;
+                let mut seen = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let one = visible(key);
+                    execution.hold_memory(deletions_bytes(&one.deletions))?;
+                    seen.push(one);
+                }
                 let memory = read_memory();
-                let found = keys.iter().zip(visible).filter_map(|(key, visible)| {
+                let listed = list_bytes::<(SeriesId, Arc<SeriesKey>, Visible)>(keys.len());
+                execution.hold_memory(listed)?;
+                let found = keys.iter().zip(seen).filter_map(|(key, visible)| {
                     let id = memory.index.id(key)?;
                     Some((id, memory.index.shared_key(id)?, visible))
                 });
-                let found: Vec<_> = found.collect();
-                (memory, found)
+                let mut kept = Vec::with_capacity(keys.len());
+                kept.extend(found);
+                execution.release_memory(visible_bytes);
+                (memory, kept, listed)
             }
         };
         let max_series = execution.limits().max_series;
@@ -173,11 +195,14 @@ impl View {
             visible,
             range: query.range(),
         });
-        Self::capture(&memory, found, last, earlier, execution)
+        let view = Self::capture(&memory, found, last, earlier, execution)?;
+        execution.release_memory(listed);
+        Ok(view)
     }
 
     /// Keeps what the memory has of some series, of which each is there once. Those that have nothing in their range
-    /// any more are left out.
+    /// any more are left out. The entries of the view count toward the memory of the query before they are made, and
+    /// until it ends.
     pub fn capture(
         memory: &Memory,
         found: impl ExactSizeIterator<Item = Found>,
@@ -186,6 +211,7 @@ impl View {
         execution: &mut Execution,
     ) -> Result<Self, QueryError> {
         let mut recent = Segment::default();
+        execution.hold_memory(list_bytes::<VisibleSeries>(found.len()))?;
         let mut series = Vec::with_capacity(found.len());
         let deletions = memory.deletions();
         for Found {
@@ -200,7 +226,9 @@ impl View {
             if start > end {
                 continue;
             }
+            let had = deletions_bytes(&visible.deletions);
             deletions.add_since(earlier, &key, &mut visible.deletions);
+            execution.hold_memory(deletions_bytes(&visible.deletions).saturating_sub(had))?;
             // Nothing is ever deleted from the active segment.
             let bytes = recent.copy_last(memory.active(), id, start, end, last);
             execution.hold_memory(bytes as u64)?;
@@ -409,32 +437,82 @@ impl<'a> Reader<'a> {
 /// Does what can take long for every series that satisfies a selector's simple conditions: matches its
 /// regular expressions, and finds what is visible of those that match. Rules and deletions may have regular
 /// expressions too.
+/// Returns the map with what was found, and the bytes that it counts as the query's.
 fn prepare<'a>(
     selector: &Selector,
     patterns: &Patterns,
     visible: impl Fn(&SeriesKey) -> Visible,
-    execution: &Execution,
+    execution: &mut Execution,
     read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
-) -> Result<HashMap<SeriesId, Option<Visible>>, QueryError> {
+) -> Result<(HashMap<SeriesId, Option<Visible>>, u64), QueryError> {
     let memory = read_memory();
-    let ids = memory.index.select_without_patterns(selector);
+    let (ids, ids_bytes) = select(&memory.index, selector, execution)?;
     let max_series = execution.limits().max_series;
     if patterns.is_empty() && ids.len() > max_series {
         return Err(QueryError::SeriesLimit(max_series));
     }
-    let candidates: Vec<_> = ids
-        .into_iter()
-        .filter_map(|id| Some((id, memory.index.shared_key(id)?)))
-        .collect();
+    let candidates_bytes = list_bytes::<(SeriesId, Arc<SeriesKey>)>(ids.len());
+    execution.hold_memory(candidates_bytes)?;
+    let mut candidates = Vec::with_capacity(ids.len());
+    candidates.extend(
+        ids.into_iter()
+            .filter_map(|id| Some((id, memory.index.shared_key(id)?))),
+    );
     drop(memory);
+    execution.release_memory(ids_bytes);
 
     let visible = |key: &SeriesKey| patterns.matches(key).then(|| visible(key));
+    let mut bytes = map_bytes::<SeriesId, Option<Visible>>(candidates.len());
+    execution.hold_memory(bytes)?;
     let mut prepared = HashMap::with_capacity(candidates.len());
     for some in candidates.chunks(SERIES_PER_CHECK) {
         execution.check()?;
-        prepared.extend(some.iter().map(|(id, key)| (*id, visible(key))));
+        for (id, key) in some {
+            let found = visible(key);
+            let deletions = found
+                .as_ref()
+                .map_or(0, |found| deletions_bytes(&found.deletions));
+            execution.hold_memory(deletions)?;
+            bytes += deletions;
+            prepared.insert(*id, found);
+        }
     }
-    Ok(prepared)
+    execution.release_memory(candidates_bytes);
+    Ok((prepared, bytes))
+}
+
+/// Finds the series that satisfy a selector, except its regular expressions. Its memory counts before the list is
+/// made: as much as two of the longest lists that the index can make while it intersects them, and then the list that
+/// it returns. Returns that list and its bytes.
+fn select(
+    index: &SeriesIndex,
+    selector: &Selector,
+    execution: &mut Execution,
+) -> Result<(Vec<SeriesId>, u64), QueryError> {
+    let most = list_bytes::<SeriesId>(index.most_selected(selector)).saturating_mul(2);
+    execution.hold_memory(most)?;
+    let ids = index.select_without_patterns(selector);
+    let bytes = list_bytes::<SeriesId>(ids.capacity());
+    execution.release_memory(most);
+    execution.hold_memory(bytes)?;
+    Ok((ids, bytes))
+}
+
+/// Bytes of a list of `count` entries.
+const fn list_bytes<T>(count: usize) -> u64 {
+    (count as u64).saturating_mul(size_of::<T>() as u64)
+}
+
+/// Bytes of a map with room for `count` entries: a table with a power of two of places, at least 8 for each 7
+/// entries, and a byte for each place that says what it holds.
+const fn map_bytes<K, V>(count: usize) -> u64 {
+    let places = count.saturating_mul(8).div_ceil(7).next_power_of_two();
+    (places as u64).saturating_mul(size_of::<(K, V)>() as u64 + 1)
+}
+
+/// Bytes of the list of deletions that a series has.
+fn deletions_bytes(deletions: &Vec<Arc<Deletion>>) -> u64 {
+    list_bytes::<Arc<Deletion>>(deletions.capacity())
 }
 
 /// Part of a series that can be read on its own.
@@ -464,9 +542,18 @@ impl<'a> Source for Reader<'a> {
         let series = self.view.series.iter();
         let series = series.filter(|series| only.is_none_or(|[only]| *series.key == *only));
         let series = series.take(limit);
-        Ok(series
-            .map(|series| (SeriesKey::clone(&series.key), series))
-            .collect())
+        // As much room as was counted.
+        let mut found = Vec::with_capacity(self.most_series(selection, limit));
+        found.extend(series.map(|series| (SeriesKey::clone(&series.key), series)));
+        Ok(found)
+    }
+
+    fn most_series(&self, selection: &Selection, limit: usize) -> usize {
+        let most = match selection {
+            Selection::Series(keys) if keys.len() == 1 => 1,
+            Selection::Series(_) | Selection::Matching(_) => self.view.series.len(),
+        };
+        most.min(limit)
     }
 
     fn visible_range(&self, series: &Self::Series, range: TimeRange) -> TimeRange {

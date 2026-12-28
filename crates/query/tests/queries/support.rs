@@ -50,6 +50,8 @@ pub struct TestSource {
     pub series: Vec<TestSeries>,
     /// Runs whenever a chunk is read.
     pub on_read: Box<dyn Fn()>,
+    /// Runs before the series are found.
+    pub on_find: Box<dyn Fn()>,
     /// The first timestamp to show, for each series. All are shown if there is none.
     pub visible_from: Vec<i64>,
     /// What to leave out of each chunk of each series. Nothing is if it is missing.
@@ -71,6 +73,7 @@ impl TestSource {
         Self {
             series,
             on_read: Box::new(|| ()),
+            on_find: Box::new(|| ()),
             visible_from: Vec::new(),
             hidden: Vec::new(),
             lost: Vec::new(),
@@ -91,11 +94,16 @@ impl Source for TestSource {
     type Series = usize;
     type Chunk = (usize, usize);
 
+    fn most_series(&self, _selection: &Selection, limit: usize) -> usize {
+        self.series.len().min(limit)
+    }
+
     fn find_series(
         &self,
         selection: &Selection,
         limit: usize,
     ) -> Result<Vec<(SeriesKey, usize)>, SourceError> {
+        (self.on_find)();
         if self.finds_all {
             let all = self.series.iter().enumerate();
             return Ok(all

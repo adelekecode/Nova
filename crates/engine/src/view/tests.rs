@@ -187,6 +187,10 @@ impl Source for Reference<'_> {
         Ok(found.map(|key| (key.clone(), key.clone())).collect())
     }
 
+    fn most_series(&self, _selection: &Selection, _limit: usize) -> usize {
+        self.0.len()
+    }
+
     fn chunks(
         &self,
         series: &SeriesKey,
@@ -667,6 +671,52 @@ fn limits_apply_before_and_while_reading() {
     };
     assert_eq!(open(Operation::Points).unwrap_err().code(), "MEMORY_LIMIT");
     open(Operation::Last(10)).unwrap();
+}
+
+/// What the index finds, the series that are kept, and the entries of the view count before they are made, also with
+/// a regular expression. A view that is refused holds nothing.
+#[test]
+fn the_lists_of_a_view_count_before_they_are_made() {
+    let directory = tempdir().unwrap();
+    let engine = Engine::open(directory.path()).unwrap();
+    for host in 0..1_000 {
+        let series = key(&format!(r#"cpu{{host="{host}"}}"#));
+        engine.write(series, &Point::new(1, 1.0)).unwrap();
+    }
+    let cancellation = Cancellation::new();
+    let open = |selector: &str, limits: &Limits| {
+        let query = query(selector, (0, 9), Operation::Last(1));
+        let mut execution = Execution::new(limits, &SystemClock, &cancellation);
+        let view = View::open(
+            &query,
+            &mut execution,
+            &engine.shared.visible(),
+            &engine.shared.deletions(),
+            || engine.shared.read_memory(),
+        );
+        (view.map(|_| ()), execution.explain().peak_memory_bytes)
+    };
+    // While the view is captured, it holds its entries and the series that were found.
+    let entries = size_of::<super::VisibleSeries>()
+        + size_of::<(nova_types::SeriesId, Arc<SeriesKey>, super::Visible)>();
+    let limits = Limits {
+        max_series: 1_000,
+        ..Limits::default()
+    };
+    for selector in ["cpu", r#"cpu{host=~".+"}"#] {
+        let (opened, peak) = open(selector, &limits);
+        opened.unwrap();
+        assert!(peak >= 1_000 * entries as u64, "{selector}: {peak}");
+        assert_eq!(cancellation.memory_bytes(), 0);
+
+        let less = Limits {
+            max_memory_bytes: peak - 1,
+            ..limits
+        };
+        let (refused, _) = open(selector, &less);
+        assert_eq!(refused.unwrap_err().code(), "MEMORY_LIMIT", "{selector}");
+        assert_eq!(cancellation.memory_bytes(), 0);
+    }
 }
 
 #[test]
