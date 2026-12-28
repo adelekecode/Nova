@@ -49,6 +49,7 @@ struct Fault {
     file: Identity,
     bytes: Range<u64>,
     failing: Failing,
+    error: i32,
     is_used_up: AtomicBool,
     failed: AtomicUsize,
 }
@@ -62,11 +63,22 @@ static FAULTS: RwLock<Vec<Arc<Fault>>> = RwLock::new(Vec::new());
 ///
 /// Panics if the file can't be found.
 pub fn fail_reads(path: &Path, bytes: Range<u64>, failing: Failing) -> ReadFault {
+    fail_reads_with(path, bytes, failing, EIO)
+}
+
+/// Like [`fail_reads`], with another error of the system than that of a sector that can't be read, such as `ENXIO`
+/// when the disk is gone.
+///
+/// # Panics
+///
+/// Panics if the file can't be found.
+pub fn fail_reads_with(path: &Path, bytes: Range<u64>, failing: Failing, error: i32) -> ReadFault {
     let metadata = std::fs::metadata(path).expect("a file whose reads are to fail");
     let fault = Arc::new(Fault {
         file: Identity::of(&metadata),
         bytes,
         failing,
+        error,
         is_used_up: AtomicBool::new(false),
         failed: AtomicUsize::new(0),
     });
@@ -113,14 +125,17 @@ pub(crate) fn check(file: &File, offset: u64, len: usize) -> io::Result<()> {
         let is_first = !fault.is_used_up.swap(true, SeqCst);
         if is_first || fault.failing == Failing::Always {
             fault.failed.fetch_add(1, SeqCst);
-            return Err(io::Error::from_raw_os_error(EIO));
+            return Err(io::Error::from_raw_os_error(fault.error));
         }
     }
     Ok(())
 }
 
-/// The error of a disk that can't read a sector.
+/// The error of a disk that can't read a sector, `EIO`.
 const EIO: i32 = 5;
+
+/// The error of a disk that is gone, `ENXIO`, which has this number on Linux and on macOS.
+pub const NO_DEVICE: i32 = 6;
 
 /// Checks a read that starts where the file is now.
 pub(crate) fn check_here(file: &File, len: usize) -> io::Result<()> {

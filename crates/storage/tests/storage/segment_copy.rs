@@ -313,3 +313,75 @@ proptest! {
         }
     }
 }
+
+/// Reads that the disk can't do, in the middle of the segment that is copied.
+#[cfg(all(unix, feature = "test-hooks"))]
+mod read_faults {
+    use std::{fs, ops::Range};
+
+    use nova_storage::{
+        StorageError, copy_segment,
+        read_faults::{Failing, NO_DEVICE, fail_reads, fail_reads_with},
+        verify_segment,
+    };
+
+    use super::{NUMBER, Setup, never_expired};
+    use crate::layout::{self, NEWEST, PLAIN, VERSIONS, sample};
+
+    fn first_block(setup: &Setup) -> Range<u64> {
+        let mut series = setup.segment.series();
+        let block = series
+            .next()
+            .unwrap()
+            .blocks(i64::MIN, i64::MAX)
+            .next()
+            .unwrap();
+        block.file_range()
+    }
+
+    /// A block the disk can't read becomes zeros in the copy, so that every other block keeps its place, and it is
+    /// counted. The copy says what it lacks: it never counts as whole.
+    #[test]
+    fn a_block_the_disk_cant_read_is_copied_as_zeros_and_counted() {
+        for version in VERSIONS {
+            let setup = Setup::new(layout::segment(version, &sample(), &PLAIN));
+            let block = first_block(&setup);
+            let fault = fail_reads(setup.segment.path(), block.clone(), Failing::Always);
+            let copied = setup.copy(never_expired);
+            assert_eq!(copied.entry.damaged_blocks, 1);
+            assert_eq!(fault.failed(), 1);
+            let contents = setup.copied();
+            let range = usize::try_from(block.start).unwrap()..usize::try_from(block.end).unwrap();
+            assert!(contents[range.clone()].iter().all(|&byte| byte == 0));
+            let mut expected = setup.contents.clone();
+            expected[range].fill(0);
+            assert!(contents == expected);
+            let report = verify_segment(&setup.path()).unwrap();
+            assert_eq!(report.damage.len(), 1);
+        }
+    }
+
+    /// Any other error of the disk, such as one that is gone, ends the copy. It names the segment, and no part of a
+    /// copy is left behind as if it were one.
+    #[test]
+    fn another_error_of_the_disk_ends_the_copy_and_leaves_none() {
+        let setup = Setup::new(layout::segment(NEWEST, &sample(), &PLAIN));
+        let path = setup.segment.path().to_owned();
+        let _fault = fail_reads_with(&path, first_block(&setup), Failing::Always, NO_DEVICE);
+        let copied = copy_segment(
+            &setup.segment,
+            setup.directory.path(),
+            never_expired,
+            |_| true,
+        );
+        let error = copied.unwrap_err();
+        let is_gone = matches!(&error, StorageError::Io { path: named, source }
+            if *named == path && source.raw_os_error() == Some(NO_DEVICE));
+        assert!(is_gone, "{error}");
+        let left = fs::read_dir(setup.directory.path().join("segments"))
+            .unwrap()
+            .count();
+        assert_eq!(left, 0);
+        assert!(!setup.path().exists(), "{NUMBER}");
+    }
+}
