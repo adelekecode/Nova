@@ -199,7 +199,16 @@ impl Roller {
             waiter,
         }));
         loop {
-            let failure = match self.work() {
+            // Everything the thread does in one turn: calculating and storing values, recording rounds, telling
+            // replicas, and calculating again after deletions.
+            let started = Instant::now();
+            let result = self.work();
+            debug!(
+                busy = matches!(result, Ok(true)),
+                took = ?started.elapsed(),
+                "the rollup thread worked"
+            );
+            let failure = match result {
                 Ok(is_busy) if is_busy => None,
                 Ok(_) => {
                     shared.rollup_signals.note_quiet();
@@ -403,6 +412,7 @@ impl Roller {
         }
 
         work.last_round = now.steady;
+        let started = Instant::now();
         let mut round = Round::new(&shared, rule, is_catching_up);
         let result = round.calculate(&next, None);
         work.refused.append(&mut round.refused);
@@ -421,6 +431,7 @@ impl Roller {
         debug!(
             rollup = rule.rollup.name,
             segments = next.len(),
+            took = ?started.elapsed(),
             "calculated the values of a rollup"
         );
         let rest = &left.segments[first + next.len()..];

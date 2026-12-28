@@ -205,6 +205,25 @@ write, until Nova refuses one, for three kinds of labels. It prints what Nova co
 fails if the process takes more than 1.3 times `max_memory_bytes`, or if series that exist take no more points then. It
 needs about two minutes and 200 MiB of memory, on macOS or Linux.
 
+## Floods of labels and background work
+
+`python3 scripts/flood.py target/release --work /var/tmp/flood` runs the label flood of `nova-bench` (none, keep,
+stop, churn) three times against the release server, a fresh one with 512 MiB for each, and tables what the other
+clients' writes and reads did before, during and after it, the series it created, when it was refused, and the
+server's memory.
+
+`python3 scripts/background_latency.py target/release/nova-server --work /var/tmp/background` writes and reads on a
+fixed schedule while Nova moves points to disk, merges, removes expired points and calculates a rollup, and compares
+the waits while each of these ran with those while none did. Nova's debug log gives when each ran. It fails if the
+99th percentile while one runs is more than one and a half times that with none, or 1 ms more if that is more.
+
+`python3 scripts/compare_builds.py new=target/release/nova-server old=/var/tmp/old/nova-server --work /var/tmp/ab` runs
+the writing part of the capacity run with two builds on one machine, taking turns, and tables their processor time and
+starts. On shared machines one build varies too much between runs to compare two runs on different machines.
+
+The workflow `capacity.yml`, started by hand with `measure` set to `flood`, `background` or `compare-builds`, runs
+these on Linux.
+
 ## Hours and days
 
 `python3 scripts/soak.py target/release/nova-server --hours 5 --work /var/tmp/soak` writes and reads for as long as it

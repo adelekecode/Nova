@@ -719,17 +719,20 @@ fn a_copy_that_a_cut_ends_is_sent_again() {
     }
 }
 
-/// Counts the bytes of all files in a directory and those in it.
+/// Counts the bytes of all files in a directory and those in it. The server that uses it may delete some meanwhile.
 fn bytes_in(directory: &std::path::Path) -> u64 {
-    let entries = fs::read_dir(directory).unwrap();
+    let gone = |error: &std::io::Error| error.kind() == ErrorKind::NotFound;
+    let entries = match fs::read_dir(directory) {
+        Err(error) if gone(&error) => return 0,
+        entries => entries.unwrap(),
+    };
     entries
         .map(|entry| {
             let entry = entry.unwrap();
-            let metadata = entry.metadata().unwrap();
-            if metadata.is_dir() {
-                bytes_in(&entry.path())
-            } else {
-                metadata.len()
+            match entry.metadata() {
+                Err(error) if gone(&error) => 0,
+                metadata if metadata.as_ref().unwrap().is_dir() => bytes_in(&entry.path()),
+                metadata => metadata.unwrap().len(),
             }
         })
         .sum()
