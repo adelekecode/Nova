@@ -162,12 +162,11 @@ primary. When it comes back, it follows the new primary by itself too. If it can
 Read the changelog for anything about voting: if the new version can't vote together with the old one, the changelog
 says what to do during the upgrade, such as setting `failover = "observe"` on all servers until they are all new.
 
-A group whose takeovers failed many times in a row, as on a full disk, may have no primary, since builds before
-version 3 of the replication protocol could begin a term only up to 1,000 above their last one. Upgrade a server with
-data first then: it takes over by itself. Its terms then rise far at once, so it refuses replicas of the older version
-with `REPLICATION_VERSION`, which says to upgrade them, and they follow by themselves once they are upgraded. Nothing
-else has to be done. Such a server can't go back to an older version: that refuses its `REPLICATION` as newer and
-doesn't start.
+Builds before version 3 of the replication protocol could begin a term only up to 1,000 above their last one, so after
+many elections that nobody won, as on a full disk, the server that the voters elected couldn't take over. This version
+begins any term that the voters elect it in. If its terms then rise by more than 1,000 at once, it refuses replicas of
+the older version with `REPLICATION_VERSION`, which says to upgrade them, and they follow by themselves once they are
+upgraded. Such a server can't go back to an older version: that refuses its `REPLICATION` as newer and doesn't start.
 
 Voters whose term an older build raised almost to the last one, 2^63, can't elect anyone, which `REPLICA` and the log
 say as `NO_TERM_LEFT`. That takes billions of years of elections, or forged messages: set up such a group again.
