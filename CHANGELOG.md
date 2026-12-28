@@ -353,6 +353,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **A merge reads a block again, and sets apart only the segment whose block the disk can't read.** The other
+  segments are merged as before. The segment that was set apart answers queries without that block, and is let back
+  into merges after a pause that starts at a second and doubles up to an hour, so it is merged without a restart once
+  the disk reads it again. `merge_failure` in `/status` names it after a merge fails on it.
 - **A backup and a copy for a replica read a block again before they leave it out.** When the disk can't read part of
   a segment, the copy reads it again at once, after a second and after ten more, and leaves out only what never reads.
   It still counts that block in the backup's `damaged_blocks`, and the replica sees it as damaged. After one part that

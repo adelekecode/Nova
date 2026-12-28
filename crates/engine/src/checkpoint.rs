@@ -6,7 +6,7 @@
 //! RFC 0008 how points expire.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io, mem,
     ops::Range,
     path::PathBuf,
@@ -16,8 +16,9 @@ use std::{
 };
 
 use nova_storage::{
-    CopyCheck, CopyFault, CopyState, Gap, Keep as KeptPoints, ListedSegment, RequiredFiles,
-    Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError, segment_number, store_gaps,
+    BlockFault, CopyCheck, CopyFault, CopyState, Gap, Keep as KeptPoints, ListedSegment,
+    RequiredFiles, Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError,
+    segment_number, store_gaps,
 };
 use nova_types::SeriesKey;
 use tracing::{debug, info, warn};
@@ -680,6 +681,9 @@ pub struct Checkpointer {
     merged: Option<Merged>,
     /// Segments that can't be merged because a part of them is damaged.
     damaged: HashSet<PathBuf>,
+    /// Those of them whose block the disk couldn't read, when each may be merged again, and how long it waited. A disk
+    /// that can read it again later is let back without a restart.
+    unreadable: HashMap<PathBuf, (Instant, Retry)>,
     /// Describes the damage that was found last.
     damage: Option<String>,
     checkpoint_retry: Retry,
@@ -792,6 +796,7 @@ impl Checkpointer {
             oldest_log: first_log,
             merged: None,
             damaged: HashSet::new(),
+            unreadable: HashMap::new(),
             damage: None,
             checkpoint_retry: Retry::up_to(MAX_CHECKPOINT_RETRY),
             checkpoint_at: None,
@@ -1189,6 +1194,7 @@ impl Checkpointer {
             .chain(self.unusable_at)
             .chain(self.later_index_copies.front().map(|(time, _)| *time))
             .chain(self.kept_due())
+            .chain(self.next_let_back())
             .chain(damaged_logs_at)
             .chain(gaps_at)
             .min();
@@ -1240,6 +1246,7 @@ impl Checkpointer {
         // Only an attempt that ends waiting for room asks again.
         self.shared.wait_for_disk_room(Room::default());
         self.gave_up_for_room = None;
+        self.let_back_readable();
         let started = Instant::now();
         let given_up = self.given_up;
         // An earlier attempt may have stopped before this.
@@ -1284,6 +1291,34 @@ impl Checkpointer {
         self.shared
             .signals
             .report(|state| state.relief_at = relief_at);
+    }
+
+    /// Lets segments that were set apart because the disk couldn't read a block be merged again once their pause is over,
+    /// and forgets those that are gone. Their pause doubles each time the block still can't be read.
+    fn let_back_readable(&mut self) {
+        let now = Instant::now();
+        let live: HashSet<_> = {
+            let files = self.shared.lock_files();
+            let segments = files.store.segments().iter();
+            segments.map(|segment| segment.path().to_owned()).collect()
+        };
+        self.unreadable.retain(|path, _| live.contains(path));
+        for (path, (at, _)) in &self.unreadable {
+            if *at <= now {
+                self.damaged.remove(path);
+            }
+        }
+        // A segment that still can't be read is set apart again by the merge that tries it, before the status changes.
+        if self.damaged.is_empty() {
+            self.damage = None;
+        }
+    }
+
+    /// When a segment that the disk couldn't read may be merged again next.
+    fn next_let_back(&self) -> Option<Instant> {
+        let waiting = self.unreadable.iter();
+        let waiting = waiting.filter(|(path, _)| self.damaged.contains(*path));
+        waiting.map(|(_, (at, _))| *at).min()
     }
 
     /// Tries again to remove whole segments that expired, after that failed because the disk is full, if writes have
@@ -2102,6 +2137,12 @@ impl Checkpointer {
                 warn!(%damage, see = "docs/guides/problems/merge-failed.md", "a segment cannot be merged");
                 self.shared.metrics.merge_failures.increment();
                 self.damage = Some(damage.to_string());
+                if damage.fault == BlockFault::Unreadable {
+                    let waiting = self.unreadable.entry(damage.path.clone());
+                    let (at, retry) =
+                        waiting.or_insert_with(|| (Instant::now(), Retry::up_to(MAX_MERGE_RETRY)));
+                    *at = Instant::now() + retry.fail();
+                }
                 self.damaged.insert(damage.path);
                 Ok(Attempt::Over(None))
             }

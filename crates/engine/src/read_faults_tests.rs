@@ -12,7 +12,7 @@ use nova_storage::read_faults::{Failing, fail_reads};
 use tempfile::tempdir;
 
 use crate::{
-    DiskLimits, DiskSegment, Engine, EngineOptions, ReplicationOptions,
+    DiskLimits, DiskSegment, Engine, EngineOptions, Hook, ReplicationOptions,
     checkpoint::{
         Stage,
         tests::{hook, limits, wait_until_idle},
@@ -62,7 +62,7 @@ fn all_points() -> Vec<i64> {
     (0..i64::try_from(FAN_OUT * POINTS).unwrap()).collect()
 }
 
-/// A merge whose read fails once, as over a loose cable, is tried again after a pause, and then has every point.
+/// A merge whose read fails once, as over a loose cable, reads the block again at once, and has every point.
 #[test]
 fn a_merge_whose_read_fails_once_is_tried_again() {
     let directory = tempdir().unwrap();
@@ -72,7 +72,7 @@ fn a_merge_whose_read_fails_once_is_tried_again() {
     wait_until("the merge", || engine.disk_segment_count() == 1);
     wait_until_idle(&engine);
     assert_eq!(fault.failed(), 1);
-    assert_eq!(engine.metrics().merge_failures.get(), 1);
+    assert_eq!(engine.metrics().merge_failures.get(), 0);
     assert_eq!(read(&engine, "cpu"), all_points());
     assert!(!paths[0].exists());
 }
@@ -98,9 +98,19 @@ fn a_merge_that_cant_read_a_block_keeps_the_segments_and_pauses() {
         }
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(failures.len() <= 12, "{failures:?}");
-    let last_pause = failures[failures.len() - 1] - failures[failures.len() - 2];
-    assert!(last_pause >= Duration::from_millis(400), "{failures:?}");
+    // A try reads the block more than once, within a few milliseconds.
+    let mut tries: Vec<Duration> = Vec::new();
+    for failure in failures {
+        if tries
+            .last()
+            .is_none_or(|last| failure - *last > Duration::from_millis(5))
+        {
+            tries.push(failure);
+        }
+    }
+    assert!(tries.len() <= 12, "{tries:?}");
+    let last_pause = tries[tries.len() - 1] - tries[tries.len() - 2];
+    assert!(last_pause >= Duration::from_millis(400), "{tries:?}");
     assert_eq!(engine.disk_segment_count(), FAN_OUT);
     assert!(paths.iter().all(|path| path.exists()));
 
@@ -165,7 +175,8 @@ fn a_backup_reads_a_block_again_and_counts_one_it_cant_read() {
     let merged = engine.shared.read_memory().disk()[0].path().to_owned();
     for (failing, damaged) in [(Failing::Once, 0), (Failing::Always, 1)] {
         let fault = fail_reads(&merged, first_block(&merged), failing);
-        let report = engine.back_up(backups.path(), None).unwrap();
+        let name = format!("{failing:?}");
+        let report = engine.back_up(backups.path(), Some(&name)).unwrap();
         assert!(fault.failed() >= 1);
         assert_eq!(report.contents.damaged_blocks(), damaged, "{failing:?}");
         let checked = nova_storage::check_backup(&report.path).unwrap();
@@ -226,4 +237,68 @@ fn a_copy_for_a_replica_reads_a_block_again_and_says_what_it_lacks() {
         let missing = u64::try_from(missing).unwrap();
         assert_eq!(lacks, (usize::from(missing > 0), missing), "{failing:?}");
     }
+}
+
+/// Writes segments of `cpu` after the ones there are, waiting for each.
+fn more_segments(engine: &Engine, segments: std::ops::Range<usize>) {
+    for segment in segments {
+        let start = i64::try_from(segment * POINTS).unwrap();
+        write(engine, "cpu", start..start + i64::try_from(POINTS).unwrap());
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A segment with a block the disk can't read is set apart, as a damaged one is, and all others are merged. It still
+/// answers queries, without only that block, and once the disk reads the block again it has all its points and is
+/// no longer kept from merging.
+#[test]
+fn a_bad_sector_sets_its_segment_apart_and_others_merge() {
+    let directory = tempdir().unwrap();
+    let paths = segments(directory.path());
+    let fault = fail_reads(&paths[0], first_block(&paths[0]), Failing::Always);
+    // Notes of lost blocks are read again once a day, here at once.
+    let hook = Hook {
+        notes_period: Some(Duration::from_millis(50)),
+        ..Hook::default()
+    };
+    let engine = Engine::open_with_hook(directory.path(), limits(POINTS), hook).unwrap();
+    wait_until("a failed merge", || engine.status().merge_failure.is_some());
+    let failure = engine.status().merge_failure.unwrap();
+    let name = paths[0].file_name().unwrap().to_str().unwrap();
+    assert!(failure.contains(name), "{failure}");
+    more_segments(&engine, FAN_OUT..4 * FAN_OUT);
+    wait_until_idle(&engine);
+    let count = engine.disk_segment_count();
+    assert!(count < 3 * FAN_OUT, "{count}");
+    assert!(paths[0].exists());
+    // Only the block that can't be read is missing, and the answer says so.
+    let found = read(&engine, "cpu");
+    let all: Vec<_> = (0..i64::try_from(4 * FAN_OUT * POINTS).unwrap()).collect();
+    assert!(found.len() < all.len() && found.len() >= all.len() - POINTS);
+    assert!(found.iter().all(|time| all.contains(time)));
+
+    drop(fault);
+    wait_until("every point", || read(&engine, "cpu") == all);
+    wait_until("no failure", || engine.status().merge_failure.is_none());
+}
+
+/// A disk that is gone for a while fails every read. That sets segments apart only until they can be read again:
+/// then they are merged without a restart.
+#[test]
+fn segments_set_apart_while_the_disk_was_gone_merge_once_it_is_back() {
+    let directory = tempdir().unwrap();
+    let paths = segments(directory.path());
+    let faults: Vec<_> = paths
+        .iter()
+        .map(|path| fail_reads(path, 0..u64::MAX, Failing::Always))
+        .collect();
+    let engine = Engine::open_with_limits(directory.path(), limits(POINTS)).unwrap();
+    wait_until("a failed merge", || engine.status().merge_failure.is_some());
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(engine.disk_segment_count(), FAN_OUT);
+    drop(faults);
+    wait_until("the merge", || engine.disk_segment_count() == 1);
+    wait_until_idle(&engine);
+    assert_eq!(read(&engine, "cpu"), all_points());
+    wait_until("no failure", || engine.status().merge_failure.is_none());
 }
