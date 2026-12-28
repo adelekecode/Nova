@@ -4,7 +4,7 @@
 //! what taking over needs doesn't stand, and one that the voters elected but couldn't take over waits longer each time
 //! before it stands again, so that the terms don't run away.
 
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
 
 use nova_replication::{
     Role,
@@ -323,6 +323,63 @@ async fn a_replica_that_cant_store_its_new_role_doesnt_stand() {
     let refused = try_write(again.address, "cpu", 5).await;
     assert!(refused.starts_with("ERR "), "{refused}");
     again.stop().await;
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// The trial of the replica's disk hangs, then panics. A planned promotion leaves the primary as it is, and once the
+/// primary is gone, the replica doesn't stand either time and says why. Once trials pass again, it takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_whose_trial_hangs_or_panics_doesnt_stand() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _,
+    } = voters_ready_to_promote().await;
+    wait_until("the replica has every write", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    let hooks = &replica.hub.as_ref().unwrap().test;
+    hooks.trial_held.store(true, Ordering::Relaxed);
+    let answer = ask(replica.address, &["REPLICA PROMOTE"]).await.remove(0);
+    assert!(
+        answer.starts_with("ERR PROMOTE_FAILED ") && answer.contains("hasn't ended"),
+        "{answer}"
+    );
+    assert_eq!(primary.hub.as_ref().unwrap().role(), Role::Primary);
+    let term = failover_of(&primary).term;
+    primary.stop().await;
+    wait_until("the replica says that its trial runs long", || {
+        failover_of(&replica)
+            .failing
+            .is_some_and(|failing| failing.contains("has run for"))
+    })
+    .await;
+    // The replica would have stood by now.
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(failover_of(&replica).wins, 0);
+    hooks.trial_panics.store(true, Ordering::Relaxed);
+    hooks.trial_held.store(false, Ordering::Relaxed);
+    wait_until("the replica says that its trial panicked", || {
+        failover_of(&replica)
+            .failing
+            .is_some_and(|failing| failing.contains("panicked"))
+    })
+    .await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(failover_of(&replica).wins, 0);
+    for server in [&replica, &witness] {
+        let known = failover_of(server).term;
+        assert!(known <= term, "{known} > {term}");
+    }
+    hooks.trial_panics.store(false, Ordering::Relaxed);
+    wait_until("the replica takes over once trials pass", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    wait_for_write(replica.address, "cpu", 4).await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
     replica.stop().await;
     witness.stop().await;
 }

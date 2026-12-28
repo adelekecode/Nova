@@ -79,6 +79,9 @@ const TRY_AGAIN_MS: Millis = 250;
 /// at most. The pause doubles with each takeover that fails in a row, so that another replica can win meanwhile.
 const FIRST_TAKEOVER_PAUSE_MS: Millis = 500;
 const MAX_TAKEOVER_PAUSE_MS: Millis = 4_000;
+/// How long a trial may run before this server doesn't stand until it ends: a healthy disk takes milliseconds, and one
+/// that hangs couldn't store the new role either.
+pub(super) const TRIAL_SLOW_MS: Millis = 1_000;
 /// The name of the file that a trial writes next to `REPLICATION`, and its size: one block, as `REPLICATION.new`.
 pub(super) const TRIAL_FILE_NAME: &str = "REPLICATION.try";
 const TRIAL_BYTES: usize = 4096;
@@ -502,6 +505,15 @@ struct Readiness {
     stand_after: Millis,
 }
 
+impl Readiness {
+    /// For how long the trial that runs now has run, once that is [`TRIAL_SLOW_MS`] or more: the disk may hang, so the
+    /// last trial that passed says nothing anymore.
+    fn slow_for(&self, now: Millis) -> Option<Millis> {
+        let ran = now.saturating_sub(self.tried_at?);
+        (self.trying && ran >= TRIAL_SLOW_MS).then_some(ran)
+    }
+}
+
 /// A request to stand at once, and where the voter task answers with the term that this replica won.
 struct Stand {
     force: bool,
@@ -652,7 +664,10 @@ impl Voting {
     /// pause after a takeover that failed holds it.
     fn ready_to_stand(&self, now: Millis) -> bool {
         let readiness = self.lock_readiness();
-        readiness.tried && readiness.trial_failed.is_none() && now >= readiness.stand_after
+        readiness.tried
+            && readiness.trial_failed.is_none()
+            && readiness.slow_for(now).is_none()
+            && now >= readiness.stand_after
     }
 
     /// Starts a trial of what taking over needs on a thread for blocking work, if this server may stand and one is due:
@@ -691,7 +706,10 @@ impl Voting {
         drop(readiness);
         let hub = Arc::clone(hub);
         tokio::task::spawn_blocking(move || {
-            let tried = hub.try_storage();
+            // A trial that panics fails like one that finds no room, and the next one begins in time.
+            let tried =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.try_storage()))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the trial panicked")));
             if let Some(voting) = hub.voting.as_ref() {
                 voting.lock_readiness().trying = false;
                 voting.note_trial(tried.as_ref().map_err(|error| format!("{error:#}")).err());
@@ -746,6 +764,12 @@ impl Voting {
     /// Says why this server doesn't stand as far as the disk goes, if it doesn't.
     fn not_ready(&self, now: Millis) -> Option<String> {
         let readiness = self.lock_readiness();
+        if let Some(ms) = readiness.slow_for(now) {
+            return Some(format!(
+                "a trial of what taking over needs has run for {ms} ms, so this server doesn't stand for primary until \
+                 it ends"
+            ));
+        }
         if let Some(error) = &readiness.trial_failed {
             return Some(format!(
                 "this server can't store what taking over needs, so it doesn't stand for primary: {error}"
@@ -1792,6 +1816,16 @@ impl Hub {
     ///
     /// Fails when the file can't be written or made durable, as on a full disk.
     pub(super) fn try_storage(&self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        {
+            while self.test.trial_held.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !self.test.trial_panics.load(Ordering::Relaxed),
+                "a test makes the trial panic"
+            );
+        }
         let path = self.directory().join(TRIAL_FILE_NAME);
         let tried = (|| -> io::Result<()> {
             let mut file = nova_engine::create_replacing(&path)?;

@@ -816,7 +816,9 @@ pub struct Hub {
     #[cfg(test)]
     pub(super) free_bytes: std::sync::Mutex<Option<u64>>,
     /// Whether tests keep a replaced server from following the new primary by itself, which most tests of a replaced
-    /// server need. Tests of that let it.
+    /// server need. It is true by default in tests: a replaced server then stays replaced, whatever the voters chose. A
+    /// test of what a replaced server does by itself releases it with `let_rejoin` in the tests, as servers outside of
+    /// tests always are.
     #[cfg(test)]
     pub(super) rejoin_held: AtomicBool,
     /// Whether tests make setting changes aside for a rejoin fail, as a disk that is full.
@@ -1812,6 +1814,9 @@ pub(super) struct TestHooks {
     pub successor_cant_connect: AtomicBool,
     /// The positions of replicas that went on without a comparison, and who lacked the checksum.
     pub uncompared: Mutex<Vec<(u64, String)>>,
+    /// Whether a trial of what taking over needs waits before it begins, as on a disk that hangs, and whether it panics.
+    pub trial_held: AtomicBool,
+    pub trial_panics: AtomicBool,
 }
 
 /// What tests make a server speak, as a build of another version.

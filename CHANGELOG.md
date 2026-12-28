@@ -555,7 +555,9 @@ Nova has not had a release yet.
   asks the primary to hand over. While that fails, as on a full disk, it doesn't stand, `REPLICA PROMOTE` fails and
   the primary stays the primary, and `REPLICA` shows `failover_failing=true` with the reason. Once there is room, it
   stands again within a second. If the voters elect it and it still can't take over, it waits half a second before it
-  stands again, and twice as long after each such failure, up to 4 seconds.
+  stands again, and twice as long after each such failure, up to 4 seconds. A trial that hasn't ended after a second,
+  as on a disk that hangs, counts as a failure too: the replica doesn't stand until it ends, whatever an earlier trial
+  found, `REPLICA PROMOTE` fails, and `REPLICA` says for how long the trial has run.
 
 - **A new `audit_file` is on the disk before its first line is confirmed.** The name of a new file was synchronized
   after its first line, so a loss of power could take the line with it although the client had its answer. And if

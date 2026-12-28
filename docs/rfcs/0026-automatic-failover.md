@@ -268,7 +268,9 @@ over, and the primary stays the primary if it fails. While the last trial failed
 there is room. If the trial passed and taking over still fails, the replica doesn't stand for half a second, then
 1, 2 and at most 4 seconds after each failure in a row, so that another replica can win meanwhile and the terms don't
 run away. A trial takes under a millisecond on an SSD, and adds nothing to the time below, since it runs while the
-replica waits for the lease.
+replica waits for the lease. A trial that runs for a second counts as failed, as on a disk that hangs, whatever an
+earlier trial found: the replica doesn't stand until it ends, `REPLICA` shows for how long it has run, and
+`REPLICA PROMOTE` fails. A trial that panics fails like one that finds no room, so the next one starts in time.
 
 ### How long it takes
 

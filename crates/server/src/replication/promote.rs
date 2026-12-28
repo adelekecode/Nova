@@ -206,6 +206,24 @@ impl Hub {
         self.promote(true, held).await
     }
 
+    /// Tries on a thread for blocking work whether this server can store what taking over needs, and fails once the
+    /// trial has run for as long as a healthy disk never takes.
+    async fn try_storage_in_time(self: &Arc<Self>) -> Result<(), String> {
+        let hub = Arc::clone(self);
+        let limit = Duration::from_millis(super::failover::TRIAL_SLOW_MS);
+        let trial = tokio::task::spawn_blocking(move || hub.try_storage());
+        match tokio::time::timeout(limit, trial).await {
+            Ok(ended) => ended
+                .map_err(anyhow::Error::from)
+                .and_then(|tried| tried)
+                .map_err(|error| format!("{error:#}")),
+            Err(_) => Err(format!(
+                "the trial hasn't ended after {} ms, as on a disk that hangs",
+                limit.as_millis()
+            )),
+        }
+    }
+
     /// Promotes this server for a person, and returns what the log says and what the answer adds to `OK`: for a replica
     /// that goes on with its old data, what it lacks. A forced promotion of a replica holds its old data until it is
     /// over, also while a copy is being received.
@@ -284,12 +302,7 @@ impl Hub {
         }
         if !force {
             // The primary would hand over, and this replica couldn't take over: the primary stays the primary.
-            let hub = Arc::clone(self);
-            let tried = tokio::task::spawn_blocking(move || hub.try_storage())
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|tried| tried)
-                .map_err(|error| format!("{error:#}"));
+            let tried = self.try_storage_in_time().await;
             if let Some(voting) = self.voting.as_ref() {
                 voting.note_trial(tried.as_ref().err().cloned());
             }
