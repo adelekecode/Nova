@@ -158,16 +158,10 @@ On this machine, `npm run dev:admin` shows it at <http://localhost:4410>, beside
 ## Test
 
 ```bash
-node --test nova-console/server/test/console.test.mjs
-node --test nova-console/server/test/ending.test.mjs
-node --test nova-console/server/test/restore.test.mjs
-node --test nova-console/server/test/failing.test.mjs
-node --test nova-console/server/test/keeping.test.mjs
-node --test nova-console/server/test/activity.test.mjs
-node --test nova-console/server/test/admin.test.mjs
+node --test --test-concurrency=1 "nova-console/server/test/*.test.mjs"
 ```
 
-This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`.
+This starts everything with empty data and uses it as people and programs would. It needs the same programs as `local.mjs`. Every file there also runs by itself.
 
 ```bash
 cd nova-console/server && cargo test
