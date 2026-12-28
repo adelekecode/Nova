@@ -6,8 +6,8 @@ Use [go-redis](https://github.com/redis/go-redis), the usual Redis client:
 go get github.com/redis/go-redis/v9
 ```
 
-This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Use a new one: it
-writes to `temperature` and `clicks`, and **deletes what is older than 30 days** in `temperature`.
+This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Its metrics begin
+with `nova_example_`, so it changes no data of yours.
 
 ```go
 package main
@@ -30,8 +30,8 @@ func main() {
 	defer nova.Close()
 
 	// A series is a name with labels. Times are in milliseconds since 1970.
-	kitchen := `temperature{room="kitchen"}`
-	cellar := `temperature{room="cellar"}`
+	kitchen := `nova_example_temperature{room="kitchen"}`
+	cellar := `nova_example_temperature{room="cellar"}`
 	minute := 60_000
 	day := int(time.Now().Unix()) / 86_400 * 86_400_000 // Midnight today, in UTC.
 	end := day + 60*minute - 1                          // The end of the first hour.
@@ -50,7 +50,7 @@ func main() {
 	// Write thousands of points in one pipeline.
 	_, err := nova.Pipelined(ctx, func(pipeline redis.Pipeliner) error {
 		for second := range 3600 {
-			pipeline.TSAdd(ctx, "clicks", day+second*1000, 2)
+			pipeline.TSAdd(ctx, "nova_example_clicks", day+second*1000, 2)
 		}
 		return nil
 	})
@@ -71,7 +71,8 @@ func main() {
 	}
 	fmt.Println("kitchen", read(kitchen, nil))
 	fmt.Println("average", read(kitchen, &redis.TSRangeOptions{Aggregator: redis.Avg, BucketDuration: 60 * minute}))
-	fmt.Println("clicks", read("clicks", &redis.TSRangeOptions{Aggregator: redis.Sum, BucketDuration: 30 * minute}))
+	halfHours := &redis.TSRangeOptions{Aggregator: redis.Sum, BucketDuration: 30 * minute}
+	fmt.Println("clicks", read("nova_example_clicks", halfHours))
 
 	// Find series by label.
 	found, err := nova.TSMGet(ctx, []string{"room=(kitchen,cellar)"}).Result()
@@ -83,8 +84,8 @@ func main() {
 		fmt.Println("newest", name, newest[1])
 	}
 
-	// Use Nova's own commands. This one combines all rooms: SERIES 1 temperature 1 <time> <value>, or SERIES 0.
-	answer, err := nova.Do(ctx, "QUERY", "temperature", day, end, "MAX", "COMBINED").Text()
+	// Use Nova's own commands. This one combines all rooms: SERIES 1 <metric> 1 <time> <value>, or SERIES 0.
+	answer, err := nova.Do(ctx, "QUERY", "nova_example_temperature", day, end, "MAX", "COMBINED").Text()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -97,12 +98,12 @@ func main() {
 	}
 
 	// Keep temperatures for 30 days.
-	if err := nova.Do(ctx, "RETENTION", "SET", "temperature", "30d").Err(); err != nil {
+	if err := nova.Do(ctx, "RETENTION", "SET", "nova_example_temperature", "30d").Err(); err != nil {
 		log.Fatal(err)
 	}
 
 	// An error of the server is a redis.Error, and its text starts with a code.
-	if err := nova.TSGet(ctx, `temperature{room="attic"}`).Err(); err != nil {
+	if err := nova.TSGet(ctx, `nova_example_temperature{room="attic"}`).Err(); err != nil {
 		fmt.Println("error", err)
 	}
 }
@@ -114,8 +115,8 @@ It prints:
 kitchen [20 21 25]
 average [22]
 clicks [3600 3600]
-newest temperature{room="cellar"} 12
-newest temperature{room="kitchen"} 25
+newest nova_example_temperature{room="cellar"} 12
+newest nova_example_temperature{room="kitchen"} 25
 warmest 25
 error ERR TSDB: the key does not exist
 ```
@@ -130,10 +131,10 @@ error ERR TSDB: the key does not exist
   `pool := x509.NewCertPool()` with `pool.AppendCertsFromPEM(...)`, and use `&tls.Config{RootCAs: pool}`.
 - **An error of `TSMAdd` doesn't mean that nothing was stored.** It is that of the first point that was refused, such as
   for a wrong name. The others are stored.
-- **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for each
-  one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the server can't
-  read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them. Splitting at
-  spaces only works while no label's value has one, so for queries `BY` a label, use [HTTP with
+- **`QUERY` answers with one line of text**, here `SERIES 1 nova_example_temperature 1 <time> <value>`: how many series,
+  and for each one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the
+  server can't read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them.
+  Splitting at spaces only works while no label's value has one, so for queries `BY` a label, use [HTTP with
   JSON](../../docs/HTTP.md). [Queries](../../docs/COMMANDS.md#queries) has all of it.
 - **Rights.** A [user](../../docs/OPERATIONS.md#users) needs `write` to write, `read` to read, and `admin` for
   `RETENTION SET` as above. `NOPERM` says that one is missing.

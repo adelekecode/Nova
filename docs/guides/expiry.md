@@ -11,10 +11,11 @@ Put it in the [settings](settings.md), and restart the server:
 retention = "30d"
 ```
 
-The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. To try this guide, you can also set it for one start:
+The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. To try this guide, set it for one start. **Use a new directory**,
+since Nova deletes older points from the one it has:
 
 ```bash
-nova-server --retention 30d
+nova-server --data-dir ./practice --retention 30d
 ```
 
 The age of a point counts from its own timestamp, and not from when it was written.

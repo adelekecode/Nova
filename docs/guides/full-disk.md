@@ -37,8 +37,9 @@ You don't have to stop Nova for this. Go through the list until writes work agai
 1. **Delete what doesn't belong to Nova,** such as old logs, downloads, or copies of databases. `df -h` shows how full
    each disk is, and `du -sh *` what takes the space in a directory. **Never delete files from Nova's data directory
    yourself.**
-2. **Keep points for a shorter time.** [Set a limit](expiry.md), for example `nova-cli RETENTION SET cpu 30d`. Nova
-   waits 10 minutes before it deletes anything, in case it was a mistake, and looks for expired points once a minute.
+2. **Keep points for a shorter time.** [Set a limit](expiry.md), for example `nova-cli RETENTION SET cpu 30d`. With
+   `EXPLAIN` in front, it only says how many points that would remove. Nova waits 10 minutes before it deletes anything,
+   in case it was a mistake, and looks for expired points once a minute.
 3. **[Delete](deleting.md) what nobody needs,** such as series from a test.
 4. **Make the disk larger,** or move to a larger one as below.
 

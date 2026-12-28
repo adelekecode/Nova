@@ -28,6 +28,9 @@ every detail: [commands](../COMMANDS.md), [running a server](../OPERATIONS.md), 
 For programs, there are guides for [Python, TypeScript, Go, and Java](../../clients/README.md), and for
 [Rust](../../crates/client/README.md).
 
+**To practice, use a machine on which no other Nova runs.** `nova-cli` talks to the server on port 7422, whichever it
+is, and some guides delete points or set limits.
+
 The guides write `nova-server` and `nova-cli`, as after [installing](installing.md) them. With Docker, `nova-cli` is in
 the container: write `docker compose exec nova nova-cli` in its place, and [`docker compose run --rm
 nova`](../OPERATIONS.md#with-docker) in place of `nova-server`. As a service, commands that open the data directory

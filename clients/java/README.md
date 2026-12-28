@@ -10,8 +10,8 @@ Use [Jedis](https://github.com/redis/jedis), a usual Redis client:
 </dependency>
 ```
 
-This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Use a new one: it
-writes to `temperature` and `clicks`, and **deletes what is older than 30 days** in `temperature`.
+This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Its metrics begin
+with `nova_example_`, so it changes no data of yours.
 
 ```java
 import java.util.List;
@@ -31,8 +31,8 @@ public class Guide {
   public static void main(String[] args) {
     try (var nova = RedisClient.create("localhost", 7422)) {
       // A series is a name with labels. Times are in milliseconds since 1970.
-      String kitchen = "temperature{room=\"kitchen\"}";
-      String cellar = "temperature{room=\"cellar\"}";
+      String kitchen = "nova_example_temperature{room=\"kitchen\"}";
+      String cellar = "nova_example_temperature{room=\"cellar\"}";
       long minute = 60_000;
       long day = System.currentTimeMillis() / 86_400_000 * 86_400_000; // Midnight today, in UTC.
       long end = day + 60 * minute - 1; // The end of the first hour.
@@ -49,7 +49,7 @@ public class Guide {
       // Write thousands of points in one pipeline.
       try (var pipeline = nova.pipelined()) {
         for (int second = 0; second < 3600; second++) {
-          pipeline.tsAdd("clicks", day + second * 1000, 2);
+          pipeline.tsAdd("nova_example_clicks", day + second * 1000, 2);
         }
         check(pipeline.syncAndReturnAll());
       }
@@ -58,26 +58,26 @@ public class Guide {
       var hour = TSRangeParams.rangeParams(day, end);
       print("kitchen", nova.tsRange(kitchen, hour));
       print("average", nova.tsRange(kitchen, hour.aggregation(AggregationType.AVG, 60 * minute)));
-      print("clicks", nova.tsRange("clicks", hour.aggregation(AggregationType.SUM, 30 * minute)));
+      print("clicks", nova.tsRange("nova_example_clicks", hour.aggregation(AggregationType.SUM, 30 * minute)));
 
       // Find series by label.
       var found = nova.tsMGet(TSMGetParams.multiGetParams(), "room=(kitchen,cellar)");
       new TreeMap<>(found).forEach((name, newest) ->
           System.out.println("newest " + name + " " + newest.getElement().getValue()));
 
-      // Use Nova's own commands. This one combines all rooms: SERIES 1 temperature 1 <time> <value>, or SERIES 0.
-      var answer = List.of(send(nova, "QUERY", "temperature", day, end, "MAX", "COMBINED").split(" "));
+      // Use Nova's own commands. This one combines all rooms: SERIES 1 <metric> 1 <time> <value>, or SERIES 0.
+      var answer = List.of(send(nova, "QUERY", "nova_example_temperature", day, end, "MAX", "COMBINED").split(" "));
       System.out.println("warmest " + (answer.get(1).equals("1") ? answer.get(5) : "unknown"));
       if (answer.contains("INCOMPLETE")) {
         System.out.println("The server can't read some of the points.");
       }
 
       // Keep temperatures for 30 days.
-      send(nova, "RETENTION", "SET", "temperature", "30d");
+      send(nova, "RETENTION", "SET", "nova_example_temperature", "30d");
 
       // An error of the server is a JedisDataException.
       try {
-        nova.tsGet("temperature{room=\"attic\"}");
+        nova.tsGet("nova_example_temperature{room=\"attic\"}");
       } catch (JedisDataException error) {
         System.out.println("error " + error.getMessage());
       }
@@ -110,8 +110,8 @@ It prints:
 kitchen [20.0, 21.0, 25.0]
 average [22.0]
 clicks [3600.0, 3600.0]
-newest temperature{room="cellar"} 12.0
-newest temperature{room="kitchen"} 25.0
+newest nova_example_temperature{room="cellar"} 12.0
+newest nova_example_temperature{room="kitchen"} 25.0
 warmest 25
 error ERR TSDB: the key does not exist
 ```
@@ -129,10 +129,10 @@ error ERR TSDB: the key does not exist
   for a wrong name, nothing is thrown, and the others are stored. Take the answers of `tsMAdd` as `Object`: although it
   promises a `List<Long>`, an error in it is a `JedisDataException`, so `for (Long time : answers)` ends with a
   `ClassCastException`. After `pipeline.sync()`, only `get()` on each `Response` shows an error.
-- **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for each
-  one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the server can't
-  read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them. Splitting at
-  spaces only works while no label's value has one, so for queries `BY` a label, use [HTTP with
+- **`QUERY` answers with one line of text**, here `SERIES 1 nova_example_temperature 1 <time> <value>`: how many series,
+  and for each one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the
+  server can't read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them.
+  Splitting at spaces only works while no label's value has one, so for queries `BY` a label, use [HTTP with
   JSON](../../docs/HTTP.md). [Queries](../../docs/COMMANDS.md#queries) has all of it.
 - **Rights.** A [user](../../docs/OPERATIONS.md#users) needs `write` to write, `read` to read, and `admin` for
   `RETENTION SET` as above. `NOPERM` says that one is missing.

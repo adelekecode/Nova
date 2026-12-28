@@ -6,8 +6,8 @@ Use [node-redis](https://github.com/redis/node-redis), the usual Redis client:
 npm install redis
 ```
 
-This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Use a new one: it
-writes to `temperature` and `clicks`, and **deletes what is older than 30 days** in `temperature`.
+This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Its metrics begin
+with `nova_example_`, so it changes no data of yours.
 
 ```typescript
 import { createClient } from "redis";
@@ -18,8 +18,8 @@ nova.on("error", (error) => console.error("connection:", error.message));
 await nova.connect();
 
 // A series is a name with labels. Times are in milliseconds since 1970.
-const kitchen = 'temperature{room="kitchen"}';
-const cellar = 'temperature{room="cellar"}';
+const kitchen = 'nova_example_temperature{room="kitchen"}';
+const cellar = 'nova_example_temperature{room="cellar"}';
 const minute = 60_000;
 const day = Math.floor(Date.now() / 86_400_000) * 86_400_000; // Midnight today, in UTC.
 const end = day + 60 * minute - 1; // The end of the first hour.
@@ -37,7 +37,7 @@ for (const answer of stored) if (answer instanceof Error) throw answer;
 
 // Write thousands of points. The client sends together what you ask for at the same time.
 const seconds = Array.from({ length: 3600 }, (_, second) => second);
-await Promise.all(seconds.map((second) => nova.ts.add("clicks", day + second * 1000, 2)));
+await Promise.all(seconds.map((second) => nova.ts.add("nova_example_clicks", day + second * 1000, 2)));
 
 // Read a range, averages per hour, and sums per half an hour.
 const values = (points: { value: number }[]) => points.map((point) => point.value);
@@ -45,7 +45,7 @@ console.log("kitchen", values(await nova.ts.range(kitchen, day, end)));
 console.log("average", values(await nova.ts.range(kitchen, day, end, {
   AGGREGATION: { type: "AVG", timeBucket: 60 * minute },
 })));
-console.log("clicks", values(await nova.ts.range("clicks", day, end, {
+console.log("clicks", values(await nova.ts.range("nova_example_clicks", day, end, {
   AGGREGATION: { type: "SUM", timeBucket: 30 * minute },
 })));
 
@@ -54,19 +54,19 @@ for (const [name, { sample }] of Object.entries(await nova.ts.mGet("room=(kitche
   console.log("newest", name, sample?.value);
 }
 
-// Use Nova's own commands. All words have to be text. This one combines all rooms: SERIES 1 temperature 1 <time>
+// Use Nova's own commands. All words have to be text. This one combines all rooms: SERIES 1 <metric> 1 <time>
 // <value>, or SERIES 0.
 const answer = String(await nova.sendCommand(
-  ["QUERY", "temperature", String(day), String(end), "MAX", "COMBINED"])).split(" ");
+  ["QUERY", "nova_example_temperature", String(day), String(end), "MAX", "COMBINED"])).split(" ");
 console.log("warmest", answer[1] === "1" ? answer[5] : "unknown");
 if (answer.includes("INCOMPLETE")) console.log("The server can't read some of the points.");
 
 // Keep temperatures for 30 days.
-await nova.sendCommand(["RETENTION", "SET", "temperature", "30d"]);
+await nova.sendCommand(["RETENTION", "SET", "nova_example_temperature", "30d"]);
 
 // An error of the server rejects the promise.
 try {
-  await nova.ts.get('temperature{room="attic"}');
+  await nova.ts.get('nova_example_temperature{room="attic"}');
 } catch (error) {
   console.log("error", (error as Error).message);
 }
@@ -80,8 +80,8 @@ It prints:
 kitchen [ 20, 21, 25 ]
 average [ 22 ]
 clicks [ 3600, 3600 ]
-newest temperature{room="cellar"} 12
-newest temperature{room="kitchen"} 25
+newest nova_example_temperature{room="cellar"} 12
+newest nova_example_temperature{room="kitchen"} 25
 warmest 25
 error ERR TSDB: the key does not exist
 ```
@@ -99,9 +99,9 @@ Redis, writes in batches, and keeps points while the server is away.
   yourself](../../docs/guides/network.md#2-make-a-certificate), add
   `socket: { tls: true, ca: readFileSync("cert.pem") }`, with `readFileSync` from `node:fs`.
 - **`mAdd` doesn't reject its promise if single points are refused**, such as for a wrong name. The others are stored.
-- **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for
-  each one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the server
-  can't read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them.
+- **`QUERY` answers with one line of text**, here `SERIES 1 nova_example_temperature 1 <time> <value>`: how many series,
+  and for each one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the
+  server can't read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them.
   Splitting at spaces only works while no label's value has one, so for queries `BY` a label, use our package.
   [Queries](../../docs/COMMANDS.md#queries) has all of it.
 - **Rights.** A [user](../../docs/OPERATIONS.md#users) needs `write` to write, `read` to read, and `admin` for

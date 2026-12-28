@@ -93,7 +93,8 @@ The database is complete. Before you start the server:
 ...
 ```
 
-[As a service, with Docker, and with replicas](../OPERATIONS.md#restoring-a-backup), the steps are others.
+[As a service, with Docker, and with replicas](../OPERATIONS.md#restoring-a-backup), the steps are others. A service
+can't open files that root restored.
 
 Start the server with the restored directory, and look:
 
