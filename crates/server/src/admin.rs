@@ -12,6 +12,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+pub use file::Added;
 use file::Writer;
 pub use file::{PATIENCE, Written, check_audit_file, record_offline};
 use nova_protocol::{
@@ -191,9 +193,7 @@ impl Audit {
 
     /// Does the same as [`Audit::new`] with something else that writes the lines.
     #[cfg(test)]
-    pub fn with_writer(
-        write: impl FnMut(Option<&str>) -> std::io::Result<()> + Send + 'static,
-    ) -> Self {
+    pub fn with_writer(write: impl FnMut(&[String]) -> file::Added + Send + 'static) -> Self {
         Self {
             file: Some(Writer::start_with("audit.json".into(), write)),
             ..Self::default()
