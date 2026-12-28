@@ -546,7 +546,7 @@ pub async fn webhook(
         .await?;
     // Only a newer event of the same subscription changes what is stored, as they can arrive in any order. Whose it is
     // never changes, because Bachs has that from the checkout.
-    transaction
+    let changed = transaction
         .execute(
             "INSERT INTO billing_subscriptions (user_id, customer_id, subscription_id, product_id, status,
                  current_period_end, cancel_at_period_end, changed_at)
@@ -571,6 +571,21 @@ pub async fn webhook(
             ],
         )
         .await?;
+    if changed == 0 {
+        let query = "SELECT user_id FROM billing_subscriptions WHERE subscription_id = $1 AND user_id <> $2";
+        let other = transaction
+            .query_opt(query, &[&subscription, &user])
+            .await?;
+        if let Some(owner) = other.map(|row| row.get::<_, Uuid>(0)) {
+            warn!(
+                event = event.id,
+                subscription,
+                named = %user,
+                %owner,
+                "an event names another person than the one who has this subscription, so it changed nothing"
+            );
+        }
+    }
     match customers {
         // Whoever runs the console has to look at these in Bachs' dashboard.
         None if GIVES_ACCESS.contains(&&*status) => error!(

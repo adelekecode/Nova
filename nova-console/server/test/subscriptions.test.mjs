@@ -130,6 +130,7 @@ test("subscriptions that end at the same moment take Pro with them", async () =>
     assert.equal(await planOf(bola), "pro");
     await Promise.all(ids.map((id) => tell(BOLA, id, "canceled", { at: at + 1, customer: `cus_${id}` })));
     assert.deepEqual([sql(`SELECT count(*) FROM main_subscriptions WHERE user_id = '${BOLA}' AND status <> 'canceled'`), before16.of(BOLA).split("|")[1]], ["0", "canceled"]);
+    assert.equal(await planOf(bola), "free");
   }
 });
 
@@ -137,6 +138,10 @@ test("a subscription stays with the person who made it", async () => {
   await tell(BOLA, "sub_a", "canceled", { at: 200 });
   assert.deepEqual(stored(ADA), ["sub_a|active"]);
   assert.deepEqual([await planOf(ada), await planOf(bola)], ["pro", "free"]);
+  // That should never happen, so the log says it, but only for this event. The others were only late.
+  const warnings = log.replace(/\x1b\[\d*m/g, "").split("\n").filter((line) => line.includes("an event names another person"));
+  assert.equal(warnings.length, 1, log);
+  for (const part of ["evt_sub_a_canceled_200", "sub_a", `named=${BOLA}`, `owner=${ADA}`]) assert.ok(warnings[0].includes(part), warnings[0]);
 });
 
 test("the program from before can run beside this one", async () => {
