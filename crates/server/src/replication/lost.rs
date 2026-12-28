@@ -102,7 +102,8 @@ impl LostCopy {
         Some(Self {
             is_asked,
             next_ms: next()?.parse().ok()?,
-            wait_ms: next()?.parse().ok()?,
+            // Never a wait longer than the one that Nova writes, which a file can't make longer either.
+            wait_ms: next()?.parse::<u64>().ok()?.min(WEEK_MS),
         })
     }
 
@@ -254,6 +255,17 @@ mod tests {
 
     fn since(ago_ms: u64) -> Option<i64> {
         i64::try_from(NOW - ago_ms).ok()
+    }
+
+    /// A file can't make a replica wait longer than a week before it asks again.
+    #[test]
+    fn a_file_never_makes_the_wait_longer() {
+        let text = format!("0\n{max}\n{max}\n", max = u64::MAX);
+        let mut lost = LostCopy::decode(&text).unwrap();
+        assert_eq!(lost.wait_ms, WEEK_MS);
+        assert_eq!(lost.is_due(since(FAILED_FOR_MS), NOW), (false, true));
+        assert_eq!(lost.next_ms, NOW + WEEK_MS);
+        assert!(lost.is_due(since(FAILED_FOR_MS), NOW + WEEK_MS).0);
     }
 
     #[test]

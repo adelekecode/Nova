@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::fs::File::sync_all", reason = "use nova_engine::durable, so that tests know what is durable" },
+    { path = "std::fs::File::sync_data", reason = "use nova_engine::durable, so that tests know what is durable" },
+]

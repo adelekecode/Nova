@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use nova_engine::{
     CheckedSegment, Gap, LimitFile, LogReport, LogStart, Loss, Losses, LostBlock,
     MisdescribedBlock, RepairOptions, RepairedSegment, StorageError, UnclearStart, UnknownRecords,
-    UtcTime, WaitingSegment, find_losses, find_missing, inspect_logs, inspect_segments,
+    UtcTime, WaitingSegment, find_losses, find_missing, inspect_logs, inspect_segments_with,
     repair_logs,
 };
 use nova_server::primary_of;
@@ -391,12 +391,19 @@ fn run_segments(
     retention: Option<Retention>,
     apply: bool,
 ) -> anyhow::Result<Found> {
-    let inspection = inspect_segments(data_directory, retention).with_context(|| {
-        format!(
-            "failed to check the segments in {}; they were not changed",
-            data_directory.display()
-        )
-    })?;
+    let reading_again = |path: &Path| {
+        println!(
+            "The disk can't read a block of {}, so it is read again after pauses of up to 10 seconds.",
+            path.display()
+        );
+    };
+    let inspection =
+        inspect_segments_with(data_directory, retention, reading_again).with_context(|| {
+            format!(
+                "failed to check the segments in {}; they were not changed",
+                data_directory.display()
+            )
+        })?;
     let segments = inspection.segments();
     let intact = segments
         .iter()

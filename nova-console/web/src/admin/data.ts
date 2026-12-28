@@ -15,7 +15,7 @@ export type Server = {
   postgres_bytes: number;
   backups: { hour: number; since: number | null; last: { at: number; done: number; failed: number } | null } | null;
   has_github: boolean;
-  assistant: { asked: number; limit: number } | null;
+  assistant: { asked: number; requests: number; limit: number } | null;
   billing: { is_sandbox: boolean; has_discord: boolean } | null;
 };
 /** How many databases somebody has to look at, although they may run. Losses are those of the last week. */

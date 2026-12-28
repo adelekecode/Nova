@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, MutexGuard, PoisonError},
 };
 
-use nova_index::Matcher;
+use nova_index::{MAX_COMPILED_PATTERN_BYTES, Matcher};
 use nova_query::TimeRange;
 use nova_storage::{
     DeletedValues, RequiredFiles, RollupOutput, RollupProgress, Segment as DiskSegment,
@@ -39,6 +39,10 @@ pub const MAX_DELETIONS: usize = 10_000;
 const MAX_SELECTORS: usize = 1_000;
 /// Most regular expressions in all of them together. Each can take up to 256 KiB of memory.
 const MAX_PATTERNS: usize = 100;
+/// Most memory that the regular expressions of the deletions in a file can take when it is read, as each can take
+/// [`MAX_COMPILED_PATTERN_BYTES`]. That is ten times what [`MAX_PATTERNS`] allows, so that a file that Nova wrote is
+/// read also after a limit was lowered. This one is never lowered.
+const MAX_LOADED_PATTERN_BYTES: usize = 10 * MAX_PATTERNS * MAX_COMPILED_PATTERN_BYTES;
 /// Most bytes of all series and selectors, because the whole file is written for each deletion.
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Most segments of memory that can wait for the disk when a deletion starts another one.
@@ -331,13 +335,15 @@ impl Deletions {
 
     /// Reads the deletions of a database, after [`required::check`](crate::required::check).
     ///
-    /// Nothing is checked against the limits, so that lowering one never prevents a restart.
+    /// Nothing is checked against the limits, so that lowering one never prevents a restart. Only the memory of their
+    /// regular expressions has a limit of its own, which is far higher.
     pub fn load(directory: &Path) -> Result<Self, EngineError> {
         let stored = load_deletions(directory)?.unwrap_or_default();
         let invalid = |text: &str, error: &dyn fmt::Display| {
             EngineError::StoredDeletion(format!("`{text}` was stored, but {error}"))
         };
         let mut list = Vec::with_capacity(stored.len());
+        let mut pattern_bytes = 0_usize;
         for (id, deletion) in (1..).zip(stored) {
             let target = match &deletion.target {
                 StoredTarget::Series(text) => {
@@ -345,6 +351,14 @@ impl Deletions {
                 }
                 StoredTarget::Matching(text) => {
                     let selector = text.parse().map_err(|error| invalid(text, &error))?;
+                    let patterns = rollups::patterns(&selector);
+                    pattern_bytes = pattern_bytes
+                        .saturating_add(patterns.saturating_mul(MAX_COMPILED_PATTERN_BYTES));
+                    if pattern_bytes > MAX_LOADED_PATTERN_BYTES {
+                        let error =
+                            "the regular expressions of all deletions could take too much memory";
+                        return Err(EngineError::StoredDeletion(error.to_owned()));
+                    }
                     Target::matching(selector)?
                 }
             };

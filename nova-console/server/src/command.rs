@@ -3,267 +3,25 @@
 //! Nova's own parser reads every command before it is sent. So what is allowed is decided by what a command
 //! means, not by how it is written.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashSet},
-    time::Instant,
-};
+use std::{collections::BTreeMap, time::Instant};
 
 use axum::http::StatusCode;
+use nova_client::SeriesResult;
 use nova_protocol::{Command, PreviewCommand, RetentionCommand};
 use nova_types::{
     LabelSet, MetricName, Point, SeriesKey, escape, is_valid_label_name, label_name,
     write_label_names,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::Value;
 
 use crate::{
+    answers::{Answer, Outcome, memory_of},
     error::{ApiError, ApiResult},
     instances::Instance,
     limits::Limits,
     time::{self, DAY, HOUR, MINUTE, SECOND},
 };
-
-#[derive(Serialize)]
-pub struct Answer {
-    /// What was sent to Nova, with all times as numbers.
-    command: String,
-    took_us: u64,
-    #[serde(flatten)]
-    result: Outcome,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-enum Outcome {
-    Series {
-        series: Vec<Series>,
-    },
-    Names {
-        names: Vec<String>,
-        has_more: bool,
-    },
-    Counts {
-        columns: Vec<&'static str>,
-        rows: Vec<(String, Vec<usize>)>,
-    },
-    Facts {
-        facts: Vec<(String, String)>,
-    },
-    Text {
-        text: String,
-    },
-}
-
-/// A name as it is, or in quotes if it would otherwise be several lines and could look like something else.
-fn one_line(name: &str) -> Cow<'_, str> {
-    if name
-        .contains(|letter: char| letter.is_control() || matches!(letter, '\u{2028}' | '\u{2029}'))
-    {
-        Cow::Owned(format!("\"{}\"", escape(name)))
-    } else {
-        Cow::Borrowed(name)
-    }
-}
-
-impl Answer {
-    /// A short text of what it found, for Claude to read. A long answer is cut, and says so.
-    pub fn summary(&self) -> String {
-        use std::fmt::Write;
-        const SERIES: usize = 40;
-        const MOST: usize = 6000;
-        let mut text = format!("Command: {}\n", self.command);
-        match &self.result {
-            Outcome::Series { series } => {
-                let _ = writeln!(
-                    text,
-                    "{} series, {} points. Times are milliseconds since 1970.",
-                    series.len(),
-                    self.points()
-                );
-                for one in series.iter().take(SERIES) {
-                    let values: Vec<f64> = one
-                        .points
-                        .iter()
-                        .map(|(_, value)| *value)
-                        .filter(|value| value.is_finite())
-                        .collect();
-                    let Some(((first_time, _), (last_time, last))) =
-                        one.points.first().zip(one.points.last())
-                    else {
-                        let _ = writeln!(text, "{}: no points", one.key);
-                        continue;
-                    };
-                    if one.points.len() <= 12 {
-                        let points: Vec<String> = one
-                            .points
-                            .iter()
-                            .map(|(time, value)| format!("{time}={value}"))
-                            .collect();
-                        let _ = writeln!(text, "{}: {}", one.key, points.join(" "));
-                    } else {
-                        let lowest = values.iter().copied().fold(f64::INFINITY, f64::min);
-                        let highest = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                        #[allow(clippy::cast_precision_loss)]
-                        let average = values.iter().sum::<f64>() / values.len().max(1) as f64;
-                        let _ = writeln!(
-                            text,
-                            "{}: {} points from {first_time} to {last_time}, lowest {lowest}, highest {highest}, average {average:.4}, latest {last}",
-                            one.key,
-                            one.points.len(),
-                        );
-                    }
-                }
-                if series.len() > SERIES {
-                    let _ = writeln!(text, "And {} more series.", series.len() - SERIES);
-                }
-            }
-            Outcome::Names { names, has_more } => {
-                let more = if *has_more { ", and more" } else { "" };
-                let names: Vec<_> = names.iter().map(|name| one_line(name)).collect();
-                let _ = writeln!(text, "{}{more}", names.join(", "));
-            }
-            Outcome::Counts { columns, rows } => {
-                let _ = writeln!(text, "{}", columns.join(", "));
-                for (name, numbers) in rows.iter().take(60) {
-                    let numbers: Vec<String> = numbers.iter().map(ToString::to_string).collect();
-                    let _ = writeln!(text, "{}: {}", one_line(name), numbers.join(", "));
-                }
-            }
-            Outcome::Facts { facts } => {
-                for (name, value) in facts {
-                    let _ = writeln!(text, "{name}: {value}");
-                }
-            }
-            Outcome::Text { text: said } => text.push_str(said),
-        }
-        if text.len() > MOST {
-            let mut end = MOST;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-            text.push_str("\n(cut here, as it is long)");
-        }
-        text
-    }
-
-    /// How many points it has, in all series together.
-    pub fn points(&self) -> usize {
-        match &self.result {
-            Outcome::Series { series } => series.iter().map(|series| series.points.len()).sum(),
-            _ => 0,
-        }
-    }
-
-    /// The answer as a list of rows. Points have the same three columns in every answer, whatever it is about, and
-    /// the labels of their series.
-    pub fn into_table(self) -> Vec<Map<String, Value>> {
-        match self.result {
-            Outcome::Series { series } => {
-                let names = short_names(&series);
-                let mut points: Vec<(i64, f64, usize)> = Vec::new();
-                for (index, one) in series.iter().enumerate() {
-                    points.extend(
-                        one.points
-                            .iter()
-                            .map(|(time, value)| (*time, *value, index)),
-                    );
-                }
-                // Grafana needs the times in order, and this keeps the order of the series at each time.
-                points.sort_by_key(|(time, _, index)| (*time, *index));
-                let rows = points.into_iter().map(|(time, value, index)| {
-                    let labels = series[index].labels.iter();
-                    let mut row: Map<String, Value> = labels
-                        .map(|(name, value)| (name.clone(), json!(value)))
-                        .collect();
-                    // Last, as a label can have the name of a column.
-                    row.insert("series".to_owned(), json!(names[index]));
-                    row.insert("time".to_owned(), json!(time));
-                    row.insert("value".to_owned(), json!(value));
-                    row
-                });
-                rows.collect()
-            }
-            Outcome::Names { names, .. } => {
-                let rows = names.into_iter().map(|name| row([("name", json!(name))]));
-                rows.collect()
-            }
-            Outcome::Counts { columns, rows } => {
-                let rows = rows.into_iter().map(|(name, numbers)| {
-                    let cells = std::iter::once(json!(name))
-                        .chain(numbers.into_iter().map(|number| json!(number)));
-                    row(columns.iter().copied().zip(cells))
-                });
-                rows.collect()
-            }
-            Outcome::Facts { facts } => {
-                let rows = facts
-                    .into_iter()
-                    .map(|(name, value)| row([("name", json!(name)), ("value", json!(value))]));
-                rows.collect()
-            }
-            Outcome::Text { text } => vec![row([("text", json!(text))])],
-        }
-    }
-}
-
-fn row<'a>(cells: impl IntoIterator<Item = (&'a str, Value)>) -> Map<String, Value> {
-    let cells = cells.into_iter();
-    cells
-        .map(|(name, value)| (name.to_owned(), value))
-        .collect()
-}
-
-/// Short names for the series of one answer: the values of their labels, unless that isn't clear.
-fn short_names(series: &[Series]) -> Vec<String> {
-    let short: Vec<String> = series
-        .iter()
-        .map(|series| {
-            let values: Vec<_> = series.labels.iter().map(|(_, value)| &**value).collect();
-            if values.is_empty() {
-                series.metric.clone()
-            } else {
-                values.join(" ")
-            }
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    let is_clear = short.iter().all(|name| seen.insert(name));
-    if is_clear {
-        short
-    } else {
-        series.iter().map(|series| series.key.clone()).collect()
-    }
-}
-
-#[derive(Serialize)]
-pub struct Series {
-    pub key: String,
-    pub metric: String,
-    pub labels: Vec<(String, String)>,
-    /// Times in milliseconds with their values. A value that JSON can't express is null.
-    pub points: Vec<(i64, f64)>,
-}
-
-impl Series {
-    pub fn new(key: &SeriesKey, points: &[Point]) -> Self {
-        let labels = key
-            .labels
-            .iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        Self {
-            key: key.to_string(),
-            metric: key.metric.to_string(),
-            labels: labels.collect(),
-            points: points
-                .iter()
-                .map(|point| (point.timestamp, point.value))
-                .collect(),
-        }
-    }
-}
 
 /// Who sent a command.
 #[derive(Clone, Copy, PartialEq)]
@@ -320,29 +78,22 @@ pub fn check_reading(text: &str) -> ApiResult<()> {
 pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<Answer> {
     let (text, command) = read(text)?;
     let started = Instant::now();
+    let mut held = instance.answers.begin();
     let result = match command {
-        Command::Query(query) => {
-            let range = query.start..=query.end;
-            let results = instance
-                .client
-                .query(&query.selector, range, query.operation)
-                .await?;
-            let series = results
-                .series
-                .iter()
-                .map(|result| Series::new(&result.key, &result.points));
-            Outcome::Series {
-                series: series.collect(),
-            }
+        Command::Query(_) => {
+            let series = instance.query(&text, &mut held).await?;
+            Outcome::Series { series }
         }
-        Command::Range { series, start, end } => {
-            let points = instance.client.range(&series, start..=end).await?;
-            Outcome::Series {
-                series: vec![Series::new(&series, &points)],
-            }
+        Command::Range { series: key, .. } => {
+            let answer = instance.read(&text, &mut held).await?;
+            let points = points_of(&answer).ok_or_else(|| unexpected(&answer))?;
+            drop(answer);
+            let series = vec![SeriesResult { key, points }];
+            held.shrink(memory_of(&series));
+            Outcome::Series { series }
         }
         Command::List(_) => {
-            let answer = instance.ask(&text).await?;
+            let answer = instance.read(&text, &mut held).await?;
             let list = nova_protocol::parse_list(&answer).map_err(|_| unexpected(&answer))?;
             Outcome::Names {
                 names: list.names,
@@ -350,7 +101,7 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
             }
         }
         Command::Top(_) => {
-            let answer = instance.ask(&text).await?;
+            let answer = instance.read(&text, &mut held).await?;
             let rows = nova_protocol::parse_top_answer(&answer).map_err(|_| unexpected(&answer))?;
             let has_values = rows.first().is_some_and(|(_, numbers)| numbers.len() == 2);
             let columns = if has_values {
@@ -424,7 +175,22 @@ pub async fn run(instance: &Instance, text: &str, access: Access) -> ApiResult<A
         command: text,
         took_us,
         result,
+        held,
     })
+}
+
+/// Reads the answer to a `RANGE`: how many points there are, and each with its time and value.
+fn points_of(answer: &str) -> Option<Vec<Point>> {
+    let (count, points) = answer
+        .strip_prefix("POINTS ")?
+        .split_once(' ')
+        .unwrap_or((answer.strip_prefix("POINTS ")?, ""));
+    let points = points.split_terminator(';').map(|point| {
+        let (time, value) = point.split_once(' ')?;
+        Some(Point::new(time.parse().ok()?, value.parse().ok()?))
+    });
+    let points: Vec<_> = points.collect::<Option<_>>()?;
+    (count.parse() == Ok(points.len())).then_some(points)
 }
 
 fn unexpected(answer: &str) -> ApiError {
@@ -920,43 +686,15 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_becomes_a_table() {
-        let series = |key: &str, points: &[(i64, f64)]| {
-            let points = points.iter().map(|(time, value)| Point::new(*time, *value));
-            Series::new(&key.parse().unwrap(), &points.collect::<Vec<_>>())
-        };
-        let table = |series: Vec<Series>| {
-            let answer = Answer {
-                command: String::new(),
-                took_us: 1,
-                result: Outcome::Series { series },
-            };
-            json!(answer.into_table())
-        };
+    fn the_points_of_a_range_are_read() {
+        assert_eq!(points_of("POINTS 0"), Some(Vec::new()));
         assert_eq!(
-            table(vec![
-                series(r#"t{room="hall"}"#, &[(0, 1.0), (1000, 2.0)]),
-                series(r#"t{room="bar"}"#, &[(1000, 3.0)]),
-            ]),
-            json!([
-                { "time": 0, "series": "hall", "value": 1.0, "room": "hall" },
-                { "time": 1000, "series": "hall", "value": 2.0, "room": "hall" },
-                { "time": 1000, "series": "bar", "value": 3.0, "room": "bar" },
-            ])
+            points_of("POINTS 2 5 1.5;6 -2"),
+            Some(vec![Point::new(5, 1.5), Point::new(6, -2.0)])
         );
-        // Two series with the same values in different labels need their whole names, and a label can be called
-        // like a column.
-        assert_eq!(
-            table(vec![
-                series(r#"t{time="a"}"#, &[(0, 1.0)]),
-                series(r#"t{room="a"}"#, &[(0, 2.0)]),
-            ]),
-            json!([
-                { "time": 0, "series": "t{time=\"a\"}", "value": 1.0 },
-                { "time": 0, "series": "t{room=\"a\"}", "value": 2.0, "room": "a" },
-            ])
-        );
-        assert_eq!(table(Vec::new()), json!([]));
+        for wrong in ["", "POINTS", "POINTS 2 5 1.5", "POINTS 1 5", "NAMES 0"] {
+            assert_eq!(points_of(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

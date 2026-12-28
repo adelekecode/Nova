@@ -90,6 +90,11 @@ impl<S: Source> Source for WithPoints<'_, S> {
         Ok(found)
     }
 
+    fn most_series(&self, selection: &Selection, limit: usize) -> usize {
+        let inner = self.inner.most_series(selection, limit);
+        inner.saturating_add(1).min(limit.max(inner))
+    }
+
     fn visible_range(&self, series: &Self::Series, range: TimeRange) -> TimeRange {
         let Some(inner) = &series.inner else {
             return range;
@@ -245,6 +250,10 @@ mod tests {
                 .then(|| (self.key.clone(), ()))
                 .into_iter()
                 .collect())
+        }
+
+        fn most_series(&self, _selection: &Selection, _limit: usize) -> usize {
+            1
         }
 
         fn visible_range(&self, (): &(), range: TimeRange) -> TimeRange {

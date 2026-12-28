@@ -6,7 +6,7 @@
 //! RFC 0008 how points expire.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io, mem,
     ops::Range,
     path::PathBuf,
@@ -16,8 +16,9 @@ use std::{
 };
 
 use nova_storage::{
-    CopyCheck, CopyFault, CopyState, Gap, Keep as KeptPoints, ListedSegment, RequiredFiles,
-    Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError, segment_number, store_gaps,
+    BlockFault, CopyCheck, CopyFault, CopyState, Gap, GapFault, Keep as KeptPoints, ListedSegment,
+    RequiredFiles, Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError,
+    segment_number, store_gaps,
 };
 use nova_types::SeriesKey;
 use tracing::{debug, info, warn};
@@ -649,7 +650,9 @@ struct Written {
     empty: Vec<Arc<SeriesKey>>,
 }
 
-/// The background thread's state.
+/// How many series a merge counts at least when it finds that it has more than it counted.
+const MERGE_SERIES_COUNTED: usize = 4096;
+
 /// Counts what a segment that is written, or a merge, takes in memory, until it is dropped.
 struct Working {
     shared: Arc<Shared>,
@@ -664,6 +667,11 @@ impl Working {
             bytes,
         }
     }
+
+    /// Counts more series, which the work found it needs.
+    fn add(&mut self, series: usize) {
+        self.bytes += self.shared.write_memory().start_work(series);
+    }
 }
 
 impl Drop for Working {
@@ -672,6 +680,7 @@ impl Drop for Working {
     }
 }
 
+/// The background thread's state.
 pub struct Checkpointer {
     shared: Arc<Shared>,
     /// Segments that are complete but not yet in the manifest. Their points are still in the logs.
@@ -683,6 +692,12 @@ pub struct Checkpointer {
     merged: Option<Merged>,
     /// Segments that can't be merged because a part of them is damaged.
     damaged: HashSet<PathBuf>,
+    /// Those of them whose block the disk couldn't read, when each may be merged again, and how long it waited. A disk
+    /// that can read it again later is let back without a restart.
+    unreadable: HashMap<PathBuf, (Instant, Retry)>,
+    /// Notes of blocks that the disk couldn't read, by segment and offset, with when each is read again and how long it
+    /// waited. Other notes are read again once a day.
+    unreadable_notes: HashMap<(u64, u64), (Instant, Retry)>,
     /// Describes the damage that was found last.
     damage: Option<String>,
     checkpoint_retry: Retry,
@@ -795,6 +810,8 @@ impl Checkpointer {
             oldest_log: first_log,
             merged: None,
             damaged: HashSet::new(),
+            unreadable: HashMap::new(),
+            unreadable_notes: HashMap::new(),
             damage: None,
             checkpoint_retry: Retry::up_to(MAX_CHECKPOINT_RETRY),
             checkpoint_at: None,
@@ -991,7 +1008,8 @@ impl Checkpointer {
     /// day, and after the start, notes are checked as well, and those of blocks that can be read again are removed.
     fn check_gaps(&mut self) {
         let now = Instant::now();
-        let gaps = &self.shared.gaps;
+        let shared = Arc::clone(&self.shared);
+        let gaps = &shared.gaps;
         let mut due = gaps.due(now);
         let is_notes_due = self.notes_at <= now;
         if is_notes_due {
@@ -1000,12 +1018,31 @@ impl Checkpointer {
             #[cfg(test)]
             let period = self.shared.hook.notes_period.unwrap_or(NOTES_PERIOD);
             self.notes_at = now + period;
-            let noted = gaps.notes().into_iter().filter(|gap| gap.block.is_some());
-            due.extend(noted.map(|gap| Suspect {
+            let notes = gaps.notes();
+            self.plan_unreadable_notes(&notes, now);
+            let of_blocks = notes.into_iter().filter(|gap| gap.block.is_some());
+            due.extend(of_blocks.map(|gap| Suspect {
                 gap,
                 checks: 0,
                 due: now,
             }));
+        } else if self.unreadable_notes.values().any(|(at, _)| *at <= now) {
+            for gap in gaps.notes() {
+                let Some(place) = gap.block.map(|offset| (gap.segment, offset)) else {
+                    continue;
+                };
+                let Some((at, retry)) = self.unreadable_notes.get_mut(&place) else {
+                    continue;
+                };
+                if *at <= now {
+                    *at = now + retry.fail();
+                    due.push(Suspect {
+                        gap,
+                        checks: 0,
+                        due: now,
+                    });
+                }
+            }
         }
         if due.is_empty() {
             return;
@@ -1067,7 +1104,27 @@ impl Checkpointer {
             }
         }
         if let Some(notes) = changed {
+            self.plan_unreadable_notes(&notes, now);
             self.store_gaps(&notes);
+        }
+    }
+
+    /// Plans when notes of blocks that the disk couldn't read are read again: after a pause that starts at a second and
+    /// doubles up to an hour, so that points that the disk reads again are back in answers by themselves. Forgets the
+    /// plans of other notes.
+    fn plan_unreadable_notes(&mut self, notes: &[Gap], now: Instant) {
+        let places: HashSet<_> = notes
+            .iter()
+            .filter(|gap| gap.fault == GapFault::Unreadable)
+            .filter_map(|gap| gap.block.map(|offset| (gap.segment, offset)))
+            .collect();
+        self.unreadable_notes
+            .retain(|place, _| places.contains(place));
+        for place in places {
+            self.unreadable_notes.entry(place).or_insert_with(|| {
+                let mut retry = Retry::up_to(MAX_MERGE_RETRY);
+                (now + retry.fail(), retry)
+            });
         }
     }
 
@@ -1185,13 +1242,21 @@ impl Checkpointer {
             .shared
             .has_damaged_logs()
             .then_some(self.damaged_logs_at);
-        let gaps_at = self.shared.gaps.next_due().into_iter().chain(notes_at);
+        let unreadable_at = self.unreadable_notes.values().map(|(at, _)| *at).min();
+        let gaps_at = self
+            .shared
+            .gaps
+            .next_due()
+            .into_iter()
+            .chain(notes_at)
+            .chain(unreadable_at);
         let next = next
             .into_iter()
             .chain(self.removal_at)
             .chain(self.unusable_at)
             .chain(self.later_index_copies.front().map(|(time, _)| *time))
             .chain(self.kept_due())
+            .chain(self.next_let_back())
             .chain(damaged_logs_at)
             .chain(gaps_at)
             .min();
@@ -1243,6 +1308,7 @@ impl Checkpointer {
         // Only an attempt that ends waiting for room asks again.
         self.shared.wait_for_disk_room(Room::default());
         self.gave_up_for_room = None;
+        self.let_back_readable();
         let started = Instant::now();
         let given_up = self.given_up;
         // An earlier attempt may have stopped before this.
@@ -1287,6 +1353,34 @@ impl Checkpointer {
         self.shared
             .signals
             .report(|state| state.relief_at = relief_at);
+    }
+
+    /// Lets segments that were set apart because the disk couldn't read a block be merged again once their pause is over,
+    /// and forgets those that are gone. Their pause doubles each time the block still can't be read.
+    fn let_back_readable(&mut self) {
+        let now = Instant::now();
+        let live: HashSet<_> = {
+            let files = self.shared.lock_files();
+            let segments = files.store.segments().iter();
+            segments.map(|segment| segment.path().to_owned()).collect()
+        };
+        self.unreadable.retain(|path, _| live.contains(path));
+        for (path, (at, _)) in &self.unreadable {
+            if *at <= now {
+                self.damaged.remove(path);
+            }
+        }
+        // A segment that still can't be read is set apart again by the merge that tries it, before the status changes.
+        if self.damaged.is_empty() {
+            self.damage = None;
+        }
+    }
+
+    /// When a segment that the disk couldn't read may be merged again next.
+    fn next_let_back(&self) -> Option<Instant> {
+        let waiting = self.unreadable.iter();
+        let waiting = waiting.filter(|(path, _)| self.damaged.contains(*path));
+        waiting.map(|(_, (at, _))| *at).min()
     }
 
     /// Tries again to remove whole segments that expired, after that failed because the disk is full, if writes have
@@ -2118,6 +2212,12 @@ impl Checkpointer {
                 warn!(%damage, see = "docs/guides/problems/merge-failed.md", "a segment cannot be merged");
                 self.shared.metrics.merge_failures.increment();
                 self.damage = Some(damage.to_string());
+                if damage.fault == BlockFault::Unreadable {
+                    let waiting = self.unreadable.entry(damage.path.clone());
+                    let (at, retry) =
+                        waiting.or_insert_with(|| (Instant::now(), Retry::up_to(MAX_MERGE_RETRY)));
+                    *at = Instant::now() + retry.fail();
+                }
                 self.damaged.insert(damage.path);
                 Ok(Attempt::Over(None))
             }
@@ -2133,8 +2233,15 @@ impl Checkpointer {
         keep: &Keep,
     ) -> Result<Option<Merged>, EngineError> {
         let started = Instant::now();
-        let series = inputs.iter().map(|input| input.series().len()).sum();
-        let _working = Working::start(&self.shared, series);
+        // What a merge holds is the index of the segment it writes, an entry for each series however many inputs have
+        // it, and it reads one series of its inputs at a time. It has at least as many as its largest input, and more
+        // are counted as they come, an eighth more at a time.
+        let mut counted = inputs
+            .iter()
+            .map(|input| input.series().len())
+            .max()
+            .unwrap_or(0);
+        let mut working = Working::start(&self.shared, counted);
         #[cfg(test)]
         let _ = self.shared.reach(Stage::MergeChosen);
         let (mut merge, deletions) = {
@@ -2150,6 +2257,11 @@ impl Checkpointer {
             (merge, self.shared.deletions())
         };
         while merge.step(|key| keep.points(key, &inputs, &deletions))? {
+            if merge.series() > counted {
+                let more = (counted / 8).max(MERGE_SERIES_COUNTED);
+                working.add(more);
+                counted += more;
+            }
             self.shared.reach(Stage::Merging)?;
             // The new segments follow all inputs, so the merge can go on afterwards.
             if !self.let_checkpoint_run() || !self.has_room_left(&inputs) {
@@ -2636,23 +2748,39 @@ pub mod tests {
         is_long() || seen.insert(kind)
     }
 
-    /// Copies a data directory as it is at one moment, even if another thread is changing it.
+    /// Copies a data directory as it is at one moment, even if another thread is changing it. An error of the system,
+    /// such as a full disk, ends the test with its message, so that it isn't taken for a fault of what the test checks.
     pub fn copy_at_one_moment(from: &Path) -> TempDir {
-        let copy = (0..1_000).find_map(|_| {
-            let copy = tempdir().unwrap();
-            fs::create_dir(copy.path().join("segments")).unwrap();
-            let attempt = list_files(from).and_then(|files| {
-                for path in files.keys() {
-                    let to = copy.path().join(path.strip_prefix(from).unwrap());
-                    fs::create_dir_all(to.parent().unwrap())?;
-                    fs::copy(path, to)?;
-                }
-                Ok(files == list_files(from)?)
-            });
-            // A file that disappears during the attempt is an error, and also leads to another.
-            matches!(attempt, Ok(true)).then_some(copy)
-        });
-        copy.expect("the directory never stopped changing")
+        let system_error = |error: std::io::Error| -> ! {
+            panic!(
+                "the system failed to copy {} for an image of a crash, so the test can't go on: {error}",
+                from.display()
+            )
+        };
+        for _ in 0..1_000 {
+            let copy = tempdir().unwrap_or_else(|error| system_error(error));
+            let attempt = fs::create_dir(copy.path().join("segments"))
+                .and_then(|()| list_files(from))
+                .and_then(|files| {
+                    for path in files.keys() {
+                        let to = copy.path().join(path.strip_prefix(from).unwrap());
+                        fs::create_dir_all(to.parent().unwrap())?;
+                        fs::copy(path, to)?;
+                    }
+                    Ok(files == list_files(from)?)
+                });
+            match attempt {
+                Ok(true) => return copy,
+                // A file that disappears during the attempt is an error, and also leads to another.
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => system_error(error),
+            }
+        }
+        panic!(
+            "{} never stopped changing while it was copied",
+            from.display()
+        )
     }
 
     /// Lets warnings and information be formatted from now on, in every thread, and prints nothing. Otherwise, no test
@@ -3180,6 +3308,91 @@ pub mod tests {
         assert!(reached(Stage::LogRemoved) < reached(Stage::MergeWritten));
         assert_eq!(engine.disk_segment_count(), 2);
         assert_complete(&engine, 16);
+    }
+
+    /// A merge counts each series once, also if every input has it: it holds an entry for each in the index of the
+    /// segment it writes, and reads one series of its inputs at a time.
+    #[test]
+    fn a_merge_counts_each_series_once() {
+        let directory = tempdir().unwrap();
+        let (started, has_started) = mpsc::channel();
+        let (resume, is_resumed) = mpsc::channel();
+        let is_resumed = Mutex::new(is_resumed);
+        let paused = AtomicBool::new(false);
+        let observe = hook(move |stage| {
+            if stage == Stage::Merging && !paused.swap(true, Ordering::Relaxed) {
+                started.send(()).unwrap();
+                is_resumed.lock().unwrap().recv().unwrap();
+            }
+            Ok(())
+        });
+        let engine = Engine::open_with_hook(directory.path(), limits(4), observe).unwrap();
+        // Each segment has the same two series.
+        for start in 0..3 {
+            let records = (start * 2..start * 2 + 2).flat_map(|timestamp| {
+                (0..2).map(move |index| (series(index), Point::new(timestamp, 1.0)))
+            });
+            engine
+                .commit_one(PreparedWrite::batch(records).unwrap())
+                .unwrap();
+        }
+        has_started.recv().unwrap();
+        let counted = {
+            let memory = engine.shared.read_memory();
+            memory.counted_bytes() - memory.bytes()
+        };
+        assert_eq!(counted, 2 * crate::memory::WORK_BYTES_PER_SERIES);
+        resume.send(()).unwrap();
+        wait_until_idle(&engine);
+        assert_complete(&engine, 6);
+    }
+
+    /// A merge of segments with different series writes more than its largest input has, and counts those as they
+    /// come: after each series, at least as many as it has written.
+    #[test]
+    fn a_merge_counts_series_that_its_largest_input_lacks() {
+        let directory = tempdir().unwrap();
+        let (paused, is_paused) = mpsc::channel();
+        let (resume, is_resumed) = mpsc::channel();
+        let is_resumed = Mutex::new(is_resumed);
+        let done = Arc::new(AtomicBool::new(false));
+        let is_done = Arc::clone(&done);
+        let observe = hook(move |stage| {
+            if stage == Stage::Merging && !is_done.load(Ordering::Relaxed) {
+                paused.send(()).unwrap();
+                is_resumed.lock().unwrap().recv().unwrap();
+            }
+            Ok(())
+        });
+        let engine = Engine::open_with_hook(directory.path(), limits(4), observe).unwrap();
+        // Each segment has another series.
+        for index in 0..3 {
+            let records = (0..4).map(|timestamp| (series(index), Point::new(timestamp, 1.0)));
+            engine
+                .commit_one(PreparedWrite::batch(records).unwrap())
+                .unwrap();
+        }
+        // The merge writes one series in each step, and pauses after each.
+        let mut written = 0;
+        while is_paused.recv_timeout(Duration::from_secs(2)).is_ok() {
+            written += 1;
+            let counted = {
+                let memory = engine.shared.read_memory();
+                memory.counted_bytes() - memory.bytes()
+            };
+            assert!(
+                counted >= written * crate::memory::WORK_BYTES_PER_SERIES,
+                "{counted} after {written} series"
+            );
+            resume.send(()).unwrap();
+        }
+        // Later merges, if any, don't pause, and one that paused just before goes on.
+        done.store(true, Ordering::Relaxed);
+        let _ = resume.send(());
+        assert!(written >= 2, "{written}");
+        wait_until_idle(&engine);
+        let points = engine.range(&series(2), 0, i64::MAX).unwrap();
+        assert_eq!(points.len(), 4);
     }
 
     #[test]

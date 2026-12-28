@@ -112,6 +112,7 @@ export type Limits = {
   query_series: number;
   query_points_read: number;
   query_points_returned: number;
+  answer_bytes: number;
   query_ms: number;
   assistant_questions: number;
   saved_queries: number;
@@ -194,7 +195,8 @@ export type AlertRule = {
 export type AlertState = { series: string; is_firing: boolean; since: number; value: number | null };
 export type Alert = { id: string; rule: AlertRule; sentence: string; states: AlertState[] };
 export type AlertEvent = { alert: string; name: string; series: string; is_firing: boolean; value: number | null; at: number };
-export type Alerts = { alerts: Alert[]; events: AlertEvent[] };
+/** `events_from` is when the history begins, if older entries had to make room. */
+export type Alerts = { alerts: Alert[]; events: AlertEvent[]; events_from: number | null };
 /** `by` is nobody for what the console did by itself. */
 export type ActivityEntry = { id: number; kind: string; name: string | null; points: number | null; at: number; by: string | null };
 export type Activity = { entries: ActivityEntry[]; has_more: boolean; kept_days: number };

@@ -49,10 +49,15 @@ impl FromRequestParts<Arc<App>> for User {
 }
 
 async fn find_user(app: &App, headers: &HeaderMap) -> ApiResult<Option<User>> {
-    let Some(token) = cookie(headers, SESSION) else {
+    let Some(hash) = session_hash(headers) else {
         return Ok(None);
     };
-    app.cache.user(&app.postgres, &secret::hash(token)).await
+    app.cache.user(&app.postgres, &hash).await
+}
+
+/// What the session of a request is stored under.
+pub fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
+    cookie(headers, SESSION).map(secret::hash)
 }
 
 /// Tells the website who is signed in, and what it needs to know before anybody is.

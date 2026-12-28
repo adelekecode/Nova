@@ -45,7 +45,7 @@ export function ServerPage() {
               ]} />
               <Card title="What is set up" text="Each of these is turned on by its settings." rows={[
                 ["Sign-in with GitHub", server.has_github ? "On" : "Off, so nobody can sign in", server.has_github ? "good" : "danger"],
-                ["Assistant", assistant ? `On. ${count(assistant.asked)} of ${count(assistant.limit)} questions asked today` : "Off", assistant ? "good" : undefined],
+                ["Assistant", assistant ? `On. ${count(assistant.asked)} questions today, with ${count(assistant.requests)} of ${count(assistant.limit)} requests to Claude` : "Off", assistant ? "good" : undefined],
                 ["Payments", billing ? (billing.is_sandbox ? "On, in Bachs' sandbox. Nobody pays real money" : "On") : "Off, so everybody has Free", billing ? (billing.is_sandbox ? "warning" : "good") : undefined],
                 ["Billing news on Discord", billing?.has_discord ? "On" : "Off", billing?.has_discord ? "good" : undefined],
               ]} />

@@ -249,7 +249,7 @@ class Server:
         self.directory.mkdir(parents=True, exist_ok=True)
         settings = self.directory / "nova.toml"
         settings.write_text(self.settings())
-        environment = os.environ | {"NOVA_ALLOW_WITHOUT_PASSWORD": "true", "NOVA_MAX_NEW_SERIES_PER_SECOND": "0"}
+        environment = os.environ | {"NOVA_ALLOW_WITHOUT_PASSWORD": "true"}
         log = open(self.directory / "nova.log", "ab")
         command = self.network.prefix(self.voter) + [
             str(self.program), "--listen", self.address, "--config", str(settings), "--data-dir", str(self.data),

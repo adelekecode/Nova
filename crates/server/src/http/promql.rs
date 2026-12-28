@@ -9,7 +9,8 @@ use nova_prometheus_api::{Context, Endpoint, Request};
 use nova_protocol::times::now;
 
 use super::{
-    Action, Answer, Failure, RequestBody, Route, Session, json_response, text::parse_parameters,
+    Action, Answer, Failure, RequestBody, Route, Session, json_response,
+    text::{parse_parameters, parsed_bytes},
 };
 use crate::{
     commands::Refusal,
@@ -93,7 +94,13 @@ impl Session<'_> {
         let (form, received) = if head.method == Method::POST {
             // In a form, each byte can take up to three.
             let max_bytes = self.limits.max_request_bytes.saturating_mul(3);
-            let (form, received) = self.read(head, body, max_bytes).await?;
+            let (form, mut received) = self.read(head, body, max_bytes).await?;
+            // What the form becomes takes memory as well, as long as its text does.
+            let memory = &self.http.memory.bodies;
+            let (wait, pressure) = (self.limits.query.timeout, &self.services.monitor.pressure);
+            received
+                .grow(parsed_bytes(&form), memory, wait, pressure)
+                .await?;
             (form, Some(received))
         } else {
             (String::new(), None)

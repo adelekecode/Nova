@@ -23,7 +23,8 @@ use uuid::Uuid;
 
 use crate::{
     App,
-    auth::User,
+    answers::name_bytes,
+    auth::{self, User},
     databases,
     error::{ApiError, ApiResult},
 };
@@ -37,6 +38,10 @@ const MAX_WATCHERS: usize = 10;
 const STEP: Duration = Duration::from_millis(250);
 /// What fits into one message. Of more, the newest are shown and the others counted.
 const MAX_POINTS: usize = 1000;
+/// The names of the series in one message, which has them for each point.
+const MAX_NAME_BYTES: usize = 512 * 1024;
+/// The website only listens.
+const MAX_RECEIVED_BYTES: usize = 1024;
 /// Companies between here and the browser end connections that are quiet for longer.
 const QUIET: Duration = Duration::from_secs(20);
 /// Then the website connects again, which checks again whether somebody is signed in.
@@ -88,15 +93,23 @@ pub async fn watch(
             format!("{MAX_WATCHERS} pages are watching this database already. Close one of them."),
         ));
     }
+    let session = auth::session_hash(&headers).unwrap_or_default();
     // Without the instance itself, so that this ends by itself when the database stops.
     let arrivals = instance.live.0.subscribe();
-    Ok(upgrade.on_upgrade(move |socket| pass_on(socket, arrivals, wanted.metric)))
+    Ok(upgrade
+        .max_message_size(MAX_RECEIVED_BYTES)
+        .max_frame_size(MAX_RECEIVED_BYTES)
+        .on_upgrade(move |socket| async move {
+            let is_signed_in = || app.cache.has_session(&session);
+            pass_on(socket, arrivals, wanted.metric, is_signed_in).await;
+        }))
 }
 
 async fn pass_on(
     mut socket: WebSocket,
     mut arrivals: broadcast::Receiver<Arc<Points>>,
     metric: Option<String>,
+    is_signed_in: impl Fn() -> bool,
 ) {
     let (mut waiting, mut left_out, mut is_behind) = (Points::new(), 0, false);
     let mut steps = interval(STEP);
@@ -123,9 +136,14 @@ async fn pass_on(
                 }
             }
             _ = steps.tick() => {
+                // Somebody can sign out in another window, or delete the account.
+                if !is_signed_in() {
+                    break;
+                }
                 if waiting.is_empty() && !is_behind && last_sent.elapsed() < QUIET {
                     continue;
                 }
+                left_out += drop_too_long(&mut waiting);
                 let points: Vec<_> = waiting.drain(..).map(|(series, point)| {
                     let labels: Vec<_> = series.labels.iter().collect();
                     json!({
@@ -152,6 +170,18 @@ async fn pass_on(
 /// Keeps as many points as a message can have, and returns how many are gone.
 fn drop_oldest(points: &mut Points) -> usize {
     let too_many = points.len().saturating_sub(MAX_POINTS);
+    points.drain(..too_many);
+    too_many
+}
+
+/// Keeps the newest points whose names fit into a message, and returns how many are gone.
+fn drop_too_long(points: &mut Points) -> usize {
+    let mut bytes = 0;
+    let fitting = points.iter().rev().take_while(|(series, _)| {
+        bytes += name_bytes(series);
+        bytes <= MAX_NAME_BYTES
+    });
+    let too_many = points.len() - fitting.count();
     points.drain(..too_many);
     too_many
 }
@@ -188,5 +218,15 @@ mod tests {
         assert_eq!(waiting.len(), MAX_POINTS);
         assert_eq!(waiting[0].1.timestamp, 5);
         assert_eq!(drop_oldest(&mut waiting), 0);
+        assert_eq!(drop_too_long(&mut waiting), 0);
+
+        // Long names, of which only some fit.
+        let long = format!("cpu{{host=\"{}\"}}", "h".repeat(12_000));
+        let long: SeriesKey = long.parse().unwrap();
+        for (series, _) in &mut waiting {
+            *series = long.clone();
+        }
+        assert_eq!(drop_too_long(&mut waiting), MAX_POINTS - 43);
+        assert_eq!(waiting[0].1.timestamp, 5 + 1000 - 43);
     }
 }

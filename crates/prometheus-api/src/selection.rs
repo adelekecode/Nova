@@ -30,7 +30,8 @@ pub fn with_filters<T>(
         let known = selector.conditions.iter().filter_map(|condition| {
             let values = condition.values()?;
             Some(if condition.is_of_metric() {
-                Hint::Metrics(values)
+                // Not even the series of others are looked at, which would take time.
+                Hint::Metrics(values.into_iter().filter(|name| allowed(name)).collect())
             } else {
                 Hint::Label(&condition.label, values)
             })
@@ -53,4 +54,46 @@ fn fits(selector: &CompiledSelector<'_>) -> impl Fn(&SeriesKey) -> bool {
 
 fn fits_metric(selector: &CompiledSelector<'_>) -> impl Fn(&str) -> bool {
     |name| selector.matches_metric(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_engine::Hint;
+    use nova_promql::{Limits, Node, parse};
+
+    use super::with_filters;
+
+    /// A client who may read only some metrics doesn't make the engine look at the series of others.
+    #[test]
+    fn metrics_that_are_not_allowed_are_not_looked_at() {
+        let Node::Selector(selector) = parse(r#"{__name__=~"open|secret"}"#, &Limits::default())
+            .unwrap()
+            .node
+        else {
+            panic!("a selector");
+        };
+        let open = |name: &str| name == "open";
+        let only_open: &dyn Fn(&str) -> bool = &open;
+        for (metrics, expected) in [
+            (None, vec!["open", "secret"]),
+            (Some(only_open), vec!["open"]),
+        ] {
+            let found = with_filters(&[&selector], metrics, |filters| {
+                let names = filters[0].hints.iter().find_map(|hint| match hint {
+                    Hint::Metrics(names) => Some(names.clone()),
+                    Hint::Label(..) | Hint::MetricNames(_) => None,
+                });
+                names.map(|names| {
+                    names
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect::<Vec<_>>()
+                })
+            });
+            assert_eq!(
+                found,
+                Some(expected.iter().map(|name| (*name).to_owned()).collect())
+            );
+        }
+    }
 }

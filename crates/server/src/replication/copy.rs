@@ -278,19 +278,12 @@ pub(super) fn write_durably(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let write = || -> io::Result<()> {
         let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        nova_engine::durable::file(&file)?;
         fs::rename(&temporary, path)?;
         nova_engine::durable::step(path);
-        sync_parent(path)
+        nova_engine::durable::parent(path)
     };
     write().with_context(|| format!("failed to write {}", path.display()))
-}
-
-fn sync_parent(path: &Path) -> io::Result<()> {
-    match path.parent() {
-        Some(parent) => File::open(parent)?.sync_all(),
-        None => Ok(()),
-    }
 }
 
 /// Makes a copy, sends it, and waits until the replica closes its side of the connection.
@@ -863,8 +856,9 @@ fn write_copy(
             let created = OpenOptions::new().write(true).create_new(true).open(&path);
             let created =
                 created.with_context(|| format!("failed to create {}", path.display()))?;
+            nova_engine::durable::step(&path);
             if let Some((_, done, _)) = open.replace((number, created, 0)) {
-                done.sync_all()?;
+                nova_engine::durable::file(&done)?;
             }
         }
         let (_, opened, written) = open.as_mut().expect("opened above");
@@ -886,7 +880,7 @@ fn write_copy(
         hub.copy_progress.add(bytes.len() as u64);
     }
     if let Some((_, done, _)) = open {
-        done.sync_all()?;
+        nova_engine::durable::file(&done)?;
     }
     if !are_notes_checked {
         check_notes(hub, &root)?;
@@ -1005,7 +999,7 @@ fn finish_copy(
             Ok(found) => found,
             // An empty file has no parts.
             Err(error) if error.kind() == io::ErrorKind::NotFound && file.len == 0 => {
-                nova_engine::create_replacing(&path)?.sync_all()?;
+                nova_engine::durable::file(&nova_engine::create_replacing(&path)?)?;
                 (0, crc32fast::hash(&[]))
             }
             Err(error) => return Err(error).context(format!("failed to read {}", path.display())),
@@ -1033,7 +1027,10 @@ fn finish_copy(
     );
     let incoming = directory.join(INCOMING_NAME);
     fs::rename(&partial, &incoming)
-        .and_then(|()| sync_parent(&incoming))
+        .and_then(|()| {
+            nova_engine::durable::step(&incoming);
+            nova_engine::durable::parent(&incoming)
+        })
         .with_context(|| format!("failed to rename {}", partial.display()))?;
     drop(gate);
     #[cfg(test)]
@@ -1054,7 +1051,7 @@ fn sync_directories(root: &Path) -> io::Result<()> {
                 directories.push(entry.path());
             }
         }
-        File::open(&directory)?.sync_all()?;
+        nova_engine::durable::directory(&directory)?;
     }
     Ok(())
 }

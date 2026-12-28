@@ -900,7 +900,8 @@ impl<'a> Session<'a> {
         let wait = self.limits.query.timeout;
         let memory = &self.http.memory.bodies;
         let pressure = &self.services.monitor.pressure;
-        let received = body.read(max_bytes, memory, wait, pressure);
+        let patience = pressure.stall_timeout(self.limits.client_idle_timeout);
+        let received = body.read(max_bytes, memory, wait, patience, pressure);
         let mut received = received.await?;
         let text = String::from_utf8(std::mem::take(&mut received.bytes))
             .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
@@ -1249,16 +1250,17 @@ mod tests {
         requests.map_or(0, |all| all.bodies.used() + all.points.used())
     }
 
-    /// In tests, all bodies together can take 8 MiB.
+    /// In tests, all bodies together can take 8 MiB. Each takes all that it says it has once some of it has arrived.
     #[tokio::test]
     async fn bodies_wait_for_memory() {
         let server = Server::start().await;
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
+        let start = head.to_owned() + &"x".repeat(64 * 1024 + 1);
         let started = Instant::now();
         let mut slow = Vec::new();
         for _ in 0..2 {
             let mut stream = TcpStream::connect(server.address).await.unwrap();
-            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(start.as_bytes()).await.unwrap();
             slow.push(stream);
         }
         sleep(Duration::from_millis(300)).await;
@@ -1284,6 +1286,56 @@ mod tests {
                 "{line}: {metrics}"
             );
         }
+    }
+
+    /// Nothing is read from a client while its body waits for room, so that time counts neither as its own nor as time
+    /// in which it held memory that others need.
+    #[tokio::test]
+    async fn a_body_gets_back_the_time_it_waited_for_memory() {
+        const FIRST: usize = 64 * 1024;
+        let limits = ServerLimits {
+            client_idle_timeout: Duration::from_secs(1),
+            ..ServerLimits::default()
+        };
+        let server = Server::start_with(limits).await;
+        // Once it answers, its memory for requests is there.
+        server.write("first", 1).await;
+        let clients = server.monitor.clients().unwrap();
+        let bodies = clients.requests.unwrap().bodies.clone();
+        let reserve = async |bytes| {
+            let room = bodies.reserve(bytes, Duration::from_secs(1), &server.monitor.pressure);
+            room.await.expect("room")
+        };
+        let first = reserve(FIRST).await;
+        let others = reserve(MAX_BODIES_BYTES - 2 * FIRST).await;
+
+        let body = "cpu 1 1\n".repeat(FIRST / 8 + 2);
+        let head = format!(
+            "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let started = Instant::now();
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // In small parts, since each gives it more time. All of it has less than five seconds.
+        let (most, last) = body.split_at(body.len() - 1);
+        for part in most.as_bytes().chunks(4 * 1024) {
+            stream.write_all(part).await.unwrap();
+            sleep(Duration::from_millis(5)).await;
+        }
+        // Another one needs memory as well, also after the first got its room.
+        let mut next = server.send("next", 10_000).await;
+        sleep(Duration::from_millis(5_300).saturating_sub(started.elapsed())).await;
+        assert_eq!(reserved(&server), MAX_BODIES_BYTES);
+        drop(first);
+        sleep(Duration::from_millis(300)).await;
+        stream.write_all(last.as_bytes()).await.unwrap();
+        let (answer, _) = rest(&mut stream, started).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        drop(others);
+        let (answer, _) = rest(&mut next, started).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
     }
 
     /// A request of Prometheus with one sample for each of 2,000 series, as it sends them by default.
@@ -1474,7 +1526,8 @@ mod tests {
         assert!(answer.contains("NOPERM"), "{answer}");
     }
 
-    /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are.
+    /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are. What is made of
+    /// the text counts as well, which for many short parameters is many times as much.
     #[tokio::test]
     async fn parameters_for_prometheus_count_until_it_is_their_turn() {
         let limits = ServerLimits {
@@ -1514,7 +1567,10 @@ mod tests {
         for (path, form, _) in &forms {
             streams.push(ask(path, form).await);
         }
-        let sent: usize = forms.iter().map(|(_, form, _)| form.len()).sum();
+        let sent = forms
+            .iter()
+            .map(|(_, form, _)| form.len() + super::text::parsed_bytes(form));
+        let sent: usize = sent.sum();
         let held = || reserved(&server);
         let is_counted = async {
             while held() != sent {
@@ -1548,8 +1604,9 @@ mod tests {
         server.monitor.pressure.fix_level(2);
         // More than there is now, so nothing else has room until this is too slow.
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
+        let start = head.to_owned() + &"x".repeat(64 * 1024 + 1);
         let mut slow = TcpStream::connect(server.address).await.unwrap();
-        slow.write_all(head.as_bytes()).await.unwrap();
+        slow.write_all(start.as_bytes()).await.unwrap();
         sleep(Duration::from_millis(100)).await;
         let (answer, time) = server.write("a", 1).await;
         assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");

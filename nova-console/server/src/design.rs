@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 use crate::{
     App,
-    assistant::{count_question, describe, no_assistant, uncount},
+    answers::{Shown, limit_charts},
+    assistant::{count_question, describe, finish, no_assistant},
     auth::User,
     claude::{Talk, converse, unavailable},
     dashboards::{self, Chart},
@@ -33,6 +34,8 @@ const GUIDE: &str = concat!(include_str!("design.md"), "\n", include_str!("nova.
 const MAX_TURNS: usize = 16;
 const MAX_TEXT: usize = 2000;
 const MAX_CHARTS: usize = 8;
+/// What the charts show, all together. It is kept until the website asks for it.
+const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Deserialize)]
 pub struct Asked {
@@ -71,8 +74,8 @@ pub async fn design(
     let claude = app.config.claude.as_ref().ok_or_else(no_assistant)?;
     check(&asked)?;
     let instance = databases::find_running(&app, &user, id).await?;
-    let left = count_question(&app, &user, claude.questions_per_day).await?;
-    let person = user.id;
+    let (question, left) = count_question(&app, &user, claude.questions_per_day).await?;
+    let (person, asked_one) = (user.id, question.clone());
     let started = Jobs::start(&app, user.id, move |app, job| async move {
         let result = async {
             let claude = app.config.claude.as_ref().ok_or_else(no_assistant)?;
@@ -81,6 +84,7 @@ pub async fn design(
             let database = describe(&instance).await?;
             let mut messages = messages_of(asked, &database)?;
             let talk = Talk {
+                user: person,
                 guide: GUIDE,
                 schema: schema(),
                 instance: &instance,
@@ -102,31 +106,31 @@ pub async fn design(
                 tried = try_all(&instance, &design.charts).await;
             }
             // What still fails is left out, rather than shown broken.
-            let charts: Vec<Value> = design
-                .charts
-                .into_iter()
-                .zip(tried)
-                .filter(|(_, answer)| answer.get("error").is_none())
-                .map(|(chart, answer)| json!({ "chart": chart, "answer": answer }))
-                .collect();
-            Ok(json!({
+            let mut charts = Vec::new();
+            for (chart, shown) in design.charts.iter().zip(tried) {
+                if shown.found.is_ok() {
+                    let (chart, answer) = (json!(chart), shown.to_json().await?);
+                    charts.push(format!("{{\"chart\":{chart},\"answer\":{answer}}}"));
+                }
+            }
+            let rest = json!({
                 "reply": design.reply,
                 "name": design.name,
-                "charts": charts,
                 "next": design.next,
                 "left": left,
-            }))
+            })
+            .to_string();
+            // In the same object as the rest.
+            let rest = rest.strip_prefix('{').unwrap_or_default();
+            Ok(format!("{{\"charts\":[{}],{rest}", charts.join(",")))
         }
         .await;
-        if result.is_err() {
-            uncount(&app, person).await;
-        }
-        result
+        finish(&app, asked_one, result).await
     });
     match started {
         Ok(job) => Ok((StatusCode::ACCEPTED, Json(json!({ "job": job })))),
         Err(problem) => {
-            uncount(&app, person).await;
+            question.uncount(&app).await;
             Err(problem)
         }
     }
@@ -241,20 +245,25 @@ fn read(written: Value) -> ApiResult<Design> {
 }
 
 /// Every chart at the same time. A chart that isn't valid gets its problem as its answer.
-async fn try_all(instance: &Instance, charts: &[Chart]) -> Vec<Value> {
+async fn try_all(instance: &Instance, charts: &[Chart]) -> Vec<Shown> {
     let tries = charts.iter().map(|chart| async move {
         match chart.check() {
             Ok(()) => dashboards::answer(instance, chart, None).await,
-            Err(problem) => json!({ "command": chart.command, "error": problem.message }),
+            Err(problem) => Shown {
+                command: chart.command.clone(),
+                found: Err(problem.message),
+            },
         }
     });
-    together(QUERIES_AT_ONCE, tries.collect()).await
+    let mut tried = together(QUERIES_AT_ONCE, tries.collect()).await;
+    limit_charts(&mut tried, MAX_BYTES).await;
+    tried
 }
 
-fn problems_of(charts: &[Chart], tried: &[Value]) -> String {
+fn problems_of(charts: &[Chart], tried: &[Shown]) -> String {
     let mut problems = String::new();
     for (chart, answer) in charts.iter().zip(tried) {
-        if let Some(error) = answer["error"].as_str() {
+        if let Err(error) = &answer.found {
             let _ = writeln!(problems, "- \"{}\": {error}", chart.title);
         }
     }

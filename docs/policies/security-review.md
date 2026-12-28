@@ -40,7 +40,8 @@ With a password, somebody who hasn't logged in can do this and nothing else:
   HTTP, the head of a request has at most 16 KiB, and its body isn't read before the login.
 - **Stay for 10 seconds**, or for three wrong passwords.
 - **Guess slowly.** An address has ten attempts at once and then one per second. A wrong password is answered after a
-  second. Whether the user or the password was wrong isn't said.
+  second. Whether the user or the password was wrong isn't said, and the time doesn't say it either: what Nova looks
+  for is a digest of both with a key that only the running server knows.
 - **Learn nothing.** Not even the version. `/health` and `/ready` on the status address say yes or no.
 
 Without a password, Nova refuses to listen on an address that other machines can reach, unless
@@ -67,8 +68,9 @@ These are meant to be so ([RFC 0026](../rfcs/0026-automatic-failover.md)):
 
 ## Meant to be so
 
-- The rights of a user are for the whole database, and not for single series.
-- Errors of the disk name the file, so clients with a login can learn where the data is.
+- The rights of a user are for every metric, or for some with `metrics`, and not for series with certain labels.
+- Errors of the disk in answers to reads and writes name the file, but not the directory it is in. The log says that,
+  and so do the commands that only users with the right `admin` have.
 - Everyone who can read can make Nova work hard. Each query has limits for memory and time, and only some run at once, but
   nobody is stopped from sending many.
 - CSV files have names as they are. A program for tables can take one that begins with `=` for a formula.
@@ -76,7 +78,9 @@ These are meant to be so ([RFC 0026](../rfcs/0026-automatic-failover.md)):
 ## What nobody has looked at in this way
 
 - Whether someone can learn something from how long answers take, apart from logins.
-- The code of the dependencies, among them the one for encryption, which is partly written in C and assembly.
+- The code of the dependencies, among them the one for encryption, which is partly written in C and assembly. Nova's own
+  crates forbid unsafe code, and [cargo-deny](../../deny.toml) checks the dependencies for known advisories, yanked
+  versions, licenses, and sources in every run of the checks and once a week.
 - A server or voter that lies in ways that the protocol allows, over a long time.
 - Files that somebody changed on purpose. Checksums find damage, but whoever can write files can also write checksums.
   [Fuzzing](../../fuzz) reads such files, and looks only for crashes and too much memory.

@@ -940,6 +940,60 @@ async fn idle_connections_make_room() {
     assert_eq!(busy.answer().await.status, 200);
 }
 
+/// Bodies take memory as they arrive, and those that hold it while others wait give it up after a while.
+#[tokio::test]
+async fn slow_bodies_hold_up_others_only_for_a_while() {
+    let limits = ServerLimits {
+        // A third of it is for bodies.
+        max_waiting_bytes: 9 * 1024 * 1024,
+        client_idle_timeout: Duration::from_secs(1),
+        ..ServerLimits::default()
+    };
+    let server = Server::start_with(Settings {
+        limits,
+        ..Settings::default()
+    })
+    .await;
+    let head = |length: usize| {
+        format!("POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n")
+    };
+    // Many say that they have much, and send little.
+    let mut slow = Vec::new();
+    for _ in 0..10 {
+        let mut client = server.connect().await;
+        client.send(head(1 << 20) + "cpu").await;
+        slow.push(client);
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.write("cpu 1 1\n").await.status, 200);
+    drop(slow);
+    sleep(Duration::from_millis(200)).await;
+
+    // These have sent nearly all, and hold two thirds of the memory for bodies.
+    let body = "cpu 1 1\n".repeat(1 << 17);
+    let mut holding = Vec::new();
+    for _ in 0..2 {
+        let mut client = server.connect().await;
+        client
+            .send(head(body.len()) + &body[..body.len() - 1])
+            .await;
+        holding.push(client);
+    }
+    sleep(Duration::from_millis(200)).await;
+    // This needs more than is left.
+    let large = "cpu 2 2\n".repeat(3 << 16);
+    assert_eq!(server.write(&large).await.status, 200);
+    // One or both give it up, as they began at nearly the same time.
+    let mut refused = 0;
+    for mut client in holding {
+        if let Ok(answer) = timeout(Duration::from_secs(1), client.read(true)).await {
+            assert_eq!((answer.status, &*answer.code()), (503, "MEMORY_LIMIT"));
+            refused += 1;
+        }
+    }
+    assert!(refused >= 1);
+}
+
 #[tokio::test]
 async fn requests_can_be_sent_ahead() {
     let server = Server::start().await;

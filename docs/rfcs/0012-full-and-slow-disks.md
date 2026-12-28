@@ -1,9 +1,10 @@
 # RFC 0012: Full and slow disks
 
-- Status: accepted. [Free space](#free-space), [both limits](#two-limits), and what happens
-  [on a full disk](#on-a-full-disk) are implemented in `crates/engine` and `crates/storage`. So is syncing
-  [large files in parts](#one-thread-or-two). The [limit on merging](#limiting-merges) isn't built, because
-  [the measurements](#measuring-a-slow-disk) don't show a need for it
+- Status: accepted. [Free space](#free-space), [both limits](#two-limits), and what happens [on a full
+  disk](#on-a-full-disk) are implemented in `crates/engine` and `crates/storage`. So is syncing [large files in
+  parts](#one-thread-or-two), and [a new log without waiting](#a-new-log-without-waiting) for the old one to be
+  synchronized. The [limit on merging](#limiting-merges) isn't built, because [the measurements](#measuring-a-slow-disk)
+  don't show a need for it
 - Roadmap: Milestones 3 and 8
 
 ## Problem
@@ -349,14 +350,14 @@ parts small, small parts need more syncs for the same bytes, and a disk with a l
 disks in the cloud have, then had even less time for the log. The two machines differed too, so the numbers are not
 exact, but none of them meets the condition. Parts stay at a fixed 4 MiB, as in Redis.
 
-### Next step: a new log without waiting
+### A new log without waiting
 
-Most of this is built: writes go to the new log while the old one is synchronized through its end, and the marks below
-say when that is done. **Not built yet:** creating log N+1 ahead of time. Two syncs still happen while writes wait for
-the lock of the log: the new file with its start, and the directory with its name. Each can wait behind a part of a
-merge on its way to the disk. Before, the sync of the old log was a third one. The position is part of the start of
-log N+1 for now, and so durable before any write in it. What is said below about a log made ahead, and about a
-position that isn't synchronized, is for that last part.
+This is built, except for one part: log N+1 isn't created ahead of time, but at the switch. So the syncs of the new file
+and of its directory still happen while writes wait, and only that of the old log, which can have the most to write,
+doesn't. For the same reason, the position is durable with the start of log N+1 for now.
+
+Before, a new log started with three syncs while writes waited for the lock of the log: the old log with its end, the
+new file with its start, and the directory with its name. Each can wait behind a part of a merge on its way to the disk.
 
 **What Redis does.** Redis starts a new file of its log only when it rewrites the log. In `openNewIncrAofForAppend` it
 opens the new file without syncing it, writes its list of files with a sync, a rename and a sync of the directory, and
@@ -366,10 +367,10 @@ written anyway and counted in `aof_delayed_fsync`. With `always`, it syncs befor
 
 **The change.**
 
-- The background thread creates log N+1 ahead of time, with its start, the sync of the file and of the directory, as
-  soon as log N takes writes. That's two of the three syncs out of the lock. A start already treats an empty log at the
-  end as part of the open one.
-- Under the lock, the switch writes the end of log N and the position at the front of log N+1, without a sync.
+- Not built: the background thread creates log N+1 ahead of time, with its start, the sync of the file and of the
+  directory, as soon as log N takes writes. That's two of the three syncs out of the lock. A start already treats an
+  empty log at the end as part of the open one.
+- Under the lock, the switch writes the end of log N without a sync. Log N+1 begins with its position.
 - The thread that syncs the log syncs log N through its end, then adds the mark below to log N+1. Writes with `fast`
   no longer wait for the switch, and they are the ones whose longest waits of 200 to 250 ms come from it. Writes with
   `always` and `group` wait for the mark as they wait for any sync.
@@ -439,7 +440,7 @@ then writes are refused with the error of the failure: `DISK_FULL` if the disk w
 and tries again, as on any full disk. A start without the mark could otherwise find log N torn and remove log N+1 with
 writes that were confirmed.
 
-**A full disk.** Log N+1 is created ahead with the reserve, as a new log is today, so a full disk never stops a
+**A full disk.** Log N+1 is created with the reserve, as every new log is, so a full disk never stops a
 switch. There is at most one log ahead: the switch to log N+2 waits for the mark in log N+1. If log N takes minutes to
 sync, log N+1 takes writes until then, beyond its usual size, and memory decides when writes wait, as today.
 
@@ -474,8 +475,8 @@ What the tests found, on branch `log-switch`:
   and writes were confirmed on top of the gap. Log N now never gets the mark after a failure. A unit test drops what
   the failed synchronization would have written, and fails without the change.
 
-Then it is measured as above: the longest wait at 20 MB/s has to get clearly shorter, and fast disks must not get
-slower. The same holds for creating log N+1 ahead of time, before it is used.
+The plan was to measure it as above before using it: the longest wait at 20 MB/s has to get clearly shorter, and fast
+disks must not get slower. It is in use, and this document has no numbers for it yet.
 
 ### Reads, and syncs for every write
 

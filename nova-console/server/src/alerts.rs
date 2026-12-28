@@ -15,7 +15,7 @@ use axum::{
     http::StatusCode,
 };
 use deadpool_postgres::Transaction;
-use nova_client::{Aggregation, Function, Operation, Selector, SeriesResult};
+use nova_client::{Selector, SeriesResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -28,7 +28,9 @@ use crate::{
     channels::{self, Change, Notice},
     databases::{check_name, check_owner, find_running},
     error::{ApiError, ApiResult, Body},
+    history,
     instances::Instance,
+    room::Share,
     time::{self, DAY, MINUTE},
     together::together,
 };
@@ -41,7 +43,6 @@ const AT_ONCE: usize = 8;
 const MOST_SERIES: usize = 1000;
 /// What a rule tells about at most in one message. The rest are counted.
 const NAMED: usize = 10;
-const HISTORY_DAYS: i32 = 30;
 /// Channels that one rule notifies.
 const MOST_CHANNELS: usize = 5;
 
@@ -166,33 +167,23 @@ async fn read(
     rule: &Rule,
     selector: &Selector,
     now: i64,
+    room: &Share,
 ) -> anyhow::Result<Vec<Reading>> {
     let (from, operation) = match (rule.condition, rule.function) {
         // A day back, so that a series that stopped is still known.
-        (Condition::Missing, _) => (now - DAY, Operation::Last(1)),
-        (_, How::Last) => (now - rule.window_ms, Operation::Last(1)),
-        (_, how) => {
-            let function = match how {
-                How::Avg => Function::Avg,
-                How::Min => Function::Min,
-                How::Max => Function::Max,
-                How::Sum => Function::Sum,
-                How::Count => Function::Count,
-                How::Rate | How::Last => Function::Rate,
-            };
-            let operation = Operation::Aggregate(Aggregation {
-                function,
-                bucket_width: None,
-                group_by: None,
-            });
-            (now - rule.window_ms, operation)
-        }
+        (Condition::Missing, _) => (now - DAY, "LAST 1"),
+        (_, How::Last) => (now - rule.window_ms, "LAST 1"),
+        (_, How::Avg) => (now - rule.window_ms, "AVG"),
+        (_, How::Min) => (now - rule.window_ms, "MIN"),
+        (_, How::Max) => (now - rule.window_ms, "MAX"),
+        (_, How::Sum) => (now - rule.window_ms, "SUM"),
+        (_, How::Count) => (now - rule.window_ms, "COUNT"),
+        (_, How::Rate) => (now - rule.window_ms, "RATE"),
     };
-    let mut results = instance
-        .client
-        .query(selector, from..=now, operation)
-        .await?
-        .series;
+    let mut held = room.begin();
+    let command = format!("QUERY {selector} {from} {now} {operation}");
+    let results = instance.query(&command, &mut held).await;
+    let mut results = results.map_err(|error| anyhow::anyhow!(error.message))?;
     results.truncate(MOST_SERIES);
     Ok(results
         .iter()
@@ -272,16 +263,10 @@ pub async fn keep(app: Arc<App>) {
             warn!(error = format!("{error:#}"), "alerts weren't checked");
         }
         rounds += 1;
-        if rounds.is_multiple_of(60) {
-            let forget = async {
-                let client = app.postgres.get().await?;
-                let query = "DELETE FROM alert_events WHERE at < now() - make_interval(days => $1)";
-                client.execute(query, &[&HISTORY_DAYS]).await?;
-                anyhow::Ok(())
-            };
-            if let Err(error) = forget.await {
-                warn!(error = format!("{error:#}"), "old alert history stayed");
-            }
+        if rounds.is_multiple_of(60)
+            && let Err(error) = history::forget(&app).await
+        {
+            warn!(error = format!("{error:#}"), "old alert history stayed");
         }
     }
 }
@@ -310,7 +295,7 @@ async fn check(app: &Arc<App>, stored: Stored, now: i64) {
     let Ok(selector) = stored.rule.selector.parse::<Selector>() else {
         return;
     };
-    let readings = match read(&instance, &stored.rule, &selector, now).await {
+    let readings = match read(&instance, &stored.rule, &selector, now, Share::of_console()).await {
         Ok(readings) => readings,
         Err(error) => {
             warn!(alert = %stored.id, %error, "an alert couldn't be checked");
@@ -324,7 +309,14 @@ async fn check(app: &Arc<App>, stored: Stored, now: i64) {
             return;
         }
     };
-    if changes.is_empty() || stored.rule.channel_ids.is_empty() {
+    if changes.is_empty() {
+        return;
+    }
+    let (history, added) = (Arc::clone(app), changes.clone());
+    tokio::spawn(async move {
+        history::added(&history, stored.database, stored.owner, &added).await;
+    });
+    if stored.rule.channel_ids.is_empty() {
         return;
     }
     let notice = Notice {
@@ -490,7 +482,7 @@ pub async fn list(
          WHERE alerts.database_id = $1 ORDER BY lower(alerts.name), alerts.name"
     );
     let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&id];
-    let (rows, states, events) = tokio::try_join!(
+    let (rows, states, events, history) = tokio::try_join!(
         client.query(&query, &params),
         client.query(
             "SELECT alert_id, series, is_firing, (extract(epoch FROM since) * 1000)::bigint, value
@@ -503,6 +495,10 @@ pub async fn list(
                  (extract(epoch FROM at) * 1000)::bigint
              FROM alert_events JOIN alerts ON alerts.id = alert_events.alert_id
              WHERE alerts.database_id = $1 ORDER BY at DESC, alert_events.id DESC LIMIT 100",
+            &params,
+        ),
+        client.query_one(
+            "SELECT (extract(epoch FROM alert_history_from) * 1000)::bigint FROM databases WHERE id = $1",
             &params,
         ),
     )?;
@@ -540,7 +536,13 @@ pub async fn list(
             })
         })
         .collect();
-    Ok(Json(json!({ "alerts": alerts, "events": events })))
+    // After 30 days, what had to go is as old as what goes anyway.
+    let oldest = time::now() - i64::from(history::DAYS) * DAY;
+    let from: Option<i64> = history.get(0);
+    let from = from.filter(|from| *from > oldest);
+    Ok(Json(
+        json!({ "alerts": alerts, "events": events, "events_from": from }),
+    ))
 }
 
 /// What a rule would say right now, before it is saved.
@@ -556,7 +558,7 @@ pub async fn preview(
         "Preview".clone_into(&mut rule.name);
     }
     let selector = rule.check()?;
-    let readings = read(&instance, &rule, &selector, time::now())
+    let readings = read(&instance, &rule, &selector, time::now(), &instance.answers)
         .await
         .map_err(|error| ApiError::invalid(format!("Nova couldn't answer: {error}")))?;
     let breached = readings

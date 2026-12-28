@@ -33,6 +33,8 @@ use crate::{
     },
 };
 
+mod clock;
+
 const EVERYTHING: (i64, i64) = (i64::MIN, i64::MAX);
 
 pub fn create(engine: &Engine, series: &str) {

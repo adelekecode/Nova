@@ -114,6 +114,15 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Returns the generation of the manifest that replaces this one, or an error if a manifest can't have it: it would
+    /// be written, and never be read again.
+    pub fn next_generation(&self) -> Result<u64, StorageError> {
+        if self.generation >= MAX_GENERATION {
+            return Err(StorageError::InvalidInput("generations are used up"));
+        }
+        Ok(self.generation + 1)
+    }
+
     /// Reads the newer intact copy of the manifest of a directory without changing anything, or returns `None` if
     /// there is none.
     pub fn load(directory: &Path) -> Result<Option<Self>, StorageError> {

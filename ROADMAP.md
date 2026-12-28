@@ -310,8 +310,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
   power, full and slow disks, and memory pressure are tested. Tests of
   [clocks that jump forward and back](crates/server/tests/clock.rs) and
-  [slow, stalled, and cut links](crates/server/tests/network.rs) are written, and the weekly job that runs them hasn't
-  run yet
+  [slow, stalled, and cut links](crates/server/tests/network.rs) are written. The weekly job runs them on Mondays, and
+  they passed when it was started by hand on 25 December
 - [ ] Release candidates and long-running upgrade tests
 
 **Exit criteria**

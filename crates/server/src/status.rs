@@ -199,16 +199,17 @@ async fn answer(
         return Ok(());
     };
     place.has_request();
-    let mut response = respond(&head, monitor);
-    if response.is_protected {
-        if rules.needs_fixed_host && !headers(&head, "Host").all(is_fixed_host) {
-            response = self::response("403 Forbidden", TEXT, OTHER_HOST, true);
-        } else if let Some(access) = &rules.access
-            && let Err(refusal) = log_in(&head, peer, access, monitor).await
-        {
-            response = refusal;
-        }
-    }
+    // Before anything is described, which takes work and memory.
+    let refusal = if !is_protected(&head) {
+        None
+    } else if rules.needs_fixed_host && !headers(&head, "Host").all(is_fixed_host) {
+        Some(self::response("403 Forbidden", TEXT, OTHER_HOST, true))
+    } else if let Some(access) = &rules.access {
+        log_in(&head, peer, access, monitor).await.err()
+    } else {
+        None
+    };
+    let response = refusal.unwrap_or_else(|| respond(&head, monitor));
     stream.write_all(&response.bytes).await?;
     stream.shutdown().await
 }
@@ -326,16 +327,19 @@ fn respond(head: &[u8], monitor: &Monitor) -> Response {
             ("404 Not Found", TEXT, paths.to_owned())
         }
     };
-    Response {
-        is_protected: matches!(path, "/metrics" | "/status"),
-        ..response(status, content_type, &body, method == "GET")
-    }
+    response(status, content_type, &body, method == "GET")
+}
+
+/// Whether only some may read the answer to the request with `head`.
+fn is_protected(head: &[u8]) -> bool {
+    parse_request_line(head).is_some_and(|(method, path)| {
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        matches!(method, "GET" | "HEAD") && matches!(path, "/metrics" | "/status")
+    })
 }
 
 struct Response {
     bytes: Vec<u8>,
-    /// Whether only some may read it.
-    is_protected: bool,
 }
 
 fn check(result: Result<(), &'static str>, success: &str) -> (&'static str, &'static str, String) {
@@ -391,13 +395,32 @@ fn response(status: &str, content_type: &str, body: &str, has_body: bool) -> Res
     }
     Response {
         bytes: response.into_bytes(),
-        is_protected: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_metrics_and_the_status_are_protected() {
+        for head in [
+            &b"GET /metrics HTTP/1.1\r\n\r\n"[..],
+            b"HEAD /status HTTP/1.1\r\n\r\n",
+            b"GET /status?all HTTP/1.1\r\n\r\n",
+        ] {
+            assert!(is_protected(head), "{}", String::from_utf8_lossy(head));
+        }
+        for head in [
+            &b"GET /health HTTP/1.1\r\n\r\n"[..],
+            b"GET /ready?role=primary HTTP/1.1\r\n\r\n",
+            b"POST /metrics HTTP/1.1\r\n\r\n",
+            b"GET /metricsx HTTP/1.1\r\n\r\n",
+            b"nonsense",
+        ] {
+            assert!(!is_protected(head), "{}", String::from_utf8_lossy(head));
+        }
+    }
 
     #[test]
     fn the_oldest_connection_without_a_request_loses_its_place() {

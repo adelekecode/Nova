@@ -11,6 +11,7 @@ use axum::{
     Json,
     extract::{Query, State},
     http::StatusCode,
+    response::Response,
 };
 use nova_client::{Operation, Point, SeriesKey};
 use serde::Deserialize;
@@ -19,7 +20,8 @@ use tokio::sync::Mutex;
 
 use crate::{
     App,
-    command::{self, Access, Answer, Question},
+    answers::Page,
+    command::{self, Access, Question},
     error::{ApiError, ApiResult},
     instances::{Instance, SYSTEM},
     limits::RateLimit,
@@ -115,10 +117,7 @@ pub struct Asked {
 
 /// Answers questions about a made-up café. Only what is listed here can be asked, because the console's own
 /// numbers are in the same database.
-pub async fn ask(
-    State(app): State<Arc<App>>,
-    Query(asked): Query<Asked>,
-) -> ApiResult<Json<Answer>> {
+pub async fn ask(State(app): State<Arc<App>>, Query(asked): Query<Asked>) -> ApiResult<Response> {
     let label = METRICS
         .iter()
         .find(|(metric, _)| *metric == asked.metric)
@@ -161,9 +160,8 @@ pub async fn ask(
         "by": asked.by.iter().collect::<Vec<_>>(),
     }))
     .map_err(anyhow::Error::from)?;
-    Ok(Json(
-        command::run(&system, &question.to_command()?, Access::Read).await?,
-    ))
+    let answer = command::run(&system, &question.to_command()?, Access::Read).await?;
+    Page::Answer(answer).send().await
 }
 
 /// Writes what is missing since the last time, so that nothing is written while nobody looks.

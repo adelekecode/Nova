@@ -18,9 +18,9 @@ use std::{
 
 use anyhow::{Context, bail};
 use futures_util::future::join_all;
-use nova_client::{Client, Options};
+use nova_client::{Client, Options, SeriesResult};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Take},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
     sync::{Semaphore, mpsc, oneshot},
@@ -31,10 +31,12 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    error::is_not_let_in,
+    answers::memory_of,
+    error::{ApiError, ApiResult, is_not_let_in},
     limits::{Limits, Plan, RateLimit},
     live::Live,
     reports::Reports,
+    room::{Held, Share, too_large},
     secret,
     time::{self, DAY},
 };
@@ -65,7 +67,21 @@ const MIN_PASSWORD_BYTES: usize = 16;
 const MAX_ERRORS_TOLD: usize = 20;
 /// The same failure is in the log once in this time.
 const SAID_AGAIN: Duration = Duration::from_secs(86_400);
-const MAX_ANSWER_BYTES: u64 = 16 * 1024 * 1024;
+/// Half a million points fit with room to spare, which is the most that any plan gets.
+const MAX_ANSWER_BYTES: usize = 24 * 1024 * 1024;
+/// While an answer is read, it can need so many times its own size: for the text, its words, and what they become.
+const READING: usize = 5;
+/// Of each database. More wait, as Nova has room for 64 connections, which are for writes as well.
+const ANSWERS_AT_ONCE: usize = 16;
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Nova ends a question by itself after the time of the plan, and says so. The console waits this much longer for it.
+const MARGIN: Duration = Duration::from_secs(5);
+/// A database that is just being started again is mostly back after these.
+const PAUSES: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+];
 
 pub struct Instance {
     pub client: Client,
@@ -75,6 +91,9 @@ pub struct Instance {
     disk: Mutex<(u64, Option<Instant>)>,
     pub writes: RateLimit,
     pub reads: RateLimit,
+    /// The memory that its answers can use, and how many can be on their way at the same time.
+    pub answers: Share,
+    places: Semaphore,
     /// Of the plan its owner had when it started. A new plan starts it again.
     pub limits: &'static Limits,
     pub live: Live,
@@ -691,21 +710,7 @@ impl Instances {
             }
         };
         info!(database = %id, %address, "a database is running");
-        let instance = Arc::new(Instance {
-            client,
-            address,
-            password,
-            data_dir,
-            disk: Mutex::new((0, None)),
-            writes: RateLimit::new(limits.writes_per_second),
-            reads: RateLimit::new(limits.reads_per_second),
-            limits,
-            live: Live::default(),
-            points_written: AtomicU64::new(0),
-            queries: AtomicU64::new(0),
-            answer_us: AtomicU64::new(0),
-            slowest_us: AtomicU64::new(0),
-        });
+        let instance = Arc::new(Instance::new(client, address, password, data_dir, limits));
         let (stop, stopped) = oneshot::channel();
         tokio::spawn(self.watch(id, attempt, child, stopped, readers, log));
         Ok((instance, stop))
@@ -758,20 +763,92 @@ impl Instances {
 }
 
 impl Instance {
+    fn new(
+        client: Client,
+        address: String,
+        password: String,
+        data_dir: PathBuf,
+        limits: &'static Limits,
+    ) -> Self {
+        Self {
+            client,
+            address,
+            password,
+            data_dir,
+            disk: Mutex::new((0, None)),
+            writes: RateLimit::new(limits.writes_per_second),
+            reads: RateLimit::new(limits.reads_per_second),
+            answers: Share::default(),
+            places: Semaphore::new(ANSWERS_AT_ONCE),
+            limits,
+            live: Live::default(),
+            points_written: AtomicU64::new(0),
+            queries: AtomicU64::new(0),
+            answer_us: AtomicU64::new(0),
+            slowest_us: AtomicU64::new(0),
+        }
+    }
+
     /// Sends one line and returns the line that Nova answers. For commands that Nova's client doesn't have.
     pub async fn ask(&self, command: &str) -> Result<String, nova_client::Error> {
+        let mut held = Share::of_console().begin();
+        self.exchange(command, &mut held)
+            .await
+            .map_err(|failed| match failed {
+                Failed::Nova(error) => error,
+                Failed::NoRoom(error) if error.code == "RESULT_LIMIT" => {
+                    refused(&error.code, &error.message)
+                }
+                Failed::NoRoom(_) => nova_client::Error::Busy,
+            })
+    }
+
+    /// Everything that is sent as text goes through here.
+    async fn exchange(&self, command: &str, held: &mut Held) -> Result<String, Failed> {
         // Whatever follows a line break would be a command of its own, with all rights. Nothing that is sent here has one.
         if command.contains(['\n', '\r']) {
-            let error = io::Error::new(io::ErrorKind::InvalidInput, "a command is one line");
-            return Err(nova_client::Error::Lost(Arc::new(error)));
+            return Err(nova_client::Error::Invalid("a command is one line").into());
         }
-        let exchange = async {
-            let stream = TcpStream::connect(&self.address).await.map_err(lost)?;
-            exchange(stream, &self.password, command).await
-        };
-        timeout(Duration::from_secs(15), exchange)
-            .await
-            .unwrap_or(Err(nova_client::Error::Timeout))
+        let stream = timeout(ANSWER_TIMEOUT, TcpStream::connect(&self.address));
+        let stream = stream.await.map_err(|_| nova_client::Error::Timeout)?;
+        let patience = patience(self.limits);
+        exchange(
+            stream.map_err(lost)?,
+            &self.password,
+            command,
+            patience,
+            held,
+        )
+        .await
+    }
+
+    /// The answer to a command that only reads. It takes the memory for it while it arrives, and waits if there is
+    /// no room. `held` then has room for the text and for what is read from it.
+    pub async fn read(&self, command: &str, held: &mut Held) -> ApiResult<String> {
+        let place = timeout(ANSWER_TIMEOUT, self.places.acquire()).await;
+        let _place = place.map_err(|_| nova_client::Error::Busy)?;
+        let mut pauses = PAUSES.iter();
+        loop {
+            match self.exchange(command, held).await {
+                Err(Failed::Nova(nova_client::Error::Lost(error))) => match pauses.next() {
+                    Some(pause) => sleep(*pause).await,
+                    None => return Err(nova_client::Error::Lost(error).into()),
+                },
+                Err(Failed::Nova(error)) => return Err(error.into()),
+                Err(Failed::NoRoom(refused)) => return Err(refused),
+                Ok(answer) => return Ok(answer),
+            }
+        }
+    }
+
+    /// The series that a `QUERY` finds. From then on, `held` only has the memory that these use.
+    pub async fn query(&self, command: &str, held: &mut Held) -> ApiResult<Vec<SeriesResult>> {
+        let answer = self.read(command, held).await?;
+        let found = nova_protocol::parse_result(&answer)
+            .map_err(|_| anyhow::anyhow!("Nova answered QUERY in an unknown form"))?;
+        drop(answer);
+        held.shrink(memory_of(&found.series));
+        Ok(found.series)
     }
 
     /// The size of all files, measured at most every two seconds.
@@ -820,61 +897,97 @@ fn refused(code: &str, message: &str) -> nova_client::Error {
     }
 }
 
-/// Logs in, sends one line, and returns the answer to it.
+/// Why there is no answer.
+#[derive(Debug)]
+enum Failed {
+    Nova(nova_client::Error),
+    NoRoom(ApiError),
+}
+
+impl From<nova_client::Error> for Failed {
+    fn from(error: nova_client::Error) -> Self {
+        Self::Nova(error)
+    }
+}
+
+/// How long an answer can take until it begins.
+fn patience(limits: &Limits) -> Duration {
+    ANSWER_TIMEOUT.max(Duration::from_millis(limits.query_ms) + MARGIN)
+}
+
+/// Logs in, sends one line, and returns the answer to it, which has to begin within `patience`.
 async fn exchange(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     password: &str,
     command: &str,
-) -> Result<String, nova_client::Error> {
+    patience: Duration,
+    held: &mut Held,
+) -> Result<String, Failed> {
     let request = format!("AUTH {password}\n{command}\n");
     // A server without a place for this connection closes it at once, so sending can fail. What it said is still there.
     let sent = stream.write_all(request.as_bytes()).await;
-    let mut answers = BufReader::new(stream.take(MAX_ANSWER_BYTES));
-    let mut login = match (next_answer(&mut answers).await, sent) {
+    let mut answers = BufReader::with_capacity(64 * 1024, stream);
+    let mut login = match (next_answer(&mut answers, ANSWER_TIMEOUT, held).await, sent) {
         (Ok(login), _) => login,
-        (Err(_), Err(error)) => return Err(lost(error)),
+        (Err(_), Err(error)) => return Err(lost(error).into()),
         (Err(error), Ok(())) => return Err(error),
     };
     nova_protocol::read_first_line(&mut login);
     if let Some(error) = login.strip_prefix("ERR ") {
         let (code, message) = error.split_once(' ').unwrap_or((error, ""));
         if is_not_let_in(code) {
-            return Err(refused(code, message));
+            return Err(refused(code, message).into());
         }
     }
     if login != "OK" {
         // Nothing is wrong with the command, so whoever sent it isn't told this as the answer to it.
         warn!(answer = login, "a database refused the console");
-        return Err(lost(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            login,
-        )));
+        return Err(lost(io::Error::new(io::ErrorKind::ConnectionRefused, login)).into());
     }
-    let answer = next_answer(&mut answers).await?;
+    let answer = next_answer(&mut answers, patience, held).await?;
     match answer.strip_prefix("ERR ") {
         Some(error) => {
             let (code, message) = error.split_once(' ').unwrap_or((error, ""));
-            Err(refused(code, message))
+            Err(refused(code, message).into())
         }
         None => Ok(answer),
     }
 }
 
 /// Reads one line. One without its end isn't an answer: the rest of it could change what it says.
-async fn next_answer<R: AsyncRead + Unpin>(
-    answers: &mut BufReader<Take<R>>,
-) -> Result<String, nova_client::Error> {
+///
+/// While there is no room for more of it, the rest stays with Nova, which has limits of its own.
+async fn next_answer(
+    answers: &mut (impl AsyncBufRead + Unpin),
+    mut patience: Duration,
+    held: &mut Held,
+) -> Result<String, Failed> {
     let mut line = Vec::new();
-    answers.read_until(b'\n', &mut line).await.map_err(lost)?;
-    if line.pop_if(|last| *last == b'\n').is_none() {
-        if answers.get_ref().limit() == 0 {
-            let message = "the answer is too long. Ask for less, for example with LIMIT";
-            return Err(refused("RESULT_LIMIT", message));
+    loop {
+        let part = timeout(patience, answers.fill_buf()).await;
+        patience = ANSWER_TIMEOUT;
+        let part = part.map_err(|_| nova_client::Error::Timeout)?;
+        let part = part.map_err(lost)?;
+        if part.is_empty() {
+            return Err(lost(io::ErrorKind::UnexpectedEof.into()).into());
         }
-        return Err(lost(io::ErrorKind::UnexpectedEof.into()));
+        let end = part.iter().position(|byte| *byte == b'\n');
+        let (text, read) = end.map_or((part, part.len()), |end| (&part[..end], end + 1));
+        let length = line.len() + text.len();
+        if length > MAX_ANSWER_BYTES {
+            return Err(Failed::NoRoom(too_large()));
+        }
+        held.hold(length * READING).await.map_err(Failed::NoRoom)?;
+        line.extend_from_slice(text);
+        answers.consume(read);
+        if end.is_some() {
+            break;
+        }
     }
     line.pop_if(|last| *last == b'\r');
-    String::from_utf8(line).map_err(|error| lost(io::Error::new(io::ErrorKind::InvalidData, error)))
+    line.shrink_to_fit();
+    let line = String::from_utf8(line);
+    Ok(line.map_err(|error| lost(io::Error::new(io::ErrorKind::InvalidData, error)))?)
 }
 
 /// Files can disappear while they are counted, because Nova merges them. Those count as nothing.
@@ -1080,18 +1193,25 @@ mod tests {
     use std::{
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
-    use nova_client::Error;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use nova_client::{Client, Error};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        time::sleep,
+    };
     use uuid::Uuid;
 
-    use crate::error::ApiError;
+    use super::{Failed, refused};
+    use crate::room::{Held, Share};
+
+    use crate::{error::ApiError, limits::Plan};
 
     use super::{
-        Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, MIN_PASSWORD_BYTES, SAID_AGAIN, State, Trouble,
-        Why, error_in, exchange, is_logged, pause,
+        ANSWER_TIMEOUT, Instance, Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, MIN_PASSWORD_BYTES,
+        SAID_AGAIN, State, Trouble, Why, error_in, exchange, is_logged, lock, patience, pause,
     };
 
     /// Makes a program in `folder` that answers `--help` as Nova does, and otherwise runs `then`. It can be run once
@@ -1275,6 +1395,15 @@ mod tests {
 
     /// Asks a server that sends this and then closes the connection.
     async fn ask(answers: &str) -> Result<String, Error> {
+        ask_with(answers, &mut Share::default().begin())
+            .await
+            .map_err(|failed| match failed {
+                Failed::Nova(error) => error,
+                Failed::NoRoom(error) => refused(&error.code, &error.message),
+            })
+    }
+
+    async fn ask_with(answers: &str, held: &mut Held) -> Result<String, Failed> {
         let (console, mut server) = tokio::io::duplex(1024);
         let answers = answers.to_owned();
         let served = tokio::spawn(async move {
@@ -1284,7 +1413,7 @@ mod tests {
             server.read_to_string(&mut asked).await.ok();
             asked
         });
-        let answer = exchange(console, "secret", "LIST METRICS").await;
+        let answer = exchange(console, "secret", "LIST METRICS", ANSWER_TIMEOUT, held).await;
         assert_eq!(served.await.unwrap(), "AUTH secret\nLIST METRICS\n");
         answer
     }
@@ -1298,6 +1427,64 @@ mod tests {
             panic!("{refused}");
         };
         assert_eq!((&*code, &*message), ("SCAN_LIMIT", "too much"));
+    }
+
+    /// Whatever follows a line break would be a command of its own.
+    #[tokio::test]
+    async fn only_one_line_is_sent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let answer = match line.split(' ').next() {
+                            Some("AUTH") => "OK\n",
+                            Some("HELLO") => "ERR UNKNOWN_COMMAND HELLO\n",
+                            _ => "PONG\n",
+                        };
+                        lock(&seen).push(line);
+                        write.write_all(answer.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        let client = Client::connect(&*address).await.unwrap();
+        let limits = Plan::Free.limits();
+        let instance = Instance::new(client, address, "secret".into(), PathBuf::new(), limits);
+        lock(&asked).clear();
+        let mut held = Share::default().begin();
+        for command in ["PING\nFLUSHALL", "PING\rFLUSHALL", "PING\n"] {
+            let refused = instance.read(command, &mut held).await.unwrap_err();
+            assert_eq!(refused.status.as_u16(), 400, "{command:?}");
+            assert!(instance.ask(command).await.is_err(), "{command:?}");
+        }
+        assert!(lock(&asked).is_empty());
+        assert_eq!(instance.read("PING", &mut held).await.unwrap(), "PONG");
+        assert_eq!(*lock(&asked), ["AUTH secret", "PING"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_can_begin_as_late_as_the_plan_allows() {
+        assert_eq!(patience(Plan::Free.limits()), Duration::from_secs(15));
+        assert_eq!(patience(Plan::Pro.limits()), Duration::from_secs(25));
+        for (late, is_answered) in [(10, true), (900, false)] {
+            let (console, mut server) = tokio::io::duplex(1024);
+            let served = tokio::spawn(async move {
+                server.write_all(b"OK\n").await.unwrap();
+                sleep(Duration::from_millis(late)).await;
+                let _ = server.write_all(b"PONG\n").await;
+            });
+            let (patience, mut held) = (Duration::from_millis(300), Share::default().begin());
+            let answer = exchange(console, "secret", "PING", patience, &mut held).await;
+            assert_eq!(answer.is_ok(), is_answered, "{late}: {answer:?}");
+            served.await.unwrap();
+        }
     }
 
     /// Otherwise what is wrong with the console looks like a mistake in the command.
@@ -1327,7 +1514,7 @@ mod tests {
             let error = ask(answers).await.unwrap_err();
             assert!(matches!(error, Error::Lost(_)), "{answers}: {error:?}");
         }
-        let long = format!("OK\n{}\n", "x".repeat(MAX_ANSWER_BYTES as usize));
+        let long = format!("OK\n{}\n", "x".repeat(MAX_ANSWER_BYTES + 1));
         let error = ask(&long).await.unwrap_err();
         let Error::Refused { code, .. } = error else {
             panic!("{error:?}");

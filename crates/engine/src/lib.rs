@@ -32,6 +32,8 @@ mod migrate;
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod power_loss;
 mod previews;
+#[cfg(all(test, unix))]
+mod read_faults_tests;
 mod recovery;
 mod removal_policy;
 mod replication;
@@ -133,7 +135,7 @@ pub use rollups::{
     MAX_ROLLUPS, Rollup, RollupFunctions, RollupOutput, RollupStatus, SeriesRule, SeriesRules,
 };
 use rollups::{Roller, RollupSignals, Rollups, WaitingRound};
-pub use segments::{SegmentInspection, inspect_segments, list_segments};
+pub use segments::{SegmentInspection, inspect_segments, inspect_segments_with, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
 pub use told::{NamesFile, text_for_clients};
@@ -167,7 +169,8 @@ pub struct Engine {
     shared: Arc<Shared>,
     /// Set until the engine is dropped.
     checkpointer: Option<JoinHandle<()>>,
-    /// Only runs if writes are acknowledged before they are synchronized.
+    /// Synchronizes the log if writes are acknowledged before that. In any case, it notes in the log how far it was
+    /// synchronized, and moves points to disk once they are old enough.
     syncer: Option<JoinHandle<()>>,
     /// Calculates rollups.
     roller: Option<JoinHandle<()>>,
@@ -2653,8 +2656,8 @@ impl Shared {
 
     /// Starts a new log and seals the points of the old one, so that they can move to disk.
     ///
-    /// The old log is made durable first, because recovery relies on every log but the last being
-    /// complete. If this fails, the old log stays in use, and the next commit tries again.
+    /// The new log takes writes while the old one is made durable in the background. After a failure, that comes first.
+    /// If no new log can be started, the old one stays in use, and the next commit tries again.
     ///
     /// A command that the log has, but not its file, is carried out first. A start only looks for one at the end of
     /// the last log, so it would be forgotten in an older one. If that fails, the log stays in use as well. Not for the

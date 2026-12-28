@@ -1,10 +1,10 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
-import { ApiError, call, get, messageOf, type Billing, type Ending, type Limits } from "../lib/api.ts";
+import { call, get, messageOf, type Billing, type Ending, type Limits } from "../lib/api.ts";
 import { bytes, count, date } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
 import { useSession } from "../lib/session.tsx";
-import { Button, Field, Problem, Segments } from "../ui/basics.tsx";
+import { Button, Problem, Segments } from "../ui/basics.tsx";
 import { Icon } from "../ui/icons.tsx";
 import { Page, PageHeader, Waiting } from "./shell.tsx";
 
@@ -21,6 +21,7 @@ function featuresOf(limits: Limits): string[] {
     `${count(limits.writes_per_second)} writes and ${count(limits.reads_per_second)} queries a second`,
     `${count(limits.assistant_questions)} questions to the AI a day`,
     `${count(limits.dashboards)} dashboards with ${count(limits.charts)} charts each`,
+    `${count(limits.alerts)} alerts`,
   ];
 }
 
@@ -71,7 +72,7 @@ export function BillingPage() {
       {data.subscription && <Current billing={data} keptDays={Math.round(limits.free.retention_ms / 86_400_000)} />}
       <Plans billing={data} limits={limits} />
       <p className="mt-8 text-center text-[13px] text-muted">
-        Payments are handled by Bachs. Nova Console never sees your card. You can cancel at any time, and keep Pro until the end of the period you paid for.
+        Payments are handled by Bachs. Nova Console never sees your card. Receipts go to the email address that GitHub has confirmed for you. You can cancel at any time, and keep Pro until the end of the period you paid for.
       </p>
     </Page>
   );
@@ -218,26 +219,21 @@ function PlanCard({ name, text, price, per, features, isCurrent, isHighlighted, 
 function Upgrade({ cycle }: { cycle: Cycle }) {
   const [isBusy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
-  const [needsEmail, setNeedsEmail] = useState(false);
-  const [email, setEmail] = useState("");
-  const buy = async (event?: FormEvent) => {
-    event?.preventDefault();
+  const buy = async () => {
     setBusy(true);
     setError(undefined);
     try {
-      const { url } = await call<{ url: string }>("POST", "/billing/checkout", { cycle, email: email.trim() || null });
+      const { url } = await call<{ url: string }>("POST", "/billing/checkout", { cycle });
       location.href = url;
     } catch (error) {
-      if (error instanceof ApiError && error.code === "NEEDS_EMAIL") setNeedsEmail(true);
-      else setError(error);
+      setError(error);
       setBusy(false);
     }
   };
   return (
-    <form onSubmit={buy} className="space-y-3">
-      {needsEmail && <Field label="Email for receipts" type="email" value={email} onChange={(event) => setEmail(event.target.value)} required autoComplete="email" autoFocus />}
-      <Button type="submit" isBusy={isBusy} className="w-full justify-center">Upgrade to Pro</Button>
+    <div className="space-y-3">
+      <Button onClick={buy} isBusy={isBusy} className="w-full justify-center">Upgrade to Pro</Button>
       {Boolean(error) && <Problem>{messageOf(error)}</Problem>}
-    </form>
+    </div>
   );
 }

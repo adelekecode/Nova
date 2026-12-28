@@ -238,10 +238,11 @@ fn run<S: Source>(
     mut budget: Budget,
 ) -> Result<QueryResult, QueryError> {
     let series = answer(query, source, limits, &mut budget)?;
+    let (explain, incomplete) = budget.answer();
     Ok(QueryResult {
         series,
-        explain: budget.explain,
-        incomplete: budget.incomplete,
+        explain,
+        incomplete,
     })
 }
 
@@ -275,13 +276,26 @@ pub fn find<S: Source>(
 ) -> Result<Vec<(SeriesKey, S::Series)>, QueryError> {
     budget.check()?;
     // One more than allowed shows that there are too many.
-    let mut found = source.find_series(query.selection(), limits.max_series.saturating_add(1))?;
+    let limit = limits.max_series.saturating_add(1);
+    // The list counts before it is made. Its keys share their names and labels with the source, and count as the
+    // query's while it holds them.
+    let entry_bytes = size_of::<(SeriesKey, S::Series)>() as u64;
+    let most = source.most_series(query.selection(), limit).min(limit);
+    let listed = list_bytes(most, entry_bytes);
+    budget.hold_memory(listed)?;
+    let mut found = source.find_series(query.selection(), limit)?;
     if found.len() > limits.max_series {
         return Err(QueryError::SeriesLimit(limits.max_series));
     }
+    let made = list_bytes(found.capacity(), entry_bytes);
+    if made > listed {
+        budget.hold_memory(made - listed)?;
+    } else {
+        budget.release_memory(listed - made);
+    }
     budget.explain.series_considered = found.len() as u64;
     for (key, _) in &found {
-        budget.hold_memory(key_bytes(key) + size_of::<S::Series>() as u64)?;
+        budget.hold_memory(key_bytes(key) - size_of::<SeriesKey>() as u64)?;
     }
     found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     if let Some(pair) = found.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -694,6 +708,11 @@ pub fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
         .labels
         .only(|name| names.iter().any(|wanted| wanted == name));
     SeriesKey::new(series.metric.clone(), labels)
+}
+
+/// Bytes of a list of `count` entries of `entry_bytes` each.
+pub const fn list_bytes(count: usize, entry_bytes: u64) -> u64 {
+    (count as u64).saturating_mul(entry_bytes)
 }
 
 /// Estimates the memory a key takes.

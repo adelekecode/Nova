@@ -29,6 +29,8 @@ use super::{
 };
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
+#[cfg(unix)]
+mod forced_failover;
 mod handover_crash;
 #[cfg(unix)]
 mod no_space;
@@ -1208,10 +1210,11 @@ async fn a_replica_whose_confirmation_failed_goes_on_from_its_position() {
         })
         .await;
     }
-    // The synchronization of the replica's log after it wrote the change.
+    // The synchronization of the replica's log after it wrote the change. Only `append_frames` lets `append_all` ask for
+    // one, and it has no name of its own in an optimized program.
     let failed = no_space.failed().unwrap();
     assert!(failed.starts_with("file nova-"), "{failed}");
-    assert!(failed.contains("append_frames"), "{failed}");
+    assert!(failed.contains("append_all"), "{failed}");
     let end = last + 3;
     write(primary.address, "cpu", last + 1..=end).await;
     let expected: Vec<i64> = (1..=end).collect();

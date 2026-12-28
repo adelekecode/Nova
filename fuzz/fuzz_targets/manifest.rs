@@ -6,10 +6,12 @@ use std::{fs, path::Path};
 
 use libfuzzer_sys::fuzz_target;
 use nova_fuzz::{Input, contents, layout, write_file};
-use nova_storage::{RequiredFiles, SegmentStore, StorageError};
+use nova_storage::{MAX_START_NUMBER, RequiredFiles, SegmentStore, StorageError};
 
 /// Most segment files to create for one input.
 const MAX_FILES: usize = 16;
+/// The highest generation of a manifest, far above any that a store gets to.
+const MAX_GENERATION: u64 = 1 << 60;
 
 /// What an intact manifest says: the files that must exist, the generation, the first log, the live segments, and the
 /// rollups.
@@ -60,11 +62,6 @@ fuzz_target!(|input: &[u8]| {
             missing.push(name);
         }
     }
-    if segments.contains(&u64::MAX) {
-        let error = SegmentStore::open(directory).expect_err("no number is left for a segment");
-        assert_eq!(error.code(), "CORRUPT");
-        return;
-    }
     // A missing segment doesn't stop the store from opening. It is listed, and keeps its place in the manifest, which
     // the checks of the next manifest below show.
     let mut store = SegmentStore::open(directory).expect("the manifest is intact");
@@ -90,6 +87,7 @@ fuzz_target!(|input: &[u8]| {
         (1, RequiredFiles::DELETIONS),
         (2, RequiredFiles::RULES),
         (4, RequiredFiles::DESCRIPTIONS),
+        (8, RequiredFiles::GAPS),
     ] {
         assert_eq!(store.required_files().contains(file), files & bit != 0);
     }
@@ -118,13 +116,13 @@ fn read(manifest: &[u8]) -> Option<State> {
     let body_of = |version| manifest.strip_prefix(&layout::header(*b"NVMF", version)[..]);
     let body = body_of(1).or_else(|| body_of(2)).or_else(|| body_of(3))?;
     let (body, checksum) = body.split_last_chunk()?;
-    // Later versions start with the files that the database needs. There are three, and it needs at least one.
+    // Later versions start with the files that the database needs. There are four, and it needs at least one.
     let (files, fields) = if body_of(1).is_some() {
         (0, body)
     } else {
         let (files, fields) = body.split_first_chunk()?;
         let files = u32::from_le_bytes(*files);
-        (1..8).contains(&files).then_some((files, fields))?
+        (1..16).contains(&files).then_some((files, fields))?
     };
     let (numbers, rest) = fields.as_chunks();
     let numbers: Vec<_> = numbers
@@ -160,6 +158,8 @@ fn read(manifest: &[u8]) -> Option<State> {
     let is_intact = u32::from_le_bytes(*checksum) == crc32fast::hash(body)
         && rest.is_empty()
         && are_rollups_right
+        && *generation <= MAX_GENERATION
+        && segments.iter().all(|number| *number <= MAX_START_NUMBER)
         && sorted.is_sorted_by(|earlier, later| earlier < later);
     is_intact.then(|| (files, *generation, *first_log, segments.to_vec(), rollups))
 }
@@ -185,7 +185,7 @@ fn commit(
             layout::manifest_with_rollups(files, generation + 1, next_log, segments, rollups)
         );
     } else {
-        assert_eq!(generation, u64::MAX);
+        assert_eq!(generation, MAX_GENERATION);
         assert_eq!(contents(path), manifest);
     }
 }
