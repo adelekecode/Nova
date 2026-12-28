@@ -8,7 +8,7 @@ Small helpers for development. They fail clearly, document what they need, and c
 | Install Nova on a server | [`install.sh`](#installing-as-a-service) |
 | Check a change before a pull request | [`check_versions.py`](#versions), [`check_protocol.py`](#answers-that-stay-the-same), [`licenses.py`](#licenses), [`follow_guides.py`](#guides), [`cli_terminal.py`](#nova-cli-in-a-terminal) |
 | See whether a change made Nova faster | [`compare_benches.py`](#comparing-two-revisions), [`compare_local.py`](#comparing-writes-on-this-machine), [`restart.py`](#starting-again) |
-| Find out where time and memory go | [`flamegraph.sh`, `allocations.sh`](#profiling), [`capacity.py`](#capacity) |
+| Find out where time and memory go | [`flamegraph.sh`, `allocations.sh`](#profiling), [`capacity.py`, `long_series.py`](#capacity) |
 | Test for hours, with faults | [`soak.py`, `failover_soak.py`](#hours-and-days), [`partition.py`](#networks-that-fail), [`upgrade_soak.py`](#upgrades), [`memory_pressure.py`](#little-memory), [`slow_disk.sh`](#slow-disks) |
 | Compare with Prometheus, or test with other programs | [`compare_prometheus.py`](#comparing-promql-with-prometheus), [`prometheus.py`](#prometheus), [`grafana_check.py`](#grafana), [`kubernetes_check.py`](#kubernetes) |
 
@@ -199,6 +199,11 @@ points go to disk and the merges finish, and restarts it. It notes resident memo
 `nova_memory_bytes`, and the parts that `MEMORY` lists, and prints a table with the sentence of the
 [capacity guide](../docs/guides/capacity.md) next to each number, and whether it holds. It changes no document. The
 workflow `capacity.yml`, started by hand, runs it with 250,000, 500,000 and 1,000,000 series under 1, 2 and 4 GiB.
+
+`python3 scripts/long_series.py target/release/nova-server` creates series of 12,288 bytes, the longest that clients can
+write, until Nova refuses one, for three kinds of labels. It prints what Nova counts next to what the process takes. It
+fails if the process takes more than 1.3 times `max_memory_bytes`, or if series that exist take no more points then. It
+needs about two minutes and 200 MiB of memory, on macOS or Linux.
 
 ## Floods of labels and background work
 

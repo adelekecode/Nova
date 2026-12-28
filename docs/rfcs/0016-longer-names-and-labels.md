@@ -97,7 +97,7 @@ series.
 | 256 labels of 4 bytes | 1 KB | 60 KB |
 | 3,000 labels of 4 bytes, without a limit | 12 KB | 700 KB |
 
-These numbers come from the formulas in `crates/index/src/memory.rs`, and aren't measured.
+These numbers come from the formulas in `crates/index/src/memory.rs`. [What was built](#what-was-built) has measurements.
 
 ## Line breaks and other control characters
 
@@ -373,12 +373,20 @@ All six parts. Where the build differs from the text above, or the text left som
   refuses one that knows fewer with `REPLICA_TOO_OLD`, so replicas are upgraded before their primary, as
   [RFC 0021](0021-replication.md#servers-with-different-versions) describes.
 - **Tests.** They change nothing in the format.
-  - Fuzzing with long series is done for segments: the target `segment` writes series with 12,800 bytes and with 256
-    labels. `wal_replay` and `wal_repair` don't reach them, because a frame that they make has at most 255 bytes.
-  - The test with the binary of an older build isn't written. `an_upgrade_on_a_full_disk_loses_nothing_and_goes_on_by_itself`
-    can open a database with a series of 12,288 bytes in an older build, if `NOVA_OLDER_SERVER` names one, but only in a
-    build that knows such series already.
-  - The memory of the longest series isn't measured.
+  - The fuzz targets `segment`, `wal_replay` and `wal_repair` make series with 12,800 bytes and with 256 labels.
+  - There is no test with the binary of an older build, because no build without the longer names was ever released.
+    Each week, `scripts/upgrade_soak.py` upgrades servers from the version of `main` before the latest one.
+  - `scripts/long_series.py` creates series of 12,288 bytes until one is refused, and compares what Nova counts with the
+    memory of the process. With `max_memory_bytes` of 256 MiB on macOS, on 28 December 2026:
+
+    | Each series has | Series | Counted for each | The process at most |
+    | --- | ---: | ---: | ---: |
+    | 40 labels, all but one shared with the others | 6,150 | 16.5 KB | 142 MiB |
+    | 2 labels, with one long value of its own | 4,025 | 25 KB | 176 MiB |
+    | 256 labels, with 256 values of its own | 1,329 | 76 KB | 133 MiB |
+
+    Each ended with `SERIES_MEMORY_LIMIT`, and points of series that exist were still accepted. The process stayed below
+    the limit, but it takes more than the 96 to 97 MiB that Nova counted then.
 
 ## Open questions
 
