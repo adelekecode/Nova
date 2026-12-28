@@ -264,12 +264,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Returns the first functions of Nova that asked for a synchronization, the innermost first.
+/// Returns the first functions of Nova that asked for a synchronization, the innermost first. There are enough of them
+/// to reach the caller of a log, whose own functions are up to six.
 fn callers() -> String {
     let names = own_callers();
     names
         .iter()
-        .take(5)
+        .take(8)
         .cloned()
         .collect::<Vec<_>>()
         .join(" < ")
