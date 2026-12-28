@@ -64,6 +64,7 @@ use std::{
 use backup::Backups;
 pub use backup::{
     BackupFailure, BackupReport, BackupStatus, BackupSummary, EndedBackup, RunningBackup,
+    WaitingBackup,
 };
 pub use checkpoint::give_up::{GivenUpSegment, SegmentWait};
 use checkpoint::{Checkpointer, Signals, Stage};

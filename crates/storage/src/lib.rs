@@ -64,7 +64,7 @@ pub const WRITTEN_FORMATS: [(&str, u32); 11] = [
 
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
-pub use backup_writer::{BackupState, BackupWriter, is_backup_name};
+pub use backup_writer::{BackupState, BackupWriter, bytes_in, is_backup_name};
 pub use copies::{Fault, Healed, SECOND_SUFFIX, heal_copies};
 pub use deletions::{
     StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,

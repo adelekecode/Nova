@@ -200,8 +200,11 @@ pub fn format_response(response: &str, output: OutputMode) -> String {
 
 /// Shows the times in the answer to `BACKUP STATUS` as people write them.
 fn readable<'a>((name, value): (&'a str, &'a str)) -> (&'a str, Cow<'a, str>) {
-    let time =
-        matches!(name, "running_since" | "last_ended" | "newest_time").then(|| value.parse());
+    let is_time = matches!(
+        name,
+        "running_since" | "waiting_since" | "last_ended" | "newest_time"
+    );
+    let time = is_time.then(|| value.parse());
     match time {
         Some(Ok(millis)) => (name, Cow::Owned(format_time(millis))),
         _ => (name, Cow::Borrowed(value)),

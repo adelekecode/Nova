@@ -582,6 +582,9 @@ Without that room, nothing is written: `REPLICA` shows `copy_needs_bytes` and `c
 disk has the room. Until then the stream has one server with data fewer. A server whose disk is more than about half
 full can't follow by itself after such a takeover.
 
+**`replica-copies/` in the data directory belongs to Nova.** A primary makes the copies for its replicas there, and
+deletes those that it doesn't need anymore. Don't keep anything of your own in it.
+
 **A copy is checked before it takes the place of the data**, at the start that puts it in place. One that fails the
 check, for example because the replica's disk damaged it after it arrived, is deleted, and the replica keeps its data
 and its place in the stream, answers reads, and gets a new copy from its primary. It waits a minute before it joins
@@ -667,6 +670,15 @@ without it as well, with a warning. Each database needs a directory of its own.
 [`BACKUP START`](COMMANDS.md#backups) answers once the backup is complete, which can take hours for a large database.
 Writes and queries go on meanwhile. Nova only starts a backup if there is enough space, and gives it up rather than let a
 disk run full. A backup that isn't complete has a name that ends with `.partial`, and the next one removes it.
+
+**While a primary makes a copy for a replica, the backup waits for it,** and starts once the copy is made. If you give
+no name, the backup is named after the time of your command, not after its start. It has everything that was confirmed
+before it started, so after a wait it has more than its name says. Nova refuses a name that is taken, or a backup that
+can't fit, before the wait, and checks both again after it.
+
+**A backup goes on when its client goes away, also one that still waits.** So a lost connection or `Ctrl+C` in
+`nova-cli` doesn't end it, and until it has ended, another `BACKUP START` is refused with `BACKUP_RUNNING`. `BACKUP
+STATUS` shows whether it waits or runs, and how it ended. No command cancels it, but stopping the server gives it up.
 
 **A backup doesn't have your settings, passwords, and certificates.** Save these separately. It isn't encrypted
 either, so protect it like the database.
