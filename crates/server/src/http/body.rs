@@ -486,17 +486,19 @@ impl RequestBody {
         mut growing: Option<Growing<'_>>,
     ) -> Result<Vec<u8>, Failure> {
         let mut until = Instant::now() + BODY_TIMEOUT;
+        // From when on others may need the memory that it holds.
+        let mut held_until = patience.map(|patience| patience.until);
         loop {
             if bytes.len() >= wanted {
                 return Ok(bytes);
             }
             let next = timeout_at(until, self.next());
-            let part = match patience {
-                Some(patience) => tokio::select! {
+            let part = match (patience, held_until) {
+                (Some(patience), Some(held_until)) => tokio::select! {
                     part = next => part,
-                    () = patience.pool.needed_since(patience.until) => return Err(patience.too_slow()),
+                    () = patience.pool.needed_since(held_until) => return Err(patience.too_slow()),
                 },
-                None => next.await,
+                _ => next.await,
             };
             let Ok(part) = part else {
                 let message = "the body of the request took too long to arrive";
@@ -514,6 +516,7 @@ impl RequestBody {
                     // All that it can need at once, so that it waits for room at most once more.
                     let bytes_wanted = growing.most.max(needed);
                     let pool = patience.pool;
+                    let asked = Instant::now();
                     pool.grow(
                         growing.room,
                         bytes_wanted,
@@ -522,6 +525,10 @@ impl RequestBody {
                         growing.pressure,
                     )
                     .await?;
+                    // Nothing was read meanwhile, so the client gets that time back.
+                    let waited = asked.elapsed();
+                    until += waited;
+                    held_until = held_until.map(|held_until| held_until + waited);
                     bytes.reserve_exact(bytes_wanted.saturating_sub(bytes.len()));
                 }
             }

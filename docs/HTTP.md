@@ -201,7 +201,7 @@ A request takes its place as the body arrives: 64 KiB at first, or less if `Cont
 arrived, as much as `Content-Length` says, or the largest size that is allowed if it says nothing, until the body is
 there. So clients that send many requests at once should send `Content-Length`. A body that holds its place for longer
 than `client_idle_timeout_ms`, or less while memory is short, while other requests wait for room, gets the status 503
-with the code `MEMORY_LIMIT`. Remote write takes its place at once, for the body and for what it expands to. Points can
+with the code `MEMORY_LIMIT`. The time in which a body itself waits for room doesn't count. Remote write takes its place at once, for the body and for what it expands to. Points can
 take several times as much memory as their text. The text of a query in a body keeps its place while the query waits for
 its turn.
 

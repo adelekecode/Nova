@@ -233,7 +233,10 @@ file can't contain it either.
 - Programs log in with [`AUTH`](COMMANDS.md#logging-in) or the password setting of their Redis client, and over HTTP
   [with each request](HTTP.md#passwords).
 - After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
-  clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
+  clients behind the same proxy count as one address. All addresses of a network, which are those with the same first
+  24 bits, or 48 bits of IPv6, can try 100 together, and then ten per second. That doesn't hold up an address from which
+  a user logged in during the last day, and private addresses, such as 10.0.0.1, have no such limit together. The log has
+  a line about wrong passwords from an address at most once a minute, and
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
 - A client has 10 seconds to log in. At most 128 connections, and half of those that Nova allows (`max_connections`),
   can be waiting for that.

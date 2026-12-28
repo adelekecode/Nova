@@ -419,6 +419,13 @@ Nova has not had a release yet.
 - **Requests over HTTP take less memory while memory is short on the machine**: half at level 1, and a quarter from level 2
   on, as answers do. More of them wait for room then, and get the status 503 with `MEMORY_LIMIT` after
   `query_timeout_ms`, so Prometheus sends them again. [Memory for requests](docs/HTTP.md#memory-for-requests)
+- **Addresses of one network share a limit for wrong passwords.** Those with the same first 24 bits, or 48 bits of IPv6,
+  can try 100 together, and then ten per second, besides the limit of each address. An address from which a user logged
+  in during the last day isn't held up by that, and private addresses have no such limit together.
+  [Passwords](docs/OPERATIONS.md#passwords)
+- **What Nova makes of a request over HTTP counts as memory from the start**: the parameters of a form as well as their
+  text, and the points of a write by how many its text can have. A body gets back the time in which it waited for memory.
+- **`audit_file` has to be a file with one name.** Nova doesn't write to one that a hard link gives a second name.
 - **With `failover = "on"`, an old primary follows the new one by itself.** Once the voters name the new primary, it
   does what `REPLICA OF` does: with nothing of its own, it goes on where it was; otherwise it writes its own changes to
   a file in `replaced/` and gets a full copy, which is usual after a crash or a cut network, and needs room for a second

@@ -1288,6 +1288,56 @@ mod tests {
         }
     }
 
+    /// Nothing is read from a client while its body waits for room, so that time counts neither as its own nor as time
+    /// in which it held memory that others need.
+    #[tokio::test]
+    async fn a_body_gets_back_the_time_it_waited_for_memory() {
+        const FIRST: usize = 64 * 1024;
+        let limits = ServerLimits {
+            client_idle_timeout: Duration::from_secs(1),
+            ..ServerLimits::default()
+        };
+        let server = Server::start_with(limits).await;
+        // Once it answers, its memory for requests is there.
+        server.write("first", 1).await;
+        let clients = server.monitor.clients().unwrap();
+        let bodies = clients.requests.unwrap().bodies.clone();
+        let reserve = async |bytes| {
+            let room = bodies.reserve(bytes, Duration::from_secs(1), &server.monitor.pressure);
+            room.await.ok().expect("room")
+        };
+        let first = reserve(FIRST).await;
+        let others = reserve(MAX_BODIES_BYTES - 2 * FIRST).await;
+
+        let body = "cpu 1 1\n".repeat(FIRST / 8 + 2);
+        let head = format!(
+            "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let started = Instant::now();
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // In small parts, since each gives it more time. All of it has less than five seconds.
+        let (most, last) = body.split_at(body.len() - 1);
+        for part in most.as_bytes().chunks(4 * 1024) {
+            stream.write_all(part).await.unwrap();
+            sleep(Duration::from_millis(5)).await;
+        }
+        // Another one needs memory as well, also after the first got its room.
+        let mut next = server.send("next", 10_000).await;
+        sleep(Duration::from_millis(5_300).saturating_sub(started.elapsed())).await;
+        assert_eq!(reserved(&server), MAX_BODIES_BYTES);
+        drop(first);
+        sleep(Duration::from_millis(300)).await;
+        stream.write_all(last.as_bytes()).await.unwrap();
+        let (answer, _) = rest(&mut stream, started).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        drop(others);
+        let (answer, _) = rest(&mut next, started).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    }
+
     /// A request of Prometheus with one sample for each of 2,000 series, as it sends them by default.
     fn full_request(sender: usize) -> Vec<u8> {
         let (sender, text) = (sender.to_string(), "x".repeat(250));
