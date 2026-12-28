@@ -201,6 +201,36 @@ MEMORY series=700 total_bytes=1023400 index_bytes=672000 point_bytes=288400 segm
 `series` is the number of these series that have points. What follows the command is always a selector. So `MEMORY STATS`,
 which Redis has, shows the metric `STATS`.
 
+## What INFO and EXPLAIN QUERY show
+
+`INFO` answers with one line of names and values. `nova-cli` shows one below the other. Redis clients get the form that
+they know from Redis, with a line such as `points:14` for each. Names can be added later, so look for the one that you
+need:
+
+```text
+INFO version=0.1.0 git=ab6433e1 rustc=1.90.0 profile=release durability=fast retention=forever retention_rules=0 metrics=3 series=3 memory_bytes=1719 segments=0 points=14 segments_unusable=0 gaps=0 points_missing=0 damaged_logs=0
+```
+
+`points` counts a point twice that was written twice, until its files are merged. To count exactly, use `QUERY … COUNT`.
+
+`EXPLAIN QUERY` runs the query, and says what it cost in place of the result. A chunk is a part of a series in memory or
+in a file, there also called a block:
+
+```text
+EXPLAIN series_considered=1 chunks_read=1 chunks_pruned=0 chunks_from_statistics=0 chunks_lost=0 points_scanned=1 points_returned=1 peak_memory_bytes=470 duration_us=248
+```
+
+| Name | Meaning |
+| --- | --- |
+| `series_considered` | Series that the selector matched |
+| `chunks_read` | Those whose points were read, which takes the most time |
+| `chunks_pruned` | Those that were skipped, because they are outside the range or not needed for `LAST` |
+| `chunks_from_statistics` | Those that were answered from the totals that Nova keeps of each, without reading them |
+| `chunks_lost` | Those that [can't be read](OPERATIONS.md#repairing-damaged-segments), so the result lacks them |
+| `points_scanned`, `points_returned` | Points that were read, and points in the result. If the first is much larger, a [rollup](#rollups) can help |
+| `peak_memory_bytes` | The most memory that it took at once, which `max_query_memory_bytes` limits |
+| `duration_us` | How long it took, in millionths of a second |
+
 ## What is missing in INFO
 
 The last facts of `INFO` tell whether the database lost anything. All of them are 0 while it is whole:
@@ -603,7 +633,7 @@ The primary confirms a write before any replica has it, as Redis does. So what a
   0021](rfcs/0021-replication.md#what-can-be-lost) explains. [`REPLICA OF`](#following-another-primary) sets them aside
   on the old primary.
 - **A change that was answered with `NO_MAJORITY` may have been carried out.** Once a primary accepts writes, writing a
-  point again with its time is [safe](REDIS.md#writing-again-is-safe). Before you send any other change again, such as
+  point again with its time is [safe](REDIS.md#writing-again). Before you send any other change again, such as
   a deletion, look whether it was carried out.
 
 ### Promoting a replica
@@ -613,7 +643,8 @@ The primary confirms a write before any replica has it, as Redis does. So what a
 1. The replica asks its primary to hand over. If a deletion has just cut periods of rollups, the primary first calculates
    their values, for at most 2 seconds. From then on, it refuses writes with `READ_ONLY`.
 2. The primary sends its last changes, and the replica stores them.
-3. The replica begins a new term, accepts writes, and answers `OK`.
+3. The replica begins a new term, accepts writes, and answers `OK`. A *term* is the time from one promotion to the next,
+   and has a number that only grows, so that servers can tell who is the primary now.
 4. The old primary hears of it, and refuses writes with `REPLACED` from then on, also after a restart.
 
 If the primary doesn't send its last changes within 30 seconds, the replica gives up with `PROMOTE_FAILED`, and the
@@ -929,7 +960,7 @@ All codes:
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
 | `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points; nothing was written |
 | `MEMORY_SHORT` | The write would create a series, and memory is [short on the machine](OPERATIONS.md#when-memory-gets-short); nothing was written. This passes by itself, so the same write works later. Writes to existing series work all the time |
-| `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
+| `MEMORY_LIMIT`, for a write | Memory is full and points can't be moved to disk; nothing was written. It has other reasons for [reads](#formats-and-limits) and for a request that arrives too slowly, below |
 | `NO_BACKUP_DIRECTORY` | The server has no [`backup_dir`](OPERATIONS.md#backups), so there are no backups |
 | `INVALID_INPUT` | A [backup](#backups) can't have this name |
 | `BACKUP_RUNNING`, `BACKUP_EXISTS` | Another backup is being made or waits already, or there is one with this name. A backup during a copy for a replica [waits](#backups) instead |
@@ -954,14 +985,14 @@ All codes:
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
 | `TOO_MANY_REPLICAS` | The primary has 8 replicas already |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
-| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read, or queries and administrative commands that wait for others, leave no room; try again later then |
+| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT`, for a read | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read, or queries and administrative commands that wait for others, leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
 | `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
 | `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
 | `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit. It wasn't carried out, and the connection is closed |
-| `MEMORY_LIMIT` | The rest of a long request didn't arrive for as long as [`client_idle_timeout_ms`](OPERATIONS.md#configuration-file), while others needed its memory. It was not carried out, and the connection is closed |
+| `MEMORY_LIMIT`, with the connection closed | The rest of a long request didn't arrive for as long as [`client_idle_timeout_ms`](OPERATIONS.md#configuration-file), while others needed its memory. It was not carried out, and the connection is closed |
 | `INVALID_TEXT` | The request isn't valid UTF-8. It wasn't carried out, and the connection is closed |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |

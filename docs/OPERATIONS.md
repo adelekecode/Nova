@@ -460,7 +460,9 @@ which logins and commands were refused. Nova keeps this in two or three places:
 - **In memory,** at most `audit_memory_bytes`. A quarter of it is for refusals, so that whoever guesses passwords can't
   push out the rest.
 - **In its log,** where each entry is a line with the target `nova::audit`.
-- **In a file,** if you set `audit_file`, such as to `/var/log/nova/audit.json`. It outlives a restart.
+- **In a file,** if you set `audit_file`, such as to `/var/log/nova/audit.json`. It outlives a restart. The
+  [service](#as-a-service) may only write in `/var/lib/nova`, so add `LogsDirectory=nova` below `[Service]` with `sudo
+  systemctl edit nova-server` first: systemd then makes `/var/log/nova` for its user and allows it.
 
 The file has one JSON object per line, for the commands and not for refusals:
 
@@ -1563,7 +1565,8 @@ In eight runs of the test, Nova itself mostly used about 230 MiB, and 390 MiB at
 120 to 150 MiB. The rest is the program, its threads, queries, and memory that was freed but is kept for later. So
 [plan for twice `max_memory_bytes`](guides/capacity.md#memory), 512 MiB here.
 
-**What gets refused first**, as memory gets short, always with a code and the connection kept open:
+**What gets refused first**, as memory gets short, always with a code. The connection stays open, except after
+`REQUEST_TOO_LARGE`:
 
 1. Large answers and requests over HTTP wait longer for room, and can get `MEMORY_LIMIT` (level 1). Over HTTP, it comes
    with the status 503, after which Prometheus sends the same again.

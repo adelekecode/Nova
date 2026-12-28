@@ -109,6 +109,16 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, [users with rights of their own](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
+**Which way to connect?**
+
+| You have | Use |
+| --- | --- |
+| A program in Python, TypeScript, Go, or Java | The [Redis client](clients/README.md) of that language |
+| A program in Rust | [`nova-client`](crates/client/README.md) |
+| Another language, a shell script, or a small device | [HTTP](docs/HTTP.md), or the [protocol of lines](docs/COMMANDS.md#how-a-connection-works) over TCP |
+| Machines and services that Prometheus watches | [Prometheus](docs/PROMETHEUS.md), which sends everything on |
+| A question to answer now, or a file to import | [`nova-cli`](docs/COMMANDS.md#command-line-client) |
+
 **Not yet:** data divided among several servers, and a release that can be installed without building it.
 
 ## What comes next

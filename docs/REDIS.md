@@ -121,10 +121,12 @@ connection after 60 seconds. Answers to writes are so short that this takes more
 Some clients add `MULTI` and `EXEC` to every pipeline unless you tell them not to. Nova refuses both, so that you get an
 error for one of them. **The commands in between are carried out anyway**, one by one.
 
-### Writing again is safe
+### Writing again
 
 Writing a point again doesn't change the result, as long as you send its time. So if a connection is lost before the
-answer arrives, write the same points again. Most clients do this by themselves.
+answer arrives, write the same points again. Most clients do this by themselves. Only if somebody else wrote another
+value for the same time meanwhile, or deleted the point, does the repeated write replace that. So let one program write
+each series.
 
 With `*` as the timestamp, the server takes the present time. Writing again can then add a second point.
 
