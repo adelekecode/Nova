@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::{
     App,
     activity::Event,
-    backup::{self, Backups, Stored, Trouble, blocking, remove, stamp},
+    backup::{self, Backups, OtherKey, Stored, Trouble, blocking, remove, stamp},
     db,
     instances::{Obstacle, State},
     space::{self, NoRoom, Taken},
@@ -42,6 +42,8 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 /// The log says why databases wait after this time, and again after a day, or once twice as many do.
 const TOLD_EVERY: Duration = Duration::from_secs(3);
 const TOLD_AGAIN: Duration = Duration::from_secs(86_400);
+/// How often a database that waits is looked at, in case somebody has settled it.
+const LOOKS_EVERY: Duration = Duration::from_secs(10);
 /// Between attempts that read whole backups each time.
 const COSTLY_PAUSE: Duration = Duration::from_secs(3600);
 
@@ -56,6 +58,9 @@ enum Problem {
     Gone,
     /// There was a backup, but no storage is set.
     NoSettings,
+    /// The newest backup that isn't damaged needs another key, which only somebody can put back. An older one would lack
+    /// points for good, so it isn't taken for it.
+    OtherKey(String),
     /// There are backups, but none can be read. That can be a wrong key as well, so nothing starts empty for it.
     Unreadable(usize),
     NoRoom(NoRoom),
@@ -86,6 +91,11 @@ impl Problem {
                 "There was a backup of this database, but this console has no storage for backups at the moment. The \
                  people who run it have to correct its settings."
             }
+            Self::OtherKey(_) => {
+                "Its newest backup was made with another key than this console has now. That doesn't pass by itself: \
+                 the people who run this console have to put that key back. Until then, the database waits, so that no \
+                 older backup takes its place."
+            }
             Self::Unreadable(_) => {
                 "None of its backups can be read. That doesn't pass by itself: the people who run this console have \
                  to look at it."
@@ -100,7 +110,9 @@ impl Problem {
 
     fn pause(&self, usual: Duration) -> Duration {
         match self {
-            Self::Unreadable(_) | Self::NoRoom(_) | Self::NoSettings => COSTLY_PAUSE,
+            Self::OtherKey(_) | Self::Unreadable(_) | Self::NoRoom(_) | Self::NoSettings => {
+                COSTLY_PAUSE
+            }
             _ => usual,
         }
     }
@@ -122,6 +134,11 @@ impl std::fmt::Display for Problem {
             Self::NoSettings => {
                 f.write_str("there was a backup of it, but BACKUP_URL is not set")
             }
+            Self::OtherKey(name) => write!(
+                f,
+                "its newest backup {name} was made with another BACKUP_KEY. Put that key back, or restore an older \
+                 backup by hand"
+            ),
             Self::Unreadable(count) => write!(
                 f,
                 "none of its {count} backups can be read: BACKUP_KEY is another one, or they are damaged"
@@ -276,7 +293,7 @@ async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore, 
         };
         waits.all().insert(id, wait);
         app.instances.set_obstacle(id, obstacle);
-        tokio::time::sleep(problem.pause(usual)).await;
+        pause(app, id, problem.pause(usual)).await;
         usual = (usual * 2).min(LONGEST_PAUSE);
     }
     waits.all().remove(&id);
@@ -285,6 +302,20 @@ async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore, 
         && !matches!(app.instances.state(id), State::Failed { .. })
     {
         warn!(database = %id, error = format!("{error:#}"), "a restored database can't be started");
+    }
+}
+
+/// Waits, but not longer than until somebody settles it: with a backup by hand, by starting it empty, or by deleting it.
+async fn pause(app: &App, id: Uuid, time: Duration) {
+    let folder = app.instances.root().join(id.to_string());
+    let until = Instant::now() + time;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let is_there = tokio::fs::try_exists(&folder).await.unwrap_or(false);
+        if left.is_zero() || is_there || !app.instances.is_lost(id) {
+            return;
+        }
+        tokio::time::sleep(left.min(LOOKS_EVERY)).await;
     }
 }
 
@@ -488,9 +519,10 @@ async fn fetch(
     // It is on the disk now, so the free space is without it.
     drop(packed_room);
     // First only read, so that a damaged one is told from a disk that can't take it, and the needed space is known.
-    let (packed, key) = (staging.packed.clone(), backups.key);
-    let bytes = match blocking(move || backup::check(&packed, &key)).await {
+    let (packed, key, about) = (staging.packed.clone(), backups.key, stored.about(id));
+    let bytes = match blocking(move || backup::check(&packed, &key, &about)).await {
         Ok(bytes) => bytes,
+        Err(error) if error.is::<OtherKey>() => return Err(Problem::OtherKey(stored.name.clone())),
         Err(error) if is_of_this_machine(&error) => return Err(error.into()),
         Err(error) => return Ok(Fetched::Damaged(error)),
     };
@@ -501,7 +533,7 @@ async fn fetch(
         backups.key,
     );
     blocking(move || {
-        backup::unpack(&packed, &unpacked, &key)?;
+        backup::unpack(&packed, &unpacked, &key, &about)?;
         // The server that it ran on is another one, and its number belongs to something else here.
         remove(&unpacked.join("pid"))?;
         sync(&unpacked)
@@ -608,8 +640,16 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
         .backups
         .as_ref()
         .context("BACKUP_URL is not set, so there are no backups")?;
-    let name = backup.trim_end_matches(".nbk").rsplit('/').next();
-    let name = name.unwrap_or(backup);
+    let (folder, name) = backup.rsplit_once('/').unwrap_or(("", backup));
+    let name = name.trim_end_matches(".nbk");
+    if let Some(other) = folder
+        .rsplit('/')
+        .next()
+        .and_then(|id| id.parse::<Uuid>().ok())
+        && other != id
+    {
+        bail!("that is a backup of {other}, and not of {id}");
+    }
     Stored::read(name, 0).with_context(|| {
         format!("{name} is not the name of a backup, such as 2026-12-15T03-00-00Z")
     })?;

@@ -77,8 +77,10 @@ Every night at `BACKUP_HOUR` (UTC), the server backs up each database to the buc
 for the seconds it takes to copy its folder, so that the copy is whole, and starts again. The copy is then compressed and
 encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
 
-- **Encrypted with `BACKUP_KEY`.** Cloudflare, or anybody with the R2 token, only sees unreadable files. Without the
-  key, no backup can be read, so keep it in your password manager too.
+- **Encrypted with `BACKUP_KEY`.** Nobody can read a file without the key, not Cloudflare and not somebody with the R2
+  token. Each file also only opens as the backup of its own database, from its own time, so nobody with the token can
+  pass one off as another. Without the key, no backup can be read, so keep it in your password manager too. Backups from
+  before this server could do that are still read, and are gone after 8 days.
 - **Locked for 7 days.** A rule of the bucket keeps anybody from deleting or replacing a backup in its first week, even
   the VPS. A server that was broken into can't take the backups with it.
 - **Confirmed.** After each one, the server asks the storage for its size. Only then it counts as a backup.
@@ -143,6 +145,8 @@ when it is. Those of a database that didn't start come last, after all others. P
 - If the storage can't be reached, the server keeps trying, without an end. The owner can choose **Start empty** instead.
 - If the storage refuses the server, or no backup can be read, a setting is wrong. The log says so. Correct it, and start
   the server again.
+- If the newest backup was made with another `BACKUP_KEY`, the server doesn't take an older one, which would lack points.
+  Put the key back, or restore an older one by hand, as below.
 - A database that ever had a backup never starts empty by itself. If the storage says that it has none, or if the
   `BACKUP_` settings are missing, the database waits, and the server keeps looking. That is mostly a wrong setting, so the
   log says it once for all databases that wait for the same reason. The admin site has the reason of each.

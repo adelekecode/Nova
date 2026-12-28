@@ -383,23 +383,49 @@ test("a database that had a backup waits for it, whatever the storage says", asy
   assert.deepEqual(await valuesIn(databases[2]), []);
 });
 
-test("backups that nobody can read don't start a database empty", async () => {
+test("a newer backup of another key is waited for, and no older one takes its place", async () => {
   const database = await databaseOf("other-key", 1);
   await stopConsole();
   await backUp(database);
-  lose(database);
-  const wrongKey = randomBytes(32).toString("base64");
-  await startConsole({ ...withBackups, BACKUP_KEY: wrongKey });
-  assert.match((await until("a problem", async () => (await about(database)).problem)), /None of its backups/);
-  // The admin site has the reason, but not the key.
-  const { reason, state } = (await admin("databases")).databases.find(({ id }) => id === database.id);
-  assert.deepEqual([state, reason], ["restoring", "none of its 1 backups can be read: BACKUP_KEY is another one, or they are damaged"]);
-  const everything = JSON.stringify([await admin("databases"), await admin("overview?range=24h")]);
-  for (const secret of [wrongKey, SECRET, withBackups.BACKUP_KEY, withBackups.BACKUP_ACCESS_KEY_ID]) assert.ok(!everything.includes(secret));
-  await stopConsole();
   await startConsole();
   await running(database);
-  assert.deepEqual(await valuesIn(database), [1]);
+  assert.equal((await write(database, 2)).status, 200);
+  await stopConsole();
+  await sleep(1100);
+  const otherKey = { ...withBackups, BACKUP_KEY: randomBytes(32).toString("base64") };
+  const newest = (await byHandWith(otherKey, "backup", database.id)).trim().split(" ").at(-1);
+  lose(database);
+  await startConsole();
+  assert.match(await until("a problem", async () => (await about(database)).problem), /newest backup was made with another key than this console has now/);
+  assert.ok(!existsSync(folderOf(database)));
+  // The admin site has the reason, but not the key.
+  const { reason, state } = (await admin("databases")).databases.find(({ id }) => id === database.id);
+  assert.deepEqual([state, reason], ["restoring", `its newest backup ${newest} was made with another BACKUP_KEY. Put that key back, or restore an older backup by hand`]);
+  const everything = JSON.stringify([await admin("databases"), await admin("overview?range=24h")]);
+  for (const secret of [otherKey.BACKUP_KEY, SECRET, withBackups.BACKUP_KEY, withBackups.BACKUP_ACCESS_KEY_ID]) assert.ok(!everything.includes(secret));
+  await stopConsole();
+  await startConsole(otherKey);
+  await running(database);
+  assert.deepEqual(await valuesIn(database), [1, 2]);
+});
+
+test("a backup under the name of another database isn't taken for its own", async () => {
+  const [mine, other] = [await databaseOf("mine", 1), await databaseOf("theirs", 2)];
+  await stopConsole();
+  const [backup, foreign] = [await backUp(mine), await backUp(other)];
+  const name = `backups/${mine.id}/${backup}.nbk`, right = storage.files.get(name);
+  storage.files.set(name, storage.files.get(`backups/${other.id}/${foreign}.nbk`));
+  lose(mine);
+  await startConsole();
+  cookie = mine.cookie;
+  assert.match(await until("a problem", async () => (await about(mine)).problem), /None of its backups can be read/);
+  assert.ok(!existsSync(folderOf(mine)));
+  await stopConsole();
+  await assert.rejects(byHand("restore", mine.id, `backups/${other.id}/${foreign}.nbk`), new RegExp(`that is a backup of ${other.id}, and not of ${mine.id}`));
+  storage.files.set(name, right);
+  await startConsole();
+  await running(mine);
+  assert.deepEqual(await valuesIn(mine), [1]);
 });
 
 test("without any backup it starts empty and says so, and a stopped one stays stopped", async () => {

@@ -20,7 +20,10 @@ use anyhow::{Context, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
-    aead::stream::{DecryptorBE32, EncryptorBE32},
+    aead::{
+        Payload,
+        stream::{DecryptorBE32, EncryptorBE32},
+    },
 };
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use hmac::{Hmac, Mac};
@@ -37,8 +40,14 @@ use crate::{
     time::{self, DAY, HOUR},
 };
 
-/// The beginning of every backup, so that a wrong file is recognized.
-const MAGIC: &[u8; 8] = b"NOVABAK1";
+/// The beginning of every backup, so that a wrong file is recognized. After it come the mark of the key, the nonce, and
+/// the encrypted parts. Each part can only be read as what it is: a part of this backup of this database.
+const MAGIC: &[u8; 8] = b"NOVABAK2";
+/// Backups from before had no mark of the key, and didn't say whose they are. The bucket deletes them after 8 days, so
+/// a later version doesn't need to read them.
+const MAGIC_BEFORE: &[u8; 8] = b"NOVABAK1";
+/// Tells one key from another, and nothing about either.
+const KEY_MARK: usize = 8;
 /// Bytes that are encrypted together. Each part can be checked on its own, so a backup of any size needs little memory.
 const PART: usize = 64 * 1024;
 /// What encryption adds to each part.
@@ -371,15 +380,19 @@ async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result
         if !copied {
             return Ok(None);
         }
-        let kind = judge(app, database, was_running).await;
+        let about = About {
+            database,
+            at: in_seconds(time::now()),
+            kind: judge(app, database, was_running).await,
+        };
         let (from, to, key) = (copy.clone(), packed.clone(), backups.key);
         // The copy goes as soon as it is packed, as sending can take long.
         blocking(move || {
-            pack(&from, &to, &key)?;
+            pack(&from, &to, &key, &about)?;
             remove(&from)
         })
         .await?;
-        let sent = send(&app.http, backups, database, &packed, kind).await;
+        let sent = send(&app.http, backups, &about, &packed).await;
         Ok(Some(sent?))
     }
     .await;
@@ -403,13 +416,11 @@ fn room_for(folder: &Path, needed: u64) -> anyhow::Result<space::Taken> {
 async fn send(
     http: &reqwest::Client,
     backups: &Backups,
-    database: Uuid,
+    about: &About,
     packed: &Path,
-    kind: Kind,
 ) -> anyhow::Result<Stored> {
-    // Without milliseconds, as in its name, so that it is the same time wherever it is noted.
-    let at = time::now() / 1000 * 1000;
-    let name = format!("{}{}", stamp(at), kind.mark());
+    let About { database, at, kind } = *about;
+    let name = about.name();
     let bytes = upload(http, backups, &Backups::name(database, &name), packed).await?;
     confirm(http, backups, database, &name, bytes).await?;
     Ok(Stored {
@@ -478,9 +489,14 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
         .build()?;
     let sent = async {
         let _room = room_for(&staging, size_of(&folder))?;
-        pack(&folder, &packed, &backups.key)?;
-        // Nothing opens the database here, so nobody knows whether it is whole.
-        send(&http, backups, database, &packed, Kind::Unchecked).await
+        let about = About {
+            database,
+            at: in_seconds(time::now()),
+            // Nothing opens the database here, so nobody knows whether it is whole.
+            kind: Kind::Unchecked,
+        };
+        pack(&folder, &packed, &backups.key, &about)?;
+        send(&http, backups, &about, &packed).await
     }
     .await;
     remove(&packed)?;
@@ -559,16 +575,56 @@ fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Packs a folder into one encrypted file: the magic bytes, the nonce, and then the encrypted parts of a `.tar.gz`.
-fn pack(folder: &Path, to: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
+/// Whose backup it is, from when, and what it is worth. It is encrypted into every part, so a backup under the name of
+/// another one can't be read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct About {
+    pub database: Uuid,
+    pub at: i64,
+    pub kind: Kind,
+}
+
+impl About {
+    /// Without the folder and the ending.
+    fn name(&self) -> String {
+        format!("{}{}", stamp(self.at), self.kind.mark())
+    }
+
+    fn bound(&self) -> Vec<u8> {
+        Backups::name(self.database, &self.name()).into_bytes()
+    }
+}
+
+/// The backup was made with another key, so it can be whole.
+#[derive(Debug)]
+pub struct OtherKey;
+
+impl std::fmt::Display for OtherKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the backup was made with another BACKUP_KEY")
+    }
+}
+
+impl std::error::Error for OtherKey {}
+
+fn mark_of(key: &[u8; 32]) -> anyhow::Result<[u8; KEY_MARK]> {
+    let mark = hmac(key, "the mark of the key in a backup of Nova Console")?;
+    Ok(mark[..KEY_MARK].try_into()?)
+}
+
+/// Packs a folder into one encrypted file: the magic bytes, the mark of the key, the nonce, and then the encrypted parts
+/// of a `.tar.gz`.
+fn pack(folder: &Path, to: &Path, key: &[u8; 32], about: &About) -> anyhow::Result<()> {
     let mut file = BufWriter::new(File::create(to)?);
     let mut nonce = [0; NONCE];
     getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("no random numbers: {error}"))?;
     file.write_all(MAGIC)?;
+    file.write_all(&mark_of(key)?)?;
     file.write_all(&nonce)?;
     let encryptor = EncryptorBE32::from_aead(XChaCha20Poly1305::new(key.into()), (&nonce).into());
     let sealing = Sealing {
         encryptor: Some(encryptor),
+        bound: about.bound(),
         buffer: Vec::with_capacity(PART),
         out: file,
     };
@@ -584,8 +640,8 @@ fn pack(folder: &Path, to: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
 }
 
 /// Unpacks what `pack` made into a folder that doesn't exist yet.
-pub fn unpack(from: &Path, folder: &Path, key: &[u8; 32]) -> anyhow::Result<()> {
-    let mut archive = open(from, key)?;
+pub fn unpack(from: &Path, folder: &Path, key: &[u8; 32], about: &About) -> anyhow::Result<()> {
+    let mut archive = open(from, key, about)?;
     fs::create_dir(folder)?;
     // It refuses names that would leave the folder.
     archive.unpack(folder)?;
@@ -593,9 +649,9 @@ pub fn unpack(from: &Path, folder: &Path, key: &[u8; 32]) -> anyhow::Result<()> 
 }
 
 /// Reads a whole backup without keeping any of it, and returns how many bytes its files have. It fails if anything in
-/// it was changed or is missing.
-pub fn check(from: &Path, key: &[u8; 32]) -> anyhow::Result<u64> {
-    let mut archive = open(from, key)?;
+/// it was changed or is missing, or if it is another backup than `about` says. With another key, the error is `OtherKey`.
+pub fn check(from: &Path, key: &[u8; 32], about: &About) -> anyhow::Result<u64> {
+    let mut archive = open(from, key, about)?;
     let mut bytes = 0;
     for entry in archive.entries()? {
         bytes += io::copy(&mut entry?, &mut io::sink())?;
@@ -607,18 +663,28 @@ pub fn check(from: &Path, key: &[u8; 32]) -> anyhow::Result<u64> {
 
 type Archive = tar::Archive<GzDecoder<Opening<BufReader<File>>>>;
 
-fn open(from: &Path, key: &[u8; 32]) -> anyhow::Result<Archive> {
+fn open(from: &Path, key: &[u8; 32], about: &About) -> anyhow::Result<Archive> {
     let mut file = BufReader::new(File::open(from)?);
     let mut magic = [0; MAGIC.len()];
     let mut nonce = [0; NONCE];
     file.read_exact(&mut magic)?;
-    if &magic != MAGIC {
+    let bound = if &magic == MAGIC {
+        let mut mark = [0; KEY_MARK];
+        file.read_exact(&mut mark)?;
+        if mark != mark_of(key)? {
+            return Err(OtherKey.into());
+        }
+        about.bound()
+    } else if &magic == MAGIC_BEFORE {
+        Vec::new()
+    } else {
         bail!("{} is not a backup of Nova", from.display());
-    }
+    };
     file.read_exact(&mut nonce)?;
     let decryptor = DecryptorBE32::from_aead(XChaCha20Poly1305::new(key.into()), (&nonce).into());
     let opening = Opening {
         decryptor: Some(decryptor),
+        bound,
         input: file,
         plain: Vec::new(),
         at: 0,
@@ -630,6 +696,8 @@ fn open(from: &Path, key: &[u8; 32]) -> anyhow::Result<Archive> {
 /// Encrypts what is written to it, part by part.
 struct Sealing<W: Write> {
     encryptor: Option<EncryptorBE32<XChaCha20Poly1305>>,
+    /// What each part can only be read with.
+    bound: Vec<u8>,
     buffer: Vec<u8>,
     out: W,
 }
@@ -639,7 +707,10 @@ impl<W: Write> Sealing<W> {
     fn finish(mut self) -> io::Result<W> {
         let encryptor = self.encryptor.take().ok_or_else(broken)?;
         let sealed = encryptor
-            .encrypt_last(self.buffer.as_slice())
+            .encrypt_last(Payload {
+                msg: &self.buffer,
+                aad: &self.bound,
+            })
             .map_err(|_| broken())?;
         self.out.write_all(&sealed)?;
         self.out.flush()?;
@@ -655,7 +726,10 @@ impl<W: Write> Write for Sealing<W> {
             if self.buffer.len() == PART {
                 let encryptor = self.encryptor.as_mut().ok_or_else(broken)?;
                 let sealed = encryptor
-                    .encrypt_next(self.buffer.as_slice())
+                    .encrypt_next(Payload {
+                        msg: &self.buffer,
+                        aad: &self.bound,
+                    })
                     .map_err(|_| broken())?;
                 self.out.write_all(&sealed)?;
                 self.buffer.clear();
@@ -675,6 +749,7 @@ impl<W: Write> Write for Sealing<W> {
 /// Decrypts what is read from it, and fails for anything that was changed, cut short, or encrypted with another key.
 struct Opening<R: Read> {
     decryptor: Option<DecryptorBE32<XChaCha20Poly1305>>,
+    bound: Vec<u8>,
     input: R,
     plain: Vec<u8>,
     at: usize,
@@ -709,20 +784,20 @@ impl<R: Read> Opening<R> {
         let wrong = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "the backup was changed or needs another key",
+                "the backup was changed, or is of another database or time, or needs another key",
             )
+        };
+        let payload = Payload {
+            msg: &current,
+            aad: &self.bound,
         };
         self.plain = if next.is_empty() {
             let decryptor = self.decryptor.take().ok_or_else(broken)?;
-            decryptor
-                .decrypt_last(current.as_slice())
-                .map_err(|_| wrong())?
+            decryptor.decrypt_last(payload).map_err(|_| wrong())?
         } else {
             let decryptor = self.decryptor.as_mut().ok_or_else(broken)?;
             self.ahead = Some(next);
-            decryptor
-                .decrypt_next(current.as_slice())
-                .map_err(|_| wrong())?
+            decryptor.decrypt_next(payload).map_err(|_| wrong())?
         };
         self.at = 0;
         Ok(true)
@@ -886,6 +961,12 @@ impl Stored {
             kind,
             bytes,
         })
+    }
+
+    /// What is encrypted into it. A copy that was stored again is still the same backup.
+    pub fn about(&self, database: Uuid) -> About {
+        let Self { at, kind, .. } = *self;
+        About { database, at, kind }
     }
 
     /// The name for another copy of it.
@@ -1167,6 +1248,11 @@ fn amz_date(ms: i64) -> String {
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
 }
 
+/// Without milliseconds, as in the name of a backup, so that its time is the same wherever it is noted.
+fn in_seconds(ms: i64) -> i64 {
+    ms / 1000 * 1000
+}
+
 /// Such as `2026-12-15T03-00-00Z`, which sorts by time and needs no escaping in an address.
 pub fn stamp(ms: i64) -> String {
     let [year, month, day, hour, minute, second] = utc(ms);
@@ -1234,7 +1320,12 @@ mod tests {
             work.join("down.nbk"),
             work.join("back"),
         );
-        pack(&source, &packed, &backups.key).unwrap();
+        let about = About {
+            database: Uuid::new_v4(),
+            at: time::now(),
+            kind: Kind::Whole,
+        };
+        pack(&source, &packed, &backups.key, &about).unwrap();
         let name = format!("checks/server-test-{}.nbk", Uuid::new_v4());
         let http = reqwest::Client::new();
         let bytes = upload(&http, &backups, &name, &packed).await.unwrap();
@@ -1243,7 +1334,7 @@ mod tests {
         // The list needs another signature. This one is of a database that doesn't exist.
         assert_eq!(list(&http, &backups, Uuid::new_v4()).await.unwrap(), []);
         assert_eq!(fs::read(&fetched).unwrap(), fs::read(&packed).unwrap());
-        unpack(&fetched, &back, &backups.key).unwrap();
+        unpack(&fetched, &back, &backups.key, &about).unwrap();
         assert_eq!(fs::read(back.join("segment")).unwrap(), large);
         println!("stored and read back {bytes} bytes as {name}");
         let _ = fs::remove_dir_all(source);
@@ -1345,21 +1436,85 @@ mod tests {
         let work = folder("work");
         let (packed, back) = (work.join("packed.nbk"), work.join("back"));
         let key = [7; 32];
-        pack(&source, &packed, &key).unwrap();
-        assert!(check(&packed, &key).unwrap() > 0);
-        unpack(&packed, &back, &key).unwrap();
+        let about = About {
+            database: Uuid::new_v4(),
+            at: time::now(),
+            kind: Kind::Whole,
+        };
+        pack(&source, &packed, &key, &about).unwrap();
+        // The name only has the seconds, and has to be enough.
+        let stored = Stored::read(&about.name(), 1).unwrap();
+        assert!(check(&packed, &key, &stored.about(about.database)).unwrap() > 0);
+        unpack(&packed, &back, &key, &about).unwrap();
         assert_eq!(fs::read(back.join("segments/one")).unwrap(), large);
         assert!(back.join("RULES").exists());
 
-        // Another key, or a changed byte, opens nothing.
-        assert!(unpack(&packed, &work.join("wrong-key"), &[8; 32]).is_err());
-        assert!(check(&packed, &[8; 32]).is_err());
+        // Another key opens nothing, and is told apart from everything else.
+        let error = check(&packed, &[8; 32], &about).unwrap_err();
+        assert!(error.is::<OtherKey>());
+        assert!(unpack(&packed, &work.join("wrong-key"), &[8; 32], &about).is_err());
+        // It isn't the backup of another database, from another time, or worth more than it is.
+        for other in [
+            About {
+                database: Uuid::new_v4(),
+                ..about
+            },
+            About {
+                at: about.at + 1000,
+                ..about
+            },
+            About {
+                kind: Kind::Damaged,
+                ..about
+            },
+        ] {
+            let error = check(&packed, &key, &other).unwrap_err();
+            assert!(!error.is::<OtherKey>(), "{other:?}");
+        }
         let mut changed = fs::read(&packed).unwrap();
         let middle = changed.len() / 2;
         changed[middle] ^= 1;
         fs::write(&packed, &changed).unwrap();
-        assert!(unpack(&packed, &work.join("changed"), &key).is_err());
-        assert!(check(&packed, &key).is_err());
+        assert!(unpack(&packed, &work.join("changed"), &key, &about).is_err());
+        assert!(check(&packed, &key, &about).is_err());
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn a_backup_from_before_can_still_be_read() {
+        let (source, work) = (folder("old-source"), folder("old-work"));
+        fs::write(source.join("RULES"), b"kept").unwrap();
+        let (key, nonce, packed) = ([7; 32], [3; NONCE], work.join("old.nbk"));
+        let mut file = MAGIC_BEFORE.to_vec();
+        file.extend(nonce);
+        let mut archive = tar::Builder::new(GzEncoder::new(
+            Sealing {
+                encryptor: Some(EncryptorBE32::from_aead(
+                    XChaCha20Poly1305::new(&key.into()),
+                    (&nonce).into(),
+                )),
+                bound: Vec::new(),
+                buffer: Vec::new(),
+                out: file,
+            },
+            Compression::default(),
+        ));
+        archive.append_dir_all(".", &source).unwrap();
+        let sealing = archive.into_inner().unwrap().finish().unwrap();
+        fs::write(&packed, sealing.finish().unwrap()).unwrap();
+        let about = Stored::read("2026-12-15T03-00-00Z", 1)
+            .unwrap()
+            .about(Uuid::new_v4());
+        assert_eq!(check(&packed, &key, &about).unwrap(), 4);
+        unpack(&packed, &work.join("back"), &key, &about).unwrap();
+        assert_eq!(fs::read(work.join("back/RULES")).unwrap(), b"kept");
+        // It has no mark of its key, so nobody can tell why it can't be read.
+        assert!(
+            !check(&packed, &[8; 32], &about)
+                .unwrap_err()
+                .is::<OtherKey>()
+        );
         let _ = fs::remove_dir_all(source);
         let _ = fs::remove_dir_all(work);
     }
@@ -1374,6 +1529,7 @@ mod tests {
             );
             let mut sealing = Sealing {
                 encryptor: Some(encryptor),
+                bound: b"its name".to_vec(),
                 buffer: Vec::new(),
                 out: Vec::new(),
             };
@@ -1385,6 +1541,7 @@ mod tests {
             );
             let mut opening = Opening {
                 decryptor: Some(decryptor),
+                bound: b"its name".to_vec(),
                 input: sealed.as_slice(),
                 plain: Vec::new(),
                 at: 0,
@@ -1405,6 +1562,7 @@ mod tests {
         );
         let mut sealing = Sealing {
             encryptor: Some(encryptor),
+            bound: Vec::new(),
             buffer: Vec::new(),
             out: Vec::new(),
         };
@@ -1416,6 +1574,7 @@ mod tests {
         );
         let mut opening = Opening {
             decryptor: Some(decryptor),
+            bound: Vec::new(),
             input: &sealed[..PART + TAG],
             plain: Vec::new(),
             at: 0,
