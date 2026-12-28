@@ -7,7 +7,8 @@ use std::{
 };
 
 use nova_storage::{
-    MAX_START_NUMBER, Segment, SegmentStore, StorageError, UnusableTry, segment_version,
+    MAX_START_NUMBER, RequiredFiles, Segment, SegmentStore, StorageError, UnusableTry,
+    segment_version,
 };
 use nova_types::{Keep, SeriesKey};
 use tempfile::tempdir;
@@ -288,6 +289,46 @@ fn the_times_of_a_segment_are_known_without_it() {
     drop(SegmentStore::open(directory.path()).unwrap());
     fs::rename(path(FIRST), kept.path().join(FIRST)).unwrap();
     assert!(times(&SegmentStore::open(directory.path()).unwrap()).is_some());
+}
+
+/// What is known about a segment that can't be read is about one manifest, and must stay known in the next.
+#[test]
+fn rollups_are_forgotten_and_nothing_else() {
+    let directory = tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    // Without a database, there is nothing to forget, and none is created.
+    SegmentStore::forget_rollups(directory.path()).unwrap();
+    assert!(names(directory.path()).is_empty());
+
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    let segments = [1.0, 2.0].map(|value| Arc::new(write_segment(&mut store, &one_point(value))));
+    store.commit(&segments, 3).unwrap();
+    let generation = store.generation();
+    drop(store);
+    SegmentStore::forget_rollups(directory.path()).unwrap();
+    let mut store = SegmentStore::open(directory.path()).unwrap();
+    assert_eq!(store.generation(), generation, "it had none");
+
+    store.add_rollup(4).unwrap();
+    store.require(RequiredFiles::RULES).unwrap();
+    let generation = store.generation();
+    drop((store, segments));
+    assert_eq!(SegmentStore::count_rollups(directory.path()).unwrap(), 1);
+    fs::remove_file(path(FIRST)).unwrap();
+    fs::remove_file(path(FIRST_INDEX)).unwrap();
+    for _ in 0..2 {
+        SegmentStore::forget_rollups(directory.path()).unwrap();
+        let store = SegmentStore::open(directory.path()).unwrap();
+        assert!(store.rollups().is_empty());
+        assert_eq!((store.generation(), store.first_log()), (generation + 1, 3));
+        assert_eq!(store.numbers(), [2]);
+        let [unusable] = store.unusable() else {
+            panic!("{:?}", store.unusable());
+        };
+        assert_eq!(unusable.times.unwrap().points, 1);
+        let required = SegmentStore::read_required_files(directory.path()).unwrap();
+        assert_eq!(required, RequiredFiles::RULES);
+    }
 }
 
 /// The number of a segment that is gone could still be in notes or in a file that an entry is about.

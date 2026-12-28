@@ -160,7 +160,9 @@ Everything that uses limits checks this before it changes anything, including `n
   nothing.
 - **The only way to start without the file** is `nova-server repair --without RULES --apply`, which puts an empty one in its
   place. A setting of the server would stay in the configuration and hide the next loss. A file that exists is never replaced,
-  even if it is damaged. There is no such option for `DELETIONS`, since deleted points would be visible again.
+  even if it is damaged. There is no such option for `DELETIONS`, since deleted points would be visible again. The
+  rollups in `RULES` are given up too. The manifest forgets them before the empty file is written, so that the file is
+  still missing after a crash in between, and can be given up again.
 
 ## Compatibility
 

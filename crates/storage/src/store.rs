@@ -217,6 +217,40 @@ impl SegmentStore {
         Ok(manifest.map_or_else(RequiredFiles::default, |manifest| manifest.required))
     }
 
+    /// Returns how many rollups the manifest of a directory knows, without opening anything. Only the rules have their
+    /// names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest is damaged or cannot be read.
+    pub fn count_rollups(directory: &Path) -> Result<usize, StorageError> {
+        Ok(Manifest::load(directory)?.map_or(0, |manifest| manifest.rollups.len()))
+    }
+
+    /// Forgets every rollup of the database in a directory, because the rules that say what they calculate are lost.
+    /// Their values stay as series. The database must not be open.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest is damaged, or can't be read or replaced.
+    pub fn forget_rollups(directory: &Path) -> Result<(), StorageError> {
+        let Some(mut manifest) =
+            Manifest::load(directory)?.filter(|found| !found.rollups.is_empty())
+        else {
+            return Ok(());
+        };
+        let before = manifest.generation;
+        manifest.generation = manifest.next_generation()?;
+        manifest.rollups.clear();
+        manifest.store(directory)?;
+        // The times of segments that can't be read are only used if they belong to the same manifest.
+        if let Some(mut times) = Times::read(directory).filter(|times| times.generation == before) {
+            times.generation = manifest.generation;
+            let _ = times.store(directory);
+        }
+        Ok(())
+    }
+
     /// Returns the live segments that can be read. Where they hold a point for the same series and timestamp, the
     /// later segment wins.
     #[must_use]

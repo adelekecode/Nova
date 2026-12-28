@@ -562,14 +562,14 @@ Nova has not had a release yet.
   refused `replica_of` stores nothing, so the next start with a right one works. A replica whose `REPLICATION` names
   such an address from before starts as a replica that follows no primary, says so in `REPLICA` and `/status`, and
   follows again after `REPLICA OF`.
-
 - **Writes and queries go on while a segment that couldn't be read is tried again.** The server opens such a segment
   again after 10 seconds, after a minute, and then every hour. It now reads the disk for this first, and only then puts
   the segment in place, so a disk that takes long to answer no longer holds up every write and query meanwhile. A
   segment that was removed or given up in between stays removed. Segments that come back together are opened one at a
   time, and what each takes counts toward `max_memory_bytes` while it is opened. Without room, a segment waits for the
   next try, `/status` says so, and that wait doesn't count toward giving it up.
-
+- **`nova-server repair --without RULES --apply` also gives up the rollups.** The database can be opened afterwards, as
+  one without rollups could already. The values of the rollups stay as ordinary series, and `repair` says how to go on.
 - **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
   full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
   the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
