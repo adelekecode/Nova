@@ -956,9 +956,9 @@ impl UnusableTry {
     /// Opens the segment again, without the store, so that nothing waits for the disk meanwhile.
     ///
     /// Without the store, it can't know which series are known already, so it makes a key for each, and
-    /// [`SegmentStore::put_reopened`] drops those that are known. That is one segment's keys, for as long as the disk
-    /// takes on a retry; reading the index here and taking it apart only with the store would save them, at the cost of
-    /// splitting how a segment is opened.
+    /// [`SegmentStore::put_reopened`] drops those that are known. That is a key for every series of the segment until it
+    /// is in place, so whoever opens several puts each in place before it opens the next. Reading the index here and
+    /// taking it apart only with the store would save them, at the cost of splitting how a segment is opened.
     #[must_use]
     pub fn open(self) -> Reopened {
         let result = Segment::open_sharing(self.path.clone(), Keep(Arc::new));

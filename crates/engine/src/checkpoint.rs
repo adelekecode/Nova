@@ -17,7 +17,7 @@ use std::{
 
 use nova_storage::{
     BlockFault, CopyCheck, CopyFault, CopyState, Gap, GapFault, Keep as KeptPoints, ListedSegment,
-    RequiredFiles, Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError, UnusableTry,
+    RequiredFiles, Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError,
     segment_number, store_gaps,
 };
 use nova_types::SeriesKey;
@@ -1192,23 +1192,33 @@ impl Checkpointer {
             return;
         }
         // The disk can take long for these, so writes and queries don't wait for it: only what was found goes in place,
-        // for those that are still the same.
+        // for those that are still the same. One at a time, as each has a key of its own for every series until it is
+        // in place, and segments often come back together.
         let tries = self.shared.lock_files().store.unusable_to_try();
         #[cfg(test)]
         let _ = self.shared.reach(Stage::UnusableOpening);
-        let reopened = tries.into_iter().map(UnusableTry::open).collect();
-        let mut files = self.shared.lock_files();
-        let mut memory = self.shared.write_memory();
-        let opened = files.store.put_reopened(reopened, &mut memory.index);
-        for segment in &opened {
-            info!(path = %segment.path().display(), "a segment that couldn't be read can be read again");
-            memory.insert_disk_segment(Arc::clone(segment), files.store.segments());
-            let segment = Arc::downgrade(segment);
-            self.index_copies.push_back((segment, CopyCheck::default()));
+        let mut opened = 0_usize;
+        for tried in tries {
+            if self.shared.signals.is_stopping() {
+                break;
+            }
+            let reopened = tried.open();
+            let mut files = self.shared.lock_files();
+            let mut memory = self.shared.write_memory();
+            for segment in files.store.put_reopened(vec![reopened], &mut memory.index) {
+                info!(path = %segment.path().display(), "a segment that couldn't be read can be read again");
+                memory.insert_disk_segment(Arc::clone(&segment), files.store.segments());
+                self.index_copies
+                    .push_back((Arc::downgrade(&segment), CopyCheck::default()));
+                opened += 1;
+            }
+            // Before anyone reads the segment, or the error that a failed try noted.
+            memory.set_unusable(&files.store);
+            let places = Shared::rollup_places(&files, memory.disk_segments());
+            memory.set_rollups(places);
         }
-        memory.set_unusable(&files.store);
-        let places = Shared::rollup_places(&files, memory.disk_segments());
-        memory.set_rollups(places);
+        let files = self.shared.lock_files();
+        let memory = self.shared.read_memory();
         #[cfg(test)]
         {
             // Memory also has segments that aren't in the manifest yet, but the others are in the same order.
@@ -1229,7 +1239,7 @@ impl Checkpointer {
         let pause = UNUSABLE_RETRIES[self.unusable_tries.min(UNUSABLE_RETRIES.len() - 1)];
         self.unusable_at = is_left.then(|| Instant::now() + pause);
         self.count_tries();
-        if !opened.is_empty() {
+        if opened > 0 {
             // They may have to be merged, and rollups can go on past them.
             self.shared.signals.request();
             self.shared.rollup_signals.request();
