@@ -508,8 +508,8 @@ This runs in CI, with a fixed version of Prometheus and a checksum of the downlo
    fail, or neither, as long as no limit of Nova is reached.
 6. A difference is reduced to the smallest query and data that still show it, and printed with its random number.
 
-The file format has no stale markers. So far, only the test files above cover them. RFC 0017 is built, so one
-program can send the same data with markers to both by remote write, but the comparison doesn't do that yet.
+The file format has no stale markers. With `--markers`, the program therefore sends the same data to both by remote
+write. Series then end, come back, or have a marker in the middle, and fixed queries ask at the exact edges.
 
 ### 3. The official test for compatibility
 
@@ -555,6 +555,10 @@ Before it is accepted as done, this needs numbers for:
 
 **The first two only add files,** apart from the new crate in `Cargo.toml` and `Cargo.lock`. They need neither HTTP
 nor the engine, so they can start before HTTP is built.
+
+**Not built yet:** the [test files of Prometheus](#1-the-test-files-of-prometheus) with data and answers, of which only the
+examples of its parser are here, and the [official test](#3-the-official-test-for-compatibility). Nova's own tests cover
+the rules, also those for stale markers, and compare random queries with a slow calculation.
 
 ## Alternatives
 

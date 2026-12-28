@@ -128,6 +128,9 @@ jobs:
           # The database of a weekly run in which a power and its remainder were rounded differently.
           python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus" --nova target/debug/nova-server \
             --seed 3757133912 --first-database 25 --databases 1 --queries 2000
+          # Series that end and come back, with stale markers.
+          python3 scripts/compare_prometheus.py --prometheus "$RUNNER_TEMP/prometheus" --nova target/debug/nova-server \
+            --markers --seed 1 --databases 2 --queries 500
       - name: Test on a full disk
         run: |
           mkdir "$RUNNER_TEMP/small-disk"

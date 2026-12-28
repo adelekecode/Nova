@@ -105,6 +105,12 @@ digit the first one of its answer. So if the smallest query that differs is a `%
 two sides. Only if these agree, and each server's answer is exactly the remainder of its own sides, it counts the query
 as `rounded` and goes on.
 
+With `--markers`, series also end and come back. Prometheus notes this with a *stale marker*, a NaN with bits of its
+own, which its text format can't have. So both servers get the same requests of remote write instead. Besides the random
+series, each such database has four counters named `ended`, and is asked the same questions about them: one ends, one
+ends and comes back, one misses a single point, and one stops without a marker. The questions include the exact
+millisecond at which a point or a marker begins or stops to count.
+
 ```bash
 scripts/get_prometheus.sh target/prometheus
 cargo build -p nova-server

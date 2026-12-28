@@ -7,6 +7,9 @@ Asks Nova and a real Prometheus the same random questions about the same random 
 The folder needs the programs `prometheus` and `promtool`. Everything else is written into a temporary folder. The
 number that is printed first repeats a run exactly, with --seed. The first difference ends the program with status 1,
 after it was reduced to the smallest query that still shows it.
+
+With --markers, series end and come back, which Prometheus notes with a stale marker. Its text format for data can't have
+any, so both servers then get the same requests of remote write.
 """
 
 import argparse
@@ -14,6 +17,7 @@ import json
 import math
 import random
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -34,6 +38,10 @@ HOSTS = ["a", "b", "c", ""]
 ZONES = ["1", "2", ""]
 METRICS = ["requests", "errors", "temperature", "free"]
 COUNTERS = ["requests", "errors"]
+
+# In place of a value: here, the series ended. In requests, it is a NaN with exactly these bits.
+MARKER = None
+MARKER_BITS = (0x7FF0_0000_0000_0002).to_bytes(8, "little")
 
 # Prometheus has no such limits, or others. Nova then has no answer to compare.
 LIMITS = ("SERIES_LIMIT ", "SCAN_LIMIT ", "RESULT_LIMIT ", "MEMORY_LIMIT ", "DEADLINE_EXCEEDED ")
@@ -134,6 +142,63 @@ def random_data(choose):
     return data
 
 
+def with_markers(choose, points):
+    """Returns the points of a series that ends, that ends and comes back, or that has markers anywhere."""
+    kind = choose.choice(["ends", "ends", "returns", "returns", "returns", "scattered", "only", "never"])
+    if kind == "ends":
+        # As when a program stops: at the time at which the next point was due, or just after the last one.
+        after = points[-1][0] - points[-2][0] if len(points) > 1 else MINUTE
+        return [*points, (points[-1][0] + choose.choice([after, after, 1, LOOK_BACK]), MARKER)]
+    if kind == "returns":
+        first = choose.randrange(len(points))
+        back = points[first][0] + choose.choice([1, 15_000, MINUTE, 4 * MINUTE, LOOK_BACK, 6 * MINUTE])
+        return [*points[:first], (points[first][0], MARKER), *(point for point in points[first:] if point[0] >= back)]
+    if kind == "scattered":
+        return [(time_, MARKER if choose.random() < 0.1 else value) for time_, value in points]
+    if kind == "only":
+        return [(points[0][0], MARKER)]
+    return points
+
+
+# Series of a metric that no random query names, for questions that are asked in every database with markers.
+STEP = 15_000
+LAST = START + 10 * MINUTE
+END = LAST + STEP
+BACK = START + 12 * MINUTE
+
+
+def ended_series():
+    """Returns counters, of which most end."""
+
+    def count(first, last):
+        return [(time_, float(number)) for number, time_ in enumerate(range(first, last + 1, STEP))]
+
+    whole = count(START, START + 20 * MINUTE)
+    return {
+        ("ended", "ends", ""): [*count(START, LAST), (END, MARKER)],
+        # The program starts again, and counts from zero.
+        ("ended", "returns", ""): [*count(START, LAST), (END, MARKER), *count(BACK, START + 20 * MINUTE)],
+        # Only one point is missing, and the count goes on.
+        ("ended", "between", ""): [(time_, MARKER if time_ == END else value) for time_, value in whole],
+        # As when what sends the data stops too: nothing says that the series ended.
+        ("ended", "silent", ""): count(START, LAST),
+    }
+
+
+def ended_queries():
+    """Returns questions about these series, and the times at which a marker, or a point, begins or stops to count."""
+    selectors = ["ended", "ended offset 1m", "sum(ended)", "count(ended)", "ended - ended offset 1m"]
+    names = "rate increase irate delta count_over_time last_over_time present_over_time avg_over_time".split()
+    selectors += [f"{name}(ended[{length}])" for name in names for length in ("15s", "2m", "5m")]
+    # Exactly the time of a point or a marker, or as long before as the question looks back.
+    edges = [time_ + back for time_ in (LAST, END, BACK) for back in (0, STEP, 2 * MINUTE, LOOK_BACK)]
+    for text in selectors:
+        query = Query(escape(text))
+        yield query, (START, START + 27 * MINUTE, STEP)
+        for edge in edges:
+            yield query, (edge - 2, edge + 2, 1)
+
+
 def write_key(series):
     metric, host, zone = series
     labels = [f'{name}="{value}"' for name, value in (("host", host), ("zone", zone)) if value]
@@ -153,6 +218,42 @@ def openmetrics(data):
         for time_, value in points:
             lines.append(f"{write_key(series)} {write_number(value)} {time_ // 1000}.{time_ % 1000:03}")
     return "\n".join([*lines, "# EOF", ""])
+
+
+def varint(number_):
+    text = bytearray()
+    while number_ >= 0x80:
+        text.append(number_ & 0x7F | 0x80)
+        number_ >>= 7
+    return bytes([*text, number_])
+
+
+def field(number_, text):
+    """Returns a field of Protocol Buffers that has bytes."""
+    return varint(number_ << 3 | 2) + varint(len(text)) + text
+
+
+def snappy(text):
+    """Returns the format of Snappy, but without making anything smaller."""
+    pieces = [text[at : at + 0x1_0000] for at in range(0, len(text), 0x1_0000)]
+    return varint(len(text)) + b"".join(b"\xf4" + (len(piece) - 1).to_bytes(2, "little") + piece for piece in pieces)
+
+
+def write_requests(data):
+    """Returns the bodies of remote write 1.0 that bring all points, the oldest first, as Prometheus needs them."""
+    points = sorted((time_, series, value) for series, points in data.items() for time_, value in points)
+    for first in range(0, len(points), 2_000):
+        samples = {}
+        for time_, series, value in points[first : first + 2_000]:
+            bits = MARKER_BITS if value is MARKER else struct.pack("<d", value)
+            samples.setdefault(series, []).append(field(2, b"\x09" + bits + b"\x10" + varint(time_)))
+        message = b""
+        for series, encoded in samples.items():
+            # In the order of their names, and without those that are empty.
+            labels = [(name, value) for name, value in zip(("__name__", "host", "zone"), series) if value]
+            text = b"".join(field(1, field(1, name.encode()) + field(2, value.encode())) for name, value in labels)
+            message += field(1, text + b"".join(encoded))
+        yield snappy(message)
 
 
 # Queries
@@ -278,8 +379,8 @@ class Server:
         self.process.terminate()
         self.process.wait()
 
-    def send(self, path, body):
-        request = urllib.request.Request(self.address + path, data=body)
+    def send(self, path, body, headers=None):
+        request = urllib.request.Request(self.address + path, data=body, headers=headers or {})
         try:
             with urllib.request.urlopen(request, timeout=120) as answer:
                 return answer.status, answer.read()
@@ -401,16 +502,58 @@ def report(servers, data, query, times):
     print("\nThe data up to 25 minutes before:")
     for series, points in sorted(data.items()):
         if series[0] in str(query) or "__name__" in str(query):
-            near = [f"{time_}: {value!r}" for time_, value in points if times[0] - 25 * MINUTE <= time_ <= times[1] + 2 * MINUTE]
+            shown = [(time_, "marker" if value is MARKER else repr(value)) for time_, value in points]
+            near = [f"{time_}: {value}" for time_, value in shown if times[0] - 25 * MINUTE <= time_ <= times[1] + 2 * MINUTE]
             print(write_key(series), ", ".join(near[-200:]))
 
 
-def queries(choose, data, count):
+def queries(choose, data, options):
     """Returns the queries for one database with their times."""
     yield ROUNDED, (START, START, 1_000)
-    for _ in range(count):
+    if options.markers:
+        yield from ended_queries()
+    for _ in range(options.queries):
         query = vector(choose, choose.randrange(4)) if choose.random() < 0.95 else number(choose, 3)
         yield query, random_times(choose, data)
+
+
+def create_blocks(options, data, folder, blocks):
+    """Creates the database of Prometheus from a text."""
+    text, log = folder / "data.om", folder / "promtool.log"
+    text.write_text(openmetrics(data))
+    with log.open("w") as output:
+        command = [options.prometheus / "promtool", "tsdb", "create-blocks-from", "openmetrics", text, blocks]
+        if subprocess.run(command, stdout=output, stderr=subprocess.STDOUT).returncode:
+            sys.exit(f"promtool failed:\n{log.read_text()[-4000:]}")
+
+
+def write_lines(choose, data, server):
+    """Sends all points to Nova, in any order."""
+    lines = [f"{write_key(key)} {time_} {write_number(value)}" for key, points in data.items() for time_, value in points]
+    choose.shuffle(lines)
+    for first in range(0, len(lines), 5_000):
+        status, body = server.send("/v1/write", "\n".join(lines[first : first + 5_000]).encode())
+        if status != 200:
+            sys.exit(f"Nova refused the data: {body.decode()}")
+
+
+def write_remotely(data, servers):
+    """Sends the same requests with all points and markers to both servers."""
+    headers = {
+        "Content-Type": "application/x-protobuf",
+        "Content-Encoding": "snappy",
+        "X-Prometheus-Remote-Write-Version": "0.1.0",
+    }
+    for body in write_requests(data):
+        for server, area in zip(servers, AREAS):
+            status, answer = server.send(f"{area}/api/v1/write", body, headers)
+            if status not in (200, 204):
+                sys.exit(f"{server.address} refused the data with {status}: {answer.decode()}")
+    # If the markers were ordinary numbers for both, they would agree as well, and nothing would be tested.
+    for time_, count in ((END - 1, 1), (END, 0)):
+        kind, series = ask(servers[0], AREAS[0], 'ended{host="ends"}', (time_, time_, 1_000))
+        if kind != "vector" or len(series) != count:
+            sys.exit(f"Prometheus doesn't take the markers as such: at {time_}, it has {series}")
 
 
 def check_one_database(options, seed, folder):
@@ -420,18 +563,18 @@ def check_one_database(options, seed, folder):
     """
     choose = random.Random(seed)
     data = random_data(choose)
-    text = folder / "data.om"
-    text.write_text(openmetrics(data))
-    blocks, log = folder / "prometheus", folder / "promtool.log"
-    with log.open("w") as output:
-        command = [options.prometheus / "promtool", "tsdb", "create-blocks-from", "openmetrics", text, blocks]
-        if subprocess.run(command, stdout=output, stderr=subprocess.STDOUT).returncode:
-            sys.exit(f"promtool failed:\n{log.read_text()[-4000:]}")
+    blocks = folder / "prometheus"
+    if options.markers:
+        data = {series: with_markers(choose, points) for series, points in data.items()} | ended_series()
+    else:
+        create_blocks(options, data, folder, blocks)
     config = folder / "prometheus.yml"
     config.write_text("global: {}\n")
     port, nova_port, native_port = free_ports(3)
     prometheus = [options.prometheus / "prometheus", f"--config.file={config}", f"--storage.tsdb.path={blocks}"]
     prometheus += [f"--web.listen-address=127.0.0.1:{port}", "--storage.tsdb.retention.time=100y"]
+    if options.markers:
+        prometheus.append("--web.enable-remote-write-receiver")
     nova = [options.nova, "--listen", f"127.0.0.1:{native_port}", "--http-listen", f"127.0.0.1:{nova_port}"]
     nova += ["--data-dir", folder / "nova", "--no-banner"]
     counts = {"with series": 0, "empty": 0, "errors": 0, "rounded": 0}
@@ -440,13 +583,11 @@ def check_one_database(options, seed, folder):
         Server(nova, nova_port, "/ready", folder / "nova.log") as server,
     ):
         servers = reference, server
-        lines = [f"{write_key(key)} {time_} {write_number(value)}" for key, points in data.items() for time_, value in points]
-        choose.shuffle(lines)
-        for first in range(0, len(lines), 5_000):
-            status, body = server.send("/v1/write", "\n".join(lines[first : first + 5_000]).encode())
-            if status != 200:
-                sys.exit(f"Nova refused the data: {body.decode()}")
-        for query, times in queries(choose, data, options.queries):
+        if options.markers:
+            write_remotely(data, servers)
+        else:
+            write_lines(choose, data, server)
+        for query, times in queries(choose, data, options):
             (kind, series), problem = compare(servers, query, times)
             if problem:
                 reduced = reduce(servers, query, times)
@@ -468,8 +609,9 @@ def main():
     parser.add_argument("--databases", type=int, default=5, help="how often to begin with new data")
     parser.add_argument("--first-database", type=int, default=1, help="skips those before it, to repeat a later one")
     parser.add_argument("--queries", type=int, default=1_000, help="how many to send to each database")
+    parser.add_argument("--markers", action="store_true", help="sends series that end, with stale markers")
     options = parser.parse_args()
-    print(f"--seed {options.seed}", flush=True)
+    print(f"--seed {options.seed}{' --markers' if options.markers else ''}", flush=True)
     total = {}
     for number_ in range(options.first_database - 1, options.first_database - 1 + options.databases):
         with tempfile.TemporaryDirectory() as folder:
