@@ -4,6 +4,7 @@
 | --- | --- |
 | [`single.yaml`](single.yaml) | One server with its disk |
 | [`primary-and-replicas.yaml`](primary-and-replicas.yaml) | A primary and two replicas, each with a disk of its own |
+| [`backups.yaml`](backups.yaml), [`restore.yaml`](restore.yaml) | A [backup every night](#backups), and a job that restores one |
 | [`chart`](chart) | A small Helm chart for both, which can also encrypt connections |
 
 > [!IMPORTANT]
@@ -191,10 +192,89 @@ replicas don't accept `*.nova-pods`, because too little follows the `*`. The key
 
 ## Backups
 
-Replicas aren't a backup: a deletion reaches them too. The manifests don't set backups up. Add a second volume to the
-StatefulSet, name its directory in `NOVA_BACKUP_DIR`, and run `nova-cli BACKUP START` in the pod regularly. In the chart,
-`extraVolumes`, `extraVolumeMounts` and `settings.backup_dir` do that. [Backups](../../docs/OPERATIONS.md#backups)
-explains the rest.
+Replicas aren't a backup: a deletion reaches them too. Backups need a disk of their own, a server that knows it, and
+something that starts them. [Backups](../../docs/OPERATIONS.md#backups) explains what a backup has and lacks.
+
+> [!NOTE]
+> The test that follows this guide doesn't cover backups yet. Restore one once, before you rely on them.
+
+### Make one every night
+
+1. Write your image and the size of the disk into [`backups.yaml`](backups.yaml), and apply it. It has the disk, and a
+   job that makes a backup every night and then deletes those that are older than 7 days:
+
+   ```bash
+   kubectl apply -f deploy/kubernetes/backups.yaml
+   ```
+
+2. Give the disk to the primary. In the StatefulSet `nova`, add to `env`, `volumeMounts`, and `volumes`, and apply it,
+   which starts Nova again:
+
+   ```yaml
+             env:
+               - name: NOVA_BACKUP_DIR
+                 value: /backups
+             volumeMounts:
+               - name: backups
+                 mountPath: /backups
+         volumes:
+           - name: backups
+             persistentVolumeClaim:
+               claimName: nova-backups
+   ```
+
+   In the chart, `settings.backup_dir`, `extraVolumeMounts`, and `extraVolumes` do that, but for the replicas too.
+   They can't share the disk with the primary on other machines, so use the chart's values only without replicas.
+3. Make the first one now, and look at it:
+
+   ```bash
+   kubectl create job --from=cronjob/nova-backup nova-backup-first
+   kubectl wait --for=condition=complete job/nova-backup-first --timeout=1h
+   kubectl exec nova-0 -- nova-cli BACKUP STATUS
+   ```
+
+With [encryption](#encryption), the job needs `--port`, `7425`, `--tls`, and `--tls-ca` with the path of the certificate
+after `nova-cli`. After a [promotion](#when-the-primary-is-gone), the new primary needs the disk instead. Let your
+monitoring alert on [backups that are too old](../grafana/README.md#alerts), because nobody notices a job that fails.
+
+### Check one
+
+This reads every byte of a backup, and changes nothing. `last` in `BACKUP STATUS` is the name of the newest:
+
+```bash
+kubectl exec nova-0 -- nova-server check-backup /backups/2026-12-14T021500Z
+```
+
+### Restore one
+
+**Everything that was written after the backup is as before it.** The data of now stays on the disk next to it, so the
+disk of `nova-0` needs room for both.
+
+1. Stop Nova, the replicas too if there are any:
+
+   ```bash
+   kubectl scale statefulset/nova --replicas=0
+   kubectl scale statefulset/nova-replica --replicas=0   # only with replicas
+   kubectl get pods -l app.kubernetes.io/name=nova       # has to say that there are none
+   ```
+
+2. Write your image and the name of the backup into [`restore.yaml`](restore.yaml), and apply it. The log says what was
+   restored:
+
+   ```bash
+   kubectl apply -f deploy/kubernetes/restore.yaml
+   kubectl wait --for=condition=complete job/nova-restore --timeout=1h
+   kubectl logs job/nova-restore
+   kubectl delete job nova-restore
+   ```
+
+3. **With replicas, delete their disks.** The restored database begins a history of its own, and they get a new copy of
+   it: `kubectl delete pvc data-nova-replica-0 data-nova-replica-1`.
+4. Start Nova again by applying your files, or with `helm upgrade`, and look at the data.
+
+If something went wrong, the data of before is in `/data/nova-old`. Delete it once you don't need it anymore, or the
+next restore refuses to start. The image of Nova has no shell for that, so use a pod with `busybox` and the claim
+`data-nova-0`, as `restore.yaml` does.
 
 ## Removing it
 
