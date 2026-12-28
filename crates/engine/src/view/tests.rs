@@ -719,6 +719,38 @@ fn the_lists_of_a_view_count_before_they_are_made() {
     }
 }
 
+/// A regular expression that finds a few of many series holds little more than their identifiers, so it is answered
+/// with the memory that a query has on a machine with 1 GiB, 32 MiB, as it was before the lists counted.
+#[test]
+fn a_pattern_that_finds_few_of_many_series_holds_little() {
+    const MANY: usize = 250_000;
+    let directory = tempdir().unwrap();
+    let limits = EngineLimits {
+        series: crate::IndexLimits::NONE,
+        ..EngineLimits::default()
+    };
+    let engine = Engine::open_with_limits(directory.path(), limits).unwrap();
+    let hosts: Vec<usize> = (0..MANY).collect();
+    for part in hosts.chunks(500) {
+        let records = part.iter().map(|host| {
+            let series = key(&format!(r#"cpu{{host="web-{host}"}}"#));
+            (series, Point::new(1, 1.0))
+        });
+        let written = engine.commit(vec![crate::PreparedWrite::batch(records).unwrap()]);
+        assert_eq!(written.unwrap()[0].as_ref().unwrap(), &part.len());
+    }
+    let query = query(r#"cpu{host=~"web-12345[0-9]"}"#, (0, 9), Operation::Last(1));
+    let limits = Limits {
+        max_memory_bytes: 32 << 20,
+        ..Limits::default()
+    };
+    let result = engine.query(&query, &limits, &Cancellation::new()).unwrap();
+    assert_eq!(result.series.len(), 10);
+    // The identifiers, and as much again while the index finds them.
+    let peak = result.explain.peak_memory_bytes;
+    assert!(peak <= 3 * 8 * MANY as u64 + (1 << 20), "{peak}");
+}
+
 #[test]
 fn matching_expressions_stops_at_the_time_limit() {
     let directory = tempdir().unwrap();

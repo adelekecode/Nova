@@ -31,6 +31,9 @@ use crate::{
 /// How many series to match with regular expressions before checking the query's limits.
 const SERIES_PER_CHECK: usize = 64;
 
+/// How many keys of series to take at a time while holding the lock, to match them without it.
+const KEYS_PER_PART: usize = 4096;
+
 /// The series a query selects, and all segments as they were at one moment.
 ///
 /// Segments on disk and sealed ones never change, so they are shared. The points that the query needs
@@ -129,33 +132,38 @@ impl View {
                 let patterns = Patterns::compile(selector).map_err(index_error)?;
                 let is_costly = cutoffs.is_costly_for(&selector.metric)
                     || earlier.has_selectors(&selector.metric);
-                let (prepared, prepared_bytes) = if patterns.is_empty() && !is_costly {
-                    (HashMap::new(), 0)
+                let prepared = if patterns.is_empty() && !is_costly {
+                    // Nothing was looked at, so every series is new.
+                    Prepared::default()
                 } else {
                     prepare(selector, &patterns, visible, execution, &read_memory)?
                 };
-                // Only series that were created since then are missing.
-                let mut prepared = prepared;
-                let mut visible = |id, key: &SeriesKey| match prepared.remove(&id) {
-                    Some(visible) => visible,
-                    None => patterns.matches(key).then(|| visible(key)),
-                };
+                let mut matches = prepared.matches;
                 let memory = read_memory();
                 let (ids, ids_bytes) = select(&memory.index, selector, execution)?;
-                let listed = list_bytes::<(SeriesId, Arc<SeriesKey>, Visible)>(ids.len());
-                execution.hold_memory(listed)?;
-                let mut found = Vec::with_capacity(ids.len());
+                // With regular expressions, the list grows with what matches, which may be few of many.
+                let mut found = Vec::new();
+                let mut listed = 0;
+                if patterns.is_empty() {
+                    listed = list_bytes::<(SeriesId, Arc<SeriesKey>, Visible)>(ids.len());
+                    execution.hold_memory(listed)?;
+                    found.reserve_exact(ids.len());
+                }
                 for id in ids {
                     let Some(key) = memory.index.shared_key(id) else {
                         continue;
                     };
-                    let Some(visible) = visible(id, &key) else {
-                        continue;
+                    let visible = match matches.remove(&id) {
+                        Some(visible) => visible,
+                        None if id < prepared.next_id => continue,
+                        None if patterns.matches(&key) => visible(&key),
+                        None => continue,
                     };
                     execution.hold_memory(deletions_bytes(&visible.deletions))?;
+                    make_room(&mut found, &mut listed, execution)?;
                     found.push((id, key, visible));
                 }
-                execution.release_memory(ids_bytes + prepared_bytes);
+                execution.release_memory(ids_bytes + prepared.bytes);
                 (memory, found, listed)
             }
             Selection::Series(keys) => {
@@ -434,51 +442,119 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// What [`prepare`] found: the series that match, with what is visible of them, and the identifier that the next new
+/// series got when it began. An identifier is never used for another series, so every lower one that isn't in the map
+/// was looked at and doesn't match, and only higher ones are new since then.
+struct Prepared {
+    matches: HashMap<SeriesId, Visible>,
+    next_id: SeriesId,
+    /// What the map counts as the query's.
+    bytes: u64,
+    /// What its room counts, which [`Prepared::bytes`] includes.
+    room_bytes: u64,
+}
+
+/// Nothing looked at, so that every series counts as new.
+impl Default for Prepared {
+    fn default() -> Self {
+        Self {
+            matches: HashMap::new(),
+            next_id: SeriesId(0),
+            bytes: 0,
+            room_bytes: 0,
+        }
+    }
+}
+
+impl Prepared {
+    /// Keeps a series that matches. The room for it counts before it is made.
+    fn add(
+        &mut self,
+        id: SeriesId,
+        visible: Visible,
+        execution: &mut Execution,
+    ) -> Result<(), QueryError> {
+        if self.matches.len() == self.matches.capacity() {
+            let room = (self.matches.capacity() * 2).max(16);
+            let bytes = map_bytes::<SeriesId, Visible>(room);
+            execution.hold_memory(bytes.saturating_sub(self.room_bytes))?;
+            self.bytes += bytes.saturating_sub(self.room_bytes);
+            self.room_bytes = self.room_bytes.max(bytes);
+            self.matches.reserve(room - self.matches.len());
+        }
+        let deletions = deletions_bytes(&visible.deletions);
+        execution.hold_memory(deletions)?;
+        self.bytes += deletions;
+        self.matches.insert(id, visible);
+        Ok(())
+    }
+}
+
 /// Does what can take long for every series that satisfies a selector's simple conditions: matches its
 /// regular expressions, and finds what is visible of those that match. Rules and deletions may have regular
 /// expressions too.
-/// Returns the map with what was found, and the bytes that it counts as the query's.
+///
+/// It holds the identifiers of those series, and the keys of a part of them at a time, and keeps only those that
+/// match. Each part is taken while holding the lock, and matched without it.
 fn prepare<'a>(
     selector: &Selector,
     patterns: &Patterns,
     visible: impl Fn(&SeriesKey) -> Visible,
     execution: &mut Execution,
     read_memory: impl Fn() -> RwLockReadGuard<'a, Memory>,
-) -> Result<(HashMap<SeriesId, Option<Visible>>, u64), QueryError> {
-    let memory = read_memory();
-    let (ids, ids_bytes) = select(&memory.index, selector, execution)?;
+) -> Result<Prepared, QueryError> {
+    // The first part is taken with the lock that finds the series.
+    let mut locked = Some(read_memory());
+    let index = &locked.as_ref().expect("just locked").index;
+    let (ids, ids_bytes) = select(index, selector, execution)?;
+    let next_id = index.next_id();
     let max_series = execution.limits().max_series;
     if patterns.is_empty() && ids.len() > max_series {
         return Err(QueryError::SeriesLimit(max_series));
     }
-    let candidates_bytes = list_bytes::<(SeriesId, Arc<SeriesKey>)>(ids.len());
-    execution.hold_memory(candidates_bytes)?;
-    let mut candidates = Vec::with_capacity(ids.len());
-    candidates.extend(
-        ids.into_iter()
-            .filter_map(|id| Some((id, memory.index.shared_key(id)?))),
-    );
-    drop(memory);
-    execution.release_memory(ids_bytes);
-
-    let visible = |key: &SeriesKey| patterns.matches(key).then(|| visible(key));
-    let mut bytes = map_bytes::<SeriesId, Option<Visible>>(candidates.len());
-    execution.hold_memory(bytes)?;
-    let mut prepared = HashMap::with_capacity(candidates.len());
-    for some in candidates.chunks(SERIES_PER_CHECK) {
-        execution.check()?;
-        for (id, key) in some {
-            let found = visible(key);
-            let deletions = found
-                .as_ref()
-                .map_or(0, |found| deletions_bytes(&found.deletions));
-            execution.hold_memory(deletions)?;
-            bytes += deletions;
-            prepared.insert(*id, found);
+    let mut prepared = Prepared {
+        next_id,
+        ..Prepared::default()
+    };
+    let part_bytes = list_bytes::<(SeriesId, Option<Arc<SeriesKey>>)>(ids.len().min(KEYS_PER_PART));
+    execution.hold_memory(part_bytes)?;
+    let mut part = Vec::with_capacity(ids.len().min(KEYS_PER_PART));
+    for some in ids.chunks(KEYS_PER_PART) {
+        part.clear();
+        let memory = locked.take().unwrap_or_else(&read_memory);
+        part.extend(some.iter().map(|&id| (id, memory.index.shared_key(id))));
+        drop(memory);
+        for some in part.chunks(SERIES_PER_CHECK) {
+            execution.check()?;
+            for (id, key) in some {
+                // One that was removed since doesn't match, and its identifier isn't used again.
+                if let Some(key) = key.as_deref().filter(|key| patterns.matches(key)) {
+                    prepared.add(*id, visible(key), execution)?;
+                }
+            }
         }
     }
-    execution.release_memory(candidates_bytes);
-    Ok((prepared, bytes))
+    drop(locked);
+    execution.release_memory(part_bytes + ids_bytes);
+    Ok(prepared)
+}
+
+/// Makes room for one more entry in a list that grows with what is found, and counts the room before it is made.
+/// `held` is what the list's room counts.
+fn make_room<T>(
+    list: &mut Vec<T>,
+    held: &mut u64,
+    execution: &mut Execution,
+) -> Result<(), QueryError> {
+    if list.len() < list.capacity() {
+        return Ok(());
+    }
+    let room = (list.capacity() * 2).max(16);
+    let bytes = list_bytes::<T>(room);
+    execution.hold_memory(bytes.saturating_sub(*held))?;
+    *held = (*held).max(bytes);
+    list.reserve_exact(room - list.len());
+    Ok(())
 }
 
 /// Finds the series that satisfy a selector, except its regular expressions. Its memory counts before the list is

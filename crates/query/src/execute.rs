@@ -710,12 +710,12 @@ pub fn group_key(series: &SeriesKey, group_by: Option<&[String]>) -> SeriesKey {
     SeriesKey::new(series.metric.clone(), labels)
 }
 
-/// Estimates the memory a key takes.
 /// Bytes of a list of `count` entries of `entry_bytes` each.
 pub const fn list_bytes(count: usize, entry_bytes: u64) -> u64 {
     (count as u64).saturating_mul(entry_bytes)
 }
 
+/// Estimates the memory a key takes.
 pub fn key_bytes(key: &SeriesKey) -> u64 {
     let labels: usize = key
         .labels
