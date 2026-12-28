@@ -14,11 +14,12 @@ use crate::{
     Backup, BackupEntry, BackupFile, CopiedSegment, DescriptionFile, Gap, RollupProgress, Segment,
     StorageError, StoredDeletion, StoredDescription, StoredRules,
     backup::{self, SEGMENTS_DIRECTORY},
-    copies, copy_segment, deletions, descriptions,
+    copies, damaged, deletions, descriptions,
     files::{TEMPORARY_SUFFIX, sync_parent},
     gaps,
     manifest::{self, Manifest, RequiredFiles},
-    needs, position, rules, store, store_deletions, store_gaps, store_no_descriptions, store_rules,
+    needs, position, rules, segment_copy, store, store_deletions, store_gaps,
+    store_no_descriptions, store_rules,
     times::{self, SegmentTimes, Times},
 };
 
@@ -63,6 +64,8 @@ pub struct BackupWriter {
     descriptions: Option<DescriptionFile>,
     leftovers: Vec<PathBuf>,
     is_renamed: bool,
+    /// How many segments had a part that the disk never read.
+    unread_segments: u32,
     /// Released last, so that nobody else finds the directory before it is removed.
     _lock: File,
 }
@@ -107,6 +110,7 @@ impl BackupWriter {
             descriptions: None,
             leftovers,
             is_renamed: false,
+            unread_segments: 0,
             _lock: lock,
         };
         let segments = writer.partial.join(SEGMENTS_DIRECTORY);
@@ -123,26 +127,42 @@ impl BackupWriter {
         &self.leftovers
     }
 
-    /// Copies a segment as [`copy_segment`] does. The result is `None` if `go_on` said so, and the backup can only be
-    /// dropped then.
+    /// Copies a segment as [`copy_segment`](crate::copy_segment) does. The result is `None` if `go_on` said so, and the backup can only be
+    /// dropped then. Once a few segments had a part that the disk never read, see [`Self::reads_again_only_once`],
+    /// parts of others are read again only once, at once, so that a dying disk keeps the backup waiting for seconds
+    /// and not for minutes.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`copy_segment`].
+    /// Returns the same errors as [`copy_segment`](crate::copy_segment).
     pub fn add_segment(
         &mut self,
         segment: &Segment,
         keep_from: impl Fn(&SeriesKey) -> i64,
         go_on: impl FnMut(u64) -> bool,
     ) -> Result<Option<CopiedSegment>, StorageError> {
-        let copied = copy_segment(segment, &self.partial, keep_from, go_on)?;
+        let pauses = if self.reads_again_only_once() {
+            damaged::AT_START
+        } else {
+            segment_copy::PAUSES
+        };
+        let copied =
+            segment_copy::copy_segment_with(segment, &self.partial, keep_from, go_on, pauses)?;
         if let Some(copied) = &copied {
+            self.unread_segments += u32::from(copied.has_unread_part);
             self.files.push(copied.entry.clone());
             self.points += segment.points();
             let number = store::segment_number(segment);
             self.times.extend(number.zip(SegmentTimes::of(segment)));
         }
         Ok(copied)
+    }
+
+    /// Returns whether so many segments had a part that the disk never read that parts of others are read again only
+    /// once, at once.
+    #[must_use]
+    pub const fn reads_again_only_once(&self) -> bool {
+        self.unread_segments >= segment_copy::UNREAD_SEGMENTS
     }
 
     /// Writes the note with the lowest version of Nova that reads the files of the backup, if a later one than the first
