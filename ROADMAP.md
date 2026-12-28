@@ -348,7 +348,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 12 — partitioning, clustering, and tiered storage
 
-- [ ] Deterministic series-based partitioning
+- [~] Deterministic series-based partitioning: the slot of a series, of 16,384 as in Redis Cluster, in
+  `nova_types::slot`. How the cluster uses it is a draft ([RFC 0028](docs/rfcs/0028-partitioning.md))
 - [ ] Cluster metadata and membership model
 - [ ] Rebalancing without unbounded ingestion pauses
 - [ ] Query fan-out, partial failure, and result merging

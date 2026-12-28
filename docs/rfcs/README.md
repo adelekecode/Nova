@@ -42,3 +42,4 @@ Copy [the template](template.md) to the next number.
 - [0025: Store the index, or not](0025-store-the-index.md)
 - [0026: Automatic failover](0026-automatic-failover.md)
 - [0027: Previews and a record of administrative commands](0027-previews-and-record.md)
+- [0028: Partitioning series across servers](0028-partitioning.md) (draft)
