@@ -403,6 +403,7 @@ impl Roller {
         }
 
         work.last_round = now.steady;
+        let started = Instant::now();
         let mut round = Round::new(&shared, rule, is_catching_up);
         let result = round.calculate(&next, None);
         work.refused.append(&mut round.refused);
@@ -421,6 +422,7 @@ impl Roller {
         debug!(
             rollup = rule.rollup.name,
             segments = next.len(),
+            took = ?started.elapsed(),
             "calculated the values of a rollup"
         );
         let rest = &left.segments[first + next.len()..];

@@ -1,0 +1,63 @@
+# Measurements on Linux whose results go into benchmarks/README.md and the roadmap. Started by hand only. The runners are
+# shared machines, so the numbers show what changes between conditions on one machine, not what a dedicated server does.
+#
+# `flood`: scripts/flood.py runs the label flood of nova-bench (none, keep, stop, churn) against the release server, three
+# rounds with a fresh server for each, and tables the other clients' writes and reads before, during and after it, and
+# the memory.
+#
+# `background`: scripts/background_latency.py measures how much writes and reads wait while the background thread moves
+# points to disk, merges, removes expired points and calculates a rollup, next to when it does none of these.
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      measure:
+        description: What to measure
+        type: choice
+        options:
+          - flood
+          - background
+        default: flood
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: ${{ inputs.measure }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      # On Linux, the release build of the server has jemalloc, as the published one.
+      - run: cargo build --release --locked -p nova-server -p nova-bench
+      - name: Measure
+        env:
+          FLOOD_MACHINE: GitHub ubuntu-24.04 runner, shared
+          BACKGROUND_MACHINE: GitHub ubuntu-24.04 runner, shared
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)' || true
+          free -m
+          if [[ "${{ inputs.measure }}" == flood ]]; then
+            # About 10 minutes: 12 runs of 45 seconds.
+            python3 scripts/flood.py target/release --work "$RUNNER_TEMP/measure"
+          else
+            # About 7 minutes.
+            python3 scripts/background_latency.py target/release/nova-server --work "$RUNNER_TEMP/measure"
+          fi
+          cat "$RUNNER_TEMP/measure/table.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.measure }}
+          path: |
+            ${{ runner.temp }}/measure/*.md
+            ${{ runner.temp }}/measure/*.json
+            ${{ runner.temp }}/measure/*.csv
+            ${{ runner.temp }}/measure/*.log
