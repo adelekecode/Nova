@@ -27,7 +27,7 @@ Contents: [1. What is open](#1-what-is-open) · [2. Issues](#2-issues) · [3. Wh
 
 ## 1. What is open
 
-The three lines of the status legend are not counted. No item is marked `[~]` anymore.
+The three lines of the status legend are not counted. One item is marked `[~]`, partitioning in Milestone 12, and counted as open.
 
 | Milestone | Items | Done | Open | In issues | Not yet |
 | --- | ---: | ---: | ---: | ---: | ---: |

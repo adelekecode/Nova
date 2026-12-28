@@ -217,24 +217,23 @@ A voter that gets a message with a higher term stores it in `VOTES` first. A pri
 writes at once, before its lease ends. A voter that was away while the others' term rose takes their term from their
 first message, as in Raft, however far it rose. Only a term more than 2^31 above the term of its own data is ignored,
 with the whole message, whatever data the sender claims: no election raises a term that far, at ten a second it would
-take more than 6 years, so the message is damaged or forged, or its voter took such a term from one. Ignored, a
-message neither uses up the terms nor makes the primary step down. A server begins a term up to 2^32 above its data,
-and stands only for such a term, so every server with current data can begin each term that it takes, also after
-2^31 elections that nobody won, and only real data moves the bound: a damaged `REPLICATION` that claims terms far
-ahead moves only its own server's. A witness, which has no data, measures from its own term; whatever it is told, the
-servers with data ignore what is beyond their own bound, so a witness pushed far ahead only stops voting, and the
-servers with data still elect a primary among themselves. The simulation sends every voter false terms, the highest
-that each still takes among them, gives a server a list of terms far ahead and the witness the last term, and gets a
-primary at each takeover after that. A voter that comes back with a term far ahead, but within that, makes the
-primary step down once: the others take its term, and one of them is elected in the next. A voter that took a term
-beyond that, which needs messages forged by a peer that has the password to replicate, stays out of elections until
-it is put right, and the others go on without it; a witness so pushed votes again once its `VOTES` is removed. Such a
-peer can still send the term right after a voter's own, which a voter always takes, as in Raft, and so make the
-primary step down each time; 2^32 such messages one after the other, each of which costs every voter a synchronization
-of `VOTES`, would take the servers past every term that they can begin, weeks at a millisecond each. The password of
-the voters, `voters_password_file`, keeps anyone else from sending them. etcd's Raft takes any higher term in full; with its check of a quorum, it ignores
-only votes asked for while a leader is heard. Builds before version 3 of the replication protocol took a term in full,
-however far ahead.
+take more than 6 years, so the message is damaged or forged, or its voter took such a term from one. Ignored, a message
+neither uses up the terms nor makes the primary step down. A server begins a term up to 2^32 above its data, and stands
+only for such a term, so every server with current data can begin each term that it takes, also after 2^31 elections
+that nobody won, and only real data moves the bound: a damaged `REPLICATION` that claims terms far ahead moves only its
+own server's. A witness, which has no data, measures from its own term; whatever it is told, the servers with data
+ignore what is beyond their own bound, so a witness pushed far ahead only stops voting, and the servers with data still
+elect a primary among themselves. The simulation sends every voter false terms, the highest that each still takes among
+them, gives a server a list of terms far ahead and the witness the last term, and gets a primary at each takeover after
+that. A voter that comes back with a term far ahead, but within that, makes the primary step down once: the others take
+its term, and one of them is elected in the next. A voter that took a term beyond that, which needs messages forged by a
+peer that has the password to replicate, stays out of elections until it is put right, and the others go on without it;
+a witness so pushed votes again once its `VOTES` is removed. Such a peer can still send the term right after a voter's
+own, which a voter always takes, as in Raft, and so make the primary step down each time; 2^32 such messages one after
+the other, each of which costs every voter a synchronization of `VOTES`, would take the servers past every term that
+they can begin, weeks at a millisecond each. The password of the voters, `voters_password_file`, keeps anyone else from
+sending them. etcd's Raft takes any higher term in full; with its check of a quorum, it ignores only votes asked for
+while a leader is heard. Builds before version 3 of the replication protocol took a term in full, however far ahead.
 
 ### Who takes over
 

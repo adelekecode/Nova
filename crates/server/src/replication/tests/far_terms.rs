@@ -4,13 +4,13 @@
 
 use std::path::Path;
 
-use nova_replication::{MAX_TERM_JUMP, TermId};
+use nova_replication::{MAX_TERM_JUMP, StateError, TermId};
 
 use super::{
     NEWEST_RECORD, Server, data_directory, local_listener, primary_failure, primary_settings,
     replica_settings, wait_until, write,
 };
-use crate::replication::{FAR_TERMS_VERSION, Speaks, read_state, save};
+use crate::replication::{FAR_TERMS_VERSION, Speaks, read_state, save, unreadable};
 
 /// What a build of version 2 of the protocol speaks, which took terms that rise far for damage.
 const fn older_build() -> Speaks {
@@ -135,4 +135,18 @@ async fn a_primary_whose_terms_rise_far_tells_an_older_replica_to_upgrade() {
     older.stop().await;
     newer.stop().await;
     primary.stop().await;
+}
+
+/// Somebody who reads "damaged" repairs the file or restores a backup, where the right version is all that it takes.
+#[test]
+fn a_file_of_a_newer_version_is_not_called_damaged() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("REPLICATION");
+    let newer = format!("{:#}", unreadable(&path, StateError::Newer(9)));
+    assert!(newer.contains("install the one that wrote it"), "{newer}");
+    assert!(newer.contains("version 9"), "{newer}");
+    assert!(!newer.contains("damaged"), "{newer}");
+    std::fs::write(&path, "no state of replication").unwrap();
+    let damaged = format!("{:#}", read_state(&path).unwrap_err());
+    assert!(damaged.contains("REPLICATION is damaged"), "{damaged}");
 }

@@ -41,8 +41,8 @@ use std::{
 use anyhow::{Context, bail};
 use nova_engine::{EngineOptions, ReplicationOptions};
 use nova_replication::{
-    Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StreamId,
-    StreamState, Terms, decide_join,
+    Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StateError,
+    StreamId, StreamState, Terms, decide_join,
     failover::{Age, DataAge},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, futures::Notified, mpsc, watch};
@@ -149,12 +149,25 @@ type Connect = Arc<dyn Fn(&str) -> anyhow::Result<nova_client::Options> + Send +
 /// Length of the longest file with the state of replication, far more than any history of terms takes.
 const MAX_STATE_BYTES: u64 = 16 << 20;
 
+/// Says why a file of replication can't be used. One from a newer version isn't damaged, so nobody should repair it.
+pub(super) fn unreadable(path: &Path, error: StateError) -> anyhow::Error {
+    let file = path.display();
+    let what = match error {
+        StateError::Damaged(_) => format!("{file} is damaged"),
+        StateError::Newer(_) => {
+            format!(
+                "this version of Nova can't read {file}, so install the one that wrote it, or a later one"
+            )
+        }
+    };
+    anyhow::Error::from(error).context(what)
+}
+
 /// Reads the file `REPLICATION`, if there is one.
 fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
     match nova_engine::read_whole(path, MAX_STATE_BYTES) {
         Ok(bytes) => Ok(Some(
-            ReplicationState::decode(&bytes)
-                .with_context(|| format!("{} is damaged", path.display()))?,
+            ReplicationState::decode(&bytes).map_err(|error| unreadable(path, error))?,
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context(format!("failed to read {}", path.display())),
@@ -1042,7 +1055,6 @@ pub struct Hub {
 
 impl Hub {
     /// Starts replication for an engine that was opened with [`Prepared::set_options`].
-    #[expect(clippy::too_many_lines, reason = "it sets every field of the hub")]
     pub fn start(prepared: Prepared, engine: &SharedEngine) -> Arc<Self> {
         let Prepared {
             path,

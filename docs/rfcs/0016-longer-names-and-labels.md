@@ -377,16 +377,18 @@ All six parts. Where the build differs from the text above, or the text left som
   - There is no test with the binary of an older build, because no build without the longer names was ever released.
     Each week, `scripts/upgrade_soak.py` upgrades servers from the version of `main` before the latest one.
   - `scripts/long_series.py` creates series of 12,288 bytes until one is refused, and compares what Nova counts with the
-    memory of the process. With `max_memory_bytes` of 256 MiB on macOS, on 28 December 2026:
+    memory of the process. With `max_memory_bytes` of 256 MiB on macOS, on 29 December 2026:
 
-    | Each series has | Series | Counted for each | The process at most |
-    | --- | ---: | ---: | ---: |
-    | 40 labels, all but one shared with the others | 6,150 | 16.5 KB | 142 MiB |
-    | 2 labels, with one long value of its own | 4,025 | 25 KB | 176 MiB |
-    | 256 labels, with 256 values of its own | 1,329 | 76 KB | 133 MiB |
+    | Each series has | Series | Counted for each | The process when full | 15 seconds later |
+    | --- | ---: | ---: | ---: | ---: |
+    | 40 labels, all but one shared with the others | 6,150 | 16.5 KB | 114 MiB | 123 MiB |
+    | 2 labels, with one long value of its own | 4,025 | 25 KB | 109 MiB | 213 MiB |
+    | 256 labels, with 256 values of its own | 1,329 | 76 KB | 116 MiB | 131 MiB |
+    | 5 ordinary labels, to compare | 114,688 | 1.1 KB | 133 MiB | 162 MiB |
 
-    Each ended with `SERIES_MEMORY_LIMIT`, and points of series that exist were still accepted. The process stayed below
-    the limit, but it takes more than the 96 to 97 MiB that Nova counted then.
+    Each ended with `SERIES_MEMORY_LIMIT`, and points of series that exist were still accepted. The process always stayed
+    below the limit. Nova counted 96 to 97 MiB for the long series, and 116 for the ordinary ones. Fifteen seconds later, the
+    points are on the disk, and macOS keeps freed memory for the process.
 
 ## Open questions
 

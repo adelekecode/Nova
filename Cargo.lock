@@ -893,6 +893,9 @@ dependencies = [
 [[package]]
 name = "nova-types"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "nova-wal"
