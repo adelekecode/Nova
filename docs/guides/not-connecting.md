@@ -55,7 +55,7 @@ same everywhere.
 | You see | Reason, and what to do |
 | --- | --- |
 | `the server needs a password`, `NOAUTH` | Give the client [the password](../COMMANDS.md#passwords). With Docker, it is `NOVA_PASSWORD` in the file `.env` |
-| `WRONGPASS` | The password or the name of the user is wrong. Without a name, it is the user `default`. An empty line at the end of a file with a password doesn't matter, but a space does. Someone may have changed it: the server uses a new one after 20 seconds |
+| `WRONGPASS` | The password or the name of the user is wrong. Without a name, it is the user `default`. Someone may have changed it: the server uses a new one after 20 seconds |
 | `NOPERM` | The login worked, but the user may not do this. [Give it the right](../OPERATIONS.md#users), or use another user. `RETENTION SET` and `BACKUP START` need `admin` |
 | `TOO_MANY_ATTEMPTS` | Many logins with a wrong password come from this address. Find the program that has the old one, and wait a few seconds |
 
