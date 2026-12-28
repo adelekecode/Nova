@@ -32,6 +32,8 @@ mod migrate;
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod power_loss;
 mod previews;
+#[cfg(all(test, unix))]
+mod read_faults_tests;
 mod recovery;
 mod removal_policy;
 mod replication;

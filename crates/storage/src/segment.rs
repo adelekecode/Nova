@@ -41,7 +41,8 @@ pub const NEWEST_VERSION: u32 = index_v2::VERSION;
 /// Returns an error if the file can't be read, isn't a segment, or has a version that this build doesn't know.
 pub fn segment_version(path: &Path) -> Result<u32, StorageError> {
     let mut start = [0; HEADER_BYTES];
-    let mut file = File::open(path).map_err(|error| StorageError::io(path, error))?;
+    let file = File::open(path).map_err(|error| StorageError::io(path, error))?;
+    let mut file = files::Reads(file);
     io::Read::read_exact(&mut file, &mut start).map_err(|error| match error.kind() {
         ErrorKind::UnexpectedEof => {
             StorageError::damaged(path, "file is too short to be a segment")
@@ -646,8 +647,27 @@ impl<'a> SegmentBlock<'a> {
         self.read_columns_from(files.get(self.series.segment)?, true)
     }
 
+    /// Reads the points of a block for a merge. A block that turns out damaged, or that the disk can't read, is read
+    /// again once at once, as a query does. One that the disk still can't read is then a damaged block whose fault
+    /// says so, so that a merge can set its segment apart and go on with others.
     fn read_from(&self, file: &File) -> Result<Vec<Point>, StorageError> {
-        let (timestamps, values) = self.read_columns_from(file, true)?;
+        let read = match self.read_columns_from(file, true) {
+            Err(error) if damaged::is_damage(&error) => {
+                let path = self.series.segment.path();
+                let check = |bytes: &[u8]| {
+                    decode_block(bytes, self.entry(), true)
+                        .map_err(|fault| self.damaged(fault).into())
+                };
+                damaged::read_part_again(path, file, self.entry().bytes(), damaged::AT_START, check)
+            }
+            read => read,
+        };
+        let (timestamps, values) = read.map_err(|error| match error {
+            StorageError::Io { source, .. } if is_unreadable(&source) => {
+                self.damaged(BlockFault::Unreadable).into()
+            }
+            error => error,
+        })?;
         Ok(timestamps
             .into_iter()
             .zip(values)

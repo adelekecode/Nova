@@ -884,3 +884,110 @@ proptest! {
         }
     }
 }
+
+/// Reads that the disk can't do, in the middle of a segment.
+#[cfg(all(unix, feature = "test-hooks"))]
+mod read_faults {
+    use std::{fs, ops::Range, path::Path};
+
+    use nova_storage::{
+        BlockFault, GapFault, Segment, SegmentStore, StorageError, load_gaps,
+        read_faults::{Failing, fail_reads},
+    };
+
+    use super::{check, damage_first_block, merged, path, repair, store, visible, without};
+    use crate::layout::{self, NEWEST, SMALLEST, key, points, sample};
+
+    /// Where the first block of the first series is in a segment file.
+    fn first_block(path: &Path) -> Range<u64> {
+        let segment = Segment::open(path).unwrap();
+        let mut series = segment.series();
+        let block = series
+            .next()
+            .unwrap()
+            .blocks(i64::MIN, i64::MAX)
+            .next()
+            .unwrap();
+        block.file_range()
+    }
+
+    fn is_unreadable(error: &StorageError, file: &Path) -> bool {
+        matches!(error, StorageError::Io { path, source } if path == file && source.raw_os_error() == Some(5))
+    }
+
+    /// A block whose sector is gone is lost as unreadable, not as damaged, and a repair leaves out only that block and
+    /// notes it so.
+    #[test]
+    fn a_block_that_the_disk_cant_read_is_left_out_as_unreadable() {
+        let directory = store(&[layout::segment(NEWEST, &sample(), &SMALLEST)]);
+        let directory = directory.path();
+        let segment = path(directory, 1);
+        let fault = fail_reads(&segment, first_block(&segment), Failing::Always);
+        let checked = check(directory);
+        let lost = &checked[0].result.as_ref().unwrap().lost;
+        assert_eq!(lost.len(), 1);
+        assert_eq!(
+            (lost[0].damage.fault, lost[0].damage.block),
+            (BlockFault::Unreadable, 0)
+        );
+        let series = lost[0].damage.series.clone();
+        assert_eq!(repair(directory, checked).unwrap().len(), 1);
+        assert!(fault.failed() >= 1);
+        let (_, notes) = load_gaps(directory).unwrap();
+        let faults: Vec<_> = notes
+            .iter()
+            .map(|note| (note.fault, note.segment))
+            .collect();
+        assert_eq!(faults, [(GapFault::Unreadable, 1)]);
+        let store = SegmentStore::open(directory).unwrap();
+        assert_eq!(visible(&store), merged([&without(&sample(), (&series, 0))]));
+    }
+
+    /// A sector that goes bad after the check stops the repair before anything changes, and names the file. Once the
+    /// disk reads it again, the repair goes on.
+    #[test]
+    fn a_read_that_fails_during_a_repair_changes_nothing() {
+        let mut contents = layout::segment(NEWEST, &sample(), &SMALLEST);
+        damage_first_block(&mut contents);
+        let directory = store(&[contents.clone()]);
+        let directory = directory.path();
+        let segment = path(directory, 1);
+        let checked = check(directory);
+        let second = {
+            let opened = Segment::open(&segment).unwrap();
+            let mut blocks = opened
+                .series()
+                .flat_map(|series| series.blocks(i64::MIN, i64::MAX));
+            blocks.nth(1).unwrap().file_range()
+        };
+        let fault = fail_reads(&segment, second, Failing::Always);
+        let error = repair(directory, checked).unwrap_err();
+        assert!(is_unreadable(&error, &segment), "{error}");
+        assert_eq!(fs::read(&segment).unwrap(), contents);
+        assert!(load_gaps(directory).unwrap().1.is_empty());
+        drop(fault);
+        assert_eq!(repair(directory, check(directory)).unwrap().len(), 1);
+    }
+
+    /// Points of an older segment that a lost block would show again are counted only if the disk can read them: a
+    /// block it can't is lost as well, and promises nothing.
+    #[test]
+    fn earlier_values_that_the_disk_cant_read_are_not_counted() {
+        let cpu = |values: &[(i64, f64)]| vec![(key("cpu", &[]), vec![points(values)])];
+        let older = layout::segment(NEWEST, &cpu(&[(1, 1.0), (3, 1.0)]), &SMALLEST);
+        let mut newer = layout::segment(NEWEST, &cpu(&[(1, 3.0), (3, 3.0)]), &SMALLEST);
+        damage_first_block(&mut newer);
+        let directory = store(&[older, newer]);
+        let directory = directory.path();
+        let earlier = |checked: &[nova_storage::CheckedSegment]| {
+            checked[1].result.as_ref().unwrap().lost[0].earlier.points
+        };
+        assert_eq!(earlier(&check(directory)), 2);
+        let oldest = path(directory, 1);
+        let _fault = fail_reads(&oldest, first_block(&oldest), Failing::Always);
+        let checked = check(directory);
+        let lost = &checked[0].result.as_ref().unwrap().lost;
+        assert_eq!(lost[0].damage.fault, BlockFault::Unreadable);
+        assert_eq!(earlier(&checked), 0);
+    }
+}

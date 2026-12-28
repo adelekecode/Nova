@@ -5,12 +5,14 @@ use std::{
     io::ErrorKind,
     mem,
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use nova_types::SeriesKey;
 
 use crate::{
-    BackupEntry, BackupFile, Segment, StorageError,
+    BackupEntry, BackupFile, Segment, StorageError, damaged,
     files::{self, UnpublishedFile},
     format,
     index::{self, BlockEntry},
@@ -22,6 +24,19 @@ use crate::{
 
 /// The index is written in parts of about this size.
 const PART_BYTES: usize = 64 * 1024;
+
+/// The pauses before a part that the disk couldn't read is read again: at once, after a second, and after ten more,
+/// as before a file is changed because of damage. Once a part never read, those after it are read again only once,
+/// at once, so that a disk with many bad sectors keeps a copy waiting for seconds and not for minutes. Tests wait less.
+const PAUSES: &[Duration] = if cfg!(any(test, feature = "test-hooks")) {
+    &[
+        Duration::ZERO,
+        Duration::from_millis(10),
+        Duration::from_millis(50),
+    ]
+} else {
+    damaged::IN_BACKGROUND
+};
 
 /// A segment that was copied into a backup.
 #[derive(Debug)]
@@ -36,8 +51,8 @@ pub struct CopiedSegment {
 /// Copies a segment into the directory of a backup, which must have a directory for segments. The copy has its
 /// name once it is complete and durable.
 ///
-/// Blocks are copied as they are, and compared with their checksums. One that the disk can't read becomes zeros,
-/// so that all others keep their place. The index is written from memory, unless that of the original is intact.
+/// Blocks are copied as they are, and compared with their checksums. A part that the disk can't read is read again
+/// after pauses, and one that it never reads becomes zeros, so that all others keep their place. The index is written from memory, unless that of the original is intact.
 ///
 /// `keep_from` returns the first timestamp of a series that has not expired. A damaged block doesn't count if
 /// everything in it has. `go_on` gets the length of each block after it was copied, and returns whether to
@@ -106,6 +121,8 @@ struct Copy<'a> {
     buffer: Vec<u8>,
     /// Whether the original has the same header and index, as far as they were compared, and nothing at its end.
     is_same_file: bool,
+    /// The pauses before a part that the disk can't read is read again, see [`PAUSES`].
+    pauses: &'static [Duration],
 }
 
 impl<'a> Copy<'a> {
@@ -125,6 +142,7 @@ impl<'a> Copy<'a> {
             hasher: crc32fast::Hasher::new(),
             buffer: Vec::new(),
             is_same_file: len == segment.file_bytes(),
+            pauses: PAUSES,
         })
     }
 
@@ -138,11 +156,11 @@ impl<'a> Copy<'a> {
         let blocks_end = blocks.last().map_or(0, |block| block.bytes().end);
         if self.is_same_file {
             let mut header = [0; index_v2::HEADER_BYTES];
-            let is_read = self.read(0, header.len())?;
+            let is_read = self.read_again(0, header.len(), |_| true)?;
             header.copy_from_slice(&self.buffer);
             let len = self.part_len(segment.file_bytes() - blocks_end)?;
             if is_read
-                && self.read(blocks_end, len)?
+                && self.read_again(blocks_end, len, |_| true)?
                 && index_v2::is_intact(&header, &self.buffer, segment.file_bytes())
             {
                 return Ok((header, mem::take(&mut self.buffer)));
@@ -164,10 +182,11 @@ impl<'a> Copy<'a> {
         let range = block.bytes();
         debug_assert_eq!(self.position, range.start);
         let len = self.part_len(range.end - range.start)?;
-        let is_read = self.read(self.position, len)?;
+        let is_intact = self.read_again(self.position, len, |bytes| {
+            segment::intact_columns(bytes, block).is_ok()
+        })?;
         let bytes = mem::take(&mut self.buffer);
         self.write(&bytes)?;
-        let is_intact = is_read && segment::intact_columns(&bytes, block).is_ok();
         self.buffer = bytes;
         Ok(is_intact)
     }
@@ -194,7 +213,7 @@ impl<'a> Copy<'a> {
 
     /// Writes bytes that don't come from the original, and compares them with those that it has there.
     fn add_known(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
-        let is_read = self.read(self.position, bytes.len())?;
+        let is_read = self.read_again(self.position, bytes.len(), |_| true)?;
         self.is_same_file &= is_read && self.buffer == bytes;
         self.write(bytes)
     }
@@ -203,6 +222,40 @@ impl<'a> Copy<'a> {
     fn part_len(&self, bytes: u64) -> Result<usize, StorageError> {
         let error = || StorageError::damaged(self.from, "a part is too large for this platform");
         usize::try_from(bytes).map_err(|_| error())
+    }
+
+    /// Reads a part of the original into the buffer, as [`Self::read`] does, and returns whether the disk read it and
+    /// `is_intact` accepts it. A part that the disk can't read is read again after each pause, and one whose bytes
+    /// `is_intact` refuses only once more at once, since bytes that arrive wrong are mostly damaged on the disk. The
+    /// buffer then has the bytes of the last read, or zeros if that failed.
+    fn read_again(
+        &mut self,
+        position: u64,
+        len: usize,
+        is_intact: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool, StorageError> {
+        let range = position..position + len as u64;
+        let mut tries = 0;
+        loop {
+            let is_read = self.read(position, len)?;
+            if is_read && is_intact(&self.buffer) {
+                return Ok(true);
+            }
+            let pauses = if is_read {
+                damaged::AT_START
+            } else {
+                self.pauses
+            };
+            let Some(&pause) = pauses.get(tries) else {
+                if !is_read {
+                    self.pauses = damaged::AT_START;
+                }
+                return Ok(false);
+            };
+            tries += 1;
+            thread::sleep(pause);
+            damaged::forget_cache(&self.input, Some(&range));
+        }
     }
 
     /// Reads bytes of the original into the buffer. If the disk can't, these are zeros, and the result is `false`.

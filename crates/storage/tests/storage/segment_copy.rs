@@ -313,3 +313,135 @@ proptest! {
         }
     }
 }
+
+/// Reads that the disk can't do, in the middle of the segment that is copied.
+#[cfg(all(unix, feature = "test-hooks"))]
+mod read_faults {
+    use std::{fs, ops::Range};
+
+    use nova_storage::{
+        StorageError, copy_segment,
+        read_faults::{Failing, NO_DEVICE, fail_reads, fail_reads_with},
+        verify_segment,
+    };
+
+    use super::{NUMBER, Setup, never_expired};
+    use crate::layout::{self, NEWEST, PLAIN, VERSIONS, sample};
+
+    fn first_block(setup: &Setup) -> Range<u64> {
+        let mut series = setup.segment.series();
+        let block = series
+            .next()
+            .unwrap()
+            .blocks(i64::MIN, i64::MAX)
+            .next()
+            .unwrap();
+        block.file_range()
+    }
+
+    /// Every block of a segment, in the order of the file.
+    fn blocks(setup: &Setup) -> Vec<Range<u64>> {
+        let series = setup.segment.series();
+        let blocks = series.flat_map(|series| series.blocks(i64::MIN, i64::MAX));
+        let mut blocks: Vec<_> = blocks.map(|block| block.file_range()).collect();
+        blocks.sort_by_key(|block| block.start);
+        blocks
+    }
+
+    /// Reads of a part that the disk can't read: the first, and one after each of the pauses that tests have.
+    const TRIES: usize = 4;
+
+    /// A block that the disk can't read once, as over a loose cable, is read again, and the copy is whole.
+    #[test]
+    fn a_block_that_fails_to_read_once_is_read_again() {
+        for version in VERSIONS {
+            let setup = Setup::new(layout::segment(version, &sample(), &PLAIN));
+            let fault = fail_reads(setup.segment.path(), first_block(&setup), Failing::Once);
+            let copied = setup.copy(never_expired);
+            assert_eq!((copied.entry.damaged_blocks, fault.failed()), (0, 1));
+            assert!(setup.copied() == setup.contents);
+        }
+    }
+
+    /// A block the disk never reads becomes zeros in the copy, so that every other block keeps its place, and it is
+    /// counted. The copy says what it lacks: it never counts as whole.
+    #[test]
+    fn a_block_the_disk_cant_read_is_copied_as_zeros_and_counted() {
+        for version in VERSIONS {
+            let setup = Setup::new(layout::segment(version, &sample(), &PLAIN));
+            let block = first_block(&setup);
+            let fault = fail_reads(setup.segment.path(), block.clone(), Failing::Always);
+            let copied = setup.copy(never_expired);
+            assert_eq!(copied.entry.damaged_blocks, 1);
+            assert_eq!(fault.failed(), TRIES);
+            let contents = setup.copied();
+            let range = usize::try_from(block.start).unwrap()..usize::try_from(block.end).unwrap();
+            assert!(contents[range.clone()].iter().all(|&byte| byte == 0));
+            let mut expected = setup.contents.clone();
+            expected[range].fill(0);
+            assert!(contents == expected);
+            let report = verify_segment(&setup.path()).unwrap();
+            assert_eq!(report.damage.len(), 1);
+        }
+    }
+
+    /// After a block that never read, the next one that fails is read again only once, so that a disk with many bad
+    /// sectors doesn't keep the copy waiting. Both are counted, and all others arrive.
+    #[test]
+    fn after_a_block_that_never_reads_others_are_read_again_once() {
+        let setup = Setup::new(layout::segment(NEWEST, &sample(), &PLAIN));
+        let blocks = blocks(&setup);
+        let path = setup.segment.path().to_owned();
+        let first = fail_reads(&path, blocks[0].clone(), Failing::Always);
+        let second = fail_reads(&path, blocks[1].clone(), Failing::Always);
+        let copied = setup.copy(never_expired);
+        assert_eq!(copied.entry.damaged_blocks, 2);
+        assert_eq!((first.failed(), second.failed()), (TRIES, 2));
+        let report = verify_segment(&setup.path()).unwrap();
+        assert_eq!(report.damage.len(), 2);
+    }
+
+    /// A segment whose file ends early reads short. What is missing becomes zeros and is counted, as a block that
+    /// can't be read is, and the blocks before it arrive.
+    #[test]
+    fn a_read_that_comes_back_short_is_counted() {
+        let setup = Setup::new(layout::segment(NEWEST, &sample(), &PLAIN));
+        let blocks = blocks(&setup);
+        let (first, last) = (blocks[0].start, blocks[blocks.len() - 1].start);
+        let (first, last) = (
+            usize::try_from(first).unwrap(),
+            usize::try_from(last).unwrap(),
+        );
+        setup.damage(&setup.contents[..=last]);
+        let copied = setup.copy(never_expired);
+        assert_eq!(copied.entry.damaged_blocks, 1);
+        // The header and the index are written again from memory, as the file has another length.
+        assert!(setup.copied()[first..last] == setup.contents[first..last]);
+        let report = verify_segment(&setup.path()).unwrap();
+        assert_eq!(report.damage.len(), 1);
+    }
+
+    /// Any other error of the disk, such as one that is gone, ends the copy. It names the segment, and no part of a
+    /// copy is left behind as if it were one.
+    #[test]
+    fn another_error_of_the_disk_ends_the_copy_and_leaves_none() {
+        let setup = Setup::new(layout::segment(NEWEST, &sample(), &PLAIN));
+        let path = setup.segment.path().to_owned();
+        let _fault = fail_reads_with(&path, first_block(&setup), Failing::Always, NO_DEVICE);
+        let copied = copy_segment(
+            &setup.segment,
+            setup.directory.path(),
+            never_expired,
+            |_| true,
+        );
+        let error = copied.unwrap_err();
+        let is_gone = matches!(&error, StorageError::Io { path: named, source }
+            if *named == path && source.raw_os_error() == Some(NO_DEVICE));
+        assert!(is_gone, "{error}");
+        let left = fs::read_dir(setup.directory.path().join("segments"))
+            .unwrap()
+            .count();
+        assert_eq!(left, 0);
+        assert!(!setup.path().exists(), "{NUMBER}");
+    }
+}
