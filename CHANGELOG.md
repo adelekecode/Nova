@@ -356,6 +356,10 @@ Nova has not had a release yet.
 - **A start reads each log only once.** It looked for the last command in a second pass over the last log, and with
   replication, it counted changes in a third one. Now it notes both while it reads the points. Only a log that was damaged,
   or that ends with an interrupted write, is read again.
+- **A query counts the series it finds before it lists them.** The list of the series that a query selects, what the
+  index finds for it, and the entries of what it reads count toward `max_query_memory_bytes` before they are made. So a
+  query over more series than its memory allows is refused with `MEMORY_LIMIT` before it takes that memory, and a refused
+  query shows that it holds nothing. `max_query_series` stays as it was. [Queries at once](docs/OPERATIONS.md#queries-at-once)
 - **Errors of reads and writes name a file without saying where it is.** When a file can't be read or written, the answer
   has its name and the reason, such as `I/O error on 00000000000000000017.seg: Too many open files`, in every protocol.
   The log has the whole path, at most once a minute for each file, and `left_out` counts the errors in between. Answers to

@@ -161,6 +161,15 @@ impl SeriesIndex {
         found
     }
 
+    /// Returns how many series [`SeriesIndex::select_without_patterns`] can find at most, without finding them: as
+    /// many as the shortest posting list that every match is in has. While it intersects lists, it holds up to two
+    /// lists of that length.
+    #[must_use]
+    pub fn most_selected(&self, selector: &Selector) -> usize {
+        let (required, _) = self.lists(selector);
+        required.iter().map(|ids| ids.len()).min().unwrap_or(0)
+    }
+
     /// Returns the posting lists that every match is in, the first of which is that of the metric, and those
     /// that no match is in.
     pub(crate) fn lists(&self, selector: &Selector) -> (Vec<&[SeriesId]>, Vec<&[SeriesId]>) {

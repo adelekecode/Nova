@@ -1262,8 +1262,9 @@ If `max_query_memory_bytes` isn't set:
 | 64 | 1 GiB | 4 | 128 MiB |
 | 64 | 64 GiB | 32 | 8 GiB |
 
-The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
-toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit. What the client
+The system reports slightly less memory than a machine has, so the number can be one lower. A query counts each list it
+makes before it makes it, also the list of the series it finds, so one that selects too many series for its memory is
+refused with `MEMORY_LIMIT` before it takes that memory. The text of an answer counts toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit. What the client
 asked for doesn't count toward it while the query runs. That is at most the largest request, as Nova keeps it, times the
 number of queries that run at once.
 

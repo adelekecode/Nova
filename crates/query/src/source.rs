@@ -35,6 +35,10 @@ pub trait Source {
         limit: usize,
     ) -> Result<Vec<(SeriesKey, Self::Series)>, SourceError>;
 
+    /// Returns how many series [`Source::find_series`] can return at most, without finding them, so that the memory
+    /// of the list counts before it is made. It may be more than it then returns, but never fewer.
+    fn most_series(&self, selection: &Selection, limit: usize) -> usize;
+
     /// Returns the part of a range in which a series has points to show. Those outside it are left out,
     /// even if a chunk holds them. By default that is the whole range.
     fn visible_range(&self, _series: &Self::Series, range: TimeRange) -> TimeRange {

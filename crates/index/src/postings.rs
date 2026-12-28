@@ -61,14 +61,14 @@ impl Postings {
 /// Returns the identifiers in both lists.
 ///
 /// The time depends mostly on the shorter list, so a selective list stays cheap to combine with a
-/// long one.
+/// long one. The result has room for as many as the shorter list, so its memory is known before it is made.
 pub fn intersection(first: &[SeriesId], second: &[SeriesId]) -> Vec<SeriesId> {
     let (short, mut long) = if first.len() <= second.len() {
         (first, second)
     } else {
         (second, first)
     };
-    let mut common = Vec::new();
+    let mut common = Vec::with_capacity(short.len());
     for &id in short {
         long = skip_below(long, id);
         if long.first() == Some(&id) {
@@ -78,9 +78,9 @@ pub fn intersection(first: &[SeriesId], second: &[SeriesId]) -> Vec<SeriesId> {
     common
 }
 
-/// Returns the identifiers in `ids` that are not in `excluded`.
+/// Returns the identifiers in `ids` that are not in `excluded`, with room for as many as `ids`.
 pub fn difference(ids: &[SeriesId], mut excluded: &[SeriesId]) -> Vec<SeriesId> {
-    let mut kept = Vec::new();
+    let mut kept = Vec::with_capacity(ids.len());
     for &id in ids {
         excluded = skip_below(excluded, id);
         if excluded.first() != Some(&id) {

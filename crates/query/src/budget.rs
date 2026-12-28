@@ -36,8 +36,9 @@ pub struct Limits {
     pub max_points_scanned: u64,
     /// Points in the result, over all series.
     pub max_result_points: u64,
-    /// Estimated bytes held at once for series, chunks, and results. Memory the source uses
-    /// internally is not included.
+    /// Estimated bytes held at once for the lists of series that are found, chunks, and results, each counted before
+    /// it is made. A source counts what it holds for the query, such as its own list of the series, and not the
+    /// memory that it keeps anyway.
     pub max_memory_bytes: u64,
     /// How long the query may run. This is checked between chunks and regularly within them, so a
     /// query can overrun by the time it takes to read one chunk.
@@ -122,9 +123,21 @@ pub struct Budget<'a> {
     started: Instant,
     points_until_check: u64,
     memory_bytes: u64,
+    /// Whether the query gave its answer, which keeps the memory of the answer counted.
+    answered: bool,
     pub explain: Explain,
     /// What the answer lacks.
     pub incomplete: Vec<Incomplete>,
+}
+
+/// A query that ends without an answer has given back all its memory, so it shows that it holds none.
+impl Drop for Budget<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.memory_bytes = 0;
+            self.show_memory();
+        }
+    }
 }
 
 impl<'a> Budget<'a> {
@@ -136,6 +149,7 @@ impl<'a> Budget<'a> {
             started: clock.now(),
             points_until_check: POINTS_PER_CHECK,
             memory_bytes: 0,
+            answered: false,
             explain: Explain::default(),
             incomplete: Vec::new(),
         }
@@ -233,6 +247,15 @@ impl<'a> Budget<'a> {
     pub fn release_memory(&mut self, bytes: u64) {
         self.memory_bytes -= bytes;
         self.show_memory();
+    }
+
+    /// Ends the query with its answer, whose memory stays counted, and returns what it did and what the answer lacks.
+    pub fn answer(mut self) -> (Explain, Vec<Incomplete>) {
+        self.answered = true;
+        (
+            std::mem::take(&mut self.explain),
+            std::mem::take(&mut self.incomplete),
+        )
     }
 
     /// Lets others see through the cancellation how much the query holds.
