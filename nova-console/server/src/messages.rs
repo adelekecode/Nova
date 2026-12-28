@@ -296,7 +296,7 @@ async fn send_due(app: &Arc<App>) -> anyhow::Result<Duration> {
                 let _place = place;
                 if let Err(error) = attempt(&app, id, begun).await {
                     let error = format!("{error:#}");
-                    warn!(message = %id, error, "a message of an alert was interrupted, and is sent again");
+                    warn!(notice = %id, error, "a message of an alert was interrupted, and is sent again");
                 }
             });
         }
@@ -462,7 +462,7 @@ async fn refused(
         .execute(query, &[&id, &refusal.reason, &pause])
         .await?;
     if pause.is_none() {
-        warn!(message = %id, reason = refusal.reason, "a message of an alert didn't arrive");
+        warn!(notice = %id, reason = refusal.reason, "a message of an alert didn't arrive");
     }
     Ok(())
 }
