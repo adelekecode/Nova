@@ -90,8 +90,8 @@ same disk as its primary.
 
 **Plan a quarter of one core for 10,000 points per second, half a core for 66,667 points per second with 250,000
 series, and one and a half cores with 500,000 to 1,000,000, and then a core for each query that runs at once.** The
-cost of each point grows with the series, so plan by both. The processor time of the whole process while writing, in
-four capacity runs from 26 to 28 December 2026:
+cost of each point usually grows with the series, so plan by both. The processor time of the whole process while
+writing, in four capacity runs from 26 to 28 December 2026:
 
 | Series | 10,000 points per second | 66,667 points per second |
 | --- | --- | --- |
@@ -99,11 +99,13 @@ four capacity runs from 26 to 28 December 2026:
 | 500,000 | 0.14 to 0.18 | 0.71 to 0.99 |
 | 1,000,000 | 0.14 to 0.25 | 0.69 to 1.20 |
 
-The same build differed by up to half from one run to the next on these shared machines.
+The same build differed by up to half from one run to the next on these shared machines. On one machine, two builds
+from 26 and 28 December that took turns in three rounds differed by at most 3% in the median of every row, so compare
+builds that way, not across runs.
 
 | What | How much |
 | --- | --- |
-| Taking points | Processor time for each point, in batches: 2 to 3.5 µs with 250,000 series, 3 to 4.5 with 500,000, and 5 to 5.5 with 1,000,000. Each point looks up its series, and a larger index costs more for each lookup. So one core takes about 200,000 to 300,000 points per second with 250,000 series, for taking them alone |
+| Taking points | Processor time for each point, in batches: 2 to 3.5 µs with 250,000 series, 3 to 4.5 with 500,000, and 2.5 to 5.5 with 1,000,000. Each point looks up its series, and on most machines a larger index cost more for each lookup, but on one, 1,000,000 series cost no more than 250,000. The machine decides about as much as the series. So one core takes about 200,000 to 300,000 points per second with 250,000 series, for taking them alone |
 | Moving points to disk, and merging | One thread of its own, apart from writes. About 10 µs for each series in each segment. The whole process less taking points was 0.07 to 0.13 of a core at 10,000 points per second with 250,000 or 500,000 series, and 0.19 with 1,000,000; at 66,667 points per second 0.16 to 0.25 with 250,000 series and 0.50 to 0.67 with 500,000. With 1,000,000 series at that rate, the thread was busy almost all the time, so the two can't be measured apart |
 | Queries | `max_concurrent_queries` run at once, by default one less than the cores, but at least 4. Each uses one core. A query selects at most `max_query_series` series, 10,000 by default, and is refused with `SERIES_LIMIT` beyond that, even if it only groups them. Raise it if a dashboard groups more series of one metric |
 

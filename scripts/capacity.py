@@ -367,12 +367,13 @@ def judge(value, low, high):
 # Limits for the processor time and the start, by size, from the capacity runs on GitHub's shared ubuntu-24.04 runners
 # with four cores: runs 51960012484, 52123914376, 52288276215 and 52394827106, 26 to 28 December 2026, one job for each
 # size in each. The guide gives the same ranges. The margins say how much worse than the highest a run may be before
-# the guide's sentence counts as wrong. The cost of each point grows with the series, so one range for all sizes would
-# either fail the large ones or let the small ones double unnoticed.
-# Taking points, for each point: the lowest and highest of the last two runs, the first with this row. With 1,000,000
+# the guide's sentence counts as wrong. The cost of each point usually grows with the series, so one range for all
+# sizes would either fail the large ones or let the small ones double unnoticed.
+# Taking points, for each point: the lowest and highest of the runs with this row. Only the highest is judged. Run
+# 52402428122 took 2.5 µs with 1,000,000 series, on a machine where 250,000 took as long. With 1,000,000
 # series at 66,667 points per second, the thread that moves points to disk is busy in nearly every window between
 # samples, so none measures taking points alone (8.8 and 9.1 µs): that row is shown, not judged. Margin 25%.
-WRITING_MICROSECONDS = {250_000: (2.0, 3.5), 500_000: (3.0, 4.5), 1_000_000: (5.0, 5.5)}
+WRITING_MICROSECONDS = {250_000: (2.0, 3.5), 500_000: (3.0, 4.5), 1_000_000: (2.5, 5.5)}
 WRITING_BUSY = {(1_000_000, 66_667)}
 WRITING_MARGIN = 1.25
 # Everything, by series and rate: taking points, moving them to disk and merging, the lowest and highest of the four

@@ -13,7 +13,7 @@ use nova_query::{
 };
 use nova_storage::{OpenFiles, RollupFunctions, Segment, SegmentBlock, StorageError};
 use nova_types::{Point, STALE_MARKER, SeriesKey};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::{
     RollupRule,
@@ -440,6 +440,7 @@ impl<'a> Round<'a> {
             self.shared.reach(Stage::RollupCalculated)?;
             let written = {
                 let mut log = self.shared.lock_log();
+                let locked = Instant::now();
                 if self.shared.is_following() {
                     return Err(Halt::Changed);
                 }
@@ -457,15 +458,23 @@ impl<'a> Round<'a> {
                     let (writes, owners) = self.prepare()?;
                     let points: Vec<_> = writes.iter().map(PreparedWrite::points).collect();
                     let results = self.shared.store_writes(&mut log, writes, Origin::Rollup)?;
-                    Some((results, owners, points))
+                    Some((results, owners, points, locked.elapsed()))
                 }
             };
-            let Some((results, owners, points)) = written else {
+            let Some((results, owners, points, held)) = written else {
                 for Calculated { key, runs, .. } in self.take_waiting() {
                     self.calculate_piece(key, runs)?;
                 }
                 continue;
             };
+            // How long writes waited for the log because of it.
+            debug!(
+                rollup = self.rule.rollup.name,
+                series = owners.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                values = points.iter().sum::<usize>(),
+                held = ?held,
+                "stored values of a rollup"
+            );
 
             let mut again = BTreeSet::new();
             let mut shortage = None;
