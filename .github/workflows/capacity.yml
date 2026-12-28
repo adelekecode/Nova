@@ -181,7 +181,7 @@ jobs:
             python3 scripts/flood.py target/release --memory-mib "$FLOOD_MEMORY_MIB" "${probe[@]}" \
               --work "$RUNNER_TEMP/measure"
           elif [[ "$MEASURE" == background ]]; then
-            # About 7 minutes.
+            # About 27 minutes.
             python3 scripts/background_latency.py target/release/nova-server --work "$RUNNER_TEMP/measure"
           else
             # About 45 minutes with 1,000,000 series: three rounds of two runs.
