@@ -482,5 +482,5 @@ needs, and make Nova's durability depend on code it does not control.
 - 4,096 points per block is a starting value. It has to be confirmed with benchmarks.
 - Every live segment keeps its index in memory, which counts toward the memory limit. Merging segments
   keeps the indexes small, but very large databases need them to be read on demand.
-- Whether to store a sum per block, so that averages can skip blocks too. The result of a
-  floating-point sum depends on the order of additions, so it would need a defined order first.
+- Whether to store a sum per block, so that averages can skip blocks too. [Version 2](0014-segment-format-2.md) of
+  the format answered this: it stores sums, and RFC 0002 defines the order of the additions.

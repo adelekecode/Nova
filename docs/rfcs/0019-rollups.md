@@ -9,7 +9,7 @@
 ## Problem
 
 Points that are a month old are rarely needed one by one, but their minimum, maximum, and average per minute often
-are. Today, there is only the choice between keeping every point and losing everything. A query over a year also
+are. Without rollups, there is only the choice between keeping every point and losing everything. A query over a year also
 has to read every point of that year.
 
 ## Goals
@@ -460,9 +460,9 @@ again. `nova-server repair` has to know the list as well, or it would bring back
 
 ### Names that get longer
 
-`cpu:1m:count` is longer than `cpu`. Today, a metric has at most 255 bytes, which `ROLLUP SET` can check. RFC 0016
-replaces that with one limit for the name and all labels together, 12,288 bytes. Then it depends on the labels of
-each series, and a series at the limit would have values that are too long to be stored.
+`cpu:1m:count` is longer than `cpu`. When this was written, a metric had at most 255 bytes, which `ROLLUP SET` could
+check. RFC 0016 replaced that with one limit for the name and all labels together, 12,288 bytes. Then it depends on
+the labels of each series, and a series at the limit would have values that are too long to be stored.
 
 So Nova may write up to 512 bytes more for its own values, and **everything that reads has to accept 12,800
 bytes**: the log, segments, `DESCRIPTIONS`, and clients. A point then needs at most 13,336 of the 16,384 bytes of a

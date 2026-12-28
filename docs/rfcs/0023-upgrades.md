@@ -32,7 +32,7 @@ which Nova is needed.
 | `RULES` | 1; 2 with kinds of rules, such as rollups | With the next change |
 | `DELETIONS` | 1; 2 with deleted values of rollups | With the next change |
 | `DESCRIPTIONS`, `GAPS` | 1 each | With the next change |
-| `BACKUP`, the list of a backup | 1 | Never: a backup isn't changed |
+| `BACKUP`, the list of a backup | 1; 2 with notes about lost points | Never: a backup isn't changed |
 | Log | Plain logs of earlier builds, which are only read, and salted ones. Kinds of records, the latest the long batch for long names | It is replaced 10 seconds after its first point by default, or after a million points |
 
 Every file has its version in the first 12 bytes with a checksum of its own, so "too new" and "damaged" are different
@@ -136,8 +136,8 @@ back after using it. The documentation of the feature says so, as that of `DELET
 - `migrate` is stopped at every step and started again. Losing power is simulated as for merges.
 - `NEEDS` with a higher, the same, and a lower version, empty, damaged, and with more lines.
 
-Today, `crates/storage/tests/golden` has one store with one segment. It stays, because it also proves the layout byte by
-byte.
+Next to them, `crates/storage/tests/golden` has a store with one segment for each version of segments. It stays, because
+it also proves the layout byte by byte.
 
 ## Failure modes
 

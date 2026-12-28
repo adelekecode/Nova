@@ -18,7 +18,7 @@ whether a copy works until it is needed.
 - Writes and queries go on meanwhile. A backup never takes the last space or memory from the database.
 - A backup that is damaged or incomplete is never restored by accident. It can be checked at any time.
 - A restore doesn't bring back points that have expired, or that were deleted before the backup.
-- Later: a database can be restored to a chosen moment.
+- A database can be restored to a chosen moment, which is [part 3](#part-3-restoring-to-a-chosen-moment).
 
 ## Non-goals
 
@@ -718,9 +718,8 @@ There is no option to go past a gap.
   as those of the original did. New segments there get numbers above those of the notes, so that a note never applies
   to another segment. A replica gets its copy the same way, so it says the same.
 - The restored `RULES` holds the default limit as entry of kind 3, after the kinds 1 and 2 of [RFC
-  0019](0019-rollups.md#rules-next-version). This needs the same next version of that file. If backups are built
-  first, they add that version. An earlier build refuses it. If the default limit was `forever`, nothing is stored,
-  and the file stays as it was.
+  0019](0019-rollups.md#rules-next-version). This needs version 2 of that file. An earlier build refuses it. If the
+  default limit was `forever`, nothing is stored, and the file stays as it was.
 
 ## Observability
 
@@ -736,10 +735,9 @@ with a warning if `backup_dir` doesn't exist. It isn't created, because the back
 
 ## Security
 
-`BACKUP` needs the right `admin` of [RFC 0010](0010-passwords-and-encryption.md), once there are rights. A backup
-holds all data, so it needs the same protection as the database. It has no passwords, and the documentation says that
-the file with the users has to be saved separately. Deleted and expired points stay in old backups until those are
-deleted.
+`BACKUP` needs the right `admin` of [RFC 0010](0010-passwords-and-encryption.md). A backup holds all data, so it needs
+the same protection as the database. It has no passwords, and the documentation says that the file with the users has
+to be saved separately. Deleted and expired points stay in old backups until those are deleted.
 
 A restore doesn't trust what it reads: lengths are checked before memory is reserved, names of files before
 anything is written, and the contents by the same code that opens a database.

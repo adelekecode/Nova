@@ -55,7 +55,8 @@ of 256 random bits:
 nova-server password
 ```
 
-The server reads the password once, when it starts. Changing it needs a restart until part 2.
+The server reads the password once, when it starts. With part 1 only, changing it needed a restart. Now it
+changes [without one](#changes-without-a-restart).
 
 ### Where Nova listens
 
@@ -208,8 +209,8 @@ docker compose up --detach --wait
 docker compose exec nova nova-cli
 ```
 
-Without that file, Compose stops and says which variable is missing (`${NOVA_PASSWORD:?…}`). It still opens the port on
-127.0.0.1 only, because the password isn't encrypted on its way before part 2.
+Without that file, Compose stops and says which variable is missing (`${NOVA_PASSWORD:?…}`). It still opens the port
+on 127.0.0.1 only, because `compose.yaml` sets up no certificate, so the password isn't encrypted on its way.
 
 For servers, the documentation shows secrets as files. Two things about them have to be tested and explained:
 
@@ -361,7 +362,7 @@ HTTP's `Authorization: Basic`, which Prometheus supports. The user needs the rig
 | Environment | `docker inspect` shows it, as do `/proc` to the same user, and some crash reports. Nova can't remove it again, because that needs `unsafe` code. The documentation recommends the file |
 | `nova-cli` history | `AUTH` and `HELLO` aren't saved |
 | Core dumps | The password can be in memory, for example in the buffer of a request. Nova doesn't promise to erase it |
-| The network | Readable until part 2. The documentation says so next to each example |
+| The network | Readable on `listen`, and encrypted on `tls_listen`. The documentation says so next to each example |
 | Backups | Neither file is in the data directory, so a backup has no passwords. Restoring a server needs them separately |
 
 ## Failure modes

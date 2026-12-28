@@ -1,6 +1,6 @@
 # RFC 0027: Previews and a record of administrative commands
 
-- Status: accepted on 24 December 2026
+- Status: accepted on 24 December 2026, and implemented. [COMMANDS.md](../COMMANDS.md) describes how to use it
 - Roadmap: Milestone 8, "Administrative dry-run and explain commands", and Milestone 10, "Audit logging for
   administrative actions"
 
@@ -110,8 +110,8 @@ disk now that would be written again. `bytes` is what all of the merges read, so
 | Refusals | Failed logins, and commands that the user has no right to |
 
 **What counts is the effect, and not the name.** Every way to remove points or to change rules is recorded, whatever
-protocol it arrives in. Nova has no command of Redis yet that does either, and none over HTTP. Those that come later,
-such as `TS.DEL`, `TS.ALTER` and `TS.CREATERULE`, belong in the record from the start.
+protocol it arrives in. So `TS.CREATERULE` and `TS.DELETERULE` are, as `ROLLUP SET` and `ROLLUP REMOVE` are. Others
+that come later, such as `TS.DEL` and `TS.ALTER`, or commands over HTTP, belong in the record from the start.
 
 Previews, lists, queries, and writes aren't recorded. Neither is `TS.CREATE` with a limit: every client that may
 write can send it, often once for each of a million series, and it changes nothing about points that exist.
