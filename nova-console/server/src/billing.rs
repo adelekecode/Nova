@@ -123,8 +123,6 @@ async fn prices(app: &App, billing: &Billing) -> Value {
 #[derive(Deserialize)]
 pub struct Buying {
     cycle: Cycle,
-    /// Asked for when GitHub didn't share one.
-    email: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -169,18 +167,16 @@ pub async fn checkout(
         // The same customer, so that every payment of a person stays together.
         Some(customer) => json!({ "customer_id": customer }),
         None => {
-            let email = buying
-                .email
-                .map(|email| email.trim().to_owned())
-                .or(email)
-                .filter(|email| is_email(email))
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "NEEDS_EMAIL",
-                        "Which email should receipts go to?",
-                    )
-                })?;
+            // Bachs takes everybody with the same email for one customer, and doesn't check whose it is. So it is
+            // never one that somebody typed, but only the one that GitHub has checked.
+            let email = email.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "NEEDS_EMAIL",
+                    "Pro needs a confirmed email address for your receipts, and GitHub gave us none. Confirm your \
+                     primary address at github.com/settings/emails. Then sign out here, and sign in again.",
+                )
+            })?;
             json!({ "email": email, "name": name.unwrap_or_else(|| user.login.clone()) })
         }
     };
@@ -213,9 +209,16 @@ pub async fn portal(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<V
         )
         .await?;
     drop(client);
-    let customer: String = row
+    let customer: Option<String> = row
         .ok_or_else(|| ApiError::invalid("You haven't paid for anything yet."))?
         .get(0);
+    let customer = customer.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "BILLING_NOT_READY",
+            "Your payment counts, but we have to set up your billing page by hand before it can be opened.",
+        )
+    })?;
     let path = format!("/v1/customers/{customer}/portal-sessions");
     let answer = send(&app, billing, &path, &json!({})).await?;
     let url = answer["url"].as_str().ok_or_else(unavailable)?;
@@ -223,11 +226,13 @@ pub async fn portal(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<V
 }
 
 /// Ends every subscription of a person at once, for an account that is deleted. Succeeds if there is nothing to end.
+///
+/// A customer at Bachs can have subscriptions that aren't of this account. Those stay as they are.
 pub async fn end_subscriptions(app: &App, user: Uuid) -> anyhow::Result<()> {
     let client = app.postgres.get().await?;
     let row = client
         .query_opt(
-            "SELECT customer_id FROM subscriptions WHERE user_id = $1",
+            "SELECT customer_id, subscription_id FROM subscriptions WHERE user_id = $1",
             &[&user],
         )
         .await?;
@@ -235,49 +240,133 @@ pub async fn end_subscriptions(app: &App, user: Uuid) -> anyhow::Result<()> {
     let Some(row) = row else {
         return Ok(());
     };
-    let customer: String = row.get(0);
+    let (customer, known): (Option<String>, String) = (row.get(0), row.get(1));
     let billing = app
         .config
         .billing
         .as_ref()
         .context("this person has a subscription, but BACHS_API_KEY isn't set to end it")?;
-    let url = format!("{}/v1/subscriptions", base(billing));
-    let list: Value = app
-        .http
-        .get(&url)
-        .bearer_auth(&billing.key)
-        .query(&[("customer_id", customer.as_str()), ("limit", "100")])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let items = list["items"].as_array().cloned().unwrap_or_default();
-    let open = items.iter().filter_map(|item| {
-        let id = item["id"].as_str()?;
-        (item["status"].as_str() != Some("canceled")).then(|| id.to_owned())
-    });
-    let url = &url;
-    let ends = open.map(|id| async move {
-        let answer = app
-            .http
-            .delete(format!("{url}/{id}"))
-            .bearer_auth(&billing.key)
-            .json(&json!({
-                "cancel_at_period_end": false,
-                "reason": "The customer deleted their Nova Console account.",
-            }))
-            .send()
-            .await?;
-        // Bachs refuses to end what has ended already, which is what is wanted anyway.
-        if answer.status() != StatusCode::BAD_REQUEST {
-            answer.error_for_status()?;
-        }
-        anyhow::Ok(())
-    });
+    let listed = match customer {
+        Some(customer) => list(app, billing, &customer).await?,
+        None => Vec::new(),
+    };
+    let (own, others) = open_of(&listed, user, &known);
+    for subscription in others {
+        warn!(%user, subscription, "a subscription of the same customer isn't of this account, so it stays");
+    }
+    let ends = own.into_iter().map(|id| end(app, billing, id));
     for ended in futures_util::future::join_all(ends).await {
         ended?;
     }
+    Ok(())
+}
+
+/// The open subscriptions of a list, those of a person first and then all others. `known` is the one that Bachs told
+/// about before with this person's id, which counts even if it isn't in the list.
+fn open_of(listed: &[Value], user: Uuid, known: &str) -> (Vec<String>, Vec<String>) {
+    let mut own = Vec::new();
+    let mut others = Vec::new();
+    if !listed.iter().any(|item| item["id"].as_str() == Some(known)) {
+        own.push(known.to_owned());
+    }
+    let user = user.to_string();
+    for item in listed.iter().filter(|item| !has_ended(item)) {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        let is_own = id == known || item["metadata"]["user_id"].as_str() == Some(&*user);
+        let part = if is_own { &mut own } else { &mut others };
+        part.push(id.to_owned());
+    }
+    (own, others)
+}
+
+fn has_ended(subscription: &Value) -> bool {
+    subscription["status"].as_str() == Some("canceled")
+}
+
+/// All subscriptions of a customer.
+async fn list(app: &App, billing: &Billing, customer: &str) -> anyhow::Result<Vec<Value>> {
+    const PAGE: usize = 100;
+    let mut all: Vec<Value> = Vec::new();
+    loop {
+        let (limit, offset) = (PAGE.to_string(), all.len().to_string());
+        let query = [
+            ("customer_id", customer),
+            ("limit", &*limit),
+            ("offset", &*offset),
+        ];
+        let answer = app
+            .http
+            .get(format!("{}/v1/subscriptions", base(billing)))
+            .bearer_auth(&billing.key)
+            .query(&query)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let answer = answer
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        let mut page: Value = answer.json().await.map_err(reqwest::Error::without_url)?;
+        let Value::Array(items) = page["items"].take() else {
+            anyhow::bail!("Bachs answered without a list of subscriptions");
+        };
+        let is_last = items.len() < PAGE;
+        all.extend(items);
+        if is_last {
+            return Ok(all);
+        }
+    }
+}
+
+/// Ends one subscription now.
+async fn end(app: &App, billing: &Billing, id: String) -> anyhow::Result<()> {
+    let url = format!("{}/v1/subscriptions/{id}", base(billing));
+    let answer = app
+        .http
+        .delete(&url)
+        .bearer_auth(&billing.key)
+        .json(&json!({
+            "cancel_at_period_end": false,
+            "reason": "The customer deleted their Nova Console account.",
+        }))
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    let status = answer.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    // Bachs refuses to end what has ended already, and can refuse for other reasons as well.
+    if ![StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND].contains(&status) {
+        anyhow::bail!("Bachs answered {status} to the end of subscription {id}");
+    }
+    let answer = app
+        .http
+        .get(&url)
+        .bearer_auth(&billing.key)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    if answer.status() == StatusCode::NOT_FOUND {
+        // As with a key of Bachs' test mode, so whoever runs the console should know.
+        warn!(
+            subscription = id,
+            "Bachs doesn't know this subscription, so there was nothing to end"
+        );
+        return Ok(());
+    }
+    let now: Value = answer
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    anyhow::ensure!(
+        has_ended(&now),
+        "Bachs answered {status} to the end of subscription {id}, which is still {}",
+        now["status"].as_str().unwrap_or("open")
+    );
     Ok(())
 }
 
@@ -324,17 +413,8 @@ fn unavailable() -> ApiError {
     )
 }
 
-fn is_email(text: &str) -> bool {
-    let Some((name, domain)) = text.split_once('@') else {
-        return false;
-    };
-    text.len() <= 254
-        && !name.is_empty()
-        && domain.contains('.')
-        && !text
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
-}
+/// The states in which somebody has Pro, as in `cache::PAYING`.
+const GIVES_ACCESS: [&str; 3] = ["trialing", "active", "past_due"];
 
 /// What Bachs sends about a change.
 #[derive(Deserialize)]
@@ -410,14 +490,22 @@ pub async fn webhook(
     if is_new == 0 {
         return Ok(StatusCode::OK);
     }
+    // Two accounts can't take the same customer at the same moment.
+    transaction
+        .execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&customer])
+        .await?;
     // Only a newer event changes what is stored, as they can arrive in any order. A person that no longer exists
-    // has nothing to change.
+    // has nothing to change. A customer of somebody else isn't stored, also not later with the same subscription.
     transaction
         .execute(
             "INSERT INTO subscriptions (user_id, customer_id, subscription_id, product_id, status,
                  current_period_end, cancel_at_period_end, changed_at)
-             SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text, $6::text::timestamptz, $7::boolean,
-                 $8::text::timestamptz
+             SELECT $1::uuid,
+                 CASE WHEN NOT EXISTS (SELECT 1 FROM subscriptions WHERE customer_id = $2::text AND user_id <> $1)
+                     AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE user_id = $1 AND customer_id IS NULL
+                         AND subscription_id = $3::text)
+                 THEN $2::text END,
+                 $3::text, $4::text, $5::text, $6::text::timestamptz, $7::boolean, $8::text::timestamptz
              WHERE EXISTS (SELECT 1 FROM users WHERE id = $1::uuid)
              ON CONFLICT (user_id) DO UPDATE SET customer_id = excluded.customer_id,
                  subscription_id = excluded.subscription_id, product_id = excluded.product_id,
@@ -436,6 +524,26 @@ pub async fn webhook(
             ],
         )
         .await?;
+    let stored = transaction
+        .query_opt(
+            "SELECT customer_id IS NULL FROM users LEFT JOIN subscriptions ON user_id = users.id WHERE users.id = $1",
+            &[&user],
+        )
+        .await?;
+    match stored {
+        // Whoever runs the console has to look at these in Bachs' dashboard.
+        None if GIVES_ACCESS.contains(&&*status) => error!(
+            event = event.id,
+            subscription, status, "somebody pays for an account that was deleted"
+        ),
+        Some(row) if row.get(0) => warn!(
+            event = event.id,
+            subscription,
+            %user,
+            "a subscription came with the customer of another account, so its billing page stays closed"
+        ),
+        _ => {}
+    }
     let query = format!("{} AND user_id = $1", crate::cache::PAYING);
     let is_paying = transaction.query_opt(&query, &[&user]).await?.is_some();
     transaction.commit().await?;
@@ -526,6 +634,33 @@ mod tests {
     }
 
     #[test]
+    fn only_subscriptions_of_the_person_end() {
+        let (user, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let item = |id: &str, status: &str, user: Option<Uuid>| {
+            let metadata = user.map_or(Value::Null, |user| json!({ "user_id": user.to_string() }));
+            json!({ "id": id, "status": status, "metadata": metadata })
+        };
+        let listed = [
+            item("own", "active", Some(user)),
+            item("over", "canceled", Some(user)),
+            item("known", "past_due", None),
+            item("other", "active", Some(other)),
+            item("unnamed", "active", None),
+        ];
+        let expected = |own: &[&str], others: &[&str]| {
+            let owned = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+            (owned(own), owned(others))
+        };
+        assert_eq!(
+            open_of(&listed, user, "known"),
+            expected(&["own", "known"], &["other", "unnamed"])
+        );
+        // Bachs named it with the person's id before, so it can't be left out.
+        assert_eq!(open_of(&[], user, "known"), expected(&["known"], &[]));
+        assert_eq!(open_of(&listed[1..2], user, "over"), expected(&[], &[]));
+    }
+
+    #[test]
     fn the_log_has_why_and_not_who() {
         let refused = json!({
             "error_code": "NOT_FOUND",
@@ -587,14 +722,5 @@ mod tests {
         assert!(!is_signed(&format!("t={seconds}"), body, secret, now));
         assert!(!is_signed("", body, secret, now));
         assert!(!is_signed(&format!("t={seconds},v1=zz"), body, secret, now));
-    }
-
-    #[test]
-    fn emails_are_checked_roughly() {
-        assert!(is_email("ada@example.com"));
-        assert!(!is_email("ada"));
-        assert!(!is_email("@example.com"));
-        assert!(!is_email("ada @example.com"));
-        assert!(!is_email("ada@localhost"));
     }
 }
