@@ -431,10 +431,16 @@ fn writes_are_refused_after_a_round_found_the_disk_failing() {
     is_armed.store(false, Ordering::SeqCst);
     is_broken.store(false, Ordering::SeqCst);
     engine.write_batch([late]).unwrap();
+    // The period of the newest point stays hidden, since more points can come. So one in a later period shows this one.
+    setup.clock.advance(2 * MINUTE);
+    write(&engine, "cpu", [setup.clock.now().wall]);
     settle(&setup, &engine);
     let counts = values(&engine, "cpu:1m:count");
     let counted: f64 = counts.iter().map(|(_, count)| count).sum();
-    assert!((counted - f64::from(points + 1)).abs() < 0.5, "{counts:?}");
+    assert!(
+        (counted - f64::from(points + 1)).abs() < 0.5,
+        "{points} and 1 points: {counts:?}"
+    );
 }
 
 #[test]
