@@ -38,6 +38,11 @@ const LEAST: usize = 256 * MIB;
 const MOST: usize = 1024 * MIB;
 /// For what the console asks by itself, such as for alerts. So it never depends on the answers of others.
 const CONSOLE: usize = 64 * MIB;
+/// How long an answer waits when it is the next to get memory, in halves of `PATIENCE`. Others of its database give up
+/// after two halves, and then it has what they had. For the memory of all, it can be another two halves until those
+/// that were next in their own databases give up as well. Without a difference, all could give up at the same moment.
+const OWN_TURN: u32 = 3;
+const TURN_OF_ALL: u32 = 5;
 const CONSOLE_PATIENCE: Duration = Duration::from_secs(30);
 /// The largest answer that a database gives needs this while it is read.
 const LEAST_SHARE: usize = 128 * MIB;
@@ -47,13 +52,16 @@ struct Space {
     pieces: Arc<Semaphore>,
     /// Of the answer that gets the next pieces if there are too few.
     turn: Mutex<()>,
+    /// How long the one whose turn it is waits, in halves of the usual time.
+    halves: u32,
 }
 
 impl Space {
-    fn new(pieces: usize) -> Arc<Self> {
+    fn new(pieces: usize, halves: u32) -> Arc<Self> {
         Arc::new(Self {
             pieces: Arc::new(Semaphore::new(pieces)),
             turn: Mutex::new(()),
+            halves,
         })
     }
 
@@ -67,7 +75,7 @@ impl Space {
         }
         let _turn = timeout(patience, self.turn.lock()).await.ok()?;
         let taken = Arc::clone(&self.pieces).acquire_many_owned(more);
-        timeout(patience * 2, taken).await.ok()?.ok()
+        timeout(patience * self.halves / 2, taken).await.ok()?.ok()
     }
 }
 
@@ -98,7 +106,7 @@ fn part_of(memory: Option<u64>) -> usize {
 impl Room {
     fn new(bytes: usize) -> Self {
         Self {
-            all: Space::new(bytes / PIECE),
+            all: Space::new(bytes / PIECE, TURN_OF_ALL),
             // One database can't take the room of all others.
             share: (bytes / 4).max(LEAST_SHARE.min(bytes)) / PIECE,
             patience: PATIENCE,
@@ -140,7 +148,7 @@ impl Share {
 
     fn of(room: &Room) -> Self {
         Self {
-            own: Space::new(room.share),
+            own: Space::new(room.share, OWN_TURN),
             all: Arc::clone(&room.all),
             pieces: room.share,
             sent: Arc::new(Semaphore::new(SENT_AT_ONCE)),
@@ -369,6 +377,34 @@ mod tests {
             });
             let arrived = futures_util::future::join_all(answers).await;
             assert!(arrived.contains(&true), "{databases}");
+            assert_eq!(room.all.pieces.available_permits(), 16 * 1024);
+        }
+    }
+
+    /// As it is while the console runs: in many small steps, and on several threads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_many_large_answers_one_arrives() {
+        for databases in [1, 4, 12] {
+            let mut room = Room::new(16 * MIB);
+            room.patience = Duration::from_millis(100);
+            let shares: Vec<_> = (0..databases).map(|_| Share::of(&room)).collect();
+            let answers: Vec<_> = (0..12)
+                .map(|index| {
+                    let mut held = shares[index % databases].begin();
+                    tokio::spawn(async move {
+                        for step in 1..=12 {
+                            held.hold(step * MIB).await.ok()?;
+                            tokio::task::yield_now().await;
+                        }
+                        Some(())
+                    })
+                })
+                .collect();
+            let mut arrived = 0;
+            for answer in answers {
+                arrived += usize::from(answer.await.unwrap().is_some());
+            }
+            assert!(arrived > 0, "{databases}");
             assert_eq!(room.all.pieces.available_permits(), 16 * 1024);
         }
     }

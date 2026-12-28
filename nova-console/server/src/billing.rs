@@ -304,9 +304,7 @@ async fn send(app: &App, billing: &Billing, path: &str, body: &Value) -> ApiResu
 
 /// The code and the message of a refusal. The rest of it can have the name and the email of somebody.
 fn reason(answer: &Value) -> String {
-    let error = answer.get("error").filter(|error| error.is_object());
-    let error = error.unwrap_or(answer);
-    let parts = ["code", "message"].map(|part| error[part].as_str());
+    let parts = ["error_code", "detail"].map(|part| answer[part].as_str());
     let words: Vec<&str> = parts.into_iter().flatten().collect();
     match words.is_empty() {
         true => "it gave none".to_owned(),
@@ -529,13 +527,15 @@ mod tests {
 
     #[test]
     fn the_log_has_why_and_not_who() {
+        let refused = json!({
+            "error_code": "NOT_FOUND",
+            "detail": "Product not found",
+            "errors": [{ "field": "customer.email", "message": "a@b.example" }],
+        });
         for (answer, expected) in [
+            (refused, "NOT_FOUND: Product not found"),
             (
-                json!({ "error": { "code": "INVALID", "message": "No such product", "param": "a@b.example" }, "customer": { "email": "a@b.example" } }),
-                "INVALID: No such product",
-            ),
-            (
-                json!({ "code": "INVALID", "email": "a@b.example" }),
+                json!({ "error_code": "INVALID", "email": "a@b.example" }),
                 "INVALID",
             ),
             (json!({ "error": "a@b.example" }), "it gave none"),
