@@ -293,6 +293,17 @@ impl ShareKeys for SeriesIndex {
     fn share(&mut self, key: SeriesKey) -> Arc<SeriesKey> {
         Self::share(self, key)
     }
+
+    fn knows_none(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The first segment that a start reads has only new series, so the tables get their room at once instead of
+    /// growing to it, and end as large as growing would make them. Room that can't be had is left to growing.
+    fn reserve(&mut self, series: usize) {
+        let _ = self.ids.try_reserve(series);
+        let _ = self.keys.try_reserve(series);
+    }
 }
 
 fn shrink<K: Eq + Hash, V, S: BuildHasher>(table: &mut HashMap<K, V, S>) {
@@ -344,9 +355,27 @@ impl Label {
 mod tests {
     use std::sync::Arc;
 
-    use nova_types::{LabelSet, MetricName, SeriesKey};
+    use nova_types::{LabelSet, MetricName, SeriesKey, ShareKeys};
 
     use super::{IndexLimits, MIN_TOMBSTONES, SeriesIndex};
+
+    /// Room made at once for the series of a segment ends as large as growing to them makes it.
+    #[test]
+    fn room_made_at_once_is_what_growing_gives() {
+        for count in [1, 7, 1_000, 10_000] {
+            let mut grown = SeriesIndex::new(IndexLimits::NONE);
+            let mut reserved = SeriesIndex::new(IndexLimits::NONE);
+            assert!(reserved.knows_none());
+            reserved.reserve(count);
+            for host in 0..count {
+                grown.share(key(host));
+                ShareKeys::share(&mut reserved, key(host));
+            }
+            assert!(!reserved.knows_none());
+            assert_eq!(reserved.ids.capacity(), grown.ids.capacity(), "{count}");
+            assert_eq!(reserved.keys.capacity(), grown.keys.capacity(), "{count}");
+        }
+    }
 
     fn key(host: usize) -> SeriesKey {
         let labels = LabelSet::new([("host", format!("web-{host}"))]).unwrap();

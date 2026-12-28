@@ -94,6 +94,14 @@ pub trait ShareKeys {
 
     /// Returns the key to keep for a series, which is this one if it isn't known yet.
     fn share(&mut self, key: SeriesKey) -> Arc<SeriesKey>;
+
+    /// Returns whether no series is known yet, so that all series of the next segment are new.
+    fn knows_none(&self) -> bool {
+        false
+    }
+
+    /// Makes room for this many new series, which a segment has. Called only if [`ShareKeys::knows_none`].
+    fn reserve(&mut self, _series: usize) {}
 }
 
 impl<S: ShareKeys + ?Sized> ShareKeys for &mut S {
@@ -103,6 +111,14 @@ impl<S: ShareKeys + ?Sized> ShareKeys for &mut S {
 
     fn share(&mut self, key: SeriesKey) -> Arc<SeriesKey> {
         (**self).share(key)
+    }
+
+    fn knows_none(&self) -> bool {
+        (**self).knows_none()
+    }
+
+    fn reserve(&mut self, series: usize) {
+        (**self).reserve(series);
     }
 }
 
