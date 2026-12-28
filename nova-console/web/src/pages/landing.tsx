@@ -119,18 +119,21 @@ export function Landing() {
               <div>
                 <h2 className={heading}>Free, and still early</h2>
                 <p className={`${text} mt-5 max-w-[46ch]`}>
-                  This is a preview of a young database. There are no backups yet, so keep another copy of anything you can't lose.
+                  This is a preview of a young database. Backups are made once a night at most, and you can't make one yourself, so keep another copy of anything you can't lose.
                 </p>
               </div>
               {session && (
-                <dl className="divide-y divide-line border-y border-line lg:mt-2">
-                  {limitsOf(session.limits).map(([amount, what]) => (
-                    <div key={what} className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-baseline gap-4 py-3.5">
-                      <dt className="order-1 text-muted">{what}</dt>
-                      <dd className="figures title text-lg">{amount}</dd>
-                    </div>
-                  ))}
-                </dl>
+                <div className="lg:mt-2">
+                  <h3 className="title mb-4 text-lg">{session.plan === "pro" ? "What your plan, Pro, has" : "What Free has"}</h3>
+                  <dl className="divide-y divide-line border-y border-line">
+                    {limitsOf(session.limits).map(([amount, what]) => (
+                      <div key={what} className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-baseline gap-4 py-3.5">
+                        <dt className="order-1 text-muted">{what}</dt>
+                        <dd className="figures title text-lg">{amount}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
               )}
             </div>
           </div>

@@ -21,6 +21,7 @@ function featuresOf(limits: Limits): string[] {
     `${count(limits.writes_per_second)} writes and ${count(limits.reads_per_second)} queries a second`,
     `${count(limits.assistant_questions)} questions to the AI a day`,
     `${count(limits.dashboards)} dashboards with ${count(limits.charts)} charts each`,
+    `${count(limits.alerts)} alerts`,
   ];
 }
 
