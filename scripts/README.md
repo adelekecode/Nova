@@ -127,7 +127,9 @@ week. `--trial` tries the script on any system, and cuts nothing.
 without root, and kills and pauses them one fault after another while clients write: most often it pauses the primary
 with SIGSTOP for longer than its lease. Besides the checks of `partition.py`, a takeover has to come within 7 seconds,
 a server that was replaced has to follow the new primary by itself, and the term may rise only as far as the fault
-explains. The table shows how long each takeover took, and the warnings in the logs. `--break` breaks one check on
+explains. A metric with a retention, a rollup and deletions, as in the long pair of `upgrade_soak.py`, has to have the
+right values on every server with data at the end. The table shows how long each takeover took, and the warnings in the
+logs. `--break` breaks one check on
 purpose, and the run must then fail.
 
 `scripts/peak_use.sh DIRECTORY COMMAND` runs a command and then prints the most that was used on the file system of a

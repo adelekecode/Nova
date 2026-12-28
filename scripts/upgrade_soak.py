@@ -935,6 +935,10 @@ class Pair:
             self.check_expiring_rollup(named, first, last)
         return len(wanted)
 
+    def rollup_servers(self):
+        """The servers whose rollups are checked, the primary first."""
+        return [self.primary, self.replica]
+
     def in_a_deletion(self, timestamp):
         """Whether a deletion that may have been done covers the timestamp."""
         return self.deleter is not None and any(
@@ -979,7 +983,7 @@ class Pair:
             if series == EXPIRING:
                 for low, high in unsure:
                     skip.update(range(low - low % ROLLUP_MS, high + 1, ROLLUP_MS))
-            for server in (self.primary, self.replica):
+            for server in self.rollup_servers():
                 began = time.monotonic()
                 while True:
                     sums = server.periods("SUM", start, end - 1, f"{EXPIRING_ROLLUP}{labels}")
@@ -1013,7 +1017,8 @@ class Pair:
             f"({dict(deleter.refusals)}), {len(unsure)} without answer, {passed} done where the rollup's final time "
             f"passed the start right after; {judged} periods of the rollup of the metric "
             f"with a retention judged on both servers, {skipped} not judged; it showed them right after "
-            f"{settled_after:.1f} s; the rollup on {self.primary.name}: {self.primary.rollup_status(EXPIRING_ROLLUP)}",
+            f"{settled_after:.1f} s; the rollup on {self.rollup_servers()[0].name}: "
+            f"{self.rollup_servers()[0].rollup_status(EXPIRING_ROLLUP)}",
             flush=True,
         )
 
