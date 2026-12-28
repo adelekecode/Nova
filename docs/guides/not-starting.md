@@ -62,7 +62,7 @@ Your data is whole.
 Nova keeps two copies of each small file that it can't do without: `MANIFEST` in `segments/`, and `RULES`, `DELETIONS`,
 and `DESCRIPTIONS`. The second one ends in `.2`. If one copy is missing or damaged, Nova uses the other and writes both
 again. **So these messages mean that both are gone**, mostly because files were deleted or copied in part, or because
-the disk is failing. Nova also starts by itself with [damaged logs](problems/damaged-log.md) and with [segments that
+the disk is failing. `GAPS`, which only exists once points were lost, has one copy. Nova also starts by itself with [damaged logs](problems/damaged-log.md) and with [segments that
 can't be read](problems/segments-missing.md), and says so on `/status`.
 
 **First make a copy of the whole data directory**, while Nova is stopped. Then:
@@ -73,6 +73,7 @@ can't be read](problems/segments-missing.md), and says so on `/status`.
 | `segments, which are missing` | The folder `segments/` is gone or empty | The same |
 | `MANIFEST is damaged` | Both lists are damaged | [Restore a backup](#restore-a-backup) |
 | `DELETIONS is missing` or `DELETIONS is damaged` | Nova no longer knows which points were deleted, and would show them again | [Restore a backup](#restore-a-backup) |
+| `GAPS is missing` or `GAPS is damaged` | Nova no longer knows which points were lost earlier, and answers couldn't say what they lack | [Restore a backup](#restore-a-backup) |
 | `RULES is missing` or `RULES is damaged` | The [limits](expiry.md) and rollups are gone. Nova would delete points too early | [Bring the limits back](#bring-the-limits-back) |
 | `DESCRIPTIONS is missing` or `DESCRIPTIONS is damaged` | The same for what [Redis clients](redis.md) set with `TS.CREATE` | [Bring the limits back](#bring-the-limits-back) |
 

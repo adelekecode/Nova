@@ -390,6 +390,17 @@ def not_starting(guide):
         guide.start(f"nova-server --data-dir {database(f'half-{name}', remove(name))}")
         guide.stop()
 
+    # Points that were lost are noted, here by a restore without a damaged segment.
+    shutil.copytree(backup, root / "backups" / "damaged")
+    segment = min((root / "backups" / "damaged" / "segments").glob("*.seg"))
+    flip(segment, segment.stat().st_size * 85 // 100, 24)
+    output, _ = guide.run("nova-server restore backups/damaged --allow-damage --data-dir noted")
+    assert (root / "noted" / "GAPS").exists(), output
+    for word, change in [("missing", remove("GAPS")), ("damaged", damage("GAPS"))]:
+        shutil.copytree(root / "noted", root / f"GAPS-{word}")
+        change(root / f"GAPS-{word}")
+        yield from fails(f"GAPS is {word}", f"GAPS-{word}")
+
     def works(directory, expected):
         guide.start(f"nova-server --data-dir {directory}")
         output, _ = guide.run("nova-cli RANGE cpu 0 100000")
