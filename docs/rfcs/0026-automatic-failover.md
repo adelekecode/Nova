@@ -259,6 +259,17 @@ A replica also doesn't stand while its clock differs from the primary's by more 
 expiry differs ([RFC 0021](0021-replication.md#expired-points)). Nobody would read the warning at night, and a wrong
 clock after a promotion can delete data once its wait is over.
 
+Nor does a replica stand while it can't store its new role. Taking over writes `REPLICATION` and makes it durable, so
+before a replica stands it tries the same on its disk: it writes a small file of its own next to `REPLICATION`, syncs
+it and the directory, and removes it. It does that once when its voter starts, and once a second after it has heard no
+primary for a second, well before it may stand. `REPLICA PROMOTE` without `FORCE` does it before the primary hands
+over, and the primary stays the primary if it fails. While the last trial failed, `REPLICA` shows
+`failover_failing=true` with the reason, and the replica tries four times a second, so that it takes over soon once
+there is room. If the trial passed and taking over still fails, the replica doesn't stand for half a second, then
+1, 2 and at most 4 seconds after each failure in a row, so that another replica can win meanwhile and the terms don't
+run away. A trial takes under a millisecond on an SSD, and adds nothing to the time below, since it runs while the
+replica waits for the lease.
+
 ### How long it takes
 
 | Step | Time |
