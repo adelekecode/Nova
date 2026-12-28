@@ -10,7 +10,7 @@ keeps its number when the order changes.
 
 **In short**
 
-- **138 of 163 items are finished, and 25 are open.** 11 of these are in issues, and the other 14 have to wait for real
+- **139 of 163 items are finished, and 24 are open.** 10 of these are in issues, and the other 14 have to wait for real
   users, long tests, special hardware, or money.
 - **What is left in most issues is a measurement, or a run on GitHub,** and not code. [The table
   below](#what-exists-of-the-open-items) says what is missing in each.
@@ -42,14 +42,14 @@ The three lines of the status legend are not counted. One item is marked `[~]`, 
 | 8 Retention and compaction | 10 | 9 | 1 | 1 | |
 | 9 Protocols and integrations | 11 | 11 | 0 | | |
 | 10 Production operations | 12 | 8 | 4 | 1 | 3 |
-| 11 Replication | 10 | 9 | 1 | 1 | |
+| 11 Replication | 10 | 10 | 0 | | |
 | 12 Clustering and tiering | 10 | 1 | 9 | 2 | 7 |
 | 13 Nova 1.0 | 9 | 2 | 7 | 4 | 3 |
-| **Total** | **163** | **138** | **25** | **11** | **14** |
+| **Total** | **163** | **139** | **24** | **10** | **14** |
 
 ### What exists of the open items
 
-The code of 2026-12-28 was read to find out what really exists. These are the 11 open items that are in issues. [Section
+The code of 2026-12-28 was read to find out what really exists. These are the 10 open items that are in issues. [Section
 5](#5-not-yet) has the other 14.
 
 | Milestone | Item | Issue | What exists | What is missing |
@@ -58,7 +58,6 @@ The code of 2026-12-28 was read to find out what really exists. These are the 11
 | 3 | Background work | N-25 | A thread of its own. It waits for room on a full disk, and syncs large files in parts | Writes no longer wait for the sync of the old log when a new one begins. They still wait for that of the new file. [Creating it before it is needed](rfcs/0012-full-and-slow-disks.md#a-new-log-without-waiting) is the next step |
 | 8 | Throttling of merges | N-25 | Metrics for the work that waits, and `EXPLAIN MERGE` | A decision about `always` on slow disks. At 20 MB/s, 99% of writes took up to 54 ms during merges, and 0.8 ms without |
 | 10 | Capacity and runbooks | N-40 | [The guide](guides/capacity.md), and a page for each problem | The guide's numbers that are marked as to be measured. Most pages weren't followed with a real problem |
-| 11 | Replication between versions | N-41 | Servers agree on a version, and refuse with a clear message. Tests pretend to be the next version | A second version, and a test with both |
 | 12 | Object storage, two items | N-46 | Nothing | All of it |
 | 13 | Stable storage format | N-38 | [The promise](COMPATIBILITY.md), `migrate`, and test databases | It takes effect with 1.0 |
 | 13 | Published results | N-47 | Comparisons on shared machines | A dedicated server |
@@ -1389,7 +1388,8 @@ causing failures on purpose. Their states, and those of the weekly run, were com
 and the runs on GitHub. What comes next, its order, and the decisions weren't changed, except that what is done left the
 list. Nothing was measured for this update.
 
-**On 2026-12-29,** the protections against floods of labels were done, with the published results of the benchmark: 138.
+**On 2026-12-29,** the protections against floods of labels were done, with the published results of the benchmark, and so was
+replication between versions, tested with two real builds: 139.
 
 **On 2026-12-24,** each open item, and each issue that wasn't marked as done, was compared with the code, the tests,
 the RFCs, and the runs on GitHub. A script counted the items again: 163, of which 135 are done. Decoding into memory

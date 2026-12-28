@@ -336,9 +336,10 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
   [off by default](docs/COMMANDS.md#automatic-failover)
 - [x] Split-brain prevention, with automatic failover turned on. With only two servers, a person has to make sure that
   the old primary is off
-- [ ] Cross-version replication compatibility. Servers agree on the highest version that both speak when they connect,
+- [x] Cross-version replication compatibility. Servers agree on the highest version that both speak when they connect,
   and a primary refuses at once a replica that knows fewer kinds of records, which says to upgrade the replicas first.
-  Tests pretend to be the next version; there is no second version to test with two real builds yet
+  Each week, [two real builds](scripts/cross_version.py), an earlier one of `main` and today's, run as primary, replica,
+  and witness: each follows the other, takes over from it on purpose and after a crash, and refuses what it can't read
 
 **Exit criteria**
 
