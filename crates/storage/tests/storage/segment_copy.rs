@@ -320,7 +320,7 @@ mod read_faults {
     use std::{fs, ops::Range};
 
     use nova_storage::{
-        StorageError, copy_segment,
+        BackupWriter, Segment, StorageError, copy_segment,
         read_faults::{Failing, NO_DEVICE, fail_reads, fail_reads_with},
         verify_segment,
     };
@@ -350,6 +350,36 @@ mod read_faults {
 
     /// Reads of a part that the disk can't read: the first, and one after each of the pauses that tests have.
     const TRIES: usize = 4;
+
+    /// Once three segments had a part that the disk never read, a backup reads parts of the others again only once, at
+    /// once, so that a dying disk keeps it waiting for seconds and not for minutes.
+    #[test]
+    fn a_backup_of_a_dying_disk_reads_again_only_once_after_three_segments() {
+        let (directory, backups) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut writer = BackupWriter::start(backups.path(), "dying").unwrap();
+        let mut reads = Vec::new();
+        for number in 1..=5_u64 {
+            let path = directory.path().join(format!("{number:020}.seg"));
+            fs::write(&path, layout::segment(NEWEST, &sample(), &PLAIN)).unwrap();
+            let segment = Segment::open(&path).unwrap();
+            let first = segment.series().next().unwrap();
+            let first = first
+                .blocks(i64::MIN, i64::MAX)
+                .next()
+                .unwrap()
+                .file_range();
+            let fault = fail_reads(&path, first, Failing::Always);
+            let copied = writer
+                .add_segment(&segment, never_expired, |_| true)
+                .unwrap()
+                .unwrap();
+            assert!(copied.has_unread_part);
+            assert_eq!(copied.entry.damaged_blocks, 1);
+            reads.push(fault.failed());
+            assert_eq!(writer.reads_again_only_once(), number >= 3);
+        }
+        assert_eq!(reads, [TRIES, TRIES, TRIES, 2, 2]);
+    }
 
     /// A block that the disk can't read once, as over a loose cable, is read again, and the copy is whole.
     #[test]

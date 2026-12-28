@@ -26,9 +26,10 @@ use crate::{
 const PART_BYTES: usize = 64 * 1024;
 
 /// The pauses before a part that the disk couldn't read is read again: at once, after a second, and after ten more,
-/// as before a file is changed because of damage. Once a part never read, those after it are read again only once,
-/// at once, so that a disk with many bad sectors keeps a copy waiting for seconds and not for minutes. Tests wait less.
-const PAUSES: &[Duration] = if cfg!(any(test, feature = "test-hooks")) {
+/// as before a file is changed because of damage. Once a part never read, those after it in the segment are read again
+/// only once, at once, so that a disk with many bad sectors keeps a copy waiting for seconds and not for minutes. A
+/// backup does the same for whole segments after [`UNREAD_SEGMENTS`]. Tests wait less.
+pub(crate) const PAUSES: &[Duration] = if cfg!(any(test, feature = "test-hooks")) {
     &[
         Duration::ZERO,
         Duration::from_millis(10),
@@ -37,6 +38,10 @@ const PAUSES: &[Duration] = if cfg!(any(test, feature = "test-hooks")) {
 } else {
     damaged::IN_BACKGROUND
 };
+
+/// After this many segments with a part that the disk never read, a backup reads parts of the others again only once,
+/// at once.
+pub(crate) const UNREAD_SEGMENTS: u32 = 3;
 
 /// A segment that was copied into a backup.
 #[derive(Debug)]
@@ -48,6 +53,9 @@ pub struct CopiedSegment {
     pub is_original_usable: bool,
     /// The blocks that the copy lacks, as [`BackupEntry::damaged_blocks`] counts them, in the order of the index.
     pub lacking: Vec<LackingBlock>,
+    /// Whether the disk never read a part of the original, also one that doesn't count, such as a part of the index or
+    /// a block whose points have all expired.
+    pub has_unread_part: bool,
 }
 
 /// A block that a copy lacks: one that the disk never read, which became zeros, or whose bytes are damaged.
@@ -78,13 +86,24 @@ pub fn copy_segment(
     segment: &Segment,
     backup: &Path,
     keep_from: impl Fn(&SeriesKey) -> i64,
+    go_on: impl FnMut(u64) -> bool,
+) -> Result<Option<CopiedSegment>, StorageError> {
+    copy_segment_with(segment, backup, keep_from, go_on, PAUSES)
+}
+
+/// Copies a segment as [`copy_segment`] does, with other pauses before a part that the disk can't read is read again.
+pub(crate) fn copy_segment_with(
+    segment: &Segment,
+    backup: &Path,
+    keep_from: impl Fn(&SeriesKey) -> i64,
     mut go_on: impl FnMut(u64) -> bool,
+    pauses: &'static [Duration],
 ) -> Result<Option<CopiedSegment>, StorageError> {
     let number = segment_number(segment).ok_or(StorageError::InvalidInput(
         "the segment has another name than those of a store",
     ))?;
     let file = BackupFile::Segment(number);
-    let mut copy = Copy::start(segment, file.path(backup))?;
+    let mut copy = Copy::start(segment, file.path(backup), pauses)?;
     let sections = if segment.is_version_1() {
         copy.add_known(&format::header(MAGIC, VERSION_1))?;
         None
@@ -116,6 +135,7 @@ pub fn copy_segment(
         None => copy.add_index_1(segment)?,
     }
     let is_original_usable = copy.is_same_file || Segment::open(segment.path()).is_ok();
+    let has_unread_part = copy.has_unread_part;
     let (bytes, checksum) = copy.finish()?;
     Ok(Some(CopiedSegment {
         entry: BackupEntry {
@@ -126,6 +146,7 @@ pub fn copy_segment(
         },
         is_original_usable,
         lacking,
+        has_unread_part,
     }))
 }
 
@@ -141,10 +162,16 @@ struct Copy<'a> {
     is_same_file: bool,
     /// The pauses before a part that the disk can't read is read again, see [`PAUSES`].
     pauses: &'static [Duration],
+    /// Whether a part was never read.
+    has_unread_part: bool,
 }
 
 impl<'a> Copy<'a> {
-    fn start(segment: &'a Segment, to: PathBuf) -> Result<Self, StorageError> {
+    fn start(
+        segment: &'a Segment,
+        to: PathBuf,
+        pauses: &'static [Duration],
+    ) -> Result<Self, StorageError> {
         let from = segment.path();
         // Opened first, so that nothing is created if this fails.
         let input = segment::open_file(from)?;
@@ -160,7 +187,8 @@ impl<'a> Copy<'a> {
             hasher: crc32fast::Hasher::new(),
             buffer: Vec::new(),
             is_same_file: len == segment.file_bytes(),
-            pauses: PAUSES,
+            pauses,
+            has_unread_part: false,
         })
     }
 
@@ -271,6 +299,7 @@ impl<'a> Copy<'a> {
             let Some(&pause) = pauses.get(tries) else {
                 if !is_read {
                     self.pauses = damaged::AT_START;
+                    self.has_unread_part = true;
                 }
                 return Ok(Some(fault));
             };

@@ -452,6 +452,7 @@ impl Shared {
         self.check_room_for_backup(directory, bytes)?;
         self.backups.set_total(bytes);
         let mut unusable = Vec::new();
+        let mut is_told_once = false;
         let mut looked_at = Instant::now();
         while !captured.segments.is_empty() {
             // Files that the database doesn't need anymore take up space until they are copied.
@@ -485,6 +486,13 @@ impl Shared {
             stopped?;
             if let Some(copied) = &copied {
                 self.note_lacking(&segment, &copied.lacking, &mut captured.gaps);
+                if copied.has_unread_part && writer.reads_again_only_once() && !is_told_once {
+                    is_told_once = true;
+                    warn!(
+                        "the disk couldn't read parts of several segments, so the backup reads parts of the others \
+                         again only once, without a pause, and leaves out those that it can't read then"
+                    );
+                }
             }
             if copied.is_some_and(|copied| !copied.is_original_usable) {
                 let path = segment.path();
