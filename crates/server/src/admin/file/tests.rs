@@ -1,16 +1,22 @@
 use std::{
-    fs,
+    fs::{self, File},
     io::{self, ErrorKind, Write as _},
-    os::unix::fs::{MetadataExt, symlink},
+    os::unix::fs::{FileExt as _, MetadataExt, symlink},
     path::Path,
-    sync::mpsc,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use tempfile::tempdir;
 
-use super::{Added, MAX_WAITING_BYTES, PATIENCE, RecordFile, State, Writer, append, lock, to_json};
+use super::{
+    Added, Disk, GROUP_BYTES, MAX_WAITING_BYTES, PATIENCE, RecordFile, State, Writer, append, lock,
+    to_json,
+};
 use crate::admin::{Client, Entry, Text};
 
 fn read(path: &Path) -> String {
@@ -195,6 +201,21 @@ fn many_lines_go_through_as_many_files_as_they_need() {
     assert_eq!(read(&path).len(), 201);
 }
 
+/// A disk with room for some bytes.
+struct SmallDisk(usize);
+
+impl Disk for SmallDisk {
+    fn write(&mut self, mut file: &File, bytes: &[u8]) -> io::Result<usize> {
+        // In small parts, as a disk may do.
+        let count = bytes.len().min(self.0).min(4);
+        if count == 0 {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        self.0 -= count;
+        file.write(&bytes[..count])
+    }
+}
+
 /// A disk that becomes full keeps the lines that are in the file whole, wherever it stops.
 #[test]
 fn a_full_disk_cuts_no_line() {
@@ -203,18 +224,8 @@ fn a_full_disk_cuts_no_line() {
     let (text, ends) = ("\none\ntwo\nthree\n", [5, 9, 15]);
     for room in 0..=text.len() {
         fs::write(&path, "hal").unwrap();
-        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        let shared = file.try_clone().unwrap();
-        let mut left = room;
-        let (whole, error) = append(&shared, 3, text, &ends, |part| {
-            // In small parts, as a disk may do.
-            let bytes = part.len().min(left).min(4);
-            if bytes == 0 {
-                return Err(ErrorKind::StorageFull.into());
-            }
-            left -= bytes;
-            file.write(&part[..bytes])
-        });
+        let file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let (whole, error) = append(&file, 3, text, &ends, &mut SmallDisk(room));
         let expected = ends.iter().filter(|end| **end <= room).count();
         assert_eq!(whole, expected, "{room}");
         assert_eq!(error.is_none(), room == text.len(), "{room}");
@@ -303,6 +314,223 @@ fn a_line_that_fails_takes_no_other_with_it() {
     }
     assert_eq!(writer.problem(), None);
     assert_eq!(lock(&writer.state).waiting_bytes, 0);
+}
+
+/// What would be in the file after a power cut.
+#[derive(Default)]
+struct Durable {
+    bytes: Vec<u8>,
+    /// From where on the system knows that it has to write.
+    dirty: Option<usize>,
+}
+
+/// A disk that says what is durable. A synchronization can fail, and the system then forgets what it didn't write, as
+/// Linux does.
+struct UnsureDisk {
+    durable: Arc<Mutex<Durable>>,
+    /// What each synchronization waits for, and whether it succeeds. Without a sender, all of them do.
+    syncs: mpsc::Receiver<bool>,
+    begun: mpsc::Sender<()>,
+}
+
+impl Disk for UnsureDisk {
+    fn write(&mut self, mut file: &File, bytes: &[u8]) -> io::Result<usize> {
+        let length = usize::try_from(file.metadata()?.len()).unwrap();
+        self.durable.lock().unwrap().dirty.get_or_insert(length);
+        file.write(bytes)
+    }
+
+    fn sync(&mut self, file: &File) -> io::Result<()> {
+        let _ = self.begun.send(());
+        let succeeds = match self.syncs.recv_timeout(Duration::from_secs(20)) {
+            Ok(succeeds) => succeeds,
+            Err(RecvTimeoutError::Disconnected) => true,
+            Err(RecvTimeoutError::Timeout) => panic!("nobody expected this synchronization"),
+        };
+        let mut bytes = vec![0; usize::try_from(file.metadata()?.len()).unwrap()];
+        file.read_exact_at(&mut bytes, 0)?;
+        let mut durable = self.durable.lock().unwrap();
+        let dirty = durable.dirty.take().unwrap_or(bytes.len());
+        durable.bytes.resize(bytes.len(), 0);
+        if !succeeds {
+            return Err(io::Error::other("the disk is broken"));
+        }
+        durable.bytes[dirty..].copy_from_slice(&bytes[dirty..]);
+        Ok(())
+    }
+
+    fn cut(&mut self, file: &File, length: u64) -> io::Result<()> {
+        let mut durable = self.durable.lock().unwrap();
+        durable.bytes.truncate(usize::try_from(length).unwrap());
+        file.set_len(length)
+    }
+}
+
+/// Returns a writer to a file on such a disk, and what to control it with.
+fn start_on_unsure_disk(
+    path: &Path,
+) -> (
+    Writer,
+    Arc<Mutex<Durable>>,
+    mpsc::Sender<bool>,
+    mpsc::Receiver<()>,
+) {
+    let (durable, (go_on, syncs), (begun, begins)) =
+        (Arc::default(), mpsc::channel(), mpsc::channel());
+    let mut disk = UnsureDisk {
+        durable: Arc::clone(&durable),
+        syncs,
+        begun,
+    };
+    let file = RecordFile::new(path.to_owned(), 1_000_000);
+    let writer = Writer::start_with(path.to_owned(), move |lines| {
+        if lines.is_empty() {
+            Added::all(lines)
+        } else {
+            file.add_with(lines, &mut disk)
+        }
+    });
+    (writer, durable, go_on, begins)
+}
+
+#[test]
+fn a_line_is_durable_and_not_only_written_once_its_client_goes_on() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("audit.json");
+    let (writer, durable, go_on, _begins) = start_on_unsure_disk(&path);
+    // Every synchronization succeeds at once.
+    drop(go_on);
+    thread::scope(|scope| {
+        for client in 0..8 {
+            let (writer, durable) = (&writer, &durable);
+            scope.spawn(move || {
+                for line in lines(client * 100..client * 100 + 50) {
+                    let written = writer.add_line(line.clone()).unwrap();
+                    written.blocking_recv().unwrap();
+                    let text = String::from_utf8(durable.lock().unwrap().bytes.clone()).unwrap();
+                    assert!(text.lines().any(|durable| durable == line), "{line}");
+                }
+            });
+        }
+    });
+    assert_eq!(writer.problem(), None);
+}
+
+/// A synchronization that succeeds later says nothing about what an earlier one lost.
+#[test]
+fn all_lines_of_a_failed_synchronization_are_missing_for_good() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("audit.json");
+    let (writer, durable, go_on, begins) = start_on_unsure_disk(&path);
+    let wait = Duration::from_secs(20);
+    let first = writer.add_line("first".to_owned()).unwrap();
+    begins.recv_timeout(wait).unwrap();
+    let mut group: Vec<_> = lines(0..3)
+        .into_iter()
+        .map(|line| writer.add_line(line).unwrap())
+        .collect();
+    go_on.send(true).unwrap();
+    first.blocking_recv().unwrap();
+    begins.recv_timeout(wait).unwrap();
+    for written in &mut group {
+        written.try_recv().unwrap_err();
+    }
+    go_on.send(false).unwrap();
+    for written in group {
+        written.blocking_recv().unwrap();
+    }
+    let problem = writer.problem().unwrap();
+    assert!(
+        problem.contains("the disk is broken") && problem.ends_with("only the log has: 3"),
+        "{problem}"
+    );
+
+    let later = writer.add_line("later".to_owned()).unwrap();
+    go_on.send(true).unwrap();
+    later.blocking_recv().unwrap();
+    // Neither a hole nor a line that may not be there.
+    let durable = String::from_utf8(durable.lock().unwrap().bytes.clone()).unwrap();
+    assert_eq!(durable, "first\nlater\n");
+    assert_eq!(read(&path), durable);
+}
+
+/// A server that ends after a number of steps. Each byte that is written is one.
+struct EndingServer(usize);
+
+impl EndingServer {
+    fn step(&mut self) -> io::Result<()> {
+        self.0 = self.0.checked_sub(1).ok_or(ErrorKind::BrokenPipe)?;
+        Ok(())
+    }
+}
+
+impl Disk for EndingServer {
+    fn write(&mut self, mut file: &File, bytes: &[u8]) -> io::Result<usize> {
+        self.step()?;
+        file.write(&bytes[..1])
+    }
+
+    fn sync(&mut self, _: &File) -> io::Result<()> {
+        self.step()
+    }
+
+    fn cut(&mut self, file: &File, length: u64) -> io::Result<()> {
+        self.step()?;
+        file.set_len(length)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.step()?;
+        fs::rename(from, to)
+    }
+}
+
+/// Wherever a server ends in a group, also between two files, the lines that it confirmed are whole and in order, and
+/// so are those of the next server.
+#[test]
+fn a_server_that_ends_in_a_group_mixes_no_lines() {
+    let (group, next) = (lines(0..15), lines(100..102));
+    // 10 bytes each, in files of 100, with two synchronizations and the way from one file to the other.
+    let all_steps = 15 * 10 + 3;
+    for steps in 0..=all_steps {
+        let directory = tempdir().unwrap();
+        let file = RecordFile::new(directory.path().join("audit.json"), 100);
+        let mut server = EndingServer(steps);
+        let mut confirmed = 0;
+        while confirmed < group.len() {
+            let added = file.add_with(&group[confirmed..], &mut server);
+            confirmed += added.written;
+            if added.failure.is_some() {
+                break;
+            }
+        }
+        assert_eq!(confirmed == group.len(), steps == all_steps, "{steps}");
+        let mut rest = &next[..];
+        while !rest.is_empty() {
+            rest = &rest[file.add(rest).written..];
+        }
+
+        let earlier = fs::read_to_string(file.earlier()).unwrap_or_default();
+        let latest = read(&file.path);
+        let found: Vec<_> = earlier.lines().chain(latest.lines()).collect();
+        let whole = group.iter().zip(&found).take_while(|(a, b)| a == b).count();
+        assert!(whole >= confirmed, "{steps}: {found:?}");
+        // At most one was cut off, on a line of its own.
+        let (cut, last) = found[whole..].split_at(found.len() - whole - next.len());
+        assert!(cut.len() <= 1, "{steps}: {found:?}");
+        assert!(cut.iter().all(|cut| group[whole].starts_with(cut)));
+        assert_eq!(last, next, "{steps}");
+    }
+}
+
+#[test]
+fn a_group_takes_little_memory() {
+    let directory = tempdir().unwrap();
+    let file = RecordFile::new(directory.path().join("audit.json"), 10_000_000);
+    let line = "x".repeat(999);
+    let added = file.add(&vec![line; 500]);
+    assert!(added.failure.is_none());
+    assert_eq!(added.written, GROUP_BYTES / 1000);
 }
 
 /// Whoever hands over a line never waits, and nothing grows without a limit.
