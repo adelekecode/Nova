@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -241,6 +241,32 @@ test("nothing is done by hand to a database that is running", async () => {
   await startConsole();
   await running(database);
   assert.deepEqual(await valuesIn(database), [1]);
+
+  // One that was interrupted between its last two steps goes on with the backup that was chosen, not with the newest.
+  await stopConsole();
+  await backUp(database);
+  const folder = folderOf(database), before = readdirSync(folders).find((name) => name.startsWith(`${database.id}.before-`));
+  assert.ok(before);
+  assert.equal((await byHand("restore", database.id, backup)).includes("Restored"), true);
+  renameSync(folder, `${folder}.chosen`);
+  storage.asked = [];
+  await startConsole();
+  await running(database);
+  assert.deepEqual(await valuesIn(database), [1]);
+  assert.match(log, new RegExp(`a restore by hand was interrupted.*${database.id}`));
+  assert.deepEqual(storage.asked, []);
+
+  // Deleting a database takes what the restores left next to it. What belongs to none is only told.
+  const stranger = "11111111-2222-3333-4444-555555555555";
+  mkdirSync(join(folders, `${stranger}.before-2026-12-15T03-00-00Z`));
+  assert.equal((await ask("DELETE", `/databases/${database.id}`)).status, 204);
+  assert.deepEqual(readdirSync(folders).filter((name) => name.startsWith(database.id)), []);
+  assert.doesNotMatch(log, /that Postgres doesn't know/);
+  await stopConsole();
+  await startConsole();
+  assert.match(log, new RegExp(`that Postgres doesn't know.*${stranger}`));
+  assert.ok(existsSync(join(folders, `${stranger}.before-2026-12-15T03-00-00Z`)));
+  rmSync(join(folders, `${stranger}.before-2026-12-15T03-00-00Z`), { recursive: true });
 });
 
 test("a server that is killed in the middle of it starts over", async () => {

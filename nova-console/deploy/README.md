@@ -169,7 +169,8 @@ Both commands do nothing while the database is running. The one that is restored
 unless it was waiting for its backup: then the server finds it within a few minutes.
 
 The database as it was stays next to it, in the volume, as `<database id>.before-<date>`. Delete it once the restored one
-is right.
+is right. It also goes when the database is deleted. When the server starts, the log names folders of databases that
+Postgres doesn't know, and leaves them alone.
 
 ## Every day
 

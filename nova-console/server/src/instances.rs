@@ -560,14 +560,29 @@ impl Instances {
         join_all(ids.into_iter().map(|id| self.stop(id))).await;
     }
 
-    /// Stops a database and deletes all its data.
+    /// Stops a database and deletes all its data, also what a restore by hand left next to it.
     pub async fn delete(&self, id: Uuid) -> io::Result<()> {
         // So that no backup comes back for it.
         lock(&self.lost).remove(&id);
         self.stop(id).await;
+        let (root, own) = (self.root.clone(), format!("{id}."));
+        let removed = tokio::task::spawn_blocking(move || {
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(&own) {
+                    std::fs::remove_dir_all(entry.path())?;
+                }
+            }
+            io::Result::Ok(())
+        });
+        // The database itself goes in any case.
+        let others = removed
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)));
         match tokio::fs::remove_dir_all(self.directory(id)).await {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+            _ => others,
         }
     }
 

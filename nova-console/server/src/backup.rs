@@ -369,20 +369,22 @@ async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result
                 blocking(move || {
                     remove(&target)?;
                     if !folder.is_dir() {
-                        return Ok(false);
+                        return Ok(None);
                     }
+                    // Nothing is written from now on, so the backup has everything from before.
+                    let at = in_seconds(time::now());
                     copy_folder(&folder, &target)?;
-                    Ok(true)
+                    Ok(Some(at))
                 })
                 .await
             })
             .await?;
-        if !copied {
+        let Some(at) = copied else {
             return Ok(None);
-        }
+        };
         let about = About {
             database,
-            at: in_seconds(time::now()),
+            at,
             kind: judge(app, database, was_running).await,
         };
         let (from, to, key) = (copy.clone(), packed.clone(), backups.key);

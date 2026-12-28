@@ -28,7 +28,7 @@ use crate::{
     activity::Event,
     backup::{self, Backups, OtherKey, Stored, Trouble, blocking, remove, stamp},
     db,
-    instances::{Obstacle, State},
+    instances::{Obstacle, SYSTEM, State},
     space::{self, NoRoom, Taken},
     time::{self, MINUTE},
 };
@@ -173,6 +173,23 @@ pub async fn find_lost(app: &App) -> anyhow::Result<Vec<Uuid>> {
         )
         .await?;
     drop(client);
+    let known: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
+    let strangers = blocking({
+        let root = root.clone();
+        move || {
+            finish_by_hand(&root, &known)?;
+            without_database(&root, &known)
+        }
+    });
+    // Only told, as it can also be Postgres that lacks something.
+    let strangers = strangers.await?;
+    if !strangers.is_empty() {
+        warn!(
+            folders = strangers.join(", "),
+            "these folders have data of databases that Postgres doesn't know. They are left as they are. If those were \
+             deleted, delete the folders too"
+        );
+    }
     let mut lost = Vec::new();
     for row in rows {
         let (id, created_at): (Uuid, i64) = (row.get(0), row.get(1));
@@ -203,6 +220,42 @@ pub async fn find_lost(app: &App) -> anyhow::Result<Vec<Uuid>> {
         }
     }
     Ok(lost)
+}
+
+/// The folders in `root` that are named after databases which aren't among the known ones.
+fn without_database(root: &Path, known: &[Uuid]) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        // A restore by hand adds something after the id.
+        let id = name
+            .split('.')
+            .next()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        if id.is_some_and(|id| id != SYSTEM && !known.contains(&id)) {
+            found.push(name);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Where a backup that was chosen by hand is, whole, until the folder from before is out of its way.
+fn chosen(root: &Path, id: Uuid) -> PathBuf {
+    root.join(format!("{id}.chosen"))
+}
+
+/// Ends restores by hand that were interrupted at their last step, when the folder from before was away already.
+fn finish_by_hand(root: &Path, known: &[Uuid]) -> anyhow::Result<()> {
+    for id in known {
+        let (from, to) = (chosen(root, *id), root.join(id.to_string()));
+        if from.is_dir() && !to.exists() {
+            fs::rename(&from, &to)?;
+            File::open(root)?.sync_all()?;
+            warn!(database = %id, "a restore by hand was interrupted at its end, and is finished now");
+        }
+    }
+    Ok(())
 }
 
 /// Restores all of them, some at the same time, and waits for the storage as long as that takes. `is_kept` says
@@ -680,12 +733,18 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
             bail!("{problem}");
         }
     }
+    // Under this name, the next start of the console finds it if this ends in between.
+    let chosen = chosen(root, id);
+    remove(&chosen)?;
+    fs::rename(&staging.unpacked, &chosen)?;
+    File::open(root)?.sync_all()?;
     if target.exists() {
         let kept = root.join(format!("{id}.before-{}", stamp(time::now())));
         fs::rename(&target, &kept)?;
         println!("The database as it was is in {}", kept.display());
     }
-    fs::rename(&staging.unpacked, &target)?;
+    fs::rename(&chosen, &target)?;
+    File::open(root)?.sync_all()?;
     staging.clear().await;
     // Only so that nobody takes it for an emptied one later.
     let noted = async {
