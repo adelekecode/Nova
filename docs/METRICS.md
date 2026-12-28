@@ -225,7 +225,8 @@ Only with the setting [`replication`](COMMANDS.md#replication).
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `nova_replication_role{role}` | gauge | 1 for the role that the server has: `primary`, `replica`, or `replaced` |
+| `nova_replication_role{role}` | gauge | 1 for the role that the server has: `primary`, `replica`, `handing_over`, or `replaced` |
+| `nova_replication_state_unstored` | gauge | 1 while the file `REPLICATION` [doesn't hold the state that this server keeps](guides/problems/state-unstored.md), which it writes again every second. A restart reads the file |
 | `nova_replication_position` | gauge | The number of the last change that is on the disk |
 | `nova_replicas` | gauge | Replicas that are connected. Only on a primary |
 | `nova_replica_lag_changes`, `nova_replica_lag_seconds` | gauge | How far a replica is behind its primary. On the primary, one for each `replica` |
