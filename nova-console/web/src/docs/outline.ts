@@ -6,6 +6,7 @@ export const OUTLINE = [
     ["charts", "Read your charts", "What the overview tells you, and how to ask about one metric"],
     ["query-data", "Query and see your data", "Ask in your own words, export, and watch points arrive"],
     ["dashboards", "Dashboards and saved queries", "Keep the charts you look at every day together"],
+    ["alerts", "Alerts", "Be told when a value is too high, too low, or missing"],
     ["import", "Import a file", "Numbers from a CSV or Excel file, without any code"],
     ["not-yet", "What Nova can't do yet", "Read this before you rely on it"],
   ]],

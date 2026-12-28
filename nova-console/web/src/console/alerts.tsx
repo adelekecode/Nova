@@ -1163,7 +1163,13 @@ const HELP: Record<Channel["kind"], ReactNode> = {
   webhook: (
     <>
       Nova sends JSON to this address, signed with the secret you'll see once
-      it's added. Only HTTPS addresses on the public internet.
+      it's added. Only HTTPS addresses on the public internet.{" "}
+      <Link
+        to="/docs/alerts#what-a-webhook-gets"
+        className="font-semibold text-accent hover:underline"
+      >
+        What it gets
+      </Link>
     </>
   ),
 };
