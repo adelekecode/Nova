@@ -73,7 +73,7 @@ is told so. Without the settings, those that had a backup wait for it, and the o
 ## Backups
 
 Every night at `BACKUP_HOUR` (UTC), the server backs up each database to the bucket in `BACKUP_BUCKET`, here the R2 bucket
-`nova-backups`, one after the other. It does so wherever it runs, once the `BACKUP_` settings are there. A database stops
+`nova-backups`, a few at a time. It does so wherever it runs, once the `BACKUP_` settings are there. A database stops
 for the seconds it takes to copy its folder, so that the copy is whole, and starts again. The copy is then compressed and
 encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
 
@@ -83,6 +83,9 @@ encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
   before this server could do that are still read, and are gone after 8 days.
 - **Locked for 7 days.** A rule of the bucket keeps anybody from deleting or replacing a backup in its first week, even
   the VPS. A server that was broken into can't take the backups with it.
+- **Made up for.** What fails is tried again three more times in the same night, 15 minutes apart. If the server wasn't
+  there at that hour, or was replaced during it, it makes the missing backups 5 minutes after its next start. A database
+  gets one a night at most, and none has to stop while the storage can't be reached.
 - **Confirmed.** After each one, the server asks the storage for its size. Only then it counts as a backup.
 - **Deleted after 8 days.** Another rule of the bucket does that, so there are always the last 7 or 8 nights.
 - **The last good one stays.** The rules of the bucket don't know whether a backup is any good. So on each night on which
@@ -127,8 +130,8 @@ The bucket and both rules exist already for the hosted console. What is left:
 2. The other `BACKUP_` settings are in `nova-console/deploy/.env` on the computer where this was set up. Copy that file
    to the VPS, as step 2.2 says.
 
-`docker compose logs server | grep backed` shows each night's backups. To try it right away, set `BACKUP_HOUR` to the
-next hour and run `sh update.sh`.
+`docker compose logs server | grep backed` shows each night's backups. The first ones come 5 minutes after the
+first start with the settings.
 
 To back up one database at once, with the server stopped:
 

@@ -12,7 +12,10 @@ use std::{
     fs::{self, File, TryLockError},
     io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,9 +29,11 @@ use chacha20poly1305::{
     },
 };
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use reqwest::{Method, header::CONTENT_LENGTH};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
@@ -38,6 +43,7 @@ use crate::{
     instances::{SYSTEM, State, size_of},
     space,
     time::{self, DAY, HOUR},
+    together::together,
 };
 
 /// The beginning of every backup, so that a wrong file is recognized. After it come the mark of the key, the nonce, and
@@ -54,8 +60,20 @@ const PART: usize = 64 * 1024;
 const TAG: usize = 16;
 /// The nonce of XChaCha20, without the bytes that count the parts.
 const NONCE: usize = 19;
-/// Large databases take a while to send.
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
+/// A transfer can take as long as it needs, as long as something moves in this time.
+const STALLED_AFTER: Duration = Duration::from_secs(60);
+/// Only so that nothing goes on forever.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(86_400);
+/// The storage copies within itself.
+const COPY_TIMEOUT: Duration = Duration::from_secs(600);
+/// Backups on their way at the same time. Each needs a buffer of a few KB, and its packed file on the disk. They are
+/// packed one after the other, as that takes the processor from the databases.
+const SENT_AT_ONCE: usize = 4;
+/// How often a night tries what failed, and how long it waits before each. Most troubles of a storage are over by then.
+const ATTEMPTS: u32 = 4;
+const TRIED_AGAIN_AFTER: Duration = Duration::from_secs(15 * 60);
+/// After a start, the databases start first, and those that are lost get their backups.
+const SETTLES: Duration = Duration::from_secs(5 * 60);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the storage is asked whether it has a new backup, if it doesn't answer.
 const CONFIRM_TRIES: u32 = 3;
@@ -133,7 +151,8 @@ impl Backups {
     }
 }
 
-/// Backs up every database each night, one after the other.
+/// Backs up every database each night, a few at a time. What a night left out is made up for: later in the same night if
+/// something failed, and after the next start if the console wasn't there.
 pub async fn keep(app: Arc<App>) {
     let Some(backups) = &app.config.backups else {
         return;
@@ -144,66 +163,144 @@ pub async fn keep(app: Arc<App>) {
             "it wasn't noted since when there should be backups"
         );
     }
+    tokio::time::sleep(part_of_day(SETTLES)).await;
+    let mut is_first = true;
     loop {
-        let wait = until(backups.hour, time::now(), day());
-        tokio::time::sleep(Duration::from_millis(wait.unsigned_abs())).await;
-        let databases = app.cache.databases();
-        let (mut done, mut failed) = (0_i32, 0_i32);
-        for database in databases.into_iter().filter(|id| *id != SYSTEM) {
-            let mut made = None;
-            match back_up(&app, backups, database).await {
-                Ok(Some(stored)) => {
-                    done += 1;
-                    info!(%database, name = stored.name, bytes = stored.bytes, "backed up");
-                    let (damaged, whole): (&[Uuid], &[Uuid]) = match stored.kind {
-                        Kind::Damaged => (&[database], &[]),
-                        Kind::Whole => (&[], &[database]),
-                        Kind::Broken | Kind::Unchecked => (&[], &[]),
-                    };
-                    if let Err(error) = note_known(&app, database, stored.at).await {
-                        warn!(%database, error = format!("{error:#}"), "it wasn't noted that a database has a backup");
-                    }
-                    if let Err(error) = damage::note(&app, damaged, whole).await {
-                        warn!(%database, error = format!("{error:#}"), "it wasn't noted whether a database is damaged");
-                    }
-                    made = Some(stored);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    failed += 1;
-                    let error = format!("{error:#}");
-                    warn!(%database, error, "a database wasn't backed up");
-                    let what = "It wasn't backed up";
-                    app.instances.reports.add(database, what, &error);
-                }
+        let now = time::now();
+        let next = now + until(backups.hour, now, day());
+        keep_night(&app, backups, next - day(), next, is_first).await;
+        is_first = false;
+        let wait = u64::try_from(next - time::now()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+}
+
+/// Backs up every database that has no backup since `since`, and tries those that fail again before `next`.
+async fn keep_night(app: &App, backups: &Backups, since: i64, next: i64, is_first: bool) {
+    let mut done = 0;
+    for attempt in 1..=ATTEMPTS {
+        let due = match due(app, since).await {
+            Ok(due) => due,
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "Postgres doesn't say which databases need a backup, so all of them get one"
+                );
+                let all = app.cache.databases().into_iter();
+                all.filter(|id| *id != SYSTEM).collect()
             }
-            let good = match made {
-                Some(made) if made.kind == Kind::Whole => Ok(Some(made.at)),
-                // Also if there is none from tonight at all: the older ones get older all the same.
-                _ => {
-                    let is_lost = app.instances.is_lost(database);
-                    keep_last_good(&app.http, backups, database, is_lost).await
-                }
-            };
-            let good = good.map_err(|error| {
-                let error = format!("{error:#}");
-                warn!(%database, error, "the last good backup can't be looked after, and is tried again next night");
-                let what = "Its last good backup couldn't be looked after";
-                app.instances.reports.add(database, what, &error);
-                error
-            });
-            if let Err(error) = note_good(&app, database, good).await {
-                warn!(%database, error = format!("{error:#}"), "the time of the last good backup wasn't noted");
-            }
+        };
+        // Right after a start, that only means that the night before was complete.
+        if due.is_empty() && (is_first || attempt > 1) {
+            return;
         }
+        let (stored, failed) = back_up_all(app, backups, due).await;
+        done += stored;
         info!(done, failed, "the backups of tonight are finished");
-        if let Err(error) = note_night(&app, done, failed).await {
+        if let Err(error) = note_night(app, done, failed).await {
             warn!(
                 error = format!("{error:#}"),
                 "the end of the night wasn't noted"
             );
         }
+        let pause = part_of_day(TRIED_AGAIN_AFTER);
+        let resumes = time::now() + i64::try_from(pause.as_millis()).unwrap_or(i64::MAX / 2);
+        if failed == 0 || attempt == ATTEMPTS || resumes >= next {
+            return;
+        }
+        tokio::time::sleep(pause).await;
     }
+}
+
+/// The databases that were there at that time and have no backup since then.
+async fn due(app: &App, since: i64) -> anyhow::Result<Vec<Uuid>> {
+    let client = app.postgres.get().await?;
+    let query = "SELECT id FROM databases
+                 WHERE created_at < to_timestamp($1::bigint / 1000.0)
+                     AND (backup_at IS NULL OR backup_at < to_timestamp($1::bigint / 1000.0))
+                 ORDER BY backup_at NULLS FIRST";
+    let rows = client.query(query, &[&since]).await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Returns how many were stored, and how many weren't.
+async fn back_up_all(app: &App, backups: &Backups, due: Vec<Uuid>) -> (i32, i32) {
+    // No database has to stop for a storage that takes nothing. This one has no backups, so the answer is short.
+    let storage = list(&app.http, backups, SYSTEM).await;
+    let problem = storage.err().map(|trouble| trouble.to_string());
+    let packing = Semaphore::new(1);
+    let all = due.into_iter().map(|database| {
+        let (problem, packing) = (problem.as_deref(), &packing);
+        async move { back_up_and_note(app, backups, database, problem, packing).await }
+    });
+    let results = together(SENT_AT_ONCE, all.collect()).await;
+    let count = |wanted: bool| {
+        let found = results.iter().filter(|stored| **stored == Some(wanted));
+        i32::try_from(found.count()).unwrap_or(i32::MAX)
+    };
+    (count(true), count(false))
+}
+
+/// Backs up one database, and looks after its last good backup. Returns whether that worked, or `None` if it has no
+/// files. With a `problem` of the storage, it is only noted.
+async fn back_up_and_note(
+    app: &App,
+    backups: &Backups,
+    database: Uuid,
+    problem: Option<&str>,
+    packing: &Semaphore,
+) -> Option<bool> {
+    let result = match problem {
+        Some(problem) => Err(anyhow::anyhow!("{problem}")),
+        None => back_up(app, backups, database, packing).await,
+    };
+    let (mut made, mut stored_one) = (None, None);
+    match result {
+        Ok(Some(stored)) => {
+            stored_one = Some(true);
+            info!(%database, name = stored.name, bytes = stored.bytes, "backed up");
+            let (damaged, whole): (&[Uuid], &[Uuid]) = match stored.kind {
+                Kind::Damaged => (&[database], &[]),
+                Kind::Whole => (&[], &[database]),
+                Kind::Broken | Kind::Unchecked => (&[], &[]),
+            };
+            if let Err(error) = note_known(app, database, stored.at).await {
+                warn!(%database, error = format!("{error:#}"), "it wasn't noted that a database has a backup");
+            }
+            if let Err(error) = damage::note(app, damaged, whole).await {
+                warn!(%database, error = format!("{error:#}"), "it wasn't noted whether a database is damaged");
+            }
+            made = Some(stored);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            stored_one = Some(false);
+            let error = format!("{error:#}");
+            warn!(%database, error, "a database wasn't backed up");
+            let what = "It wasn't backed up";
+            app.instances.reports.add(database, what, &error);
+        }
+    }
+    let good = match (made, problem) {
+        (Some(made), _) if made.kind == Kind::Whole => Ok(Some(made.at)),
+        (_, Some(problem)) => Err(anyhow::anyhow!("{problem}")),
+        // Also if there is none from tonight at all: the older ones get older all the same.
+        _ => {
+            let is_lost = app.instances.is_lost(database);
+            keep_last_good(&app.http, backups, database, is_lost).await
+        }
+    };
+    let good = good.map_err(|error| {
+        let error = format!("{error:#}");
+        warn!(%database, error, "the last good backup can't be looked after, and is tried again later");
+        let what = "Its last good backup couldn't be looked after";
+        app.instances.reports.add(database, what, &error);
+        error
+    });
+    if let Err(error) = note_good(app, database, good).await {
+        warn!(%database, error = format!("{error:#}"), "the time of the last good backup wasn't noted");
+    }
+    stored_one
 }
 
 /// Milliseconds until `hour` o'clock in UTC, always ahead.
@@ -227,6 +324,12 @@ fn day() -> i64 {
         return day;
     }
     DAY
+}
+
+/// The same part of a day, however long a day is.
+fn part_of_day(time: Duration) -> Duration {
+    let ms = i64::try_from(time.as_millis()).unwrap_or(DAY);
+    Duration::from_millis((ms * day() / DAY).unsigned_abs())
 }
 
 /// Stores the last good backup of a database again if the bucket would delete it soon. Returns when it was made, or
@@ -348,13 +451,19 @@ async fn judge(app: &App, database: Uuid, was_running: bool) -> Kind {
 }
 
 /// Returns the backup, or `None` for a database without files yet.
-async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result<Option<Stored>> {
+async fn back_up(
+    app: &App,
+    backups: &Backups,
+    database: Uuid,
+    packing: &Semaphore,
+) -> anyhow::Result<Option<Stored>> {
+    let place = packing.acquire().await?;
     let root = app.instances.root().to_owned();
     let staging = root.join(".backups");
     let copy = staging.join(database.to_string());
     let packed = staging.join(format!("{database}.nbk"));
     // Before the database stops for it. What can't be compressed needs its whole size twice, next to the database.
-    let _room = blocking(move || {
+    let room = blocking(move || {
         let needed = size_of(&root.join(database.to_string())).saturating_mul(2);
         room_for(&root, needed)
     })
@@ -394,6 +503,8 @@ async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result
             remove(&from)
         })
         .await?;
+        // What is packed is on the disk now, so the free space is without it.
+        drop((room, place));
         let sent = send(&app.http, backups, &about, &packed).await;
         Ok(Some(sent?))
     }
@@ -832,21 +943,48 @@ async fn upload(
     file: &Path,
 ) -> anyhow::Result<u64> {
     let bytes = tokio::fs::metadata(file).await?.len();
+    let sent = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&sent);
     let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::open(file).await?);
+    let stream = stream.inspect(move |part| {
+        let bytes = part.as_ref().map_or(0, |part| part.len());
+        counted.fetch_add(bytes as u64, Ordering::Relaxed);
+    });
     let (url, headers) = sign(backups, &Method::PUT, Some(name), &[], time::now())?;
-    let response = http
+    let request = http
         .put(url)
         .headers(headers)
         .header(CONTENT_LENGTH, bytes)
         .body(reqwest::Body::wrap_stream(stream))
         .timeout(TRANSFER_TIMEOUT)
-        .send()
-        .await?;
+        .send();
+    let response = while_it_moves(STALLED_AFTER, request, || sent.load(Ordering::Relaxed)).await;
+    let response = response.context("the storage stopped taking it")??;
     if !response.status().is_success() {
         // Not all that it says, as that can name keys.
         bail!("{}", Trouble::from(response).await);
     }
     Ok(bytes)
+}
+
+/// Waits for `work`, unless what `moved` counts stays the same for so long. Then it returns `None`.
+async fn while_it_moves<T>(
+    patience: Duration,
+    work: impl Future<Output = T>,
+    moved: impl Fn() -> u64,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    let mut before = None;
+    loop {
+        if let Ok(result) = tokio::time::timeout(patience, &mut work).await {
+            return Some(result);
+        }
+        let now = moved();
+        if before == Some(now) {
+            return None;
+        }
+        before = Some(now);
+    }
 }
 
 /// Why a backup can't be had.
@@ -1066,7 +1204,7 @@ async fn copy(
         Some(&source),
     )?;
     let request = http.put(url).headers(headers).header(CONTENT_LENGTH, 0);
-    let response = request.timeout(TRANSFER_TIMEOUT).send().await?;
+    let response = request.timeout(COPY_TIMEOUT).send().await?;
     if !response.status().is_success() {
         bail!("{}", Trouble::from(response).await);
     }
@@ -1100,21 +1238,24 @@ pub async fn download(
     use tokio::io::AsyncWriteExt;
     let (url, headers) = sign(backups, &Method::GET, Some(name), &[], time::now())?;
     let request = http.get(url).headers(headers).timeout(TRANSFER_TIMEOUT);
-    let mut response = match request.send().await {
-        Ok(response) if response.status().is_success() => response,
-        Ok(response) => return Ok(Err(Trouble::from(response).await)),
-        Err(error) => return Ok(Err(error.into())),
+    let stalled = || Trouble::Unreachable("the storage stopped sending it".to_owned());
+    let mut response = match tokio::time::timeout(STALLED_AFTER, request.send()).await {
+        Ok(Ok(response)) if response.status().is_success() => response,
+        Ok(Ok(response)) => return Ok(Err(Trouble::from(response).await)),
+        Ok(Err(error)) => return Ok(Err(error.into())),
+        Err(_) => return Ok(Err(stalled())),
     };
     let mut out = tokio::fs::File::create(file).await?;
     let mut bytes = 0;
     loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
+        match tokio::time::timeout(STALLED_AFTER, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 out.write_all(&chunk).await?;
                 bytes += chunk.len() as u64;
             }
-            Ok(None) => break,
-            Err(error) => return Ok(Err(error.into())),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return Ok(Err(error.into())),
+            Err(_) => return Ok(Err(stalled())),
         }
     }
     out.sync_all().await?;
@@ -1423,6 +1564,23 @@ mod tests {
         assert_eq!(until(3, 0, DAY), three);
         assert_eq!(until(3, three, DAY), DAY);
         assert_eq!(until(3, three + 1, DAY), DAY - 1);
+    }
+
+    #[tokio::test]
+    async fn only_what_stands_still_is_given_up() {
+        let (patience, moved) = (Duration::from_millis(100), AtomicU64::new(0));
+        let count = || moved.load(Ordering::Relaxed);
+        // It takes much longer than that, but something moves all the time.
+        let slow = async {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                moved.fetch_add(1, Ordering::Relaxed);
+            }
+            "done"
+        };
+        assert_eq!(while_it_moves(patience, slow, count).await, Some("done"));
+        let stuck = std::future::pending::<()>();
+        assert_eq!(while_it_moves(patience, stuck, count).await, None);
     }
 
     #[test]

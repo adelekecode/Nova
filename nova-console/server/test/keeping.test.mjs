@@ -257,6 +257,35 @@ test("restoring the last good backup brings everything back", async () => {
   await until("a whole database", async () => (await about(damaged)).damage === null);
 });
 
+test("a night that was missed is made up for, and what fails is tried again in the same night", async () => {
+  await stopConsole();
+  // A day of ten minutes, whose night was a moment ago, so that the next one is far away.
+  const day = 600_000, hour = Math.floor((Date.now() % day) / (day / 24));
+  const others = [damaged, broken, stopped].map(({ id }) => `'${id}'`);
+  sql(`UPDATE databases SET backup_at = now() - interval '1 day'; UPDATE databases SET backup_at = now() + interval '1 hour' WHERE id IN (${others})`);
+  const startedAt = Date.now(), from = backupsOf(healthy);
+  storage.mode = "refusing";
+  await startConsole(true, { TEST_DAY_MS: `${day}`, BACKUP_HOUR: `${hour}` });
+  const ends = () => log.split("\n").filter((line) => line.includes("the backups of tonight are finished"));
+  await until("a first attempt", () => ends().length > 0);
+  assert.match(ends()[0], /done=0 failed=1/);
+  // Nobody stops a database for a storage that takes nothing.
+  assert.equal(log.split("\n").filter((line) => line.includes("a database is running") && line.includes(healthy.id)).length, 1);
+  storage.mode = "normal";
+  await until("a second attempt", () => ends().length > 1);
+  assert.match(ends()[1], /done=1 failed=0/);
+  const made = backupsOf(healthy).filter((name) => !from.includes(name));
+  assert.equal(made.length, 1, `${made}`);
+  assert.ok(timeOf(made[0]) >= startedAt - 1000);
+
+  // After one more start, there is nothing to make up for.
+  await stopConsole();
+  await startConsole(true, { TEST_DAY_MS: `${day}`, BACKUP_HOUR: `${hour}` });
+  await inState(healthy, "running");
+  await sleep(4000);
+  assert.deepEqual(ends(), []);
+});
+
 test("without room for its backup, a database goes on, and its last good one is kept", async () => {
   // One that is lost and waits, whose only backup is none that counts as good.
   const waiting = await databaseOf("waiting", 9);
