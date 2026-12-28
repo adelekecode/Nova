@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     App,
+    answers::name_bytes,
     auth::User,
     databases,
     error::{ApiError, ApiResult},
@@ -37,6 +38,8 @@ const MAX_WATCHERS: usize = 10;
 const STEP: Duration = Duration::from_millis(250);
 /// What fits into one message. Of more, the newest are shown and the others counted.
 const MAX_POINTS: usize = 1000;
+/// The names of the series in one message, which has them for each point.
+const MAX_NAME_BYTES: usize = 512 * 1024;
 /// Companies between here and the browser end connections that are quiet for longer.
 const QUIET: Duration = Duration::from_secs(20);
 /// Then the website connects again, which checks again whether somebody is signed in.
@@ -126,6 +129,7 @@ async fn pass_on(
                 if waiting.is_empty() && !is_behind && last_sent.elapsed() < QUIET {
                     continue;
                 }
+                left_out += drop_too_long(&mut waiting);
                 let points: Vec<_> = waiting.drain(..).map(|(series, point)| {
                     let labels: Vec<_> = series.labels.iter().collect();
                     json!({
@@ -152,6 +156,18 @@ async fn pass_on(
 /// Keeps as many points as a message can have, and returns how many are gone.
 fn drop_oldest(points: &mut Points) -> usize {
     let too_many = points.len().saturating_sub(MAX_POINTS);
+    points.drain(..too_many);
+    too_many
+}
+
+/// Keeps the newest points whose names fit into a message, and returns how many are gone.
+fn drop_too_long(points: &mut Points) -> usize {
+    let mut bytes = 0;
+    let fitting = points.iter().rev().take_while(|(series, _)| {
+        bytes += name_bytes(series);
+        bytes <= MAX_NAME_BYTES
+    });
+    let too_many = points.len() - fitting.count();
     points.drain(..too_many);
     too_many
 }
@@ -188,5 +204,15 @@ mod tests {
         assert_eq!(waiting.len(), MAX_POINTS);
         assert_eq!(waiting[0].1.timestamp, 5);
         assert_eq!(drop_oldest(&mut waiting), 0);
+        assert_eq!(drop_too_long(&mut waiting), 0);
+
+        // Long names, of which only some fit.
+        let long = format!("cpu{{host=\"{}\"}}", "h".repeat(12_000));
+        let long: SeriesKey = long.parse().unwrap();
+        for (series, _) in &mut waiting {
+            *series = long.clone();
+        }
+        assert_eq!(drop_too_long(&mut waiting), MAX_POINTS - 43);
+        assert_eq!(waiting[0].1.timestamp, 5 + 1000 - 43);
     }
 }

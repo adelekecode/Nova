@@ -6,13 +6,14 @@ use axum::{
     Json,
     extract::{FromRequestParts, State},
     http::{StatusCode, header, request::Parts},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     App,
+    answers::Page,
     command::{self, Access, Question},
     error::{ApiError, ApiResult, Body},
     instances::Instance,
@@ -112,9 +113,10 @@ pub async fn query(
         }
     };
     let answer = command::run(&instance, &command, Access::Read).await?;
-    Ok(if is_table {
-        Json(answer.into_table()).into_response()
+    let page = if is_table {
+        answer.into_table().await?
     } else {
-        Json(answer).into_response()
-    })
+        Page::Answer(answer)
+    };
+    page.send().await
 }

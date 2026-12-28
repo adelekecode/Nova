@@ -15,6 +15,12 @@ The assistant writes the query, runs it, and explains the result. The query is a
 
 Not every console has an assistant. If you don't see the button, whoever runs this one hasn't set it up.
 
+## What counts as a question
+
+A question counts when you ask it, also if you don't wait for the answer. That includes one that needs too many steps, or that the assistant declines.
+
+It doesn't count if it fails for another reason, for example because the assistant is busy or can't be reached. If this happens again and again, the assistant stops for the day, because each try costs something. The same limit holds for unusually long questions together.
+
 ## Write a query yourself
 
 Type in the line at the top. Suggestions show what can come next: Tab completes, and Enter runs. The arrow up brings back earlier queries. On the left are all metrics, and choosing one shows its last hour.

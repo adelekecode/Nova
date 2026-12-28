@@ -24,6 +24,8 @@ pub struct Config {
     pub claude: Option<Claude>,
     pub nova_server: PathBuf,
     pub data_dir: PathBuf,
+    /// For all answers together, if it isn't chosen from the memory that there is.
+    pub answers_memory_bytes: Option<usize>,
     /// `None` without `BACKUP_URL`.
     pub backups: Option<crate::backup::Backups>,
     pub billing: Option<Billing>,
@@ -185,6 +187,18 @@ impl Config {
             claude,
             nova_server: or("NOVA_SERVER", "../target/release/nova-server").into(),
             data_dir: or("DATA_DIR", "data").into(),
+            answers_memory_bytes: setting("ANSWERS_MEMORY_BYTES")
+                .map(|bytes| {
+                    bytes
+                        .trim()
+                        .parse()
+                        .ok()
+                        .filter(|bytes| *bytes >= 1024 * 1024)
+                })
+                .map(|bytes| {
+                    bytes.context("ANSWERS_MEMORY_BYTES is a number of bytes, at least 1048576")
+                })
+                .transpose()?,
             backups: crate::backup::Backups::load(setting)?,
             billing: Billing::load()?,
         })
