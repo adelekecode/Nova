@@ -640,6 +640,15 @@ Nova has not had a release yet.
   copies of damaged logs that it could delete, and if there were none or deleting them failed, it looked again at once.
   The same happened when neither merging segments nor moving points from memory to disk worked. Now it waits between
   attempts.
+- **Two replicas can get their first copy in the same second.** The second one was refused before if the first copy was
+  still being sent, and asked again a second later.
+- **Writes go on while a rollup makes its values durable.** With `durability = "fast"`, every write waited for the disk
+  once for each rollup and period before.
+- **After a failure of the disk, a rollup counts its values as stored only once they are in segments.** Until then, it
+  doesn't record that it is done with their points.
+- **Writes and queries no longer wait for every series when points begin to move to disk.** Before, Nova gave back unused
+  memory of all series at once then, and nothing else went on meanwhile, so the wait grew with the number of series.
+  Now a background thread does that for a few series at a time.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

@@ -354,7 +354,7 @@ exact, but none of them meets the condition. Parts stay at a fixed 4 MiB, as in 
 
 This is built, except for one part: log N+1 isn't created ahead of time, but at the switch. So the syncs of the new file
 and of its directory still happen while writes wait, and only that of the old log, which can have the most to write,
-doesn't.
+doesn't. For the same reason, the position is durable with the start of log N+1 for now.
 
 Before, a new log started with three syncs while writes waited for the lock of the log: the old log with its end, the
 new file with its start, and the directory with its name. Each can wait behind a part of a merge on its way to the disk.

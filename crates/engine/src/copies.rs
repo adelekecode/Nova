@@ -74,6 +74,8 @@ impl Engine {
         let now = shared.now().wall;
         let name = format!("copy-{}", name_at(now));
         let running = shared.backups.start(&directory, &name, now)?;
+        // A copy stays until it was sent, and another replica can ask in the same second. No other copy begins now.
+        let name = free_name(&directory, &name)?;
         let report = shared.back_up_twice(&directory, &name, Instant::now());
         drop(running);
         let report = report?;
@@ -248,6 +250,20 @@ impl Engine {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(at(&copy.path, error)),
             _ => Ok(()),
         }
+    }
+}
+
+/// Returns the name, with a count after it if there is a copy with that name.
+fn free_name(directory: &Path, name: &str) -> Result<String, EngineError> {
+    let mut free = name.to_owned();
+    let mut count = 1;
+    loop {
+        let path = directory.join(&free);
+        if !path.try_exists().map_err(|error| at(&path, error))? {
+            return Ok(free);
+        }
+        count += 1;
+        free = format!("{name}-{count}");
     }
 }
 

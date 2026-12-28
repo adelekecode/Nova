@@ -1516,9 +1516,13 @@ impl Checkpointer {
 
     /// Moves every sealed segment to disk, oldest first.
     fn checkpoint(&mut self) -> Result<(), EngineError> {
+        // First, because the disk can fail or be slow, and then memory is needed most.
+        self.shared.release_unused();
         // An earlier attempt may have stopped between these steps.
         self.commit()?;
         loop {
+            // Others can have been sealed while the last one was written.
+            self.shared.release_unused();
             let Some(sealed) = self.shared.read_memory().oldest_sealed() else {
                 return Ok(());
             };

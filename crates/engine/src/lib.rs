@@ -195,6 +195,8 @@ struct Shared {
     /// (RFC 0012). Until then nothing in the active log counts as synchronized. Locked after the log, and briefly, so
     /// that the thread that moves points to disk can make that log durable without the log.
     previous: Mutex<Option<PendingLog>>,
+    /// Locked while sealed segments give back unused memory, see [`Shared::release_unused`].
+    releasing: Mutex<()>,
     /// One more than the number of the log whose points the thread that moves points to disk wants moved, or 0. It
     /// notes that when a write holds the log at the time, and the next write that holds the log moves them.
     move_wanted: AtomicU64,
@@ -1195,6 +1197,7 @@ impl Engine {
             opened: Instant::now(),
             log: Mutex::new(active),
             previous: Mutex::new(previous),
+            releasing: Mutex::default(),
             move_wanted: AtomicU64::new(0),
             files: Mutex::new(Files::new(store)),
             unsynced: Mutex::default(),
@@ -1232,8 +1235,7 @@ impl Engine {
         engine.shared.write_memory().limit_series(limits.series);
         engine.shared.sync_after_start();
         engine.roller = Some(Roller::start(Arc::clone(&engine.shared))?);
-        let is_fast = durability == Durability::Fast;
-        let syncer = durability::start_syncer(Arc::clone(&engine.shared), is_fast);
+        let syncer = durability::start_syncer(Arc::clone(&engine.shared));
         engine.syncer = Some(syncer.map_err(WalError::from)?);
         Ok(engine)
     }
@@ -2773,12 +2775,40 @@ impl Shared {
         Ok(())
     }
 
+    /// Gives back the memory that sealed segments reserved for more points. It takes time for each series, so writes and
+    /// queries go on after every few of them. A segment that a query reads is left for the next time.
+    fn release_unused(&self) {
+        /// How many series give back memory before writes and queries can go on.
+        const SERIES_PER_LOCK: usize = 1024;
+
+        // Two at once would keep each other from it. The second one waits, because it needs the memory now.
+        let releasing = self.releasing.lock();
+        let _releasing = releasing.unwrap_or_else(PoisonError::into_inner);
+        let unused = self.read_memory().with_unused();
+        for (number, segment) in unused {
+            let series: Vec<_> = segment.series().collect();
+            // It can only change while nothing else uses it.
+            drop(segment);
+            let is_done = series
+                .chunks(SERIES_PER_LOCK)
+                .all(|series| self.write_memory().release_unused(number, series));
+            if is_done {
+                self.write_memory().note_no_unused(number);
+            }
+        }
+    }
+
     /// Tries to free a number of bytes for points and new series by waiting for points to move to disk. If that can't help,
     /// because the indexes of segments take up the memory, waits for segments to be merged.
     ///
     /// Returns whether that worked. The room can be gone again right afterwards, because the index of a segment can
     /// take up more than its points did. Fails if the log can't be synchronized before waiting.
     fn make_room(&self, log: &mut ActiveLog, bytes: usize) -> Result<bool, WalError> {
+        if self.read_memory().has_room(bytes) {
+            return Ok(true);
+        }
+        // What sealed segments have left over needs no disk.
+        self.release_unused();
         if self.read_memory().has_room(bytes) {
             return Ok(true);
         }
