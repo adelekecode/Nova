@@ -307,6 +307,50 @@ pub mod watch {
         !watchers.is_empty()
     }
 
+    /// What a log otherwise gets from chance and from the clock of the system.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Given {
+        /// The salt of a log that is created.
+        pub salt: u32,
+        /// The time in all marks, in Unix milliseconds.
+        pub time_ms: i64,
+    }
+
+    /// Is called with the path of a log, and whether it is being created.
+    type LogWatcher = dyn Fn(&Path, bool) -> Option<Given> + Send + Sync;
+
+    static LOG_WATCHERS: RwLock<Vec<Arc<LogWatcher>>> = RwLock::new(Vec::new());
+
+    /// Calls a function whenever a log is created or opened, until the returned value is dropped. Logs for which it
+    /// returns something have the same bytes after the same writes.
+    pub fn watch_logs(
+        watcher: impl Fn(&Path, bool) -> Option<Given> + Send + Sync + 'static,
+    ) -> LogWatch {
+        let watcher: Arc<LogWatcher> = Arc::new(watcher);
+        let mut watchers = LOG_WATCHERS.write().unwrap_or_else(PoisonError::into_inner);
+        watchers.push(Arc::clone(&watcher));
+        LogWatch(watcher)
+    }
+
+    /// Ends what [`watch_logs`] started when it is dropped.
+    #[must_use]
+    pub struct LogWatch(Arc<LogWatcher>);
+
+    impl Drop for LogWatch {
+        fn drop(&mut self) {
+            let mut watchers = LOG_WATCHERS.write().unwrap_or_else(PoisonError::into_inner);
+            watchers.retain(|watcher| !Arc::ptr_eq(watcher, &self.0));
+        }
+    }
+
+    pub(crate) fn given(path: &Path, is_new: bool) -> Option<Given> {
+        let watchers = LOG_WATCHERS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        watchers.iter().find_map(|watcher| watcher(path, is_new))
+    }
+
     /// Is called after each [`super::step`]: with the path that changed.
     type StepWatcher = dyn Fn(&Path) + Send + Sync;
 
