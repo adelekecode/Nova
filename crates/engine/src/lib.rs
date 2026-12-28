@@ -45,6 +45,8 @@ mod rollups;
 mod segments;
 mod snapshot;
 mod told;
+#[cfg(test)]
+mod unusable_retry_tests;
 mod utc;
 mod view;
 

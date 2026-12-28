@@ -2,7 +2,9 @@
 
 use std::{fs, path::Path, sync::Arc};
 
-use nova_storage::{MAX_START_NUMBER, Segment, SegmentStore, StorageError, segment_version};
+use nova_storage::{
+    MAX_START_NUMBER, Segment, SegmentStore, StorageError, UnusableTry, segment_version,
+};
 use tempfile::tempdir;
 
 use crate::layout::{
@@ -654,4 +656,139 @@ fn the_version_of_a_file_that_is_no_segment_isnt_known() {
     fs::write(&path, b"NOVA").unwrap();
     let error = segment_version(&path).unwrap_err();
     assert!(error.to_string().contains("too short"), "{error}");
+}
+
+/// A store with three segments of one point each, whose files `lost` (counted from 0) were moved to `kept` before it was
+/// opened, also with the copies of their indexes for those in `without_index`. Returns the paths of the segments.
+fn with_lost(
+    directory: &Path,
+    kept: &Path,
+    lost: &[usize],
+    without_index: &[usize],
+) -> (SegmentStore, Vec<std::path::PathBuf>) {
+    let mut store = SegmentStore::open(directory).unwrap();
+    for value in [1.0, 2.0, 3.0] {
+        let segment = Arc::new(write_segment(&mut store, &one_point(value)));
+        store.commit(&[segment], 1).unwrap();
+    }
+    let all: Vec<_> = paths(store.segments())
+        .into_iter()
+        .map(Path::to_owned)
+        .collect();
+    drop(store);
+    for &lost in lost {
+        let path = &all[lost];
+        fs::rename(path, kept.join(path.file_name().unwrap())).unwrap();
+    }
+    for &lost in without_index {
+        fs::remove_file(all[lost].with_extension("index")).unwrap();
+    }
+    let store = SegmentStore::open(directory).unwrap();
+    assert_eq!(store.unusable().len(), lost.len());
+    (store, all)
+}
+
+/// Puts the file of a segment back.
+fn put_back(kept: &Path, path: &Path) {
+    fs::rename(kept.join(path.file_name().unwrap()), path).unwrap();
+}
+
+/// Opens again the segments that can't be read, as a store that isn't held meanwhile does.
+fn open_again(store: &SegmentStore) -> Vec<nova_storage::Reopened> {
+    let tries = store.unusable_to_try();
+    tries.into_iter().map(UnusableTry::open).collect()
+}
+
+/// Segments that were opened again without the store take their places among those that can be read, also when an
+/// older one still can't be read.
+#[test]
+fn segments_opened_again_without_the_store_take_their_places() {
+    let (directory, kept) = (tempdir().unwrap(), tempdir().unwrap());
+    let (mut store, all) = with_lost(directory.path(), kept.path(), &[0, 1], &[]);
+    put_back(kept.path(), &all[1]);
+    let reopened = open_again(&store);
+    let back = store.put_reopened(reopened, Arc::new);
+    assert_eq!(paths(&back), [all[1].as_path()]);
+    assert_eq!(
+        paths(store.segments()),
+        [all[1].as_path(), all[2].as_path()]
+    );
+    // The one that is still missing keeps its error, and comes back later before the others.
+    let [still] = store.unusable() else {
+        panic!("{:?}", store.unusable());
+    };
+    assert!(matches!(&still.error, StorageError::MissingSegment(path) if *path == all[0]));
+    put_back(kept.path(), &all[0]);
+    let reopened = open_again(&store);
+    assert_eq!(store.put_reopened(reopened, Arc::new).len(), 1);
+    assert_eq!(
+        paths(store.segments()),
+        [&all[0], &all[1], &all[2]].map(|path| path.as_path())
+    );
+    assert_holds(&store.segments()[0], &one_point(1.0));
+}
+
+/// What was found without the store is left out for a segment that is gone by the time it goes in place: merged or
+/// deleted with what the copy of its index says, given up or deleted by its number, or read again meanwhile.
+#[test]
+fn a_segment_opened_again_goes_in_place_only_if_it_is_still_the_one_that_was_tried() {
+    // Removed with the copy of its index, as an expiry, a deletion, or a merge that keeps none of its points does.
+    let (directory, kept) = (tempdir().unwrap(), tempdir().unwrap());
+    let (mut store, all) = with_lost(directory.path(), kept.path(), &[0], &[]);
+    put_back(kept.path(), &all[0]);
+    let reopened = open_again(&store);
+    let index = Arc::clone(store.unusable()[0].index.as_ref().unwrap());
+    store.remove(&[index]).unwrap();
+    assert!(store.put_reopened(reopened, Arc::new).is_empty());
+    assert_eq!(
+        paths(store.segments()),
+        [all[1].as_path(), all[2].as_path()]
+    );
+    assert!(store.unusable().is_empty());
+
+    // Removed by its number alone, as giving it up does when nothing is known of it.
+    let (directory, kept) = (tempdir().unwrap(), tempdir().unwrap());
+    let (mut store, all) = with_lost(directory.path(), kept.path(), &[0], &[0]);
+    put_back(kept.path(), &all[0]);
+    let reopened = open_again(&store);
+    store.remove_with_unlisted(&[], &[1]).unwrap();
+    assert!(store.put_reopened(reopened, Arc::new).is_empty());
+    assert_eq!(
+        paths(store.segments()),
+        [all[1].as_path(), all[2].as_path()]
+    );
+    assert_eq!(store.live_numbers(), [2, 3]);
+
+    // Read again meanwhile: it is there once.
+    let (directory, kept) = (tempdir().unwrap(), tempdir().unwrap());
+    let (mut store, all) = with_lost(directory.path(), kept.path(), &[0], &[]);
+    put_back(kept.path(), &all[0]);
+    let reopened = open_again(&store);
+    let [again] = &store.retry_unusable(Arc::new)[..] else {
+        panic!("{:?}", store.unusable());
+    };
+    let again = Arc::clone(again);
+    assert!(store.put_reopened(reopened, Arc::new).is_empty());
+    assert_eq!(
+        paths(store.segments()),
+        [&all[0], &all[1], &all[2]].map(|path| path.as_path())
+    );
+
+    // And then released, as a disk that is too full does with a segment whose points expired: its file goes on
+    // purpose, so it is neither tried nor put back.
+    let reopened = vec![
+        UnusableTry {
+            number: 1,
+            path: all[0].clone(),
+        }
+        .open(),
+    ];
+    assert!(store.release(&again).unwrap());
+    assert!(store.unusable_to_try().is_empty());
+    assert!(store.put_reopened(reopened, Arc::new).is_empty());
+    assert_eq!(
+        paths(store.segments()),
+        [all[1].as_path(), all[2].as_path()]
+    );
+    assert!(store.unusable()[0].is_released);
 }

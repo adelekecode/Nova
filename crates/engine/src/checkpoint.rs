@@ -17,7 +17,7 @@ use std::{
 
 use nova_storage::{
     BlockFault, CopyCheck, CopyFault, CopyState, Gap, GapFault, Keep as KeptPoints, ListedSegment,
-    RequiredFiles, Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError,
+    RequiredFiles, Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError, UnusableTry,
     segment_number, store_gaps,
 };
 use nova_types::SeriesKey;
@@ -207,6 +207,9 @@ pub enum Stage {
     /// Values of a rollup were calculated, and are about to be stored.
     #[cfg(test)]
     RollupCalculated,
+    /// Segments that couldn't be read are about to be opened again, without any lock.
+    #[cfg(test)]
+    UnusableOpening,
 }
 
 /// What writers and the background thread tell each other.
@@ -1188,9 +1191,17 @@ impl Checkpointer {
         if self.unusable_at.is_none_or(|time| time > Instant::now()) {
             return;
         }
+        // The disk can take long for these, so writes and queries don't wait for it: only what was found goes in place,
+        // for those that are still the same.
+        let tries = self.shared.lock_files().store.unusable_to_try();
+        #[cfg(test)]
+        let _ = self.shared.reach(Stage::UnusableOpening);
+        let reopened = tries.into_iter().map(UnusableTry::open).collect();
         let mut files = self.shared.lock_files();
         let mut memory = self.shared.write_memory();
-        let opened = files.store.retry_unusable(|key| memory.index.share(key));
+        let opened = files
+            .store
+            .put_reopened(reopened, |key| memory.index.share(key));
         for segment in &opened {
             info!(path = %segment.path().display(), "a segment that couldn't be read can be read again");
             memory.insert_disk_segment(Arc::clone(segment), files.store.segments());

@@ -545,6 +545,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **Writes and queries go on while a segment that couldn't be read is tried again.** The server opens such a segment
+  again after 10 seconds, after a minute, and then every hour. It now reads the disk for this first, and only then puts
+  the segment in place, so a disk that takes long to answer no longer holds up every write and query meanwhile. A
+  segment that was removed or given up in between stays removed.
+
 - **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
   full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
   the next restart. Now the file is removed again when writing it fails.

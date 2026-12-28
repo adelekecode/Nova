@@ -166,6 +166,18 @@ impl Segment {
         Ok(Self::with_index(path, index, uses_copy))
     }
 
+    /// Keeps what `share` returns for each key, as [`Segment::open_sharing`] does, for a segment that was opened
+    /// without it.
+    pub(crate) fn share_keys(&mut self, mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>) {
+        let series = std::mem::take(&mut self.series).into_iter();
+        // Each key has no other owner yet, so it moves without a copy.
+        let shared = series.map(|SeriesEntry { key, blocks }| SeriesEntry {
+            key: share(Arc::unwrap_or_clone(key)),
+            blocks,
+        });
+        self.series = shared.collect();
+    }
+
     fn with_index(path: PathBuf, index: Index, uses_copy: bool) -> Self {
         let file = SegmentFile {
             path,

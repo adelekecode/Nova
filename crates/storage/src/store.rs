@@ -314,43 +314,73 @@ impl SegmentStore {
 
     /// Tries again to open the live segments that couldn't be read. Returns those that can be read now. They take
     /// their places among [`SegmentStore::segments`], and keep what [`Segment::uses_index_copy`] says.
+    ///
+    /// This reads the disk while it has the store. [`SegmentStore::unusable_to_try`], [`UnusableTry::open`], and
+    /// [`SegmentStore::put_reopened`] do the same in three steps, of which only the first and the last need the store.
     pub fn retry_unusable(
         &mut self,
+        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    ) -> Vec<Arc<Segment>> {
+        let tries = self.unusable_to_try();
+        let reopened = tries.into_iter().map(UnusableTry::open).collect();
+        self.put_reopened(reopened, share)
+    }
+
+    /// Returns the live segments that can't be read and are worth trying again, oldest first: all but those whose files
+    /// go on purpose, which may still be there for those that use them.
+    #[must_use]
+    pub fn unusable_to_try(&self) -> Vec<UnusableTry> {
+        let order = self.manifest.segments.iter();
+        let unusable = order.filter_map(|&number| {
+            let mut unusable = self.unusable.iter();
+            unusable.find(|segment| segment.number == number && !segment.is_released)
+        });
+        let tries = unusable.map(|segment| UnusableTry {
+            number: segment.number,
+            path: segment.path.clone(),
+        });
+        tries.collect()
+    }
+
+    /// Puts in place what [`UnusableTry::open`] found, for each segment that is still the one that was tried: live, not
+    /// read again meanwhile, and with its file in the same place. Numbers are never used twice, so one that was
+    /// merged, deleted, or given up meanwhile is no longer among those that can't be read, and what was found about it
+    /// is left out. Returns the segments that can be read now, which take their places among
+    /// [`SegmentStore::segments`].
+    pub fn put_reopened(
+        &mut self,
+        reopened: Vec<Reopened>,
         mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
     ) -> Vec<Arc<Segment>> {
         let mut opened = Vec::new();
-        let mut position = 0;
-        let mut unusable = Vec::new();
-        for &number in &self.manifest.segments {
-            let Some(index) = self
-                .unusable
-                .iter()
-                .position(|segment| segment.number == number)
-            else {
-                position += 1;
+        for Reopened { tried, result } in reopened {
+            let Some(index) = self.unusable.iter().position(|segment| {
+                segment.number == tried.number && segment.path == tried.path && !segment.is_released
+            }) else {
                 continue;
             };
-            let mut segment = self.unusable.swap_remove(index);
-            // Its file may still be there for those that use it, but goes when they are done.
-            if segment.is_released {
-                unusable.push(segment);
-                continue;
-            }
-            match open_live(segment.path.clone(), &mut share) {
-                Ok(live) => {
-                    self.times
-                        .extend(SegmentTimes::of(&live).map(|times| (number, times)));
-                    self.segments.insert(position, Arc::clone(&live));
-                    opened.push(live);
-                    position += 1;
-                }
+            let mut segment = match result {
+                Ok(segment) => segment,
                 Err(error) => {
-                    segment.error = error;
-                    unusable.push(segment);
+                    self.unusable[index].error = error;
+                    continue;
                 }
-            }
+            };
+            segment.share_keys(&mut share);
+            let live = Arc::new(segment);
+            let number = self.unusable.remove(index).number;
+            // Among those that can be read, after all that are older.
+            let older = self
+                .manifest
+                .segments
+                .iter()
+                .take_while(|&&live| live != number);
+            let position = older.filter(|&&older| !self.is_unusable(older)).count();
+            self.times
+                .extend(SegmentTimes::of(&live).map(|times| (number, times)));
+            self.segments.insert(position, Arc::clone(&live));
+            opened.push(live);
         }
-        self.unusable = unusable;
         opened
     }
 
@@ -916,6 +946,35 @@ impl SegmentStore {
     }
 }
 
+/// A live segment that couldn't be read, as [`SegmentStore::unusable_to_try`] found it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnusableTry {
+    /// Its number in the manifest.
+    pub number: u64,
+    /// Where its file is.
+    pub path: PathBuf,
+}
+
+impl UnusableTry {
+    /// Opens the segment again, without the store, so that nothing waits for the disk meanwhile.
+    #[must_use]
+    pub fn open(self) -> Reopened {
+        let result = Segment::open_sharing(self.path.clone(), Arc::new);
+        let result = missing_if_not_found(&self.path, result);
+        Reopened {
+            tried: self,
+            result,
+        }
+    }
+}
+
+/// What opening a segment that couldn't be read found, for [`SegmentStore::put_reopened`].
+#[derive(Debug)]
+pub struct Reopened {
+    tried: UnusableTry,
+    result: Result<Segment, StorageError>,
+}
+
 /// Returns the number in the name of a segment's file, or `None` if it isn't from a store. A segment always has
 /// a higher number than all that were started before it, whatever their points are.
 #[must_use]
@@ -1093,12 +1152,20 @@ pub fn open_live(
     path: PathBuf,
     share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
 ) -> Result<Arc<Segment>, StorageError> {
-    match Segment::open_sharing(path.clone(), share) {
-        Ok(segment) => Ok(Arc::new(segment)),
+    let opened = Segment::open_sharing(path.clone(), share);
+    missing_if_not_found(&path, opened).map(Arc::new)
+}
+
+/// Says that a segment is missing if its file wasn't found.
+fn missing_if_not_found(
+    path: &Path,
+    opened: Result<Segment, StorageError>,
+) -> Result<Segment, StorageError> {
+    match opened {
         Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            Err(StorageError::MissingSegment(path))
+            Err(StorageError::MissingSegment(path.to_owned()))
         }
-        Err(error) => Err(error),
+        opened => opened,
     }
 }
 
