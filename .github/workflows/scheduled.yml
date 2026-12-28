@@ -225,10 +225,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
-      - run: |
+      # Cargo is content if no test has this name, so the last line makes sure that one did.
+      - shell: bash
+        run: |
           (while sleep 30; do echo "left: $(free -m | awk '/^Mem/ {print $7}') MiB of memory, $(df -m --output=avail . | tail -n 1) MiB on the disk"; done) &
           trap "kill $!" EXIT
-          cargo test --locked -p nova-engine --lib lost_with_the_power_at_any_moment
+          cargo test --locked -p nova-engine --lib lost_with_the_power_at_any_moment 2>&1 | tee power-loss.txt
+          grep -q 'test result: ok. 1 passed' power-loss.txt
 
   # The same answers to random queries. The output has a number to repeat a run with.
   prometheus:

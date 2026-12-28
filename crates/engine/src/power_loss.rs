@@ -143,6 +143,7 @@ impl Part {
                 steps.collect::<Vec<_>>(),
             ),
         );
+        assert!(!images.is_empty(), "{self:?} would check nothing {what}");
         images
     }
 }
@@ -1938,6 +1939,7 @@ fn check_marks(database: &Path) -> Result<(), String> {
 
 #[test]
 fn nothing_confirmed_is_lost_with_the_power_at_any_moment() {
+    let part = Part::from_environment();
     let test = Test::new(steps());
     let (disk, watch) = Disk::new(State::default(), Progress::default(), true, Space::Plenty);
     let mut engine = test.open(&disk).unwrap();
@@ -1963,7 +1965,6 @@ fn nothing_confirmed_is_lost_with_the_power_at_any_moment() {
     assert!(images.after_losing_power.len() > 100);
     let further = Mutex::default();
     let again = Some(&further);
-    let part = Part::from_environment();
     let after_losing_power = part.of("after losing power", images.after_losing_power);
     let after_a_crash = part.of("after a crash", images.after_a_crash);
     let mut problems = test.recover_with(&of_each_kind(after_losing_power), again);
