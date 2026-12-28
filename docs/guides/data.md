@@ -29,6 +29,9 @@ timestamp  value
 (2 series, 2 points)
 ```
 
+One value for a whole range has the time at which the range starts, here 0. Labels come back in the order of the
+alphabet, however they were written.
+
 - **Values that can be added or averaged belong in one metric.** `kitchen_temperature` and `hall_temperature` would need
   two queries. But temperature and humidity are two metrics: an average of both means nothing.
 - **Write the unit into the name**, and use the same one everywhere: `_celsius`, `_seconds`, `_bytes`. Nova doesn't know
@@ -63,7 +66,8 @@ error. But if two programs write to one series, the later one wins. Give each it
 
 ## Times
 
-Times are in **milliseconds** since 1970. A program that sends seconds gets no error, and its points are in January
+Times are in **milliseconds** since 1970. `nova-cli` and [HTTP](../HTTP.md) also know `now` and `-1h`, but programs
+that use a Redis client have to send numbers. A program that sends seconds gets no error, and its points are in January
 1970. With a [limited time](expiry.md), they are gone at once. So look at your first point:
 
 ```text

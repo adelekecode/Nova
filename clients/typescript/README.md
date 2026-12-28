@@ -6,7 +6,8 @@ Use [node-redis](https://github.com/redis/node-redis), the usual Redis client:
 npm install redis
 ```
 
-This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)):
+This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Use a new one: it
+writes to `temperature` and `clicks`, and **deletes what is older than 30 days** in `temperature`.
 
 ```typescript
 import { createClient } from "redis";
@@ -94,7 +95,9 @@ Redis, writes in batches, and keeps points while the server is away.
   `execAsPipeline()` sends many commands at once.
 - **With a password**, use `createClient({ url, password: "..." })`, and `username: "..."` for a
   [user](../../docs/OPERATIONS.md#users) of its own. [Encrypted connections](../../docs/OPERATIONS.md#encryption) have a
-  port of their own: `rediss://nova.example:7425`, with two `s`.
+  port of their own: `rediss://nova.example:7425`, with two `s`. For a certificate that you [made
+  yourself](../../docs/guides/network.md#2-make-a-certificate), add
+  `socket: { tls: true, ca: readFileSync("cert.pem") }`, with `readFileSync` from `node:fs`.
 - **`mAdd` doesn't reject its promise if single points are refused**, such as for a wrong name. The others are stored.
 - **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for
   each one its key, how many points, and their times and values. Without data it is `SERIES 0`. Points that the server

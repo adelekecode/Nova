@@ -202,16 +202,19 @@ data directory, gets a full copy of the new primary's data, and follows. [An old
 takeover](../OPERATIONS.md#an-old-primary-after-a-takeover) says what to do with that file, and why the copy needs free
 room for a second copy of the data.
 
-## When a primary should follow another one
+## When a server with data should become the replica
 
-If a primary should be a replica after all, for example because `replica_of` was added to a server that already had
-data: when the named server follows this one, [hand over](#hand-over-on-purpose) with `REPLICA PROMOTE` sent to the
-named server, and nothing is lost. Otherwise send this one `REPLICA OF <address>`; with automatic failover on, the
-answer is `FAILOVER_ON` instead. What only this server has isn't dropped silently: it writes those changes to a file in
-the directory `replaced` of its data directory, says how many and over which time in its answer and in the log, and gets
-a copy of the other server's data, which goes in place at its next restart. `nova-server changes <file>` shows them, so
-you can send again what still matters. If its logs don't have all of them anymore, the answer is `CHANGES_LOST` and
-nothing changes. [Following another primary](../COMMANDS.md#following-another-primary) has the details.
+`replica_of` only counts for an empty data directory. So what to do depends on what the server was before:
+
+- **A server that ran alone** doesn't start with `replica_of`, and says `replica_of only counts for an empty data
+  directory`. Rename its data directory, and start it again: it gets a copy from the primary. What only this server had
+  isn't in that copy, so keep the old directory until you know that nobody needs it.
+- **The primary of these two servers** becomes the replica when you [hand over](#hand-over-on-purpose), and nothing is
+  lost.
+- **An old primary** follows by itself once another server took over, as above.
+
+`REPLICA OF` is for servers without automatic failover. Here the voters choose the primary, so a primary answers it with
+`FAILOVER_ON`. [Following another primary](../COMMANDS.md#following-another-primary) explains it.
 
 ## Update one server at a time
 

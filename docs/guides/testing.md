@@ -23,7 +23,8 @@ ready` in the output says which one, as in `address=127.0.0.1:49674`.
 
 ## Write tests that always give the same result
 
-- **Use fixed times,** such as 1700000000000, and not the present. A query from `0` to `now` finds them.
+- **Use fixed times,** such as 1700000000000, and not the present. A query from `0` to `1800000000000` finds them.
+  `nova-cli` also knows `now`, which a program has to replace by the time in milliseconds.
 - Use names that belong to one test, such as `test_orders_1`, if several share the server.
 - A point can be read as soon as its write has the answer `OK`. You don't have to wait.
 

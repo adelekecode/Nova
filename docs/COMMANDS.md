@@ -65,13 +65,13 @@ the label exists (`host`, `!host`). The operation is one of:
 
 - nothing, for all points
 - `FIRST <count>` or `LAST <count>`, for the oldest or the most recent points of each series
-- `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series. `RATE` is the increase per
-  second of a counter, from its first to its last point. A value below the one before counts as a counter that started
-  again from 0. A series with fewer than two points in the time, or in a period of `EVERY`, has no rate and is left out.
-  `EVERY <ms>` gives one value for each period that has points, at the time it starts. Periods
-  without points are left out. They begin at whole multiples of their length since 1970, so the first can begin before
-  `<start-ms>`. It still only counts points from then on.
-  `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.
+- `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series, with `<start-ms>` as its time. `RATE` is the
+  increase per second of a counter, from its first to its last point. A value below the one before counts as a counter
+  that started again from 0. A series with fewer than two points in the time, or in a period of `EVERY`, has no rate and
+  is left out. `EVERY <ms>` gives one value for each period that has points, at the time it starts. Periods without
+  points are left out. They begin at whole multiples of their length since 1970, so the first can begin before
+  `<start-ms>`. It still only counts points from then on. `BY <label>,...` combines the series with the same values for
+  these labels, and `COMBINED` combines all.
 
 **The last digits of `SUM` and `AVG` can change**, because Nova adds up large amounts of data in parts, and these parts
 change when it moves points to disk or merges files. Stored points never change, and `MIN`, `MAX`, and `COUNT` are always
@@ -936,7 +936,7 @@ four kinds:
 
 | Codes | What to do with the points |
 | --- | --- |
-| `DISK_FULL`, `MEMORY_LIMIT`, `MEMORY_SHORT`, `TOO_MANY_CONNECTIONS`, `TOO_MANY_ATTEMPTS`, `IDLE_TIMEOUT` | Nothing of this command was stored. Keep them, and send them again after a pause that grows |
+| `DISK_FULL`, `MEMORY_LIMIT`, `MEMORY_SHORT`, `TOO_MANY_CONNECTIONS`, `USER_CONNECTION_LIMIT`, `TOO_MANY_ATTEMPTS`, `IDLE_TIMEOUT` | Nothing of this command was stored. Keep them, and send them again after a pause that grows |
 | `READ_ONLY`, `REPLACED` | Nothing was stored. Send them to the primary, which the message names |
 | `NO_MAJORITY`, `IO`, and a connection that ends before the answer | They may be stored. Keep them, and send them again after a pause |
 | All others | Sending the same again doesn't help. Correct what the message says |

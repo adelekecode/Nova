@@ -6,7 +6,8 @@ Use [redis-py](https://github.com/redis/redis-py), the usual Redis client:
 pip install redis
 ```
 
-This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)):
+This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Use a new one: it
+writes to `temperature` and `clicks`, and **deletes what is older than 30 days** in `temperature`.
 
 ```python
 import time
@@ -87,7 +88,8 @@ To write many points that arrive one by one, or to read the answers to `QUERY` a
   redis-py asks for one unless you say so. You then get an error, although the points were written.
 - **With a password**, use `redis.Redis(..., password="...")`, and `username="..."` for a
   [user](../../docs/OPERATIONS.md#users) of its own. [Encrypted connections](../../docs/OPERATIONS.md#encryption) have a
-  port of their own: `redis.Redis(host="nova.example", port=7425, ssl=True, ...)`.
+  port of their own: `redis.Redis(host="nova.example", port=7425, ssl=True, ...)`. For a certificate that you
+  [made yourself](../../docs/guides/network.md#2-make-a-certificate), add `ssl_ca_certs="cert.pem"`.
 - **`madd` raises nothing if single points are refused**, such as for a wrong name. The others are stored. A pipeline
   raises the first error after it has carried out the rest.
 - **`QUERY` answers with one line of text**, here `SERIES 1 temperature 1 <time> <value>`: how many series, and for

@@ -10,7 +10,8 @@ Use [Jedis](https://github.com/redis/jedis), a usual Redis client:
 </dependency>
 ```
 
-This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)):
+This program needs a Nova server on port 7422 ([how to start one](../../README.md#quick-start)). Use a new one: it
+writes to `temperature` and `clicks`, and **deletes what is older than 30 days** in `temperature`.
 
 ```java
 import java.util.List;
@@ -120,7 +121,10 @@ error ERR TSDB: the key does not exist
 - **Use `pipelined()`, not `multi()`.** Nova has no transactions.
 - **With a password**, use `RedisClient.create("localhost", 7422, "default", "...")`, where `default` is the user unless
   you have [others](../../docs/OPERATIONS.md#users). [Encrypted connections](../../docs/OPERATIONS.md#encryption) have a
-  port of their own: `RedisClient.create("rediss://user:password@nova.example:7425")`, with two `s`.
+  port of their own: `RedisClient.create("rediss://user:password@nova.example:7425")`, with two `s`. For a certificate
+  that you [made yourself](../../docs/guides/network.md#2-make-a-certificate), run `keytool -importcert -noprompt -alias
+  nova -file cert.pem -keystore nova.p12 -storepass changeit`, and start the program with
+  `-Djavax.net.ssl.trustStore=nova.p12 -Djavax.net.ssl.trustStorePassword=changeit`.
 - **Look at the answers of `tsMAdd` and of a pipeline**, as `check` does above. If single points are refused, such as
   for a wrong name, nothing is thrown, and the others are stored. Take the answers of `tsMAdd` as `Object`: although it
   promises a `List<Long>`, an error in it is a `JedisDataException`, so `for (Long time : answers)` ends with a

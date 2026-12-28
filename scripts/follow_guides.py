@@ -706,8 +706,11 @@ def main():
     programs, names = Path(sys.argv[1]).resolve(), sys.argv[2:]
     failures = []
     refuse_other_servers()
-    pages = [GUIDES / "problems" / name for name in PROBLEMS]
-    for path in sorted(GUIDES.glob("*.md")) + pages:
+    pages = sorted(GUIDES.glob("*.md")) + [GUIDES / "problems" / name for name in PROBLEMS]
+    unknown = set(names) - {path.stem for path in pages if path.name not in LEFT_OUT}
+    if unknown:
+        sys.exit(f"no guide to follow is named {', '.join(sorted(unknown))}. Leave out the .md at the end")
+    for path in pages:
         if path.name in LEFT_OUT or (names and path.stem not in names):
             continue
         with tempfile.TemporaryDirectory() as directory:
