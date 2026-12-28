@@ -191,6 +191,8 @@ fn decode_kinds(reader: &mut ByteReader<'_>) -> Result<StoredRules, Unreadable> 
         ..StoredRules::default()
     };
     let (mut last_kind, mut last_position) = (0, None);
+    // Positions come after all rollups, in their order, so each is looked for after the last one.
+    let mut searched = 0;
     while !reader.is_empty() {
         let [kind] = reader.array()?;
         match kind {
@@ -206,9 +208,15 @@ fn decode_kinds(reader: &mut ByteReader<'_>) -> Result<StoredRules, Unreadable> 
                 // In the order of the rollups, and none without a position.
                 let is_next = last_position.is_none_or(|last| last < number);
                 last_position = Some(number);
-                let mut rollups = rules.rollups.iter_mut();
-                match rollups.find(|rollup| rollup.number == number) {
-                    Some(rollup) if is_next && set_at > 0 => rollup.set_at = set_at,
+                let rest = &rules.rollups[searched..];
+                searched += rest
+                    .iter()
+                    .take_while(|rollup| rollup.number < number)
+                    .count();
+                match rules.rollups.get_mut(searched) {
+                    Some(rollup) if rollup.number == number && is_next && set_at > 0 => {
+                        rollup.set_at = set_at;
+                    }
                     _ => return Err(Unreadable::Damaged("a position is of no rollup")),
                 }
             }
@@ -257,6 +265,25 @@ mod tests {
                 retention_ms,
             })
             .to_vec()
+    }
+
+    /// Many rollups take a time that grows with their number, not with its square.
+    #[test]
+    fn many_rollups_are_read_quickly() {
+        let rules = StoredRules {
+            rollups: (0..100_000).map(rollup).collect(),
+            next_rollup: 100_000,
+            ..StoredRules::default()
+        };
+        let bytes = super::encode(&rules).unwrap();
+        let started = std::time::Instant::now();
+        let read = super::decode(std::path::Path::new("RULES"), &bytes).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(read, rules);
     }
 
     fn rollup(number: u64) -> StoredRollup {
