@@ -515,17 +515,109 @@ thread_local! {
 }
 
 /// Replaces the file, so that it is either the old one or the new one after a crash.
+///
+/// # Errors
+///
+/// Fails when the new state can't be stored for good. A failure stays one after a restart: if the new file is in place
+/// already, and only making that durable failed, the earlier file is put back in the same way. The error and the log
+/// say whether that worked.
 fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
+    let failed = || format!("failed to write {}", path.display());
+    let before = match nova_engine::read_whole(path, MAX_STATE_BYTES) {
+        Ok(before) => Some(before),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(failed),
+    };
     let temporary = path.with_extension("new");
-    let write = || -> io::Result<()> {
+    let mut in_place = false;
+    let mut write = || -> io::Result<()> {
         let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&state.encode())?;
         nova_engine::durable::file(&file)?;
         fs::rename(&temporary, path)?;
+        in_place = true;
         nova_engine::durable::step(path);
         nova_engine::durable::parent(path)
     };
-    write().with_context(|| format!("failed to write {}", path.display()))
+    let Err(error) = write() else {
+        return Ok(());
+    };
+    let error = anyhow::Error::from(error).context(failed());
+    if !in_place {
+        return Err(error);
+    }
+    let file = path.display();
+    match put_back(path, before.as_deref()) {
+        PutBack::Durably => {
+            warn!(%file, error = format!("{error:#}"), "the earlier state of replication is back in place");
+            Err(error
+                .context("the earlier state is back in place, so it holds after a restart too"))
+        }
+        PutBack::NotDurably(again) => {
+            warn!(
+                %file,
+                error = format!("{error:#}"),
+                again = %again,
+                "the earlier state of replication is back in place, but not durably"
+            );
+            Err(error.context(format!(
+                "the earlier state is back in place, so a restart reads it, but it isn't durable ({again}): after a \
+                 loss of power, either may be there"
+            )))
+        }
+        PutBack::Not(again) => {
+            warn!(
+                %file,
+                error = format!("{error:#}"),
+                again = %again,
+                "the earlier state of replication can't be put back, so a restart reads the new one"
+            );
+            Err(error.context(format!(
+                "the earlier state couldn't be put back ({again}), so a restart reads the new one"
+            )))
+        }
+    }
+}
+
+/// Writes `bytes` to a new file and puts it in place of the one at `path`. Returns whether the new file was made
+/// durable before, or an error if it isn't in place.
+fn put_in_place(path: &Path, bytes: &[u8]) -> io::Result<io::Result<()>> {
+    let temporary = path.with_extension("new");
+    let mut file = nova_engine::create_replacing(&temporary)?;
+    file.write_all(bytes)?;
+    let durable = nova_engine::durable::file(&file);
+    fs::rename(&temporary, path)?;
+    Ok(durable)
+}
+
+/// What became of the earlier state of replication after the new one was in place but couldn't be made durable.
+enum PutBack {
+    /// It is back in place, durably.
+    Durably,
+    /// It is back in place, but making it durable failed with this error.
+    NotDurably(io::Error),
+    /// It couldn't be put back, with this error.
+    Not(io::Error),
+}
+
+/// Puts `before` back in place of the file at `path`, or removes the file if there was none. Puts it in place even if
+/// making it durable fails first, so that at least a restart reads it.
+fn put_back(path: &Path, before: Option<&[u8]>) -> PutBack {
+    let durable = match before {
+        Some(before) => match put_in_place(path, before) {
+            Ok(durable) => durable,
+            Err(error) => return PutBack::Not(error),
+        },
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) => return PutBack::Not(error),
+        },
+    };
+    nova_engine::durable::step(path);
+    match durable.and_then(|()| nova_engine::durable::parent(path)) {
+        Ok(()) => PutBack::Durably,
+        Err(error) => PutBack::NotDurably(error),
+    }
 }
 
 /// How a replica connects to its primary.

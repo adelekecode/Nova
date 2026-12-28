@@ -550,6 +550,7 @@ Nova has not had a release yet.
   the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
   the error says that failover may be off after a restart that follows a loss of power.
 
+- **A promotion that fails leaves the server a replica, also after a restart.**
 - **A group with automatic failover whose takeovers failed many times in a row gets a primary again by itself.** Each
   election that nobody can finish raises the voters' term, and a server could begin a term only up to 1,000 above its
   last one. Once the voters' term was further ahead, every server they elected failed to take over, and the group stayed
