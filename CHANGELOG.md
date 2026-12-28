@@ -579,6 +579,8 @@ Nova has not had a release yet.
   copies of damaged logs that it could delete, and if there were none or deleting them failed, it looked again at once.
   The same happened when neither merging segments nor moving points from memory to disk worked. Now it waits between
   attempts.
+- **Two replicas can get their first copy in the same second.** The second one was refused before if the first copy was
+  still being sent, and asked again a second later.
 - **Writes and queries no longer wait for every series when points begin to move to disk.** Before, Nova gave back unused
   memory of all series at once then, and nothing else went on meanwhile, so the wait grew with the number of series.
   Now a background thread does that for a few series at a time.
