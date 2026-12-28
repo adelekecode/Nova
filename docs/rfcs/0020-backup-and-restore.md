@@ -1,7 +1,8 @@
 # RFC 0020: Backup and restore
 
-- Status: accepted on 14 December 2026. Part 1 is implemented, with `--allow-damage` since 24 December 2026. The
-  [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. Part 1 is implemented, with `--allow-damage` since 24 December 2026,
+  and so is [part 3](#part-3-restoring-to-a-chosen-moment), restoring to a chosen moment. The [decisions](#decisions)
+  were made by the owner
 - Roadmap: Milestone 10 (issue N-26)
 
 ## Problem

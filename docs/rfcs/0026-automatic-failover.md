@@ -1,8 +1,8 @@
 # RFC 0026: Automatic failover
 
 - Status: built, and off by default, but **not ready to be relied on yet**: the weekly test that cuts the network
-  between real processes has only passed on 2026-12-22 and 2026-12-24. Only the second of these runs checked that an
-  old primary follows the new one by itself. It builds on [RFC 0021](0021-replication.md). The owner hasn't answered
+  between real processes has only passed on 2026-12-22, 2026-12-24, and 2026-12-28. Since the second of these runs, it
+  also checks that an old primary follows the new one by itself. It builds on [RFC 0021](0021-replication.md). The owner hasn't answered
   the [questions](#questions-for-the-owner) at the end yet, and the code follows their recommendations
 - Roadmap: Milestone 11, "Automated failover design and failure model" and "Split-brain prevention", and Milestone 12,
   "Evaluate Raft or another consensus mechanism for metadata and failover coordination" (issue N-45)
@@ -332,9 +332,9 @@ a crash it is far less: after `kill -9`, the server's own tests lose the last 30
 keeps those changes in its `replaced/<term>-<time>.changes` file. `nova-server changes` lists them, as in RFC 0021.
 Nothing disappears, but a client that reads from the new primary doesn't see them until a person sends them again.
 
-**Failover isn't ready to be relied on yet.** The network test has passed once, and doesn't check yet that an old
-primary that comes back follows the new one by itself, as it does since December 2026: it sets these changes aside in
-`replaced/`, gets a full copy, and follows. That copy is usual after a crash or a cut network, and needs room for a
+**Failover isn't ready to be relied on yet.** The network test has only passed three times. An old primary that comes
+back follows the new one by itself since December 2026: it sets these changes aside in `replaced/`, gets a full copy, and
+follows. That copy is usual after a crash or a cut network, and needs room for a
 second copy of the data beside the first.
 
 What `failover` adds is that this happens without a person. So the documentation says plainly: a primary that dies can
