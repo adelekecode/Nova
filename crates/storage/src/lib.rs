@@ -106,7 +106,7 @@ pub use segment::{
     BlockPoints, MAX_OPEN_FILES, NEWEST_VERSION as NEWEST_SEGMENT_VERSION, OpenFiles, Segment,
     SegmentBlock, SegmentFile, SegmentReport, SegmentSeries, segment_version, verify_segment,
 };
-pub use segment_copy::{CopiedSegment, copy_segment};
+pub use segment_copy::{CopiedSegment, LackingBlock, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{
     ListedSegment, MAX_SEGMENT_NUMBER, MAX_START_NUMBER, SegmentStore, UnusableSegment,

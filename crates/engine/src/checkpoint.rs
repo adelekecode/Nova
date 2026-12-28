@@ -16,7 +16,7 @@ use std::{
 };
 
 use nova_storage::{
-    BlockFault, CopyCheck, CopyFault, CopyState, Gap, Keep as KeptPoints, ListedSegment,
+    BlockFault, CopyCheck, CopyFault, CopyState, Gap, GapFault, Keep as KeptPoints, ListedSegment,
     RequiredFiles, Segment as DiskSegment, SegmentStore, SegmentTimes, StorageError,
     segment_number, store_gaps,
 };
@@ -684,6 +684,9 @@ pub struct Checkpointer {
     /// Those of them whose block the disk couldn't read, when each may be merged again, and how long it waited. A disk
     /// that can read it again later is let back without a restart.
     unreadable: HashMap<PathBuf, (Instant, Retry)>,
+    /// Notes of blocks that the disk couldn't read, by segment and offset, with when each is read again and how long it
+    /// waited. Other notes are read again once a day.
+    unreadable_notes: HashMap<(u64, u64), (Instant, Retry)>,
     /// Describes the damage that was found last.
     damage: Option<String>,
     checkpoint_retry: Retry,
@@ -797,6 +800,7 @@ impl Checkpointer {
             merged: None,
             damaged: HashSet::new(),
             unreadable: HashMap::new(),
+            unreadable_notes: HashMap::new(),
             damage: None,
             checkpoint_retry: Retry::up_to(MAX_CHECKPOINT_RETRY),
             checkpoint_at: None,
@@ -993,7 +997,8 @@ impl Checkpointer {
     /// day, and after the start, notes are checked as well, and those of blocks that can be read again are removed.
     fn check_gaps(&mut self) {
         let now = Instant::now();
-        let gaps = &self.shared.gaps;
+        let shared = Arc::clone(&self.shared);
+        let gaps = &shared.gaps;
         let mut due = gaps.due(now);
         let is_notes_due = self.notes_at <= now;
         if is_notes_due {
@@ -1002,12 +1007,31 @@ impl Checkpointer {
             #[cfg(test)]
             let period = self.shared.hook.notes_period.unwrap_or(NOTES_PERIOD);
             self.notes_at = now + period;
-            let noted = gaps.notes().into_iter().filter(|gap| gap.block.is_some());
-            due.extend(noted.map(|gap| Suspect {
+            let notes = gaps.notes();
+            self.plan_unreadable_notes(&notes, now);
+            let of_blocks = notes.into_iter().filter(|gap| gap.block.is_some());
+            due.extend(of_blocks.map(|gap| Suspect {
                 gap,
                 checks: 0,
                 due: now,
             }));
+        } else if self.unreadable_notes.values().any(|(at, _)| *at <= now) {
+            for gap in gaps.notes() {
+                let Some(place) = gap.block.map(|offset| (gap.segment, offset)) else {
+                    continue;
+                };
+                let Some((at, retry)) = self.unreadable_notes.get_mut(&place) else {
+                    continue;
+                };
+                if *at <= now {
+                    *at = now + retry.fail();
+                    due.push(Suspect {
+                        gap,
+                        checks: 0,
+                        due: now,
+                    });
+                }
+            }
         }
         if due.is_empty() {
             return;
@@ -1069,7 +1093,27 @@ impl Checkpointer {
             }
         }
         if let Some(notes) = changed {
+            self.plan_unreadable_notes(&notes, now);
             self.store_gaps(&notes);
+        }
+    }
+
+    /// Plans when notes of blocks that the disk couldn't read are read again: after a pause that starts at a second and
+    /// doubles up to an hour, so that points that the disk reads again are back in answers by themselves. Forgets the
+    /// plans of other notes.
+    fn plan_unreadable_notes(&mut self, notes: &[Gap], now: Instant) {
+        let places: HashSet<_> = notes
+            .iter()
+            .filter(|gap| gap.fault == GapFault::Unreadable)
+            .filter_map(|gap| gap.block.map(|offset| (gap.segment, offset)))
+            .collect();
+        self.unreadable_notes
+            .retain(|place, _| places.contains(place));
+        for place in places {
+            self.unreadable_notes.entry(place).or_insert_with(|| {
+                let mut retry = Retry::up_to(MAX_MERGE_RETRY);
+                (now + retry.fail(), retry)
+            });
         }
     }
 
@@ -1187,7 +1231,14 @@ impl Checkpointer {
             .shared
             .has_damaged_logs()
             .then_some(self.damaged_logs_at);
-        let gaps_at = self.shared.gaps.next_due().into_iter().chain(notes_at);
+        let unreadable_at = self.unreadable_notes.values().map(|(at, _)| *at).min();
+        let gaps_at = self
+            .shared
+            .gaps
+            .next_due()
+            .into_iter()
+            .chain(notes_at)
+            .chain(unreadable_at);
         let next = next
             .into_iter()
             .chain(self.removal_at)

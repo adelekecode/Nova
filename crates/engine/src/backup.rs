@@ -13,9 +13,9 @@ use std::{
 };
 
 use nova_storage::{
-    Backup, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, Segment as DiskSegment,
-    SegmentFile, StorageError, StoredDeletion, StoredRules, UnusableSegment, Wal, disk_space,
-    is_backup_name,
+    Backup, BackupState, BackupWriter, Gap, GapFault, LackingBlock, RequiredFiles,
+    Segment as DiskSegment, SegmentFile, StorageError, StoredDeletion, StoredRules,
+    UnusableSegment, Wal, disk_space, is_backup_name,
 };
 use tracing::{info, warn};
 
@@ -483,6 +483,9 @@ impl Shared {
             );
             let copied = copied.map_err(on_backup_disk)?;
             stopped?;
+            if let Some(copied) = &copied {
+                self.note_lacking(&segment, &copied.lacking, &mut captured.gaps);
+            }
             if copied.is_some_and(|copied| !copied.is_original_usable) {
                 let path = segment.path();
                 warn!(
@@ -494,6 +497,8 @@ impl Shared {
             }
             self.reach(Stage::BackupSegmentCopied)?;
         }
+        // After the segments, so that the notes also name the blocks that the copy lacks.
+        self.add_notes(&mut writer, &mut captured)?;
         let first_log = captured.state.first_log;
         // Where the logs after the backup begin, if they have positions, as those of an archive have.
         let first = logs::path(&self.directory, first_log);
@@ -537,13 +542,57 @@ impl Shared {
                 self.check_backup_is_wanted()?;
             }
         }
-        if !captured.gaps.is_empty() {
-            let generation = self.gaps.next_generation();
-            writer
-                .add_gaps(generation, &captured.gaps, captured.left_out)
-                .map_err(on_backup_disk)?;
-        }
         Ok(())
+    }
+
+    /// Adds the notes of what the backup lacks, if there are any.
+    fn add_notes(
+        &self,
+        writer: &mut BackupWriter,
+        captured: &mut Captured,
+    ) -> Result<(), EngineError> {
+        if captured.gaps.is_empty() {
+            return Ok(());
+        }
+        let generation = self.gaps.next_generation();
+        let notes = gaps::fit(std::mem::take(&mut captured.gaps));
+        writer
+            .add_gaps(generation, &notes, captured.left_out)
+            .map_err(on_backup_disk)?;
+        captured.state.required = captured.state.required.with(RequiredFiles::GAPS);
+        Ok(())
+    }
+
+    /// Adds notes of the blocks of a segment that its copy lacks to those of the backup, unless they have them. The
+    /// database notes them too, as a query does, and reads them again later.
+    fn note_lacking(&self, segment: &DiskSegment, lacking: &[LackingBlock], notes: &mut Vec<Gap>) {
+        let noticed_ms = self.now().wall;
+        for lacking in lacking {
+            let Some(series) = segment.series().nth(lacking.series) else {
+                continue;
+            };
+            let Some(block) = series.blocks(i64::MIN, i64::MAX).nth(lacking.block) else {
+                continue;
+            };
+            if self.gaps.suspect(&block, lacking.fault, noticed_ms) {
+                warn!(
+                    path = %segment.path().display(),
+                    offset = block.file_range().start,
+                    fault = ?lacking.fault,
+                    "a block can't be copied, so the copy lacks it, and its notes say so"
+                );
+            }
+            let Some(note) = gaps::gap_of(&block, lacking.fault, noticed_ms) else {
+                continue;
+            };
+            let is_noted = notes
+                .iter()
+                .any(|other| other.segment == note.segment && other.block == note.block);
+            if !is_noted {
+                notes.push(note);
+            }
+        }
+        self.report_new_gaps();
     }
 
     /// Waits until all logs before one have moved to segments.

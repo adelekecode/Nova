@@ -353,6 +353,13 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **The notes of a backup and of a copy for a replica name every block that it lacks.** A block that the disk
+  never read while it was copied is noted there, as are those noted before. So a restore says which times are
+  missing, and a replica that has these points keeps them. The database notes the block too, as a query does, and
+  `/status` shows it.
+- **A block that the disk can't read is read again after a pause that starts at a second and doubles up to an
+  hour**, instead of once a day. Once the disk reads it again, its points are back in answers by themselves. Notes of
+  blocks whose bytes are damaged are still read again once a day.
 - **A merge reads a block again, and sets apart only the segment whose block the disk can't read.** The other
   segments are merged as before. The segment that was set apart answers queries without that block, and is let back
   into merges after a pause that starts at a second and doubles up to an hour, so it is merged without a restart once
