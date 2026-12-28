@@ -28,6 +28,34 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 /// The memory for lines that wait for the disk. The file lacks those that don't fit.
 const MAX_WAITING_BYTES: usize = 1024 * 1024;
 
+/// How much is written with one synchronization, except for a single line that is longer.
+const GROUP_BYTES: usize = 64 * 1024;
+
+/// What the disk does with the file. The tests have one that fails, and a server that ends after any step. The
+/// synchronizations of the real one go through [`nova_engine::durable`] like all others, and so does that of the
+/// directory, which no test needs to fail here.
+trait Disk {
+    fn write(&mut self, mut file: &File, bytes: &[u8]) -> io::Result<usize> {
+        file.write(bytes)
+    }
+
+    fn sync(&mut self, file: &File) -> io::Result<()> {
+        nova_engine::durable::file(file)
+    }
+
+    fn cut(&mut self, file: &File, length: u64) -> io::Result<()> {
+        file.set_len(length)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+}
+
+struct RealDisk;
+
+impl Disk for RealDisk {}
+
 /// Where the lines go.
 #[derive(Clone, Debug)]
 pub struct RecordFile {
@@ -40,24 +68,29 @@ impl RecordFile {
         Self { path, max_bytes }
     }
 
-    /// Adds lines, and returns once they are on the disk. All that fit in the file share one synchronization.
+    /// Adds lines, and returns once they are on the disk. As many as fit in the file and in [`GROUP_BYTES`] share one
+    /// synchronization.
     ///
     /// The file is opened each time, which such rare commands can afford. So it can be moved away while the server runs,
     /// and its disk can come back.
     pub fn add(&self, lines: &[String]) -> Added {
+        self.add_with(lines, &mut RealDisk)
+    }
+
+    fn add_with(&self, lines: &[String], disk: &mut impl Disk) -> Added {
         // Before anything is written, only the first one has failed. The file may be back for the next.
-        self.try_to_add(lines)
+        self.try_to_add(lines, disk)
             .unwrap_or_else(|error| Added::failed(1, error))
     }
 
-    fn try_to_add(&self, lines: &[String]) -> io::Result<Added> {
+    fn try_to_add(&self, lines: &[String], disk: &mut impl Disk) -> io::Result<Added> {
         let mut file = self.open()?;
         let mut length = file.metadata()?.len();
         // One more for the end of a line that was cut off.
         let bytes = lines.first().map_or(0, String::len) as u64 + 2;
         if length > 0 && length + bytes > self.max_bytes {
             drop(file);
-            fs::rename(&self.path, self.earlier())?;
+            disk.rename(&self.path, &self.earlier())?;
             nova_engine::durable::step(&self.path);
             self.sync_directory()?;
             file = self.open()?;
@@ -74,19 +107,22 @@ impl RecordFile {
         // Where each line ends in the text.
         let mut ends = Vec::new();
         for line in lines {
-            let bytes = (text.len() + line.len() + 1) as u64;
-            if !ends.is_empty() && length + bytes > self.max_bytes {
+            let bytes = text.len() + line.len() + 1;
+            let is_full = bytes > GROUP_BYTES || length + bytes as u64 > self.max_bytes;
+            if is_full && !ends.is_empty() {
                 break;
             }
             text.push_str(line);
             text.push('\n');
             ends.push(text.len());
         }
-        let (written, error) = append(&file, length, &text, &ends, |part| (&file).write(part));
+        let (written, error) = append(&file, length, &text, &ends, disk);
         if written > 0
-            && let Err(error) = nova_engine::durable::file(&file)
+            && let Err(error) = disk.sync(&file)
         {
-            // Nobody knows which of them are on the disk, so they aren't written again.
+            // Nobody knows which of them are on the disk, and the system may forget that it didn't write them. If they
+            // stayed, a later synchronization could succeed with a hole in front of its lines.
+            let _ = disk.cut(&file, length);
             return Ok(Added::failed(written, error));
         }
         let failure = error.map(|error| (1, error));
@@ -175,11 +211,11 @@ fn append(
     length: u64,
     text: &str,
     ends: &[usize],
-    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    disk: &mut impl Disk,
 ) -> (usize, Option<io::Error>) {
     let mut done = 0;
     let error = loop {
-        match write(&text.as_bytes()[done..]) {
+        match disk.write(file, &text.as_bytes()[done..]) {
             Ok(0) => break ErrorKind::WriteZero.into(),
             Ok(bytes) => done += bytes,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
@@ -192,7 +228,7 @@ fn append(
     let whole = ends.partition_point(|end| *end <= done);
     let end = whole.checked_sub(1).map_or(0, |last| ends[last]);
     // A part of a line helps nobody. If it stays, the next line begins after it.
-    let _ = file.set_len(length + end as u64);
+    let _ = disk.cut(file, length + end as u64);
     (whole, Some(error))
 }
 

@@ -160,7 +160,8 @@ in the file, and `/status` says so.
 **Lines that arrive while the disk synchronizes others are written together,** in their order and with one
 synchronization, so that many clients don't wait in line. Each client has its answer only after that. If the disk gets
 full on the way, the lines that are whole stay, the next one is missing, and those after it are tried again. If the
-synchronization fails, all of them count as missing.
+synchronization fails, all of them count as missing and are cut off again, because a later one that succeeds says nothing
+about them: the system may have forgotten that it didn't write them. One synchronization covers at most 64 KiB.
 
 **The file is opened each time that lines are written,** since administrative commands are rare. So another program can
 move it away, and a disk that was gone can come back, without a restart. Nova creates it with the mode 0600. It has to
