@@ -291,7 +291,8 @@ class Soak(partition.Cluster):
                 servers[other].kill()
                 time.sleep(self.random.uniform(1, 4))
                 servers[other].start()
-                time.sleep(self.random.uniform(0.5, 2))
+                # A started replica removed expired points after 3 to 8 s in the cases seen.
+                time.sleep(self.random.uniform(4, 8))
                 # Older than the retention, where the restarted replica has removed points that its primary may still
                 # keep: in the one case seen first, the range was 17 to 24 s past the retention.
                 low, high = deleter.retention_ms + 5_000, deleter.retention_ms + 25_000
