@@ -148,7 +148,8 @@ connection is lost, the backup goes on, and `backup_status()` tells how it ended
 
 ## Good to know
 
-- **Passwords** and other settings of the connection are those of redis-py, such as `redis.Redis(..., password=...)`.
+- **Passwords** and other settings of the connection are those of redis-py, such as `redis.Redis(..., password=...)`. A server
+  that you started with Docker has one, in the file `.env`.
 - **Queries that take long** need `redis.Redis(..., socket_timeout=70)`. Otherwise, redis-py gives up after 5 seconds, and
   sends the query again, up to 10 times. Nova's own limits end a query after 60 seconds by default.
 - A batch has up to 1,000 points (`max_points`), and fewer if they need more than Nova takes at once. A point waits
@@ -165,7 +166,11 @@ connection is lost, the backup goes on, and `backup_status()` tells how it ended
 - **An older server** may not know every command. `MissingFeature`, which is a `redis.ResponseError`, says what it lacks.
   To know before, look for one of the [features](../../../docs/COMMANDS.md#asking-what-a-server-can-do) in
   `nova.hello().features`. A server from before `HELLO` had them gives `None` for `nova.hello()`.
-- An error of the server while reading is a `redis.ResponseError`, and a lost connection a `redis.ConnectionError`.
+- An error of the server while reading is a `redis.ResponseError`, whose text starts with a code, such as `INVALID_OPERATION
+  expected FIRST <count>, …`. A lost connection is a `redis.ConnectionError`. A missing or wrong password is a
+  `redis.AuthenticationError`, which redis-py counts as a `ConnectionError` too, so catch it first.
+- **`range()` can't say that points are missing.** If the server can't read some, the list comes without them. `query()` says it,
+  with `incomplete`.
 - There is no version for `asyncio` yet.
 
 [COMMANDS.md](../../../docs/COMMANDS.md) describes the operations of `QUERY`, and the source of the
