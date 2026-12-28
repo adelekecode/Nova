@@ -154,7 +154,8 @@ mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 
 ## Data expiry
 
-Nova keeps every point unless you set a limit, which counts from the timestamp of each point:
+Nova keeps every point unless you set a limit, which counts from the timestamp of each point. **Older points in the data
+directory are deleted** once the server has run with it for [10 minutes](guides/expiry.md#4-undo-a-mistake):
 
 ```bash
 nova-server --retention 30d

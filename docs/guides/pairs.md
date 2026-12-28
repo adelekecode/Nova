@@ -261,7 +261,7 @@ the other two doesn't take it along. Then:
 - **As a service.** Run [`install.sh`](../OPERATIONS.md#as-a-service) on each machine, and add the settings above to
   `/etc/nova/nova.toml`. Files that they name go in `/etc/nova`, belonging to `root:nova` with mode `0640`. Every file
   of replication and failover is in the data directory, which is the only one where the service may write. To read a
-  file in `replaced/`, run `sudo -u nova nova-server changes /var/lib/nova/replaced/<file>`.
+  file in `replaced/`, run `sudo -u nova /usr/local/bin/nova-server changes /var/lib/nova/replaced/<file>`.
 
 This is all of it for db-1, at 10.0.0.5:
 

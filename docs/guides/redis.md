@@ -5,10 +5,10 @@ Nova understands the most common time-series commands of Redis. Your Redis clien
 
 ## 1. Connect
 
-Start Nova, and use port 7422:
+Start Nova, here with a new directory to practice, and use port 7422:
 
 ```bash
-nova-server
+nova-server --data-dir ./practice
 ```
 
 ```text
