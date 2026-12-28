@@ -206,7 +206,11 @@ fixed schedule while Nova moves points to disk, merges, removes expired points a
 the waits while each of these ran with those while none did. Nova's debug log gives when each ran. It fails if the
 99th percentile while one runs is more than one and a half times that with none, or 1 ms more if that is more.
 
-The workflow `benchmarks.yml`, started by hand, runs either on Linux.
+`python3 scripts/compare_builds.py new=target/release/nova-server old=/var/tmp/old/nova-server --work /var/tmp/ab` runs
+the writing part of the capacity run with two builds on one machine, taking turns, and tables their processor time and
+starts. On shared machines one build varies too much between runs to compare two runs on different machines.
+
+The workflow `benchmarks.yml`, started by hand, runs any of these on Linux.
 
 ## Hours and days
 
