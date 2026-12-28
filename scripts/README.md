@@ -123,6 +123,13 @@ failover](../docs/COMMANDS.md#automatic-failover), and cuts and restores the lin
 if two servers confirm writes at the same time, or if a confirmed write disappears. It needs Linux and root, and runs each
 week. `--trial` tries the script on any system, and cuts nothing.
 
+`python3 scripts/failover_soak.py target/release/nova-server --minutes 10` runs the same three voters on this machine,
+without root, and kills and pauses them one fault after another while clients write: most often it pauses the primary
+with SIGSTOP for longer than its lease. Besides the checks of `partition.py`, a takeover has to come within 7 seconds,
+a server that was replaced has to follow the new primary by itself, and the term may rise only as far as the fault
+explains. The table shows how long each takeover took, and the warnings in the logs. `--break` breaks one check on
+purpose, and the run must then fail.
+
 `scripts/peak_use.sh DIRECTORY COMMAND` runs a command and then prints the most that was used on the file system of a
 directory meanwhile. CI uses it to show how much of a disk in memory the tests of lost power need.
 
