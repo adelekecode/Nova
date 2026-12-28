@@ -377,7 +377,10 @@ Nova 1.0 is a compatibility and trust milestone, not merely a feature milestone.
 - [ ] At least one production-proven deployment profile
 - [ ] Published performance results and honest comparison methodology
 - [ ] Security review of exposed and persistent-format surfaces
-- [ ] Complete operator, architecture, client, and contributor documentation
+- [ ] Complete operator, architecture, client, and contributor documentation. The [guides](docs/guides/README.md),
+  [architecture](ARCHITECTURE.md), [client pages](clients/README.md), and [Changing Nova](docs/DEVELOPMENT.md) are
+  written, and CI follows the commands of the guides and runs the programs of the client pages. The steps for a service,
+  Docker, backups on Kubernetes, and moving to another machine still have to be tried on Linux
 - [ ] Recovery, backup, upgrade, and fault-injection suites passing continuously
 - [ ] Governance and maintainer succession documented. [Governance](GOVERNANCE.md) says how it is today, and nobody has
   been named as a successor yet

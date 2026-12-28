@@ -61,7 +61,7 @@ server refuses writes in three ways:
 | `NO_MAJORITY` | This primary can't reach a majority of the voters, so it can't be sure that it still is the primary | **Maybe** |
 
 Each client takes one address, so give it one that always leads to the primary, such as a load balancer that asks the
-servers' [`/ready?role=primary`](../docs/OPERATIONS.md#monitoring). Choosing another primary takes about 5 seconds.
+servers' [`/ready?role=primary`](../docs/OPERATIONS.md#monitoring). Another one is usually the primary within 7 seconds.
 
 - Our packages and `nova-client` keep the points of a write after these answers, and write them again on a new
   connection. After `NO_MAJORITY`, their error says that the points may have been stored. `nova-client` repeats such
