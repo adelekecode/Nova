@@ -201,9 +201,9 @@ points go to disk and the merges finish, and restarts it. It notes resident memo
 workflow `capacity.yml`, started by hand, runs it with 250,000, 500,000 and 1,000,000 series under 1, 2 and 4 GiB.
 
 `python3 scripts/long_series.py target/release/nova-server` creates series of 12,288 bytes, the longest that clients can
-write, until Nova refuses one, for three kinds of labels. It prints what Nova counts next to what the process takes. It
-fails if the process takes more than 1.3 times `max_memory_bytes`, or if series that exist take no more points then. It
-needs about two minutes and 200 MiB of memory, on macOS or Linux.
+write, until Nova refuses one, for three kinds of labels, and then ordinary series to compare. It prints what Nova counts
+next to what the process takes. It fails if the process takes more than 1.3 times `max_memory_bytes`, or if series that
+exist take no more points then. It needs about three minutes and 200 MiB of memory, on macOS or Linux.
 
 ## Floods of labels and background work
 
