@@ -556,7 +556,15 @@ Nova has not had a release yet.
 
 - **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
   full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
-  the next restart. Now the file is removed again when writing it fails.
+  the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
+  the error says that failover may be off after a restart that follows a loss of power.
+
+- **A replica that can't store its new role doesn't stand for primary.** It first writes a small file next to
+  `REPLICATION` and makes it durable: when its voter starts, while it hears no primary, and before `REPLICA PROMOTE`
+  asks the primary to hand over. While that fails, as on a full disk, it doesn't stand, `REPLICA PROMOTE` fails and
+  the primary stays the primary, and `REPLICA` shows `failover_failing=true` with the reason. Once there is room, it
+  stands again within a second. If the voters elect it and it still can't take over, it waits half a second before it
+  stands again, and twice as long after each such failure, up to 4 seconds.
 
 - **A new `audit_file` is on the disk before its first line is confirmed.** The name of a new file was synchronized
   after its first line, so a loss of power could take the line with it although the client had its answer. And if

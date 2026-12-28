@@ -1304,7 +1304,7 @@ mod tests {
         let bodies = clients.requests.unwrap().bodies.clone();
         let reserve = async |bytes| {
             let room = bodies.reserve(bytes, Duration::from_secs(1), &server.monitor.pressure);
-            room.await.ok().expect("room")
+            room.await.expect("room")
         };
         let first = reserve(FIRST).await;
         let others = reserve(MAX_BODIES_BYTES - 2 * FIRST).await;
