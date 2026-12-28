@@ -199,6 +199,7 @@ With Docker, `docker compose down --volumes` deletes the container **and all dat
 | `Address already in use` | Something else uses port 7422, perhaps another Nova. Stop it, or choose another port with `--listen 127.0.0.1:7433`, and with `-p 7433` for `nova-cli` |
 | `already in use by another Nova instance` | Another server has the same data directory. Only one can use it |
 | The data is gone after a restart from source | The server was started in another directory, and made a new `nova-data` there. Set a [fixed path](settings.md) |
+| Another program can't connect | [What each message means](not-connecting.md) |
 | `NOAUTH` | The server has a password. [How `nova-cli` gets it](../COMMANDS.md#passwords) |
 
 Next: [change settings](settings.md), or write your first points [from a program](../../clients/README.md).

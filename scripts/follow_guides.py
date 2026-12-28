@@ -28,6 +28,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -432,8 +433,108 @@ def not_starting(guide):
         yield f"{page}: nothing checks `{message}`"
 
 
+def not_connecting(guide):
+    """Each connection fails for real, with a message that the guide lists."""
+    page = guide.path.name
+    listed = re.findall(r"`([^`]+)`", "\n".join(re.findall(r"^\| (`.*?) \| ", guide.path.read_text(), re.M)))
+    root = guide.directory
+    # These need a firewall, other clients, an expired certificate, or more than one server.
+    unseen = {"timed out", "unknown ca", "certificate has expired", "TOO_MANY_ATTEMPTS", "IDLE_TIMEOUT", "NO_MAJORITY",
+              "REPLACED", "Received HTTP/0.9 when not allowed"}  # fmt: skip
+    guide.stop()
+    for name, password in [("right", "a" * 32), ("wrong", "b" * 32)]:
+        (root / name).write_text(password)
+    for name, valid in [("here", "IP:127.0.0.1"), ("elsewhere", "DNS:nova.example")]:
+        output, status = guide.run(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=nova"
+                                   f" -days 30 -keyout {name}.key -out {name}.pem -addext subjectAltName={valid}"
+                                   " -addext basicConstraints=critical,CA:FALSE")  # fmt: skip
+        assert status == 0, output
+
+    def server(name, options=""):
+        guide.start("nova-server --data-dir data --password-file right --tls-listen 127.0.0.1:7435 --http-listen"
+                    f" 127.0.0.1:7436 --status-listen 127.0.0.1:7437 --tls-cert-file {name}.pem --tls-key-file {name}.key"
+                    f" {options}")  # fmt: skip
+
+    def says(output, *messages):
+        for message in messages:
+            if message not in listed:
+                yield f"{page}: doesn't list `{message}`"
+            unseen.add(message)
+            if not re.search(re.escape(message).replace("…", r"\S+"), output):
+                yield f"{page}: a connection should say `{message}`\n--- Nova\n{output}"
+
+    def fails(options, *messages):
+        output, status = guide.run(f"nova-cli {options} PING")
+        if status == 0:
+            yield f"{page}: nova-cli {options} connects\n{output}"
+        yield from says(output, *messages)
+
+    def encrypts(port, certificate):
+        """What programs that use OpenSSL say, such as redis-py."""
+        try:
+            context = ssl.create_default_context(cafile=certificate and root / certificate)
+            with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as connection:
+                context.wrap_socket(connection, server_hostname="127.0.0.1").close()
+        except ssl.SSLError as error:
+            return str(error)
+        return "It connects"
+
+    known = "--password-file right"
+    yield from fails(f"-p 7499 {known}", "Connection refused")
+    yield from fails(f"-h nova.invalid {known}", "failed to lookup address information")
+    server("here")
+    yield from fails("", "the server needs a password")
+    yield from fails("--password-file wrong", "WRONGPASS")
+    yield from fails(f"-p 7435 {known}", "TLS_NEEDED")
+    yield from fails(f"-p 7436 {known}", "HTTP/1.1 400 Bad Request")
+    yield from fails(f"-p 7437 {known}", "unexpected end of file")
+    yield from fails(f"--tls-ca here.pem {known}", "the server doesn't encrypt connections to this address")
+    yield from fails(f"-p 7435 --tls {known}", "the certificate of the server isn't one that this client trusts")
+    yield from says(encrypts(7422, "here.pem"), "WRONG_VERSION_NUMBER")
+    yield from says(encrypts(7435, None), "self-signed certificate")
+    output, status = guide.run(f"nova-cli -p 7435 --tls-ca here.pem {known} PING")
+    if status != 0:
+        yield f"{page}: can't connect with the right certificate\n{output}"
+    with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as connection:
+        connection.sendall(b"PING\n")
+        yield from says(connection.recv(200).decode(), "NOAUTH")
+    server("elsewhere")
+    yield from fails(f"-p 7435 --tls-ca elsewhere.pem {known}", "the certificate of the server is for another name than …")
+    yield from says(encrypts(7435, "elsewhere.pem"), "IP address mismatch")
+
+    output, status = guide.run("nova-server password --user sensors --rights write")
+    assert status == 0, output
+    (root / "users.toml").write_text(output.replace("[users.sensors]", "[users.sensors]\nmax_connections = 1"))
+    password = re.search(r"^# ([0-9a-f]{32,})$", output, re.M)[1]
+    login = f"AUTH sensors {password}\n".encode()
+    server("here", "--users-file users.toml --max-connections 2")
+    with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as first:
+        first.sendall(login + b"RANGE cpu 0 1\n")
+        with first.makefile("rb") as answers:
+            assert answers.readline() == b"OK\n"
+            yield from says(answers.readline().decode(), "NOPERM")
+        with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as second:
+            second.sendall(login)
+            yield from says(second.recv(200).decode(), "USER_CONNECTION_LIMIT")
+            second.sendall(b"AUTH " + b"a" * 32 + b"\n")
+            assert second.recv(200) == b"OK\n"
+            yield from fails(known, "TOO_MANY_CONNECTIONS")
+            with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as third:
+                yield from says(third.recv(200).decode(), "max number of clients reached")
+    guide.stop()
+
+    guide.start("nova-server --data-dir replica --replica-of 127.0.0.1:7499")
+    output, _ = guide.run("nova-cli WRITE cpu 1000 1")
+    yield from says(output, "READ_ONLY")
+    with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as connection:
+        connection.sendall(b"*4\r\n$6\r\nTS.ADD\r\n$3\r\ncpu\r\n$4\r\n1000\r\n$1\r\n1\r\n")
+        yield from says(connection.recv(200).decode(), "READONLY")
+    for message in {message for message in listed if message.isupper() or " " in message} - unseen:
+        yield f"{page}: nothing checks `{message}`"
+
+
 # Claims of a guide that one version of Nova can't show in its blocks.
-CHECKS = {"upgrades.md": upgrades, "not-starting.md": not_starting}
+CHECKS = {"upgrades.md": upgrades, "not-starting.md": not_starting, "not-connecting.md": not_connecting}
 
 
 # The pages about problems: each check makes the problem for real, does what the page says, and expects the line that

@@ -18,7 +18,8 @@ process ends, even after a crash, so a leftover `nova.lock` is harmless and neve
 Ctrl-C and `SIGTERM` both shut the server down cleanly. It stops accepting connections, gives active
 ones up to five seconds to finish, then performs a final flush and exits.
 
-If the server doesn't start, [this guide](guides/not-starting.md) has the messages and what to do.
+If the server doesn't start, [this guide](guides/not-starting.md) has the messages and what to do. Another one is for
+[clients that can't connect](guides/not-connecting.md).
 
 ### As a service
 
