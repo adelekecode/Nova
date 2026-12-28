@@ -98,9 +98,11 @@ def clock(seconds):
 
 
 class Server(partition.Server):
+    expiry_delay_ms = upgrade_soak.EXPIRY_DELAY_MS
+
     def settings(self):
         # Points move to disk and expire soon, so that expired points leave the segments while the run goes on.
-        return (super().settings() + f"expiry_delay_ms = {upgrade_soak.EXPIRY_DELAY_MS}\n"
+        return (super().settings() + f"expiry_delay_ms = {self.expiry_delay_ms}\n"
                 f"max_segment_age_ms = {upgrade_soak.SEGMENT_AGE_MS}\n")
 
     def reader(self):
@@ -203,6 +205,15 @@ class Rollups:
         if not confirmed.timestamps:
             raise Failure("no point of the metric with a retention was confirmed")
         self.check_expiring_rollup(named, confirmed.timestamps[0], confirmed.timestamps[-1])
+        # How often a replica carried out a deletion that cut periods whose points it had removed in part, so that it
+        # has no values for them until those of its primary come.
+        cut = sum(
+            1 for voter in self.soak.data_voters()
+            for line in (self.soak.servers[voter].directory / "nova.log").read_text(errors="replace").splitlines()
+            if upgrade_soak.CUT_WITHOUT_VALUES in line
+        )
+        print(f"a server logged {cut} times that a deletion cut periods whose points had expired there in part"
+              if cut else "a deletion never cut periods whose points had expired in part on a server", flush=True)
 
 
 class Soak(partition.Cluster):
@@ -215,6 +226,8 @@ class Soak(partition.Cluster):
         witness = not options.no_witness
         self.servers = [Server(self.network, voter, options.nova_server.resolve(), work, witness and voter == 2)
                         for voter in range(3)]
+        for voter, server in enumerate(self.servers):
+            server.expiry_delay_ms = options.expiry_delays[voter % len(options.expiry_delays)]
         self.stopping = threading.Event()
         self.writers = [partition.Writer(voter, server.address, self.stopping)
                         for voter, server in enumerate(self.servers)]
@@ -519,6 +532,10 @@ def main():
     parser.add_argument("--no-witness", action="store_true", help="three servers with data instead of two and a witness")
     parser.add_argument("--seed", type=int, default=None, help="for the faults, to repeat a run")
     parser.add_argument("--retention", default="30s", help="of the metric with a rollup and deletions")
+    parser.add_argument("--expiry-delays", default=str(upgrade_soak.EXPIRY_DELAY_MS),
+                        type=lambda text: [int(part) for part in text.split(",")],
+                        help="expiry_delay_ms of each voter in turn, such as 1000,8000: a replica whose delay is "
+                             "shorter than its primary's removes expired points first")
     parser.add_argument("--break", dest="break_check", choices=BREAKS,
                         help="break one check on purpose, to see that the run fails")
     options = parser.parse_args()
@@ -529,6 +546,9 @@ def main():
     if any(work.iterdir()):
         sys.exit(f"{work} isn't empty.")
     print(f"Data and logs: {work}; seed {options.seed}", flush=True)
+    delays = [options.expiry_delays[voter % len(options.expiry_delays)] for voter in range(3)]
+    print("expiry delays: " + ", ".join(f"voter {voter} {delay} ms" for voter, delay in enumerate(delays))
+          + ("" if len(set(delays)) > 1 else ", the same everywhere"), flush=True)
 
     soak = Soak(options, work)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
@@ -540,6 +560,8 @@ def main():
         soak.stop()
         soak.table()
     if soak.failures:
+        for failure in soak.failures:
+            print(f"failed: {failure}", flush=True)
         print(f"{len(soak.failures)} failures; the data stays in {work}; repeat with --seed {options.seed}", flush=True)
         sys.exit(1)
     for server in soak.servers:
