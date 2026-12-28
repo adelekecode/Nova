@@ -21,7 +21,9 @@ Every quarter of a second it notes:
 
 The run passes if the kernel never stopped Nova, Nova answers afterwards, and the group's highest memory apart from the
 page cache, `anon + kernel + sock`, stays at or below the group's limit. The table names the kernel's part, `sock`,
-apart, since Nova can't count it itself.
+apart, since Nova can't count it itself. It fails too if what it tests never came about: if fewer than nine in ten
+clients waited for their answers at the same moment, or if neither Nova nor the kernel held as much as 1 MiB of them.
+Loopback isn't a real network, so the table also gives the machine's `tcp_wmem`, `tcp_rmem` and `tcp_mem`.
 
 It writes `samples.csv`, `clients.json` and `table.md` into `--work`, and exits with 0 if the run passed, 1 if it
 didn't, and 2 if the run itself failed. It needs Linux with control groups version 2, root, and Python 3.11. With
@@ -57,6 +59,12 @@ POINTS = 20_000
 BATCH_POINTS = 400
 START = 1_700_000_000_000
 RECEIVE_BUFFER = 4096
+# What the answers that wait have to reach, in Nova or in the kernel, for the run to have tested anything.
+HELD_AT_LEAST = MIB
+# The share of the clients that have to wait at the same moment.
+WAITING_SHARE = 0.9
+# Seconds after the clients asked from which those that wait count.
+SETTLED = 2
 METRICS = [
     "nova_memory_bytes", "nova_waiting_bytes", "nova_max_waiting_bytes", "nova_allocator_allocated_bytes",
     "nova_allocator_resident_bytes", "nova_queries_running", "nova_connections", "nova_answers_without_room_total",
@@ -156,6 +164,15 @@ def tcp_bytes():
     return None
 
 
+def tcp_settings():
+    """The machine's buffers for TCP: `tcp_wmem` and `tcp_rmem` in bytes, `tcp_mem` in pages."""
+    found = {}
+    for name in ("tcp_wmem", "tcp_rmem", "tcp_mem"):
+        with contextlib.suppress(OSError):
+            found[name] = " ".join(pathlib.Path(f"/proc/sys/net/ipv4/{name}").read_text().split())
+    return found
+
+
 def group_memory(group):
     if group is None:
         return None, {}
@@ -224,6 +241,9 @@ class Slow:
             connection.setblocking(False)
             self.clients.append({"socket": connection, "series": number % SERIES, "bytes": 0, "head": b"",
                                  "complete": False, "closed": False, "error": None})
+        # The most clients that had asked and still waited for the rest of their answers at the same moment, counted
+        # from `SETTLED` seconds after they asked, when Nova had time to answer or refuse.
+        self.most_waiting = 0
 
     def ask(self):
         end = START + 1000 * POINTS
@@ -259,10 +279,14 @@ class Slow:
 
     def hold(self, seconds, step_bytes, interval):
         """Each client takes `step_bytes` every `interval` seconds."""
-        ends = time.monotonic() + seconds
+        started = time.monotonic()
+        ends = started + seconds
         while time.monotonic() < ends:
             due = time.monotonic() + interval
-            for client in self.open_clients():
+            waiting = self.open_clients()
+            if time.monotonic() - started >= SETTLED:
+                self.most_waiting = max(self.most_waiting, len(waiting))
+            for client in waiting:
                 self.take(client, step_bytes)
             time.sleep(max(0, due - time.monotonic()))
 
@@ -319,7 +343,7 @@ def at_highest(rows, column, other):
     return max(found, key=lambda row: row[column]).get(other) if found else None
 
 
-def report(options, rows, outcomes, answer_bytes, events, limit, answering):
+def report(options, rows, outcomes, answer_bytes, most_waiting, events, limit, answering):
     lines = []
 
     def add(what, value):
@@ -333,6 +357,7 @@ def report(options, rows, outcomes, answer_bytes, events, limit, answering):
 
     add("Clients, each with one query at once", f"{options.clients:,}")
     add("Answer of each", f"{POINTS:,} points, " + ("?" if answer_bytes is None else f"{answer_bytes / 1024:,.0f} KiB"))
+    add("Most clients that waited for their answers at the same moment", f"{most_waiting:,}")
     add("Group limit", "none (--trial)" if limit is None else f"{limit / MIB:,.0f} MiB")
     add("Highest of anon + kernel + sock (the criterion)", size(highest(rows, "outside_cache_mib")))
     add("... of which sock, Nova's sockets in the kernel", size(at_highest(rows, "outside_cache_mib", "sock_mib")))
@@ -355,6 +380,11 @@ def report(options, rows, outcomes, answer_bytes, events, limit, answering):
     add("What the clients got", ", ".join(f"{count:,} {kind}" for kind, count in sorted(outcomes.items())))
     add("memory.events", ", ".join(f"{name} {value}" for name, value in events.items()) or "none (--trial)")
     add("Nova answered afterwards", "yes" if answering else "no")
+    settings = tcp_settings()
+    for name in ("tcp_wmem", "tcp_rmem"):
+        add(f"{name} of the machine (least, default, most bytes)", settings.get(name, "?"))
+    add("tcp_mem of the machine (pages: low, pressure, high)", settings.get("tcp_mem", "?"))
+    add("Page size", f"{os.sysconf('SC_PAGESIZE'):,} bytes")
     return "| What | Measured |\n| --- | --- |\n" + "\n".join(lines) + "\n"
 
 
@@ -401,6 +431,7 @@ def main():
         slow.drain(options.drain_seconds)
         outcomes = slow.outcomes()
         answer_bytes = slow.answer_bytes()
+        most_waiting = slow.most_waiting
         slow.close()
         slow = None
         sampler.phase = "after"
@@ -431,16 +462,25 @@ def main():
             group.remove()
 
     (work / "clients.json").write_text(json.dumps(outcomes, indent=2) + "\n")
-    table = report(options, sampler.rows, outcomes, answer_bytes, events, limit, answering)
+    table = report(options, sampler.rows, outcomes, answer_bytes, most_waiting, events, limit, answering)
     (work / "table.md").write_text(table)
     print(table)
     top = highest(sampler.rows, "outside_cache_mib")
     within = limit is None or (top is not None and top * MIB <= limit)
     killed = int(events.get("oom_kill", 0)) > 0
-    passed = answering and within and not killed
-    print("Passed." if passed else "Failed: " + ", ".join(
-        reason for reason, failed in (("the kernel stopped Nova", killed), ("Nova didn't answer", not answering),
-                                      ("the memory went over the limit", not within)) if failed))
+    # A kernel that takes every answer at once, or clients that get theirs too soon, would test nothing.
+    too_few = most_waiting < WAITING_SHARE * options.clients
+    held = max(highest(sampler.rows, "sock_mib") or 0, (highest(sampler.rows, "nova_waiting_bytes") or 0) / MIB)
+    held_nothing = held * MIB < HELD_AT_LEAST
+    reasons = [
+        ("the kernel stopped Nova", killed), ("Nova didn't answer", not answering),
+        ("the memory went over the limit", not within),
+        (f"only {most_waiting:,} clients waited at the same moment", too_few),
+        ("neither Nova nor the kernel held as much as 1 MiB of answers", held_nothing),
+    ]
+    failed = [reason for reason, is_true in reasons if is_true]
+    print("Failed: " + ", ".join(failed) + "." if failed else "Passed.")
+    passed = not failed
     return 0 if passed else 1
 
 
