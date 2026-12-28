@@ -1425,11 +1425,13 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
                 _ if is_open && before != after => vec![before, after],
                 _ => vec![after],
             };
+            // Before the lock, so that a copy that fails doesn't hide its message behind that of a poisoned lock.
+            let directory = copy_at_one_moment(&path);
             images.lock().unwrap().push((
                 stage,
                 Image {
                     context: format!("{stage:?}"),
-                    directory: copy_at_one_moment(&path),
+                    directory,
                     visible,
                 },
             ));
@@ -1454,7 +1456,11 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
         ("cpu", &[], Some((9, 13))),
         (NAMES[1], &[7], None),
     ];
-    for (name, times, deleted) in changes {
+    for (number, (name, times, deleted)) in changes.into_iter().enumerate() {
+        // Errors of the engine here come from the system, such as a full disk, and not from a lost change.
+        let failed = |error: EngineError| -> ! {
+            panic!("change {number} ({name}, {times:?}, {deleted:?}) failed: {error:?}")
+        };
         let before = model.clone();
         if let Some((start, end)) = deleted {
             for (index, series) in NAMES.iter().enumerate() {
@@ -1463,7 +1469,7 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
                 }
             }
             *expected.lock().unwrap() = (before, model.clone(), true);
-            delete(&engine, name, (start, end)).unwrap();
+            delete(&engine, name, (start, end)).unwrap_or_else(|error| failed(error));
         } else {
             let index = NAMES.iter().position(|other| *other == name).unwrap();
             value += 1.0;
@@ -1477,11 +1483,17 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
             let records = times
                 .iter()
                 .map(|&time| (key(name), Point::new(time, value)));
-            engine.write_batch(records.collect::<Vec<_>>()).unwrap();
+            engine
+                .write_batch(records.collect::<Vec<_>>())
+                .unwrap_or_else(|error| failed(error));
         }
         // So that each image has one exact state.
         let_it_finish(&engine);
-        assert_eq!(state(&engine), model);
+        assert_eq!(
+            state(&engine),
+            model,
+            "the running engine shows something else after change {number}"
+        );
         *expected.lock().unwrap() = (model.clone(), model.clone(), false);
     }
     setup.clock.advance(DUE_AFTER_MS);
@@ -1490,9 +1502,17 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
     drop(engine);
 
     let images = std::mem::take(&mut *images.lock().unwrap());
+    check_images(&setup, images);
+}
+
+/// Checks that every step was copied, and opens each image, with images of crashes during that.
+fn check_images(setup: &Setup, images: Vec<(Stage, Image)>) {
     let stages: HashSet<_> = images.iter().map(|(stage, _)| *stage).collect();
     for stage in COVERED {
-        assert!(stages.contains(&stage), "{stage:?}");
+        assert!(
+            stages.contains(&stage),
+            "no image was taken at {stage:?}, only at {stages:?}"
+        );
     }
     let (mut seen, mut kinds) = (HashSet::new(), HashSet::new());
     for (stage, image) in images {
@@ -1500,15 +1520,50 @@ fn a_crash_at_any_step_neither_loses_a_deletion_nor_anything_else() {
         if !keeps(&mut kinds, (stage, image.visible.len())) {
             continue;
         }
-        for nested in recover(&setup, &image) {
+        for nested in recover(setup, &image) {
             // Once for each pair of steps, since there are many, or else once for each step during a recovery.
             let (_, during) = nested.context.rsplit_once(", then ").unwrap();
             let kind = if is_long() { &nested.context } else { during };
             if seen.insert(kind.to_owned()) {
-                recover(&setup, &nested);
+                recover(setup, &nested);
             }
         }
     }
+}
+
+/// Says how a state differs from each of those that are right: which points of which series it lacks, and which it has
+/// that it shouldn't.
+fn differences(found: &Visible, right: &[Visible]) -> String {
+    let describe = |expected: &Visible| {
+        let series = NAMES.iter().zip(found).zip(expected);
+        let different = series.filter(|((_, found), expected)| found != expected);
+        let described: Vec<_> = different
+            .map(|((name, found), expected)| {
+                let lacks: Vec<_> = expected
+                    .iter()
+                    .filter(|point| !found.contains(point))
+                    .collect();
+                let has: Vec<_> = found
+                    .iter()
+                    .filter(|point| !expected.contains(point))
+                    .collect();
+                match (lacks.is_empty(), has.is_empty()) {
+                    (false, true) => format!("{name} lacks {lacks:?}"),
+                    (true, false) => format!("{name} has {has:?} too"),
+                    _ => format!("{name} lacks {lacks:?} and has {has:?} too"),
+                }
+            })
+            .collect();
+        described.join(", ")
+    };
+    let described: Vec<_> = right
+        .iter()
+        .map(|expected| format!("[{}]", describe(expected)))
+        .collect();
+    format!(
+        "{found:?}, which differs from each state that is right: {}",
+        described.join(" or ")
+    )
 }
 
 /// Opens an image and checks it, with images of crashes during that.
@@ -1523,9 +1578,10 @@ fn recover(setup: &Setup, image: &Image) -> Vec<Image> {
         let (images, context) = (Arc::clone(&images), context.clone());
         let (path, visible) = (directory.path().to_owned(), visible.clone());
         setup.open_with(directory.path(), move |stage| {
+            let directory = copy_at_one_moment(&path);
             images.lock().unwrap().push(Image {
                 context: format!("{context}, then {stage:?}"),
-                directory: copy_at_one_moment(&path),
+                directory,
                 visible: visible.clone(),
             });
             Ok(())
@@ -1534,10 +1590,16 @@ fn recover(setup: &Setup, image: &Image) -> Vec<Image> {
     let found = state(&engine);
     assert!(
         visible.contains(&found),
-        "{context}: {found:?} is none of {visible:?}"
+        "after a crash at {context}, with the default durability (group), the engine shows {}",
+        differences(&found, visible)
     );
     wait_until_erased(&engine);
-    assert_eq!(state(&engine), found, "{context}");
+    let erased = state(&engine);
+    assert!(
+        erased == found,
+        "after a crash at {context}, carrying out deletions changed what the engine shows: {}",
+        differences(&erased, std::slice::from_ref(&found))
+    );
     drop(engine);
     // What the first start found is decided, and crashes during it must keep it.
     let mut images = std::mem::take(&mut *images.lock().unwrap());

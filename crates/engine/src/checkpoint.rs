@@ -2744,23 +2744,39 @@ pub mod tests {
         is_long() || seen.insert(kind)
     }
 
-    /// Copies a data directory as it is at one moment, even if another thread is changing it.
+    /// Copies a data directory as it is at one moment, even if another thread is changing it. An error of the system,
+    /// such as a full disk, ends the test with its message, so that it isn't taken for a fault of what the test checks.
     pub fn copy_at_one_moment(from: &Path) -> TempDir {
-        let copy = (0..1_000).find_map(|_| {
-            let copy = tempdir().unwrap();
-            fs::create_dir(copy.path().join("segments")).unwrap();
-            let attempt = list_files(from).and_then(|files| {
-                for path in files.keys() {
-                    let to = copy.path().join(path.strip_prefix(from).unwrap());
-                    fs::create_dir_all(to.parent().unwrap())?;
-                    fs::copy(path, to)?;
-                }
-                Ok(files == list_files(from)?)
-            });
-            // A file that disappears during the attempt is an error, and also leads to another.
-            matches!(attempt, Ok(true)).then_some(copy)
-        });
-        copy.expect("the directory never stopped changing")
+        let system_error = |error: std::io::Error| -> ! {
+            panic!(
+                "the system failed to copy {} for an image of a crash, so the test can't go on: {error}",
+                from.display()
+            )
+        };
+        for _ in 0..1_000 {
+            let copy = tempdir().unwrap_or_else(|error| system_error(error));
+            let attempt = fs::create_dir(copy.path().join("segments"))
+                .and_then(|()| list_files(from))
+                .and_then(|files| {
+                    for path in files.keys() {
+                        let to = copy.path().join(path.strip_prefix(from).unwrap());
+                        fs::create_dir_all(to.parent().unwrap())?;
+                        fs::copy(path, to)?;
+                    }
+                    Ok(files == list_files(from)?)
+                });
+            match attempt {
+                Ok(true) => return copy,
+                // A file that disappears during the attempt is an error, and also leads to another.
+                Ok(false) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => system_error(error),
+            }
+        }
+        panic!(
+            "{} never stopped changing while it was copied",
+            from.display()
+        )
     }
 
     /// Lets warnings and information be formatted from now on, in every thread, and prints nothing. Otherwise, no test
