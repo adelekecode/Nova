@@ -241,6 +241,59 @@ test("what somebody can fill has an end", async () => {
   assert.equal((await ada("GET", "/channels")).body.length, 10);
 });
 
+test("whoever signs out watches nothing any more", async () => {
+  const other = await signIn(1);
+  const watch = async ({ cookie }) => {
+    const socket = new WebSocket(`${origin.replace("http", "ws")}/api/databases/${ada.ids.id}/live`, { headers: { cookie, origin: website } });
+    const closed = new Promise((resolve) => socket.addEventListener("close", () => resolve("closed")));
+    await new Promise((resolve) => socket.addEventListener("open", resolve));
+    return { socket, closed };
+  };
+  const [left, stays] = [await watch(other), await watch(ada)];
+  assert.equal(await Promise.race([left.closed, sleep(600, "open")]), "open");
+  assert.equal((await other("DELETE", "/session")).status, 204);
+  assert.equal(await Promise.race([left.closed, sleep(3000, "open")]), "closed");
+  assert.equal(await Promise.race([stays.closed, sleep(600, "open")]), "open");
+  stays.socket.close();
+});
+
+test("a channel can't be tested again and again", async () => {
+  const path = `/channels/${ada.ids.channel}/test`;
+  // Nobody has this address, so the first one fails as well.
+  assert.deepEqual(codeOf(await ada("POST", path)), [400, "INVALID_REQUEST"]);
+  assert.deepEqual(codeOf(await ada("POST", path)), [429, "TOO_MANY_REQUESTS"]);
+  assert.deepEqual(codeOf(await bola("POST", `/channels/${bola.ids.channel}/test`)), [400, "INVALID_REQUEST"]);
+});
+
+test("the oldest entries of a full alert history make room, and alerts go on", async () => {
+  const LENGTH = 10_000, MANY = 2000, FEWER = 1500, path = `/databases/${ada.ids.id}/alerts`;
+  const add = (alert, count) => sql(`INSERT INTO alert_events (alert_id, series, is_firing, at) SELECT '${alert}', rpad(n::text, ${LENGTH}, '-'), true, now() - n * interval '1 minute' FROM generate_series(1, ${count}) AS n`);
+  add(ada.ids.alert, MANY);
+  // This is less than the limit, so all of it stays.
+  add(bola.ids.alert, FEWER);
+  const numbers = (alert) => sql(`SELECT split_part(series, '-', 1)::int FROM alert_events WHERE alert_id = '${alert}' AND length(series) = ${LENGTH} ORDER BY 1`).split("\n").map(Number);
+  assert.equal((await ada("GET", path)).body.events_from, null);
+  const { id } = (await ada("POST", path, { ...rule, name: "Another" })).body;
+  // Every rule is checked once a minute.
+  let left = numbers(ada.ids.alert);
+  for (let tries = 0; tries < 160 && left.length === MANY; tries++) {
+    await sleep(500);
+    left = numbers(ada.ids.alert);
+  }
+  await sleep(500);
+  left = numbers(ada.ids.alert);
+  const bytes = left.length * LENGTH;
+  assert.ok(bytes > 14 * 2 ** 20 && bytes < 16 * 2 ** 20, `${left.length} are left\n${log}`);
+  // The newest stay, without a hole.
+  assert.deepEqual(left, Array.from(left, (_, index) => index + 1));
+  assert.equal(numbers(bola.ids.alert).length, FEWER);
+  const { alerts, events, events_from } = (await ada("GET", path)).body;
+  assert.ok(events.some(({ alert, is_firing }) => alert === id && is_firing));
+  assert.equal(alerts.find((alert) => alert.id === id).states[0].is_firing, true);
+  assert.ok(Math.abs(Date.now() - (left.length + 1) * 60_000 - events_from) < 200_000, String(new Date(events_from)));
+  assert.equal((await bola("GET", `/databases/${bola.ids.id}/alerts`)).body.events_from, null);
+});
+
 test("while somebody guesses keys, a real one is never called unknown", async () => {
   // As if another copy of the console had just made it, so this one has to ask Postgres.
   const fresh = `nova_${randomUUID()}`, hash = createHash("sha256").update(fresh).digest("hex");

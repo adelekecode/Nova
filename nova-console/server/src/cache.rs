@@ -211,6 +211,14 @@ impl Cache {
         Ok(Some(session.user))
     }
 
+    /// Whether somebody is still signed in with a session that was looked up before.
+    pub fn has_session(&self, hash: &[u8]) -> bool {
+        let sessions = read(&self.sessions);
+        sessions
+            .get(hash)
+            .is_some_and(|session| session.expires_at > time::now())
+    }
+
     pub fn add_session(&self, hash: Vec<u8>, user: User, expires_at: i64) {
         self.changed();
         write(&self.sessions).insert(hash, Session { user, expires_at });

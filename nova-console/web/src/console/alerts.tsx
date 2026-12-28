@@ -20,7 +20,7 @@ import {
   type Channel,
   type Label,
 } from "../lib/api.ts";
-import { ago, plural, value as number } from "../lib/format.ts";
+import { ago, moment, plural, value as number } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
 import {
   asOffered,
@@ -192,7 +192,11 @@ export function AlertsPage() {
             </ul>
           </div>
           <aside aria-label="Activity and channels" className="space-y-6">
-            <Activity events={alerts.data.events} alerts={list!} />
+            <Activity
+              events={alerts.data.events}
+              from={alerts.data.events_from}
+              alerts={list!}
+            />
             <ChannelsCard
               channels={channels.data}
               onManage={() => setManaging(true)}
@@ -514,9 +518,11 @@ const KindMark = ({
 
 function Activity({
   events,
+  from,
   alerts,
 }: {
   events: AlertEvent[];
+  from: number | null;
   alerts: Alert[];
 }) {
   const conditions = new Map(
@@ -563,6 +569,12 @@ function Activity({
             </li>
           ))}
         </ol>
+      )}
+      {from !== null && (
+        <p className="border-t border-line px-5 py-3 text-[12px] text-muted">
+          Older entries made room for new ones. The history is complete since{" "}
+          {moment(from)}.
+        </p>
       )}
     </section>
   );

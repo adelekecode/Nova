@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::{
     App,
     answers::name_bytes,
-    auth::User,
+    auth::{self, User},
     databases,
     error::{ApiError, ApiResult},
 };
@@ -93,18 +93,23 @@ pub async fn watch(
             format!("{MAX_WATCHERS} pages are watching this database already. Close one of them."),
         ));
     }
+    let session = auth::session_hash(&headers).unwrap_or_default();
     // Without the instance itself, so that this ends by itself when the database stops.
     let arrivals = instance.live.0.subscribe();
     Ok(upgrade
         .max_message_size(MAX_RECEIVED_BYTES)
         .max_frame_size(MAX_RECEIVED_BYTES)
-        .on_upgrade(move |socket| pass_on(socket, arrivals, wanted.metric)))
+        .on_upgrade(move |socket| async move {
+            let is_signed_in = || app.cache.has_session(&session);
+            pass_on(socket, arrivals, wanted.metric, is_signed_in).await;
+        }))
 }
 
 async fn pass_on(
     mut socket: WebSocket,
     mut arrivals: broadcast::Receiver<Arc<Points>>,
     metric: Option<String>,
+    is_signed_in: impl Fn() -> bool,
 ) {
     let (mut waiting, mut left_out, mut is_behind) = (Points::new(), 0, false);
     let mut steps = interval(STEP);
@@ -131,6 +136,10 @@ async fn pass_on(
                 }
             }
             _ = steps.tick() => {
+                // Somebody can sign out in another window, or delete the account.
+                if !is_signed_in() {
+                    break;
+                }
                 if waiting.is_empty() && !is_behind && last_sent.elapsed() < QUIET {
                     continue;
                 }

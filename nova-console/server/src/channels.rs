@@ -9,9 +9,10 @@
 //! that a second lookup can't answer differently. Redirects aren't followed.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -39,6 +40,12 @@ use crate::{
 
 const MOST: i64 = 10;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// A channel can be tested again after this. Discord and Slack stop taking messages from somebody who sends too many,
+/// and the alerts of everybody come from the same address.
+const PAUSE: Duration = Duration::from_secs(5);
+/// One account can send so many tests within a minute, whatever channels it has.
+const TESTS: usize = 10;
+const MINUTE: Duration = Duration::from_secs(60);
 /// Channels told at the same time about one change.
 const AT_ONCE: usize = 4;
 const RED: u32 = 0x00e5_484d;
@@ -195,6 +202,32 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The channels that each account tested in the last minute, and when.
+type Tested = HashMap<Uuid, Vec<(Uuid, Instant)>>;
+
+static TESTED: LazyLock<Mutex<Tested>> = LazyLock::new(Mutex::default);
+
+/// Notes a test of a channel, or returns how long to wait before the next.
+fn may_test(tested: &mut Tested, user: Uuid, channel: Uuid, now: Instant) -> Result<(), Duration> {
+    let age = |at: &Instant| now.saturating_duration_since(*at);
+    tested.retain(|_, tests| {
+        tests.retain(|(_, at)| age(at) < MINUTE);
+        !tests.is_empty()
+    });
+    let tests = tested.entry(user).or_default();
+    let last = tests.iter().rev().find(|(id, _)| *id == channel);
+    if let Some((_, at)) = last
+        && age(at) < PAUSE
+    {
+        return Err(PAUSE - age(at));
+    }
+    if tests.len() >= TESTS {
+        return Err(MINUTE - age(&tests[0].1));
+    }
+    tests.push((channel, now));
+    Ok(())
+}
+
 /// Sends a message that says it is a test, and answers what the receiver said if it refused.
 pub async fn test(
     State(app): State<Arc<App>>,
@@ -212,6 +245,18 @@ pub async fn test(
     drop(client);
     let kind = Kind::parse(row.get(0)).ok_or_else(ApiError::not_found)?;
     let (url, secret): (String, String) = (row.get(1), row.get(2));
+    let may = {
+        let mut tested = TESTED.lock().unwrap_or_else(PoisonError::into_inner);
+        may_test(&mut tested, user.id, id, Instant::now())
+    };
+    may.map_err(|wait| {
+        let seconds = wait.as_secs() + 1;
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "TOO_MANY_REQUESTS",
+            format!("You just sent a test. Try again in {seconds} seconds."),
+        )
+    })?;
     let link = format!("{}/app", app.config.web_origin());
     let body = match kind {
         Kind::Discord => json!({
@@ -580,6 +625,31 @@ mod tests {
             asked.lines().next().unwrap_or_default().to_owned()
         });
         (address, served)
+    }
+
+    #[test]
+    fn tests_have_a_pause_and_a_limit() {
+        let (ada, bola) = (Uuid::new_v4(), Uuid::new_v4());
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mut tested, start) = (HashMap::new(), Instant::now());
+        let mut test = |user, channel, seconds| {
+            let now = start + Duration::from_secs(seconds);
+            may_test(&mut tested, user, channel, now).map_err(|wait| wait.as_secs())
+        };
+        assert_eq!(test(ada, one, 0), Ok(()));
+        assert_eq!(test(ada, one, 2), Err(3));
+        assert_eq!(test(ada, two, 2), Ok(()));
+        assert_eq!(test(ada, one, 5), Ok(()));
+        // Channels that are new each time don't help.
+        for _ in 3..TESTS {
+            assert_eq!(test(ada, Uuid::new_v4(), 6), Ok(()));
+        }
+        assert_eq!(test(ada, Uuid::new_v4(), 6), Err(54));
+        assert_eq!(test(bola, one, 6), Ok(()));
+        assert_eq!(test(ada, Uuid::new_v4(), 60), Ok(()));
+        // Nothing of those who tested long ago stays.
+        assert_eq!(test(bola, one, 300), Ok(()));
+        assert_eq!(tested.len(), 1);
     }
 
     #[tokio::test]
