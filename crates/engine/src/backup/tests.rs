@@ -536,6 +536,100 @@ fn a_backup_can_be_stopped_and_only_one_runs() {
     assert!(matches!(error, EngineError::BackupStopped));
 }
 
+/// A replica that joins must not cost a backup, for example the one of every night.
+#[test]
+fn a_backup_waits_for_a_copy_and_comes_before_the_next_one() {
+    let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = forever();
+    let (pause, reached, resume) = Pause::at(Stage::BackupCaptured);
+    let engine = setup.open_replicated_with(directory.path(), pause.hook());
+    write(&engine, "cpu", 0..4);
+    let copy = thread::scope(|scope| {
+        let copy = scope.spawn(|| engine.make_copy());
+        reached.recv().unwrap();
+        let backup = scope.spawn(|| engine.back_up(backups.path(), Some("a")));
+        wait_until("the backup to wait", || {
+            engine.backup_status().waiting.is_some()
+        });
+        let status = engine.backup_status();
+        assert!(status.running.unwrap().is_copy);
+        let waiting = status.waiting.unwrap();
+        assert_eq!((waiting.name.as_str(), waiting.since), ("a", START));
+        // Neither a second backup nor another replica gets in between.
+        let second = engine.back_up(backups.path(), Some("b")).unwrap_err();
+        assert_eq!(second.code(), "BACKUP_RUNNING");
+        assert_eq!(engine.make_copy().unwrap_err().code(), "BACKUP_RUNNING");
+        assert!(names(backups.path()).is_empty());
+
+        // It has what was confirmed while it waited.
+        write(&engine, "cpu", 4..6);
+        resume.send(()).unwrap();
+        assert_eq!(backup.join().unwrap().unwrap().contents.points, 6);
+        copy.join().unwrap().unwrap()
+    });
+    // The copy didn't have to be sent for that.
+    assert!(copy.path.exists());
+    assert_eq!(names(backups.path()), [".lock", "a"]);
+    let status = engine.backup_status();
+    assert!(status.running.is_none() && status.waiting.is_none());
+    assert_eq!(status.last.unwrap().name, "a");
+    engine.make_copy().unwrap();
+    engine.back_up(backups.path(), Some("b")).unwrap();
+}
+
+#[test]
+fn a_stop_ends_a_backup_that_waits() {
+    let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = forever();
+    let (pause, reached, resume) = Pause::at(Stage::BackupCaptured);
+    let engine = setup.open_replicated_with(directory.path(), pause.hook());
+    write(&engine, "cpu", 0..4);
+    thread::scope(|scope| {
+        let copy = scope.spawn(|| engine.make_copy());
+        reached.recv().unwrap();
+        let backup = scope.spawn(|| engine.back_up(backups.path(), Some("a")));
+        wait_until("the backup to wait", || {
+            engine.backup_status().waiting.is_some()
+        });
+        engine.stop_backups();
+        // The copy still runs.
+        assert_eq!(backup.join().unwrap().unwrap_err().code(), "BACKUP_STOPPED");
+        assert!(engine.backup_status().waiting.is_none());
+        resume.send(()).unwrap();
+        assert_eq!(copy.join().unwrap().unwrap_err().code(), "BACKUP_STOPPED");
+    });
+    assert!(names(backups.path()).is_empty());
+}
+
+/// A copy that fails holds nobody back either.
+#[test]
+fn a_backup_starts_after_a_copy_that_failed() {
+    let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let setup = forever();
+    let (pause, reached, resume) = Pause::at(Stage::BackupCaptured);
+    let is_first = AtomicBool::new(true);
+    let pausing = pause.hook();
+    let engine = setup.open_replicated_with(directory.path(), move |stage| {
+        pausing(stage)?;
+        if stage == Stage::BackupCaptured && is_first.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("planned"));
+        }
+        Ok(())
+    });
+    write(&engine, "cpu", 0..4);
+    thread::scope(|scope| {
+        let copy = scope.spawn(|| engine.make_copy());
+        reached.recv().unwrap();
+        let backup = scope.spawn(|| engine.back_up(backups.path(), Some("a")));
+        wait_until("the backup to wait", || {
+            engine.backup_status().waiting.is_some()
+        });
+        resume.send(()).unwrap();
+        assert!(copy.join().unwrap().is_err());
+        assert_eq!(backup.join().unwrap().unwrap().contents.points, 4);
+    });
+}
+
 #[test]
 fn a_backup_waits_for_a_slow_disk_but_not_for_one_that_fails() {
     let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());

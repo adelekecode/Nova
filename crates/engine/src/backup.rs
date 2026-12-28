@@ -6,7 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -64,6 +64,8 @@ pub struct BackupReport {
 pub struct BackupStatus {
     /// The one that is being written.
     pub running: Option<RunningBackup>,
+    /// The one that starts once the copy for a replica that is running is made.
+    pub waiting: Option<WaitingBackup>,
     /// How the last one ended.
     pub last: Option<EndedBackup>,
     /// The newest one that is complete. It can be from before the engine was opened, see
@@ -101,11 +103,22 @@ impl BackupSummary {
     }
 }
 
+/// A backup that waits until a copy for a replica is made.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WaitingBackup {
+    /// Its name.
+    pub name: String,
+    /// Since when it waits, in Unix milliseconds.
+    pub since: i64,
+}
+
 /// A backup that is being written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunningBackup {
     /// Its name.
     pub name: String,
+    /// Whether it is a copy for a replica, which nobody keeps.
+    pub is_copy: bool,
     /// When it started, in Unix milliseconds.
     pub started: i64,
     /// How many bytes of segments were copied.
@@ -145,6 +158,8 @@ pub struct Backups {
     /// Where clients can make backups.
     directory: OnceLock<PathBuf>,
     status: Mutex<BackupStatus>,
+    /// Tells a backup that waits that the copy is made, or that the engine stops.
+    changed: Condvar,
     copied_bytes: AtomicU64,
     is_stopped: AtomicBool,
 }
@@ -154,25 +169,74 @@ impl Backups {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Makes the backup the one that is running, or fails if there is another.
-    pub(crate) fn start(
+    /// Makes a copy for a replica the one that is running. Fails if there is another, or a backup that waits: with many
+    /// replicas, that one would never start otherwise. A replica asks again by itself.
+    pub(crate) fn start_copy(
         &self,
         directory: &Path,
         name: &str,
-        started: i64,
+        now: i64,
     ) -> Result<Running<'_>, EngineError> {
         let mut status = self.lock();
-        if status.running.is_some() {
+        if status.running.is_some() || status.waiting.is_some() {
             return Err(StorageError::BackupRunning(directory.to_owned()).into());
         }
+        Ok(self.run(&mut status, name, now, true))
+    }
+
+    /// Makes a backup the one that is running. While a copy for a replica is made, it waits for that. Fails if another
+    /// backup is running or waits already, or once the engine stops.
+    fn start(
+        &self,
+        directory: &Path,
+        name: &str,
+        now: impl Fn() -> i64,
+    ) -> Result<Running<'_>, EngineError> {
+        let mut status = self.lock();
+        let is_backup = |running: &RunningBackup| !running.is_copy;
+        if status.waiting.is_some() || status.running.as_ref().is_some_and(is_backup) {
+            return Err(StorageError::BackupRunning(directory.to_owned()).into());
+        }
+        if let Some(copy) = &status.running {
+            info!(name, copy = %copy.name, "the backup starts once the copy for a replica is made");
+            status.waiting = Some(WaitingBackup {
+                name: name.to_owned(),
+                since: now(),
+            });
+            let is_early =
+                |status: &mut BackupStatus| status.running.is_some() && !self.is_stopped();
+            status = self
+                .changed
+                .wait_while(status, is_early)
+                .unwrap_or_else(PoisonError::into_inner);
+            status.waiting = None;
+            if self.is_stopped() {
+                return Err(EngineError::BackupStopped);
+            }
+        }
+        Ok(self.run(&mut status, name, now(), false))
+    }
+
+    fn run(
+        &self,
+        status: &mut BackupStatus,
+        name: &str,
+        started: i64,
+        is_copy: bool,
+    ) -> Running<'_> {
         self.copied_bytes.store(0, Relaxed);
         status.running = Some(RunningBackup {
             name: name.to_owned(),
+            is_copy,
             started,
             copied_bytes: 0,
             total_bytes: 0,
         });
-        Ok(Running(self))
+        Running(self)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.is_stopped.load(Relaxed)
     }
 
     fn set_total(&self, bytes: u64) {
@@ -189,6 +253,7 @@ pub(crate) struct Running<'a>(&'a Backups);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         self.0.lock().running = None;
+        self.0.changed.notify_all();
     }
 }
 
@@ -242,11 +307,13 @@ impl Engine {
     /// not be in the data directory. Nothing that is in it is changed, except that backups which were interrupted are
     /// removed.
     ///
+    /// While a copy for a replica is made, this waits for it. One backup can wait.
+    ///
     /// A block that the disk has damaged is copied as it is, see [`Backup::damaged_blocks`].
     ///
     /// # Errors
     ///
-    /// Returns an error if there can't be a backup with this name, another one is running, there is too little space,
+    /// Returns an error if there can't be a backup with this name, another one is running or waits, there is too little space,
     /// points can't be moved to disk, or something can't be read or written. There is no backup then.
     pub fn back_up(
         &self,
@@ -256,7 +323,9 @@ impl Engine {
         let shared = &self.shared;
         let now = shared.now().wall;
         let name = name.map_or_else(|| name_at(now), str::to_owned);
-        let running = shared.backups.start(directory, &name, now)?;
+        let running = shared
+            .backups
+            .start(directory, &name, || shared.now().wall)?;
         let started = Instant::now();
         let result = shared.back_up(directory, &name);
         drop(running);
@@ -364,10 +433,14 @@ impl Engine {
         status
     }
 
-    /// Gives up a backup that is running, and prevents others. Whoever wants to drop the engine needs this, because a
+    /// Gives up a backup that is running or waits, and prevents others. Whoever wants to drop the engine needs this, because a
     /// backup can take hours.
     pub fn stop_backups(&self) {
-        self.shared.backups.is_stopped.store(true, Relaxed);
+        let backups = &self.shared.backups;
+        backups.is_stopped.store(true, Relaxed);
+        // One that is about to wait has the lock until it does, so it can't miss this.
+        drop(backups.lock());
+        backups.changed.notify_all();
     }
 }
 
@@ -691,7 +764,7 @@ impl Shared {
     }
 
     fn check_backup_is_wanted(&self) -> Result<(), EngineError> {
-        if self.backups.is_stopped.load(Relaxed) {
+        if self.backups.is_stopped() {
             return Err(EngineError::BackupStopped);
         }
         Ok(())

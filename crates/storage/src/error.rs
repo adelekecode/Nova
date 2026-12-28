@@ -53,7 +53,7 @@ pub enum StorageError {
     #[error("{} exists already; backups are never replaced", .0.display())]
     BackupExists(PathBuf),
     /// Another backup is being written to this directory.
-    #[error("another backup is being written to {}", .0.display())]
+    #[error("another backup or a copy for a replica is being made, so none can start in {}", .0.display())]
     BackupRunning(PathBuf),
     /// The caller passed something that cannot be stored.
     #[error("invalid input: {0}")]

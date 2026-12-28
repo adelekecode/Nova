@@ -853,6 +853,9 @@ These don't block acceptance:
 - Can kept logs also serve for [restoring to a chosen
   moment](0020-backup-and-restore.md#part-3-restoring-to-a-chosen-moment)? The marks give the time in the log, at least
   once a second. What is missing is a way to stop at one of them, which RFC 0020 has to decide.
+- Should replicas that ask at about the same time share a copy? Today each gets its own, one after the other, and one
+  that asks while another copy is made tries again up to 10 seconds later. In Redis, replicas that ask while a copy is
+  written to disk get the same file, and without a disk it waits 5 seconds for others before it starts one.
 
 ## Questions for the owner
 

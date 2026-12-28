@@ -58,11 +58,11 @@ pub struct CopyFile {
 
 impl Engine {
     /// Makes a copy of the database for a replica, as a backup would, in [`COPIES_DIRECTORY_NAME`]. Its files stay until
-    /// [`Engine::remove_copy`]. Only one copy or backup is made at a time.
+    /// [`Engine::remove_copy`]. Only one copy or backup is made at a time, and a backup that waits comes first.
     ///
     /// # Errors
     ///
-    /// Returns an error without replication, if a backup or copy is running, there is too little space, or the logs
+    /// Returns an error without replication, if a backup or copy is running, a backup waits, there is too little space, or the logs
     /// can't be read.
     pub fn make_copy(&self) -> Result<ReplicaCopy, EngineError> {
         let shared = &self.shared;
@@ -73,7 +73,7 @@ impl Engine {
         fs::create_dir_all(&directory).map_err(|error| at(&directory, error))?;
         let now = shared.now().wall;
         let name = format!("copy-{}", name_at(now));
-        let running = shared.backups.start(&directory, &name, now)?;
+        let running = shared.backups.start_copy(&directory, &name, now)?;
         // A copy stays until it was sent, and another replica can ask in the same second. No other copy begins now.
         let name = free_name(&directory, &name)?;
         let report = shared.back_up_twice(&directory, &name, Instant::now());
