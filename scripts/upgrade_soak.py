@@ -49,7 +49,9 @@ The checks, for each pair:
   of it by its name has the sum and the count of each period of both, as the confirmed points give them less those
   that a deletion took, also for periods whose points have expired since. A deletion refused with `ROLLUP_FROZEN`, since
   points of the period are gone already, changes nothing. The rollup may take a little while to show what a deletion
-  left.
+  left. A period at an end of a deletion may have no value, but never a different one, if a replica logged that the
+  deletion cut periods whose points it had partly removed, and became the primary shortly after, before the value of
+  its primary came. The output counts these.
 - No write goes without a confirmation for longer than `--max-wait` seconds, and none is refused for a reason that isn't
   expected: a server that is stopped, hands over, was replaced, or is a replica. The table counts refusals by reason.
 
@@ -71,6 +73,7 @@ import array
 import bisect
 import collections
 import contextlib
+import datetime
 import os
 import pathlib
 import random
@@ -126,7 +129,7 @@ DELETE_SECONDS = 4.0
 ROLLUP_SETTLE_SECONDS = 30
 # Lines of each server's log that a pair keeps when it passed, besides the warnings that it counts.
 LOG_TAIL_LINES = 200
-BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal", "cut"]
+BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal", "cut", "short"]
 
 
 class Failure(Exception):
@@ -242,6 +245,91 @@ def log_message(line):
         return None
     message = re.sub(r"\d+", "N", re.split(r" \w+=", match[2], maxsplit=1)[0])
     return f"{match[1]} {message[:150]}"
+
+
+# What a replica logs when a deletion cuts periods whose points it has removed in part: it takes their values from its
+# primary, and has none until they come.
+CUT_WITHOUT_VALUES = "a deletion cut periods of rollups whose points have expired here in part"
+# How long before it becomes the primary a server may have logged that, for such a period to stay without a value.
+EXCUSE_SECONDS = 15.0
+
+
+def log_time(line):
+    """The moment of a line of a server's log, in seconds of the wall clock, or None."""
+    try:
+        return datetime.datetime.fromisoformat(line.split(" ", 1)[0].rstrip("Z")).replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def periods_without_values(paths):
+    """The periods of the rollup of the metric with a retention, for its first series, that may have no value for good:
+    a deletion cut them on a replica that had removed some of their points, and the replica became the primary within
+    EXCUSE_SECONDS, or was the primary already, before the value of its primary came. Only the two periods at the ends
+    of such a deletion are meant; those wholly inside it have no value anyway."""
+    periods = set()
+    for path in paths:
+        role, waiting = None, []
+        for line in path.read_text(errors="replace").splitlines() if path.exists() else []:
+            at = log_time(line)
+            found = re.search(r'replication is on role="(\w+)"', line)
+            if found:
+                role = found[1]
+            elif "this server is the primary now" in line:
+                role = "primary"
+                periods.update(cut for began, cut in waiting if at is not None and at - began <= EXCUSE_SECONDS)
+                waiting = []
+            elif "follows another primary" in line or "following the primary" in line:
+                role = "replica"
+            if CUT_WITHOUT_VALUES in line and EXPIRING in line and EXPIRING_ROLLUP in line:
+                start, end = int(re.search(r" start=(-?\d+)", line)[1]), int(re.search(r" end=(-?\d+)", line)[1])
+                cut = {start - start % ROLLUP_MS, end - end % ROLLUP_MS}
+                if role == "primary":
+                    periods.update(cut)
+                elif at is not None:
+                    waiting.extend((at, period) for period in cut)
+    return periods
+
+
+def judge(found, must, maybe, read=None):
+    """Why a period's sum and count, `found`, can't be what its points give, or None if they can: every point of `must`
+    counts, and any choice of those of `maybe`, each with its number. `read` are the points of the period as the same
+    server reads them, if they haven't expired: then the period has their values exactly."""
+    if read is not None:
+        lost = sorted(timestamp for timestamp, number in must.items() if read.get(timestamp) != number)
+        foreign = sorted(
+            timestamp for timestamp, number in read.items()
+            if must.get(timestamp, maybe.get(timestamp)) != number
+        )
+        if lost or foreign:
+            return f"the points read lack the confirmed ones at {lost[:5]} or have others at {foreign[:5]}"
+        expected = (sum(read.values()), len(read)) if read else (None, None)
+        return None if found == expected else f"the points read give {expected[0]:g} and {expected[1]}" if read else (
+            "the points read are none")
+    total, count = found
+    numbers = sorted(maybe.values())
+    if found == (None, None):
+        return f"{len(must)} confirmed points give a value" if must else None
+    floor = sum(must.values())
+    if total is None or count is None or not 0 <= count - len(must) <= len(numbers):
+        return (f"the {len(must)} confirmed points give {floor:g} and {len(must)}, with up to {len(numbers)} more of "
+                f"writes without a clear answer")
+    chosen, rest = int(count) - len(must), total - floor
+    if chosen == 0 or rest != int(rest):
+        return None if rest == 0 else f"the {len(must)} confirmed points give {floor:g} and {len(must)}"
+    # Which sums a choice of `chosen` of the numbers gives, as bits of an integer, counted from `chosen` times the least.
+    least = int(numbers[0])
+    reach = [1] + [0] * chosen
+    for index, number in enumerate(numbers):
+        step = int(number) - least
+        for size in range(min(index + 1, chosen), 0, -1):
+            reach[size] |= reach[size - 1] << step
+    shifted = int(rest) - chosen * least
+    if shifted >= 0 and reach[chosen] >> shifted & 1:
+        return None
+    return (f"the {len(must)} confirmed points give {floor:g} and {len(must)}, and no choice of {chosen} of the "
+            f"{len(numbers)} writes without a clear answer makes up the rest, {rest:g}")
 
 
 # What a server logs when it restarts itself to put a new copy from its primary in place.
@@ -950,10 +1038,16 @@ class Pair:
 
     def check_expiring_rollup(self, named, first, last):
         """A query of the rollup of the metric with a retention by its name has the sum and the count of each period that
-        has ended, for both series, as the confirmed points give them less those that a done deletion covered: also
-        for periods whose points have expired since. A period isn't judged if a write or a deletion in it got no
-        answer, or a point of it was set aside. A done deletion that `replaced/` names was set aside too, so it
-        didn't happen. The rollup may take a while to show what a deletion left."""
+        has ended, for both series, as the points in it give them: also for periods whose points have expired since.
+
+        A confirmed point that no done deletion covered has to count. A write without an answer, or with NO_MAJORITY,
+        is there completely or not at all, and so is a point that `replaced/` names, or one that a deletion without an
+        answer covered: of those, any choice may count. So the count has to lie between the two, and the sum has to be
+        one that such a choice gives. For a period whose points haven't expired, the points themselves are read on the
+        same server: they have to hold every confirmed one and nothing else, and the rollup has to have their values.
+        The servers with data have to agree on such a period. A done deletion that `replaced/` names was set aside, so
+        it didn't happen. The rollup may take a while to show what a deletion left. A period that
+        `periods_without_values` names may have no value, but not a different one."""
         writer, deleter = self.writer, self.deleter
         done, unsure = [], []
         for start, end, outcome, *_ in deleter.deletions:
@@ -968,38 +1062,54 @@ class Pair:
                 deletion for deletion in done if expiring.between(*deletion)][1:]
         start = first - first % ROLLUP_MS
         end = last - last % ROLLUP_MS
-        judged = skipped = 0
+        servers = self.rollup_servers()
+        # Missing, never different: periods that a deletion cut on a replica shortly before it became the primary.
+        may_lack = periods_without_values(server.data.parent / "nova.log" for server in servers)
+        lacking = set()
+        judged = collections.Counter()
         settled_after = 0.0
+        broken = []
         for series in (EXPIRING, EXPIRING_OTHER):
-            labels = series[series.index("{"):]
-            model = collections.defaultdict(lambda: [0.0, 0])
-            skip = set()
+            rollup = f"{EXPIRING_ROLLUP}{series[series.index('{'):]}"
+            must = collections.defaultdict(dict)
+            maybe = collections.defaultdict(dict)
+
+            def covered(timestamp, deletions):
+                return series == EXPIRING and any(low <= timestamp <= high for low, high in deletions)
+
             for timestamp, number in writer.confirmed[series].between(start, end - 1).items():
-                if series == EXPIRING and any(low <= timestamp <= high for low, high in done):
-                    continue
-                period = model[timestamp - timestamp % ROLLUP_MS]
-                period[0] += number
-                period[1] += 1
-            for key in list(writer.uncertain) + [key for key in named if len(key) == 2]:
-                if key[0] == series:
-                    skip.add(key[1] - key[1] % ROLLUP_MS)
-            if series == EXPIRING:
-                for low, high in unsure:
-                    skip.update(range(low - low % ROLLUP_MS, high + 1, ROLLUP_MS))
-            for server in self.rollup_servers():
+                if not covered(timestamp, done):
+                    sure = (series, timestamp) not in named and not covered(timestamp, unsure)
+                    (must if sure else maybe)[timestamp - timestamp % ROLLUP_MS][timestamp] = number
+            for key, number in list(writer.uncertain.items()) + [item for item in named.items() if len(item[0]) == 2]:
+                if key[0] == series and start <= key[1] < end and not covered(key[1], done):
+                    period = maybe[key[1] - key[1] % ROLLUP_MS]
+                    period[key[1]] = float(number)
+                    must[key[1] - key[1] % ROLLUP_MS].pop(key[1], None)
+            values = {}
+            for server in servers:
+                # The points of periods with a choice in them that haven't expired, read before the rollup.
+                young = now_ms() - deleter.retention_ms + KEPT_MARGIN_MS
+                read = {
+                    period: server.points(series, period, period + ROLLUP_MS - 1)
+                    for period in maybe if period >= young
+                }
                 began = time.monotonic()
                 while True:
-                    sums = server.periods("SUM", start, end - 1, f"{EXPIRING_ROLLUP}{labels}")
-                    counts = server.periods("COUNT", start, end - 1, f"{EXPIRING_ROLLUP}{labels}")
-                    periods = (set(model) | set(sums) | set(counts)) - skip
+                    sums = server.periods("SUM", start, end - 1, rollup)
+                    counts = server.periods("COUNT", start, end - 1, rollup)
+                    periods = set(must) | set(maybe) | set(sums) | set(counts)
+                    found = {period: (sums.get(period), counts.get(period)) for period in periods}
+                    lack = {
+                        period for period in periods
+                        if series == EXPIRING and period in may_lack and found[period] == (None, None)
+                        and (must.get(period) or maybe.get(period))
+                    }
                     wrong = [
-                        f"{sums.get(period)} and {counts.get(period)} for the period at {period}, where the confirmed "
-                        f"points give {model[period][0]:g} and {model[period][1]}"
-                        if period in model else
-                        f"{sums.get(period)} and {counts.get(period)} for the period at {period}, which has no points"
-                        for period in sorted(periods)
-                        if (sums.get(period), counts.get(period)) != (
-                            (model[period][0], model[period][1]) if period in model else (None, None))
+                        f"{found[period][0]} and {found[period][1]} for the period at {period}, where {why}"
+                        for period in sorted(periods - lack)
+                        for why in [judge(found[period], must.get(period, {}), maybe.get(period, {}), read.get(period))]
+                        if why
                     ]
                     if not wrong:
                         break
@@ -1011,19 +1121,46 @@ class Pair:
                         )
                     time.sleep(1.0)
                 settled_after = max(settled_after, time.monotonic() - began)
-                judged += len(periods)
-            skipped += len(skip & set(range(start, end, ROLLUP_MS)))
+                for period in periods - lack:
+                    judged["by the points read" if period in read else "by a choice" if maybe.get(period)
+                           else "exactly"] += 1
+                    if maybe.get(period):
+                        values.setdefault(period, {})[server.name] = found[period]
+                lacking.update((server.name, period) for period in lack)
+                if self.options.break_check == "short" and server is servers[0]:
+                    # As if the server had lost a confirmed point of each period with a choice in it.
+                    for period in sorted(period for period in set(maybe) - lack if must.get(period)):
+                        timestamp, number = next(iter(must[period].items()))
+                        total, count = found[period]
+                        less = (None, None) if count == 1 else (total - number, count - 1)
+                        points = {key: value for key, value in read[period].items() if key != timestamp} if (
+                            period in read) else None
+                        broken.append(bool(judge(less, must[period], maybe[period], points)))
+            differ = [
+                f"the period at {period} has {found}" for period, found in sorted(values.items())
+                if len(set(found.values())) > 1
+            ]
+            if differ:
+                raise Failure(
+                    f"the servers with data disagree on the rollup of {series} where writes without a clear answer "
+                    f"fell: {'; '.join(differ[:5])}{' and more' if len(differ) > 5 else ''}"
+                )
         refused = sum(1 for deletion in deleter.deletions if deletion[2] == "refused")
         passed = sum(1 for start, _, outcome, _, frozen in deleter.deletions if frozen is not None and frozen > start)
         print(
             f"{self.name}: {len(deleter.deletions)} deletions, {len(done)} done, {refused} refused "
             f"({dict(deleter.refusals)}), {len(unsure)} without answer, {passed} done where the rollup's final time "
-            f"passed the start right after; {judged} periods of the rollup of the metric "
-            f"with a retention judged on both servers, {skipped} not judged; it showed them right after "
-            f"{settled_after:.1f} s; the rollup on {self.rollup_servers()[0].name}: "
-            f"{self.rollup_servers()[0].rollup_status(EXPIRING_ROLLUP)}",
+            f"passed the start right after; periods of the rollup of the metric with a retention judged on the "
+            f"servers with data: {dict(judged)}, none left out; {len(lacking)} without a value since a deletion cut "
+            f"them on a replica shortly before it became the primary; it showed them right after "
+            f"{settled_after:.1f} s; the rollup on {servers[0].name}: {servers[0].rollup_status(EXPIRING_ROLLUP)}",
             flush=True,
         )
+        if broken:
+            print(f"a confirmed point taken away from {len(broken)} periods with a choice in them: noticed in "
+                  f"{sum(broken)}", flush=True)
+            if any(broken):
+                raise Failure(f"the rollup lacks a confirmed point in {sum(broken)} periods with a choice in them")
 
 
 class Run:

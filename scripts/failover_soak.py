@@ -32,7 +32,8 @@ The checks:
   retention are deleted now and then, on the primary of the moment, as in the long pair of `upgrade_soak.py`. At the
   end, the rollup on every server with data has the sum and the count of each period, as the confirmed points give them
   less those that a deletion took, also once they have expired. A takeover is when a server calculates values for the
-  first time from what it got as a replica.
+  first time from what it got as a replica. As in the upgrade soak, a period that a deletion cut on a replica shortly
+  before it became the primary may have no value, if its log says so, but never a different one.
 
 A run during which the machine slept fails, since a server that sleeps keeps none of the times that the checks expect.
 The logs stay in `--work`; the end of the output counts their warnings and errors by message, and how often a server
@@ -85,7 +86,7 @@ RATE = 200
 # a period whose points are partly gone already.
 EXPECTED_REFUSALS = {"no connection", "no answer", "READ_ONLY", "REPLACED", "NOT_PRIMARY", "NO_MAJORITY", "WITNESS",
                      "SHUTTING_DOWN", "ROLLUP_FROZEN"}
-BREAKS = ["two", "lost", "follow", "terms", "slow", "lease", "quiet", "cut"]
+BREAKS = ["two", "lost", "follow", "terms", "slow", "lease", "quiet", "cut", "short"]
 
 
 def clock(seconds):
