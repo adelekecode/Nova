@@ -18,7 +18,7 @@ use crate::{
     DiskLimits, DiskSegment, Engine, EngineOptions, ReplicationOptions,
     checkpoint::{
         Stage,
-        tests::{hook, limits, wait_until_idle},
+        tests::{Logged, hook, limits, wait_until_idle},
     },
     copies::{check_copy, install_copy},
     merge_policy::FAN_OUT,
@@ -360,4 +360,68 @@ fn points_that_the_disk_reads_again_are_back_without_a_restart() {
     drop(fault);
     wait_until("every point", || read(&engine, "cpu") == all);
     assert!(!is_noted());
+}
+
+/// A segment of which the disk can read no block gives one line in the log, however many blocks it has. The backup
+/// keeps notes of as many blocks as it has room for, and one note for the rest of the segment, and counts them all.
+#[test]
+fn a_backup_logs_one_line_for_a_segment_of_many_blocks_it_cant_read() {
+    const SERIES: usize = crate::gaps::MAX_NARROW + 1_000;
+    let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let engine = Engine::open_with_limits(directory.path(), limits(SERIES)).unwrap();
+    let records: Vec<_> = (0..SERIES)
+        .map(|series| {
+            let key = crate::retention::tests::key(&format!("disk{series}"));
+            (key, nova_types::Point::new(1_000, 1.0))
+        })
+        .collect();
+    for batch in records.chunks(500) {
+        engine.write_batch(batch.to_vec()).unwrap();
+    }
+    wait_until("a segment", || engine.disk_segment_count() > 0);
+    wait_until_idle(&engine);
+    let disk = engine.shared.read_memory().disk();
+    let faults: Vec<_> = disk
+        .iter()
+        .map(|segment| {
+            let blocks = segment
+                .series()
+                .flat_map(|series| series.blocks(i64::MIN, i64::MAX));
+            let ranges: Vec<_> = blocks.map(|block| block.file_range()).collect();
+            let start = ranges.iter().map(|range| range.start).min().unwrap();
+            let end = ranges.iter().map(|range| range.end).max().unwrap();
+            fail_reads(segment.path(), start..end, Failing::Always)
+        })
+        .collect();
+    let segments = disk.len();
+    drop(disk);
+
+    let logged = Logged::new();
+    logged.watch_this_thread();
+    let started = Instant::now();
+    let report = engine.back_up(backups.path(), None).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(faults.iter().all(|fault| fault.failed() > 0));
+    let lines = logged.lines("can't be copied, so the copy lacks");
+    assert_eq!(lines.len(), segments, "{lines:?}");
+    assert_eq!(
+        report.contents.damaged_blocks(),
+        u64::try_from(SERIES).unwrap()
+    );
+    let (_, notes) = nova_storage::load_gaps(&report.path).unwrap();
+    let of_blocks = notes.iter().filter(|note| note.block.is_some()).count();
+    assert!(of_blocks <= crate::gaps::MAX_NARROW, "{of_blocks}");
+    // What has no note of its own is in one without a block, for every series.
+    let whole = notes
+        .iter()
+        .filter(|note| note.block.is_none() && note.series.is_none());
+    assert!(
+        whole
+            .into_iter()
+            .any(|note| note.start <= 1_000 && 1_000 <= note.end)
+    );
 }

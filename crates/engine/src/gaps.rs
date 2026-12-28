@@ -32,7 +32,7 @@ use crate::EngineError;
 mod end;
 mod fit;
 
-pub use fit::{MAX_WIDE, fit, fit_apart};
+pub use fit::{MAX_NARROW, MAX_WIDE, fit, fit_apart};
 
 /// When the background thread reads a block that may be lost again, after it was found and after the last attempt.
 pub const CHECKS: [Duration; 2] = if cfg!(test) {
