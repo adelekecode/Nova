@@ -9,9 +9,10 @@
 //! that a second lookup can't answer differently. Redirects aren't followed.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -39,6 +40,12 @@ use crate::{
 
 const MOST: i64 = 10;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// A channel can be tested again after this. Discord and Slack stop taking messages from somebody who sends too many,
+/// and the alerts of everybody come from the same address.
+const PAUSE: Duration = Duration::from_secs(5);
+/// One account can send so many tests within a minute, whatever channels it has.
+const TESTS: usize = 10;
+const MINUTE: Duration = Duration::from_secs(60);
 /// Channels told at the same time about one change.
 const AT_ONCE: usize = 4;
 const RED: u32 = 0x00e5_484d;
@@ -132,8 +139,13 @@ pub async fn create(
     let name = check_name(&new.name)?;
     let url = check_url(new.kind, &new.url)?;
     let secret = secret::random()?;
-    let client = app.postgres.get().await?;
-    let row = client
+    let mut client = app.postgres.get().await?;
+    let transaction = client.transaction().await?;
+    // Counting only works if the same person can't add another at the same time.
+    transaction
+        .execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", &[&user.id])
+        .await?;
+    let row = transaction
         .query_opt(
             "INSERT INTO channels (user_id, kind, name, url, secret)
              SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text
@@ -156,6 +168,7 @@ pub async fn create(
                 format!("An account has {MOST} channels at most."),
             )
         })?;
+    transaction.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "id": row.get::<_, Uuid>(0) })),
@@ -189,6 +202,32 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The channels that each account tested in the last minute, and when.
+type Tested = HashMap<Uuid, Vec<(Uuid, Instant)>>;
+
+static TESTED: LazyLock<Mutex<Tested>> = LazyLock::new(Mutex::default);
+
+/// Notes a test of a channel, or returns how long to wait before the next.
+fn may_test(tested: &mut Tested, user: Uuid, channel: Uuid, now: Instant) -> Result<(), Duration> {
+    let age = |at: &Instant| now.saturating_duration_since(*at);
+    tested.retain(|_, tests| {
+        tests.retain(|(_, at)| age(at) < MINUTE);
+        !tests.is_empty()
+    });
+    let tests = tested.entry(user).or_default();
+    let last = tests.iter().rev().find(|(id, _)| *id == channel);
+    if let Some((_, at)) = last
+        && age(at) < PAUSE
+    {
+        return Err(PAUSE - age(at));
+    }
+    if tests.len() >= TESTS {
+        return Err(MINUTE - age(&tests[0].1));
+    }
+    tests.push((channel, now));
+    Ok(())
+}
+
 /// Sends a message that says it is a test, and answers what the receiver said if it refused.
 pub async fn test(
     State(app): State<Arc<App>>,
@@ -206,6 +245,18 @@ pub async fn test(
     drop(client);
     let kind = Kind::parse(row.get(0)).ok_or_else(ApiError::not_found)?;
     let (url, secret): (String, String) = (row.get(1), row.get(2));
+    let may = {
+        let mut tested = TESTED.lock().unwrap_or_else(PoisonError::into_inner);
+        may_test(&mut tested, user.id, id, Instant::now())
+    };
+    may.map_err(|wait| {
+        let seconds = wait.as_secs() + 1;
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "TOO_MANY_REQUESTS",
+            format!("You just sent a test. Try again in {seconds} seconds."),
+        )
+    })?;
     let link = format!("{}/app", app.config.web_origin());
     let body = match kind {
         Kind::Discord => json!({
@@ -432,18 +483,24 @@ async fn pinned(url: &Url) -> Result<reqwest::Client, String> {
     if found.is_empty() || !found.iter().all(|address| is_public(address.ip())) {
         return Err(format!("{host} isn't on the public internet"));
     }
+    only_to(&host, &found).map_err(|error| error.to_string())
+}
+
+/// A client that connects to these addresses for this host, whatever its name has become since they were looked up. It
+/// doesn't go on to where an answer points, and not through a proxy, which would look the name up again.
+fn only_to(host: &str, addresses: &[SocketAddr]) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("nova-console")
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &found)
+        .no_proxy()
+        .resolve_to_addrs(host, addresses)
         .build()
-        .map_err(|error| error.to_string())
 }
 
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
+            let [a, b, c, _] = ip.octets();
             !(ip.is_private()
                 || ip.is_loopback()
                 || ip.is_link_local()
@@ -453,18 +510,23 @@ fn is_public(ip: IpAddr) -> bool {
                 || a == 0
                 || a >= 224
                 // Shared addresses of providers, such as 100.64.0.0/10.
-                || (a == 100 && (64..128).contains(&b)))
+                || (a == 100 && (64..128).contains(&b))
+                // For protocols, and for measuring networks.
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
         }
         IpAddr::V6(ip) => {
             if let Some(v4) = ip.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = ip.segments()[0];
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
+            // Only 2000::/3 is given out for the internet. In it are ranges for examples and tests, and two whose
+            // addresses contain an IPv4 address: Teredo in 2001::/23, and 6to4.
+            let [first, second, ..] = ip.segments();
+            (first & 0xe000) == 0x2000
+                && !(first == 0x2001 && second < 0x0200)
+                && !(first == 0x2001 && second == 0x0db8)
+                && first != 0x2002
+                && !(first == 0x3fff && second < 0x1000)
         }
     }
 }
@@ -549,6 +611,80 @@ pub fn iso(ms: i64) -> String {
 mod tests {
     use super::*;
 
+    /// Answers one request with this, and returns its first line.
+    async fn serve(answer: String) -> (SocketAddr, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = vec![0; 4096];
+            let length = stream.read(&mut asked).await.unwrap();
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            let asked = String::from_utf8_lossy(&asked[..length]).into_owned();
+            asked.lines().next().unwrap_or_default().to_owned()
+        });
+        (address, served)
+    }
+
+    #[test]
+    fn tests_have_a_pause_and_a_limit() {
+        let (ada, bola) = (Uuid::new_v4(), Uuid::new_v4());
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mut tested, start) = (HashMap::new(), Instant::now());
+        let mut test = |user, channel, seconds| {
+            let now = start + Duration::from_secs(seconds);
+            may_test(&mut tested, user, channel, now).map_err(|wait| wait.as_secs())
+        };
+        assert_eq!(test(ada, one, 0), Ok(()));
+        assert_eq!(test(ada, one, 2), Err(3));
+        assert_eq!(test(ada, two, 2), Ok(()));
+        assert_eq!(test(ada, one, 5), Ok(()));
+        // Channels that are new each time don't help.
+        for _ in 3..TESTS {
+            assert_eq!(test(ada, Uuid::new_v4(), 6), Ok(()));
+        }
+        assert_eq!(test(ada, Uuid::new_v4(), 6), Err(54));
+        assert_eq!(test(bola, one, 6), Ok(()));
+        assert_eq!(test(ada, Uuid::new_v4(), 60), Ok(()));
+        // Nothing of those who tested long ago stays.
+        assert_eq!(test(bola, one, 300), Ok(()));
+        assert_eq!(tested.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_webhook_only_goes_to_the_addresses_that_were_checked() {
+        let (other, reached) = serve(String::new()).await;
+        for host in ["hook.invalid", "hook.invalid."] {
+            let answer = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{other}/\r\ncontent-length: 0\r\n\r\n"
+            );
+            let (checked, served) = serve(answer).await;
+            // Nobody else knows this name, so a second look at it would find nothing.
+            let client = only_to(host, &[checked]).unwrap();
+            let url = format!("http://{host}:{}/alert", checked.port());
+            let answer = client.post(url).body("{}").send().await.unwrap();
+            assert_eq!(answer.status(), 307);
+            assert_eq!(answer.remote_addr(), Some(checked));
+            assert_eq!(served.await.unwrap(), "POST /alert HTTP/1.1");
+        }
+        assert!(!reached.is_finished());
+        reached.abort();
+    }
+
+    #[tokio::test]
+    async fn a_name_of_this_machine_is_refused() {
+        for url in [
+            "https://localhost/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://2130706433/",
+        ] {
+            let refused = pinned(&Url::parse(url).unwrap()).await;
+            assert!(refused.is_err(), "{url}");
+        }
+    }
+
     #[test]
     fn only_public_addresses_are_reached() {
         for private in [
@@ -562,10 +698,29 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            "192.0.0.8",
+            "198.19.0.1",
+            "ff02::1",
+            "fec0::1",
+            // These contain an IPv4 address.
+            "::10.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+            "2002:a00:1::1",
+            "2001:0:a00:1::1",
+            "2001:db8::1",
         ] {
             assert!(!is_public(private.parse().unwrap()), "{private}");
         }
-        for public in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {
+        for public in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "192.0.1.1",
+            "198.17.0.1",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "2a00:1450::1",
+        ] {
             assert!(is_public(public.parse().unwrap()), "{public}");
         }
     }

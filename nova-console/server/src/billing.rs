@@ -196,7 +196,7 @@ pub async fn checkout(
     });
     let answer = send(&app, billing, "/v1/checkout-sessions", &session).await?;
     let url = answer["checkout_url"].as_str().ok_or_else(|| {
-        error!(answer = %answer, "Bachs answered a checkout without its address");
+        error!("Bachs answered a checkout without its address");
         unavailable()
     })?;
     Ok(Json(json!({ "url": url })))
@@ -296,10 +296,22 @@ async fn send(app: &App, billing: &Billing, path: &str, body: &Value) -> ApiResu
     let status = answer.status();
     let body: Value = answer.json().await.unwrap_or_default();
     if !status.is_success() {
-        error!(%status, answer = %body, path, "Bachs refused a request");
+        error!(%status, reason = reason(&body), path, "Bachs refused a request");
         return Err(unavailable());
     }
     Ok(body)
+}
+
+/// The code and the message of a refusal. The rest of it can have the name and the email of somebody.
+fn reason(answer: &Value) -> String {
+    let error = answer.get("error").filter(|error| error.is_object());
+    let error = error.unwrap_or(answer);
+    let parts = ["code", "message"].map(|part| error[part].as_str());
+    let words: Vec<&str> = parts.into_iter().flatten().collect();
+    match words.is_empty() {
+        true => "it gave none".to_owned(),
+        false => words.join(": ").chars().take(300).collect(),
+    }
 }
 
 fn base(billing: &Billing) -> &str {
@@ -513,6 +525,24 @@ mod tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    #[test]
+    fn the_log_has_why_and_not_who() {
+        for (answer, expected) in [
+            (
+                json!({ "error": { "code": "INVALID", "message": "No such product", "param": "a@b.example" }, "customer": { "email": "a@b.example" } }),
+                "INVALID: No such product",
+            ),
+            (
+                json!({ "code": "INVALID", "email": "a@b.example" }),
+                "INVALID",
+            ),
+            (json!({ "error": "a@b.example" }), "it gave none"),
+            (Value::Null, "it gave none"),
+        ] {
+            assert_eq!(reason(&answer), expected);
+        }
     }
 
     #[test]

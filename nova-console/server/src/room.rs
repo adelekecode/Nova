@@ -1,5 +1,7 @@
 //! The memory for answers: while they arrive from a database, while they are built, and until whoever asked has taken
 //! them. There is a limit for each database and one for all together, both in bytes.
+//!
+//! What the system itself keeps for a connection isn't counted, which can be a few megabytes for each.
 
 use std::{
     fs,
@@ -10,7 +12,7 @@ use std::{
 
 use axum::http::StatusCode;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 
@@ -40,8 +42,37 @@ const CONSOLE_PATIENCE: Duration = Duration::from_secs(30);
 /// The largest answer that a database gives needs this while it is read.
 const LEAST_SHARE: usize = 128 * MIB;
 
+/// Memory that several answers share.
+struct Space {
+    pieces: Arc<Semaphore>,
+    /// Of the answer that gets the next pieces if there are too few.
+    turn: Mutex<()>,
+}
+
+impl Space {
+    fn new(pieces: usize) -> Arc<Self> {
+        Arc::new(Self {
+            pieces: Arc::new(Semaphore::new(pieces)),
+            turn: Mutex::new(()),
+        })
+    }
+
+    /// Takes more pieces, or returns nothing if there are none for a while.
+    ///
+    /// Answers take their memory in steps, so each of several can have a part and wait for the rest. If they all gave
+    /// up at the same time, none would ever arrive. So one of them waits longer than the others, and gets what they had.
+    async fn take(&self, more: u32, patience: Duration) -> Option<OwnedSemaphorePermit> {
+        if let Ok(taken) = Arc::clone(&self.pieces).try_acquire_many_owned(more) {
+            return Some(taken);
+        }
+        let _turn = timeout(patience, self.turn.lock()).await.ok()?;
+        let taken = Arc::clone(&self.pieces).acquire_many_owned(more);
+        timeout(patience * 2, taken).await.ok()?.ok()
+    }
+}
+
 struct Room {
-    all: Arc<Semaphore>,
+    all: Arc<Space>,
     share: usize,
     patience: Duration,
 }
@@ -67,7 +98,7 @@ fn part_of(memory: Option<u64>) -> usize {
 impl Room {
     fn new(bytes: usize) -> Self {
         Self {
-            all: Arc::new(Semaphore::new(bytes / PIECE)),
+            all: Space::new(bytes / PIECE),
             // One database can't take the room of all others.
             share: (bytes / 4).max(LEAST_SHARE.min(bytes)) / PIECE,
             patience: PATIENCE,
@@ -82,8 +113,8 @@ fn room() -> &'static Room {
 /// What the answers of one database can use.
 #[derive(Clone)]
 pub struct Share {
-    own: Arc<Semaphore>,
-    all: Arc<Semaphore>,
+    own: Arc<Space>,
+    all: Arc<Space>,
     pieces: usize,
     sent: Arc<Semaphore>,
     patience: Duration,
@@ -109,7 +140,7 @@ impl Share {
 
     fn of(room: &Room) -> Self {
         Self {
-            own: Arc::new(Semaphore::new(room.share)),
+            own: Space::new(room.share),
             all: Arc::clone(&room.all),
             pieces: room.share,
             sent: Arc::new(Semaphore::new(SENT_AT_ONCE)),
@@ -157,12 +188,11 @@ impl Held {
         let wanted = needed.next_multiple_of(STEP / PIECE);
         let wanted = wanted.min(self.share.pieces);
         let more = u32::try_from(wanted - self.pieces).map_err(|_| too_large())?;
-        let own = Arc::clone(&self.share.own).acquire_many_owned(more);
-        let Ok(Ok(own)) = timeout(self.share.patience, own).await else {
+        let patience = self.share.patience;
+        let Some(own) = self.share.own.take(more, patience).await else {
             return Err(busy(OWN_ANSWERS));
         };
-        let all = Arc::clone(&self.share.all).acquire_many_owned(more);
-        let Ok(Ok(all)) = timeout(self.share.patience, all).await else {
+        let Some(all) = self.share.all.take(more, patience).await else {
             return Err(busy(
                 "Our server is sending many large answers at the moment. Please try again in a moment.",
             ));
@@ -305,8 +335,8 @@ mod tests {
         one.hold(20 * MIB).await.unwrap();
         one.shrink(SMALL);
         drop(two);
-        assert_eq!(room.all.available_permits(), 256 * 1024);
-        assert_eq!(first.own.available_permits(), 128 * 1024);
+        assert_eq!(room.all.pieces.available_permits(), 256 * 1024);
+        assert_eq!(first.own.pieces.available_permits(), 128 * 1024);
 
         // One that waits goes on as soon as there is room.
         one.hold(128 * MIB).await.unwrap();
@@ -316,5 +346,30 @@ mod tests {
             drop(one);
         });
         waited.unwrap();
+    }
+
+    #[tokio::test]
+    async fn of_answers_that_hold_each_other_up_one_arrives() {
+        // Of one database, and of several that only share the room of all.
+        for databases in [1, 4] {
+            let mut room = Room::new(16 * MIB);
+            room.patience = Duration::from_millis(200);
+            let shares: Vec<_> = (0..databases).map(|_| Share::of(&room)).collect();
+            let answers = (0..4).map(|index| {
+                let mut held = shares[index % databases].begin();
+                async move {
+                    // They all have a part now, and none can have the rest.
+                    held.hold(4 * MIB).await.unwrap();
+                    tokio::task::yield_now().await;
+                    let has_arrived = held.hold(12 * MIB).await.is_ok();
+                    // Whoever gives up is a moment later in making room, as it can be on another thread.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    has_arrived
+                }
+            });
+            let arrived = futures_util::future::join_all(answers).await;
+            assert!(arrived.contains(&true), "{databases}");
+            assert_eq!(room.all.pieces.available_permits(), 16 * 1024);
+        }
     }
 }

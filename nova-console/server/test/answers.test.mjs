@@ -141,6 +141,7 @@ test("whoever takes nothing for a long time is cut off, and sees that something 
 test("many large questions at the same time are answered or refused, and none in part", async () => {
   const answers = await Promise.all(Array.from({ length: 12 }, all));
   const codes = answers.map((answer) => (isWhole(answer) ? "whole" : answer.body.error?.code));
+  assert.ok(codes.includes("whole"), JSON.stringify(codes));
   assert.ok(codes.every((code) => code === "whole" || code === "BUSY"), JSON.stringify(codes));
   assert.ok(isWhole(await all()));
 });

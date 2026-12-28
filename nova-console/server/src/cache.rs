@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use axum::http::StatusCode;
 use deadpool_postgres::Pool;
 use tokio_postgres::Row;
 use uuid::Uuid;
@@ -20,7 +21,7 @@ use uuid::Uuid;
 use crate::{
     App,
     auth::User,
-    error::ApiResult,
+    error::{ApiError, ApiResult},
     limits::{Plan, RateLimit},
     time,
 };
@@ -108,6 +109,19 @@ impl Cache {
         Ok(())
     }
 
+    /// Nobody knows whether a secret that wasn't looked up exists. So the answer can't be that it doesn't: a program with
+    /// a new key would give up, and somebody who has just signed in would be sent away.
+    fn check_guesses(&self) -> ApiResult<()> {
+        self.misses.take().map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "TRY_AGAIN",
+                "Too many unknown keys and sessions arrive at the moment, so yours couldn't be checked. Please try \
+                 again in a moment.",
+            )
+        })
+    }
+
     fn changed(&self) {
         self.changes.fetch_add(1, Ordering::SeqCst);
     }
@@ -117,9 +131,7 @@ impl Cache {
             lock(&self.used).insert(key.id);
             return Ok(Some(key.clone()));
         }
-        if self.misses.take().is_err() {
-            return Ok(None);
-        }
+        self.check_guesses()?;
         let before = self.changes.load(Ordering::SeqCst);
         let client = postgres.get().await?;
         let query = format!("{KEYS} WHERE key_hash = $1");
@@ -184,9 +196,7 @@ impl Cache {
         if let Some(session) = read(&self.sessions).get(hash) {
             return Ok((session.expires_at > time::now()).then(|| session.user.clone()));
         }
-        if self.misses.take().is_err() {
-            return Ok(None);
-        }
+        self.check_guesses()?;
         let before = self.changes.load(Ordering::SeqCst);
         let client = postgres.get().await?;
         let query = format!("{SESSIONS} AND token_hash = $1");
@@ -199,6 +209,14 @@ impl Cache {
             sessions.insert(hash.to_vec(), session.clone());
         }
         Ok(Some(session.user))
+    }
+
+    /// Whether somebody is still signed in with a session that was looked up before.
+    pub fn has_session(&self, hash: &[u8]) -> bool {
+        let sessions = read(&self.sessions);
+        sessions
+            .get(hash)
+            .is_some_and(|session| session.expires_at > time::now())
     }
 
     pub fn add_session(&self, hash: Vec<u8>, user: User, expires_at: i64) {
