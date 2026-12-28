@@ -1,6 +1,6 @@
 //! The connection to Postgres, and its tables.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
@@ -10,7 +10,9 @@ use rustls::{
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
+use tokio_postgres::error::SqlState;
 use tokio_postgres_rustls::MakeRustlsConnect;
+use tracing::warn;
 
 /// Every change of the tables, in order. Never change one that was released, only add to the end.
 const MIGRATIONS: &[&str] = &[
@@ -35,6 +37,9 @@ const MIGRATIONS: &[&str] = &[
 ];
 /// Any number, as long as every console uses the same.
 const MIGRATION_LOCK: i64 = 0x6e6f_7661;
+/// How often a start tries to change the tables, and how long it waits in between.
+const ATTEMPTS: u32 = 10;
+const PAUSE: Duration = Duration::from_secs(2);
 
 /// Encrypted whenever Postgres can, which it must if `DATABASE_URL` ends in `?sslmode=require`. That matters once the
 /// console and Postgres are in different places, as everything between them crosses the internet.
@@ -115,7 +120,40 @@ impl ServerCertVerifier for AnyCertificate {
     }
 }
 
+/// Changes the tables, and tries again if something else that uses them is in the way, as during a deploy.
 async fn migrate(pool: &Pool) -> anyhow::Result<()> {
+    let mut attempt = 1;
+    loop {
+        match migrate_once(pool).await {
+            Err(error) if attempt < ATTEMPTS && is_in_the_way(&error) => {
+                warn!(
+                    attempt,
+                    error = format!("{error:#}"),
+                    "the tables are in use, so they are changed a little later"
+                );
+                tokio::time::sleep(PAUSE).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether it only waited too long for a lock, or was chosen to end when two waited for each other. Nothing was changed
+/// then.
+fn is_in_the_way(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<tokio_postgres::Error>();
+    let code = error.and_then(tokio_postgres::Error::code);
+    code.is_some_and(|code| {
+        [
+            &SqlState::T_R_DEADLOCK_DETECTED,
+            &SqlState::LOCK_NOT_AVAILABLE,
+        ]
+        .contains(&code)
+    })
+}
+
+async fn migrate_once(pool: &Pool) -> anyhow::Result<()> {
     let mut client = pool.get().await.context("can't connect to Postgres")?;
     let transaction = client.transaction().await?;
     // Two consoles that start at once would otherwise both create the tables.
@@ -129,6 +167,10 @@ async fn migrate(pool: &Pool) -> anyhow::Result<()> {
         .query_one("SELECT coalesce(max(version), 0) FROM migrations", &[])
         .await?;
     let done = usize::try_from(row.get::<_, i32>(0))?;
+    // While this waits for a table, everybody else waits behind it.
+    transaction
+        .batch_execute("SET LOCAL lock_timeout = '3s'")
+        .await?;
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(done) {
         transaction.batch_execute(migration).await?;
         let version = i32::try_from(index + 1)?;
