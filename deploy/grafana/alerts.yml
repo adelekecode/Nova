@@ -79,6 +79,55 @@ groups:
         annotations:
           summary: "The rollup {{ $labels.rollup }} of {{ $labels.instance }} is {{ $value | humanizeDuration }} behind. Points wait for it on disk before they expire."
 
+      - alert: NovaLogDamaged
+        expr: nova_damaged_logs > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "A log of {{ $labels.instance }} was damaged, so confirmed writes can be missing. docs/guides/problems/damaged-log.md says how to find out which."
+
+      # It goes on until the points are restored, have expired, or their loss was accepted.
+      - alert: NovaBlocksDamaged
+        expr: nova_gaps > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} can't read {{ $value }} blocks of points. Restore them from a backup, or accept the loss: docs/guides/problems/damaged-blocks.md"
+
+      # Nova tries again after 10 seconds, after a minute, and then every hour.
+      - alert: NovaSegmentsUnreadable
+        expr: nova_unusable_segments > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} can't read {{ $value }} segments, and gives them up after a week if that lasts. docs/guides/problems/segments-missing.md"
+
+      # For a backup every night. Change it if yours are less often. The time is 0 if there is no backup yet. A server without
+      # backup_dir doesn't have this metric, so nothing fires there.
+      - alert: NovaBackupOld
+        expr: time() - nova_backup_last_success_timestamp_seconds > 36 * 3600
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "The newest complete backup of {{ $labels.instance }} is more than 36 hours old, or there is none."
+
+      - alert: NovaBackupFailed
+        expr: increase(nova_backup_failures_total[1h]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A backup of {{ $labels.instance }} failed. /status says why."
+
+      - alert: NovaBackupDamaged
+        expr: nova_backup_damaged_blocks > 0 or nova_backup_left_out_segments > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "The newest backup of {{ $labels.instance }} lacks points that were damaged in the database. Keep older backups."
+
+      - alert: NovaCertificateExpires
+        expr: nova_certificate_expiry_timestamp_seconds - time() < 14 * 86400
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "The certificate of {{ $labels.instance }} expires in less than 14 days, or has expired. Clients refuse it then."
+
   # For two servers that take over from each other, as docs/guides/pairs.md sets them up. That guide has the same list.
   # A server without replication or failover doesn't have these metrics, so nothing fires there.
   - name: nova-pairs
@@ -116,3 +165,14 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.instance }} took over as the primary. See whether the old one set writes aside in its directory replaced/."
+
+      # Counted by job, so give each group of servers a job of its own in the settings of Prometheus. A primary without a
+      # lease accepts no writes, so it doesn't count.
+      - alert: NovaTwoPrimaries
+        expr: >-
+          count by (job) (nova_replication_role{role="primary"} == 1
+          unless on (job, instance) nova_failover_lease_seconds == 0) > 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} servers of {{ $labels.job }} accept writes, so their data parts. docs/guides/problems/two-primaries.md"

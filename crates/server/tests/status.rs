@@ -461,6 +461,36 @@ async fn every_metric_is_documented() {
     }
 }
 
+/// A rule about a metric that doesn't exist never fires, and nobody notices.
+#[test]
+fn every_alert_is_about_metrics_that_exist_and_is_documented() {
+    let mut names = BTreeSet::new();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    names_in_code(&source, &mut names);
+    let documentation = include_str!("../../../deploy/grafana/README.md");
+    let mut used = BTreeSet::new();
+    let mut alerts = 0;
+    for line in include_str!("../../../deploy/grafana/alerts.yml").lines() {
+        let line = line.trim_start();
+        if let Some(alert) = line.strip_prefix("- alert: ") {
+            assert!(documentation.contains(&format!("`{alert}`")), "{alert}");
+            alerts += 1;
+        }
+        if line.starts_with('#') || line.starts_with("summary:") {
+            continue;
+        }
+        let is_name = |character: char| character.is_ascii_alphanumeric() || character == '_';
+        let words = line.split(|character| !is_name(character));
+        used.extend(words.filter(|word| word.starts_with("nova_")));
+    }
+    assert!(alerts > 20 && used.len() > 20, "{alerts} {used:?}");
+    for name in used {
+        // Counters get their ending when they are written.
+        let written = name.strip_suffix("_total").unwrap_or(name);
+        assert!(names.contains(written) || names.contains(name), "{name}");
+    }
+}
+
 /// Adds the names of the metrics that the files in a directory write: the first argument of a call like
 /// `text.gauge("nova_ready", …)`.
 fn names_in_code(directory: &Path, names: &mut BTreeSet<String>) {
