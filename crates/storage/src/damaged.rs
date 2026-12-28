@@ -124,7 +124,7 @@ fn attempt<T>(
 
 /// Asks the system to forget the cached pages of a file, or of a part of it, so that the next read comes from the
 /// disk. This is only a request, and some systems ignore it.
-fn forget_cache(file: &File, range: Option<&Range<u64>>) {
+pub(crate) fn forget_cache(file: &File, range: Option<&Range<u64>>) {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     {
         let (offset, len) = range.map_or((0, None), |range| {

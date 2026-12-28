@@ -353,6 +353,11 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **A backup and a copy for a replica read a block again before they leave it out.** When the disk can't read part of
+  a segment, the copy reads it again at once, after a second and after ten more, and leaves out only what never reads.
+  It still counts that block in the backup's `damaged_blocks`, and the replica sees it as damaged. After one part that
+  never read, others in the same segment are read again only once, so a disk with many bad sectors doesn't hold a copy
+  up for minutes.
 - **Errors of reads and writes name a file without saying where it is.** When a file can't be read or written, the answer
   has its name and the reason, such as `I/O error on 00000000000000000017.seg: Too many open files`, in every protocol.
   The log has the whole path, at most once a minute for each file, and `left_out` counts the errors in between. Answers to

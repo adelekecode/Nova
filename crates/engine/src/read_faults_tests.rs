@@ -12,11 +12,12 @@ use nova_storage::read_faults::{Failing, fail_reads};
 use tempfile::tempdir;
 
 use crate::{
-    DiskSegment, Engine,
+    DiskLimits, DiskSegment, Engine, EngineOptions, ReplicationOptions,
     checkpoint::{
         Stage,
         tests::{hook, limits, wait_until_idle},
     },
+    copies::{check_copy, install_copy},
     merge_policy::FAN_OUT,
     retention::tests::{read, wait_until, write},
 };
@@ -152,21 +153,77 @@ fn a_start_takes_an_index_the_disk_cant_read_from_its_copy() {
     assert_eq!(read(&engine, "cpu"), expected);
 }
 
-/// A backup has every block it can read. One whose sector is gone becomes zeros, is counted, and the backup is
-/// whole as its list says: it never claims a block it doesn't have.
+/// A backup reads a block again after a read that fails once, and has it. A block whose sector is gone becomes zeros,
+/// is counted, and the backup is whole as its list says: it never claims a block it doesn't have.
 #[test]
-fn a_backup_counts_a_block_the_disk_cant_read() {
+fn a_backup_reads_a_block_again_and_counts_one_it_cant_read() {
     let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
-    let paths = segments(directory.path());
+    segments(directory.path());
     let engine = Engine::open_with_limits(directory.path(), limits(POINTS)).unwrap();
     wait_until("the merge", || engine.disk_segment_count() == 1);
     wait_until_idle(&engine);
     let merged = engine.shared.read_memory().disk()[0].path().to_owned();
-    assert!(!paths.contains(&merged));
-    let fault = fail_reads(&merged, first_block(&merged), Failing::Always);
-    let report = engine.back_up(backups.path(), None).unwrap();
-    assert!(fault.failed() >= 1);
-    assert_eq!(report.contents.damaged_blocks(), 1);
-    let checked = nova_storage::check_backup(&report.path).unwrap();
-    assert!(checked.is_intact(), "{:?}", checked.faults);
+    for (failing, damaged) in [(Failing::Once, 0), (Failing::Always, 1)] {
+        let fault = fail_reads(&merged, first_block(&merged), failing);
+        let report = engine.back_up(backups.path(), None).unwrap();
+        assert!(fault.failed() >= 1);
+        assert_eq!(report.contents.damaged_blocks(), damaged, "{failing:?}");
+        let checked = nova_storage::check_backup(&report.path).unwrap();
+        assert!(checked.is_intact(), "{:?}", checked.faults);
+    }
+}
+
+/// A copy for a replica reads a block again after a read that fails once, and the replica has every point. One whose
+/// sector is gone is still copied, without that block, and the replica says what it lacks.
+#[test]
+fn a_copy_for_a_replica_reads_a_block_again_and_says_what_it_lacks() {
+    let options = |start| EngineOptions {
+        limits: limits(POINTS),
+        replication: Some(ReplicationOptions {
+            stream: [6; 16],
+            term: (1, [2; 16]),
+            start,
+            keep_log_bytes: 1 << 30,
+        }),
+        ..EngineOptions::default()
+    };
+    for (failing, missing) in [(Failing::Once, 0), (Failing::Always, POINTS)] {
+        let (primary_directory, replica_directory) = (tempdir().unwrap(), tempdir().unwrap());
+        let primary = Engine::open_with_options(primary_directory.path(), options(0)).unwrap();
+        for segment in 0..2 {
+            let start = i64::try_from(segment * POINTS).unwrap();
+            write(
+                &primary,
+                "cpu",
+                start..start + i64::try_from(POINTS).unwrap(),
+            );
+            wait_until("a segment", || primary.disk_segment_count() > segment);
+        }
+        wait_until_idle(&primary);
+        let path = primary.shared.read_memory().disk()[0].path().to_owned();
+        let fault = fail_reads(&path, first_block(&path), failing);
+        let copy = primary.make_copy().unwrap();
+        assert!(fault.failed() >= 1);
+        drop(fault);
+
+        let replica = replica_directory.path();
+        let incoming = replica.join("incoming").join("copy");
+        for file in &copy.files {
+            let target = incoming.join(&file.path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(copy.path.join(&file.path), &target).unwrap();
+        }
+        check_copy(replica, &incoming, DiskLimits::default()).unwrap();
+        install_copy(replica, &incoming, &[], DiskLimits::default()).unwrap();
+        let replica = Engine::open_with_options(replica, options(copy.position)).unwrap();
+        assert_eq!(
+            read(&replica, "cpu").len(),
+            2 * POINTS - missing,
+            "{failing:?}"
+        );
+        let status = replica.status();
+        let lacks = (status.damaged_blocks.0, status.missing_points);
+        let missing = u64::try_from(missing).unwrap();
+        assert_eq!(lacks, (usize::from(missing > 0), missing), "{failing:?}");
+    }
 }
