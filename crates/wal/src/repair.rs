@@ -507,7 +507,10 @@ mod tests {
     use nova_types::{MetricName, Point};
     use tempfile::{TempDir, tempdir};
 
-    use super::{RepairOptions, UnclearStart, copy_new, inspect, repair as repair_with};
+    use super::{
+        RepairOptions, UnclearStart, copy_new, examine, inspect, repair as repair_with,
+        write_intact_writes,
+    };
     use crate::{LogEnd, Wal, WalError, WalFrame, WalRecord, repair::LogRepair};
 
     fn repair(path: &Path, end: LogEnd) -> Result<LogRepair, WalError> {
@@ -689,6 +692,50 @@ mod tests {
     }
 
     /// This is how the original is kept on a file system without hard links.
+    /// A repair that can't finish leaves the log as it was, and nothing next to it.
+    #[cfg(all(feature = "watch-sync", unix))]
+    #[test]
+    fn a_repair_that_fails_leaves_the_log_and_nothing_else() {
+        use crate::no_space::{Fault, NoSpace};
+
+        let mut contents = single(1).0;
+        let damaged_at = contents.len() - 1;
+        contents.extend(single(2).0);
+        contents[damaged_at] ^= 1;
+        let (directory, path) = log_file(&contents);
+        let before = fs::read(&path).unwrap();
+        let (no_space, _watch) = NoSpace::watch(directory.path(), Fault::From(0));
+
+        let error = repair(&path, LogEnd::Open).unwrap_err();
+        assert!(matches!(error, WalError::Io(_)), "{error}");
+        assert!(no_space.count() >= 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        no_space.make_room();
+        repair(&path, LogEnd::Open).unwrap();
+        assert_eq!(timestamps(&path), [2]);
+    }
+
+    /// The rewritten log is read again before it replaces the original, and must have as many points as were found.
+    #[test]
+    fn a_rewritten_log_that_lacks_points_is_not_used() {
+        let mut contents = single(1).0;
+        contents.extend(single(2).0);
+        let (directory, path) = log_file(&contents);
+        let (reading, mut report) =
+            examine(&path, LogEnd::Open, UnclearStart::Refuse, |_| Ok(())).unwrap();
+        assert_eq!(report.points, 2);
+        let repaired = directory.path().join("repaired");
+        write_intact_writes(&path, LogEnd::Open, reading, &repaired, &report).unwrap();
+        assert_eq!(timestamps(&repaired), [1, 2]);
+
+        report.points += 1;
+        let error =
+            write_intact_writes(&path, LogEnd::Open, reading, &repaired, &report).unwrap_err();
+        assert!(matches!(error, WalError::Corrupt(_)), "{error}");
+    }
+
     #[test]
     fn a_copy_is_complete_or_does_not_exist() {
         let (directory, path) = log_file(b"damaged log");

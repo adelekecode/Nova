@@ -18,7 +18,7 @@ use crate::{
     DiskLimits, DiskSegment, Engine, EngineOptions, ReplicationOptions,
     checkpoint::{
         Stage,
-        tests::{Logged, hook, limits, wait_until_idle},
+        tests::{Logged, damage_block, hook, limits, wait_until_idle},
     },
     copies::{check_copy, install_copy},
     merge_policy::FAN_OUT,
@@ -424,4 +424,50 @@ fn a_backup_logs_one_line_for_a_segment_of_many_blocks_it_cant_read() {
             .into_iter()
             .any(|note| note.start <= 1_000 && 1_000 <= note.end)
     );
+}
+
+/// A block that the disk couldn't read is read again soon, and its note goes once that works. Notes about a block that is
+/// damaged, and about a segment that was never here, stay meanwhile, since reading again soon wouldn't help them.
+#[test]
+fn only_what_the_disk_could_not_read_is_read_again_soon() {
+    let directory = tempdir().unwrap();
+    let paths = segments(directory.path());
+    let no_merges = |stage| match stage {
+        Stage::Merging => Err(io::Error::other("nothing is merged")),
+        _ => Ok(()),
+    };
+    let engine = Engine::open_with_hook(directory.path(), limits(POINTS), hook(no_merges)).unwrap();
+    let missing = Gap {
+        segment: 1_000,
+        block: None,
+        fault: GapFault::Missing,
+        series: None,
+        start: 0,
+        end: 1,
+        points: 2,
+        noticed_ms: 1_000,
+        summary: None,
+    };
+    engine.shared.gaps.set_wide(vec![missing.clone()]);
+    damage_block(&paths[1], 0);
+    let fault = fail_reads(&paths[0], first_block(&paths[0]), Failing::Always);
+    let all = POINTS * FAN_OUT;
+    assert!(read(&engine, "cpu").len() < all);
+    let notes = || engine.shared.gaps.notes();
+    wait_until("both notes", || {
+        notes().iter().filter(|note| note.block.is_some()).count() == 2
+    });
+    // It is read again by itself, and fails again.
+    let failed = fault.failed();
+    wait_until("another attempt", || fault.failed() > failed);
+    assert_eq!(notes().len(), 3);
+
+    drop(fault);
+    wait_until("the note to go", || notes().len() == 2);
+    let left = notes();
+    assert!(left.contains(&missing));
+    assert!(left.iter().any(|note| note.fault == GapFault::Damaged));
+    let points = read(&engine, "cpu").len();
+    assert!(points < all, "{points}");
+    assert_eq!(read(&engine, "cpu")[0], 0);
 }

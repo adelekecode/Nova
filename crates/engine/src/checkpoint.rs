@@ -2714,6 +2714,24 @@ pub mod tests {
         Ok(files)
     }
 
+    /// A test that copies a directory after a crash must not take an error of the system for lost points, nor wait for
+    /// ever.
+    #[test]
+    #[should_panic(expected = "the system failed to copy")]
+    fn a_copy_that_the_system_refuses_ends_the_test_with_its_error() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, "not a directory").unwrap();
+        copy_at_one_moment(&file);
+    }
+
+    /// Every attempt finds that something is gone, as if the directory changed all the time.
+    #[test]
+    #[should_panic(expected = "never stopped changing while it was copied")]
+    fn a_copy_that_never_agrees_with_its_source_ends_the_test() {
+        copy_at_one_moment(&tempdir().unwrap().path().join("gone"));
+    }
+
     /// Returns the second copy of a small file, such as `RULES`.
     pub fn second_copy(path: &Path) -> PathBuf {
         let mut name = path.as_os_str().to_owned();

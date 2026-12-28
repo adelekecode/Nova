@@ -145,14 +145,6 @@ impl NoSpace {
         (no_space, watch)
     }
 
-    /// Takes what is in the directory now as durable, for what was made durable without asking the watch, such as with
-    /// [`File::sync_all`].
-    pub fn take_as_durable(&self) {
-        let mut durable = HashMap::new();
-        look_at_all(&self.roots[0], &mut durable);
-        *lock(&self.durable) = durable;
-    }
-
     /// Takes nothing as durable, as after the files were copied without synchronizing them: every synchronization of
     /// a file or directory needs space until it succeeded once.
     pub fn take_nothing_as_durable(&self) {
@@ -352,7 +344,30 @@ fn own_functions(trace: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::own_functions;
+    use std::fs::{self, File};
+
+    use tempfile::tempdir;
+
+    use super::{Fault, NoSpace, own_functions};
+
+    /// Only what changed since it was last made durable needs space, and each such synchronization is listed once.
+    #[test]
+    fn synchronizations_of_what_changed_are_listed_in_order() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("log");
+        let (no_space, _watch) = NoSpace::watch(directory.path(), Fault::Never);
+        crate::sync::directory(directory.path()).unwrap();
+        assert_eq!(no_space.count(), 0);
+
+        fs::write(&path, "one").unwrap();
+        let file = File::open(&path).unwrap();
+        for _ in 0..2 {
+            crate::sync::file(&file).unwrap();
+            crate::sync::directory(directory.path()).unwrap();
+        }
+        assert_eq!(no_space.seen(), ["file log", "directory ."]);
+        assert_eq!(no_space.count(), 2);
+    }
 
     /// The names of functions are written in several ways, and those of functions that became a part of their caller
     /// have no path at all.
@@ -379,7 +394,9 @@ mod tests {
    9: nova_engine::Engine::open::h0123456789abcdef
   10: <nova_engine::Engine as core::ops::Drop>::drop
   11: nova_engine::tests::{{closure}}
-  12: main";
+  12: main
+note: some details are left out
+note: see the documentation";
         assert_eq!(
             own_functions(trace),
             [
