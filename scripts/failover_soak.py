@@ -43,8 +43,10 @@ notices: the run must fail. It needs Python 3.9.
 import argparse
 import collections
 import contextlib
+import datetime
 import pathlib
 import random
+import re
 import shutil
 import signal
 import statistics
@@ -84,6 +86,13 @@ RATE = 200
 EXPECTED_REFUSALS = {"no connection", "no answer", "READ_ONLY", "REPLACED", "NOT_PRIMARY", "NO_MAJORITY", "WITNESS",
                      "SHUTTING_DOWN", "ROLLUP_FROZEN"}
 BREAKS = ["two", "lost", "follow", "terms", "slow", "lease", "quiet", "cut"]
+
+
+def clock(seconds):
+    """A moment of the wall clock as the servers' logs show it, in UTC."""
+    if seconds is None:
+        return "?"
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%H:%M:%S.%f")[:-3]
 
 
 class Server(partition.Server):
@@ -240,7 +249,7 @@ class Soak(partition.Cluster):
         other = next(voter for voter in self.data_voters() if voter != before)
         third = next(voter for voter in range(3) if voter not in (before, other))
         servers = self.servers
-        started = time.monotonic()
+        started, started_wall = time.monotonic(), time.time()
         # Whether another server has to take over (True), mustn't (False), or may (None), and how far the term may rise.
         expect, rises = None, 1
         if self.options.break_check == "quiet":
@@ -299,7 +308,7 @@ class Soak(partition.Cluster):
         else:
             raise Failure(f"no such fault: {kind}")
 
-        taken = self.check_takeover(f"fault {number}, {kind}", expect, before, started, term)
+        taken = self.check_takeover(f"fault {number}, {kind}", expect, before, started, term, started_wall)
         self.settle(f"fault {number}")
         rose = self.term() - term
         if self.options.break_check == "terms":
@@ -317,14 +326,51 @@ class Soak(partition.Cluster):
                   for write in self.confirmed_by(voter, started)[:1]]
         return min(firsts)[1] if firsts else None
 
-    def check_takeover(self, title, expect, before, started, term):
+    def waiting_for_copies(self, before, since, until):
+        """What the logs of the servers with data other than `before` say of copies that they waited for between two
+        moments of the wall clock: a server that waits for a copy can't be elected."""
+        found = []
+        for voter in self.data_voters():
+            if voter == before:
+                continue
+            path = self.servers[voter].directory / "nova.log"
+            waiting, reason, last = None, "no warning before it", None
+            episodes = []
+            for line in path.read_text(errors="replace").splitlines() if path.exists() else []:
+                try:
+                    at = datetime.datetime.fromisoformat(line.split(" ", 1)[0].rstrip("Z")).replace(
+                        tzinfo=datetime.timezone.utc).timestamp()
+                except ValueError:
+                    continue
+                if at > until:
+                    break
+                message = upgrade_soak.log_message(line)
+                if message:
+                    code = re.search(r' code="(\w+)"', line)
+                    reason = message + (f" ({code[1]})" if code else "")
+                if waiting is None and ("asks for a new copy" in line or "receiving a copy of the database" in line):
+                    waiting, last = at, reason
+                elif waiting is not None and "Nova is ready" in line:
+                    episodes.append((waiting, at, last))
+                    waiting = None
+            if waiting is not None:
+                episodes.append((waiting, None, last))
+            for begun, ended, why in episodes:
+                if ended is None or ended >= since:
+                    shown = "still at the end of the fault" if ended is None else f"until {clock(ended)}"
+                    found.append(f"voter {voter} waited for a copy from {clock(begun)} {shown}, after: {why}")
+        return found
+
+    def check_takeover(self, title, expect, before, started, term, started_wall=None):
         """Checks whether another server took over, as `expect` says, and returns how long it took, or None."""
         firsts = [write[2] for voter in range(3) if voter != before for write in self.confirmed_by(voter, started)]
         taken = min(firsts) - started if firsts else None
         goal = 0.01 if self.options.break_check == "slow" else partition.GOAL_SECONDS
         if expect is True:
             if taken is None:
-                self.fail(f"{title}: nobody took over")
+                waits = self.waiting_for_copies(before, started_wall, time.time()) if started_wall else []
+                cause = "; ".join(waits) if waits else "no server with data waited for a copy meanwhile"
+                self.fail(f"{title}: nobody took over, from {clock(started_wall)} on; {cause}")
             elif taken >= goal:
                 self.fail(f"{title}: taking over took {taken:.2f} s, not less than {goal} s")
         elif expect is False:

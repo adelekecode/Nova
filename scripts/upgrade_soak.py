@@ -105,6 +105,9 @@ START_SECONDS = 120
 # Refusals of a write that a planned upgrade brings: the server is stopped or stopping, hands over, was replaced, or is
 # a replica. Any other reason fails the run.
 EXPECTED_REFUSALS = {"no connection", "no answer", "READ_ONLY", "REPLACED", "SHUTTING_DOWN", "NOT_PRIMARY"}
+# Answers after which a change may have been carried out: none came, or a primary with automatic failover lost its
+# majority while the change waited.
+MAYBE_DONE = {"no answer", "NO_MAJORITY"}
 KILLS = ["catching up", "promoting", "promoted", "following"]
 # A pair is dropped if the wall clock went this much further than the steady clock: the machine slept, or the wall
 # clock was set.
@@ -494,7 +497,7 @@ class Writer:
                             self.last_confirmed = now
                     else:
                         self.refusals[reason] += 1
-                        if reason == "no answer":
+                        if reason in MAYBE_DONE:
                             self.uncertain[(series, timestamp)] = float(number)
             time.sleep(pace)
         if connection is not None:
@@ -560,7 +563,7 @@ class Deleter:
             if start < began:
                 continue
             reason = self.delete(start, end)
-            outcome = "done" if reason is None else "unknown" if reason == "no answer" else "refused"
+            outcome = "done" if reason is None else "unknown" if reason in MAYBE_DONE else "refused"
             # The time before which the rollup's values can't change anymore, right after: once it passed the start of
             # a deletion that was done, points of other series in its periods went while its values waited.
             status = self.pair.primary.rollup_status(EXPIRING_ROLLUP) if reason is None else ""
