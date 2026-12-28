@@ -132,8 +132,13 @@ pub async fn create(
     let name = check_name(&new.name)?;
     let url = check_url(new.kind, &new.url)?;
     let secret = secret::random()?;
-    let client = app.postgres.get().await?;
-    let row = client
+    let mut client = app.postgres.get().await?;
+    let transaction = client.transaction().await?;
+    // Counting only works if the same person can't add another at the same time.
+    transaction
+        .execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", &[&user.id])
+        .await?;
+    let row = transaction
         .query_opt(
             "INSERT INTO channels (user_id, kind, name, url, secret)
              SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text
@@ -156,6 +161,7 @@ pub async fn create(
                 format!("An account has {MOST} channels at most."),
             )
         })?;
+    transaction.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "id": row.get::<_, Uuid>(0) })),
@@ -443,7 +449,7 @@ async fn pinned(url: &Url) -> Result<reqwest::Client, String> {
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
+            let [a, b, c, _] = ip.octets();
             !(ip.is_private()
                 || ip.is_loopback()
                 || ip.is_link_local()
@@ -453,18 +459,23 @@ fn is_public(ip: IpAddr) -> bool {
                 || a == 0
                 || a >= 224
                 // Shared addresses of providers, such as 100.64.0.0/10.
-                || (a == 100 && (64..128).contains(&b)))
+                || (a == 100 && (64..128).contains(&b))
+                // For protocols, and for measuring networks.
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
         }
         IpAddr::V6(ip) => {
             if let Some(v4) = ip.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = ip.segments()[0];
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
+            // Only 2000::/3 is given out for the internet. In it are ranges for examples and tests, and two whose
+            // addresses contain an IPv4 address: Teredo in 2001::/23, and 6to4.
+            let [first, second, ..] = ip.segments();
+            (first & 0xe000) == 0x2000
+                && !(first == 0x2001 && second < 0x0200)
+                && !(first == 0x2001 && second == 0x0db8)
+                && first != 0x2002
+                && !(first == 0x3fff && second < 0x1000)
         }
     }
 }
@@ -562,10 +573,29 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            "192.0.0.8",
+            "198.19.0.1",
+            "ff02::1",
+            "fec0::1",
+            // These contain an IPv4 address.
+            "::10.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+            "2002:a00:1::1",
+            "2001:0:a00:1::1",
+            "2001:db8::1",
         ] {
             assert!(!is_public(private.parse().unwrap()), "{private}");
         }
-        for public in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {
+        for public in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "192.0.1.1",
+            "198.17.0.1",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "2a00:1450::1",
+        ] {
             assert!(is_public(public.parse().unwrap()), "{public}");
         }
     }

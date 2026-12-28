@@ -42,6 +42,8 @@ const MOST_SERIES: usize = 1000;
 /// What a rule tells about at most in one message. The rest are counted.
 const NAMED: usize = 10;
 const HISTORY_DAYS: i32 = 30;
+/// Of each rule, however often its series change. The page shows the newest 100 of all rules.
+const HISTORY_ENTRIES: i64 = 1000;
 /// Channels that one rule notifies.
 const MOST_CHANNELS: usize = 5;
 
@@ -347,6 +349,10 @@ async fn check(app: &Arc<App>, stored: Stored, now: i64) {
 const EVENT: &str =
     "INSERT INTO alert_events (alert_id, series, is_firing, value) VALUES ($1, $2, $3, $4)";
 
+const FORGET_EVENTS: &str = "DELETE FROM alert_events WHERE id IN (
+         SELECT id FROM alert_events WHERE alert_id = $1 ORDER BY at DESC, id DESC OFFSET $2
+     )";
+
 /// A series whose condition holds.
 struct Judged<'a> {
     alert: Uuid,
@@ -469,6 +475,11 @@ async fn judge(
                 is_firing: false,
             });
         }
+    }
+    if !changes.is_empty() {
+        transaction
+            .execute(FORGET_EVENTS, &[&stored.id, &HISTORY_ENTRIES])
+            .await?;
     }
     transaction.commit().await?;
     if !changes.is_empty() {
