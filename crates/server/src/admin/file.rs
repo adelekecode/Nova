@@ -52,6 +52,7 @@ impl RecordFile {
         if length > 0 && length + bytes > self.max_bytes {
             drop(file);
             fs::rename(&self.path, self.earlier())?;
+            nova_engine::durable::step(&self.path);
             self.sync_directory()?;
             (file, is_new) = self.open()?;
             length = file.metadata()?.len();
@@ -71,7 +72,7 @@ impl RecordFile {
             let _ = file.set_len(length);
             return Err(error);
         }
-        file.sync_all()?;
+        nova_engine::durable::file(&file)?;
         if is_new {
             self.sync_directory()?;
         }
@@ -109,9 +110,7 @@ impl RecordFile {
     }
 
     fn sync_directory(&self) -> io::Result<()> {
-        let parent = self.path.parent();
-        let parent = parent.filter(|parent| !parent.as_os_str().is_empty());
-        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
+        nova_engine::durable::parent(&self.path)
     }
 }
 

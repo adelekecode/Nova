@@ -44,17 +44,14 @@ fn key(name: &str) -> SeriesKey {
 
 /// Does what the server does for replication when it starts, and serves. Returns why it refused, if it did.
 ///
-/// The server writes its own files, such as `REPLICATION` and `COPIED`, with [`std::fs::File::sync_all`], which the
-/// watch doesn't see, so those can't fail here. What they changed counts as durable before the engine opens, as it is
-/// by then.
+/// The server's own files, such as `REPLICATION`, `VOTES` and `COPIED`, are made durable through `nova_engine::durable`
+/// as the engine's are, so each of their synchronizations can fail here too.
 async fn start(
     directory: &Path,
     settings: &ReplicationSettings,
-    no_space: &NoSpace,
 ) -> Result<(Server, Arc<Mutex<Option<String>>>), String> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let prepared = prepare(directory, settings).map_err(|error| format!("{error:#}"))?;
-    no_space.take_as_durable();
     let mut options = EngineOptions::default();
     set_engine_options(prepared.as_ref(), directory, settings, &mut options)
         .map_err(|error| format!("{error:#}"))?;
@@ -194,7 +191,7 @@ async fn start_once(template: &Template, fault: Fault) -> (Outcome, Option<Strin
     let directory = data_directory();
     copy_all(template.directory.path(), directory.path());
     let (no_space, watch) = NoSpace::watch(directory.path(), fault);
-    let mut started = start(directory.path(), &template.settings, &no_space).await;
+    let mut started = start(directory.path(), &template.settings).await;
     // A full disk stays full until the start has gone on or waits for room. Then there is room again, and what the
     // server does from then on isn't counted.
     let count = no_space.count();
@@ -205,14 +202,14 @@ async fn start_once(template: &Template, fault: Fault) -> (Outcome, Option<Strin
         && error.contains("no storage space")
     {
         waited = Some(error.clone());
-        started = start(directory.path(), &template.settings, &no_space).await;
+        started = start(directory.path(), &template.settings).await;
     }
     let outcome = match started {
         Err(error) => match waited {
             Some(first) => Outcome::Refused(format!("{error}, after waiting for room on: {first}")),
             None => Outcome::Refused(error),
         },
-        Ok((server, ended)) => go_on(template, directory.path(), &no_space, server, ended).await,
+        Ok((server, ended)) => go_on(template, directory.path(), server, ended).await,
     };
     drop(watch);
     (outcome, all_failures(&no_space), count)
@@ -223,7 +220,6 @@ async fn start_once(template: &Template, fault: Fault) -> (Outcome, Option<Strin
 async fn go_on(
     template: &Template,
     directory: &Path,
-    no_space: &NoSpace,
     mut server: Server,
     mut ended: Arc<Mutex<Option<String>>>,
 ) -> Outcome {
@@ -239,7 +235,7 @@ async fn go_on(
                         "the replica failed when it stopped for its new copy: {error}"
                     ));
                 }
-                match start(directory, &template.settings, no_space).await {
+                match start(directory, &template.settings).await {
                     Ok((next, next_ended)) => (server, ended) = (next, next_ended),
                     Err(error) => {
                         return Outcome::Refused(format!("the start for a new copy: {error}"));
@@ -267,7 +263,7 @@ async fn go_on(
         .as_ref()
         .map(|error| format!(", after the stop failed with: {error}"))
         .unwrap_or_default();
-    let found = match start(directory, &template.settings, no_space).await {
+    let found = match start(directory, &template.settings).await {
         Ok((server, _)) => {
             let found = server.timestamps("cpu");
             server.stop().await;

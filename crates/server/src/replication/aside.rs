@@ -142,9 +142,10 @@ pub fn set_aside(
             }
         }
         let file = file.into_inner().map_err(io::IntoInnerError::into_error)?;
-        file.sync_all()?;
+        nova_engine::durable::file(&file)?;
         fs::rename(&temporary, &path)?;
-        File::open(&replaced)?.sync_all()?;
+        nova_engine::durable::step(&path);
+        nova_engine::durable::directory(&replaced)?;
         Ok(())
     };
     let written = write().with_context(|| format!("failed to write {}", path.display()));
@@ -192,7 +193,7 @@ pub fn set_aside_lacked(
             Ok(())
         })?;
         let file = file.into_inner().map_err(io::IntoInnerError::into_error)?;
-        file.sync_all()?;
+        nova_engine::durable::file(&file)?;
         Ok(points)
     };
     let written = write().with_context(|| format!("failed to write {}", path.display()));
@@ -217,7 +218,8 @@ pub fn set_aside_lacked(
     }
     let finish = || -> io::Result<()> {
         fs::rename(&temporary, &path)?;
-        File::open(&replaced)?.sync_all()
+        nova_engine::durable::step(&path);
+        nova_engine::durable::directory(&replaced)
     };
     finish().with_context(|| format!("failed to write {}", path.display()))?;
     Ok(Some((path, summary)))

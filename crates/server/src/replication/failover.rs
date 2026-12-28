@@ -14,7 +14,7 @@
 
 use std::{
     fmt::{self, Write as _},
-    fs::{self, File},
+    fs,
     io::{self, Write},
     net::{IpAddr, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
@@ -626,11 +626,8 @@ impl Voting {
                 file,
                 "REPLICA PROMOTE ALONE turned failover off on this server. Delete this file and restart it to vote again"
             )?;
-            file.sync_all()?;
-            if let Some(directory) = path.parent() {
-                File::open(directory)?.sync_all()?;
-            }
-            Ok(())
+            nova_engine::durable::file(&file)?;
+            nova_engine::durable::parent(&path)
         };
         write().with_context(|| format!("failed to write {}", path.display()))?;
         self.off.store(true, Ordering::Release);
@@ -1701,12 +1698,10 @@ fn store(path: &Path, votes: &Votes) -> anyhow::Result<()> {
     let write = || -> io::Result<()> {
         let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&votes.encode())?;
-        file.sync_all()?;
+        nova_engine::durable::file(&file)?;
         fs::rename(&temporary, path)?;
-        if let Some(directory) = path.parent() {
-            File::open(directory)?.sync_all()?;
-        }
-        Ok(())
+        nova_engine::durable::step(path);
+        nova_engine::durable::parent(path)
     };
     write().with_context(|| format!("failed to write {}", path.display()))
 }

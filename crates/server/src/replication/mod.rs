@@ -495,11 +495,8 @@ fn machine_name() -> String {
 /// would be gone. This needs no room on the disk.
 pub(super) fn make_durable(path: &Path) -> anyhow::Result<()> {
     let synchronize = || -> io::Result<()> {
-        File::open(path)?.sync_all()?;
-        if let Some(directory) = path.parent() {
-            File::open(directory)?.sync_all()?;
-        }
-        Ok(())
+        nova_engine::durable::file(&File::open(path)?)?;
+        nova_engine::durable::parent(path)
     };
     synchronize().with_context(|| format!("failed to synchronize {}", path.display()))?;
     #[cfg(test)]
@@ -519,13 +516,10 @@ fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
     let write = || -> io::Result<()> {
         let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&state.encode())?;
-        file.sync_all()?;
+        nova_engine::durable::file(&file)?;
         fs::rename(&temporary, path)?;
         nova_engine::durable::step(path);
-        if let Some(directory) = path.parent() {
-            File::open(directory)?.sync_all()?;
-        }
-        Ok(())
+        nova_engine::durable::parent(path)
     };
     write().with_context(|| format!("failed to write {}", path.display()))
 }

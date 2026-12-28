@@ -7,7 +7,7 @@
 //! task that follows connects again.
 
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Write as _},
     path::Path,
     sync::{Arc, PoisonError, atomic::Ordering},
@@ -453,9 +453,10 @@ impl Hub {
             let temporary = wanted.with_extension("new");
             let mut file = nova_engine::create_replacing(&temporary)?;
             file.write_all(&names)?;
-            file.sync_all()?;
+            nova_engine::durable::file(&file)?;
             fs::rename(&temporary, &wanted)?;
-            File::open(directory)?.sync_all()
+            nova_engine::durable::step(&wanted);
+            nova_engine::durable::directory(directory)
         };
         write().with_context(|| format!("failed to write {}", wanted.display()))?;
         self.wants_copy.store(true, Ordering::Relaxed);
@@ -581,6 +582,7 @@ pub(super) fn forget_copy(
         }
         match fs::rename(&path, restored_path(&path)) {
             Ok(()) => {
+                nova_engine::durable::step(&path);
                 renamed = true;
                 info!(
                     file = name,
@@ -599,7 +601,7 @@ pub(super) fn forget_copy(
             }
         }
     }
-    if renamed && let Err(error) = File::open(&replaced).and_then(|opened| opened.sync_all()) {
+    if renamed && let Err(error) = nova_engine::durable::directory(&replaced) {
         warn!(
             error = %error,
             directory = %replaced.display(),
