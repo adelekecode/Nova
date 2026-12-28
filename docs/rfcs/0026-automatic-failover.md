@@ -229,8 +229,10 @@ primary at each takeover after that. A voter that comes back with a term far ahe
 primary step down once: the others take its term, and one of them is elected in the next. A voter that took a term
 beyond that, which needs messages forged by a peer that has the password to replicate, stays out of elections until
 it is put right, and the others go on without it; a witness so pushed votes again once its `VOTES` is removed. Such a
-peer could push the terms up by 2^31 only once per takeover, since only beginning a term moves a server's data: using
-them up would take 2^32 takeovers. etcd's Raft takes any higher term in full; with its check of a quorum, it ignores
+peer can still send the term right after a voter's own, which a voter always takes, as in Raft, and so make the
+primary step down each time; 2^32 such messages one after the other, each of which costs every voter a synchronization
+of `VOTES`, would take the servers past every term that they can begin, weeks at a millisecond each. The password of
+the voters, `voters_password_file`, keeps anyone else from sending them. etcd's Raft takes any higher term in full; with its check of a quorum, it ignores
 only votes asked for while a leader is heard. Builds before version 3 of the replication protocol took a term in full,
 however far ahead.
 

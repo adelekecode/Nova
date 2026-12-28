@@ -553,14 +553,16 @@ Nova has not had a release yet.
 - **A promotion that fails leaves the server a replica, also after a restart.**
 - **A server begins any term that the voters elect it in, however many elections nobody won before.** Each election
   that nobody can finish raises the voters' term, and a server could begin a term only up to 1,000 above its last one,
-  so once the voters' term was further ahead, every server they elected failed to take over. Now a server begins a term
-  up to 2^32 above its last one, and up to 2^63 in all; elections reach neither. When its terms rise by more than 1,000
-  at once, it writes version 3 of `REPLICATION`, which earlier builds refuse as newer, and it refuses replicas of
-  earlier builds with `REPLICATION_VERSION`, which says to upgrade them: they follow by themselves once upgraded. A voter ignores a message whose term is more than 2^31 above its own data, whatever data the sender
-  claims, which no election reaches, so that a damaged or forged one can neither use up the terms nor make the primary
-  step down, and a list of terms that rises by more than 2^32 at once is damaged. At the last term, `REPLICA` and the log say that the
-  terms have run out. Downgrading a server whose terms rose that far isn't possible: an earlier build refuses its
-  `REPLICATION` as newer and doesn't start.
+  so once the voters' term was further ahead, every server they elected failed to take over. Now a server begins a
+  term up to 2^32 above its last one, and up to 2^63 in all; elections reach neither. When its terms rise by more than
+  1,000 at once, it writes version 3 of `REPLICATION`, which earlier builds refuse as newer, and it refuses replicas
+  of earlier builds with `REPLICATION_VERSION`, which says to upgrade them: they follow by themselves once upgraded. A
+  voter ignores a message whose term is more than 2^31 above its own data, whatever data the sender claims, which no
+  election reaches, and a list of terms that rises by more than 2^32 at once is damaged. One forged message can still
+  raise the term by one and make the primary step down, as in Raft, so give the voters a password with
+  `voters_password_file`. At the last term, `REPLICA` and the log say that the terms have run out. Downgrading a
+  server whose terms rose that far isn't possible: an earlier build refuses its `REPLICATION` as newer and doesn't
+  start.
 
 - **A replica that can't store its new role doesn't stand for primary.** It first writes a small file next to
   `REPLICATION` and makes it durable: when its voter starts, while it hears no primary, and before `REPLICA PROMOTE`
