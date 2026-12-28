@@ -21,7 +21,8 @@ By default, every client sends its next write as soon as the last one is acknowl
   with `churn` it deletes older series so that only the newest 1,000 stay. The results show the others' writes and
   reads before, during, and after it, when it was first refused, and how much memory the server's process had then,
   at most, and at the end. `--max-memory-mib` gives the temporary server a limit, for example
-  `--max-memory-mib 512 --flood none,keep,stop,churn --readers 1`.
+  `--max-memory-mib 512 --flood none,keep,stop,churn --readers 1`. [`scripts/flood.py`](../scripts/flood.py) runs it
+  against the release server, as [the published results](results/2026-12-29-label-flood/README.md) do.
 - `--durability` and `--max-unsynced-ms` set when the temporary server acknowledges writes.
 - `--longest-waits` saves the longest wait of every second, to find out what the server did then.
 - `--shards` divides the clients among several databases, to compare with a single writer.
@@ -79,7 +80,10 @@ each threshold next to its result.
 
 ## Results
 
-**All of these come from a laptop with macOS.** They show what a change did there. What a server does can be very
+- [2026-12-29: a flood of new series](results/2026-12-29-label-flood/README.md), on Linux: the limits hold, at most
+  0.71 times the memory limit; other clients notice it, and much more when the flood also deletes.
+
+**The results below come from a laptop with macOS.** They show what a change did there. What a server does can be very
 different, and [some conclusions](comparison/README.md#what-has-to-be-measured-again) have to be checked again.
 
 - [2026-12-14: first profiles](results/2026-12-14-profiling/README.md)
