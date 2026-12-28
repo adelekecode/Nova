@@ -25,8 +25,9 @@ use proptest::{collection::vec, prelude::*, sample::select};
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    DUE_AFTER_MS, DeleteRequest, Deletion, Deletions, Draft, Hidden, MAX_DELETIONS, MAX_PATTERNS,
-    MAX_SELECTORS, MAX_TEXT_BYTES, MAX_WAITING_SEGMENTS, Target,
+    DUE_AFTER_MS, DeleteRequest, Deletion, Deletions, Draft, Hidden, MAX_DELETIONS,
+    MAX_LOADED_PATTERN_BYTES, MAX_PATTERNS, MAX_SELECTORS, MAX_TEXT_BYTES, MAX_WAITING_SEGMENTS,
+    Target,
 };
 use crate::{
     Description, Engine, EngineError, EngineOptions, Hook, PreparedWrite, RepairOptions,
@@ -2615,4 +2616,31 @@ fn a_deletion_stored_with_a_name_without_quotes_still_applies() {
         stored.iter().all(|deletion| deletion.target
             != nova_storage::StoredTarget::Matching("cpu{!my-host}".into()))
     );
+}
+
+/// Deletions that are stored are read again whatever the limits are now, but their regular expressions can't take
+/// more than a limit of memory, which no file that Nova wrote comes near.
+#[test]
+fn stored_regular_expressions_have_a_limit_of_memory() {
+    let most = MAX_LOADED_PATTERN_BYTES / nova_index::MAX_COMPILED_PATTERN_BYTES;
+    assert!(most >= 10 * MAX_PATTERNS);
+    let directory = tempdir().unwrap();
+    for (count, is_read) in [(most, true), (most + 1, false)] {
+        let deletion = |number: usize| nova_storage::StoredDeletion {
+            first_log: 1,
+            first_segment: 1,
+            time: 1,
+            start: 0,
+            end: 1,
+            target: nova_storage::StoredTarget::Matching(format!("m{number}{{a=~\"b.*\"}}")),
+            rollups: Vec::new(),
+        };
+        let stored: Vec<_> = (0..count).map(deletion).collect();
+        nova_storage::store_deletions(directory.path(), &stored).unwrap();
+        let read = Deletions::load(directory.path());
+        assert_eq!(
+            read.map(|deletions| deletions.len()).ok(),
+            is_read.then_some(count)
+        );
+    }
 }
