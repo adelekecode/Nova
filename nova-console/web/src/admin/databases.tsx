@@ -20,17 +20,24 @@ const columns: Column<AdminDatabase>[] = [
   { name: "Questions today", isNumber: true, by: ({ queries }) => queries, cell: ({ queries }) => count(queries) },
   { name: "Disk", isNumber: true, by: ({ disk_bytes }) => disk_bytes ?? -1, cell: ({ disk_bytes }) => (disk_bytes === null ? "–" : bytes(disk_bytes)) },
   { name: "Memory", isNumber: true, by: ({ memory_bytes }) => memory_bytes ?? -1, cell: ({ memory_bytes }) => (memory_bytes === null ? "–" : bytes(memory_bytes)) },
+  {
+    name: "Last backup", isNumber: true, by: ({ last_backup }) => last_backup ?? -1,
+    cell: ({ last_backup, last_good_backup }) => (last_backup === null ? "–" : (
+      <time title={`${moment(last_backup)}. ${last_good_backup === null ? "None is known to be whole" : `The last whole one is of ${moment(last_good_backup)}`}`}>{ago(last_backup)}</time>
+    )),
+  },
   { name: "Created", isNumber: true, by: ({ created_at }) => created_at, cell: ({ created_at }) => <time title={moment(created_at)}>{ago(created_at)}</time> },
 ];
 
 /** What is wrong with a database although it may run, and which backup can be restored. */
-function faultsOf({ state, failed_since, reason, damaged_since, kept_backup, kept_problem, kept_problem_since, lost_at, restored_from, newer_backup }: AdminDatabase) {
-  if (state !== "failed" && [failed_since, reason, damaged_since, kept_backup, kept_problem, lost_at].every((fault) => fault === null)) return null;
+function faultsOf({ state, failed_since, reason, damaged_since, kept_backup, kept_problem, kept_problem_since, lost_at, restored_from, newer_backup, last_backup, created_at, is_backup_old }: AdminDatabase) {
+  if (state !== "failed" && !is_backup_old && [failed_since, reason, damaged_since, kept_backup, kept_problem, lost_at].every((fault) => fault === null)) return null;
   return (
     <>
       {(failed_since !== null || reason) && <Fault tone="danger">Not working{failed_since !== null && ` since ${moment(failed_since)}`}. {reason && <span className="font-mono text-[12px]">{reason}</span>}</Fault>}
       {damaged_since !== null && <Fault>Damaged, noticed on {moment(damaged_since)}. {kept_backup === null && kept_problem === null && "There is no good backup of it."}</Fault>}
       {kept_problem !== null && <Fault>Since {moment(kept_problem_since!)}, its last good backup can't be looked after: <span className="font-mono text-[12px]">{kept_problem}</span></Fault>}
+      {is_backup_old && <Fault>{last_backup === null ? `It never had a backup, and is there since ${moment(created_at)}.` : `Its last backup is of ${moment(last_backup)}.`} The nights since then left it out.</Fault>}
       {lost_at !== null && <Fault>Lost its files on {moment(lost_at)}. {restored_from === null ? "It started empty." : `Restored from the backup of ${moment(restored_from)}.`}{newer_backup !== null && ` The newer one of ${moment(newer_backup)} couldn't be read.`}</Fault>}
       {kept_backup !== null && <p className="pl-5.5 text-muted">The last good backup is of {moment(kept_backup)}.</p>}
     </>

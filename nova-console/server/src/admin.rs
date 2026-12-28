@@ -358,19 +358,27 @@ pub async fn overview(
     })))
 }
 
+/// Whether a database has no backup from the last night, although there were nights with backups. It doesn't matter here
+/// how good that backup is.
+const HAS_OLD_BACKUP: &str =
+    "(coalesce(backup_at, databases.created_at) < now() - interval '36 hours'
+      AND EXISTS (SELECT 1 FROM backup_night WHERE waiting_since < now() - interval '36 hours'))";
+
 /// How many databases somebody has to look at although they may run. The list of databases says more about each.
 async fn faults(client: &tokio_postgres::Client) -> ApiResult<Value> {
     let row = client
         .query_one(
-            "SELECT count(damaged_since),
+            &format!("SELECT count(damaged_since),
                     (extract(epoch FROM min(damaged_since)) * 1000)::bigint,
                     count(damaged_since) FILTER (WHERE kept_problem IS NULL AND good_backup_at < damaged_since),
                     count(damaged_since) FILTER (WHERE kept_problem IS NULL AND (good_backup_at < damaged_since) IS NOT TRUE),
                     count(kept_problem),
                     (extract(epoch FROM min(kept_problem_since)) * 1000)::bigint,
                     count(lost_at) FILTER (WHERE lost_at > now() - $1::integer * interval '1 day' AND restored_from IS NOT NULL),
-                    count(lost_at) FILTER (WHERE lost_at > now() - $1::integer * interval '1 day' AND restored_from IS NULL)
-             FROM databases",
+                    count(lost_at) FILTER (WHERE lost_at > now() - $1::integer * interval '1 day' AND restored_from IS NULL),
+                    count(*) FILTER (WHERE {HAS_OLD_BACKUP}),
+                    (extract(epoch FROM min(coalesce(backup_at, created_at)) FILTER (WHERE {HAS_OLD_BACKUP})) * 1000)::bigint
+             FROM databases"),
             &[&LOSS_IS_NEWS],
         )
         .await?;
@@ -384,6 +392,7 @@ async fn faults(client: &tokio_postgres::Client) -> ApiResult<Value> {
         "damaged_kept": damaged_kept, "damaged_without_backup": damaged_without_backup,
         "unkept": unkept, "unkept_since": unkept_since,
         "restored": restored, "emptied": emptied,
+        "old_backups": row.get::<_, i64>(8), "oldest_backup": row.get::<_, Option<i64>>(9),
     }))
 }
 
@@ -513,15 +522,16 @@ pub async fn databases(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<
         .get(0);
     let rows = client
         .query(
-            "SELECT databases.id, databases.name, login, user_id,
+            &format!("SELECT databases.id, databases.name, login, user_id,
                     (extract(epoch FROM databases.created_at) * 1000)::bigint,
                     (extract(epoch FROM damaged_since) * 1000)::bigint,
                     (extract(epoch FROM good_backup_at) * 1000)::bigint, kept_problem,
                     (extract(epoch FROM kept_problem_since) * 1000)::bigint,
                     (extract(epoch FROM lost_at) * 1000)::bigint,
                     (extract(epoch FROM restored_from) * 1000)::bigint,
-                    (extract(epoch FROM newer_backup_at) * 1000)::bigint
-             FROM databases JOIN users ON users.id = user_id ORDER BY databases.created_at DESC LIMIT $1",
+                    (extract(epoch FROM newer_backup_at) * 1000)::bigint,
+                    (extract(epoch FROM backup_at) * 1000)::bigint, {HAS_OLD_BACKUP}
+             FROM databases JOIN users ON users.id = user_id ORDER BY databases.created_at DESC LIMIT $1"),
             &[&ROWS],
         )
         .await?;
@@ -553,6 +563,9 @@ pub async fn databases(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<
             "reason": reason,
             "damaged_since": damaged_since,
             "kept_backup": damage::kept_backup(at(6), damaged_since.or(failed_since)),
+            "last_backup": at(12),
+            "last_good_backup": at(6),
+            "is_backup_old": app.config.backups.is_some() && row.get(13),
             "kept_problem": row.get::<_, Option<String>>(7),
             "kept_problem_since": at(8),
             "lost_at": at(9),

@@ -301,6 +301,14 @@ test("without room for its backup, a database goes on, and its last good one is 
   const { reports, server: { backups } } = await admin("overview?range=24h");
   assert.ok(backups.last.failed > 0);
   assert.ok(reports.some(({ database, what, reason }) => database === healthy.id && what === "It wasn't backed up" && /isn't enough free space/.test(reason)), JSON.stringify(reports));
+  // The admin sees which one it is and how old its last backup is, also long after the reports are gone.
+  assert.deepEqual([(await inAdmin(healthy)).is_backup_old, (await admin("overview?range=24h")).faults.old_backups], [false, 0]);
+  sql(`UPDATE backup_night SET waiting_since = now() - interval '9 days'; UPDATE databases SET backup_at = now() - interval '2 days' WHERE id = '${healthy.id}'`);
+  const old = await inAdmin(healthy);
+  assert.equal(old.is_backup_old, true);
+  assert.ok(Math.abs(Date.now() - 2 * 86_400_000 - old.last_backup) < 60_000);
+  const { faults } = await admin("overview?range=24h");
+  assert.deepEqual([faults.old_backups, faults.oldest_backup], [1, old.last_backup]);
   await until("enough nights", () => Date.now() - startedAt > (KEPT_DAYS + 3) * DAY);
   const left = backupsOf(healthy);
   assert.ok(left.length > 0 && left.every((name) => timeOf(name) < startedAt), `${left}`);
