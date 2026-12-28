@@ -40,6 +40,7 @@ and clients don't reach it, [that has a page too](../not-connecting.md).
 | **Replication** | | |
 | [A replica doesn't follow its primary](replica-not-following.md) | Not on the primary | Read the reason, which mostly is the network or space |
 | [Two servers accept writes](two-primaries.md) | **Yes** | Send `REPLICA OF` to the old primary |
+| [The state of replication isn't stored](state-unstored.md) | Only after a restart | **Don't restart.** Check the disk |
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
 | [There are nearly too many series](many-series.md) | No | Find out where the series come from |

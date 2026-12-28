@@ -54,6 +54,8 @@ problems! {
     ReplicaNotFollowing => "replica-not-following",
     /// The old primary still accepts writes beside a new one, which took over without it.
     TwoPrimaries => "two-primaries",
+    /// The file with the state of replication holds another one than the server keeps.
+    StateUnstored => "state-unstored",
     /// Changed passwords, users, or certificates can't be used.
     ReloadFailed => "reload-failed",
     RollupFailed => "rollup-failed",

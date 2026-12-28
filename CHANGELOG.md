@@ -575,12 +575,30 @@ Nova has not had a release yet.
   the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
   the error says that failover may be off after a restart that follows a loss of power.
 
+- **A promotion that fails leaves the server a replica, also after a restart.**
+- **A server begins any term that the voters elect it in, however many elections nobody won before.** Each election
+  that nobody can finish raises the voters' term, and a server could begin a term only up to 1,000 above its last one,
+  so once the voters' term was further ahead, every server they elected failed to take over. Now a server begins a
+  term up to 2^32 above its last one, and up to 2^63 in all; elections reach neither. When its terms rise by more than
+  1,000 at once, it writes version 3 of `REPLICATION`, which earlier builds refuse as newer, and it refuses replicas
+  of earlier builds with `REPLICATION_VERSION`, which says to upgrade them: they follow by themselves once upgraded. A
+  voter ignores a message whose term is more than 2^31 above its own data, whatever data the sender claims, which no
+  election reaches, and a list of terms that rises by more than 2^32 at once is damaged. One forged message can still
+  raise the term by one and make the primary step down, as in Raft, so give the voters a password with
+  `voters_password_file`. At the last term, `REPLICA` and the log say that the terms have run out. Downgrading a
+  server whose terms rose that far isn't possible: an earlier build refuses its `REPLICATION` as newer and doesn't
+  start.
+
 - **A replica that can't store its new role doesn't stand for primary.** It first writes a small file next to
   `REPLICATION` and makes it durable: when its voter starts, while it hears no primary, and before `REPLICA PROMOTE`
   asks the primary to hand over. While that fails, as on a full disk, it doesn't stand, `REPLICA PROMOTE` fails and
   the primary stays the primary, and `REPLICA` shows `failover_failing=true` with the reason. Once there is room, it
   stands again within a second. If the voters elect it and it still can't take over, it waits half a second before it
-  stands again, and twice as long after each such failure, up to 4 seconds.
+  stands again, and twice as long after each such failure, up to 4 seconds. A trial that hasn't ended after a second,
+  as on a disk that hangs, counts as a failure too: the replica doesn't stand until it ends, whatever an earlier trial
+  found, `REPLICA PROMOTE` fails, and `REPLICA` says for how long the trial has run. A trial that ends passes, however
+  long it took, and after a slow one the next waits twice as long as it took: on a slow disk that works, the replica
+  still takes over by itself, later by at most the rest of one trial.
 
 - **A new `audit_file` is on the disk before its first line is confirmed.** The name of a new file was synchronized
   after its first line, so a loss of power could take the line with it although the client had its answer. And if

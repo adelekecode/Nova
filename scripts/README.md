@@ -285,6 +285,17 @@ uses one build for both, to try the script.
 `scripts/previous_main.sh DIRECTORY` writes the source of the merge into main before the latest one into a new directory.
 The [weekly job](../.github/workflows/soak.yml) builds it and this revision, and runs the upgrades for three hours.
 
+`python3 scripts/cross_version.py --old OLD --new NEW` runs both builds side by side as the three voters of automatic
+failover, with a witness, in a few minutes. An earlier primary with a replica of today's build and the other way round,
+a handover by `REPLICA PROMOTE` each way, and a takeover after SIGKILL from each build have to keep every confirmed
+point on both servers with data, and a server that was replaced has to follow by itself. Then the voters' term is raised
+far above the data, as after many elections that nobody won: today's build has to get a primary by itself and store
+version 3 of `REPLICATION`. An earlier build that doesn't know that version has to refuse to start on that data with a
+text that says it is newer, and a replica of it has to be told to upgrade with `REPLICATION_VERSION`; one that knows it
+has to start and follow with every point, and so does a replica of it. The output says which was checked. A failed
+scenario keeps its directories and logs. `--trial` uses today's build for both and skips the checks that need two
+versions. The weekly job runs it before the upgrades, with the same two builds.
+
 ## Starting again
 
 `restart.py` measures how long the server takes to start with many series, how much memory it needs until then, and

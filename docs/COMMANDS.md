@@ -583,7 +583,9 @@ takes over, or `handover=waiting` once it can't know whether one did, with `hand
 `handover_term`, the term in which that replica follows it again if it didn't take over. A new primary adds
 `old_primary_writes`, the address of the primary that it followed, if that one answered its call that it never began
 to hand over and still accepts writes, or `old_primary_unknown`, if it can't tell that one, as when it is an older
-build or its address can't be used, so that it isn't known whether it accepts writes. `replaced_changes` and `replaced_restored` count the files in
+build or its address can't be used, so that it isn't known whether it accepts writes. `state_unstored=true` shows while
+the file `REPLICATION` holds another role than the server keeps, which it writes again every second; see
+[the problem page](guides/problems/state-unstored.md). `replaced_changes` and `replaced_restored` count the files in
 `replaced/`. With [automatic failover](#automatic-failover), names that start with `failover` show its mode, the term, and
 the primary that the voters chose, `voters_reachable` how many of them answer, and `lease_ms` how much longer the lease
 of a primary lasts. The last failure, if any, comes at the end. It needs the right `admin`, and without the setting
@@ -603,6 +605,11 @@ knows, and a primary refuses one that knows fewer, with `REPLICA_TOO_OLD`. The m
 says to upgrade the replica. Such a replica keeps its data, answers reads with it, and tries again as after a lost
 connection. Once it runs the primary's version or a later one, it follows by itself. Nothing has to be done on the
 primary. `REPLICA` and `/status` on the replica show the refusal as its last failure until then.
+
+With automatic failover, a primary may have taken over in a term far above the one before, after many elections that
+nobody won. Its terms then rise by more than 1,000 at once, which builds before version 3 of the replication protocol
+took for damage, so such a primary refuses an older replica with `REPLICATION_VERSION`, which says to upgrade it. As
+above, the replica keeps its data and follows by itself once it is upgraded.
 
 ### What a client sees on a replica
 

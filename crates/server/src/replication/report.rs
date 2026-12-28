@@ -15,7 +15,10 @@ use tokio::{sync::watch, task, time::interval};
 use super::{FailoverReport, Hub};
 
 /// How often the logs that are kept for replicas are measured.
-const MEASURE_EVERY: Duration = Duration::from_secs(10);
+/// How often the state of replication is written again while its file holds another one than the server keeps.
+const STORE_AGAIN_EVERY: Duration = Duration::from_secs(1);
+/// After how many of those the logs that are kept for replicas are measured again: every 10 s.
+const MEASURES_APART: u32 = 10;
 /// The roles that the metric `nova_replication_role` shows.
 const ROLES: [Role; 4] = [
     Role::Primary,
@@ -68,6 +71,8 @@ pub struct Report {
     pub old_primary_unknown: Option<(String, String)>,
     /// The newest file in `replaced` with points that a copy from the primary lacked, and what it holds.
     pub lacked: Option<(String, String)>,
+    /// Why `REPLICATION` holds another state than this server keeps, which it writes again every second.
+    pub unstored: Option<String>,
 }
 
 /// A server that hands over, and what it waits for.
@@ -262,19 +267,28 @@ pub fn redis_role(hub: Option<&Hub>) -> Option<&'static str> {
     }
 }
 
-/// Measures the logs that are kept for replicas now and then, until the server stops. Measuring reads a directory, so
-/// it happens away from the tasks that answer clients.
+/// Measures the logs that are kept for replicas now and then, and writes the state of replication again every second
+/// while its file holds another one than the server keeps, until the server stops. Both read or write files, so they
+/// happen away from the tasks that answer clients.
 pub async fn measure(hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
-    let mut every = interval(MEASURE_EVERY);
+    let mut every = interval(STORE_AGAIN_EVERY);
+    let mut ticks: u32 = 0;
     loop {
         tokio::select! {
             _ = every.tick() => {}
             _ = shutdown.changed() => return,
         }
-        let engine = Arc::clone(&hub.engine);
-        if let Ok(bytes) = task::spawn_blocking(move || engine.kept_log_bytes()).await {
-            hub.kept_bytes.store(bytes, Relaxed);
+        if hub.unstored().is_some() {
+            let storing = Arc::clone(&hub);
+            _ = task::spawn_blocking(move || storing.store_again()).await;
         }
+        if ticks.is_multiple_of(MEASURES_APART) {
+            let engine = Arc::clone(&hub.engine);
+            if let Ok(bytes) = task::spawn_blocking(move || engine.kept_log_bytes()).await {
+                hub.kept_bytes.store(bytes, Relaxed);
+            }
+        }
+        ticks = ticks.wrapping_add(1);
     }
 }
 
@@ -373,6 +387,7 @@ impl Hub {
             old_primary_writes: self.old_primary_writes(),
             old_primary_unknown: self.old_primary_unknown(),
             lacked: self.lacked(),
+            unstored: self.unstored(),
         }
     }
 
@@ -744,21 +759,7 @@ impl Report {
 
     /// Writes the metrics of replication.
     pub fn write_metrics(&self, text: &mut Exposition) {
-        let roles = ROLES.map(|role| {
-            let name = if role == Role::HandingOver {
-                "handing_over"
-            } else {
-                role.name()
-            };
-            ([("role", name)], u8::from(role == self.role))
-        });
-        text.gauges(
-            "nova_replication_role",
-            "1 for the role that this server has in replication.",
-            roles
-                .iter()
-                .map(|(labels, value)| (labels as Labels, value)),
-        );
+        self.write_role_metrics(text);
         self.write_log_metrics(text);
         let (changes, millis): (Vec<_>, Vec<_>) = if let Some(primary) = &self.primary {
             text.counter(
@@ -845,6 +846,31 @@ impl Report {
                 );
             }
         }
+    }
+
+    /// Writes the role of this server, and whether its file holds it.
+    fn write_role_metrics(&self, text: &mut Exposition) {
+        let roles = ROLES.map(|role| {
+            let name = if role == Role::HandingOver {
+                "handing_over"
+            } else {
+                role.name()
+            };
+            ([("role", name)], u8::from(role == self.role))
+        });
+        text.gauges(
+            "nova_replication_role",
+            "1 for the role that this server has in replication.",
+            roles
+                .iter()
+                .map(|(labels, value)| (labels as Labels, value)),
+        );
+        text.gauge(
+            "nova_replication_state_unstored",
+            "1 while the file REPLICATION doesn't hold the state that this server keeps durably, which it writes \
+             again every second. A restart reads the file.",
+            u8::from(self.unstored.is_some()),
+        );
     }
 }
 

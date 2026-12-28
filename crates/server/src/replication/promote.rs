@@ -21,7 +21,7 @@ use nova_replication::{
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{CopyingFrom, Hub, Report, RunningHandover, fit::Fit, save};
+use super::{CopyingFrom, Hub, Report, RunningHandover, fit::Fit};
 use crate::{
     admin::{self, Audit},
     commands::Refusal,
@@ -206,6 +206,24 @@ impl Hub {
         self.promote(true, held).await
     }
 
+    /// Tries on a thread for blocking work whether this server can store what taking over needs, and fails once the
+    /// trial has run for as long as a healthy disk never takes.
+    async fn try_storage_in_time(self: &Arc<Self>) -> Result<(), String> {
+        let hub = Arc::clone(self);
+        let limit = Duration::from_millis(super::failover::TRIAL_SLOW_MS);
+        let trial = tokio::task::spawn_blocking(move || hub.try_storage());
+        match tokio::time::timeout(limit, trial).await {
+            Ok(ended) => ended
+                .map_err(anyhow::Error::from)
+                .and_then(|tried| tried)
+                .map_err(|error| format!("{error:#}")),
+            Err(_) => Err(format!(
+                "the trial hasn't ended after {} ms, as on a disk that hangs",
+                limit.as_millis()
+            )),
+        }
+    }
+
     /// Promotes this server for a person, and returns what the log says and what the answer adds to `OK`: for a replica
     /// that goes on with its old data, what it lacks. A forced promotion of a replica holds its old data until it is
     /// over, also while a copy is being received.
@@ -284,12 +302,7 @@ impl Hub {
         }
         if !force {
             // The primary would hand over, and this replica couldn't take over: the primary stays the primary.
-            let hub = Arc::clone(self);
-            let tried = tokio::task::spawn_blocking(move || hub.try_storage())
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|tried| tried)
-                .map_err(|error| format!("{error:#}"));
+            let tried = self.try_storage_in_time().await;
             if let Some(voting) = self.voting.as_ref() {
                 voting.note_trial(tried.as_ref().err().cloned());
             }
@@ -587,13 +600,18 @@ impl Hub {
         let at = Position::new(self.engine.durable_position()?.unwrap_or(0));
         let mut promoted = state.clone();
         let term = if let Some((number, id)) = elected {
+            #[cfg(test)]
+            self.refuse_as_an_older_build(&promoted.terms, number)?;
             promoted
                 .terms
                 .begin_numbered(number, id, at)
                 .map_err(|error| anyhow::anyhow!(error))?
         } else {
             let id = TermId::random().context("the system has no random numbers")?;
-            promoted.terms.begin(id, at)
+            promoted
+                .terms
+                .begin(id, at)
+                .map_err(|error| anyhow::anyhow!(error))?
         };
         promoted.role = Role::Primary;
         promoted.handing_over_to = None;
@@ -603,7 +621,7 @@ impl Hub {
         #[cfg(test)]
         self.hold_before_the_term_is_stored();
         // From here on, it has been promoted: the file says so before anything is written in the new term.
-        save(&self.path, &promoted)?;
+        self.store_state(&promoted, &state)?;
         *state = promoted;
         self.note_handover(None);
         drop(state);
@@ -612,53 +630,33 @@ impl Hub {
             let command = admin::Text::new(format_args!("PROMOTED BY VOTERS term={number}"));
             audit.record(admin::Client::default(), command, "OK");
         }
-        {
-            // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data, also
-            // when it was replaced or handed over. A crash leaves what the next start finishes.
-            let mark = self
-                .copy_mark
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let forgotten = super::rejoin::forget_copy(self.directory(), &mut |step| {
-                #[cfg(test)]
-                self.crash_at(step + 2)?;
-                #[cfg(not(test))]
-                let _ = step;
-                Ok(())
-            });
+        // It goes on with its old data: a copy is dropped, and changes that it set aside are in that data, also when it
+        // was replaced or handed over. A crash leaves what the next start finishes.
+        let mark = self
+            .copy_mark
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let forgotten = super::rejoin::forget_copy(self.directory(), &mut |step| {
             #[cfg(test)]
-            if let Err(error) = &forgotten
-                && error.to_string().contains(CRASH)
-            {
-                anyhow::bail!(CRASH);
-            }
-            if let Err(error) = forgotten {
-                warn!(
-                    error = format!("{error:#}"),
-                    "can't delete what a copy from the old primary left. The next start does"
-                );
-            }
-            drop(mark);
-            self.wants_copy
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            self.end_lost_copy();
-            *self.lock_copying_from() = None;
-            // A change that it refused belongs to the old primary.
-            match super::diverged::Diverged::remove(self.directory()) {
-                Ok(()) => self.note_following(|following| following.diverged = None),
-                Err(error) => warn!(
-                    error = format!("{error:#}"),
-                    "can't delete the count of set-asides for a primary that refused this server. The next one does"
-                ),
-            }
-            match super::refused::Refused::remove(self.directory()) {
-                Ok(()) => self.note_following(|following| following.refused = None),
-                Err(error) => warn!(
-                    error = format!("{error:#}"),
-                    "can't delete the note of a change that this server refused. It tries again"
-                ),
-            }
+            self.crash_at(step + 2)?;
+            #[cfg(not(test))]
+            let _ = step;
+            Ok(())
+        });
+        #[cfg(test)]
+        if let Err(error) = &forgotten
+            && error.to_string().contains(CRASH)
+        {
+            anyhow::bail!(CRASH);
         }
+        if let Err(error) = forgotten {
+            warn!(
+                error = format!("{error:#}"),
+                "can't delete what a copy from the old primary left. The next start does"
+            );
+        }
+        drop(mark);
+        self.forget_following();
         let start = self.engine.start_term(term.number, term.id.to_bytes())?;
         ensure!(
             start == at.get(),
@@ -669,6 +667,29 @@ impl Hub {
         self.set_read_only(false);
         info!(term = term.number, position = %at, "this server is the primary now");
         Ok(term)
+    }
+
+    /// Forgets what this server noted as a replica, now that it is the primary, and goes on with its old data.
+    fn forget_following(&self) {
+        self.wants_copy
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.end_lost_copy();
+        *self.lock_copying_from() = None;
+        // A change that it refused belongs to the old primary.
+        match super::diverged::Diverged::remove(self.directory()) {
+            Ok(()) => self.note_following(|following| following.diverged = None),
+            Err(error) => warn!(
+                error = format!("{error:#}"),
+                "can't delete the count of set-asides for a primary that refused this server. The next one does"
+            ),
+        }
+        match super::refused::Refused::remove(self.directory()) {
+            Ok(()) => self.note_following(|following| following.refused = None),
+            Err(error) => warn!(
+                error = format!("{error:#}"),
+                "can't delete the note of a change that this server refused. It tries again"
+            ),
+        }
     }
 
     /// Stops accepting writes because a replica takes over, and returns the last change, which is durable. Returns
@@ -720,7 +741,7 @@ impl Hub {
                 .save_delay_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
         ));
-        save(&self.path, &handing_over)?;
+        self.store_state(&handing_over, &state)?;
         *state = handing_over;
         self.note_handover(Some(RunningHandover {
             began: Instant::now(),
@@ -747,7 +768,7 @@ impl Hub {
         let mut primary = state.clone();
         primary.role = Role::Primary;
         primary.handing_over_to = None;
-        save(&self.path, &primary)?;
+        self.store_state(&primary, &state)?;
         *state = primary;
         self.note_handover(None);
         drop(state);
@@ -794,7 +815,7 @@ impl Hub {
         replaced.terms = terms;
         replaced.handing_over_to = None;
         name.clone_into(&mut replaced.address);
-        save(&self.path, &replaced)?;
+        self.store_state(&replaced, &state)?;
         *state = replaced;
         self.note_handover(None);
         info!(
@@ -879,7 +900,7 @@ impl Hub {
         replaced.terms = terms;
         replaced.handing_over_to = None;
         name.clone_into(&mut replaced.address);
-        save(&self.path, &replaced)?;
+        self.store_state(&replaced, &state)?;
         *state = replaced;
         self.note_handover(None);
         drop(state);
@@ -910,7 +931,7 @@ impl Hub {
             if term == state.terms.last().number && state.address != address {
                 let mut named = state.clone();
                 address.clone_into(&mut named.address);
-                save(&self.path, &named)?;
+                self.store_state(&named, &state)?;
                 *state = named;
                 info!(
                     term,
@@ -930,7 +951,7 @@ impl Hub {
         replaced.role = Role::Replaced;
         replaced.handing_over_to = None;
         address.clone_into(&mut replaced.address);
-        save(&self.path, &replaced)?;
+        self.store_state(&replaced, &state)?;
         *state = replaced;
         self.note_handover(None);
         drop(state);
@@ -1064,6 +1085,9 @@ fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::D
     if let Some(old) = &report.old_primary_writes {
         field("old_primary_writes", old);
     }
+    if report.unstored.is_some() {
+        field("state_unstored", &"true");
+    }
     if let Some((old, _)) = &report.old_primary_unknown {
         field("old_primary_unknown", old);
     }
@@ -1110,6 +1134,23 @@ impl Hub {
             .promotion_crashes_after
             .load(std::sync::atomic::Ordering::Relaxed);
         anyhow::ensure!(crashes != point, CRASH);
+        Ok(())
+    }
+
+    /// Refuses the voters' term as a build before version 3 of the protocol did, when tests make this server speak
+    /// only earlier versions: it took a list of terms that rises by more than `MAX_TERM_JUMP` at once for damage.
+    #[cfg(test)]
+    fn refuse_as_an_older_build(&self, terms: &Terms, number: u64) -> anyhow::Result<()> {
+        let speaks = *self
+            .test
+            .speaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let older = speaks.is_some_and(|speaks| speaks.highest < super::FAR_TERMS_VERSION);
+        anyhow::ensure!(
+            !older || number.saturating_sub(terms.last().number) <= nova_replication::MAX_TERM_JUMP,
+            "the voters chose a term whose number doesn't follow the last term of this server"
+        );
         Ok(())
     }
 }
@@ -1210,6 +1251,7 @@ mod tests {
             restored: (0, 0),
             replica_of: None,
             lacked: None,
+            unstored: None,
         };
         let line = show(&report);
         assert!(

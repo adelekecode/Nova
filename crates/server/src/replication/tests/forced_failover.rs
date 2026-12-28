@@ -4,20 +4,28 @@
 //! what taking over needs doesn't stand, and one that the voters elected but couldn't take over waits longer each time
 //! before it stands again, so that the terms don't run away.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use nova_replication::{
-    Role,
+    Role, STATE_FILE_NAME,
     failover::{VOTES_FILE_NAME, Votes},
 };
 use nova_wal::no_space::{Fault, NoSpace};
 use tokio::time::sleep;
 
 use super::{
-    EngineOptions, Server, Voters, ask, bind_again, failover_of, let_rejoin, start_voters_in,
-    try_write, voters_ready_to_promote, voters_settings, wait_for_write, wait_until, write,
+    EngineOptions, Server, Voters, ask, bind_again, data_directory, failover_of, let_rejoin,
+    primary_settings, replica_settings, start_voters_in, try_write, voters_ready_to_promote,
+    voters_settings, wait_for_write, wait_until, write,
 };
-use crate::replication::{FailoverMode, failover::OFF_FILE_NAME};
+use crate::replication::{FailoverMode, failover::OFF_FILE_NAME, read_state};
 
 /// Returns the term that `VOTES` in a directory holds, if there is one.
 fn stored_term(directory: &Path) -> Option<u64> {
@@ -98,9 +106,18 @@ async fn a_promotion_that_cant_be_stored(what: &'static str) {
         let_rejoin(server);
     }
     let (no_space, watch) = NoSpace::watch(directories[1].path(), Fault::Never);
-    // Only the promotion fails: a trial of the disk before it passes.
+    // The disk fails from the promotion on: a trial of the disk before it passes. From then on, `what` fails whoever
+    // asks for it, so that no other synchronization of the directory, such as of VOTES, makes the new role durable.
+    let failing = Arc::new(AtomicBool::new(false));
+    let fails = Arc::clone(&failing);
     no_space.fail_every_where(move |found, callers| {
-        found == what && asked_by(callers, "become_primary")
+        if found != what {
+            return false;
+        }
+        if asked_by(callers, "become_primary") {
+            fails.store(true, Ordering::Relaxed);
+        }
+        fails.load(Ordering::Relaxed)
     });
     // The term that every voter knows by now.
     let term = failover_of(&primary).term;
@@ -158,15 +175,7 @@ async fn a_promotion_that_cant_be_stored(what: &'static str) {
     }
     // What the other server stored says the same.
     other.stop().await;
-    let other_index = 1 - taker;
-    let settings = voters_settings(FailoverMode::On, true, &addresses, other_index);
-    let listener = bind_again(addresses[other_index]).await;
-    let again = Server::start_on(
-        listener,
-        directories[other_index].path(),
-        &settings,
-        EngineOptions::default(),
-    );
+    let again = restart(&addresses, directories[1 - taker].path(), 1 - taker).await;
     assert_ne!(again.hub.as_ref().unwrap().role(), Role::Primary, "{what}");
     write(new.address, "cpu", 7..=7).await;
     wait_until("the restarted server follows", || {
@@ -203,9 +212,10 @@ async fn fails_for_5_seconds(
         let roles = [primary, replica].map(|server| server.hub.as_ref().unwrap().role());
         assert_ne!(roles[1], Role::Primary, "{what}");
         assert!(!roles.iter().all(|role| *role == Role::Primary), "{what}");
-        said |= failover_of(replica)
-            .failing
-            .is_some_and(|failing| failing.contains("couldn't become the primary"));
+        // Once its takeover failed, a trial of the disk, or storing VOTES, may fail too, and says so first.
+        said |= failover_of(replica).failing.is_some_and(|failing| {
+            failing.contains("couldn't become the primary") || failing.contains("can't store")
+        });
         sleep(Duration::from_millis(100)).await;
     }
     assert!(said, "{what}: {:?}", failover_of(replica));
@@ -325,6 +335,267 @@ async fn a_replica_that_cant_store_its_new_role_doesnt_stand() {
     again.stop().await;
     replica.stop().await;
     witness.stop().await;
+}
+
+/// The trial of the replica's disk hangs, then panics. A planned promotion leaves the primary as it is, and the next
+/// trial fails while that one still runs. Once the primary is gone, the replica doesn't stand while its own trial hangs,
+/// nor while trials panic, and says why each time. Once trials pass again, it takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_whose_trial_hangs_or_panics_doesnt_stand() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = voters_ready_to_promote().await;
+    wait_until("the replica has every write", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    let hooks = &replica.hub.as_ref().unwrap().test;
+    hooks.trial_held.store(true, Ordering::Relaxed);
+    let answer = ask(replica.address, &["REPLICA PROMOTE"]).await.remove(0);
+    assert!(
+        answer.starts_with("ERR PROMOTE_FAILED ") && answer.contains("hasn't ended"),
+        "{answer}"
+    );
+    assert_eq!(primary.hub.as_ref().unwrap().role(), Role::Primary);
+    wait_until("the next trial fails while that one runs", || {
+        failover_of(&replica)
+            .failing
+            .is_some_and(|failing| failing.contains("still runs"))
+    })
+    .await;
+    hooks.trial_held.store(false, Ordering::Relaxed);
+    wait_until("trials pass again", || {
+        failover_of(&replica).failing.is_none()
+    })
+    .await;
+    hooks.trial_held.store(true, Ordering::Relaxed);
+    let term = failover_of(&primary).term;
+    primary.stop().await;
+    wait_until("the replica says that its trial runs long", || {
+        failover_of(&replica)
+            .failing
+            .is_some_and(|failing| failing.contains("has run for"))
+    })
+    .await;
+    // The replica would have stood by now.
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(failover_of(&replica).wins, 0);
+    hooks.trial_panics.store(true, Ordering::Relaxed);
+    hooks.trial_held.store(false, Ordering::Relaxed);
+    wait_until("the replica says that its trial panicked", || {
+        failover_of(&replica)
+            .failing
+            .is_some_and(|failing| failing.contains("panicked"))
+    })
+    .await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(failover_of(&replica).wins, 0);
+    for server in [&replica, &witness] {
+        let known = failover_of(server).term;
+        assert!(known <= term, "{known} > {term}");
+    }
+    hooks.trial_panics.store(false, Ordering::Relaxed);
+    wait_until("the replica takes over once trials pass", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    wait_for_write(replica.address, "cpu", 4).await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// Each trial of the replica's disk takes 1.5 s, as on a slow disk that works. A trial that ends passes however long
+/// it took, so once the primary is gone, the replica still takes over by itself with every write, a little later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_whose_trials_are_slow_takes_over() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = voters_ready_to_promote().await;
+    wait_until("the replica has every write", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    let hooks = &replica.hub.as_ref().unwrap().test;
+    hooks.trial_ms.store(1_500, Ordering::Relaxed);
+    primary.stop().await;
+    let gone = std::time::Instant::now();
+    wait_until("the replica takes over", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    // The lease of 1 s and the extra second, then at most the rest of a trial that is slow, and the random wait.
+    let took = gone.elapsed();
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    wait_for_write(replica.address, "cpu", 4).await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// Makes the synchronization of the directory fail once the replica put its new role in place, each time it tries to
+/// take over. If not `every` time, the earlier role is put back durably, and else it is put back but not durably. The
+/// rest of the disk works.
+fn fail_naming_the_role(
+    directory: &Path,
+    every: bool,
+) -> (Arc<NoSpace>, nova_wal::sync::watch::Watch) {
+    let (no_space, watch) = NoSpace::watch(directory, Fault::Never);
+    no_space.fail_every_where(move |found, callers| {
+        found == "directory ."
+            && asked_by(callers, "become_primary")
+            && (every || !asked_by(callers, "put_back"))
+    });
+    (no_space, watch)
+}
+
+/// Says what a replica whose new role couldn't be made durable says about its earlier one.
+const fn put_back(every: bool) -> &'static str {
+    if every {
+        "the earlier state is back in place, so a restart reads it, but it isn't durable"
+    } else {
+        "the earlier state is back in place, so it holds after a restart too"
+    }
+}
+
+/// Returns the role that `REPLICATION` in a directory names.
+fn stored_role(directory: &Path) -> Role {
+    read_state(&directory.join(STATE_FILE_NAME))
+        .unwrap()
+        .unwrap()
+        .role
+}
+
+/// A planned promotion whose new role is in place, but which fails since the directory can't be synchronized. The
+/// promotion fails, and the replica's earlier role is back in its file, so a restart finds a replica too, which
+/// refuses writes.
+async fn a_failed_promotion_leaves_a_replica_after_a_restart(every: bool) {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories,
+    } = voters_ready_to_promote().await;
+    let (no_space, watch) = fail_naming_the_role(directories[1].path(), every);
+    let answer = ask(replica.address, &["REPLICA PROMOTE"]).await.remove(0);
+    assert!(answer.starts_with("ERR PROMOTE_FAILED "), "{answer}");
+    assert!(answer.contains(put_back(every)), "{answer}");
+    assert_eq!(stored_role(directories[1].path()), Role::Replica);
+    replica.stop().await;
+    no_space.stop();
+    drop(watch);
+    let replica = restart(&addresses, directories[1].path(), 1).await;
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    let refused = try_write(replica.address, "cpu", 4).await;
+    assert!(refused.starts_with("ERR "), "{refused}");
+    replica.stop().await;
+    primary.stop().await;
+    witness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_that_failed_once_leaves_a_replica_after_a_restart() {
+    a_failed_promotion_leaves_a_replica_after_a_restart(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_that_failed_again_and_again_leaves_a_replica_after_a_restart() {
+    a_failed_promotion_leaves_a_replica_after_a_restart(true).await;
+}
+
+/// The voters elect the replica once the primary is gone, and its new role is in place, but the directory can't be
+/// synchronized. It says so, its earlier role is back in its file, and a restart finds a replica, which refuses
+/// writes.
+async fn a_failed_takeover_leaves_a_replica_after_a_restart(every: bool) {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses,
+        directories,
+    } = voters_ready_to_promote().await;
+    let (no_space, watch) = fail_naming_the_role(directories[1].path(), every);
+    primary.stop().await;
+    wait_until("the replica says that it couldn't take over", || {
+        failover_of(&replica)
+            .failing
+            .is_some_and(|failing| failing.contains(put_back(every)))
+    })
+    .await;
+    assert_ne!(replica.hub.as_ref().unwrap().role(), Role::Primary);
+    assert_eq!(stored_role(directories[1].path()), Role::Replica);
+    replica.stop().await;
+    no_space.stop();
+    drop(watch);
+    let replica = restart(&addresses, directories[1].path(), 1).await;
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    let refused = try_write(replica.address, "cpu", 4).await;
+    assert!(refused.starts_with("ERR "), "{refused}");
+    replica.stop().await;
+    witness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_that_failed_once_leaves_a_replica_after_a_restart() {
+    a_failed_takeover_leaves_a_replica_after_a_restart(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_that_failed_again_and_again_leaves_a_replica_after_a_restart() {
+    a_failed_takeover_leaves_a_replica_after_a_restart(true).await;
+}
+
+/// A planned promotion without automatic failover whose new role is in place, but which fails, and whose earlier role
+/// can't be put back either. The replica keeps its role, says so in `REPLICA`, and writes it again every second, which
+/// works once the disk does.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_that_cant_be_put_back_is_stored_once_the_disk_works() {
+    let (primary_directory, replica_directory) = (data_directory(), data_directory());
+    let primary = Server::start(primary_directory.path(), &primary_settings()).await;
+    let settings = replica_settings(&primary);
+    let replica = Server::start(replica_directory.path(), &settings).await;
+    write(primary.address, "cpu", 1..=3).await;
+    wait_until("the replica is connected", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    let file = replica_directory.path().join(STATE_FILE_NAME);
+    *crate::replication::PUT_BACK_FAILS.lock().unwrap() = Some(file);
+    let (no_space, watch) = NoSpace::watch(replica_directory.path(), Fault::Never);
+    no_space.fail_every_where(|found, callers| {
+        found == "directory ."
+            && (asked_by(callers, "become_primary") || asked_by(callers, "store_again"))
+    });
+    let answer = ask(replica.address, &["REPLICA PROMOTE"]).await.remove(0);
+    assert!(answer.starts_with("ERR PROMOTE_FAILED "), "{answer}");
+    assert!(answer.contains("written again every second"), "{answer}");
+    let shown = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(shown.contains(" state_unstored=true"), "{shown}");
+    assert_eq!(replica.hub.as_ref().unwrap().role(), Role::Replica);
+    // It goes on writing it again while the disk fails.
+    sleep(Duration::from_secs(2)).await;
+    assert!(replica.hub.as_ref().unwrap().unstored().is_some());
+    *crate::replication::PUT_BACK_FAILS.lock().unwrap() = None;
+    no_space.stop();
+    drop(watch);
+    wait_until("the replica's role is stored again", || {
+        replica.hub.as_ref().unwrap().unstored().is_none()
+    })
+    .await;
+    assert_eq!(stored_role(replica_directory.path()), Role::Replica);
+    let shown = ask(replica.address, &["REPLICA"]).await.remove(0);
+    assert!(!shown.contains("state_unstored"), "{shown}");
+    primary.stop().await;
+    replica.stop().await;
+}
+
+/// Starts the server of `index` again in its directory.
+async fn restart(voters_at: &[std::net::SocketAddr; 3], directory: &Path, index: usize) -> Server {
+    let settings = voters_settings(FailoverMode::On, true, voters_at, index);
+    let listener = bind_again(voters_at[index]).await;
+    Server::start_on(listener, directory, &settings, EngineOptions::default())
 }
 
 /// `REPLICA PROMOTE ALONE` can't store that failover is off, at `what`. The client gets an error, the replica isn't
