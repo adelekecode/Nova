@@ -1,7 +1,7 @@
 //! Writes the files of a database from a backup.
 
 use std::{
-    io::{ErrorKind, Read},
+    io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -154,16 +154,11 @@ impl RestoreWriter {
         let mut input = crate::files::open_regular_or_damaged(&from, u64::MAX)?.0;
         let mut output = UnpublishedFile::create(entry.file.path(&self.directory))?;
         let mut hasher = crc32fast::Hasher::new();
-        loop {
-            let count = match input.read(&mut self.buffer) {
-                Ok(0) => break,
-                Ok(count) => count,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(on_error(error)),
-            };
-            hasher.update(&self.buffer[..count]);
-            output.write(&self.buffer[..count])?;
-        }
+        let mut copy = |part: &[u8]| {
+            hasher.update(part);
+            output.write(part)
+        };
+        read_parts(&mut input, &mut self.buffer, &mut copy, on_error)?;
         if is_checked && hasher.finalize() != entry.checksum {
             return Err(StorageError::damaged(
                 &from,
@@ -188,14 +183,11 @@ impl RestoreWriter {
         let on_error = |error| StorageError::io(from, error);
         let mut input = crate::files::open_regular_or_damaged(from, u64::MAX)?.0;
         let mut hasher = crc32fast::Hasher::new();
-        loop {
-            match input.read(&mut self.buffer) {
-                Ok(0) => break,
-                Ok(count) => hasher.update(&self.buffer[..count]),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(on_error(error)),
-            }
-        }
+        let mut add = |part: &[u8]| {
+            hasher.update(part);
+            Ok(())
+        };
+        read_parts(&mut input, &mut self.buffer, &mut add, on_error)?;
         if hasher.finalize() != entry.checksum {
             return Err(StorageError::damaged(
                 from,
@@ -290,5 +282,75 @@ impl RestoreWriter {
             rollups: self.manifest.rollups,
         };
         manifest.store(&self.directory.join(SEGMENTS_DIRECTORY))
+    }
+}
+
+/// Reads all of `input` into `buffer`, part by part, and hands each part to `each`. A read that was interrupted is
+/// tried again, and any other error ends it.
+fn read_parts(
+    input: &mut impl Read,
+    buffer: &mut [u8],
+    each: &mut impl FnMut(&[u8]) -> Result<(), StorageError>,
+    on_error: impl Fn(io::Error) -> StorageError,
+) -> Result<(), StorageError> {
+    loop {
+        match input.read(buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => each(&buffer[..count])?,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(on_error(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use std::{
+        io::{self, ErrorKind, Read},
+        path::Path,
+    };
+
+    use super::read_parts;
+    use crate::StorageError;
+
+    /// Gives these answers to reads in turn, and then the end of the file.
+    struct Answers(Vec<io::Result<&'static [u8]>>);
+
+    impl Read for Answers {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let bytes = self.0.remove(0)?;
+            buffer[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    fn read_all(answers: Vec<io::Result<&'static [u8]>>) -> Result<Vec<u8>, StorageError> {
+        let mut read = Vec::new();
+        let mut each = |part: &[u8]| {
+            read.extend_from_slice(part);
+            Ok(())
+        };
+        let on_error = |error| StorageError::io(Path::new("1.seg"), error);
+        read_parts(&mut Answers(answers), &mut [0; 8], &mut each, on_error)?;
+        Ok(read)
+    }
+
+    /// A signal can interrupt a read before it reads anything. That isn't a fault of the disk: the read is tried again,
+    /// and nothing is lost or read twice. Any other error names the file.
+    #[test]
+    fn an_interrupted_read_is_tried_again_and_another_error_names_the_file() {
+        let interrupted = || Err(io::Error::from(ErrorKind::Interrupted));
+        let read = read_all(vec![Ok(b"abc"), interrupted(), interrupted(), Ok(b"de")]).unwrap();
+        assert_eq!(read, b"abcde");
+
+        let failed = Err(io::Error::from_raw_os_error(5));
+        let error = read_all(vec![Ok(b"abc"), failed, Ok(b"de")]).unwrap_err();
+        assert!(
+            matches!(&error, StorageError::Io { path, .. } if path.ends_with("1.seg")),
+            "{error}"
+        );
     }
 }

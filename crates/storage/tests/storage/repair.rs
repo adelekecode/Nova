@@ -480,6 +480,56 @@ fn a_migration_refuses_segments_that_are_damaged_or_not_live() {
     assert_eq!(files(directory.path()), before);
 }
 
+/// A migration leaves out points that were deleted one by one, also where no single range covers their block, and a
+/// segment all of whose points were deleted goes, with nothing in its place and nothing left behind.
+#[test]
+fn a_migration_removes_a_segment_whose_points_were_all_deleted() {
+    let cpu = vec![(key("cpu", &[]), vec![points(&[(1, 1.0), (3, 2.0)])])];
+    let directory = store(&[layout::segment(NEWEST, &cpu, &SMALLEST)]);
+    let ranges = |_: &Segment, _: &SeriesKey| vec![1..=1, 3..=3];
+    let deleted = DeletedPoints {
+        next_segment: 2,
+        ranges: &ranges,
+    };
+    assert!(format!("{deleted:?}").contains("next_segment: 2"));
+    let migrated = migrate_segment(directory.path(), &path(directory.path(), 1), deleted).unwrap();
+    assert_eq!(migrated.replacement, None);
+    assert_eq!((migrated.points, migrated.deleted), (0, 2));
+    let store = SegmentStore::open(directory.path()).unwrap();
+    assert!(store.segments().is_empty());
+    drop(store);
+    let left: Vec<_> = names(directory.path());
+    let is_unfinished = |name: &String| {
+        Path::new(name)
+            .extension()
+            .is_some_and(|found| found == "tmp")
+    };
+    assert!(!left.iter().any(is_unfinished), "{left:?}");
+}
+
+/// A segment whose file lost its end, and that opens with the copy of its index, loses only the blocks that are gone. A
+/// repair notes them as missing, not as damaged, which says that the disk lost them rather than changed them.
+#[test]
+fn a_repair_notes_the_blocks_that_a_shortened_segment_lost_as_missing() {
+    let contents = layout::segment(NEWEST, &sample(), &SMALLEST);
+    let directory = store(std::slice::from_ref(&contents));
+    let directory = directory.path();
+    let segment = path(directory, 1);
+    Segment::open(&segment).unwrap().write_index_copy().unwrap();
+    fs::write(
+        &segment,
+        &contents[..layout::blocks_range(&contents).end - 1],
+    )
+    .unwrap();
+    assert_eq!(repair(directory, check(directory)).unwrap().len(), 1);
+    let (_, notes) = load_gaps(directory).unwrap();
+    assert!(!notes.is_empty());
+    for note in notes {
+        assert_eq!((note.block, note.fault), (None, GapFault::Missing));
+        assert!(note.points > 0 && note.start <= note.end);
+    }
+}
+
 #[test]
 fn a_segment_without_intact_blocks_is_removed() {
     let cpu = |value| vec![(key("cpu", &[]), vec![points(&[(7, value)])])];
