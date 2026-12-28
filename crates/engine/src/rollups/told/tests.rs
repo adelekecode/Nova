@@ -357,6 +357,10 @@ fn a_start_reads_a_log_again_only_if_it_was_damaged() {
     }
     engine.delete_series(key("cpu"), START, START + 1).unwrap();
     write_values(&engine, "cpu", [(START, 3.0)]);
+    // The values that the deletion removed are calculated again in the background. The log gets a record of that
+    // afterwards, at the end of the same round.
+    assert!(engine.finish_deleted_values(Duration::from_secs(60)));
+    roll(&engine);
     let state = |engine: &Engine| {
         let log = engine.shared.lock_log();
         let position = log.position.map(|position| position + log.changes);
