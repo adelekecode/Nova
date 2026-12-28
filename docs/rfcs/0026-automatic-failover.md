@@ -221,7 +221,9 @@ ten a second it would take more than 13 years, so the message is damaged or forg
 one. Ignored, it neither uses up the terms nor makes the primary step down. A voter that comes back with a term far
 ahead, but within that, makes the primary step down once: the others take its term, and one of them is elected in the
 next. A voter that took a term beyond that, which needs messages forged by a peer that has the password to replicate,
-stays out of elections until it is put right, and the others go on without it. etcd's Raft takes any higher term in
+stays out of elections until it is put right, and the others go on without it. Such a peer could also use up the
+terms by sending one far term after the other, 2^32 above the last each time: that takes 2^31 messages, each of which
+costs every voter a synchronization of `VOTES`, so weeks at a millisecond each. etcd's Raft takes any higher term in
 full in the same way; with its check of a quorum, it ignores only votes asked for while a leader is heard. Builds before version 3 of the replication protocol took a term in full, however far
 ahead.
 
