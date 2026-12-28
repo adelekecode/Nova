@@ -539,7 +539,8 @@ mod tests {
     #[cfg(unix)]
     mod parts {
         use std::{
-            fs, io,
+            fs::{self, File},
+            io,
             os::unix::fs::MetadataExt,
             path::Path,
             sync::{
@@ -557,21 +558,27 @@ mod tests {
             watch::{OperationWatch, watch_thread},
         };
 
+        /// The length of the file that is synchronized, if it is the one with this number.
+        fn this_file(synced: Synced<'_>, number: u64) -> Option<u64> {
+            let file = match synced {
+                Synced::File(file) => file.metadata().ok(),
+                Synced::Directory(_) => None,
+            };
+            file.filter(|file| file.ino() == number)
+                .map(|file| file.len())
+        }
+
         /// Notes how long a file is whenever it is synchronized, and lets the one with number `failing` fail.
         fn sizes(path: &Path, failing: usize) -> (Arc<Mutex<Vec<usize>>>, Watch) {
             let number = fs::metadata(path).unwrap().ino();
             let sizes = Arc::new(Mutex::new(Vec::new()));
             let noted = Arc::clone(&sizes);
+            // Other tests synchronize files at any time, so theirs take no line of their own, which only some runs would
+            // reach.
             let watch = watch(move |synced| {
-                let Synced::File(file) = synced else {
-                    return None;
-                };
-                let file = file.metadata().unwrap();
-                if file.ino() != number {
-                    return None;
-                }
+                let len = this_file(synced, number)?;
                 let mut noted = noted.lock().unwrap();
-                noted.push(usize::try_from(file.len()).unwrap());
+                noted.push(usize::try_from(len).unwrap());
                 Some(if noted.len() == failing {
                     Err(io::Error::other("the disk failed"))
                 } else {
@@ -653,6 +660,10 @@ mod tests {
             file.write(&vec![1; PART_BYTES - 1]).unwrap();
             file.publish().unwrap();
             assert_eq!(*sizes.lock().unwrap(), [PART_BYTES - 1]);
+            // What only some runs see, as other tests synchronize at the same time, is seen here every time.
+            assert_eq!(this_file(Synced::Directory(directory.path()), 0), None);
+            let other = File::open(directory.path().join("1.seg")).unwrap();
+            assert_eq!(this_file(Synced::File(&other), u64::MAX), None);
         }
 
         /// Counts the operations that began and those that ended.
@@ -688,14 +699,10 @@ mod tests {
                 let noted = Arc::clone(&synced);
                 let now = Arc::clone(&counted);
                 let _watch = watch(move |synced| {
-                    if let Synced::File(file) = synced
-                        && file.metadata().unwrap().ino() == number
-                    {
-                        let counts = (now.begun.load(SeqCst), now.ended.load(SeqCst));
-                        noted.lock().unwrap().push(counts);
-                        return Some(Ok(()));
-                    }
-                    None
+                    this_file(synced, number)?;
+                    let counts = (now.begun.load(SeqCst), now.ended.load(SeqCst));
+                    noted.lock().unwrap().push(counts);
+                    Some(Ok(()))
                 });
                 watch_thread(counted);
                 file.write(&vec![1; PARTS * PART_BYTES]).unwrap();

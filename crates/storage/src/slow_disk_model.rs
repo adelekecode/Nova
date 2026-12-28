@@ -97,13 +97,13 @@ impl Disk {
         start + writing
     }
 
-    /// The queue of a file, which starts again if a new file got the number of a removed one.
+    /// The queue of a file, which starts again if a new file got the number of a removed one. That depends on the
+    /// file system, so it is one statement, which every call runs.
     fn queued(state: &mut State, number: u64, len: u64) -> &mut Queued {
-        let queued = state.files.entry(number).or_default();
-        if len < queued.bytes {
-            *queued = Queued::default();
-        }
-        queued
+        state
+            .files
+            .retain(|&file, queued| file != number || len >= queued.bytes);
+        state.files.entry(number).or_default()
     }
 
     /// Returns what the system knows about a file, if it is on this disk.
@@ -115,11 +115,17 @@ impl Disk {
             .then_some(metadata)
     }
 
-    /// Returns whether the file is on this disk.
+    /// Returns whether the file is on this disk. Other tests synchronize theirs at any time, so a file elsewhere takes
+    /// no line of its own, which only some runs would reach.
     fn sync_file(&self, file: &File) -> bool {
-        let Some(metadata) = self.metadata(file) else {
-            return false;
-        };
+        let metadata = self.metadata(file);
+        if let Some(metadata) = &metadata {
+            self.sync_file_here(metadata);
+        }
+        metadata.is_some()
+    }
+
+    fn sync_file_here(&self, metadata: &Metadata) {
         let is_log = thread::current()
             .name()
             .is_some_and(|name| name.starts_with("log"));
@@ -141,29 +147,28 @@ impl Disk {
             done
         };
         wait_until(done);
-        true
     }
 
     /// Returns whether the directory is on this disk.
     fn sync_directory(&self, directory: &Path) -> bool {
-        if directory != self.directory {
-            return false;
+        let is_here = directory == self.directory;
+        if is_here {
+            let done = self.queue(&mut self.lock(), 0, 1);
+            wait_until(done);
         }
-        let done = {
-            let mut state = self.lock();
-            self.queue(&mut state, 0, 1)
-        };
-        wait_until(done);
-        true
+        is_here
     }
 
     fn write_back(&self, file: &File, offset: u64, len: u64) {
         if self.mode == Mode::Parts {
             return;
         }
-        let Some(metadata) = self.metadata(file) else {
-            return;
-        };
+        if let Some(metadata) = self.metadata(file) {
+            self.write_back_here(&metadata, offset, len);
+        }
+    }
+
+    fn write_back_here(&self, metadata: &Metadata, offset: u64, len: u64) {
         let before = {
             let mut state = self.lock();
             let queued = Self::queued(&mut state, metadata.ino(), metadata.len());
@@ -208,18 +213,24 @@ fn milliseconds(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-/// Writes merged files of 64 MiB one after the other, in blocks of 64 KiB, at most at a speed, until it is told to
-/// stop. Returns the bytes written.
-fn merge(directory: &Path, bytes_per_second: Option<f64>, stop: &AtomicBool) -> u64 {
+/// Writes merged files of `file_bytes` one after the other, in blocks of 64 KiB, at most at a speed, until it is
+/// told to stop. Returns the bytes written.
+fn merge(
+    directory: &Path,
+    file_bytes: usize,
+    bytes_per_second: Option<f64>,
+    stop: &AtomicBool,
+) -> u64 {
     const BLOCK: usize = 64 << 10;
-    const FILE: usize = 64 << 20;
     let block = vec![7; BLOCK];
     let started = Instant::now();
     let mut written: u64 = 0;
-    for number in 0.. {
+    let mut number = 0;
+    loop {
+        number += 1;
         let path = directory.join(format!("{number}.seg"));
         let mut file = UnpublishedFile::create(path.clone()).unwrap();
-        for _ in 0..FILE / BLOCK {
+        for _ in 0..file_bytes / BLOCK {
             if stop.load(Ordering::Relaxed) {
                 return written;
             }
@@ -234,7 +245,6 @@ fn merge(directory: &Path, bytes_per_second: Option<f64>, stop: &AtomicBool) -> 
         file.publish().unwrap();
         fs::remove_file(path).unwrap();
     }
-    written
 }
 
 /// The bytes and the operations per second of a disk.
@@ -249,7 +259,23 @@ struct Measured {
     merged: f64,
 }
 
-fn run(speed: Speed, mode: Mode, merge_speed: Option<f64>, length: Duration) -> Measured {
+/// How a run goes: the speed of the merge, if it is limited, the size of its files, and the length of the run.
+#[derive(Clone, Copy)]
+struct Run {
+    merge_speed: Option<f64>,
+    merged_file_bytes: usize,
+    length: Duration,
+}
+
+fn run(
+    speed: Speed,
+    mode: Mode,
+    Run {
+        merge_speed,
+        merged_file_bytes,
+        length,
+    }: Run,
+) -> Measured {
     let directory = tempdir().unwrap();
     let disk = Arc::new(Disk {
         directory: directory.path().to_owned(),
@@ -274,7 +300,7 @@ fn run(speed: Speed, mode: Mode, merge_speed: Option<f64>, length: Duration) -> 
     let started = Instant::now();
     let merging = {
         let (stop, directory) = (Arc::clone(&stop), directory.path().to_owned());
-        thread::spawn(move || merge(&directory, merge_speed, &stop))
+        thread::spawn(move || merge(&directory, merged_file_bytes, merge_speed, &stop))
     };
     let log = Arc::new(Mutex::new(
         File::create(directory.path().join("1.wal")).unwrap(),
@@ -328,7 +354,7 @@ fn run(speed: Speed, mode: Mode, merge_speed: Option<f64>, length: Duration) -> 
 }
 
 /// Measures each way of writing with each disk and each speed of the merge, and prints a line for each.
-fn compare(length: Duration, rounds: u32) -> Vec<Measured> {
+fn compare(length: Duration, rounds: u32, merged_file_bytes: usize) -> Vec<Measured> {
     println!(
         "round  disk  merge  mode     writes: 50%, 99%, longest (ms)  log syncs in the queue: 99%, longest (ms)  \
          deepest queue  disk busy  merged"
@@ -339,7 +365,15 @@ fn compare(length: Duration, rounds: u32) -> Vec<Measured> {
             for merge_speed in [Some(40e6), None] {
                 // In turns, so that a machine that gets slower affects all alike.
                 for mode in [Mode::Parts, Mode::Started, Mode::Two] {
-                    let measured = run(speed, mode, merge_speed, length);
+                    let measured = run(
+                        speed,
+                        mode,
+                        Run {
+                            merge_speed,
+                            merged_file_bytes,
+                            length,
+                        },
+                    );
                     let merge =
                         merge_speed.map_or("all".to_owned(), |speed| format!("{:.0}", speed / 1e6));
                     println!(
@@ -368,17 +402,15 @@ fn compare(length: Duration, rounds: u32) -> Vec<Measured> {
 #[ignore = "takes minutes; run it by name"]
 fn a_synchronization_of_the_log_waits_behind_a_merge() {
     let number = |name, default| std::env::var(name).map_or(default, |text| text.parse().unwrap());
-    let seconds = number("NOVA_MODEL_SECONDS", 20);
-    compare(
-        Duration::from_secs(seconds.into()),
-        number("NOVA_MODEL_ROUNDS", 3),
-    );
+    let seconds = Duration::from_secs(number("NOVA_MODEL_SECONDS", 20).into());
+    compare(seconds, number("NOVA_MODEL_ROUNDS", 3), 64 << 20);
 }
 
 /// Such short runs say nothing about the disk, only that the model sees every write to the log and nothing of others.
+/// Their merged files are small, so that each run puts some in place and deletes them, as a long run does.
 #[test]
 fn the_model_sees_every_write_to_the_log() {
-    let all = compare(Duration::from_millis(100), 1);
+    let all = compare(Duration::from_millis(100), 1, 1 << 20);
     assert_eq!(all.len(), 12);
     for measured in all {
         assert_eq!(measured.log_syncs.len(), measured.waits.len());

@@ -304,26 +304,28 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         // Taking the names can be slower than the time that they are for, so they are for a moment ahead. If that has
-        // passed meanwhile, others are taken for one that is further ahead.
-        let mut ahead = Duration::from_secs(1);
-        let start = loop {
-            let start = now() + ahead;
+        // passed meanwhile, others are taken for one that is further ahead. How often that happens depends on the
+        // machine, so no line is only for it.
+        let take = |ahead: u32| {
+            let start = now() + Duration::from_secs(1) * ahead;
             for taken in start.as_millis()..(start + Duration::from_secs(2)).as_millis() {
                 fs::write(directory.join(format!("block.{taken}")), b"").unwrap();
             }
-            if now() < start {
-                break start;
-            }
-            ahead *= 2;
+            start
         };
+        let start = (0..32)
+            .map(|doubled| take(1 << doubled))
+            .find(|&start| now() < start)
+            .unwrap();
         std::thread::sleep((start + Duration::from_millis(1)).saturating_sub(now()));
         let first = put_bytes_aside(data.path(), "block", b"first").unwrap();
         let second = put_bytes_aside(data.path(), "block", b"second").unwrap();
         let name =
             |path: &std::path::Path| path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name(&first).ends_with("-1"), "{first:?}");
+        let second_name = name(&second);
         assert!(
-            name(&second).ends_with("-1") || name(&second).ends_with("-2"),
+            second_name.ends_with("-1") || second_name.ends_with("-2"),
             "{second:?}"
         );
         assert_ne!(first, second);
@@ -488,9 +490,7 @@ mod tests {
         assert!(make_room(data.path(), 0).unwrap().is_empty());
         let deleted = make_room(data.path(), u64::MAX).unwrap();
         // Where Nova can't find out the free space, nothing is deleted.
-        if cfg!(unix) {
-            assert_eq!(deleted, kept);
-        }
+        assert_eq!(deleted, if cfg!(unix) { kept } else { Vec::new() });
         assert!(original.exists());
         assert!(directory.join("not a file").exists());
     }
