@@ -717,9 +717,11 @@ pub const FAILED_PREVIOUS_WAIT: Duration = Duration::from_secs(5);
 /// How long a sync may go without a mark when no writes follow. See [`nova_storage::Mark`].
 pub const MARK_PERIOD: Duration = Duration::from_secs(1);
 
-/// Starts the thread that synchronizes the log while writes don't wait for it, if `sync` is set. In any case, it notes
-/// in the log how far it was synchronized when no writes follow, and seals the active segment once it is old enough.
-pub fn start_syncer(shared: Arc<Shared>, sync: bool) -> io::Result<JoinHandle<()>> {
+/// Starts the thread that synchronizes the log if writes don't wait for that ([`Durability::Fast`]). In any case, it
+/// notes in the log how far it was synchronized when no writes follow, and seals the active segment once it is old
+/// enough.
+pub fn start_syncer(shared: Arc<Shared>) -> io::Result<JoinHandle<()>> {
+    let sync = shared.durability == Durability::Fast;
     // Half of the limit for waiting, and half for the disk. Writes only wait if that isn't enough.
     let period = if sync {
         (shared.max_unsynced / 2).max(Duration::from_millis(1))

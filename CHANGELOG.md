@@ -579,6 +579,9 @@ Nova has not had a release yet.
   copies of damaged logs that it could delete, and if there were none or deleting them failed, it looked again at once.
   The same happened when neither merging segments nor moving points from memory to disk worked. Now it waits between
   attempts.
+- **Writes and queries no longer wait for every series when points begin to move to disk.** Before, Nova gave back unused
+  memory of all series at once then, and nothing else went on meanwhile, so the wait grew with the number of series.
+  Now a background thread does that for a few series at a time.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.
