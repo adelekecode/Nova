@@ -214,7 +214,11 @@ sender's highest term.
 | 26 `REFUSED` | Any | A code and a text for people, as in RFC 0021 |
 
 A voter that gets a message with a higher term stores it in `VOTES` first. A primary that sees one stops accepting
-writes at once, before its lease ends.
+writes at once, before its lease ends. One message raises a voter's term by at most 1,000 above both its own term and
+that of its history, so that a damaged or wrong message can't use up the terms, and a voter doesn't vote in an `ASK`
+beyond that. A voter that was away while the others' term rose far catches up in steps of 1,000, one with each message
+from the others: a gap of N terms takes N / 1,000 messages at most. Every voter sends `BEAT` twice a second, a witness
+too, so with two others it hears about four a second: 10,000 terms take about 3 seconds, and 100,000 about 25.
 
 ### Who takes over
 

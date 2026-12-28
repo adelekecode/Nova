@@ -15,7 +15,7 @@ pub use messages::{
 };
 pub use votes::{VOTES_FILE_NAME, VotersChecksum, Votes};
 
-use crate::{Refusal, ServerId, StreamId, TermId};
+use crate::{MAX_TERM_JUMP, Refusal, ServerId, StreamId, TermId};
 
 /// Milliseconds of a clock that can't be set, from any moment on. Every voter has its own, and never compares it with
 /// another's.
@@ -440,7 +440,7 @@ impl Node {
 
     /// Whether it may stand by itself now.
     fn may_stand_now(&self) -> bool {
-        if !self.may_stand {
+        if !self.may_stand || self.votes.term == u64::MAX {
             return false;
         }
         if self.handed_over.is_none() {
@@ -713,9 +713,14 @@ impl Node {
     /// Asks the others for votes in the next term: first only whether they would, then for real.
     fn stand(&mut self, out: &mut Vec<Output>, now: Millis, pre: bool) {
         self.stand_waiting = false;
-        let (term, term_id) = match &self.role {
-            Role::Candidate(candidacy) => (candidacy.term, candidacy.term_id),
-            _ => (self.votes.term + 1, self.random_term_id()),
+        let (term, term_id) = if let Role::Candidate(candidacy) = &self.role {
+            (candidacy.term, candidacy.term_id)
+        } else {
+            // There is no term after the last one: it doesn't stand.
+            let Some(next) = self.votes.term.checked_add(1) else {
+                return;
+            };
+            (next, self.random_term_id())
         };
         if !pre {
             self.votes.term = term;
@@ -836,6 +841,13 @@ impl Node {
             return out;
         }
         if envelope.term > self.votes.term {
+            let reach = self.reach();
+            if envelope.term > reach {
+                // A term this far ahead is taken only in steps, so that one message can't push it far. A voter that
+                // was away catches up with every message from the others, and then hears this one in full.
+                self.learn_term(&mut out, reach);
+                return out;
+            }
             self.learn_term(&mut out, envelope.term);
         }
         match message {
@@ -893,6 +905,17 @@ impl Node {
             VoterMessage::Ask(_) | VoterMessage::Refused { .. } => {}
         }
         out
+    }
+
+    /// The highest term that this voter takes from one message: at most [`MAX_TERM_JUMP`] above both its own term
+    /// and its history's.
+    const fn reach(&self) -> u64 {
+        let known = if self.votes.term > self.history.term {
+            self.votes.term
+        } else {
+            self.history.term
+        };
+        known.saturating_add(MAX_TERM_JUMP)
     }
 
     /// Stores a newer term, and stops being the primary or a candidate of an older one.
@@ -1010,6 +1033,11 @@ impl Node {
         ask: Ask,
         now: Millis,
     ) {
+        if ask.term > self.reach() {
+            // It doesn't vote in a term this far ahead, nor learn it, so that one message can't push the term far. It
+            // catches up with the others' beats in steps, and then answers.
+            return;
+        }
         if !ask.pre {
             self.note_next_term_by(ask.term, from);
         }

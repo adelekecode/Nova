@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use crate::Position;
 
+mod terms;
+
 /// A replica that just heard from its primary, without a limit on the age of its data: the simulation leaves that to
 /// tests of its own.
 const fn in_contact() -> Age {
@@ -70,6 +72,9 @@ struct Slot {
     /// Until when its server stores the term that it won, and which term: its voter goes on with the older term in its
     /// history meanwhile, as the server's does.
     storing: Option<(Millis, u64)>,
+    /// Whether its server can't store the term that it wins, as on a full disk: it gives up the lease at once, and its
+    /// history stays as it was.
+    takeover_fails: bool,
 }
 
 impl Slot {
@@ -181,6 +186,7 @@ impl Sim {
                     quiet_until: 0,
                     store_ms: 0,
                     storing: None,
+                    takeover_fails: false,
                 }
             })
             .collect();
@@ -460,6 +466,12 @@ impl Sim {
                     }
                     self.winners.insert(term, voter);
                     self.elections_won += 1;
+                    if self.slots[voter].takeover_fails {
+                        let clock = self.slots[voter].clock(self.now);
+                        let out = self.slots[voter].node.as_mut().unwrap().release(clock);
+                        self.carry_out(voter, out)?;
+                        continue;
+                    }
                     let now = self.now;
                     let slot = &mut self.slots[voter];
                     slot.role = Stored::Primary;
