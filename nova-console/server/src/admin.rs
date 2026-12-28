@@ -271,7 +271,7 @@ pub async fn overview(
     let paying = client.query(PAYING, &[]).await?.len();
     let ending: i64 = client
         .query_one(
-            "SELECT count(*) FROM subscriptions
+            "SELECT count(*) FROM main_subscriptions
              WHERE status IN ('trialing', 'active', 'past_due') AND cancel_at_period_end",
             &[],
         )
@@ -279,7 +279,7 @@ pub async fn overview(
         .get(0);
     let past_due: i64 = client
         .query_one(
-            "SELECT count(*) FROM subscriptions WHERE status = 'past_due'",
+            "SELECT count(*) FROM main_subscriptions WHERE status = 'past_due'",
             &[],
         )
         .await?
@@ -581,8 +581,8 @@ pub async fn people(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<Val
                     (extract(epoch FROM users.created_at) * 1000)::bigint,
                     (extract(epoch FROM signed_in_at) * 1000)::bigint,
                     ARRAY(SELECT databases.id FROM databases WHERE user_id = users.id),
-                    subscriptions.status, coalesce(cancel_at_period_end, false)
-             FROM users LEFT JOIN subscriptions ON subscriptions.user_id = users.id
+                    paid.status, coalesce(cancel_at_period_end, false)
+             FROM users LEFT JOIN main_subscriptions AS paid ON paid.user_id = users.id
              ORDER BY users.created_at DESC LIMIT $1",
             &[&ROWS],
         )

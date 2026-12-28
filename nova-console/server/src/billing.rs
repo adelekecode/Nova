@@ -5,7 +5,7 @@
 //! page that somebody returns to after paying proves nothing.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -53,7 +53,7 @@ fn billing(app: &App) -> ApiResult<&Billing> {
     })
 }
 
-/// The plan of a person, what Pro costs, and their subscription.
+/// The plan of a person, what Pro costs, and the subscription that decides about it.
 pub async fn show(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Value>> {
     let plan = app.cache.plan(user.id);
     let Some(billing) = &app.config.billing else {
@@ -65,7 +65,7 @@ pub async fn show(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Val
             .query_opt(
                 "SELECT status, product_id, cancel_at_period_end,
                      (extract(epoch FROM current_period_end) * 1000)::bigint
-                 FROM subscriptions WHERE user_id = $1",
+                 FROM main_subscriptions WHERE user_id = $1",
                 &[&user.id],
             )
             .await?;
@@ -157,9 +157,9 @@ pub async fn checkout(
     let row = client
         .query_one(
             "SELECT users.email, users.name, customers.customer_id FROM users
-             LEFT JOIN subscriptions ON subscriptions.user_id = users.id
+             LEFT JOIN main_subscriptions AS paid ON paid.user_id = users.id
              LEFT JOIN billing_customers AS customers
-                 ON customers.customer_id = subscriptions.customer_id AND NOT customers.is_shared
+                 ON customers.customer_id = paid.customer_id AND NOT customers.is_shared
              WHERE users.id = $1",
             &[&user.id],
         )
@@ -208,8 +208,8 @@ pub async fn portal(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<V
     let client = app.postgres.get().await?;
     let row = client
         .query_opt(
-            "SELECT customer_id, is_shared FROM subscriptions JOIN billing_customers USING (customer_id)
-             WHERE subscriptions.user_id = $1",
+            "SELECT customer_id, is_shared FROM main_subscriptions AS paid JOIN billing_customers USING (customer_id)
+             WHERE paid.user_id = $1",
             &[&user.id],
         )
         .await?;
@@ -234,23 +234,35 @@ pub async fn portal(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<V
 /// A customer at Bachs can have subscriptions that aren't of this account. Those stay as they are.
 pub async fn end_subscriptions(app: &App, user: Uuid) -> anyhow::Result<()> {
     let client = app.postgres.get().await?;
-    let row = client
-        .query_opt(
-            "SELECT customer_id, subscription_id FROM subscriptions WHERE user_id = $1",
+    let rows = client
+        .query(
+            "SELECT customer_id, subscription_id, status = 'canceled' FROM billing_subscriptions
+             WHERE user_id = $1 ORDER BY subscription_id",
             &[&user],
         )
         .await?;
     drop(client);
-    let Some(row) = row else {
+    if rows.is_empty() {
         return Ok(());
-    };
-    let (customer, known): (String, String) = (row.get(0), row.get(1));
+    }
+    let customers: BTreeSet<String> = rows.iter().map(|row| row.get(0)).collect();
+    let known: Vec<Known> = rows
+        .iter()
+        .map(|row| Known {
+            id: row.get(1),
+            has_ended: row.get(2),
+        })
+        .collect();
     let billing = app
         .config
         .billing
         .as_ref()
         .context("this person has a subscription, but BACHS_API_KEY isn't set to end it")?;
-    let listed = list(app, billing, &customer).await?;
+    // Mostly one. Whoever changed their email in between can have come as another customer.
+    let mut listed = Vec::new();
+    for customer in &customers {
+        listed.extend(list(app, billing, customer).await?);
+    }
     let (own, others) = open_of(&listed, user, &known);
     for subscription in others {
         warn!(%user, subscription, "a subscription of the same customer isn't of this account, so it stays");
@@ -262,20 +274,28 @@ pub async fn end_subscriptions(app: &App, user: Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The open subscriptions of a list, those of a person first and then all others. `known` is the one that Bachs told
-/// about before with this person's id, which counts even if it isn't in the list.
-fn open_of(listed: &[Value], user: Uuid, known: &str) -> (Vec<String>, Vec<String>) {
-    let mut own = Vec::new();
+/// A subscription that Bachs told about before, with this person's id.
+struct Known {
+    id: String,
+    has_ended: bool,
+}
+
+/// The open subscriptions of a list, those of a person first and then all others. Those that are known and open count
+/// even if they aren't in the list.
+fn open_of(listed: &[Value], user: Uuid, known: &[Known]) -> (Vec<String>, Vec<String>) {
+    let is_listed = |id: &str| listed.iter().any(|item| item["id"].as_str() == Some(id));
+    let missing = known
+        .iter()
+        .filter(|one| !one.has_ended && !is_listed(&one.id));
+    let mut own: Vec<String> = missing.map(|one| one.id.clone()).collect();
     let mut others = Vec::new();
-    if !listed.iter().any(|item| item["id"].as_str() == Some(known)) {
-        own.push(known.to_owned());
-    }
     let user = user.to_string();
     for item in listed.iter().filter(|item| !has_ended(item)) {
         let Some(id) = item["id"].as_str() else {
             continue;
         };
-        let is_own = id == known || item["metadata"]["user_id"].as_str() == Some(&*user);
+        let is_own = known.iter().any(|one| one.id == id)
+            || item["metadata"]["user_id"].as_str() == Some(&*user);
         let part = if is_own { &mut own } else { &mut others };
         part.push(id.to_owned());
     }
@@ -502,6 +522,14 @@ pub async fn webhook(
     if is_new == 0 {
         return Ok(StatusCode::OK);
     }
+    // The events of one person come one after the other, so that each knows what the one before it changed. Otherwise two
+    // subscriptions that end at the same moment would each still see the other one, and Pro would stay.
+    transaction
+        .execute(
+            "SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE",
+            &[&user],
+        )
+        .await?;
     // Whoever comes second makes the customer a shared one, whichever event it is. A person that no longer exists has
     // nothing to change, here and below.
     let customers = transaction
@@ -516,19 +544,21 @@ pub async fn webhook(
             &[&customer, &user],
         )
         .await?;
-    // Only a newer event changes what is stored, as they can arrive in any order.
+    // Only a newer event of the same subscription changes what is stored, as they can arrive in any order. Whose it is
+    // never changes, because Bachs has that from the checkout.
     transaction
         .execute(
-            "INSERT INTO subscriptions (user_id, customer_id, subscription_id, product_id, status,
+            "INSERT INTO billing_subscriptions (user_id, customer_id, subscription_id, product_id, status,
                  current_period_end, cancel_at_period_end, changed_at)
              SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text, $6::text::timestamptz, $7::boolean,
                  $8::text::timestamptz
              WHERE EXISTS (SELECT 1 FROM users WHERE id = $1::uuid)
-             ON CONFLICT (user_id) DO UPDATE SET customer_id = excluded.customer_id,
-                 subscription_id = excluded.subscription_id, product_id = excluded.product_id,
+             ON CONFLICT (subscription_id) DO UPDATE SET customer_id = excluded.customer_id,
+                 product_id = excluded.product_id,
                  status = excluded.status, current_period_end = excluded.current_period_end,
                  cancel_at_period_end = excluded.cancel_at_period_end, changed_at = excluded.changed_at
-             WHERE subscriptions.changed_at <= excluded.changed_at",
+             WHERE billing_subscriptions.user_id = excluded.user_id
+                 AND billing_subscriptions.changed_at <= excluded.changed_at",
             &[
                 &user,
                 &customer,
@@ -662,13 +692,36 @@ mod tests {
             let owned = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
             (owned(own), owned(others))
         };
+        let known = |ids: &[(&str, bool)]| -> Vec<Known> {
+            let one = |&(id, has_ended): &(&str, bool)| Known {
+                id: id.to_owned(),
+                has_ended,
+            };
+            ids.iter().map(one).collect()
+        };
         assert_eq!(
-            open_of(&listed, user, "known"),
+            open_of(&listed, user, &known(&[("known", false)])),
             expected(&["own", "known"], &["other", "unnamed"])
         );
-        // Bachs named it with the person's id before, so it can't be left out.
-        assert_eq!(open_of(&[], user, "known"), expected(&["known"], &[]));
-        assert_eq!(open_of(&listed[1..2], user, "over"), expected(&[], &[]));
+        // Bachs named them with the person's id before, so they can't be left out.
+        let both = known(&[("known", false), ("elsewhere", false), ("ended", true)]);
+        assert_eq!(
+            open_of(&[], user, &both),
+            expected(&["known", "elsewhere"], &[])
+        );
+        assert_eq!(
+            open_of(&listed, user, &both),
+            expected(&["elsewhere", "own", "known"], &["other", "unnamed"])
+        );
+        // The list is newer than what was told, in both directions.
+        assert_eq!(
+            open_of(&listed[1..2], user, &known(&[("over", false)])),
+            expected(&[], &[])
+        );
+        assert_eq!(
+            open_of(&listed[2..3], user, &known(&[("known", true)])),
+            expected(&["known"], &[])
+        );
     }
 
     #[test]
