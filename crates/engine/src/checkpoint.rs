@@ -647,7 +647,9 @@ struct Written {
     empty: Vec<Arc<SeriesKey>>,
 }
 
-/// The background thread's state.
+/// How many series a merge counts at least when it finds that it has more than it counted.
+const MERGE_SERIES_COUNTED: usize = 4096;
+
 /// Counts what a segment that is written, or a merge, takes in memory, until it is dropped.
 struct Working {
     shared: Arc<Shared>,
@@ -662,6 +664,11 @@ impl Working {
             bytes,
         }
     }
+
+    /// Counts more series, which the work found it needs.
+    fn add(&mut self, series: usize) {
+        self.bytes += self.shared.write_memory().start_work(series);
+    }
 }
 
 impl Drop for Working {
@@ -670,6 +677,7 @@ impl Drop for Working {
     }
 }
 
+/// The background thread's state.
 pub struct Checkpointer {
     shared: Arc<Shared>,
     /// Segments that are complete but not yet in the manifest. Their points are still in the logs.
@@ -2165,8 +2173,15 @@ impl Checkpointer {
         keep: &Keep,
     ) -> Result<Option<Merged>, EngineError> {
         let started = Instant::now();
-        let series = inputs.iter().map(|input| input.series().len()).sum();
-        let _working = Working::start(&self.shared, series);
+        // What a merge holds is the index of the segment it writes, an entry for each series however many inputs have
+        // it, and it reads one series of its inputs at a time. It has at least as many as its largest input, and more
+        // are counted as they come, an eighth more at a time.
+        let mut counted = inputs
+            .iter()
+            .map(|input| input.series().len())
+            .max()
+            .unwrap_or(0);
+        let mut working = Working::start(&self.shared, counted);
         #[cfg(test)]
         let _ = self.shared.reach(Stage::MergeChosen);
         let (mut merge, deletions) = {
@@ -2182,6 +2197,11 @@ impl Checkpointer {
             (merge, self.shared.deletions())
         };
         while merge.step(|key| keep.points(key, &inputs, &deletions))? {
+            if merge.series() > counted {
+                let more = (counted / 8).max(MERGE_SERIES_COUNTED);
+                working.add(more);
+                counted += more;
+            }
             self.shared.reach(Stage::Merging)?;
             // The new segments follow all inputs, so the merge can go on afterwards.
             if !self.let_checkpoint_run() || !self.has_room_left(&inputs) {
@@ -3212,6 +3232,91 @@ pub mod tests {
         assert!(reached(Stage::LogRemoved) < reached(Stage::MergeWritten));
         assert_eq!(engine.disk_segment_count(), 2);
         assert_complete(&engine, 16);
+    }
+
+    /// A merge counts each series once, also if every input has it: it holds an entry for each in the index of the
+    /// segment it writes, and reads one series of its inputs at a time.
+    #[test]
+    fn a_merge_counts_each_series_once() {
+        let directory = tempdir().unwrap();
+        let (started, has_started) = mpsc::channel();
+        let (resume, is_resumed) = mpsc::channel();
+        let is_resumed = Mutex::new(is_resumed);
+        let paused = AtomicBool::new(false);
+        let observe = hook(move |stage| {
+            if stage == Stage::Merging && !paused.swap(true, Ordering::Relaxed) {
+                started.send(()).unwrap();
+                is_resumed.lock().unwrap().recv().unwrap();
+            }
+            Ok(())
+        });
+        let engine = Engine::open_with_hook(directory.path(), limits(4), observe).unwrap();
+        // Each segment has the same two series.
+        for start in 0..3 {
+            let records = (start * 2..start * 2 + 2).flat_map(|timestamp| {
+                (0..2).map(move |index| (series(index), Point::new(timestamp, 1.0)))
+            });
+            engine
+                .commit_one(PreparedWrite::batch(records).unwrap())
+                .unwrap();
+        }
+        has_started.recv().unwrap();
+        let counted = {
+            let memory = engine.shared.read_memory();
+            memory.counted_bytes() - memory.bytes()
+        };
+        assert_eq!(counted, 2 * crate::memory::WORK_BYTES_PER_SERIES);
+        resume.send(()).unwrap();
+        wait_until_idle(&engine);
+        assert_complete(&engine, 6);
+    }
+
+    /// A merge of segments with different series writes more than its largest input has, and counts those as they
+    /// come: after each series, at least as many as it has written.
+    #[test]
+    fn a_merge_counts_series_that_its_largest_input_lacks() {
+        let directory = tempdir().unwrap();
+        let (paused, is_paused) = mpsc::channel();
+        let (resume, is_resumed) = mpsc::channel();
+        let is_resumed = Mutex::new(is_resumed);
+        let done = Arc::new(AtomicBool::new(false));
+        let is_done = Arc::clone(&done);
+        let observe = hook(move |stage| {
+            if stage == Stage::Merging && !is_done.load(Ordering::Relaxed) {
+                paused.send(()).unwrap();
+                is_resumed.lock().unwrap().recv().unwrap();
+            }
+            Ok(())
+        });
+        let engine = Engine::open_with_hook(directory.path(), limits(4), observe).unwrap();
+        // Each segment has another series.
+        for index in 0..3 {
+            let records = (0..4).map(|timestamp| (series(index), Point::new(timestamp, 1.0)));
+            engine
+                .commit_one(PreparedWrite::batch(records).unwrap())
+                .unwrap();
+        }
+        // The merge writes one series in each step, and pauses after each.
+        let mut written = 0;
+        while is_paused.recv_timeout(Duration::from_secs(2)).is_ok() {
+            written += 1;
+            let counted = {
+                let memory = engine.shared.read_memory();
+                memory.counted_bytes() - memory.bytes()
+            };
+            assert!(
+                counted >= written * crate::memory::WORK_BYTES_PER_SERIES,
+                "{counted} after {written} series"
+            );
+            resume.send(()).unwrap();
+        }
+        // Later merges, if any, don't pause, and one that paused just before goes on.
+        done.store(true, Ordering::Relaxed);
+        let _ = resume.send(());
+        assert!(written >= 2, "{written}");
+        wait_until_idle(&engine);
+        let points = engine.range(&series(2), 0, i64::MAX).unwrap();
+        assert_eq!(points.len(), 4);
     }
 
     #[test]

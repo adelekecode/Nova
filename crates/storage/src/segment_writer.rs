@@ -51,6 +51,13 @@ impl SegmentWriter {
         })
     }
 
+    /// Returns how many series are in the index so far, with the one being written. The index holds an entry for
+    /// each until the segment is finished.
+    #[must_use]
+    pub const fn series(&self) -> usize {
+        self.keys.len()
+    }
+
     /// Adds a series and all of its points.
     ///
     /// Series must be added in ascending key order, each with at least one point and with strictly

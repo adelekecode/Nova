@@ -465,9 +465,14 @@ def report(options, sampler, nova, phases):
     working = highest(settle, "working_mib")
     each = working * MIB / series if working is not None else None
     interval = options.sample_seconds / 4
+    # Nova counts 384 bytes for each series in the segment that it writes and for each series in the merge that runs,
+    # each series of a merge once. A segment can be written while a merge waits for it, so with every series in both,
+    # that is at most 768 for each series of the database. It is a constant in Nova's own count, so a shared machine
+    # doesn't change it, and the limit has no margin beyond that: anything more is counted twice somewhere.
     add(f"Writing or merging segments, highest of samples every {interval:g} s",
         f"{each:,.0f} bytes for each series" if each is not None else "-",
-        "About 400 bytes for each series in it, while it runs", judge(each, None, 400 * 1.25))
+        "About 400 bytes for each series in it, while it runs; a segment can be written during a merge, so up to 800 "
+        "for each series of the database", judge(each, None, 800))
 
     # Once the points are on disk: the first sample without points in memory, or else the first of all.
     on_disk = [row for row in settle if not row["_found"]["nova_segments_waiting"]
