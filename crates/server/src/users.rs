@@ -235,7 +235,7 @@ impl View {
     }
 
     /// A view of the metrics with these patterns, without any that are calculated.
-    #[cfg(all(test, feature = "http"))]
+    #[cfg(test)]
     pub(crate) fn of(patterns: &[&str]) -> Self {
         let patterns = patterns.iter().map(|pattern| Box::from(*pattern)).collect();
         Self::new(Arc::new(MetricPatterns(patterns)), &[])
