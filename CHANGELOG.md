@@ -356,7 +356,7 @@ Nova has not had a release yet.
 - **The notes of a backup and of a copy for a replica name every block that it lacks.** A block that the disk
   never read while it was copied is noted there, as are those noted before. So a restore says which times are
   missing, and a replica that has these points keeps them. The database notes the block too, as a query does, and
-  `/status` shows it.
+  `/status` shows it. A segment with many such blocks takes one line in the log, with their number and the first.
 - **A backup or a copy of a dying disk waits for seconds, not minutes.** Once three segments had a part that the disk
   never read, parts of the others are read again only once, without a pause, and the log says so once.
 - **A block that the disk can't read is read again after a pause that starts at a second and doubles up to an

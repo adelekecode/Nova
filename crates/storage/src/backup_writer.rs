@@ -127,10 +127,10 @@ impl BackupWriter {
         &self.leftovers
     }
 
-    /// Copies a segment as [`copy_segment`](crate::copy_segment) does. The result is `None` if `go_on` said so, and the backup can only be
-    /// dropped then. Once a few segments had a part that the disk never read, see [`Self::reads_again_only_once`],
-    /// parts of others are read again only once, at once, so that a dying disk keeps the backup waiting for seconds
-    /// and not for minutes.
+    /// Copies a segment as [`copy_segment`](crate::copy_segment) does. The result is `None` if `go_on` said so, and the
+    /// backup can only be dropped then. Once a few segments had a part that the disk never read, see
+    /// [`Self::reads_again_only_once`], parts of others are read again only once, at once, so that a dying disk keeps
+    /// the backup waiting for seconds and not for minutes.
     ///
     /// # Errors
     ///

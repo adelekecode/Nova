@@ -73,7 +73,8 @@ pub struct LackingBlock {
 /// name once it is complete and durable.
 ///
 /// Blocks are copied as they are, and compared with their checksums. A part that the disk can't read is read again
-/// after pauses, and one that it never reads becomes zeros, so that all others keep their place. The index is written from memory, unless that of the original is intact.
+/// after pauses, and one that it never reads becomes zeros, so that all others keep their place. The index is written
+/// from memory, unless that of the original is intact.
 ///
 /// `keep_from` returns the first timestamp of a series that has not expired. A damaged block doesn't count if
 /// everything in it has. `go_on` gets the length of each block after it was copied, and returns whether to
