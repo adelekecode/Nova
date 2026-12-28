@@ -770,8 +770,8 @@ impl Report {
         );
         text.gauge(
             "nova_replication_state_unstored",
-            "1 while the file REPLICATION holds another state than this server keeps, which it writes again every \
-             second. A restart reads the file.",
+            "1 while the file REPLICATION doesn't hold the state that this server keeps durably, which it writes \
+             again every second. A restart reads the file.",
             u8::from(self.unstored.is_some()),
         );
         self.write_log_metrics(text);

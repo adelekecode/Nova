@@ -621,7 +621,7 @@ impl Hub {
         #[cfg(test)]
         self.hold_before_the_term_is_stored();
         // From here on, it has been promoted: the file says so before anything is written in the new term.
-        self.store_state(&promoted)?;
+        self.store_state(&promoted, &state)?;
         *state = promoted;
         self.note_handover(None);
         drop(state);
@@ -738,7 +738,7 @@ impl Hub {
                 .save_delay_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
         ));
-        self.store_state(&handing_over)?;
+        self.store_state(&handing_over, &state)?;
         *state = handing_over;
         self.note_handover(Some(RunningHandover {
             began: Instant::now(),
@@ -765,7 +765,7 @@ impl Hub {
         let mut primary = state.clone();
         primary.role = Role::Primary;
         primary.handing_over_to = None;
-        self.store_state(&primary)?;
+        self.store_state(&primary, &state)?;
         *state = primary;
         self.note_handover(None);
         drop(state);
@@ -812,7 +812,7 @@ impl Hub {
         replaced.terms = terms;
         replaced.handing_over_to = None;
         name.clone_into(&mut replaced.address);
-        self.store_state(&replaced)?;
+        self.store_state(&replaced, &state)?;
         *state = replaced;
         self.note_handover(None);
         info!(
@@ -897,7 +897,7 @@ impl Hub {
         replaced.terms = terms;
         replaced.handing_over_to = None;
         name.clone_into(&mut replaced.address);
-        self.store_state(&replaced)?;
+        self.store_state(&replaced, &state)?;
         *state = replaced;
         self.note_handover(None);
         drop(state);
@@ -928,7 +928,7 @@ impl Hub {
             if term == state.terms.last().number && state.address != address {
                 let mut named = state.clone();
                 address.clone_into(&mut named.address);
-                self.store_state(&named)?;
+                self.store_state(&named, &state)?;
                 *state = named;
                 info!(
                     term,
@@ -948,7 +948,7 @@ impl Hub {
         replaced.role = Role::Replaced;
         replaced.handing_over_to = None;
         address.clone_into(&mut replaced.address);
-        self.store_state(&replaced)?;
+        self.store_state(&replaced, &state)?;
         *state = replaced;
         self.note_handover(None);
         drop(state);

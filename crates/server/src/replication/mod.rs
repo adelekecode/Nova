@@ -522,11 +522,24 @@ thread_local! {
 /// already, and only making that durable failed, the earlier file is put back in the same way. The error and the log
 /// say whether that worked.
 fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
+    save_keeping(path, state, None)
+}
+
+/// [`save`], which puts back `kept`, the state that the server keeps, if it is given, and otherwise the file that was
+/// there. Unless that is back in place durably, the error holds a [`NotStored`], so that the state is written again.
+fn save_keeping(
+    path: &Path,
+    state: &ReplicationState,
+    kept: Option<&ReplicationState>,
+) -> anyhow::Result<()> {
     let failed = || format!("failed to write {}", path.display());
-    let before = match nova_engine::read_whole(path, MAX_STATE_BYTES) {
-        Ok(before) => Some(before),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).with_context(failed),
+    let before = match kept {
+        Some(kept) => Some(kept.encode()),
+        None => match nova_engine::read_whole(path, MAX_STATE_BYTES) {
+            Ok(before) => Some(before),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).with_context(failed),
+        },
     };
     let temporary = path.with_extension("new");
     let mut in_place = false;
@@ -560,10 +573,10 @@ fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
                 again = %again,
                 "the earlier state of replication is back in place, but not durably"
             );
-            Err(error.context(format!(
-                "the earlier state is back in place, so a restart reads it, but it isn't durable ({again}): after a \
-                 loss of power, either may be there"
-            )))
+            Err(error.context(NotStored(format!(
+                "the earlier state is back in place, so a restart reads it, but it isn't durable ({again}). It is \
+                 written again every second until it is"
+            ))))
         }
         PutBack::Not(again) => {
             warn!(
@@ -573,15 +586,15 @@ fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
                 "the earlier state of replication can't be put back, so it is written again every second until it is"
             );
             let why = format!(
-                "{file} names another state than this server keeps, since it couldn't be put back after a change that \
-                 failed ({again}). It is written again every second until that works"
+                "{file} names another state than this server keeps, since the earlier state couldn't be put back \
+                 after a change that failed ({again}). It is written again every second until that works"
             );
             Err(error.context(NotStored(why)))
         }
     }
 }
 
-/// Says that the file of the state of replication holds another state than the server keeps.
+/// Says that the file of the state of replication holds another state than the server keeps, or not durably.
 #[derive(Debug)]
 struct NotStored(String);
 
@@ -938,8 +951,8 @@ pub struct Hub {
     pub(super) free_bytes: std::sync::Mutex<Option<u64>>,
     /// Whether a trial of what taking over needs runs, so that no other begins meanwhile on the same file.
     pub(super) trial_running: AtomicBool,
-    /// Why `REPLICATION` holds another state than this server keeps, if it does: the earlier state couldn't be put back
-    /// after a change that failed. The state that it keeps is written again every second until that works.
+    /// Why `REPLICATION` doesn't hold the state that this server keeps durably, if it doesn't: it couldn't be put back,
+    /// or not durably, after a change that failed. It is written again every second until that works.
     unstored: Mutex<Option<String>>,
     /// Whether tests keep a replaced server from following the new primary by itself, which most tests of a replaced
     /// server need. It is true by default in tests: a replaced server then stays replaced, whatever the voters chose. A
@@ -1186,7 +1199,7 @@ impl Hub {
         }
         let mut following = state.clone();
         address.clone_into(&mut following.address);
-        self.store_state(&following)?;
+        self.store_state(&following, &state)?;
         *state = following;
         drop(state);
         *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = Some(options);
@@ -1463,7 +1476,7 @@ impl Hub {
         }
         let mut forgot = state.clone();
         forgot.address.clear();
-        self.store_state(&forgot)?;
+        self.store_state(&forgot, &state)?;
         *state = forgot;
         Ok(())
     }
@@ -1489,14 +1502,14 @@ impl Hub {
             .clone()
     }
 
-    /// Stores `state` as the state of replication, and notes whether `REPLICATION` holds another state than this server
-    /// keeps afterwards, which [`Self::store_again`] then mends.
+    /// Stores `state` as the state of replication. If that fails once its file is in place, puts `kept`, the state that
+    /// this server keeps, back in place, and notes unless that is durable, which [`Self::store_again`] then mends.
     ///
     /// # Errors
     ///
     /// Fails when `state` can't be stored for good.
-    fn store_state(&self, state: &ReplicationState) -> anyhow::Result<()> {
-        let stored = save(&self.path, state);
+    fn store_state(&self, state: &ReplicationState, kept: &ReplicationState) -> anyhow::Result<()> {
+        let stored = save_keeping(&self.path, state, Some(kept));
         let mut unstored = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);
         match &stored {
             Ok(()) => *unstored = None,
@@ -1521,7 +1534,7 @@ impl Hub {
             return;
         }
         let state = self.lock_state();
-        if let Err(error) = self.store_state(&state) {
+        if let Err(error) = self.store_state(&state, &state) {
             debug!(
                 error = format!("{error:#}"),
                 "can't write the state of replication again yet"
@@ -1856,9 +1869,11 @@ impl Hub {
             bail!("the primary goes on after position {after}, but this replica is at {own}");
         }
         if is_new || state.terms != terms {
-            state.stream = stream;
-            state.terms = terms;
-            self.store_state(&state)?;
+            let mut joined = state.clone();
+            joined.stream = stream;
+            joined.terms = terms;
+            self.store_state(&joined, &state)?;
+            *state = joined;
         }
         // It follows from where it is, so it gets no copy.
         *self.lock_copying_from() = None;

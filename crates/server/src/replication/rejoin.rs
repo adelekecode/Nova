@@ -151,7 +151,7 @@ impl Hub {
         following.role = Role::Replica;
         following.handing_over_to = None;
         address.clone_into(&mut following.address);
-        self.store_state(&following)?;
+        self.store_state(&following, &state)?;
         *state = following;
         self.note_handover(None);
         drop(state);
