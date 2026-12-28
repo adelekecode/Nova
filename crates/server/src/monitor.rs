@@ -513,6 +513,7 @@ impl Monitor {
                     .as_deref()
                     .map(|old| (Problem::TwoPrimaries, two_primaries_text(old))),
             );
+            problems.extend(report.unstored.map(|why| (Problem::StateUnstored, why)));
         }
         if engine.backup_directory().is_some() {
             let backups = engine.backup_status();

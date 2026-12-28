@@ -550,6 +550,7 @@ the clock of the primary is compared with itself, so a wrong clock on the replic
 | Metric | On | Meaning |
 | --- | --- | --- |
 | `nova_replication_role` | Both | 1 for the label `role` that applies: `primary`, `replica`, `replaced` |
+| `nova_replication_state_unstored` | Both | 1 while `REPLICATION` holds another state than the server keeps, which it writes again every second. A restart reads the file |
 | `nova_replication_position` | Both | The last change that is on the disk |
 | `nova_replicas` | Primary | Replicas that are connected |
 | `nova_replica_lag_changes`, `nova_replica_lag_seconds` | Both | The distance. On the primary, with the label `replica`, of which there are at most 8 |

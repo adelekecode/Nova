@@ -21,7 +21,7 @@ use nova_replication::{
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{CopyingFrom, Hub, Report, RunningHandover, fit::Fit, save};
+use super::{CopyingFrom, Hub, Report, RunningHandover, fit::Fit};
 use crate::{
     admin::{self, Audit},
     commands::Refusal,
@@ -621,7 +621,7 @@ impl Hub {
         #[cfg(test)]
         self.hold_before_the_term_is_stored();
         // From here on, it has been promoted: the file says so before anything is written in the new term.
-        save(&self.path, &promoted)?;
+        self.store_state(&promoted)?;
         *state = promoted;
         self.note_handover(None);
         drop(state);
@@ -738,7 +738,7 @@ impl Hub {
                 .save_delay_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
         ));
-        save(&self.path, &handing_over)?;
+        self.store_state(&handing_over)?;
         *state = handing_over;
         self.note_handover(Some(RunningHandover {
             began: Instant::now(),
@@ -765,7 +765,7 @@ impl Hub {
         let mut primary = state.clone();
         primary.role = Role::Primary;
         primary.handing_over_to = None;
-        save(&self.path, &primary)?;
+        self.store_state(&primary)?;
         *state = primary;
         self.note_handover(None);
         drop(state);
@@ -812,7 +812,7 @@ impl Hub {
         replaced.terms = terms;
         replaced.handing_over_to = None;
         name.clone_into(&mut replaced.address);
-        save(&self.path, &replaced)?;
+        self.store_state(&replaced)?;
         *state = replaced;
         self.note_handover(None);
         info!(
@@ -897,7 +897,7 @@ impl Hub {
         replaced.terms = terms;
         replaced.handing_over_to = None;
         name.clone_into(&mut replaced.address);
-        save(&self.path, &replaced)?;
+        self.store_state(&replaced)?;
         *state = replaced;
         self.note_handover(None);
         drop(state);
@@ -928,7 +928,7 @@ impl Hub {
             if term == state.terms.last().number && state.address != address {
                 let mut named = state.clone();
                 address.clone_into(&mut named.address);
-                save(&self.path, &named)?;
+                self.store_state(&named)?;
                 *state = named;
                 info!(
                     term,
@@ -948,7 +948,7 @@ impl Hub {
         replaced.role = Role::Replaced;
         replaced.handing_over_to = None;
         address.clone_into(&mut replaced.address);
-        save(&self.path, &replaced)?;
+        self.store_state(&replaced)?;
         *state = replaced;
         self.note_handover(None);
         drop(state);
@@ -1081,6 +1081,9 @@ fn replica_fields(report: &Report, field: &mut impl FnMut(&str, &dyn std::fmt::D
     }
     if let Some(old) = &report.old_primary_writes {
         field("old_primary_writes", old);
+    }
+    if report.unstored.is_some() {
+        field("state_unstored", &"true");
     }
     if let Some((old, _)) = &report.old_primary_unknown {
         field("old_primary_unknown", old);
@@ -1245,6 +1248,7 @@ mod tests {
             restored: (0, 0),
             replica_of: None,
             lacked: None,
+            unstored: None,
         };
         let line = show(&report);
         assert!(

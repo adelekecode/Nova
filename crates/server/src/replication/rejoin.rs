@@ -20,7 +20,7 @@ use tracing::{info, warn};
 use super::{
     CopyingFrom, Hub,
     aside::{self, NotSetAside},
-    copy, replica, save,
+    copy, replica,
 };
 use crate::commands::Refusal;
 
@@ -151,7 +151,7 @@ impl Hub {
         following.role = Role::Replica;
         following.handing_over_to = None;
         address.clone_into(&mut following.address);
-        save(&self.path, &following)?;
+        self.store_state(&following)?;
         *state = following;
         self.note_handover(None);
         drop(state);

@@ -531,7 +531,9 @@ takes over, or `handover=waiting` once it can't know whether one did, with `hand
 `handover_term`, the term in which that replica follows it again if it didn't take over. A new primary adds
 `old_primary_writes`, the address of the primary that it followed, if that one answered its call that it never began
 to hand over and still accepts writes, or `old_primary_unknown`, if it can't tell that one, as when it is an older
-build or its address can't be used, so that it isn't known whether it accepts writes. `replaced_changes` and `replaced_restored` count the files in
+build or its address can't be used, so that it isn't known whether it accepts writes. `state_unstored=true` shows while
+the file `REPLICATION` holds another role than the server keeps, which it writes again every second; see
+[the problem page](guides/problems/state-unstored.md). `replaced_changes` and `replaced_restored` count the files in
 `replaced/`. With [automatic failover](#automatic-failover), names that start with `failover` show its mode, the term, and
 the primary that the voters chose, `voters_reachable` how many of them answer, and `lease_ms` how much longer the lease
 of a primary lasts. The last failure, if any, comes at the end. It needs the right `admin`, and without the setting

@@ -46,7 +46,7 @@ use nova_replication::{
     failover::{Age, DataAge},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, futures::Notified, mpsc, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{SharedEngine, admin::Audit, commands::Refusal};
 
@@ -570,12 +570,24 @@ fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
                 %file,
                 error = format!("{error:#}"),
                 again = %again,
-                "the earlier state of replication can't be put back, so a restart reads the new one"
+                "the earlier state of replication can't be put back, so it is written again every second until it is"
             );
-            Err(error.context(format!(
-                "the earlier state couldn't be put back ({again}), so a restart reads the new one"
-            )))
+            let why = format!(
+                "{file} names another state than this server keeps, since it couldn't be put back after a change that \
+                 failed ({again}). It is written again every second until that works"
+            );
+            Err(error.context(NotStored(why)))
         }
+    }
+}
+
+/// Says that the file of the state of replication holds another state than the server keeps.
+#[derive(Debug)]
+struct NotStored(String);
+
+impl std::fmt::Display for NotStored {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
     }
 }
 
@@ -590,6 +602,10 @@ fn put_in_place(path: &Path, bytes: &[u8]) -> io::Result<io::Result<()>> {
     Ok(durable)
 }
 
+/// The file of the state of replication that tests can't put back, as on a disk that fails writes.
+#[cfg(test)]
+pub(super) static PUT_BACK_FAILS: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 /// What became of the earlier state of replication after the new one was in place but couldn't be made durable.
 enum PutBack {
     /// It is back in place, durably.
@@ -603,6 +619,15 @@ enum PutBack {
 /// Puts `before` back in place of the file at `path`, or removes the file if there was none. Puts it in place even if
 /// making it durable fails first, so that at least a restart reads it.
 fn put_back(path: &Path, before: Option<&[u8]>) -> PutBack {
+    #[cfg(test)]
+    if PUT_BACK_FAILS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_deref()
+        == Some(path)
+    {
+        return PutBack::Not(io::Error::other("tests make putting back fail"));
+    }
     let durable = match before {
         Some(before) => match put_in_place(path, before) {
             Ok(durable) => durable,
@@ -913,6 +938,9 @@ pub struct Hub {
     pub(super) free_bytes: std::sync::Mutex<Option<u64>>,
     /// Whether a trial of what taking over needs runs, so that no other begins meanwhile on the same file.
     pub(super) trial_running: AtomicBool,
+    /// Why `REPLICATION` holds another state than this server keeps, if it does: the earlier state couldn't be put back
+    /// after a change that failed. The state that it keeps is written again every second until that works.
+    unstored: Mutex<Option<String>>,
     /// Whether tests keep a replaced server from following the new primary by itself, which most tests of a replaced
     /// server need. It is true by default in tests: a replaced server then stays replaced, whatever the voters chose. A
     /// test of what a replaced server does by itself releases it with `let_rejoin` in the tests, as servers outside of
@@ -1022,6 +1050,7 @@ impl Hub {
             #[cfg(test)]
             free_bytes: std::sync::Mutex::new(None),
             trial_running: AtomicBool::new(false),
+            unstored: Mutex::new(None),
             #[cfg(test)]
             rejoin_held: AtomicBool::new(true),
             #[cfg(test)]
@@ -1157,7 +1186,7 @@ impl Hub {
         }
         let mut following = state.clone();
         address.clone_into(&mut following.address);
-        save(&self.path, &following)?;
+        self.store_state(&following)?;
         *state = following;
         drop(state);
         *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = Some(options);
@@ -1434,7 +1463,7 @@ impl Hub {
         }
         let mut forgot = state.clone();
         forgot.address.clear();
-        save(&self.path, &forgot)?;
+        self.store_state(&forgot)?;
         *state = forgot;
         Ok(())
     }
@@ -1455,6 +1484,56 @@ impl Hub {
         }
         self.successor
             .old_primary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Stores `state` as the state of replication, and notes whether `REPLICATION` holds another state than this server
+    /// keeps afterwards, which [`Self::store_again`] then mends.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `state` can't be stored for good.
+    fn store_state(&self, state: &ReplicationState) -> anyhow::Result<()> {
+        let stored = save(&self.path, state);
+        let mut unstored = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);
+        match &stored {
+            Ok(()) => *unstored = None,
+            Err(error) => {
+                if let Some(NotStored(why)) = error.downcast_ref::<NotStored>() {
+                    *unstored = Some(why.clone());
+                }
+            }
+        }
+        stored
+    }
+
+    /// Writes the state that this server keeps again if `REPLICATION` holds another one, as after a change that failed
+    /// and couldn't be put back. Writes a file, so it runs on a thread for blocking work.
+    pub(super) fn store_again(&self) {
+        if self
+            .unstored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        let state = self.lock_state();
+        if let Err(error) = self.store_state(&state) {
+            debug!(
+                error = format!("{error:#}"),
+                "can't write the state of replication again yet"
+            );
+        } else {
+            info!("the state of replication is stored again as this server keeps it");
+        }
+    }
+
+    /// Returns why `REPLICATION` holds another state than this server keeps, if it does.
+    pub fn unstored(&self) -> Option<String> {
+        self.unstored
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -1779,7 +1858,7 @@ impl Hub {
         if is_new || state.terms != terms {
             state.stream = stream;
             state.terms = terms;
-            save(&self.path, &state)?;
+            self.store_state(&state)?;
         }
         // It follows from where it is, so it gets no copy.
         *self.lock_copying_from() = None;
