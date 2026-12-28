@@ -504,6 +504,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A merge counts each series once in the memory Nova shows.** A merge counted 384 bytes for each series in each of the
+  segments it merged, so a series in six of them counted six times, and `nova_memory_bytes` showed about a gigabyte
+  too much while a large merge ran. What a merge holds is the index of the segment it writes, with one entry for each
+  series. It now counts as many as its largest segment has, and more as it writes them. When memory is shortest, points move to disk at once only if writing them fits, and that now goes by the right
+  number too. [Capacity](docs/guides/capacity.md)
 - **Many queries at once can't use up Nova's open files.** Each query opens up to 17 files, but only connections had
   handles set aside for them. With many connections and a low limit for open files, queries failed with `Too many open
   files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.
