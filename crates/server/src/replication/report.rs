@@ -403,6 +403,12 @@ impl Hub {
             )),
             Role::Replica => {
                 let following = self.primary_address();
+                if following.is_empty() {
+                    return Some(format!(
+                        "replica_of names {named}, but this replica follows no primary, since the address in \
+                         REPLICATION can't be one. REPLICA OF {named} makes it follow that server"
+                    ));
+                }
                 (following != named).then(|| {
                     format!(
                         "replica_of names {named}, but this replica follows {following}, as REPLICATION says: that \

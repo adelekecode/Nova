@@ -7702,3 +7702,107 @@ async fn a_refused_replica_keeps_the_points_that_its_primary_lost() {
     replica.stop().await;
     primary.stop().await;
 }
+
+/// Addresses that no primary can have, or that would change what `INFO`, `REPLICA`, or the log show.
+const NO_ADDRESSES: [&str; 11] = [
+    "",
+    "primary",
+    ":7422",
+    "[]:7422",
+    "primary:port",
+    "primary:70000",
+    "pri mary:7422",
+    "primary:7422\r\nrole:master",
+    "primary=1:7422",
+    "\u{1b}[2J:7422",
+    "pri\u{2028}mary:7422",
+];
+
+/// Names of containers and services, and IPv6 addresses with a zone, can be followed.
+#[test]
+fn an_address_has_a_host_and_a_port_and_nothing_that_changes_what_is_shown() {
+    for address in [
+        "127.0.0.1:7422",
+        "nova_primary:7422",
+        "nova-primary.svc.cluster.local:7422",
+        "[::1]:7422",
+        "[fe80::1%eth0]:7422",
+    ] {
+        super::check_address(address).unwrap();
+    }
+    for address in NO_ADDRESSES {
+        let error = super::check_address(address).unwrap_err().to_string();
+        assert!(
+            !error.contains(|character: char| character.is_control() || character == '\u{2028}'),
+            "{error}"
+        );
+        assert!(
+            error.contains("can't be the address of a primary"),
+            "{error}"
+        );
+    }
+}
+
+/// `replica_of` counts only until the role is stored, so an address that can't be followed is refused before, and a
+/// later start with a right one works without changing a file by hand.
+#[tokio::test]
+async fn a_replica_of_that_cant_be_followed_stores_nothing() {
+    let directory = data_directory();
+    for address in NO_ADDRESSES {
+        let settings = ReplicationSettings {
+            replica_of: Some(address.to_owned()),
+            ..ReplicationSettings::default()
+        };
+        let error = format!("{:#}", prepare(directory.path(), &settings).err().unwrap());
+        assert!(error.starts_with("replica_of names the primary"), "{error}");
+        let stored: Vec<_> = std::fs::read_dir(directory.path()).unwrap().collect();
+        assert!(stored.is_empty(), "{address:?}");
+    }
+    let (_engine, hub) = idle_replica(directory.path());
+    assert_eq!(hub.role(), Role::Replica);
+    assert_eq!(hub.primary_address(), "127.0.0.1:9");
+}
+
+/// A replica whose file names a primary that no address can be, as one from before the check may, starts as the
+/// replica that it is, follows nobody, and says how to go on. It never accepts writes.
+#[tokio::test]
+async fn a_stored_primary_that_cant_be_followed_leaves_a_replica_that_follows_nobody() {
+    let directory = data_directory();
+    let settings = ReplicationSettings {
+        replica_of: Some("127.0.0.1:9".to_owned()),
+        ..ReplicationSettings::default()
+    };
+    drop(prepare(directory.path(), &settings).unwrap().unwrap());
+    let path = directory.path().join(nova_replication::STATE_FILE_NAME);
+    let mut state = super::read_state(&path).unwrap().unwrap();
+    state.address = "primary:7422\r\nrole:master".to_owned();
+    super::save(&path, &state).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let (_engine, hub) = idle_replica(directory.path());
+    assert_eq!(hub.role(), Role::Replica);
+    assert!(hub.follow_options().is_none());
+    assert_eq!(hub.primary_address(), "");
+    let refusal = hub.refuse_changes().unwrap();
+    assert_eq!(refusal.code, "READ_ONLY");
+    let report = hub.report();
+    let failure = report.primary.as_ref().unwrap().failure.clone().unwrap();
+    assert!(failure.contains("REPLICA OF names one"), "{failure}");
+    assert!(
+        failure.contains("primary:7422\\r\\nrole:master"),
+        "{failure}"
+    );
+    let info = super::report::redis_info(Some(&hub)).unwrap();
+    assert!(
+        !info.contains("master_host") && !info.contains("role:master"),
+        "{info}"
+    );
+    let shown = super::promote::show(&report);
+    assert!(!shown.contains(['\r', '\n']), "{shown}");
+    assert!(shown.contains("primary= "), "{shown}");
+    // `REPLICA OF` is the way on, and the file stays as it was until then.
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let refused = hub.follow_other("pri mary:7422").await.unwrap_err();
+    assert_eq!(refused.code, "INVALID_ARGUMENT");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

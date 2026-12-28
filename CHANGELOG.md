@@ -545,6 +545,12 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A primary's address has a host and a port, and nothing else.** `replica_of`, `REPLICA OF`, and the voters refuse an
+  address with white space, control characters, or `=`, an empty host, or a port that isn't a number up to 65535. A
+  refused `replica_of` stores nothing, so the next start with a right one works. A replica whose `REPLICATION` names
+  such an address from before starts as a replica that follows no primary, says so in `REPLICA` and `/status`, and
+  follows again after `REPLICA OF`.
+
 - **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
   full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
   the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
