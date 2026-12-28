@@ -372,8 +372,13 @@ All six parts. Where the build differs from the text above, or the text left som
 - **Replicas.** A replica's `JOIN` says the newest kind of record that it can store, 2 from this build on. A primary
   refuses one that knows fewer with `REPLICA_TOO_OLD`, so replicas are upgraded before their primary, as
   [RFC 0021](0021-replication.md#servers-with-different-versions) describes.
-- **Not done here:** the fuzz targets with a long series, the test with the binary of an older build, and the memory
-  measurement of the longest series. They are tests, and change nothing in the format.
+- **Tests.** They change nothing in the format.
+  - Fuzzing with long series is done for segments: the target `segment` writes series with 12,800 bytes and with 256
+    labels. `wal_replay` and `wal_repair` don't reach them, because a frame that they make has at most 255 bytes.
+  - The test with the binary of an older build isn't written. `an_upgrade_on_a_full_disk_loses_nothing_and_goes_on_by_itself`
+    can open a database with a series of 12,288 bytes in an older build, if `NOVA_OLDER_SERVER` names one, but only in a
+    build that knows such series already.
+  - The memory of the longest series isn't measured.
 
 ## Open questions
 
