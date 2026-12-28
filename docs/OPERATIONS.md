@@ -407,8 +407,9 @@ The file has one JSON object per line, for the commands and not for refusals:
   out of a full disk. `/status` then has [a problem](guides/problems/audit-file-failed.md), and
   `nova_failing{task="audit_file"}` is 1.
 - When the server stops, it doesn't wait for the file. The last command may then only be in the log.
-- Nova creates it so that only its own user can read it. Its directory has to exist and mustn't be the data directory. The
-  file can't be a symbolic link. Each server needs one of its own.
+- Nova creates it so that only its own user can read it. Its directory has to exist and mustn't be the data directory.
+  Only Nova's user should be able to write to that directory, as whoever can could replace the file. The file can't be a
+  symbolic link, or have another name as well. Each server needs one of its own.
 - `nova-server repair --apply` and `nova-server restore` also add a line. They have no user and the number 0, and the
   result `FAILED` if they didn't succeed.
 
@@ -540,6 +541,7 @@ fast they do:
 | `nova_http_body_bytes` of `nova_http_body_limit_bytes` | How much memory [requests over HTTP](HTTP.md#memory-for-requests) hold, for the `part` `bodies` and for the `points` in them. Each has its own limit, which is less while memory is short |
 | `nova_http_bodies_without_room_total` | Requests over HTTP wait for others. Send fewer at once, or smaller ones, and always with `Content-Length` |
 | `nova_http_bodies_refused_total` | Requests over HTTP waited longer than `query_timeout_ms` and got the status 503. Prometheus sends them again, and other programs should too |
+| `nova_http_bodies_too_slow_total` | Bodies of requests over HTTP held their memory for as long as `client_idle_timeout_ms`, or less while memory is short, and hadn't arrived completely although other requests waited for room. They got the status 503 with the code `MEMORY_LIMIT` |
 
 `/status` has the same in the lines `connections`, `connections_over_limit`, `answers_waiting`,
 `request_buffers`, and `http_bodies`. For [users](#users) with limits of their own, there is the same by `user`.

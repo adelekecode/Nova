@@ -1,5 +1,21 @@
 //! How HTTP writes parameters.
 
+/// What a parameter takes besides the bytes of its name and value, once it is read: its place in the list, and the
+/// least that an allocator gives each of them.
+const PARAMETER_BYTES: usize = size_of::<(String, String)>() + 2 * 16;
+
+/// Returns at most how much memory [`parse_parameters`] takes for some text. Many short parameters take many times
+/// their bytes.
+pub fn parsed_bytes(text: &str) -> usize {
+    let count = text
+        .split('&')
+        .filter(|parameter| !parameter.is_empty())
+        .count();
+    count
+        .saturating_mul(PARAMETER_BYTES)
+        .saturating_add(text.len())
+}
+
 /// Reads the parameters of an address, or of a form. Returns `None` if one is malformed.
 pub fn parse_parameters(text: &str) -> Option<Vec<(String, String)>> {
     let parameters = text.split('&').filter(|parameter| !parameter.is_empty());

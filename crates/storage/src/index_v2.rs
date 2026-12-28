@@ -61,6 +61,73 @@ impl Section {
     }
 }
 
+/// How much of the sections is read at once to check them, before they are read into memory.
+const CHECK_PART_BYTES: u64 = 1 << 20;
+
+/// Checks the sections of a file that follow its blocks, a part at a time, before they are read into memory: that each
+/// and each page is intact, and that the file ends where the last page does. Then a damaged or foreign file takes no
+/// more memory than a part, whatever its header says. `read_at` reads the bytes of the file at an offset.
+///
+/// # Errors
+///
+/// Returns what `read_at` returns, or what `damaged` makes of a reason.
+pub fn check_sections<E>(
+    header: &Header,
+    mut read_at: impl FnMut(&mut [u8], u64) -> Result<(), E>,
+    damaged: impl Fn(&'static str) -> E,
+) -> Result<(), E> {
+    let tail = header.file_bytes.saturating_sub(header.blocks_end);
+    let mut part = vec![0; tail.min(CHECK_PART_BYTES) as usize];
+    let mut offset = header.blocks_end;
+    for section in [header.strings, header.series, header.pages] {
+        if checksum_of(&mut read_at, &mut part, offset, u64::from(section.len))? != section.checksum
+        {
+            return Err(damaged("index checksum mismatch"));
+        }
+        offset += u64::from(section.len);
+    }
+    // The pages follow, as the rows of the directory say, which are intact now.
+    let directory = offset - u64::from(header.pages.len);
+    let rows = u64::from(header.pages.len) / PAGE_ROW_BYTES as u64;
+    let mut row = [0; PAGE_ROW_BYTES];
+    for number in 0..rows {
+        read_at(&mut row, directory + number * PAGE_ROW_BYTES as u64)?;
+        let page = Page::decode(&row).map_err(&damaged)?;
+        let end = offset.checked_add(u64::from(page.stored.len));
+        if end.is_none_or(|end| end > header.file_bytes) {
+            return Err(damaged("directory does not match the length of the file"));
+        }
+        if checksum_of(&mut read_at, &mut part, offset, u64::from(page.stored.len))?
+            != page.stored.checksum
+        {
+            return Err(damaged("index checksum mismatch"));
+        }
+        offset += u64::from(page.stored.len);
+    }
+    if offset != header.file_bytes {
+        return Err(damaged("directory does not match the length of the file"));
+    }
+    Ok(())
+}
+
+/// Returns the checksum of `len` bytes from `start`, which are read a part at a time.
+fn checksum_of<E>(
+    read_at: &mut impl FnMut(&mut [u8], u64) -> Result<(), E>,
+    part: &mut [u8],
+    start: u64,
+    len: u64,
+) -> Result<u32, E> {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut offset = 0;
+    while offset < len {
+        let count = usize::try_from(len - offset).map_or(part.len(), |left| left.min(part.len()));
+        read_at(&mut part[..count], start + offset)?;
+        hasher.update(&part[..count]);
+        offset += count as u64;
+    }
+    Ok(hasher.finalize())
+}
+
 /// A row of the directory, about one page of up to [`PAGE_BLOCKS`] blocks.
 #[derive(Clone, Copy, Debug)]
 struct Page {
@@ -681,8 +748,8 @@ mod tests {
     use nova_types::SeriesKey;
 
     use super::{
-        Checksums, Header, IndexBuilder, MAX_NAMES_BYTES, MAX_STORED_SERIES_BYTES, Parts,
-        decode_series, write_varint,
+        CHECK_PART_BYTES, Checksums, Header, IndexBuilder, MAX_NAMES_BYTES,
+        MAX_STORED_SERIES_BYTES, Parts, Section, check_sections, decode_series, write_varint,
     };
     use crate::{BlockStats, index::BlockEntry};
 
@@ -730,6 +797,61 @@ mod tests {
             let found = decode_series(&header(2), &section.finish(), &names, Arc::new);
             assert_eq!(found.map(|series| series.len()), expected, "{order:?}");
         }
+    }
+
+    /// The sections of a file are checked before they are read, and only a part is read at once, whatever the header
+    /// says. The file has to end where they do.
+    #[test]
+    fn sections_are_checked_a_part_at_a_time() {
+        let mut index = IndexBuilder::default();
+        for metric in ["a", "b"] {
+            index.add(&metric.parse().unwrap(), vec![block()]);
+        }
+        let (header, sections) = index.encode(64).unwrap();
+        let file = [vec![0; 64], sections].concat();
+        let read = |file: &[u8], header: &Header| {
+            let read_at = |bytes: &mut [u8], offset: u64| {
+                let start = usize::try_from(offset).unwrap();
+                let part = file.get(start..start + bytes.len()).ok_or("past the end")?;
+                bytes.copy_from_slice(part);
+                Ok(())
+            };
+            check_sections(header, read_at, |reason| reason)
+        };
+        assert_eq!(read(&file, &header), Ok(()));
+        let longer = [&file[..], &[0]].concat();
+        let claims_longer = Header {
+            file_bytes: header.file_bytes + 1,
+            ..header
+        };
+        let expected = Err("directory does not match the length of the file");
+        assert_eq!(read(&longer, &claims_longer), expected);
+        let mut damaged = file.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(read(&damaged, &header), Err("index checksum mismatch"));
+
+        // A file that says that it is huge, and has nothing but zeros.
+        let huge = Header {
+            file_bytes: 1 << 40,
+            strings: Section {
+                len: 64 << 20,
+                checksum: 1,
+            },
+            ..header
+        };
+        let (mut largest, mut total) = (0, 0);
+        let read_at = |bytes: &mut [u8], _| {
+            largest = bytes.len().max(largest);
+            total += bytes.len();
+            bytes.fill(0);
+            Ok(())
+        };
+        let checked = check_sections(&huge, read_at, |reason| reason);
+        assert_eq!(checked, Err("index checksum mismatch"));
+        assert_eq!(
+            (u64::try_from(largest).unwrap(), total),
+            (CHECK_PART_BYTES, 64 << 20)
+        );
     }
 
     fn block() -> BlockEntry {

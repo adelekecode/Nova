@@ -8,7 +8,7 @@ use std::{
     fmt::{self, Write as _},
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Write as _},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
@@ -156,8 +156,13 @@ impl RecordFile {
                 created
             }
         };
-        if !file.metadata()?.is_file() {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(io::Error::other("it isn't a normal file"));
+        }
+        // Another name could lead to another file in the same way.
+        if metadata.nlink() > 1 {
+            return Err(io::Error::other("the file has another name as well"));
         }
         Ok(file)
     }

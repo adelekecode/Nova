@@ -900,7 +900,8 @@ impl<'a> Session<'a> {
         let wait = self.limits.query.timeout;
         let memory = &self.http.memory.bodies;
         let pressure = &self.services.monitor.pressure;
-        let received = body.read(max_bytes, memory, wait, pressure);
+        let patience = pressure.stall_timeout(self.limits.client_idle_timeout);
+        let received = body.read(max_bytes, memory, wait, patience, pressure);
         let mut received = received.await?;
         let text = String::from_utf8(std::mem::take(&mut received.bytes))
             .map_err(|_| Refusal::new("INVALID_TEXT", "the request is not valid UTF-8"))?;
@@ -1249,16 +1250,17 @@ mod tests {
         requests.map_or(0, |all| all.bodies.used() + all.points.used())
     }
 
-    /// In tests, all bodies together can take 8 MiB.
+    /// In tests, all bodies together can take 8 MiB. Each takes all that it says it has once some of it has arrived.
     #[tokio::test]
     async fn bodies_wait_for_memory() {
         let server = Server::start().await;
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
+        let start = head.to_owned() + &"x".repeat(64 * 1024 + 1);
         let started = Instant::now();
         let mut slow = Vec::new();
         for _ in 0..2 {
             let mut stream = TcpStream::connect(server.address).await.unwrap();
-            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(start.as_bytes()).await.unwrap();
             slow.push(stream);
         }
         sleep(Duration::from_millis(300)).await;
@@ -1474,7 +1476,8 @@ mod tests {
         assert!(answer.contains("NOPERM"), "{answer}");
     }
 
-    /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are.
+    /// Requests for Prometheus wait with the text of their parameters, however wide or deep these are. What is made of
+    /// the text counts as well, which for many short parameters is many times as much.
     #[tokio::test]
     async fn parameters_for_prometheus_count_until_it_is_their_turn() {
         let limits = ServerLimits {
@@ -1514,7 +1517,10 @@ mod tests {
         for (path, form, _) in &forms {
             streams.push(ask(path, form).await);
         }
-        let sent: usize = forms.iter().map(|(_, form, _)| form.len()).sum();
+        let sent = forms
+            .iter()
+            .map(|(_, form, _)| form.len() + super::text::parsed_bytes(form));
+        let sent: usize = sent.sum();
         let held = || reserved(&server);
         let is_counted = async {
             while held() != sent {
@@ -1548,8 +1554,9 @@ mod tests {
         server.monitor.pressure.fix_level(2);
         // More than there is now, so nothing else has room until this is too slow.
         let head = "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
+        let start = head.to_owned() + &"x".repeat(64 * 1024 + 1);
         let mut slow = TcpStream::connect(server.address).await.unwrap();
-        slow.write_all(head.as_bytes()).await.unwrap();
+        slow.write_all(start.as_bytes()).await.unwrap();
         sleep(Duration::from_millis(100)).await;
         let (answer, time) = server.write("a", 1).await;
         assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");

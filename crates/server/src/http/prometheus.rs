@@ -24,7 +24,7 @@ use tokio::task;
 
 use super::{
     Failure, MAX_BYTES_AT_ONCE, Session, TEXT,
-    body::{Answer, RequestBody, too_large},
+    body::{Answer, Patience, RequestBody, too_large},
     refuse_parameters,
     store::{Outcome, Piece, Source, Writer},
 };
@@ -82,12 +82,16 @@ impl Session<'_> {
             .reserve(compressed_size + expanded_size, wait, pressure)
             .await?;
         let for_compressed = for_both.split_off(expanded_size);
+        let patience = pressure.stall_timeout(self.limits.client_idle_timeout);
+        let patience = Patience::new(memory, patience);
         let too_long = || {
             refuse_body(Malformed(
                 "it is longer than it can be with the size that it announces",
             ))
         };
-        let compressed = body.rest(start, compressed_size, too_long).await?;
+        let compressed = body
+            .rest(start, compressed_size, too_long, &patience)
+            .await?;
         check_size(compressed.len(), expanded_size).map_err(refuse_body)?;
 
         // This goes on if the client leaves, and then still needs the memory.
