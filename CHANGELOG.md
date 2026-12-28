@@ -367,6 +367,9 @@ Nova has not had a release yet.
   never read while it was copied is noted there, as are those noted before. So a restore says which times are
   missing, and a replica that has these points keeps them. The database notes the block too, as a query does, and
   `/status` shows it.
+- **`nova repair` reads a block that the disk can't read again before it counts it as lost**, after pauses of up to
+  ten seconds, and says so while it waits. A repair leaves out only what the disk never read. After three segments
+  with such a block, blocks of the others are read again only once, without a pause.
 - **A backup or a copy of a dying disk waits for seconds, not minutes.** Once three segments had a part that the disk
   never read, parts of the others are read again only once, without a pause, and the log says so once.
 - **A block that the disk can't read is read again after a pause that starts at a second and doubles up to an

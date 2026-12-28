@@ -371,6 +371,15 @@ impl Engine {
     }
 }
 
+/// Says that a backup reads parts of segments again only once from now on, and returns true.
+fn tell_reads_again_only_once() -> bool {
+    warn!(
+        "the disk couldn't read parts of several segments, so the backup reads parts of the others again only once, \
+         without a pause, and leaves out those that it can't read then"
+    );
+    true
+}
+
 impl Shared {
     fn back_up(&self, directory: &Path, name: &str) -> Result<BackupReport, EngineError> {
         let started = Instant::now();
@@ -486,13 +495,11 @@ impl Shared {
             stopped?;
             if let Some(copied) = &copied {
                 self.note_lacking(&segment, &copied.lacking, &mut captured.gaps);
-                if copied.has_unread_part && writer.reads_again_only_once() && !is_told_once {
-                    is_told_once = true;
-                    warn!(
-                        "the disk couldn't read parts of several segments, so the backup reads parts of the others \
-                         again only once, without a pause, and leaves out those that it can't read then"
-                    );
-                }
+                // Once, when it begins.
+                is_told_once |= copied.has_unread_part
+                    && writer.reads_again_only_once()
+                    && !is_told_once
+                    && tell_reads_again_only_once();
             }
             if copied.is_some_and(|copied| !copied.is_original_usable) {
                 let path = segment.path();
@@ -508,16 +515,7 @@ impl Shared {
         // After the segments, so that the notes also name the blocks that the copy lacks.
         self.add_notes(&mut writer, &mut captured)?;
         let first_log = captured.state.first_log;
-        // Where the logs after the backup begin, if they have positions, as those of an archive have.
-        let first = logs::path(&self.directory, first_log);
-        if let Ok(Some(at)) = Wal::read_position(&first) {
-            let start = nova_storage::position::LogStart {
-                stream: at.stream,
-                term: (at.term_number, at.term_id),
-                position: at.position,
-            };
-            writer.add_position(&start).map_err(on_backup_disk)?;
-        }
+        self.add_position(&mut writer, first_log)?;
         let contents = writer.finish(captured.state).map_err(on_backup_disk)?;
         Ok(Attempt::Complete(BackupReport {
             first_log,
@@ -549,6 +547,20 @@ impl Shared {
                 writer.add_descriptions(&part).map_err(on_backup_disk)?;
                 self.check_backup_is_wanted()?;
             }
+        }
+        Ok(())
+    }
+
+    /// Adds where the logs after the backup begin, if they have positions, as those of an archive have.
+    fn add_position(&self, writer: &mut BackupWriter, first_log: u64) -> Result<(), EngineError> {
+        let first = logs::path(&self.directory, first_log);
+        if let Ok(Some(at)) = Wal::read_position(&first) {
+            let start = nova_storage::position::LogStart {
+                stream: at.stream,
+                term: (at.term_number, at.term_id),
+                position: at.position,
+            };
+            writer.add_position(&start).map_err(on_backup_disk)?;
         }
         Ok(())
     }

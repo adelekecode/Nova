@@ -58,6 +58,20 @@ pub fn inspect_segments(
     data_directory: impl AsRef<Path>,
     retention: Option<Retention>,
 ) -> Result<SegmentInspection, EngineError> {
+    inspect_segments_with(data_directory, retention, |_| ())
+}
+
+/// Does what [`inspect_segments`] does. A block that the disk can't read is read again after pauses, and before that
+/// `reading_again` gets the path of its segment, once for each segment. See [`nova_storage::check_segments_with`].
+///
+/// # Errors
+///
+/// Returns the same errors as [`inspect_segments`].
+pub fn inspect_segments_with(
+    data_directory: impl AsRef<Path>,
+    retention: Option<Retention>,
+    reading_again: impl FnMut(&Path),
+) -> Result<SegmentInspection, EngineError> {
     let data_directory = data_directory.as_ref();
     let (directory, lock) = lock_existing(data_directory)?;
     required::check(data_directory)?;
@@ -66,7 +80,7 @@ pub fn inspect_segments(
     let cutoffs = Cutoffs::new(rules.get(), system_time());
     let deletions = Deletions::load(data_directory)?;
     let segments = with_deleted_points(&deletions, |deleted| {
-        nova_storage::check_segments(&directory, |key| cutoffs.of(key), deleted)
+        nova_storage::check_segments_with(&directory, |key| cutoffs.of(key), deleted, reading_again)
     })?;
     Ok(SegmentInspection {
         directory,

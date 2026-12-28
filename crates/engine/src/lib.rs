@@ -135,7 +135,7 @@ pub use rollups::{
     MAX_ROLLUPS, Rollup, RollupFunctions, RollupOutput, RollupStatus, SeriesRule, SeriesRules,
 };
 use rollups::{Roller, RollupSignals, Rollups, WaitingRound};
-pub use segments::{SegmentInspection, inspect_segments, list_segments};
+pub use segments::{SegmentInspection, inspect_segments, inspect_segments_with, list_segments};
 pub use snapshot::{Hint, Reading, SeriesFilter, Snapshot, SnapshotPoints, SnapshotReader};
 use thiserror::Error;
 pub use told::{NamesFile, text_for_clients};

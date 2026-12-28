@@ -97,7 +97,7 @@ pub use nova_wal::{
 pub use repair::{
     CheckedSegment, DeletedPoints, EarlierValues, LiveSegment, LossNotes, LostBlock,
     MigratedSegment, MisdescribedBlock, RepairedSegment, SegmentCheck, check_segments,
-    live_segments, migrate_segment, repair_segments,
+    check_segments_with, live_segments, migrate_segment, repair_segments,
 };
 pub use restore::RestoreWriter;
 pub use rollups::{DeletedValues, RollupFunctions, RollupOutput, RollupProgress, StoredRollup};
