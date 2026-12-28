@@ -13,8 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_engine::{Engine, EngineLimits, MemoryLimits, list_segments};
-use nova_types::{Point, SeriesKey};
+use nova_engine::{
+    Description, Engine, EngineLimits, MemoryLimits, Rollup, RollupFunctions, RollupOutput,
+    list_segments,
+};
+use nova_types::{Point, Retention, Selector, SeriesKey};
 use nova_wal::to_earlier_format;
 use support::ServerProcess;
 use tempfile::{TempDir, tempdir};
@@ -32,11 +35,25 @@ fn run(data_directory: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nova-server"))
         .env_clear()
         .env("NO_COLOR", "1")
+        // Another server on this machine can use the usual port.
+        .env("NOVA_LISTEN", "127.0.0.1:0")
         .args(arguments)
         .arg("--data-dir")
         .arg(data_directory)
         .output()
         .unwrap()
+}
+
+fn rollup_of_cpu() -> Rollup {
+    let selector: Selector = "cpu".parse().unwrap();
+    Rollup {
+        name: Rollup::default_name(&selector.metric, 60_000),
+        selector,
+        width_ms: 60_000,
+        functions: RollupFunctions::ALL,
+        retention: Retention::FOREVER,
+        output: RollupOutput::Named,
+    }
 }
 
 /// Creates a database of three writes whose second write is damaged.
@@ -534,6 +551,7 @@ fn a_lost_file_of_limits_can_be_given_up() {
         engine
             .set_retention("cpu".parse().unwrap(), retention)
             .unwrap();
+        engine.set_rollup(rollup_of_cpu()).unwrap();
         drop(engine);
         fs::write(directory.path().join("nova.wal"), &damaged).unwrap();
         fs::read(&path).unwrap()
@@ -559,16 +577,90 @@ fn a_lost_file_of_limits_can_be_given_up() {
     let (status, output) = run(&[&apply[..], &["--retention", "30d"]].concat());
     assert_eq!(status, Some(0), "{output}");
     assert!(output.contains("which is 30d here"), "{output}");
+    assert!(output.contains("and all rollups"), "{output}");
+    assert!(output.contains("AS <name>"), "{output}");
     assert!(path.exists() && logs() == damaged);
     assert_eq!(run(&["repair", "--apply"]).0, Some(0));
     let engine = Engine::open(directory.path()).unwrap();
     assert!(engine.retention_rules().is_empty());
+    assert!(engine.rollups().is_empty());
     drop(engine);
 
     // Deleted points would be visible again, so there is no such way for them.
     let (status, output) = run(&["repair", "--without", "DELETIONS", "--apply"]);
     assert_eq!(status, Some(2), "{output}");
     assert!(output.contains("invalid value"), "{output}");
+}
+
+/// Whatever is lost, a start that is refused and names a command works after exactly that command.
+#[test]
+fn a_command_that_a_refused_start_names_helps() {
+    let _alone = run_alone();
+    for lost in [
+        &["RULES"][..],
+        &["DESCRIPTIONS"],
+        &["RULES", "DESCRIPTIONS"],
+    ] {
+        let directory = tempdir().unwrap();
+        let series = |name: &str| name.parse::<SeriesKey>().unwrap();
+        let engine = Engine::open(directory.path()).unwrap();
+        let limit: Retention = "900y".parse().unwrap();
+        engine.set_retention("cpu".parse().unwrap(), limit).unwrap();
+        engine.set_rollup(rollup_of_cpu()).unwrap();
+        let description = Description {
+            retention: Some(limit),
+            labels: vec![("host".to_owned(), "a".to_owned())],
+        };
+        engine.create_series(series("mem"), description).unwrap();
+        for timestamp in [100, 200, 300] {
+            let point = Point::new(timestamp, 1.5);
+            engine.write(series("cpu"), &point).unwrap();
+        }
+        engine.delete_series(series("cpu"), 100, 100).unwrap();
+        drop(engine);
+        for file in lost {
+            fs::remove_file(directory.path().join(file)).unwrap();
+            fs::remove_file(directory.path().join(format!("{file}.2"))).unwrap();
+        }
+
+        // Without the lines of the log before it, which have the time.
+        let refusal = || {
+            let output = run(directory.path(), &[]);
+            assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+            let text = text(&output);
+            let start = text.find("Error: ").unwrap_or_else(|| panic!("{text}"));
+            text[start..].to_owned()
+        };
+        for _ in lost {
+            let refused = refusal();
+            let named = refused.split('`').nth(1).unwrap();
+            let command: Vec<_> = named.split(' ').collect();
+            assert_eq!(command[0], "nova-server", "{refused}");
+            // Without `--apply`, it only says what would be lost.
+            let (last, preview) = command[1..].split_last().unwrap();
+            assert_eq!(*last, "--apply");
+            let output = run(directory.path(), preview);
+            assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+            let has_rollup = text(&output).contains("The database has 1 rollup.");
+            assert_eq!(has_rollup, named.contains("RULES"), "{}", text(&output));
+            assert_eq!(refusal(), refused);
+
+            let output = run(directory.path(), &command[1..]);
+            assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        }
+        for _ in 0..2 {
+            let engine = Engine::open(directory.path()).unwrap_or_else(|error| {
+                panic!("without {lost:?}, still refused after the command: {error}")
+            });
+            let points = engine.range(&series("cpu"), 0, 1_000).unwrap();
+            assert_eq!(points.iter().count(), 2);
+            let is_lost = |file: &str| lost.contains(&file);
+            assert_eq!(engine.retention_rules().is_empty(), is_lost("RULES"));
+            assert_eq!(engine.rollups().is_empty(), is_lost("RULES"));
+            let description = engine.description(&series("mem"));
+            assert_eq!(description.is_none(), is_lost("DESCRIPTIONS"));
+        }
+    }
 }
 
 /// Without a backup, somebody can decide that nobody waits for a lost segment anymore.

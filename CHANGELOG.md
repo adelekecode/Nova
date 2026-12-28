@@ -545,6 +545,8 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **`nova-server repair --without RULES --apply` also gives up the rollups.** The database can be opened afterwards, as
+  one without rollups could already. The values of the rollups stay as ordinary series, and `repair` says how to go on.
 - **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
   full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
   the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,

@@ -137,6 +137,8 @@ Restore the file from a backup. If there is none, you can give up what was in it
 1. If it is damaged, move it out of the data directory.
 2. Run `nova-server repair --without RULES` with the settings of the server, or `--without DESCRIPTIONS` for the other
    file. This says what is lost and changes nothing. With `--apply`, it puts an empty file in the place of the missing one.
+   `RULES` also has the [rollups](COMMANDS.md#rollups), which are lost with it. Their values stay, as ordinary series that
+   nothing updates. To calculate new ones, set each rollup again with another name (`AS`).
 3. Start the server with a `retention` that is long enough, and set the limits again. Labels of series that Redis clients
    had created are lost with `DESCRIPTIONS`, and series that have points can't get any again.
 

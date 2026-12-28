@@ -139,12 +139,17 @@ pub fn run_without(
         );
     };
     let lost = match file {
-        LimitFile::Rules => "all limits set with RETENTION SET",
+        LimitFile::Rules => "all limits set with RETENTION SET, and all rollups",
         LimitFile::Descriptions => {
             "all limits and labels that series were given with TS.CREATE or TS.ADD"
         }
     };
     println!("{file} is missing in {}.", data_directory.display());
+    match missing.rollups()? {
+        0 => {}
+        1 => println!("The database has 1 rollup. Its name was only in this file."),
+        many => println!("The database has {many} rollups. Their names were only in this file."),
+    }
     println!();
     if !apply {
         println!("If you have a backup, restore the file from there.");
@@ -164,6 +169,13 @@ pub fn run_without(
     println!(
         "before you start the server, since it deletes older points, and then set the limits again."
     );
+    if file == LimitFile::Rules {
+        println!();
+        println!(
+            "The values of rollups stay, as ordinary series that nothing updates. To calculate new ones, set each"
+        );
+        println!("rollup again with another name: ROLLUP SET <selector> EVERY <width> AS <name>.");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
