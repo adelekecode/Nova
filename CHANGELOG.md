@@ -357,6 +357,9 @@ Nova has not had a release yet.
   has its name and the reason, such as `I/O error on 00000000000000000017.seg: Too many open files`, in every protocol.
   The log has the whole path, at most once a minute for each file, and `left_out` counts the errors in between. Answers to
   commands that need the right `admin`, and `/status`, still have paths. [Error codes](docs/COMMANDS.md#formats-and-limits)
+- **Administrative commands of many clients don't wait in line for `audit_file`.** Lines that arrive while the disk
+  synchronizes others are written together, with one synchronization instead of one each. As before, a line is on the
+  disk before its client has the answer, and the lines keep their order. [Who did what](docs/OPERATIONS.md#who-did-what)
 - **Writes go on while a new log begins.** Nova begins a new log when the old one is full, and also for some commands.
   Before, all writes waited until the old log was on the disk. Now the new log takes them meanwhile, so with `fast` they
   don't wait for that. With `always` and `group`, a write is still confirmed only once both logs are durable up to it.

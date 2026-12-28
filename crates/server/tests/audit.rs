@@ -10,6 +10,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output},
+    thread,
 };
 
 use serde_json::Value;
@@ -80,6 +81,42 @@ fn a_command_is_in_the_file_once_it_is_answered() {
     assert!(repaired.status.success(), "{shown}");
     let last = entries(&file).pop().unwrap();
     assert_eq!(last, ("repair --apply".to_owned(), "OK".to_owned()));
+}
+
+/// Lines of several clients are written together, but each is still there before its own client has the answer.
+#[test]
+fn commands_of_many_clients_are_in_the_file_once_they_are_answered() {
+    const CLIENTS: usize = 12;
+    const EACH: usize = 15;
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("audit.json");
+    let data = directory.path().join("data");
+    let mut server = ServerProcess::spawn_with(&data, &["--audit-file", file.to_str().unwrap()]);
+    let address = server.wait_until_ready();
+    assert_eq!(ask(address, "WRITE cpu 1 48.25"), "OK");
+    thread::scope(|scope| {
+        for client in 0..CLIENTS {
+            let file = &file;
+            scope.spawn(move || {
+                for number in 0..EACH {
+                    let command = format!("DELETE cpu {client} {}", 100 + number);
+                    assert_eq!(ask(address, &command), "OK");
+                    // The end of the file may be a line that is being written.
+                    let text = fs::read_to_string(file).unwrap();
+                    let entry = format!(r#""command":"{command}","result":"OK"}}"#);
+                    assert!(text.contains(&(entry + "\n")), "{command}");
+                }
+            });
+        }
+    });
+    server.kill();
+    let text = fs::read_to_string(&file).unwrap();
+    let numbers = text.lines().map(|line| {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        usize::try_from(entry["number"].as_u64().unwrap()).unwrap()
+    });
+    // Once each, and in the order of the record.
+    assert!(numbers.eq(1..=CLIENTS * EACH));
 }
 
 #[test]

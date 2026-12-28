@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Write as _},
     os::unix::fs::{MetadataExt, symlink},
     path::Path,
     sync::mpsc,
@@ -10,11 +10,30 @@ use std::{
 
 use tempfile::tempdir;
 
-use super::{MAX_WAITING_BYTES, PATIENCE, RecordFile, State, Writer, lock, to_json};
+use super::{Added, MAX_WAITING_BYTES, PATIENCE, RecordFile, State, Writer, append, lock, to_json};
 use crate::admin::{Client, Entry, Text};
 
 fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
+}
+
+/// Adds one line.
+fn add(file: &RecordFile, line: &str) -> io::Result<()> {
+    let Added { written, failure } = file.add(&[line.to_owned()]);
+    match failure {
+        None => {
+            assert_eq!(written, 1);
+            Ok(())
+        }
+        Some((lines, error)) => {
+            assert_eq!((written, lines), (0, 1));
+            Err(error)
+        }
+    }
+}
+
+fn lines(numbers: std::ops::Range<usize>) -> Vec<String> {
+    numbers.map(|number| format!("line {number:04}")).collect()
 }
 
 fn wait_until(mut is_true: impl FnMut() -> bool) {
@@ -66,7 +85,7 @@ fn an_entry_is_one_object_of_json() {
 fn only_its_owner_can_read_the_file() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("audit.json");
-    RecordFile::new(path.clone(), 1000).add("a").unwrap();
+    add(&RecordFile::new(path.clone(), 1000), "a").unwrap();
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     assert_eq!(read(&path), "a\n");
 }
@@ -77,7 +96,7 @@ fn a_full_file_makes_way_for_a_new_one() {
     let path = directory.path().join("audit.json");
     let file = RecordFile::new(path.clone(), 100);
     for number in 0..40 {
-        file.add(&format!("line {number:04}")).unwrap();
+        add(&file, &format!("line {number:04}")).unwrap();
         for path in [path.clone(), file.earlier()] {
             let length = fs::metadata(path).map_or(0, |file| file.len());
             assert!(length <= 100, "{length}");
@@ -100,8 +119,8 @@ fn a_line_that_was_cut_off_doesnt_spoil_the_next() {
     let path = directory.path().join("audit.json");
     fs::write(&path, "whole\nhal").unwrap();
     let file = RecordFile::new(path.clone(), 1000);
-    file.add("next").unwrap();
-    file.add("last").unwrap();
+    add(&file, "next").unwrap();
+    add(&file, "last").unwrap();
     assert_eq!(read(&path), "whole\nhal\nnext\nlast\n");
 }
 
@@ -110,9 +129,9 @@ fn a_file_that_was_moved_away_is_created_again() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("audit.json");
     let file = RecordFile::new(path.clone(), 1000);
-    file.add("a").unwrap();
+    add(&file, "a").unwrap();
     fs::rename(&path, directory.path().join("moved")).unwrap();
-    file.add("b").unwrap();
+    add(&file, "b").unwrap();
     assert_eq!(read(&path), "b\n");
 }
 
@@ -126,17 +145,14 @@ fn links_and_directories_are_refused() {
     let file = RecordFile::new(path.clone(), 1000);
     // One that leads nowhere mustn't create anything either.
     symlink(&target, &path).unwrap();
-    file.add("a").unwrap_err();
+    add(&file, "a").unwrap_err();
     assert!(!target.exists());
     fs::write(&target, "untouched").unwrap();
-    file.add("a").unwrap_err();
+    add(&file, "a").unwrap_err();
     assert_eq!(read(&target), "untouched");
-    RecordFile::new(directory.path().to_owned(), 1000)
-        .add("a")
-        .unwrap_err();
-    RecordFile::new("/dev/null".into(), 1000)
-        .add("a")
-        .unwrap_err();
+    for path in [directory.path(), Path::new("/dev/null")] {
+        add(&RecordFile::new(path.to_owned(), 1000), "a").unwrap_err();
+    }
 }
 
 #[test]
@@ -155,17 +171,149 @@ fn a_problem_is_reported_until_a_line_is_written() {
     assert_eq!(read(&path), "b\n");
 }
 
+#[test]
+fn many_lines_go_through_as_many_files_as_they_need() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("audit.json");
+    let file = RecordFile::new(path.clone(), 100);
+    let all = lines(0..23);
+    let (mut rest, mut kept) = (&all[..], Vec::new());
+    while !rest.is_empty() {
+        let added = file.add(rest);
+        assert!(added.failure.is_none() && added.written > 0);
+        rest = &rest[added.written..];
+        let text = read(&path);
+        assert!(text.len() <= 100, "{}", text.len());
+        kept.extend(text.lines().map(str::to_owned));
+    }
+    // 10 bytes each, so three files, and only the last two of them are kept.
+    assert_eq!(kept, all);
+    assert_eq!(read(&file.earlier()).lines().count(), 10);
+    assert_eq!(read(&path).lines().count(), 3);
+    // One that is longer than a file has one of its own.
+    add(&file, &"x".repeat(200)).unwrap();
+    assert_eq!(read(&path).len(), 201);
+}
+
+/// A disk that becomes full keeps the lines that are in the file whole, wherever it stops.
+#[test]
+fn a_full_disk_cuts_no_line() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("audit.json");
+    let (text, ends) = ("\none\ntwo\nthree\n", [5, 9, 15]);
+    for room in 0..=text.len() {
+        fs::write(&path, "hal").unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let shared = file.try_clone().unwrap();
+        let mut left = room;
+        let (whole, error) = append(&shared, 3, text, &ends, |part| {
+            // In small parts, as a disk may do.
+            let bytes = part.len().min(left).min(4);
+            if bytes == 0 {
+                return Err(ErrorKind::StorageFull.into());
+            }
+            left -= bytes;
+            file.write(&part[..bytes])
+        });
+        let expected = ends.iter().filter(|end| **end <= room).count();
+        assert_eq!(whole, expected, "{room}");
+        assert_eq!(error.is_none(), room == text.len(), "{room}");
+        let end = whole.checked_sub(1).map_or(0, |last| ends[last]);
+        assert_eq!(read(&path), format!("hal{}", &text[..end]), "{room}");
+    }
+}
+
+/// While one line is written, others arrive. They are written together, and in their order.
+#[test]
+fn lines_that_wait_are_written_together() {
+    let (go_on, blocked) = mpsc::channel::<()>();
+    let (sender, calls) = mpsc::channel::<Vec<String>>();
+    let writer = Writer::start_with("audit.json".into(), move |lines| {
+        if !lines.is_empty() {
+            sender.send(lines.to_vec()).unwrap();
+            let _ = blocked.recv();
+        }
+        Added::all(lines)
+    });
+    let first = writer.add_line("first".to_owned()).unwrap();
+    let wait = Duration::from_secs(20);
+    assert_eq!(calls.recv_timeout(wait).unwrap(), ["first"]);
+    let mut waiting: Vec<_> = lines(0..100)
+        .into_iter()
+        .map(|line| writer.add_line(line).unwrap())
+        .collect();
+    go_on.send(()).unwrap();
+    first.blocking_recv().unwrap();
+    assert_eq!(calls.recv_timeout(wait).unwrap(), lines(0..100));
+    // None has its answer before all of them are on the disk.
+    for written in &mut waiting {
+        written.try_recv().unwrap_err();
+    }
+    go_on.send(()).unwrap();
+    for written in waiting {
+        written.blocking_recv().unwrap();
+    }
+    assert_eq!(calls.try_recv().ok(), None);
+    assert_eq!(lock(&writer.state).waiting_bytes, 0);
+}
+
+/// Each line ends in one way: those before the one that fails are written, and those after it are tried again.
+#[test]
+fn a_line_that_fails_takes_no_other_with_it() {
+    let (go_on, blocked) = mpsc::channel::<()>();
+    let (sender, calls) = mpsc::channel::<usize>();
+    let mut results = [(1, 0), (2, 1), (0, 3), (4, 0)].into_iter();
+    let writer = Writer::start_with("audit.json".into(), move |lines| {
+        if lines.is_empty() {
+            return Added::all(lines);
+        }
+        sender.send(lines.len()).unwrap();
+        let _ = blocked.recv();
+        let (written, failed) = results.next().unwrap();
+        let failure = (failed > 0).then(|| (failed, ErrorKind::StorageFull.into()));
+        Added { written, failure }
+    });
+    let first = writer.add_line("first".to_owned()).unwrap();
+    let wait = Duration::from_secs(20);
+    assert_eq!(calls.recv_timeout(wait).unwrap(), 1);
+    let mut waiting: Vec<_> = lines(0..10)
+        .into_iter()
+        .map(|line| writer.add_line(line).unwrap())
+        .collect();
+    go_on.send(()).unwrap();
+    first.blocking_recv().unwrap();
+    let mut left = calls.recv_timeout(wait).unwrap();
+    assert_eq!(left, 10);
+    let mut lacks = Vec::new();
+    for done in [3, 3] {
+        go_on.send(()).unwrap();
+        left -= done;
+        assert_eq!(calls.recv_timeout(wait).unwrap(), left);
+        for written in waiting.drain(..done) {
+            written.blocking_recv().unwrap();
+        }
+        waiting[0].try_recv().unwrap_err();
+        lacks.push(lock(&writer.state).missing);
+    }
+    assert_eq!(lacks, [1, 4]);
+    assert!(writer.problem().unwrap().ends_with("only the log has: 4"));
+    go_on.send(()).unwrap();
+    for written in waiting {
+        written.blocking_recv().unwrap();
+    }
+    assert_eq!(writer.problem(), None);
+    assert_eq!(lock(&writer.state).waiting_bytes, 0);
+}
+
 /// Whoever hands over a line never waits, and nothing grows without a limit.
 #[test]
 fn a_disk_that_hangs_holds_up_nobody_else() {
     let (go_on, blocked) = mpsc::channel::<()>();
-    let writer = Writer::start_with("audit.json".into(), move |line| {
-        if line.is_some() {
-            blocked
-                .recv()
-                .map_err(|_| io::Error::from(ErrorKind::TimedOut))?;
+    let writer = Writer::start_with("audit.json".into(), move |lines| {
+        if !lines.is_empty() {
+            let _ = blocked.recv();
         }
-        Ok(())
+        Added::all(lines)
     });
     let mut first = writer.add_line("first".to_owned()).unwrap();
     // The file was opened, so what waits is the line.
@@ -195,8 +343,8 @@ fn a_disk_that_hangs_holds_up_nobody_else() {
     assert!(waiting_bytes <= MAX_WAITING_BYTES, "{waiting_bytes}");
     assert_eq!(missing, 7);
 
-    // It answers again, and writes what waited.
-    for _ in 0..5 {
+    // It answers again, and writes what waited, all at once.
+    for _ in 0..2 {
         go_on.send(()).unwrap();
     }
     first.blocking_recv().unwrap();

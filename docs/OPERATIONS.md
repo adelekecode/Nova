@@ -399,7 +399,7 @@ The file has one JSON object per line, for the commands and not for refusals:
 ```
 
 - **A line is on the disk before the client has its answer.** Only the client of that command waits for it. Points are
-  written and read as before.
+  written and read as before. Lines of several clients that wait at the same time share one synchronization.
 - **It takes a limited amount of space.** Before it would grow beyond `audit_file_bytes`, it gets `.1` at the end of its
   name, in place of an earlier one. So keep room for twice as much, or let another program move it away earlier. Nova
   creates a new one by itself.
