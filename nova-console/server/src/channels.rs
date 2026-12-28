@@ -24,7 +24,6 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tracing::warn;
 use url::Url;
 use uuid::Uuid;
 
@@ -35,19 +34,20 @@ use crate::{
     databases::check_name,
     error::{ApiError, ApiResult, Body},
     secret, time,
-    together::together,
 };
 
 const MOST: i64 = 10;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the name of a webhook can take to be looked up.
+const LOOKUP: Duration = Duration::from_secs(5);
+/// Longer than any message is on its way.
+pub const LONGEST_SEND: Duration = Duration::from_secs(20);
 /// A channel can be tested again after this. Discord and Slack stop taking messages from somebody who sends too many,
 /// and the alerts of everybody come from the same address.
 const PAUSE: Duration = Duration::from_secs(5);
 /// One account can send so many tests within a minute, whatever channels it has.
 const TESTS: usize = 10;
 const MINUTE: Duration = Duration::from_secs(60);
-/// Channels told at the same time about one change.
-const AT_ONCE: usize = 4;
 const RED: u32 = 0x00e5_484d;
 const GREEN: u32 = 0x0030_a46c;
 
@@ -88,18 +88,26 @@ impl Change {
     }
 }
 
-/// What a rule tells its channels after one check.
+/// What a rule tells one of its channels.
 pub struct Notice {
+    /// The same in every attempt, so that a receiver can tell if it had this one before.
+    pub id: Uuid,
     pub alert: Uuid,
     pub name: String,
     pub sentence: String,
     pub condition: Condition,
     pub database: Uuid,
     pub database_name: String,
+    /// How many series fired and resolved. Of a very large number, `changes` only has some.
+    pub fired: usize,
+    pub resolved: usize,
     pub changes: Vec<Change>,
-    /// Series named in a message. The rest are counted.
-    pub named: usize,
+    /// When it was found.
+    pub at: i64,
 }
+
+/// What a message for people names at most. The rest are counted.
+const NAMED: usize = 10;
 
 pub async fn list(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Value>> {
     let client = app.postgres.get().await?;
@@ -198,6 +206,13 @@ pub async fn delete(
             &[&id],
         )
         .await?;
+    transaction
+        .execute(
+            "UPDATE alert_messages SET state = 'failed', reason = 'the channel was deleted'
+             WHERE channel_id = $1 AND state = 'waiting'",
+            &[&id],
+        )
+        .await?;
     transaction.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -261,7 +276,9 @@ pub async fn test(
     let body = test_message(kind, &link);
     send(&app, kind, &url, &secret, &body)
         .await
-        .map_err(|problem| ApiError::invalid(format!("The message wasn't accepted: {problem}")))?;
+        .map_err(|refusal| {
+            ApiError::invalid(format!("The message didn't arrive: {}.", refusal.reason))
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -283,49 +300,21 @@ fn test_message(kind: Kind, link: &str) -> Value {
     }
 }
 
-/// Tells each channel of a rule what changed. A channel that fails is noted, and the others are still told.
-pub async fn notify(app: &Arc<App>, owner: Uuid, ids: &[Uuid], notice: &Notice) {
-    let rows = async {
-        let client = app.postgres.get().await?;
-        let rows = client
-            .query(
-                "SELECT kind, url, secret FROM channels WHERE user_id = $1 AND id = ANY($2)",
-                &[&owner, &ids],
-            )
-            .await?;
-        anyhow::Ok(rows)
-    };
-    let rows = match rows.await {
-        Ok(rows) => rows,
-        Err(error) => {
-            warn!(
-                error = format!("{error:#}"),
-                "an alert's channels couldn't be read"
-            );
-            return;
-        }
-    };
+/// Sends what a rule found to one of its channels.
+pub async fn tell(
+    app: &App,
+    kind: &str,
+    url: &str,
+    secret: &str,
+    notice: &Notice,
+) -> Result<(), Refusal> {
+    let kind = Kind::parse(kind).ok_or_else(|| Refusal::last("its kind isn't known"))?;
     let link = format!("{}/app/{}/alerts", app.config.web_origin(), notice.database);
-    let sends = rows.iter().filter_map(|row| {
-        let kind = Kind::parse(row.get(0))?;
-        let (url, secret): (String, String) = (row.get(1), row.get(2));
-        let body = message(kind, notice, &link);
-        Some(async move {
-            if let Err(problem) = send(app, kind, &url, &secret, &body).await {
-                warn!(alert = %notice.alert, ?kind, problem, "an alert wasn't delivered");
-            }
-        })
-    });
-    together(AT_ONCE, sends.collect()).await;
+    send(app, kind, url, secret, &message(kind, notice, &link)).await
 }
 
 fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
-    let fired = notice
-        .changes
-        .iter()
-        .filter(|change| change.is_firing)
-        .count();
-    let resolved = notice.changes.len() - fired;
+    let (fired, resolved) = (notice.fired, notice.resolved);
     let headline = match (fired, resolved) {
         (_, 0) => format!("🔴 {} is firing", notice.name),
         (0, _) => format!("✅ {} resolved", notice.name),
@@ -334,7 +323,7 @@ fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
     let lines: Vec<String> = notice
         .changes
         .iter()
-        .take(notice.named)
+        .take(NAMED)
         .map(|change| {
             let state = if change.is_firing {
                 "firing"
@@ -350,7 +339,7 @@ fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
             )
         })
         .collect();
-    let more = notice.changes.len().saturating_sub(notice.named);
+    let more = (fired + resolved).saturating_sub(lines.len());
     let mut text = lines.join("\n");
     if more > 0 {
         text.push_str(&format!("\nand {more} more"));
@@ -366,7 +355,7 @@ fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
                 "description": format!("When {sentence}.\n```\n{text}\n```"),
                 "color": if fired > 0 { RED } else { GREEN },
                 "footer": { "text": notice.database_name },
-                "timestamp": iso(time::now()),
+                "timestamp": iso(notice.at),
             }],
         }),
         Kind::Slack => json!({
@@ -380,6 +369,7 @@ fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
         }),
         Kind::Webhook => json!({
             "type": if fired > 0 { "alert.fired" } else { "alert.resolved" },
+            "id": notice.id,
             "alert": { "id": notice.alert, "name": notice.name, "condition": notice.sentence },
             "database": { "id": notice.database, "name": notice.database_name },
             "changes": notice.changes.iter().map(|change| json!({
@@ -387,7 +377,8 @@ fn message(kind: Kind, notice: &Notice, link: &str) -> Value {
                 "value": change.value,
                 "state": if change.is_firing { "firing" } else { "resolved" },
             })).collect::<Vec<_>>(),
-            "at": time::now(),
+            "more": fired + resolved - notice.changes.len(),
+            "at": notice.at,
             "url": link,
         }),
     }
@@ -402,7 +393,7 @@ fn for_slack(text: &str) -> String {
 
 /// At most this much of a text, in the units that Discord counts. It refuses a message that is too long, and then nobody
 /// would hear of the alert. The cut is never inside of a character, or of an escape such as `\n` or `\u{1b}`.
-fn short(text: &str, most: usize) -> String {
+pub fn short(text: &str, most: usize) -> String {
     let (mut units, mut end) = (0, 0);
     while end < text.len() {
         let part = &text[end..end + part_length(&text[end..])];
@@ -449,18 +440,68 @@ fn signature(secret: &str, seconds: i64, body: &[u8]) -> Result<String, String> 
     Ok(format!("t={seconds},v1={hex}"))
 }
 
-async fn send(app: &App, kind: Kind, url: &str, secret: &str, body: &Value) -> Result<(), String> {
-    let url = Url::parse(url).map_err(|_| "the address is invalid".to_owned())?;
-    let bytes = serde_json::to_vec(body).map_err(|error| error.to_string())?;
+/// Why a message didn't arrive, in words of the console. They never have the address, which can be a secret, or what the
+/// receiver wrote.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub reason: String,
+    /// It makes no sense to try again.
+    pub is_final: bool,
+    /// How long the receiver wants to be left alone.
+    pub pause: Option<Duration>,
+}
+
+impl Refusal {
+    fn last(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            is_final: true,
+            pause: None,
+        }
+    }
+
+    fn passing(reason: impl Into<String>) -> Self {
+        Self {
+            is_final: false,
+            ..Self::last(reason)
+        }
+    }
+
+    /// What an answer means that isn't a success.
+    fn answered(status: u16, retry_after: Option<&str>) -> Self {
+        let is_final = !matches!(status, 408 | 429 | 500..=599);
+        let why = match status {
+            300..=399 => "it points to another address, which isn't followed",
+            401 | 403 => "it doesn't allow the message",
+            404 | 410 => "there is nothing at this address any more",
+            408 => "it waited too long for the message",
+            413 => "the message is too large for it",
+            429 => "it gets too many messages",
+            500..=599 => "it has a problem of its own",
+            _ => "it doesn't accept the message",
+        };
+        Self {
+            reason: format!("{why} (status {status})"),
+            is_final,
+            // Some send a date instead. The console's own pauses are good enough for those.
+            pause: retry_after
+                .filter(|_| !is_final)
+                .and_then(|text| text.trim().parse::<f64>().ok())
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()),
+        }
+    }
+}
+
+async fn send(app: &App, kind: Kind, url: &str, secret: &str, body: &Value) -> Result<(), Refusal> {
+    let url = Url::parse(url).map_err(|_| Refusal::last("the address is invalid"))?;
+    let bytes = serde_json::to_vec(body).map_err(|error| Refusal::last(error.to_string()))?;
     let request = match kind {
         Kind::Discord | Kind::Slack => app.http.post(url.as_str()),
         Kind::Webhook => {
-            let client = pinned(&url).await?;
+            let (client, url) = pinned(url).await?;
             let seconds = time::now() / 1000;
-            let signature = signature(secret, seconds, &bytes)?;
-            client
-                .post(url.as_str())
-                .header("x-nova-signature", signature)
+            let signature = signature(secret, seconds, &bytes).map_err(Refusal::last)?;
+            client.post(url).header("x-nova-signature", signature)
         }
     };
     let answer = request
@@ -469,27 +510,72 @@ async fn send(app: &App, kind: Kind, url: &str, secret: &str, body: &Value) -> R
         .body(bytes)
         .send()
         .await
-        .map_err(|error| error.without_url().to_string())?;
-    let status = answer.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("it answered {status}"))
+        .map_err(|error| {
+            Refusal::passing(if error.is_timeout() {
+                format!("it didn't answer within {} seconds", TIMEOUT.as_secs())
+            } else if error.is_connect() {
+                "no safe connection to it was possible".to_owned()
+            } else {
+                "the connection to it broke".to_owned()
+            })
+        })?;
+    if answer.status().is_success() {
+        return Ok(());
     }
+    let retry_after = answer.headers().get("retry-after");
+    let retry_after = retry_after.and_then(|value| value.to_str().ok());
+    Err(Refusal::answered(answer.status().as_u16(), retry_after))
 }
 
-/// A client that only reaches the public addresses the webhook's name has now.
-async fn pinned(url: &Url) -> Result<reqwest::Client, String> {
-    let host = url.host_str().ok_or("the address has no host")?.to_owned();
-    let port = url.port_or_known_default().unwrap_or(443);
-    let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| format!("{host} wasn't found"))?
-        .collect();
-    if found.is_empty() || !found.iter().all(|address| is_public(address.ip())) {
-        return Err(format!("{host} isn't on the public internet"));
+/// A client that only reaches the public addresses the webhook's name has now, and what to ask it for. The name is
+/// looked up before each attempt, since it can have moved into a private network.
+async fn pinned(url: Url) -> Result<(reqwest::Client, Url), Refusal> {
+    let host = url.host_str().unwrap_or_default().to_owned();
+    #[cfg(debug_assertions)]
+    if let Some(known) = known_for_tests(&host) {
+        return known.map(|address| {
+            let client = only_to(&host, &[address]).expect("a client for tests");
+            let (path, port) = (url.path(), address.port());
+            let plain = format!("http://{host}:{port}{path}");
+            (client, Url::parse(&plain).expect("an address for tests"))
+        });
     }
-    only_to(&host, &found).map_err(|error| error.to_string())
+    let port = url.port_or_known_default().unwrap_or(443);
+    // An address of version 6 has brackets in a URL, and none anywhere else.
+    let name = host.trim_start_matches('[').trim_end_matches(']');
+    let lookup = tokio::net::lookup_host((name, port));
+    let found: Vec<SocketAddr> = tokio::time::timeout(LOOKUP, lookup)
+        .await
+        .map_err(|_| Refusal::passing("its name couldn't be looked up in time"))?
+        .map_err(|_| Refusal::passing("its name wasn't found"))?
+        .collect();
+    let client = only_if_public(&host, &found)?;
+    Ok((client, url))
+}
+
+fn only_if_public(host: &str, found: &[SocketAddr]) -> Result<reqwest::Client, Refusal> {
+    if found.is_empty() || !found.iter().all(|address| is_public(address.ip())) {
+        return Err(Refusal::last("it isn't on the public internet"));
+    }
+    only_to(host, found).map_err(|_| Refusal::passing("no connection could be prepared"))
+}
+
+/// For tests, where `TEST_NAMES` is a file with a name and an address in each line, read for each attempt. The machine
+/// itself is reached there, without TLS, and any other address goes through the same check as always. A program that is
+/// built for use doesn't have it.
+#[cfg(debug_assertions)]
+fn known_for_tests(host: &str) -> Option<Result<SocketAddr, Refusal>> {
+    let file = std::fs::read_to_string(std::env::var_os("TEST_NAMES")?).ok()?;
+    let address = file
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(name, _)| *name == host)?
+        .1;
+    let address: SocketAddr = address.trim().parse().ok()?;
+    if address.ip().is_loopback() {
+        return Some(Ok(address));
+    }
+    Some(only_if_public(host, &[address]).map(|_| address))
 }
 
 /// A client that connects to these addresses for this host, whatever its name has become since they were looked up. It
@@ -686,9 +772,41 @@ mod tests {
             "https://[::1]/",
             "https://2130706433/",
         ] {
-            let refused = pinned(&Url::parse(url).unwrap()).await;
-            assert!(refused.is_err(), "{url}");
+            let refused = pinned(Url::parse(url).unwrap()).await.unwrap_err();
+            assert_eq!(
+                refused,
+                Refusal::last("it isn't on the public internet"),
+                "{url}"
+            );
         }
+    }
+
+    #[test]
+    fn some_refusals_pass_and_others_are_final() {
+        for status in [408, 429, 500, 502, 503, 504, 599] {
+            assert!(!Refusal::answered(status, None).is_final, "{status}");
+        }
+        for status in [301, 307, 400, 401, 403, 404, 410, 413, 422] {
+            let refusal = Refusal::answered(status, Some("5"));
+            assert!(refusal.is_final && refusal.pause.is_none(), "{status}");
+        }
+        let pause = |text| Refusal::answered(429, Some(text)).pause;
+        assert_eq!(pause("3"), Some(Duration::from_secs(3)));
+        assert_eq!(pause("0.5"), Some(Duration::from_millis(500)));
+        for wrong in [
+            "",
+            "-1",
+            "NaN",
+            "inf",
+            "1e300",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+        ] {
+            assert_eq!(pause(wrong), None, "{wrong}");
+        }
+        assert_eq!(
+            Refusal::answered(404, None).reason,
+            "there is nothing at this address any more (status 404)"
+        );
     }
 
     #[test]
@@ -750,14 +868,17 @@ mod tests {
             is_firing: true,
         };
         Notice {
+            id: Uuid::nil(),
             alert: Uuid::nil(),
             name: "Hot & <!here>".to_owned(),
             sentence: format!("the average of {series} is above 30"),
             condition: Condition::Above,
             database: Uuid::nil(),
             database_name: "Home".to_owned(),
+            fired: count,
+            resolved: 0,
             changes: vec![change; count],
-            named: 10,
+            at: 0,
         }
     }
 
@@ -837,6 +958,7 @@ mod tests {
         let fired: Value = serde_json::from_str(fired).unwrap();
         let text = |name: &str| fired.pointer(name).unwrap().as_str().unwrap();
         let notice = Notice {
+            id: text("/id").parse().unwrap(),
             alert: text("/alert/id").parse().unwrap(),
             name: text("/alert/name").to_owned(),
             sentence: text("/alert/condition").to_owned(),
@@ -848,7 +970,9 @@ mod tests {
                 value: fired["changes"][0]["value"].as_f64(),
                 is_firing: true,
             }],
-            named: 10,
+            fired: 1,
+            resolved: 0,
+            at: fired["at"].as_i64().unwrap(),
         };
         // Everything but the time, which is a number of milliseconds in both.
         let same = |mut sent: Value, shown: &Value| {
@@ -860,6 +984,7 @@ mod tests {
         same(message(Kind::Webhook, &notice, text("/url")), &fired);
         let mut resolved = notice;
         resolved.changes[0].is_firing = false;
+        (resolved.fired, resolved.resolved) = (0, 1);
         let resolved = message(Kind::Webhook, &resolved, "");
         for word in [&resolved["type"], &resolved["changes"][0]["state"]] {
             assert!(page.contains(&format!("`{}`", word.as_str().unwrap())));

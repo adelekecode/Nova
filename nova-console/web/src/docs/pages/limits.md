@@ -68,6 +68,6 @@ What counts as a question to the assistant is explained in [Queries](query-data#
 | History | 30 days, and at most 16 MB for each database on Free, or 128 MB on Pro |
 | Test messages | 10 a minute for each account, and one every 5 seconds for each channel |
 
-The address of a webhook starts with `https://` and is on the public internet. One in a private network is refused, also if a public name leads there, and a redirect isn't followed. It has 10 seconds to answer with a status from 200 to 299. A message that doesn't arrive isn't sent again, but the page **Alerts** shows that it fired.
+The address of a webhook starts with `https://` and is on the public internet. One in a private network is refused, also if a public name leads there, and a redirect isn't followed. It has 10 seconds to answer with a status from 200 to 299. If it can't be reached, is busy, or has a problem of its own, the message is sent up to 5 times within about 10 minutes, and the page **Alerts** shows whether it arrived.
 
 When the history is full, its oldest entries make room for new ones, and the page says since when it is complete. Alerts go on as before.

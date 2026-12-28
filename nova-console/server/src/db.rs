@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0016_each_subscription.sql"),
     include_str!("../migrations/0017_known_backups.sql"),
     include_str!("../migrations/0018_newer_backups.sql"),
+    include_str!("../migrations/0019_alert_messages.sql"),
 ];
 /// Any number, as long as every console uses the same.
 const MIGRATION_LOCK: i64 = 0x6e6f_7661;
@@ -180,4 +181,25 @@ async fn migrate_once(pool: &Pool) -> anyhow::Result<()> {
     }
     transaction.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One that is forgotten would only be missed once something needs its tables.
+    #[test]
+    fn every_migration_is_carried_out() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .collect();
+        files.sort();
+        let files: Vec<String> = files
+            .iter()
+            .map(|file| std::fs::read_to_string(file).unwrap())
+            .collect();
+        assert_eq!(files, MIGRATIONS);
+    }
 }

@@ -25,11 +25,12 @@ use crate::{
     App,
     activity::Event,
     auth::User,
-    channels::{self, Change, Notice},
+    channels::Change,
     databases::{check_name, check_owner, find_running},
     error::{ApiError, ApiResult, Body},
     history,
     instances::Instance,
+    messages,
     room::Share,
     time::{self, DAY, MINUTE},
     together::together,
@@ -41,8 +42,6 @@ const EVERY: Duration = Duration::from_secs(60);
 const AT_ONCE: usize = 8;
 /// Series of one rule that are judged. More would be a mistake in the rule, such as no filter on a large metric.
 const MOST_SERIES: usize = 1000;
-/// What a rule tells about at most in one message. The rest are counted.
-const NAMED: usize = 10;
 /// Channels that one rule notifies.
 const MOST_CHANNELS: usize = 5;
 
@@ -222,12 +221,11 @@ fn reading(rule: &Rule, result: &SeriesResult, now: i64) -> Option<Reading> {
 struct Stored {
     id: Uuid,
     database: Uuid,
-    database_name: String,
     owner: Uuid,
     rule: Rule,
 }
 
-const COLUMNS: &str = "alerts.id, alerts.database_id, databases.name, databases.user_id, alerts.name, alerts.selector,
+const COLUMNS: &str = "alerts.id, alerts.database_id, databases.user_id, alerts.name, alerts.selector,
     alerts.function, alerts.window_ms, alerts.condition, alerts.threshold, alerts.for_ms, alerts.channel_ids,
     alerts.is_enabled";
 
@@ -236,25 +234,36 @@ fn stored(row: &tokio_postgres::Row) -> Option<Stored> {
     Some(Stored {
         id: row.get(0),
         database: row.get(1),
-        database_name: row.get(2),
-        owner: row.get(3),
+        owner: row.get(2),
         rule: Rule {
-            name: row.get(4),
-            selector: row.get(5),
-            function: serde_json::from_value(word(6)).ok()?,
-            window_ms: row.get(7),
-            condition: serde_json::from_value(word(8)).ok()?,
-            threshold: row.get(9),
-            for_ms: row.get(10),
-            channel_ids: row.get(11),
-            is_enabled: row.get(12),
+            name: row.get(3),
+            selector: row.get(4),
+            function: serde_json::from_value(word(5)).ok()?,
+            window_ms: row.get(6),
+            condition: serde_json::from_value(word(7)).ok()?,
+            threshold: row.get(8),
+            for_ms: row.get(9),
+            channel_ids: row.get(10),
+            is_enabled: row.get(11),
         },
     })
 }
 
+fn every() -> Duration {
+    // For tests, which can't wait for many minutes. A program that is built for use doesn't have it.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("TEST_CHECK_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    EVERY
+}
+
 /// Checks every rule each minute, for as long as the server runs.
 pub async fn keep(app: Arc<App>) {
-    let mut ticks = tokio::time::interval(EVERY);
+    let mut ticks = tokio::time::interval(every());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut rounds = 0_u64;
     loop {
@@ -302,42 +311,26 @@ async fn check(app: &Arc<App>, stored: Stored, now: i64) {
             return;
         }
     };
-    let changes = match judge(app, &stored, &readings, now).await {
-        Ok(changes) => changes,
+    let bytes = match judge(app, &stored, &readings, now).await {
+        Ok(bytes) => bytes,
         Err(error) => {
             warn!(alert = %stored.id, error = format!("{error:#}"), "an alert's state wasn't stored");
             return;
         }
     };
-    if changes.is_empty() {
+    if bytes == 0 {
         return;
     }
-    let (history, added) = (Arc::clone(app), changes.clone());
-    tokio::spawn(async move {
-        history::added(&history, stored.database, stored.owner, &added).await;
-    });
-    if stored.rule.channel_ids.is_empty() {
-        return;
-    }
-    let notice = Notice {
-        alert: stored.id,
-        name: stored.rule.name.clone(),
-        sentence: stored.rule.sentence(),
-        condition: stored.rule.condition,
-        database: stored.database,
-        database_name: stored.database_name.clone(),
-        changes,
-        named: NAMED,
-    };
-    // Slow receivers don't hold up the next round.
+    messages::wake();
     let app = Arc::clone(app);
     tokio::spawn(async move {
-        channels::notify(&app, stored.owner, &stored.rule.channel_ids, &notice).await;
+        history::added(&app, stored.database, stored.owner, bytes).await;
     });
 }
 
 const EVENT: &str =
-    "INSERT INTO alert_events (alert_id, series, is_firing, value) VALUES ($1, $2, $3, $4)";
+    "INSERT INTO alert_events (alert_id, series, is_firing, value) VALUES ($1, $2, $3, $4)
+     RETURNING id";
 
 /// A series whose condition holds.
 struct Judged<'a> {
@@ -349,7 +342,11 @@ struct Judged<'a> {
 }
 
 impl Judged<'_> {
-    async fn store(&self, transaction: &Transaction<'_>) -> Result<(), tokio_postgres::Error> {
+    /// Returns the entry of the history, if it just began to fire.
+    async fn store(
+        &self,
+        transaction: &Transaction<'_>,
+    ) -> Result<Option<i64>, tokio_postgres::Error> {
         let Reading { series, value, .. } = self.reading;
         transaction
             .execute(
@@ -359,22 +356,19 @@ impl Judged<'_> {
                 &[&self.alert, series, &self.is_firing, &self.since, value],
             )
             .await?;
-        if self.is_firing && !self.was_firing {
-            transaction
-                .execute(EVENT, &[&self.alert, series, &true, value])
-                .await?;
+        if !self.is_firing || self.was_firing {
+            return Ok(None);
         }
-        Ok(())
+        let row = transaction
+            .query_one(EVENT, &[&self.alert, series, &true, value])
+            .await?;
+        Ok(Some(row.get(0)))
     }
 }
 
-/// Moves each series between nothing, pending, and firing, and returns what fired or resolved.
-async fn judge(
-    app: &App,
-    stored: &Stored,
-    readings: &[Reading],
-    now: i64,
-) -> anyhow::Result<Vec<Change>> {
+/// Moves each series between nothing, pending, and firing, and stores what fired or resolved together with the messages
+/// about it. Returns the bytes that this needs in the history.
+async fn judge(app: &App, stored: &Stored, readings: &[Reading], now: i64) -> anyhow::Result<i64> {
     let mut client = app.postgres.get().await?;
     let mut transaction = client.transaction().await?;
     let rows = transaction
@@ -388,7 +382,7 @@ async fn judge(
         .iter()
         .map(|row| (row.get(0), (row.get(1), row.get(2))))
         .collect();
-    let mut changes = Vec::new();
+    let (mut changes, mut entries): (Vec<Change>, Vec<i64>) = (Vec::new(), Vec::new());
     for reading in readings {
         let known = before.remove(&reading.series);
         if !reading.is_breached {
@@ -400,12 +394,13 @@ async fn judge(
                     )
                     .await?;
                 if was_firing {
-                    transaction
-                        .execute(
+                    let row = transaction
+                        .query_one(
                             EVENT,
                             &[&stored.id, &reading.series, &false, &reading.value],
                         )
                         .await?;
+                    entries.push(row.get(0));
                     changes.push(Change::new(reading, false));
                 }
             }
@@ -421,20 +416,26 @@ async fn judge(
             was_firing,
             since,
         };
-        if known.is_some() {
-            state.store(&transaction).await?;
+        let entry = if known.is_some() {
+            state.store(&transaction).await?
         } else {
             // Programs choose the names of series. If one can't be stored, the others are stored and told all the same,
             // and the next round tries it again.
             let part = transaction.transaction().await?;
-            if let Err(error) = state.store(&part).await {
-                part.rollback().await?;
-                warn!(alert = %stored.id, %error, "the state of a series wasn't stored");
-                continue;
+            match state.store(&part).await {
+                Ok(entry) => {
+                    part.commit().await?;
+                    entry
+                }
+                Err(error) => {
+                    part.rollback().await?;
+                    warn!(alert = %stored.id, %error, "the state of a series wasn't stored");
+                    continue;
+                }
             }
-            part.commit().await?;
-        }
-        if is_firing && !was_firing {
+        };
+        if let Some(entry) = entry {
+            entries.push(entry);
             changes.push(Change::new(reading, true));
         }
     }
@@ -452,9 +453,10 @@ async fn judge(
             .await?;
         if was_firing {
             let value: Option<f64> = None;
-            transaction
-                .execute(EVENT, &[&stored.id, &series, &false, &value])
+            let row = transaction
+                .query_one(EVENT, &[&stored.id, &series, &false, &value])
                 .await?;
+            entries.push(row.get(0));
             changes.push(Change {
                 series,
                 value: None,
@@ -462,12 +464,31 @@ async fn judge(
             });
         }
     }
+    let mut bytes = history::bytes(&changes);
+    if let (Some(first), Some(last)) = (entries.iter().min(), entries.iter().max()) {
+        let about = (*first, *last);
+        bytes += messages::add(&transaction, stored.id, stored.owner, &stored.rule, about).await?;
+    }
     transaction.commit().await?;
     if !changes.is_empty() {
         info!(alert = %stored.id, changes = changes.len(), "an alert changed");
     }
-    Ok(changes)
+    Ok(bytes)
 }
+
+/// Whom the newest entries of the history were told to. Of several messages of a channel about the same entry, the
+/// newest counts. An entry is replaced if its message was about something newer of the same series.
+const TOLD: &str = "SELECT DISTINCT ON (event.id, message.channel_id) event.id, channel_name,
+         CASE WHEN state <> 'failed' AND EXISTS (
+             SELECT 1 FROM alert_events AS newer WHERE newer.alert_id = event.alert_id
+                 AND newer.id > event.id AND newer.id <= message.last_event AND newer.series = event.series
+         ) THEN 'replaced' ELSE state END, attempts, reason
+     FROM (
+         SELECT alert_events.id, alert_id, series FROM alert_events JOIN alerts ON alerts.id = alert_id
+         WHERE database_id = $1 ORDER BY at DESC, alert_events.id DESC LIMIT 100
+     ) AS event JOIN alert_messages AS message
+         ON message.alert_id = event.alert_id AND event.id BETWEEN first_event AND last_event
+     ORDER BY event.id, message.channel_id, message.last_event DESC";
 
 /// The rules of a database with their state, and what happened lately.
 pub async fn list(
@@ -482,7 +503,7 @@ pub async fn list(
          WHERE alerts.database_id = $1 ORDER BY lower(alerts.name), alerts.name"
     );
     let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&id];
-    let (rows, states, events, history) = tokio::try_join!(
+    let (rows, states, events, told, history) = tokio::try_join!(
         client.query(&query, &params),
         client.query(
             "SELECT alert_id, series, is_firing, (extract(epoch FROM since) * 1000)::bigint, value
@@ -492,11 +513,12 @@ pub async fn list(
         ),
         client.query(
             "SELECT alert_events.alert_id, alerts.name, series, alert_events.is_firing, value,
-                 (extract(epoch FROM at) * 1000)::bigint
+                 (extract(epoch FROM at) * 1000)::bigint, alert_events.id
              FROM alert_events JOIN alerts ON alerts.id = alert_events.alert_id
              WHERE alerts.database_id = $1 ORDER BY at DESC, alert_events.id DESC LIMIT 100",
             &params,
         ),
+        client.query(TOLD, &params),
         client.query_one(
             "SELECT (extract(epoch FROM alert_history_from) * 1000)::bigint FROM databases WHERE id = $1",
             &params,
@@ -523,6 +545,15 @@ pub async fn list(
             })
         })
         .collect();
+    let mut told_of: HashMap<i64, Vec<Value>> = HashMap::new();
+    for row in &told {
+        told_of.entry(row.get(0)).or_default().push(json!({
+            "channel": row.get::<_, String>(1),
+            "state": row.get::<_, String>(2),
+            "attempts": row.get::<_, i32>(3),
+            "reason": row.get::<_, Option<String>>(4),
+        }));
+    }
     let events: Vec<Value> = events
         .iter()
         .map(|row| {
@@ -533,6 +564,7 @@ pub async fn list(
                 "is_firing": row.get::<_, bool>(3),
                 "value": row.get::<_, Option<f64>>(4),
                 "at": row.get::<_, i64>(5),
+                "told": told_of.remove(&row.get(6)).unwrap_or_default(),
             })
         })
         .collect();
@@ -676,6 +708,7 @@ pub async fn change(
     transaction
         .execute("DELETE FROM alert_states WHERE alert_id = $1", &[&alert])
         .await?;
+    messages::give_up(&transaction, alert, &rule).await?;
     transaction.commit().await?;
     let event = Event::AlertChanged(rule.name.trim().to_owned());
     app.activity.tell(id, Some(&user), event);
@@ -729,7 +762,7 @@ async fn own_channels(
     Ok(wanted)
 }
 
-fn word(value: impl Serialize) -> String {
+pub fn word(value: impl Serialize) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
