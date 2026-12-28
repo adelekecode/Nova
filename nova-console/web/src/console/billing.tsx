@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router";
 import { call, get, messageOf, type Billing, type Ending, type Limits } from "../lib/api.ts";
 import { bytes, count, date } from "../lib/format.ts";
 import { useResource, useTitle } from "../lib/hooks.ts";
+import { everyTab, forgetPayment, LATE, paidAt } from "../lib/paying.ts";
 import { useSession } from "../lib/session.tsx";
 import { Button, Problem, Segments } from "../ui/basics.tsx";
 import { Icon } from "../ui/icons.tsx";
@@ -47,15 +48,29 @@ export function BillingPage() {
   useTitle("Plan and billing");
   const session = useSession();
   const [parameters, setParameters] = useSearchParams();
-  const hasPaid = parameters.has("paid");
-  const billing = useResource("billing", (signal) => get<Billing>("/billing", signal), hasPaid ? 2000 : undefined);
+  const user = session.data?.user?.id ?? "";
+  const [paid, setPaid] = useState(() => paidAt(everyTab, user, parameters.has("paid")));
+  const [isLate, setLate] = useState(() => paid !== undefined && Date.now() - paid >= LATE);
+  const hasPaid = paid !== undefined;
+  const billing = useResource("billing", (signal) => get<Billing>("/billing", signal), hasPaid ? (isLate ? 10_000 : 2000) : undefined);
   const plan = billing.data?.plan;
-  // After paying, Bachs tells the server in a moment. Until then the page waits, and then shows the new plan.
+  const stopWaiting = () => {
+    forgetPayment(everyTab, user);
+    setPaid(undefined);
+    setParameters({}, { replace: true });
+  };
+  // Bachs tells the server about a payment, which can take a minute. Until then the page waits, and nobody is asked to pay
+  // again. Then it shows the new plan.
   useEffect(() => {
     if (!hasPaid || plan !== "pro") return;
     session.reload();
-    setParameters({}, { replace: true });
+    stopWaiting();
   }, [hasPaid, plan]);
+  useEffect(() => {
+    if (paid === undefined || isLate) return;
+    const timer = setTimeout(() => setLate(true), paid + LATE - Date.now());
+    return () => clearTimeout(timer);
+  }, [paid, isLate]);
 
   if (!billing.data) return <Page><PageHeader title="Plan and billing" />{billing.error ? <Problem onRetry={billing.reload}>{messageOf(billing.error)}</Problem> : <Waiting />}</Page>;
   const data = billing.data;
@@ -63,18 +78,31 @@ export function BillingPage() {
   return (
     <Page>
       <PageHeader title="Plan and billing" />
-      {hasPaid && plan !== "pro" && (
-        <div role="status" className="breathing mb-6 flex items-center gap-3 rounded-xl border border-accent/40 bg-accent-soft px-4 py-3 text-sm">
-          <Icon name="assistant" className="shrink-0 animate-spin text-accent [animation-duration:2.4s]" />
-          Thank you. Your payment is being confirmed, and Pro starts in a moment.
-        </div>
-      )}
+      {hasPaid && plan !== "pro" && <Confirming isLate={isLate} onGiveUp={stopWaiting} />}
       {data.subscription && <Current billing={data} keptDays={Math.round(limits.free.retention_ms / 86_400_000)} />}
-      <Plans billing={data} limits={limits} />
+      <Plans billing={data} limits={limits} isConfirming={hasPaid} />
       <p className="mt-8 text-center text-[13px] text-muted">
         Payments are handled by Bachs. Nova Console never sees your card. Receipts go to the email address that GitHub has confirmed for you. You can cancel at any time, and keep Pro until the end of the period you paid for.
       </p>
     </Page>
+  );
+}
+
+/** While a payment isn't known to the server yet. */
+function Confirming({ isLate, onGiveUp }: { isLate: boolean; onGiveUp: () => void }) {
+  if (!isLate) return (
+    <div role="status" className="breathing mb-6 flex items-center gap-3 rounded-xl border border-accent/40 bg-accent-soft px-4 py-3 text-sm">
+      <Icon name="assistant" className="shrink-0 animate-spin text-accent [animation-duration:2.4s]" />
+      Thank you. Your payment is being confirmed, which can take a minute. Then Pro starts by itself.
+    </div>
+  );
+  return (
+    <div role="status" className="mb-6 rounded-xl border border-warning/40 bg-warning/10 px-4 py-3 text-sm">
+      <p><b className="font-semibold">This takes longer than usual.</b> You don't have to pay again. Pro starts by itself once your payment is confirmed, also if you close this page.</p>
+      <p className="mt-2 text-muted">
+        You didn't finish paying? <button type="button" onClick={onGiveUp} className="font-semibold text-ink underline underline-offset-2">Go back to the plans</button>
+      </p>
+    </div>
   );
 }
 
@@ -161,7 +189,7 @@ function PortalButton({ look, text }: { look: "main" | "quiet"; text: string }) 
   );
 }
 
-function Plans({ billing, limits }: { billing: Billing; limits: { free: Limits; pro: Limits } }) {
+function Plans({ billing, limits, isConfirming }: { billing: Billing; limits: { free: Limits; pro: Limits }; isConfirming: boolean }) {
   const prices = billing.prices;
   const [cycle, setCycle] = useState<Cycle>("monthly");
   const monthly = prices?.monthly, yearly = prices?.yearly;
@@ -170,7 +198,7 @@ function Plans({ billing, limits }: { billing: Billing; limits: { free: Limits; 
   const isPro = billing.plan === "pro";
   return (
     <section aria-label="Plans">
-      {yearly && !isPro && (
+      {yearly && !isPro && !isConfirming && (
         <div className="mb-5 flex justify-center">
           <Segments label="Pay" options={[["monthly", "Monthly"], ["yearly", saving > 0 ? `Yearly, save ${saving}%` : "Yearly"]]} value={cycle} onChange={setCycle} />
         </div>
@@ -184,6 +212,7 @@ function Plans({ billing, limits }: { billing: Billing; limits: { free: Limits; 
           price={price ? money(price.amount, price.currency) : undefined} per={price ? (cycle === "yearly" ? "a year" : "a month") : undefined}
         >
           {isPro ? <p className="text-[13px] font-semibold text-accent">Your plan</p>
+            : isConfirming ? <p className="text-[13px] font-semibold text-muted">Waiting for your payment</p>
             : billing.can_upgrade ? <Upgrade cycle={cycle} />
             : <p className="text-[13px] text-muted">Pro can be bought here soon.</p>}
         </PlanCard>
