@@ -6,6 +6,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
+    response::Response,
 };
 use nova_client::{Aggregation, Function, Operation};
 use nova_protocol::NameList;
@@ -17,9 +18,10 @@ use uuid::Uuid;
 use crate::{
     App,
     activity::Event,
+    answers::Page,
     auth::User,
     cache,
-    command::{self, Access, Answer, Question},
+    command::{self, Access, Question},
     damage,
     error::{ApiError, ApiResult, Body},
     instances::{Instance, QUERIES_AT_ONCE, State as Running},
@@ -526,11 +528,10 @@ pub async fn query(
     user: User,
     Path(id): Path<Uuid>,
     Body(question): Body<Question>,
-) -> ApiResult<Json<Answer>> {
+) -> ApiResult<Response> {
     let instance = find_running(&app, &user, id).await?;
-    Ok(Json(
-        command::run(&instance, &question.to_command()?, Access::Read).await?,
-    ))
+    let answer = command::run(&instance, &question.to_command()?, Access::Read).await?;
+    Page::Answer(answer).send().await
 }
 
 #[derive(Deserialize)]
@@ -543,11 +544,10 @@ pub async fn run(
     user: User,
     Path(id): Path<Uuid>,
     Body(typed): Body<Typed>,
-) -> ApiResult<Json<Answer>> {
+) -> ApiResult<Response> {
     let instance = find_running(&app, &user, id).await?;
-    Ok(Json(
-        command::run(&instance, &typed.command, Access::Full).await?,
-    ))
+    let answer = command::run(&instance, &typed.command, Access::Full).await?;
+    Page::Answer(answer).send().await
 }
 
 /// Stores points that somebody imports in the console. Several of these arrive at once.

@@ -112,6 +112,7 @@ export type Limits = {
   query_series: number;
   query_points_read: number;
   query_points_returned: number;
+  answer_bytes: number;
   query_ms: number;
   assistant_questions: number;
   saved_queries: number;

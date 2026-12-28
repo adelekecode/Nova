@@ -13,12 +13,13 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
     App,
     auth::User,
-    claude::{Talk, converse, unavailable},
+    claude::{Failure, STEPS, Talk, converse, unavailable},
     command,
     config::Claude,
     databases::{self, Label},
@@ -77,33 +78,32 @@ pub async fn ask(
     let claude = app.config.claude.as_ref().ok_or_else(no_assistant)?;
     check(&asked)?;
     let instance = databases::find_running(&app, &user, id).await?;
-    let left = count_question(&app, &user, claude.questions_per_day).await?;
-    let person = user.id;
+    let (question, left) = count_question(&app, &user, claude.questions_per_day).await?;
+    let (person, asked_one) = (user.id, question.clone());
     let started = Jobs::start(&app, user.id, move |app, job| async move {
         let result = async {
             let claude = app.config.claude.as_ref().ok_or_else(no_assistant)?;
             let progress = |step: String| app.jobs.say(job, step);
             progress("Reading what is in the database".to_owned());
             let database = describe(&instance).await?;
-            let reply = answer(&app, claude, &instance, asked, &database, &progress).await?;
+            let reply =
+                answer(&app, claude, person, &instance, asked, &database, &progress).await?;
             Ok(json!({
                 "reply": reply.reply,
                 "command": reply.command,
                 "view": reply.view,
                 "next": reply.next,
                 "left": left,
-            }))
+            })
+            .to_string())
         }
         .await;
-        if result.is_err() {
-            uncount(&app, person).await;
-        }
-        result
+        finish(&app, asked_one, result).await
     });
     match started {
         Ok(job) => Ok((StatusCode::ACCEPTED, Json(json!({ "job": job })))),
         Err(problem) => {
-            uncount(&app, person).await;
+            question.uncount(&app).await;
             Err(problem)
         }
     }
@@ -114,12 +114,20 @@ pub fn no_assistant() -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "NO_ASSISTANT", message)
 }
 
-/// A question without an answer shouldn't count.
-pub async fn uncount(app: &App, user: Uuid) {
-    let query = "UPDATE assistant_questions SET asked = asked - 1
-         WHERE day = current_date AND user_id = $1 AND asked > 0";
-    if let Ok(client) = app.postgres.get().await {
-        let _ = client.execute(query, &[&user]).await;
+/// The result of a question. One that failed through no fault of the person doesn't count for them.
+pub async fn finish(
+    app: &App,
+    question: Question,
+    result: Result<String, Failure>,
+) -> ApiResult<String> {
+    match result {
+        Ok(text) => Ok(text),
+        Err(Failure { error, counts }) => {
+            if !counts {
+                question.uncount(app).await;
+            }
+            Err(error)
+        }
     }
 }
 
@@ -157,38 +165,153 @@ fn check(asked: &Asked) -> ApiResult<()> {
     }
 }
 
+/// So many requests to Claude a question needs on average, for the limit of all people together.
+const REQUESTS_OF_ALL: i64 = 3;
+/// Whoever counts a request does it alone, because the sum of all people only holds if nobody adds to it meanwhile.
+const COUNTING: i64 = 0x6173_6b65;
+
+/// A question of today, or of the day on which it was asked.
+#[derive(Clone)]
+pub struct Question {
+    user: Uuid,
+    day: String,
+}
+
+/// A request to Claude. It costs money once it is answered, whatever becomes of the question.
+pub struct Request(Question);
+
+pub enum Counted {
+    Request(Request),
+    TooManyOfPerson,
+    TooManyOfAll,
+}
+
+impl Question {
+    /// For one that failed through no fault of the person.
+    pub async fn uncount(&self, app: &App) {
+        self.change(app, "asked = greatest(asked - 1, 0)").await;
+    }
+
+    async fn change(&self, app: &App, change: &str) {
+        let query = format!(
+            "UPDATE assistant_questions SET {change} WHERE user_id = $1 AND day = $2::text::date"
+        );
+        let changed = async {
+            let client = app.postgres.get().await?;
+            client.execute(&query, &[&self.user, &self.day]).await?;
+            anyhow::Ok(())
+        };
+        if let Err(error) = changed.await {
+            warn!(
+                error = format!("{error:#}"),
+                "a question still counts that failed"
+            );
+        }
+    }
+}
+
+impl Request {
+    /// For one that Claude never worked on.
+    pub async fn uncount(self, app: &App) {
+        let change = "requests = greatest(requests - 1, 0)";
+        self.0.change(app, change).await;
+    }
+}
+
+/// How many requests to Claude all people with Free can cause in a day, together.
+pub fn requests_of_all(questions_per_day: i64) -> i64 {
+    questions_per_day.saturating_mul(REQUESTS_OF_ALL)
+}
+
+/// How many requests to Claude the questions of a person can need in a day. Questions that failed come back to them,
+/// but what those needed doesn't, so this ends it if they keep failing.
+fn requests_of_person(plan: Plan) -> i32 {
+    let steps = i32::try_from(STEPS).unwrap_or(i32::MAX);
+    plan.limits().assistant_questions.saturating_mul(steps)
+}
+
+/// The requests of all people together are limited by what the server may spend on Free. People who pay have their
+/// own, and never find them used up by others.
+fn most_of_all(plan: Plan, questions_per_day: i64) -> i64 {
+    match plan {
+        Plan::Pro => i64::MAX,
+        Plan::Free => requests_of_all(questions_per_day),
+    }
+}
+
+pub fn no_more() -> ApiError {
+    let message = "The assistant has answered as many questions as it can today. It is back tomorrow, and commands \
+                   work as always.";
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "ASSISTANT_LIMIT", message)
+}
+
 /// Counts one question, and returns how many are left today.
-pub async fn count_question(app: &App, user: &User, of_everybody: i64) -> ApiResult<i32> {
+pub async fn count_question(
+    app: &App,
+    user: &User,
+    questions_per_day: i64,
+) -> ApiResult<(Question, i32)> {
     let plan = app.cache.plan(user.id);
     let most = plan.limits().assistant_questions;
-    // The questions of all people together are limited by what the server may spend on Free. People who pay have
-    // their own, and never find them used up by others.
-    let of_everybody = if plan == Plan::Pro {
-        i64::MAX
-    } else {
-        of_everybody
-    };
     let client = app.postgres.get().await?;
     let row = client
         .query_opt(
             "INSERT INTO assistant_questions (user_id, asked)
              SELECT $1::uuid, 1 WHERE (
-                 SELECT coalesce(sum(asked), 0) FROM assistant_questions WHERE day = current_date
+                 SELECT coalesce(sum(requests), 0) FROM assistant_questions WHERE day = current_date
              ) < $2
              ON CONFLICT (day, user_id) DO UPDATE SET asked = assistant_questions.asked + 1
-                 WHERE assistant_questions.asked < $3
-             RETURNING asked",
-            &[&user.id, &of_everybody, &most],
+                 WHERE assistant_questions.asked < $3 AND assistant_questions.requests < $4
+             RETURNING asked, day::text",
+            &[
+                &user.id,
+                &most_of_all(plan, questions_per_day),
+                &most,
+                &requests_of_person(plan),
+            ],
         )
         .await?;
-    let asked: i32 = row
-        .ok_or_else(|| {
-            let message = "The assistant has answered as many questions as it can today. It is back tomorrow, \
-                           and commands work as always.";
-            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "ASSISTANT_LIMIT", message)
-        })?
-        .get(0);
-    Ok(most - asked)
+    let row = row.ok_or_else(no_more)?;
+    let (asked, day): (i32, String) = (row.get(0), row.get(1));
+    Ok((Question { user: user.id, day }, most - asked))
+}
+
+/// Counts one request before it is sent.
+pub async fn count_request(app: &App, user: Uuid, questions_per_day: i64) -> ApiResult<Counted> {
+    let plan = app.cache.plan(user);
+    let most = requests_of_person(plan);
+    let mut client = app.postgres.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&COUNTING])
+        .await?;
+    let row = transaction
+        .query_opt(
+            "INSERT INTO assistant_questions (user_id, asked, requests)
+             SELECT $1::uuid, 0, 1 WHERE (
+                 SELECT coalesce(sum(requests), 0) FROM assistant_questions WHERE day = current_date
+             ) < $2
+             ON CONFLICT (day, user_id) DO UPDATE SET requests = assistant_questions.requests + 1
+                 WHERE assistant_questions.requests < $3
+             RETURNING day::text",
+            &[&user, &most_of_all(plan, questions_per_day), &most],
+        )
+        .await?;
+    if let Some(row) = row {
+        transaction.commit().await?;
+        let day = row.get(0);
+        return Ok(Counted::Request(Request(Question { user, day })));
+    }
+    let own = transaction
+        .query_opt(
+            "SELECT 1 FROM assistant_questions WHERE day = current_date AND user_id = $1 AND requests >= $2",
+            &[&user, &most],
+        )
+        .await?;
+    Ok(match own {
+        Some(_) => Counted::TooManyOfPerson,
+        None => Counted::TooManyOfAll,
+    })
 }
 
 /// The metrics of a database with their labels and some values of each.
@@ -259,11 +382,12 @@ fn without_tags(text: &str) -> String {
 async fn answer(
     app: &App,
     claude: &Claude,
+    user: Uuid,
     instance: &Instance,
     asked: Asked,
     database: &str,
     progress: &(dyn Fn(String) + Send + Sync),
-) -> ApiResult<Reply> {
+) -> Result<Reply, Failure> {
     let Asked {
         turns,
         result,
@@ -298,6 +422,7 @@ async fn answer(
         messages.push(json!({ "role": role, "content": text }));
     }
     let talk = Talk {
+        user,
         guide: GUIDE,
         schema: json!({
             "type": "object",
