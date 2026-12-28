@@ -8,6 +8,10 @@ other program can't be stopped by the kernel, so if the memory runs out, the ker
 happens, if a write that Nova confirmed is missing afterwards, if Nova confirms no write for 30 seconds, or if a read of
 the last 10 minutes isn't answered, as a dashboard asks for. Reads of all points may be refused for their size.
 
+At the end, the group gets too little memory for Nova on purpose, so that the kernel stops it while clients write. It is
+started again at once with the same data, as a service manager does, and has to answer without any repair, with every
+write that it confirmed before, and confirm new ones.
+
 It needs Linux with control groups version 2, root, and Python 3.11. The clients run outside of the group. With
 `--trial`, it runs on any system without the group and without the other program, to try the script itself.
 """
@@ -76,9 +80,27 @@ class Group:
     def current(self):
         return int((self.path / "memory.current").read_text())
 
+    def limit(self, memory_bytes):
+        """Changes the limit. One below what the group uses makes the kernel stop a process in it."""
+        (self.path / "memory.max").write_text(str(memory_bytes))
+
     def remove(self):
         with contextlib.suppress(OSError):
             self.path.rmdir()
+
+
+def stop_by_kernel(nova, group, memory_bytes):
+    """Lets the kernel stop Nova for lack of memory, or stops it the same way without a group. Returns how it ended."""
+    if group:
+        # In a thread, since the kernel may keep the writer of the limit waiting while it reclaims.
+        threading.Thread(target=group.limit, args=(8 * MIB,), daemon=True).start()
+    else:
+        nova.send_signal(signal.SIGKILL)
+    try:
+        return nova.wait(60)
+    finally:
+        if group:
+            group.limit(memory_bytes)
 
 
 class Client:
@@ -336,9 +358,13 @@ def main():
 
     # Calm, the other program grows and keeps what it has, then it ends, and calm again.
     growth = options.other_mb // options.step_mb
-    phases = [("calm", 30), ("pressure", growth + options.seconds), ("after", 30)]
+    phases = [("calm", 30), ("pressure", growth + options.seconds), ("after", 30), ("stopped", 30)]
     started = time.monotonic()
     killed = None
+    # How the kernel's stop ended Nova, how long it took to answer again, and what it had confirmed until then.
+    stopped = None
+    oom_before = 0
+    no_start = None
     try:
         for phase, seconds in phases:
             if phase == "pressure" and group:
@@ -346,6 +372,18 @@ def main():
             if phase == "after" and other:
                 other.kill()
                 other.wait()
+            if phase == "stopped":
+                oom_before = int(group.events().get("oom_kill", "0")) if group else 0
+                ended = stop_by_kernel(nova, group, options.memory_mb * MIB)
+                confirmed = sum(len(batches) for batches in load.confirmed.values())
+                begun = time.monotonic()
+                try:
+                    nova = start_nova(program, data, group.enter if group else None)
+                except OSError as error:
+                    no_start = error
+                    break
+                stopped = (ended, time.monotonic() - begun, confirmed)
+                print(f"The kernel stopped Nova ({ended}), and it answered again after {stopped[1]:.1f} s", flush=True)
             end = time.monotonic() + seconds
             while time.monotonic() < end:
                 time.sleep(5)
@@ -383,8 +421,16 @@ def main():
     failures = []
     if killed is not None:
         failures.append(f"Nova ended with {killed} while the other program held its memory")
-    if events.get("oom_kill", "0") != "0":
-        failures.append(f"the kernel stopped {events['oom_kill']} processes for lack of memory")
+    # Before the stop on purpose, if there was one.
+    unplanned = oom_before if stopped or no_start else int(events.get("oom_kill", "0"))
+    if unplanned:
+        failures.append(f"the kernel stopped {unplanned} processes for lack of memory")
+    if no_start:
+        failures.append(f"Nova didn't answer again after the kernel stopped it: {no_start}")
+    if stopped and stopped[0] != -signal.SIGKILL:
+        failures.append(f"Nova ended with {stopped[0]} when the kernel stopped it")
+    if stopped and sum(len(batches) for batches in load.confirmed.values()) <= stopped[2]:
+        failures.append("Nova confirmed no write after it was started again")
     load.note_confirmed()
     refused = load.refused_reads()
     if refused:
