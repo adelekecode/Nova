@@ -71,6 +71,7 @@ LEASE_SECONDS = 4.0
 FAULTS = {
     "pause the primary past its lease": 4,
     "delete, then pause the primary past its lease": 3,
+    "restart the replica, delete, then pause the primary": 3,
     "pause the primary briefly": 1,
     "kill the primary": 2,
     "kill the other server with data": 1,
@@ -271,19 +272,44 @@ class Soak(partition.Cluster):
         third = next(voter for voter in range(3) if voter not in (before, other))
         servers = self.servers
         started, started_wall = time.monotonic(), time.time()
+        began_wall = started_wall
         # Whether another server has to take over (True), mustn't (False), or may (None), and how far the term may rise.
         expect, rises = None, 1
         if self.options.break_check == "quiet":
             # The primary is paused where the third voter should be, so another server takes over where nobody may.
             kind, expect, rises = "pause the primary past its lease", False, 0
         note = ""
-        if kind == "delete, then pause the primary past its lease":
+        if kind in ("delete, then pause the primary past its lease",
+                    "restart the replica, delete, then pause the primary"):
             # A deletion about as old as the retention, so that it cuts periods whose points the replica may have
-            # removed in part, and the primary goes away before the replica has their values from it.
+            # removed in part, and the primary goes away before the replica has their values from it. A replica that
+            # has just started removes expired points before its primary does, so the second kind restarts it first,
+            # and waits until it carried out the deletion before the primary goes.
             deleter = self.rollups.deleter
-            start = upgrade_soak.now_ms() - self.random.randint(deleter.retention_ms - 3_000, deleter.retention_ms + 3_000)
+            restart = kind.startswith("restart")
+            if restart:
+                servers[other].kill()
+                time.sleep(self.random.uniform(1, 4))
+                servers[other].start()
+                time.sleep(self.random.uniform(0.5, 2))
+                # Older than the retention, where the restarted replica has removed points that its primary may still
+                # keep: in the one case seen first, the range was 17 to 24 s past the retention.
+                low, high = deleter.retention_ms + 5_000, deleter.retention_ms + 25_000
+            else:
+                low, high = deleter.retention_ms - 3_000, deleter.retention_ms + 3_000
+            start = upgrade_soak.now_ms() - self.random.randint(low, high)
             end = start + self.random.randint(300, 8_000)
             reason = deleter.delete(start, end) if self.rollups.current == before else "not sent"
+            if restart and reason is None:
+                path = servers[other].directory / "nova.log"
+                carried = f"start={start} end={end}"
+                with contextlib.suppress(Failure):
+                    self.wait("the replica carries out the deletion", 5, lambda: any(
+                        "deleted points" in line and carried in line
+                        for line in path.read_text(errors="replace").splitlines()))
+            if restart:
+                # The takeover is timed from the pause, not from the restart before it.
+                started, started_wall = time.monotonic(), time.time()
             servers[before].pause()
             outcome = "done" if reason is None else "unknown" if reason in upgrade_soak.MAYBE_DONE else "refused"
             if reason != "not sent":
@@ -359,9 +385,9 @@ class Soak(partition.Cluster):
             path = servers[other].directory / "nova.log"
             lines = path.read_text(errors="replace").splitlines() if path.exists() else []
             cut = sum(1 for line in lines if upgrade_soak.CUT_WITHOUT_VALUES in line
-                      and (upgrade_soak.log_time(line) or 0) >= started_wall)
+                      and (upgrade_soak.log_time(line) or 0) >= began_wall)
             note = f"  {note}; voter {other} logged {cut} cut periods without values"
-        print(f"fault {number:>3}: {kind:<46} {shown:>8}  term {term} -> {term + rose}  "
+        print(f"fault {number:>3}: {kind:<52} {shown:>8}  term {term} -> {term + rose}  "
               f"{time.monotonic() - started:.1f} s{note}", flush=True)
         self.rows.append((kind, taken, rose))
 
@@ -491,7 +517,7 @@ class Soak(partition.Cluster):
             self.check_nothing_lost(writes, primary, settled)
 
     def table(self):
-        print(f"{'fault':<46} {'times':>5} {'takeovers':>9} {'shortest':>8} {'median':>8} {'longest':>8} "
+        print(f"{'fault':<52} {'times':>5} {'takeovers':>9} {'shortest':>8} {'median':>8} {'longest':>8} "
               f"{'term rises':>10}")
         by_kind = collections.defaultdict(list)
         for kind, taken, rose in self.rows:
@@ -502,7 +528,7 @@ class Soak(partition.Cluster):
                 continue
             times = sorted(taken for taken, _ in rows if taken is not None)
             shown = [f"{value:.2f}" for value in (times[0], statistics.median(times), times[-1])] if times else ["-"] * 3
-            print(f"{kind:<46} {len(rows):>5} {len(times):>9} {shown[0]:>8} {shown[1]:>8} {shown[2]:>8} "
+            print(f"{kind:<52} {len(rows):>5} {len(times):>9} {shown[0]:>8} {shown[1]:>8} {shown[2]:>8} "
                   f"{sum(rose for _, rose in rows):>10}")
         warnings, copies = collections.Counter(), collections.Counter()
         for server in self.servers:
