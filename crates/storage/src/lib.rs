@@ -24,6 +24,9 @@ mod manifest;
 mod merge;
 pub mod needs;
 pub mod position;
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub mod read_faults;
 mod repair;
 mod restore;
 mod rollups;

@@ -151,7 +151,7 @@ impl RestoreWriter {
             return Ok(());
         }
         let on_error = |error| StorageError::io(&from, error);
-        let mut input = crate::files::open_regular_or_damaged(&from, u64::MAX)?.0;
+        let mut input = files::Reads(files::open_regular_or_damaged(&from, u64::MAX)?.0);
         let mut output = UnpublishedFile::create(entry.file.path(&self.directory))?;
         let mut hasher = crc32fast::Hasher::new();
         let mut copy = |part: &[u8]| {
@@ -181,7 +181,7 @@ impl RestoreWriter {
     /// `false` if the file system can't link it, so that it is copied instead.
     fn link(&mut self, entry: &BackupEntry, from: &Path) -> Result<bool, StorageError> {
         let on_error = |error| StorageError::io(from, error);
-        let mut input = crate::files::open_regular_or_damaged(from, u64::MAX)?.0;
+        let mut input = files::Reads(files::open_regular_or_damaged(from, u64::MAX)?.0);
         let mut hasher = crc32fast::Hasher::new();
         let mut add = |part: &[u8]| {
             hasher.update(part);

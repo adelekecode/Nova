@@ -210,7 +210,7 @@ fn is_same_file(one: &Path, other: &Path) -> Result<bool, StorageError> {
     }
     let open = |path: &Path| {
         File::open(path)
-            .map(io::BufReader::new)
+            .map(|file| io::BufReader::new(Reads(file)))
             .map_err(|error| StorageError::io(path, error))
     };
     let (mut first, mut second) = (open(one)?, open(other)?);
@@ -234,9 +234,10 @@ fn is_same_file(one: &Path, other: &Path) -> Result<bool, StorageError> {
 /// Durably copies a file. The copy has its name only once it is complete.
 pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
     // Opened first, so that nothing is created if this fails.
-    let mut input = File::open(from).map_err(|error| StorageError::io(from, error))?;
+    let input = File::open(from).map_err(|error| StorageError::io(from, error))?;
     let mut output = UnpublishedFile::create(to.to_owned())?;
-    io::copy(&mut input, &mut output.output).map_err(|error| StorageError::io(from, error))?;
+    io::copy(&mut Reads(input), &mut output.output)
+        .map_err(|error| StorageError::io(from, error))?;
     output.publish()
 }
 
@@ -426,7 +427,7 @@ fn read_whole_after(
     prepare(&file);
     let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     io::Read::read_to_end(
-        &mut io::Read::take(file, max_bytes.saturating_add(1)),
+        &mut io::Read::take(Reads(file), max_bytes.saturating_add(1)),
         &mut bytes,
     )?;
     if bytes.len() as u64 > max_bytes {
@@ -459,7 +460,22 @@ fn as_damage(path: &Path, error: io::Error) -> StorageError {
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::read_faults::check(file, offset, buffer.len())?;
     on_disk(|| std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset))
+}
+
+/// A file that is read from where it is, whose reads tests can make fail, see `read_faults`. In a normal build it is
+/// just the file.
+pub(crate) struct Reads<F>(pub F);
+
+impl<F: std::borrow::Borrow<File>> io::Read for Reads<F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let file = self.0.borrow();
+        #[cfg(all(unix, any(test, feature = "test-hooks")))]
+        crate::read_faults::check_here(file, buffer.len())?;
+        io::Read::read(&mut &*file, buffer)
+    }
 }
 
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.

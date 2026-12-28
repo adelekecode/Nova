@@ -41,7 +41,8 @@ pub const NEWEST_VERSION: u32 = index_v2::VERSION;
 /// Returns an error if the file can't be read, isn't a segment, or has a version that this build doesn't know.
 pub fn segment_version(path: &Path) -> Result<u32, StorageError> {
     let mut start = [0; HEADER_BYTES];
-    let mut file = File::open(path).map_err(|error| StorageError::io(path, error))?;
+    let file = File::open(path).map_err(|error| StorageError::io(path, error))?;
+    let mut file = files::Reads(file);
     io::Read::read_exact(&mut file, &mut start).map_err(|error| match error.kind() {
         ErrorKind::UnexpectedEof => {
             StorageError::damaged(path, "file is too short to be a segment")
