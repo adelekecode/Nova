@@ -168,6 +168,13 @@ answered. Reads of all points may be refused with `MEMORY_LIMIT` while memory is
 groups version 2 and root, and runs in CI. `--trial` tries the script on any system, without the limit and the other
 program.
 
+`sudo python3 scripts/slow_readers.py target/release/nova-server` runs Nova alone in 1 GiB and sends it 1,000 queries
+at once from clients that take their answers at 1 KiB a second. It notes what Nova counts (`nova_memory_bytes`,
+`nova_waiting_bytes`), what jemalloc holds, Nova's resident memory, and the group's `anon`, `kernel` and `sock`, the
+memory of Nova's sockets in the kernel, which Nova can't count itself. It fails if the kernel stops Nova, if Nova
+doesn't answer afterwards, or if `anon + kernel + sock` goes over the group's limit. The workflow `capacity.yml` runs
+it with `measure: slow-readers`. `--trial` tries the script on any system, without the group.
+
 ## Capacity
 
 `python3 scripts/capacity.py target/release/nova-server --series 1000000 --memory-gib 4 --work /var/tmp/capacity` fills
