@@ -2051,7 +2051,7 @@ mod tests {
         assert!(on.follows[1].is_none() && on.follows[2].is_some());
         let error = on.add_follows(|_| bail!("no password")).unwrap_err();
         assert!(
-            format!("{error:#}").contains("may have to follow the voter 127.0.0.1:7001"),
+            format!("{error:#}").contains("may have to follow the voter 1 of voters"),
             "{error:#}"
         );
         settings.mode = FailoverMode::Off;
