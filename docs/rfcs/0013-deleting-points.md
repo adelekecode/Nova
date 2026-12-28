@@ -231,9 +231,9 @@ include deleted points until they are removed.
 
 A point that was deleted and has expired counts as either of them, never as both.
 
-**Anyone who can connect can delete everything**, at once and for good. That is new: a limit only deletes after a delay.
-The same clients can already replace every value, so a [password](0010-passwords-and-encryption.md) matters as much as
-before. Separate rights are part of N-18.
+**Whoever may delete can delete everything**, at once and for good. That is new: a limit only deletes after a delay.
+`DELETE` needs the right `admin` of [RFC 0010](0010-passwords-and-encryption.md). Without a password, everyone who can
+connect has it.
 
 Names of series can be personal data too. They leave the segments and logs together with the last of their points, and
 `DELETIONS` when the deletion is finished. What `TS.CREATE` stored about a series stays until there is a command to

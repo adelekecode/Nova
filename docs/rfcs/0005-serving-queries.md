@@ -191,5 +191,6 @@ clients that kept sending it didn't measurably slow writes either.
 
 ## Unresolved questions
 
-- Storing sums in blocks, so that `SUM` and `AVG` don't have to read all of them.
+- Storing sums in blocks, so that `SUM` and `AVG` don't have to read all of them. Segments of
+  [version 2](0014-segment-format-2.md) have them.
 - The default limits are starting values.

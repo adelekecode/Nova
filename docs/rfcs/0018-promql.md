@@ -276,8 +276,8 @@ They are in the documentation, and nothing else may differ:
 
 | Part of Nova | For PromQL |
 | --- | --- |
-| A view of the data that doesn't change while a query runs | **As it is,** but one view has to serve all selectors of a query. Today, each selector would get its own, and `used / total` could see a write in one and not in the other |
-| Merging segments and memory, where the last write wins | **As it is.** It is private today, and gets a public function that hands over the points of one series one after the other |
+| A view of the data that doesn't change while a query runs | **As it is,** but one view has to serve all selectors of a query. Before this, each selector would have got its own, and `used / total` could have seen a write in one and not in the other |
+| Merging segments and memory, where the last write wins | **As it is.** It was private before this, and gets a public function that hands over the points of one series one after the other |
 | Deletions (N-19) and expiry | **As they are.** They apply below this |
 | Limits, cancellation, and the queue for queries | **As they are,** with more to count |
 | Finding series by conditions | **Extended.** A condition can also be "missing or empty", and the name can be missing or a pattern |
@@ -296,7 +296,7 @@ different now: `crates/query` hands over points, and everything that follows the
 
 [RFC 0015](0015-http.md#areas-for-other-systems) asks this of every other system:
 
-- `crates/promql` has the language, and later what it computes. It knows neither HTTP nor the engine. The points come
+- `crates/promql` has the language, and what it computes. It knows neither HTTP nor the engine. The points come
   from a trait of its own, which the server connects to the engine.
 - `nova-engine`, `nova-query`, and the rest of the server never use it. The only place that does is the list of routes.
 - What the engine gets is useful without Prometheus: one view for several selectors, the points of one series after the
@@ -318,7 +318,7 @@ for a part of the series at a time, as today.
 
 ## Computing with little memory
 
-Today, a query for points collects all of them before it answers. For PromQL, that could be 50 million points for a
+`QUERY` for points collects all of them before it answers. For PromQL, that could be 50 million points for a
 chart with 1,000.
 
 Instead, each series is computed on its way through:
@@ -508,8 +508,8 @@ This runs in CI, with a fixed version of Prometheus and a checksum of the downlo
    fail, or neither, as long as no limit of Nova is reached.
 6. A difference is reduced to the smallest query and data that still show it, and printed with its random number.
 
-The file format has no stale markers. Until RFC 0017 is built, only the test files above cover them. After it, one
-program sends the same data with markers to both by remote write.
+The file format has no stale markers. So far, only the test files above cover them. RFC 0017 is built, so one
+program can send the same data with markers to both by remote write, but the comparison doesn't do that yet.
 
 ### 3. The official test for compatibility
 

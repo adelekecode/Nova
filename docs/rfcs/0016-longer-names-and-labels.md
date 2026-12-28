@@ -34,7 +34,7 @@ damaged.
 The two bytes stand for `=` and `,`. So the size is about the length of the series as it is written, without
 quotes.
 
-| What | Today | Then |
+| What | Before | Now |
 | --- | ---: | ---: |
 | Whole series | 10,527 bytes, from the limits below | **12,288 bytes** |
 | Labels | 32 | **256** |
@@ -45,11 +45,11 @@ quotes.
 | Empty value | Refused | Refused |
 
 The labels that `TS.CREATE` gives a series (its description) have the same limit, counted on their own. Counting
-them with the key would refuse descriptions that are possible today.
+them with the key would refuse descriptions that were possible before.
 
 ### Why 12,288
 
-1. **No existing series may break.** Today's longest has 255 + 32 × (64 + 255 + 2) = 10,527 bytes. So 8,192 isn't
+1. **No existing series may break.** The longest before had 255 + 32 × (64 + 255 + 2) = 10,527 bytes. So 8,192 isn't
    enough.
 2. **One point has to fit into the log.** A frame there held 16,384 bytes when this was decided, and 16 KiB of names would
    have left no room for the rest.
@@ -165,7 +165,7 @@ names](#other-characters-in-names-of-labels).
 
 ### Log
 
-Today's records have one byte for the length of a name or value, and for the number of labels. **Longer ones need a
+The records before this had one byte for the length of a name or value, and for the number of labels. **Longer ones need a
 new kind of record.** It must
 
 - have room for 256 labels, and for lengths up to 12,800 bytes,
@@ -173,11 +173,11 @@ new kind of record.** It must
 - be one that older builds report as being from a newer version, and not as damage.
 
 The kind is `FC FF` ([RFC 0003](0003-labels.md#salted-logs)). **It is only used if a label, or the number of labels, doesn't fit
-into one byte.** Everything else keeps its layout, so the batches of today's clients need no more room.
+into one byte.** Everything else keeps its layout, so the batches of earlier clients need no more room.
 
 Other names that the old rules don't allow, such as a short value with a line break, need no kind of their own: older builds refuse
 the whole log, because it has the new format. That format came after this RFC was accepted, and it also raised the limit of a frame to
-32,768 bytes. So a batch of up to 16,384 bytes by the count of today's clients always fits, even if one long name makes all lengths in
+32,768 bytes. So a batch of up to 16,384 bytes by the count of earlier clients always fits, even if one long name makes all lengths in
 it longer.
 
 ### Segments
@@ -249,7 +249,7 @@ the server writes any. They accept 12,800 bytes in answers, and refuse more than
 
 ## Other characters in names of labels
 
-Today, the name of a label has letters, digits, and `_`. Then it can have any characters. Prometheus allows any
+Before this, the name of a label had letters, digits, and `_`. Now it can have any characters. Prometheus allows any
 text since version 3, and OpenTelemetry has dots in nearly all of its names, such as `service.name` and
 `http.route`. Without this, Nova refuses such series, or somebody has to set up replacing the dots with `_` before
 they are sent. Names of metrics can have dots already, and labels from `TS.CREATE` can have any text as their name.
@@ -265,7 +265,7 @@ QUERY requests{service.name="shop"} 1700000000000 1700003600000 SUM BY service.n
 | **Query language** | Conditions, `BY`, `LIST VALUES`, and `TOP VALUES` accept names in quotes. A comma or a space in quotes doesn't end the name. Nova writes quotes only where they are needed, so nothing changes for the names of today |
 | **Equal names** | Two names are the same only if their bytes are. `a.b` and `a_b` are two labels, and Nova never replaces one by the other. `é` can be written in two ways, and Nova doesn't change either |
 | **PromQL** | Its own syntax, which has both forms: `{service.name="shop"}`, and `{"service.name"="shop"}`, which older versions of Prometheus need as well. Its names without quotes can also have letters of other alphabets, so the parser of PromQL has a rule of its own. The same for `by` and `without` |
-| **Prometheus** | Series that [RFC 0017](0017-receive-data-from-prometheus.md) refuses today because of their names are stored |
+| **Prometheus** | Series that [RFC 0017](0017-receive-data-from-prometheus.md) would refuse because of their names are stored |
 | **Redis clients** | Nothing for `LABELS`. In a key, the name is written as in Nova's commands. A condition in `FILTER` ends the name at the first `=` or `!=`, so a label with `=` in its name can't be found this way |
 | **Python** | Labels are given as keywords, which can't have dots. `series_name("requests", **{"service.name": "shop"})` works. Answers are read with the new rule |
 | **Node.js** | `{ "service.name": "shop" }` works as it is, once the check of names allows it |

@@ -121,8 +121,9 @@ points that a rule covers could expire although the series has a longer limit.
 
 ## Security
 
-Nothing changes: whoever reaches the port can read and write everything. Lengths are checked before memory is used for
-them, and a request has at most 65,536 arguments. Requests that could hold up others run under the limits for queries.
+Redis clients have the same users and rights as others, see [RFC 0010](0010-passwords-and-encryption.md). Without a
+password, whoever reaches the port can read and write everything. Lengths are checked before memory is used for them,
+and a request has at most 65,536 arguments. Requests that could hold up others run under the limits for queries.
 
 ## Observability
 
@@ -154,4 +155,5 @@ much of the time with long pipelines.
 
 - Labels and limits of a series can't be changed. `TS.ALTER` would allow it, and needs a file that can be rewritten.
 - Should `QUERY` be able to use labels of descriptions, with a form of its own?
-- `TS.REVRANGE`, `TS.QUERYINDEX`, `TS.INFO`, and `TS.DEL` are the next commands that users will miss.
+- `TS.REVRANGE`, `TS.QUERYINDEX`, and `TS.DEL` are the next commands that users will miss. `TS.INFO` was among them, and
+  is built.

@@ -105,10 +105,10 @@ space in the end, so it may use half of what is below that limit. Otherwise noth
 room for writes again. The other half is left for segments from memory. If one doesn't fit, a smaller one is tried, and
 the rest waits. Both give up while they run if that room is gone, which frees the unfinished file.
 
-[Rollups](0019-rollups.md), which are planned, may write their values to the same half. Both share it: they look at the
-space that is left at that moment, so together they never take more than half of it. The background thread does one
-after the other, and rewriting goes first because it leaves more space than before. If the values of rollups have used
-up the half, rewriting waits until whole segments have been deleted, which needs no space.
+[Rollups](0019-rollups.md) may write their values to the same half. Both share it: they look at the space that is left
+at that moment, so together they never take more than half of it. The background thread does one after the other, and
+rewriting goes first because it leaves more space than before. If the values of rollups have used up the half,
+rewriting waits until whole segments have been deleted, which needs no space.
 
 Waiting for room isn't a failure. `/status` mentions it, and Nova looks again every minute.
 
@@ -567,9 +567,9 @@ accepted.** The release notes must say so, and that `min_free_disk_bytes = 0` tu
 | `nova_disk_limit_bytes` | gauge | Both limits in use, by `limit`: `warning` or `minimum`. 0 if turned off |
 | `nova_disk_low` | gauge | Whether a limit applies, by `limit`. Alert on this one |
 | `nova_log_file_bytes` | gauge | Size of all logs |
-| `nova_merge_waiting_bytes`, `nova_merges_waiting` | gauge | Planned: what has to be written until nothing is left to merge |
-| `nova_merge_limit_bytes` | gauge | Planned: bytes per second that merges can write now |
-| `nova_merge_paused_seconds_total` | counter | Planned: time that merges waited for the limit |
+| `nova_merge_waiting_bytes`, `nova_merges_waiting` | gauge | What the remaining merges would read if no new segments came, and how many there are |
+| `nova_merge_limit_bytes` | gauge | Not built, like the limit: bytes per second that merges can write now |
+| `nova_merge_paused_seconds_total` | counter | Not built, like the limit: time that merges waited for it |
 
 None of this contains names or values from clients. The status address shows how large the disk is, and has no password.
 

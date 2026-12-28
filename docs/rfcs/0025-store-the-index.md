@@ -88,8 +88,8 @@ One of these has to be true:
 
 A smaller replication stream was the strongest reason for stable numbers. It doesn't need them:
 
-- The design for replication (N-41, also a proposal) sends the records of the log as they are. They have names, and both
-  servers keep an index of their own.
+- The design for replication ([RFC 0021](0021-replication.md)) sends the records of the log as they are. They have
+  names, and both servers keep an index of their own.
 - If names ever take too much of the stream, the sender can number the series of one connection. It sends a name with the
   first point, and a short number afterwards. The receiver forgets the numbers when the connection ends. Nothing has to be
   stored for that, and it works between servers with different histories.

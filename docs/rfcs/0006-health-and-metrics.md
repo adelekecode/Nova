@@ -177,9 +177,11 @@ Nothing changes unless `status_listen` is set. Until version 1.0, metrics can st
 
 ## Security
 
-There is no authentication. The answers contain no points, names of series, or values, but they show the
-version, the amount of data, error messages that can contain file paths, and how busy the server is. Bind to
-a local or private address. Requests can't change anything.
+There was no authentication at first. Since [part 2 of RFC 0010](0010-passwords-and-encryption.md#the-status-address),
+`/metrics` and `/status` need a login if other machines can reach the address and the server has a password. The
+answers contain no points, names of series, or values, but they show the version, the amount of data, error messages
+that can contain file paths, and how busy the server is. Bind to a local or private address. Requests can't change
+anything.
 
 ## Testing
 

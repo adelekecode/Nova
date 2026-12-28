@@ -20,7 +20,34 @@ There are also packages of our own. They write points in batches, keep them whil
 | TypeScript and JavaScript | [With words of its own](typescript/package/README.md), so you don't have to know any command of Nova or Redis |
 | Python | [A small one](python/package/README.md) on top of redis-py |
 
-Programs in Rust can use [`nova-client`](../crates/client/README.md), which speaks Nova's own protocol.
+Programs in Rust can use [`nova-client`](../crates/client/README.md), which speaks Nova's own protocol. Programs in other
+languages can also use [HTTP](../docs/HTTP.md), and [Prometheus](../docs/PROMETHEUS.md) can send its data to Nova.
+
+## Before the first program
+
+[Start a server](../README.md#quick-start). If you start it with Docker, it has a password, which is in the file `.env`.
+Give it to your client as you would for Redis, for example `redis.Redis(..., password=...)` in Python. The user is
+`default`, which you don't have to name. A server that you start with `cargo run` has none.
+
+## What an error looks like
+
+As in Redis, an error is a line of text that starts with a code, and your client makes of it what it makes of errors from
+Redis. Each guide shows it at the end of its program.
+
+| You send | Nova answers |
+| --- | --- |
+| Anything, without the password that the server has | `NOAUTH Authentication required. Send AUTH <password> first` |
+| `TS.GET` for a series that doesn't exist | `ERR TSDB: the key does not exist` |
+| `SET a 1` | `ERR unknown command 'SET'. Nova only stores time series, and docs/REDIS.md lists its commands` |
+| `QUERY cpu 0 1 AVERAGE` | `INVALID_OPERATION expected FIRST <count>, LAST <count>, or MIN, MAX, …` |
+
+Commands of Redis have the codes of Redis, mostly `ERR`. Nova's own commands have [codes of their
+own](../docs/COMMANDS.md#formats-and-limits), which stay the same in later versions, unlike the text. Some clients don't show
+every code: redis-py leaves out `ERR` and `NOAUTH`.
+
+**`TS.MADD` is different.** If Nova refuses some of its points, it stores the others, and the answer is a list with an error in
+the place of each refused one. redis-py, node-redis, and Jedis return this list without raising an error, so look at each
+element.
 
 ## Replicas
 
