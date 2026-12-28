@@ -196,7 +196,8 @@ Nova has not had a release yet.
   Grafana, and has an assistant that writes queries from plain words. An answer can have 64 MiB of text, and all
   answers together have a limit for their memory, `ANSWERS_MEMORY_BYTES`. A question to the assistant that failed
   without being too much doesn't count for the person who asked. The history of alerts goes back 30 days, and to
-  16 MiB for each database, or 128 with Pro.
+  16 MiB for each database, or 128 with Pro. The documentation has a page about alerts, with what a webhook gets and
+  how to check its signature, and the form for a webhook links to it.
   [How to run and host it](nova-console/README.md)
 - The programs and the container image come with the licenses of everything in them, in `THIRD-PARTY-LICENSES.txt`.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.

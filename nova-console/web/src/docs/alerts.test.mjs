@@ -45,5 +45,11 @@ for signature, body, secret, seconds in json.load(sys.stdin):
     time.time = lambda: seconds
     said.append(is_from_nova(signature, body.encode(), secret))
 print(json.dumps(said))`;
-  assert.deepEqual(JSON.parse(execFileSync("python3", ["-c", program], { input: JSON.stringify(questions) })), answers);
+  let said;
+  try {
+    said = execFileSync("python3", ["-c", program], { input: JSON.stringify(questions) });
+  } catch (error) {
+    assert.fail(error.code === "ENOENT" ? "This test runs an example in Python. Install python3, so that it is in the PATH." : error.message);
+  }
+  assert.deepEqual(JSON.parse(said), answers);
 });
