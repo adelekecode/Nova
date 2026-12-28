@@ -951,6 +951,13 @@ fn read_index(
         let mut header = [0; index_v2::HEADER_BYTES];
         file.read_at(&mut header, 0).map_err(read_error)?;
         let header = Header::decode(&header, len).map_err(damaged)?;
+        let read_at = |bytes: &mut [u8], offset: u64| {
+            if !file.holds(offset, offset + bytes.len() as u64) {
+                return Err(damaged("a part of the index is not there"));
+            }
+            file.read_at(bytes, offset).map_err(read_error)
+        };
+        index_v2::check_sections(&header, read_at, damaged)?;
         let sections = read_bytes(path, file, header.blocks_end(), len)?;
         let series = index_v2::decode(&header, &sections, share).map_err(damaged)?;
         (series, (index_v2::HEADER_BYTES as u64, header.blocks_end()))
