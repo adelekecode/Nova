@@ -3,7 +3,11 @@ use std::{
     io::{self, ErrorKind, Write as _},
     os::unix::fs::{MetadataExt, symlink},
     path::Path,
-    sync::mpsc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -132,6 +136,69 @@ fn a_file_that_was_moved_away_is_created_again() {
     add(&file, "a").unwrap();
     fs::rename(&path, directory.path().join("moved")).unwrap();
     add(&file, "b").unwrap();
+    assert_eq!(read(&path), "b\n");
+}
+
+/// Watches what this thread makes durable, and makes the directory's synchronizations fail while `fails` says so.
+/// Returns what was synchronized, in order: `file`, or `directory` with its path.
+fn watch_syncs(
+    fails: impl Fn() -> bool + Send + Sync + 'static,
+) -> (Arc<Mutex<Vec<String>>>, nova_wal::sync::watch::Watch) {
+    use nova_wal::sync::watch::{Synced, watch};
+    let this = thread::current().id();
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&synced);
+    let watch = watch(move |what| {
+        if thread::current().id() != this {
+            return None;
+        }
+        let (name, result) = match what {
+            Synced::File(_) => ("file".to_owned(), Ok(())),
+            Synced::Directory(path) if fails() => (
+                format!("failed directory {}", path.display()),
+                Err(ErrorKind::StorageFull.into()),
+            ),
+            Synced::Directory(path) => (format!("directory {}", path.display()), Ok(())),
+        };
+        seen.lock().unwrap().push(name);
+        Some(result)
+    });
+    (synced, watch)
+}
+
+/// A line in a new file is confirmed only once the name of the file is on the disk, which a loss of power would undo
+/// otherwise, and the line with it.
+#[test]
+fn the_name_of_a_new_file_is_durable_before_its_first_line() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("audit.json");
+    let file = RecordFile::new(path.clone(), 1000);
+    let (synced, _watch) = watch_syncs(|| false);
+    add(&file, "a").unwrap();
+    let name = format!("directory {}", directory.path().display());
+    assert_eq!(*synced.lock().unwrap(), [name, "file".to_owned()]);
+}
+
+/// A new file whose name couldn't be made durable is gone again, so that the next line creates it again, and makes its
+/// name durable, before it is confirmed.
+#[test]
+fn a_new_file_whose_name_fails_is_created_again_for_the_next_line() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("audit.json");
+    let file = RecordFile::new(path.clone(), 1000);
+    let fails = Arc::new(AtomicBool::new(true));
+    let (synced, _watch) = watch_syncs({
+        let fails = Arc::clone(&fails);
+        move || fails.load(Ordering::Relaxed)
+    });
+    let error = add(&file, "a").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageFull);
+    assert!(!path.exists(), "the file without a durable name is left");
+    fails.store(false, Ordering::Relaxed);
+    synced.lock().unwrap().clear();
+    add(&file, "b").unwrap();
+    let name = format!("directory {}", directory.path().display());
+    assert_eq!(*synced.lock().unwrap(), [name, "file".to_owned()]);
     assert_eq!(read(&path), "b\n");
 }
 

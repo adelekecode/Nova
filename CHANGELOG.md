@@ -507,6 +507,11 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A new `audit_file` is on the disk before its first line is confirmed.** The name of a new file was synchronized
+  after its first line, so a loss of power could take the line with it although the client had its answer. And if
+  synchronizing the name failed, the file stayed, and the next line was confirmed in it without trying again. Now the
+  name is synchronized first, and a new file whose name can't be is removed, so the next line creates it again.
+
 - **Many queries at once can't use up Nova's open files.** Each query opens up to 17 files, but only connections had
   handles set aside for them. With many connections and a low limit for open files, queries failed with `Too many open
   files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.

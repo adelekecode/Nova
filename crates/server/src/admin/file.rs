@@ -108,7 +108,15 @@ impl RecordFile {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => options.open(&self.path)?,
             created => {
                 let created = created?;
-                self.sync_directory()?;
+                if let Err(error) = self.sync_directory() {
+                    // Otherwise the next time finds the file, and lines would be confirmed in it although its name may
+                    // be gone after a loss of power. Nothing is in it yet.
+                    drop(created);
+                    if fs::remove_file(&self.path).is_ok() {
+                        nova_engine::durable::step(&self.path);
+                    }
+                    return Err(error);
+                }
                 created
             }
         };
