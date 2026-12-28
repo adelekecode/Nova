@@ -407,7 +407,8 @@ async fn send(
     packed: &Path,
     kind: Kind,
 ) -> anyhow::Result<Stored> {
-    let at = time::now();
+    // Without milliseconds, as in its name, so that it is the same time wherever it is noted.
+    let at = time::now() / 1000 * 1000;
     let name = format!("{}{}", stamp(at), kind.mark());
     let bytes = upload(http, backups, &Backups::name(database, &name), packed).await?;
     confirm(http, backups, database, &name, bytes).await?;
