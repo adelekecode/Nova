@@ -44,8 +44,17 @@ The checks, for each pair:
 - A second metric has a retention of `--retention`, and the first none, so that a missing point and an expired one
   don't look the same: points of the second that are older than the retention by a margin are gone on both, and its
   confirmed points that are younger by a margin are there.
+- In the long pair, short ranges of the metric with a retention are deleted now and then, about as old as the
+  retention, so that deletions, expiry and a rollup meet. That metric has two series and a rollup of its own: a query
+  of it by its name has the sum and the count of each period of both, as the confirmed points give them less those
+  that a deletion took, also for periods whose points have expired since. A deletion refused with `ROLLUP_FROZEN`, since
+  points of the period are gone already, changes nothing. The rollup may take a little while to show what a deletion
+  left.
 - No write goes without a confirmation for longer than `--max-wait` seconds, and none is refused for a reason that isn't
   expected: a server that is stopped, hands over, was replaced, or is a replica. The table counts refusals by reason.
+
+A pair that passed is deleted, but keeps the last lines of each server's log in `logs/`, and the table counts the
+warnings and errors in them by message.
 
 A pair during which the machine slept is dropped, neither passed nor failed, since a server that sleeps keeps none of
 the times that the checks expect. The steady clock stops during a sleep and the wall clock doesn't, so the script notices
@@ -77,8 +86,11 @@ import urllib.request
 
 POINTS = 'upgrade.points{client="writer"}'
 EXPIRING = 'upgrade.expiring{client="writer"}'
+# A second series of the metric with a retention, whose expired points go while those of the first wait.
+EXPIRING_OTHER = 'upgrade.expiring{client="other"}'
 ROLLUP = "upgrade.rollup"
 ROLLUP_SERIES = 'upgrade.rollup{client="writer"}'
+EXPIRING_ROLLUP = "upgrade.expiring_rollup"
 ROLLUP_MS = 5_000
 # A range is read in parts of at most this many milliseconds, so that no answer has more points than Nova allows.
 READ_PART_MS = 30_000
@@ -99,7 +111,18 @@ SLEEP_SECONDS = 2.0
 # How long an old primary that stopped during a promotion may take to step aside by itself, once it runs again, on top
 # of the time it was off: the new primary calls it with pauses that double from a second to a minute.
 STEP_ASIDE_SECONDS = 10
-BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal"]
+# Refusals of a deletion that are expected: those of a write, and a period whose points are partly gone already.
+EXPECTED_DELETE_REFUSALS = EXPECTED_REFUSALS | {"ROLLUP_FROZEN"}
+# In the long pair, points move to disk at least this often, so that segments end while the pair runs, and expired points
+# leave them: whole segments, or those of one series while those of another wait for a deletion's rollup.
+SEGMENT_AGE_MS = 5_000
+# Seconds between two deletions in the long pair, at most.
+DELETE_SECONDS = 4.0
+# How long the rollup may take to show what a deletion left, once the writes have stopped.
+ROLLUP_SETTLE_SECONDS = 30
+# Lines of each server's log that a pair keeps when it passed, besides the warnings that it counts.
+LOG_TAIL_LINES = 200
+BREAKS = ["missing", "extra", "differ", "excused", "rollup", "kept", "gone", "wait", "refusal", "cut"]
 
 
 class Failure(Exception):
@@ -220,6 +243,7 @@ class Server:
         self.status = f"127.0.0.1:{status_port}"
         self.process = None
         self.program = None
+        self.options = []
         self.connection = Connection(self.address)
 
     def ask(self, command, timeout=10.0):
@@ -243,6 +267,7 @@ class Server:
         command = [
             str(program), "--listen", host_port(self.address), "--status-listen", self.status, "--config",
             str(settings), "--data-dir", str(self.data), "--expiry-delay-ms", str(EXPIRY_DELAY_MS), "--no-banner",
+            *self.options,
         ]
         with open(self.directory / "nova.log", "ab") as log:
             log.write(f"\n==== {time.strftime('%H:%M:%S')} start with {program}\n".encode())
@@ -295,9 +320,9 @@ class Server:
             start = end + 1
         return found
 
-    def periods(self, function, first, last):
-        """The values of the rollup per period, by the time that each starts, as a query by its name gives them."""
-        answer = self.query(f"QUERY {ROLLUP_SERIES} {first} {last} {function} EVERY {ROLLUP_MS}")
+    def periods(self, function, first, last, series=ROLLUP_SERIES):
+        """The values of a rollup per period, by the time that each starts, as a query by its name gives them."""
+        answer = self.query(f"QUERY {series} {first} {last} {function} EVERY {ROLLUP_MS}")
         words = answer.split(" ")
         if words[0] != "SERIES" or "INCOMPLETE" in words:
             raise Failure(f"{self.name} answered a query of the rollup with {answer[:200]!r}")
@@ -306,18 +331,19 @@ class Server:
         values = words[4:4 + 2 * int(words[3])]
         return {int(values[i]): float(values[i + 1]) for i in range(0, len(values), 2)}
 
-    def rollup_status(self):
-        """How far the rollup is, as `/status` describes it."""
+    def rollup_status(self, name=ROLLUP):
+        """How far a rollup is, as `/status` describes it."""
         try:
             with urllib.request.urlopen(f"http://{self.status}/status", timeout=5.0) as response:
                 text = response.read().decode()
         except OSError as error:
             return f"no status: {error}"
-        match = re.search(rf"{re.escape(ROLLUP)} (complete=\S+ frozen=\S+ waiting_segments=\S+)", text)
+        match = re.search(rf"{re.escape(name)} (complete=\S+ frozen=\S+ waiting_segments=\S+)", text)
         return match[1] if match else "no rollup in the status"
 
     def set_aside(self, program):
-        """The points that files in `replaced/` name, by series and timestamp, as `nova-server changes` prints them."""
+        """The points that files in `replaced/` name, by series and timestamp, as `nova-server changes` prints them, and
+        the deletions that they name, by ("DELETE", series, start, end)."""
         named = {}
         for path in sorted((self.data / "replaced").glob("*.changes")):
             printed = subprocess.run(
@@ -327,7 +353,14 @@ class Server:
                 match = re.fullmatch(r"WRITE (\S+) (-?\d+) (\S+)", line)
                 if match:
                     named[(match[1], int(match[2]))] = float(match[3])
+                match = re.fullmatch(r"DELETE (\S+) (-?\d+) (-?\d+)", line)
+                if match:
+                    named[("DELETE", match[1], int(match[2]), int(match[3]))] = True
         return named
+
+    def log_lines(self):
+        path = self.directory / "nova.log"
+        return path.read_text(errors="replace").splitlines() if path.exists() else []
 
 
 class Confirmed:
@@ -350,7 +383,7 @@ class Confirmed:
 
 
 class Writer:
-    """Writes numbered points to the primary of the moment, each to both metrics with the same timestamp, and keeps those
+    """Writes numbered points to the primary of the moment, each to the three series with the same timestamp, and keeps those
     that were confirmed. The number is the value. A write that was sent and not answered may have been stored, so it is
     kept apart: the primary may have such points, and none other that wasn't confirmed."""
 
@@ -358,7 +391,7 @@ class Writer:
         self.primary = primary
         self.options = options
         self.lock = threading.Lock()
-        self.confirmed = {POINTS: Confirmed(), EXPIRING: Confirmed()}
+        self.confirmed = {POINTS: Confirmed(), EXPIRING: Confirmed(), EXPIRING_OTHER: Confirmed()}
         self.uncertain = {}
         self.refusals = collections.Counter()
         self.last_timestamp = 0
@@ -409,7 +442,7 @@ class Writer:
             number += 1
             timestamp = max(now_ms(), self.last_timestamp + 1)
             self.last_timestamp = timestamp
-            for series in (POINTS, EXPIRING):
+            for series in (POINTS, EXPIRING, EXPIRING_OTHER):
                 command = f"WRITE {series} {timestamp} {number}"
                 if self.break_refusal and number > 100:
                     self.break_refusal = False
@@ -446,6 +479,74 @@ class Writer:
                 connection.close()
 
 
+class Deleter:
+    """Deletes short ranges of the first series of the metric with a retention, now and then, on the primary of the
+    moment: ranges about as old as the retention, so that some cut periods whose points have expired while the rollup
+    still waits for them, and others periods whose points are partly gone, which is refused with ROLLUP_FROZEN. It
+    keeps each range with what came of it: done, refused, or unknown when the answer didn't come."""
+
+    def __init__(self, pair):
+        self.pair = pair
+        self.random = random.Random(pair.random.random())
+        self.retention_ms = milliseconds(pair.options.retention)
+        self.deletions = []
+        self.refusals = collections.Counter()
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stopping.set()
+        self.thread.join(60)
+
+    def delete(self, start, end):
+        """Sends one deletion on a connection of its own. Returns None if it was done, else the reason."""
+        try:
+            connection = socket.create_connection(self.pair.primary.address, timeout=5.0)
+        except OSError:
+            return "no connection"
+        try:
+            connection.settimeout(30.0)
+            file = connection.makefile("rwb")
+            file.write(f"DELETE {EXPIRING} {start} {end}\n".encode())
+            file.flush()
+            line = file.readline()
+        except OSError:
+            line = b""
+        finally:
+            with contextlib.suppress(OSError):
+                connection.close()
+        if not line:
+            return "no answer"
+        answer = line.decode().rstrip("\r\n")
+        if answer == "OK":
+            return None
+        words = answer.split(" ")
+        return words[1] if words[0] == "ERR" and len(words) > 1 else answer
+
+    def run(self):
+        began = now_ms()
+        # Until the first points come close to the retention, a deletion here would only cut young periods.
+        while not self.stopping.wait(1.0) and now_ms() - began < self.retention_ms - 20_000:
+            pass
+        while not self.stopping.wait(self.random.uniform(0.5, DELETE_SECONDS)):
+            start = now_ms() - self.random.randint(self.retention_ms - 20_000, self.retention_ms + 25_000)
+            end = start + self.random.randint(300, 8_000)
+            if start < began:
+                continue
+            reason = self.delete(start, end)
+            outcome = "done" if reason is None else "unknown" if reason == "no answer" else "refused"
+            # The time before which the rollup's values can't change anymore, right after: once it passed the start of
+            # a deletion that was done, points of other series in its periods went while its values waited.
+            status = self.pair.primary.rollup_status(EXPIRING_ROLLUP) if reason is None else ""
+            frozen = re.search(r"frozen=(\d+)", status)
+            self.deletions.append((start, end, outcome, time.monotonic(), int(frozen[1]) if frozen else None))
+            if reason is not None:
+                self.refusals[reason] += 1
+
+
 class Pair:
     """Two servers in directories of their own, with a writer, and what happened to them."""
 
@@ -459,6 +560,7 @@ class Pair:
         self.b = Server("b", self.directory)
         self.primary, self.replica = self.a, self.b
         self.writer = None
+        self.deleter = None
         self.order = "-"
         self.kills = collections.Counter()
         # The longest time that an old primary took to step aside by itself once it ran again.
@@ -484,10 +586,14 @@ class Pair:
         ok(self.a.ask(f"RETENTION SET upgrade.expiring {retention}"), "RETENTION SET")
         ok(self.a.ask(f"ROLLUP SET upgrade.points EVERY {ROLLUP_MS // 1000}s OF SUM,COUNT AS {ROLLUP}"),
            "ROLLUP SET")
+        ok(self.a.ask(f"ROLLUP SET upgrade.expiring EVERY {ROLLUP_MS // 1000}s OF SUM,COUNT AS {EXPIRING_ROLLUP}"),
+           "ROLLUP SET")
         self.writer = Writer(self.a, self.options)
         self.writer.start()
 
     def stop(self):
+        if self.deleter:
+            self.deleter.stop()
         if self.writer:
             self.writer.stop()
         for server in (self.a, self.b):
@@ -694,6 +800,8 @@ class Pair:
     def check(self, program):
         """The checks of the module's description. Returns how many points were confirmed."""
         options, writer = self.options, self.writer
+        if self.deleter:
+            self.deleter.stop()
         writer.stop()
         primary, replica = self.primary, self.replica
         breaking = options.break_check
@@ -726,6 +834,13 @@ class Pair:
         unexpected = {reason: count for reason, count in writer.refusals.items() if reason not in EXPECTED_REFUSALS}
         if unexpected:
             raise Failure(f"writes were refused for reasons that aren't expected: {unexpected}")
+        if self.deleter:
+            unexpected = {
+                reason: count for reason, count in self.deleter.refusals.items()
+                if reason not in EXPECTED_DELETE_REFUSALS
+            }
+            if unexpected:
+                raise Failure(f"deletions were refused for reasons that aren't expected: {unexpected}")
 
         # Every confirmed point is on the primary, or, after a kill during a promotion, named in replaced/.
         on_primary = primary.points(POINTS, first, last + 1)
@@ -786,13 +901,98 @@ class Pair:
                 timestamp
                 for timestamp, number in young.items()
                 if found.get(timestamp) != number and named.get((EXPIRING, timestamp)) != number
+                and not self.in_a_deletion(timestamp)
             ]
             if lost:
                 raise Failure(
                     f"{server.name} lacks {len(lost)} confirmed points younger than the retention, the first at "
                     f"{min(lost)}"
                 )
+        if self.deleter:
+            self.check_expiring_rollup(named, first, last)
         return len(wanted)
+
+    def in_a_deletion(self, timestamp):
+        """Whether a deletion that may have been done covers the timestamp."""
+        return self.deleter is not None and any(
+            start <= timestamp <= end for start, end, outcome, *_ in self.deleter.deletions if outcome != "refused"
+        )
+
+    def check_expiring_rollup(self, named, first, last):
+        """A query of the rollup of the metric with a retention by its name has the sum and the count of each period that
+        has ended, for both series, as the confirmed points give them less those that a done deletion covered: also
+        for periods whose points have expired since. A period isn't judged if a write or a deletion in it got no
+        answer, or a point of it was set aside. A done deletion that `replaced/` names was set aside too, so it
+        didn't happen. The rollup may take a while to show what a deletion left."""
+        writer, deleter = self.writer, self.deleter
+        done, unsure = [], []
+        for start, end, outcome, *_ in deleter.deletions:
+            if outcome == "unknown":
+                unsure.append((start, end))
+            elif outcome == "done" and ("DELETE", EXPIRING, start, end) not in named:
+                done.append((start, end))
+        if self.options.break_check == "cut":
+            # As if the first deletion that took points hadn't happened: the rollup no longer has what it covered.
+            expiring = writer.confirmed[EXPIRING]
+            done = [deletion for deletion in done if not expiring.between(*deletion)] + [
+                deletion for deletion in done if expiring.between(*deletion)][1:]
+        start = first - first % ROLLUP_MS
+        end = last - last % ROLLUP_MS
+        judged = skipped = 0
+        settled_after = 0.0
+        for series in (EXPIRING, EXPIRING_OTHER):
+            labels = series[series.index("{"):]
+            model = collections.defaultdict(lambda: [0.0, 0])
+            skip = set()
+            for timestamp, number in writer.confirmed[series].between(start, end - 1).items():
+                if series == EXPIRING and any(low <= timestamp <= high for low, high in done):
+                    continue
+                period = model[timestamp - timestamp % ROLLUP_MS]
+                period[0] += number
+                period[1] += 1
+            for key in list(writer.uncertain) + [key for key in named if len(key) == 2]:
+                if key[0] == series:
+                    skip.add(key[1] - key[1] % ROLLUP_MS)
+            if series == EXPIRING:
+                for low, high in unsure:
+                    skip.update(range(low - low % ROLLUP_MS, high + 1, ROLLUP_MS))
+            for server in (self.primary, self.replica):
+                began = time.monotonic()
+                while True:
+                    sums = server.periods("SUM", start, end - 1, f"{EXPIRING_ROLLUP}{labels}")
+                    counts = server.periods("COUNT", start, end - 1, f"{EXPIRING_ROLLUP}{labels}")
+                    periods = (set(model) | set(sums) | set(counts)) - skip
+                    wrong = [
+                        f"{sums.get(period)} and {counts.get(period)} for the period at {period}, where the confirmed "
+                        f"points give {model[period][0]:g} and {model[period][1]}"
+                        if period in model else
+                        f"{sums.get(period)} and {counts.get(period)} for the period at {period}, which has no points"
+                        for period in sorted(periods)
+                        if (sums.get(period), counts.get(period)) != (
+                            (model[period][0], model[period][1]) if period in model else (None, None))
+                    ]
+                    if not wrong:
+                        break
+                    if time.monotonic() - began > ROLLUP_SETTLE_SECONDS:
+                        raise Failure(
+                            f"the rollup of {series} on {server.name}, with {len(done)} deletions done, has "
+                            f"{'; '.join(wrong[:5])}{' and more' if len(wrong) > 5 else ''}; its status: "
+                            f"{server.rollup_status(EXPIRING_ROLLUP)}"
+                        )
+                    time.sleep(1.0)
+                settled_after = max(settled_after, time.monotonic() - began)
+                judged += len(periods)
+            skipped += len(skip & set(range(start, end, ROLLUP_MS)))
+        refused = sum(1 for deletion in deleter.deletions if deletion[2] == "refused")
+        passed = sum(1 for start, _, outcome, _, frozen in deleter.deletions if frozen is not None and frozen > start)
+        print(
+            f"{self.name}: {len(deleter.deletions)} deletions, {len(done)} done, {refused} refused "
+            f"({dict(deleter.refusals)}), {len(unsure)} without answer, {passed} done where the rollup's final time "
+            f"passed the start right after; {judged} periods of the rollup of the metric "
+            f"with a retention judged on both servers, {skipped} not judged; it showed them right after "
+            f"{settled_after:.1f} s; the rollup on {self.primary.name}: {self.primary.rollup_status(EXPIRING_ROLLUP)}",
+            flush=True,
+        )
 
 
 class Run:
@@ -806,6 +1006,8 @@ class Run:
         self.longest_step_aside = 0.0
         self.pairs = []
         self.slept = 0
+        # Warnings and errors in the logs of the pairs that were deleted, by their message without numbers.
+        self.warnings = collections.Counter()
 
     def kill_for_round(self):
         if self.random.random() < self.options.kill_chance:
@@ -828,6 +1030,7 @@ class Run:
         finally:
             pair.stop()
             self.note(pair, confirmed)
+        self.keep_logs(pair)
         shutil.rmtree(pair.directory, ignore_errors=True)
         self.pairs.remove(pair)
 
@@ -864,11 +1067,18 @@ class Run:
         program = options.new
 
         def body():
+            for server in (pair.a, pair.b):
+                server.options = ["--max-segment-age-ms", str(SEGMENT_AGE_MS)]
             pair.begin(program)
+            pair.deleter = Deleter(pair)
+            pair.deleter.start()
             while time.monotonic() < deadline:
                 time.sleep(options.round_seconds)
-                action = self.random.choice(["switch", "restart replica", "restart primary", "kill"])
-                if action == "switch":
+                action = self.random.choice(["switch", "restart replica", "restart primary", "kill", "quiet"])
+                if action == "quiet":
+                    # Long enough without a restart for expired points to leave the segments.
+                    time.sleep(max(0.0, min(self.random.uniform(40, 80), deadline - time.monotonic())))
+                elif action == "switch":
                     pair.switch(program, None)
                 elif action == "restart replica":
                     pair.replica.stop()
@@ -886,6 +1096,21 @@ class Run:
                         pair.switch(program, kill)
 
         self.checked(pair, program, body)
+
+    def keep_logs(self, pair):
+        """Before a pair's directory goes: counts the warnings and errors in its servers' logs, and keeps the last lines
+        of each in `logs/`."""
+        kept = self.work / "logs"
+        kept.mkdir(exist_ok=True)
+        for server in (pair.a, pair.b):
+            lines = server.log_lines()
+            for line in lines:
+                match = re.match(r"\S+\s+(WARN|ERROR)\s+(.*)", line)
+                if match:
+                    message = re.sub(r"\d+", "N", re.split(r" \w+=", match[2], maxsplit=1)[0])
+                    self.warnings[f"{match[1]} {message[:150]}"] += 1
+            (kept / f"{pair.directory.name}-{server.name}.log").write_text(
+                "\n".join(lines[-LOG_TAIL_LINES:]) + "\n")
 
     def note(self, pair, confirmed):
         if pair.writer:
@@ -931,6 +1156,12 @@ class Run:
         print(f"longest wait for a confirmed write: {self.longest_wait:.1f} s, of at most {self.options.max_wait:g} s")
         if self.longest_step_aside:
             print(f"longest time an old primary took to step aside by itself: {self.longest_step_aside:.1f} s")
+        if self.warnings:
+            print(f"warnings and errors in the logs of passed pairs ({sum(self.warnings.values())}), by message:")
+            for message, count in self.warnings.most_common(25):
+                print(f"  {count:>6}  {message}")
+        else:
+            print("no warnings or errors in the logs of passed pairs")
         print("refused writes by reason:")
         for reason, count in sorted(self.refusals.items()):
             print(f"  {reason:<16} {count:>8}{'' if reason in EXPECTED_REFUSALS else '  not expected'}")
