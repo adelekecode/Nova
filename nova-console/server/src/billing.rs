@@ -5,6 +5,7 @@
 //! page that somebody returns to after paying proves nothing.
 
 use std::{
+    collections::HashSet,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -155,8 +156,11 @@ pub async fn checkout(
     let client = app.postgres.get().await?;
     let row = client
         .query_one(
-            "SELECT users.email, users.name, subscriptions.customer_id FROM users
-             LEFT JOIN subscriptions ON subscriptions.user_id = users.id WHERE users.id = $1",
+            "SELECT users.email, users.name, customers.customer_id FROM users
+             LEFT JOIN subscriptions ON subscriptions.user_id = users.id
+             LEFT JOIN billing_customers AS customers
+                 ON customers.customer_id = subscriptions.customer_id AND NOT customers.is_shared
+             WHERE users.id = $1",
             &[&user.id],
         )
         .await?;
@@ -204,21 +208,21 @@ pub async fn portal(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<V
     let client = app.postgres.get().await?;
     let row = client
         .query_opt(
-            "SELECT customer_id FROM subscriptions WHERE user_id = $1",
+            "SELECT customer_id, is_shared FROM subscriptions JOIN billing_customers USING (customer_id)
+             WHERE subscriptions.user_id = $1",
             &[&user.id],
         )
         .await?;
     drop(client);
-    let customer: Option<String> = row
-        .ok_or_else(|| ApiError::invalid("You haven't paid for anything yet."))?
-        .get(0);
-    let customer = customer.ok_or_else(|| {
-        ApiError::new(
+    let row = row.ok_or_else(|| ApiError::invalid("You haven't paid for anything yet."))?;
+    let (customer, is_shared): (String, bool) = (row.get(0), row.get(1));
+    if is_shared {
+        return Err(ApiError::new(
             StatusCode::CONFLICT,
             "BILLING_NOT_READY",
             "Your payment counts, but we have to set up your billing page by hand before it can be opened.",
-        )
-    })?;
+        ));
+    }
     let path = format!("/v1/customers/{customer}/portal-sessions");
     let answer = send(&app, billing, &path, &json!({})).await?;
     let url = answer["url"].as_str().ok_or_else(unavailable)?;
@@ -240,16 +244,13 @@ pub async fn end_subscriptions(app: &App, user: Uuid) -> anyhow::Result<()> {
     let Some(row) = row else {
         return Ok(());
     };
-    let (customer, known): (Option<String>, String) = (row.get(0), row.get(1));
+    let (customer, known): (String, String) = (row.get(0), row.get(1));
     let billing = app
         .config
         .billing
         .as_ref()
         .context("this person has a subscription, but BACHS_API_KEY isn't set to end it")?;
-    let listed = match customer {
-        Some(customer) => list(app, billing, &customer).await?,
-        None => Vec::new(),
-    };
+    let listed = list(app, billing, &customer).await?;
     let (own, others) = open_of(&listed, user, &known);
     for subscription in others {
         warn!(%user, subscription, "a subscription of the same customer isn't of this account, so it stays");
@@ -289,8 +290,9 @@ fn has_ended(subscription: &Value) -> bool {
 async fn list(app: &App, billing: &Billing, customer: &str) -> anyhow::Result<Vec<Value>> {
     const PAGE: usize = 100;
     let mut all: Vec<Value> = Vec::new();
-    loop {
-        let (limit, offset) = (PAGE.to_string(), all.len().to_string());
+    let mut seen = HashSet::new();
+    for page in 0.. {
+        let (limit, offset) = (PAGE.to_string(), (page * PAGE).to_string());
         let query = [
             ("customer_id", customer),
             ("limit", &*limit),
@@ -312,11 +314,21 @@ async fn list(app: &App, billing: &Billing, customer: &str) -> anyhow::Result<Ve
             anyhow::bail!("Bachs answered without a list of subscriptions");
         };
         let is_last = items.len() < PAGE;
-        all.extend(items);
+        let before = all.len();
+        // One can come twice if another one was made between two pages.
+        all.extend(items.into_iter().filter(|item| {
+            let id = item["id"].as_str();
+            id.is_some_and(|id| seen.insert(id.to_owned()))
+        }));
         if is_last {
-            return Ok(all);
+            break;
         }
+        anyhow::ensure!(
+            all.len() > before,
+            "Bachs answered the same page of subscriptions again"
+        );
     }
+    Ok(all)
 }
 
 /// Ends one subscription now.
@@ -490,22 +502,27 @@ pub async fn webhook(
     if is_new == 0 {
         return Ok(StatusCode::OK);
     }
-    // Two accounts can't take the same customer at the same moment.
-    transaction
-        .execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&customer])
+    // Whoever comes second makes the customer a shared one, whichever event it is. A person that no longer exists has
+    // nothing to change, here and below.
+    let customers = transaction
+        .query_opt(
+            "INSERT INTO billing_customers (customer_id, user_id)
+             SELECT $1::text, $2::uuid WHERE EXISTS (SELECT 1 FROM users WHERE id = $2::uuid)
+             ON CONFLICT (customer_id) DO UPDATE SET
+                 user_id = coalesce(billing_customers.user_id, excluded.user_id),
+                 is_shared = billing_customers.is_shared
+                     OR coalesce(billing_customers.user_id <> excluded.user_id, false)
+             RETURNING is_shared",
+            &[&customer, &user],
+        )
         .await?;
-    // Only a newer event changes what is stored, as they can arrive in any order. A person that no longer exists
-    // has nothing to change. A customer of somebody else isn't stored, also not later with the same subscription.
+    // Only a newer event changes what is stored, as they can arrive in any order.
     transaction
         .execute(
             "INSERT INTO subscriptions (user_id, customer_id, subscription_id, product_id, status,
                  current_period_end, cancel_at_period_end, changed_at)
-             SELECT $1::uuid,
-                 CASE WHEN NOT EXISTS (SELECT 1 FROM subscriptions WHERE customer_id = $2::text AND user_id <> $1)
-                     AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE user_id = $1 AND customer_id IS NULL
-                         AND subscription_id = $3::text)
-                 THEN $2::text END,
-                 $3::text, $4::text, $5::text, $6::text::timestamptz, $7::boolean, $8::text::timestamptz
+             SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text, $6::text::timestamptz, $7::boolean,
+                 $8::text::timestamptz
              WHERE EXISTS (SELECT 1 FROM users WHERE id = $1::uuid)
              ON CONFLICT (user_id) DO UPDATE SET customer_id = excluded.customer_id,
                  subscription_id = excluded.subscription_id, product_id = excluded.product_id,
@@ -524,13 +541,7 @@ pub async fn webhook(
             ],
         )
         .await?;
-    let stored = transaction
-        .query_opt(
-            "SELECT customer_id IS NULL FROM users LEFT JOIN subscriptions ON user_id = users.id WHERE users.id = $1",
-            &[&user],
-        )
-        .await?;
-    match stored {
+    match customers {
         // Whoever runs the console has to look at these in Bachs' dashboard.
         None if GIVES_ACCESS.contains(&&*status) => error!(
             event = event.id,
@@ -540,7 +551,7 @@ pub async fn webhook(
             event = event.id,
             subscription,
             %user,
-            "a subscription came with the customer of another account, so its billing page stays closed"
+            "two accounts have the same customer, so the billing page of both stays closed"
         ),
         _ => {}
     }

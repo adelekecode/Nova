@@ -26,7 +26,7 @@ const placeOf = (answer) => answer.headers.get("location");
 
 /** Has `subscriptions`, and keeps what it was asked. */
 async function fakeBachs(port) {
-  const stand = { asked: [], subscriptions: [], isBroken: false, isStubborn: false };
+  const stand = { asked: [], subscriptions: [], isBroken: false, isStubborn: false, isRepeating: false };
   const listener = createServer(async (request, response) => {
     let text = "";
     for await (const part of request) text += part;
@@ -38,7 +38,7 @@ async function fakeBachs(port) {
     if (url.pathname.endsWith("/portal-sessions")) return send(200, { url: `https://portal.example/${id}` });
     if (url.pathname === "/v1/subscriptions") {
       const all = stand.subscriptions.filter(({ customer }) => customer.customer_id === url.searchParams.get("customer_id"));
-      const first = Number(url.searchParams.get("offset"));
+      const first = stand.isRepeating ? 0 : Number(url.searchParams.get("offset"));
       return send(200, { items: all.slice(first, first + Number(url.searchParams.get("limit"))), pagination: {} });
     }
     if (url.pathname.startsWith("/v1/subscriptions/")) {
@@ -177,29 +177,43 @@ test("only the person can delete an account, and only once GitHub says it is the
   assert.deepEqual(github.revoked, []);
 });
 
-test("the customer of somebody else stays closed, and the payment counts", async () => {
+test("two accounts with the same customer both keep Pro, and neither sees the other's receipts", async () => {
   await pays("bola", "cus_ada", "sub_bola");
-  assert.equal((await bola("GET", "/billing")).body.plan, "pro");
-  const asked = bachs.asked.length;
-  const portal = await bola("POST", "/billing/portal");
-  assert.deepEqual([portal.status, portal.body.error.code], [409, "BILLING_NOT_READY"]);
-  assert.ok(!JSON.stringify(portal.body).includes("cus_ada"));
-  assert.equal(bachs.asked.length, asked);
-  assert.match(log, /customer of another account.*sub_bola/);
-  assert.deepEqual((await ada("POST", "/billing/portal")).body, { url: "https://portal.example/cus_ada" });
-  // A later event changes nothing about that, whoever still has the customer.
-  sql("UPDATE subscriptions SET customer_id = 'cus_moved' WHERE customer_id = 'cus_ada'");
+  const areClosed = async () => {
+    const asked = bachs.asked.length;
+    for (const person of [ada, bola]) {
+      assert.equal((await person("GET", "/billing")).body.plan, "pro");
+      const { status, body } = await person("POST", "/billing/portal");
+      assert.deepEqual([status, body.error.code], [409, "BILLING_NOT_READY"]);
+      assert.ok(!JSON.stringify(body).includes("cus_ada"));
+    }
+    assert.equal(bachs.asked.length, asked);
+  };
+  await areClosed();
+  assert.match(log, /two accounts have the same customer.*sub_bola/);
+  // It stays that way with later events, also of new subscriptions.
+  await tell(idOf("ada"), "cus_ada", "sub_ada");
+  await tell(idOf("bola"), "cus_ada", "sub_bola_again");
+  await areClosed();
   await tell(idOf("bola"), "cus_ada", "sub_bola");
-  assert.equal((await bola("POST", "/billing/portal")).status, 409);
-  sql("UPDATE subscriptions SET customer_id = 'cus_ada' WHERE customer_id = 'cus_moved'");
+  // Whoever buys again is known by the own email, and not by the shared customer.
+  await tell(idOf("ada"), "cus_ada", "sub_ada", "canceled");
+  assert.equal((await ada("POST", "/billing/checkout", { cycle: "monthly" })).status, 200);
+  assert.deepEqual(bachs.asked.at(-1).body.customer.email, "ada@example.com");
+  // With a customer of the own, the page opens again.
+  await tell(idOf("ada"), "cus_ada_own", "sub_ada");
+  assert.deepEqual((await ada("POST", "/billing/portal")).body, { url: "https://portal.example/cus_ada_own" });
+  await tell(idOf("ada"), "cus_ada", "sub_ada");
+  await areClosed();
 });
 
 test("a deleted account takes its subscriptions and databases with it, and nothing of others", async () => {
-  // Another one of Ada herself, and one that somebody made by hand at Bachs.
+  // More than one page of old ones, another one of Ada herself, and one that somebody made by hand at Bachs.
+  for (let n = 0; n < 120; n++) bachs.subscriptions.push({ id: `sub_old_${n}`, customer: { customer_id: "cus_ada" }, status: "canceled", metadata: { user_id: idOf("ada") } });
   bachs.subscriptions.push({ id: "sub_second", customer: { customer_id: "cus_ada" }, status: "active", metadata: { user_id: idOf("ada") } });
   bachs.subscriptions.push({ id: "sub_by_hand", customer: { customer_id: "cus_ada" }, status: "active", metadata: null });
   // Nobody should pay for an account that is gone, so a refusal only counts as the end if it is one.
-  for (const problem of ["isBroken", "isStubborn"]) {
+  for (const problem of ["isBroken", "isStubborn", "isRepeating"]) {
     bachs[problem] = true;
     assert.equal(await confirm(ada, await askToDelete(ada, "ada"), 1), refusal("billing"), problem);
     bachs[problem] = false;
