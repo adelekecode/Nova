@@ -126,10 +126,20 @@ jobs:
   threads:
     # A manual start may pick this job alone. The weekly schedule runs every job.
     if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'threads'
-    name: ThreadSanitizer
+    name: ThreadSanitizer (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Its tests of power loss take most of the time.
+          - name: engine
+            tests: -p nova-engine --lib
+          - name: server and storage
+            tests: -p nova-metrics -p nova-server -p nova-storage --lib --test storage --test status --test tcp
     env:
+      TESTS: ${{ matrix.tests }}
       RUSTFLAGS: -Zsanitizer=thread
       TSAN_OPTIONS: halt_on_error=1
       # The sanitizer makes code several times slower, and without optimization the tests that wait for the
@@ -150,11 +160,11 @@ jobs:
       # The standard library is built too. Otherwise, its own synchronization would look like a mistake.
       # A failure in one crate must not keep the others from being checked. With this shell, a failed test
       # fails the step although its output goes through tee.
+      # The tests are not quoted, because they are several options.
       - shell: bash
         run: >
           cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --no-fail-fast
-          -p nova-engine -p nova-metrics -p nova-server -p nova-storage
-          --lib --test storage --test status --test tcp 2>&1 | tee threads.txt
+          $TESTS 2>&1 | tee threads.txt
       # A server that the tests start as a separate process can report a race after its test has passed.
       - if: always()
         run: "! grep -A 40 'WARNING: ThreadSanitizer' threads.txt"

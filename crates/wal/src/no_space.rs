@@ -277,23 +277,99 @@ fn callers() -> String {
 
 /// Returns all functions of Nova that asked for a synchronization, the innermost first.
 fn own_callers() -> Vec<String> {
-    let trace = Backtrace::force_capture().to_string();
-    let names = trace.lines().filter_map(|line| {
-        let (number, name) = line.trim().split_once(": ")?;
-        number.parse::<usize>().ok()?;
+    own_functions(&Backtrace::force_capture().to_string())
+}
+
+/// Returns the functions of Nova in a printed backtrace, but not those that watch synchronizations.
+///
+/// With optimization, a function that became a part of its caller has only its last name there, such as `replay`. The
+/// line after it says where its code is, so such a name gets the name of that file, as in `lib.rs::replay`.
+fn own_functions(trace: &str) -> Vec<String> {
+    let mut lines = trace.lines().map(str::trim).peekable();
+    let mut names = Vec::new();
+    while let Some(line) = lines.next() {
+        let Some((number, name)) = line.split_once(": ") else {
+            continue;
+        };
+        if number.parse::<usize>().is_err() {
+            continue;
+        }
+        let place = lines.next_if(|line| line.starts_with("at "));
         let name = name
             .rsplit_once("::h")
             .filter(|(_, hash)| hash.len() == 16)
             .map_or(name, |(name, _)| name);
+        if name.contains("{{closure}}") || name.contains("{closure#") {
+            continue;
+        }
         // A method can be named after its type, as in `<nova_engine::Engine>::open`, depending on how the names in
         // the program are written. So are those of traits, as in `<nova_engine::Engine as core::ops::Drop>::drop`.
         let path = name.trim_start_matches('<');
-        let is_own = path.starts_with("nova_")
-            && !path.starts_with("nova_wal::no_space")
-            && !path.starts_with("nova_wal::sync")
-            && !name.contains("{{closure}}")
-            && !name.contains("{closure#");
-        is_own.then(|| name.to_owned())
-    });
-    names.collect()
+        if path.starts_with("nova_") {
+            if !path.starts_with("nova_wal::no_space") && !path.starts_with("nova_wal::sync") {
+                names.push(name.to_owned());
+            }
+            continue;
+        }
+        let last = name.split('<').next().unwrap_or_default();
+        if last.is_empty() || last.contains("::") {
+            continue;
+        }
+        // Nova's own files are in the folder of its crates, or relative to that of the crate that is tested.
+        let file = place
+            .and_then(|place| place.strip_prefix("at "))
+            .filter(|file| file.contains("/crates/") || file.starts_with("./"))
+            .and_then(|file| file.split(':').next());
+        if let Some(file) = file
+            && !file.ends_with("wal/src/no_space.rs")
+            && !file.ends_with("wal/src/sync.rs")
+        {
+            let file = file.rsplit('/').next().unwrap_or(file);
+            names.push(format!("{file}::{last}"));
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::own_functions;
+
+    /// The names of functions are written in several ways, and those of functions that became a part of their caller
+    /// have no path at all.
+    #[test]
+    fn functions_of_nova_are_found_however_they_are_named() {
+        let trace = "\
+   0: std::backtrace::Backtrace::create
+             at /rustc/7e1d/library/std/src/backtrace.rs:356:13
+   1: own_callers
+             at /home/me/Nova/crates/wal/src/no_space.rs:280:17
+   2: nova_wal::sync::file
+   3: file
+             at /home/me/Nova/crates/wal/src/sync.rs:23:27
+   4: make_durable<&std::path::PathBuf>
+             at /home/me/Nova/crates/wal/src/lib.rs:759:9
+   5: find_map<nova_wal::sync::watch::Synced>
+             at /rustc/7e1d/library/core/src/slice/iter/macros.rs:361:38
+   6: replay
+             at ./src/lib.rs:2336:36
+   7: {closure#0}
+             at ./src/lib.rs:2300:1
+   8: <nova_engine::Shared>::start_positions
+             at ./src/replication.rs:340:1
+   9: nova_engine::Engine::open::h0123456789abcdef
+  10: <nova_engine::Engine as core::ops::Drop>::drop
+  11: nova_engine::tests::{{closure}}
+  12: main";
+        assert_eq!(
+            own_functions(trace),
+            [
+                "lib.rs::make_durable",
+                "lib.rs::replay",
+                "<nova_engine::Shared>::start_positions",
+                "nova_engine::Engine::open",
+                "<nova_engine::Engine as core::ops::Drop>::drop",
+            ]
+        );
+    }
 }
