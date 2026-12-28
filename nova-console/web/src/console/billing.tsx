@@ -72,7 +72,7 @@ export function BillingPage() {
       {data.subscription && <Current billing={data} keptDays={Math.round(limits.free.retention_ms / 86_400_000)} />}
       <Plans billing={data} limits={limits} />
       <p className="mt-8 text-center text-[13px] text-muted">
-        Payments are handled by Bachs. Nova Console never sees your card. You can cancel at any time, and keep Pro until the end of the period you paid for.
+        Payments are handled by Bachs. Nova Console never sees your card. Receipts go to the email address that GitHub has confirmed for you. You can cancel at any time, and keep Pro until the end of the period you paid for.
       </p>
     </Page>
   );
