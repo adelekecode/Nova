@@ -137,6 +137,13 @@ fn links_and_directories_are_refused() {
     RecordFile::new("/dev/null".into(), 1000)
         .add("a")
         .unwrap_err();
+    // Another name for a file elsewhere.
+    let other = directory.path().join("other");
+    fs::write(&other, "untouched").unwrap();
+    let path = directory.path().join("hard");
+    fs::hard_link(&other, &path).unwrap();
+    RecordFile::new(path, 1000).add("a").unwrap_err();
+    assert_eq!(read(&other), "untouched");
 }
 
 #[test]

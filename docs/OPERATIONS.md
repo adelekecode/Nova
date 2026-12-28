@@ -401,8 +401,9 @@ The file has one JSON object per line, for the commands and not for refusals:
   out of a full disk. `/status` then has [a problem](guides/problems/audit-file-failed.md), and
   `nova_failing{task="audit_file"}` is 1.
 - When the server stops, it doesn't wait for the file. The last command may then only be in the log.
-- Nova creates it so that only its own user can read it. Its directory has to exist and mustn't be the data directory. The
-  file can't be a symbolic link. Each server needs one of its own.
+- Nova creates it so that only its own user can read it. Its directory has to exist and mustn't be the data directory.
+  Only Nova's user should be able to write to that directory, as whoever can could replace the file. The file can't be a
+  symbolic link, or have another name as well. Each server needs one of its own.
 - `nova-server repair --apply` and `nova-server restore` also add a line. They have no user and the number 0, and the
   result `FAILED` if they didn't succeed.
 
