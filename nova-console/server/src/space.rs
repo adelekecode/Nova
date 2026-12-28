@@ -42,9 +42,17 @@ impl std::error::Error for NoRoom {}
 
 /// Takes room for as many bytes on the disk of a folder, if enough stays free for everybody else.
 pub fn take(folder: &Path, needed: u64) -> io::Result<Result<Taken, NoRoom>> {
-    let free = free_bytes(folder)?;
+    take_of(|| free_bytes(folder), needed)
+}
+
+/// Asks for the free bytes only while nobody else can take or give back room. Otherwise somebody could write their part
+/// and give back its room in between, and it would seem to be free still.
+fn take_of(
+    free_bytes: impl FnOnce() -> io::Result<u64>,
+    needed: u64,
+) -> io::Result<Result<Taken, NoRoom>> {
     let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let free = free.saturating_sub(*taken);
+    let free = free_bytes()?.saturating_sub(*taken);
     if free < needed.saturating_add(ROOM) {
         return Ok(Err(NoRoom { needed, free }));
     }
@@ -79,6 +87,14 @@ mod tests {
         assert!(refused.free < half + ROOM, "{refused}");
         drop(first);
         drop(take(&folder, half).unwrap().unwrap());
+
+        let is_locked = || TAKEN.try_lock().is_err();
+        let asked = take_of(|| Ok(if is_locked() { ROOM + 1 } else { 0 }), 1);
+        drop(
+            asked
+                .unwrap()
+                .expect("the free space is asked for under the lock"),
+        );
         assert_eq!(*TAKEN.lock().unwrap(), 0);
     }
 }
