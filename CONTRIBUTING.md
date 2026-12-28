@@ -7,10 +7,30 @@ well-tested changes are especially valuable.
 
 - [README.md](README.md#quick-start) gets a server running in a few minutes. Reporting what was unclear or
   didn't work is a useful first contribution.
-- [ARCHITECTURE.md](ARCHITECTURE.md) explains how a write and a read travel through the code.
+- [ARCHITECTURE.md](ARCHITECTURE.md) explains how a write and a read travel through the code, and where to begin reading.
+- [Changing Nova](docs/DEVELOPMENT.md) lists what a new command, setting, metric, or file format has to touch, which kinds of
+  tests there are, and what CI checks.
 - [ROADMAP.md](ROADMAP.md) lists what is open. Ask in an issue before you start on an item, because it may be
   in progress.
 - Tests that crash, fill, or damage a database, and benchmarks on other hardware, are always welcome.
+
+## What you need
+
+| For | You need |
+| --- | --- |
+| Building and testing | [Rust](https://rustup.rs). `rust-toolchain.toml` names the version, and `rustup` installs it at the first build |
+| Encryption, and the server on Linux | A C compiler, such as from `build-essential` on Debian or `xcode-select --install` on macOS. On Linux also `make`, for the memory allocator |
+| The scripts | Python 3.11 or newer |
+| Following the guides | `redis-cli`, `curl`, and [Python packages](examples/README.md) |
+| Fuzzing | A nightly Rust and `cargo-fuzz`, see [fuzz](fuzz/README.md#running) |
+
+A first build of everything takes a few minutes, and `target/` grows to several gigabytes.
+
+```bash
+git clone https://github.com/adelekecode/Nova && cd Nova
+cargo test -p nova-types           # The smallest crate, to see that it works
+cargo run -p nova-server -- --help # The server
+```
 
 ## Before coding
 
@@ -53,15 +73,15 @@ says what each crate is responsible for.
 The test of a disk that is really full creates an image of 64 MB on macOS, and removes it afterwards. Elsewhere it only
 runs if `NOVA_TEST_DISK` names a directory on a small disk that it can fill up, as [CI](.github/workflows/ci.yml) does.
 
-CI also runs the tests on macOS, and checks the
+CI also checks the
 [minimum Rust version](docs/policies/rust-versions.md) and [dependencies](docs/policies/dependencies.md).
 It reports coverage, and fails if tests run a smaller share of the log, storage, or checkpoint code than
 before. [The limits](.github/workflows/ci.yml) are at the end of the coverage job.
 
 Each week, CI runs the [fuzz targets](fuzz/README.md), Miri, ThreadSanitizer, and the long tests of crashes, power
 loss, and random cases, and measures [slow disks](scripts/README.md#slow-disks). Other runs of those tests check one
-state of each kind and fewer random cases; set `NOVA_LONG_TESTS=1` to run them all. To run them for a branch, start the workflows "Scheduled checks"
-and "Slow disks" by hand.
+state of each kind and fewer random cases; set `NOVA_LONG_TESTS=1` to run them all. To run them for a branch, start the
+workflows "Scheduled checks" and "Slow disks" by hand.
 
 ## Other tools
 
@@ -84,8 +104,8 @@ and "Slow disks" by hand.
 
 Use clear, imperative commit subjects. In the pull request, explain the problem, the chosen
 approach, test evidence, and any performance or compatibility impact. Add user-visible changes to the
-[changelog](CHANGELOG.md), and describe new commands in [docs/COMMANDS.md](docs/COMMANDS.md) and new settings
-in [docs/OPERATIONS.md](docs/OPERATIONS.md).
+[changelog](CHANGELOG.md), and describe them in the documentation. [Changing Nova](docs/DEVELOPMENT.md#what-a-change-has-to-touch)
+says where.
 
 Contributions are accepted under the project's [MIT License](LICENSE).
 

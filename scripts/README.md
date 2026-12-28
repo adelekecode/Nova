@@ -3,6 +3,15 @@
 Small helpers for development. They fail clearly, document what they need, and change nothing outside
 `target/` unless this page says so. Building and testing only need standard Cargo commands.
 
+| To | Use |
+| --- | --- |
+| Install Nova on a server | [`install.sh`](#installing-as-a-service) |
+| Check a change before a pull request | [`check_versions.py`](#versions), [`check_protocol.py`](#answers-that-stay-the-same), [`licenses.py`](#licenses), [`follow_guides.py`](#guides), [`cli_terminal.py`](#nova-cli-in-a-terminal) |
+| See whether a change made Nova faster | [`compare_benches.py`](#comparing-two-revisions), [`compare_local.py`](#comparing-writes-on-this-machine), [`restart.py`](#starting-again) |
+| Find out where time and memory go | [`flamegraph.sh`, `allocations.sh`](#profiling), [`capacity.py`](#capacity) |
+| Test for hours, with faults | [`soak.py`, `failover_soak.py`](#hours-and-days), [`partition.py`](#networks-that-fail), [`upgrade_soak.py`](#upgrades), [`memory_pressure.py`](#little-memory), [`slow_disk.sh`](#slow-disks) |
+| Compare with Prometheus, or test with other programs | [`compare_prometheus.py`](#comparing-promql-with-prometheus), [`prometheus.py`](#prometheus), [`grafana_check.py`](#grafana), [`kubernetes_check.py`](#kubernetes) |
+
 ## Installing as a service
 
 `sudo scripts/install.sh NOVA_SERVER [NOVA_CLI]` is the one script here that changes the system: it adds the user
