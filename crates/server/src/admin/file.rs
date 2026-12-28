@@ -58,6 +58,7 @@ impl RecordFile {
         if length > 0 && length + bytes > self.max_bytes {
             drop(file);
             fs::rename(&self.path, self.earlier())?;
+            nova_engine::durable::step(&self.path);
             self.sync_directory()?;
             file = self.open()?;
             length = file.metadata()?.len();
@@ -83,7 +84,7 @@ impl RecordFile {
         }
         let (written, error) = append(&file, length, &text, &ends, |part| (&file).write(part));
         if written > 0
-            && let Err(error) = file.sync_all()
+            && let Err(error) = nova_engine::durable::file(&file)
         {
             // Nobody knows which of them are on the disk, so they aren't written again.
             return Ok(Added::failed(written, error));
@@ -107,7 +108,15 @@ impl RecordFile {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => options.open(&self.path)?,
             created => {
                 let created = created?;
-                self.sync_directory()?;
+                if let Err(error) = self.sync_directory() {
+                    // Otherwise the next time finds the file, and lines would be confirmed in it although its name may
+                    // be gone after a loss of power. Nothing is in it yet.
+                    drop(created);
+                    if fs::remove_file(&self.path).is_ok() {
+                        nova_engine::durable::step(&self.path);
+                    }
+                    return Err(error);
+                }
                 created
             }
         };
@@ -125,9 +134,7 @@ impl RecordFile {
     }
 
     fn sync_directory(&self) -> io::Result<()> {
-        let parent = self.path.parent();
-        let parent = parent.filter(|parent| !parent.as_os_str().is_empty());
-        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
+        nova_engine::durable::parent(&self.path)
     }
 }
 

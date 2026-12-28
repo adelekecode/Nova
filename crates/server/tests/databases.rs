@@ -780,6 +780,10 @@ fn words_of(command: &Value) -> Option<Vec<String>> {
 }
 
 /// Fills the disk of `filler` with it until `free` bytes are left, or a little more, to the next whole block.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it fills a real disk, which only the system can say is full"
+)]
 fn leave_free(filler: &Path, free: u64) {
     let mut file = File::create(filler).unwrap();
     for size in [1 << 20, 4096, 1] {
