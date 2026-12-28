@@ -269,6 +269,9 @@ test("the oldest entries of a full alert history make room, and alerts go on", a
   const LENGTH = 10_000, MANY = 2000, FEWER = 1500, path = `/databases/${ada.ids.id}/alerts`;
   const add = (alert, count) => sql(`INSERT INTO alert_events (alert_id, series, is_firing, at) SELECT '${alert}', rpad(n::text, ${LENGTH}, '-'), true, now() - n * interval '1 minute' FROM generate_series(1, ${count}) AS n`);
   add(ada.ids.alert, MANY);
+  // Whom each of them was told to goes with it.
+  sql(`INSERT INTO alert_messages (alert_id, channel_id, channel_name, name, sentence, condition, first_event, last_event, state, at)
+    SELECT alert_id, gen_random_uuid(), 'Own', 'Full', 'it is full', 'above', id, id, 'delivered', at FROM alert_events WHERE alert_id = '${ada.ids.alert}'`);
   // This is less than the limit, so all of it stays.
   add(bola.ids.alert, FEWER);
   const numbers = (alert) => sql(`SELECT split_part(series, '-', 1)::int FROM alert_events WHERE alert_id = '${alert}' AND length(series) = ${LENGTH} ORDER BY 1`).split("\n").map(Number);
@@ -287,6 +290,8 @@ test("the oldest entries of a full alert history make room, and alerts go on", a
   // The newest stay, without a hole.
   assert.deepEqual(left, Array.from(left, (_, index) => index + 1));
   assert.equal(numbers(bola.ids.alert).length, FEWER);
+  const orphans = "NOT EXISTS (SELECT 1 FROM alert_events WHERE alert_events.id = last_event)";
+  assert.equal(sql(`SELECT count(*), count(*) FILTER (WHERE ${orphans}) FROM alert_messages WHERE name = 'Full'`), `${left.length}|0`);
   const { alerts, events, events_from } = (await ada("GET", path)).body;
   assert.ok(events.some(({ alert, is_firing }) => alert === id && is_firing));
   assert.equal(alerts.find((alert) => alert.id === id).states[0].is_firing, true);

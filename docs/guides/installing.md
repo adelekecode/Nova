@@ -2,7 +2,8 @@
 
 There are three ways. **With Docker**, you need nothing else and have a password from the start. **From a release**, you
 get the two programs `nova-server` and `nova-cli` ready to run, and on Linux a script that installs Nova as a service.
-**From source**, you need [Rust](https://rustup.rs) 1.90 or newer, and get the same two programs.
+**From source**, you need [Rust](https://rustup.rs) 1.90 or newer and a C compiler, on Linux also `make`, and get the
+same two programs.
 
 Nova has no release yet. File formats and commands can still change, so don't keep the only copy of important data in
 it.
@@ -37,9 +38,10 @@ Nova also starts again by itself when Docker does, unless you stopped it.
 
 ## From a release
 
-Each release has packages on its [GitHub page](https://github.com/adelekecode/Nova/releases) for Linux and macOS, each
-for `amd64` and `arm64`. On Linux they need glibc 2.31 or newer, as in Debian 11 and Ubuntu 20.04. Get the package for
-your machine and the file `SHA256SUMS`, check the package, and unpack it. With the version and platform that you want:
+**There is no release yet.** This is how it works once there is one. Each release has packages on its [GitHub
+page](https://github.com/adelekecode/Nova/releases) for Linux and macOS, each for `amd64` and `arm64`. On Linux they
+need glibc 2.31 or newer, as in Debian 11 and Ubuntu 20.04. Get the package for your machine and the file `SHA256SUMS`,
+check the package, and unpack it. With the version and platform that you want:
 
 ```bash
 version=0.1.0 platform=linux-amd64
@@ -99,6 +101,9 @@ Stop the server with Ctrl-C. Everything that was confirmed with `OK` is on disk,
 start.
 
 ## Update
+
+[Upgrade, and go back](upgrades.md) explains what can change in the files, and uses a [backup](backups.md), which works
+while the server runs. Here are the steps for each way of installing, with a copy of the whole directory.
 
 There are no releases to choose from yet, so this takes the newest state of the repository. Read the
 [changelog](../../CHANGELOG.md) first. Make a copy of the data while the server is stopped, because an earlier version
@@ -199,6 +204,7 @@ With Docker, `docker compose down --volumes` deletes the container **and all dat
 | `Address already in use` | Something else uses port 7422, perhaps another Nova. Stop it, or choose another port with `--listen 127.0.0.1:7433`, and with `-p 7433` for `nova-cli` |
 | `already in use by another Nova instance` | Another server has the same data directory. Only one can use it |
 | The data is gone after a restart from source | The server was started in another directory, and made a new `nova-data` there. Set a [fixed path](settings.md) |
+| Another program can't connect | [What each message means](not-connecting.md) |
 | `NOAUTH` | The server has a password. [How `nova-cli` gets it](../COMMANDS.md#passwords) |
 
 Next: [change settings](settings.md), or write your first points [from a program](../../clients/README.md).

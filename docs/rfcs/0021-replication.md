@@ -218,7 +218,7 @@ While a [copy](#the-copy) is being made, the logs since its beginning are kept b
 
 | Part | Contents |
 | --- | --- |
-| Header, 12 bytes | `NVRP`, the version 1 or 2, and the checksum of both, as in [RFC 0001](0001-segment-storage.md#conventions) |
+| Header, 12 bytes | `NVRP`, the version 1, 2 or 3, and the checksum of both, as in [RFC 0001](0001-segment-storage.md#conventions) |
 | 1 | Role: 0 off, 1 primary, 2 replica, 3 handing over, 4 replaced, 5 installing a copy |
 | 1 | 1 if a replica was connected since the last start, otherwise 0 |
 | 16 | ID of this server, random |
@@ -226,11 +226,16 @@ While a [copy](#the-copy) is being made, the logs since its beginning are kept b
 | 4 and variable | Address of the primary, or of the successor, as text. Empty if there is none |
 | 4 | Number of terms, `u32` |
 | 8, 16, 8 | For each: number, ID, and the position at which it began |
-| 16, 4 and variable | Only in version 2: the ID and the name of the replica that asked to take over |
+| 1 | Only in version 3: 1 if the ID and the name of a replica follow, otherwise 0 |
+| 16, 4 and variable | In version 2, and in version 3 after a 1: the ID and the name of the replica that asked to take over |
 | 4 | CRC-32 of everything after the header |
 
-Only a server that hands over to a replica writes version 2, so that it knows after a restart which replica it waits
-for. Every other state is written as version 1. An older build refuses version 2 as the file of a newer version.
+Only a server whose terms rise by more than 1,000 at once writes version 3: after many elections of automatic failover
+that nobody won, the voters' term may be far above the last term of every server ([RFC 0026](0026-automatic-failover.md)),
+and builds before version 3 took such a list for damage. Otherwise, only a server that hands over to a replica writes
+version 2, so that it knows after a restart which replica it waits for, and every other state is written as version 1.
+An older build refuses a version that it doesn't know as the file of a newer version. A file whose version doesn't fit
+its terms is damaged, since no build writes it.
 
 It is replaced like the manifest. **The manifest says that it must exist,** as for `RULES`. Without it, a replica would
 take itself for an ordinary server and accept writes.
@@ -247,7 +252,7 @@ REPLICATE <lowest version> <highest version>
 | Answer | Meaning |
 | --- | --- |
 | `OK <version> <version of Nova>` | From now on, both sides send messages as below, in the highest version that both know |
-| `ERR REPLICATION_VERSION …` | They have none in common. The text names the versions of both, and which server to upgrade |
+| `ERR REPLICATION_VERSION …` | They have none in common, or the primary's terms rise by more than 1,000 at once and the replica speaks no version from 3 on. The text names the versions of both, and which server to upgrade |
 | `ERR REPLICATION_OFF …` | The setting `replication` isn't on |
 | `ERR NOT_PRIMARY …` | It is a replica itself or was replaced. The text names the address to use |
 | `ERR TOO_MANY_REPLICAS …` | There are 8 already |
@@ -261,7 +266,7 @@ Each message has a length (`u32`, at most 1 MiB), a kind (1 byte), its contents,
 | 3 `HAVE` | Replica | Which segments of an interrupted copy it has already |
 | 4 `TAKE_OVER` | Replica | [It is about to be promoted](#part-4-promoting-a-replica-n-44) |
 | 5 `REPLACED` | Replica | It was promoted, with its list of terms |
-| 6 `SUCCESSOR` | New primary | From version 2, the first message to the primary that it followed before: the ID of the stream, its list of terms, and its name. The answer is `CONFIRM` with the old primary's last position, or `REFUSED`; a primary that never began to hand over refuses with `STILL_PRIMARY` and goes on |
+| 6 `SUCCESSOR` | New primary | From version 2, the first message to the primary that it followed before: the ID of the stream, its list of terms, and its name. The answer is `CONFIRM` with the old primary's last position, or `REFUSED`; a primary that never began to hand over refuses with `STILL_PRIMARY` and goes on. A list of terms that rises by more than 1,000 at once is sent only from version 3 on: an older build refuses the call, as one without `SUCCESSOR` does |
 | 10 `CONTINUE` | Primary | The list of terms, and the position after which changes follow |
 | 11 `COPY` | Primary | A copy follows instead: its position, and path, length, and checksum of every file |
 | 12 `DATA` | Primary | Number of the file, position in it, and at most 64 KiB |
@@ -545,6 +550,7 @@ the clock of the primary is compared with itself, so a wrong clock on the replic
 | Metric | On | Meaning |
 | --- | --- | --- |
 | `nova_replication_role` | Both | 1 for the label `role` that applies: `primary`, `replica`, `replaced` |
+| `nova_replication_state_unstored` | Both | 1 while `REPLICATION` holds another state than the server keeps, which it writes again every second. A restart reads the file |
 | `nova_replication_position` | Both | The last change that is on the disk |
 | `nova_replicas` | Primary | Replicas that are connected |
 | `nova_replica_lag_changes`, `nova_replica_lag_seconds` | Both | The distance. On the primary, with the label `replica`, of which there are at most 8 |
@@ -634,8 +640,10 @@ made-up term. A server takes terms only from these connections:
 - Everything else is refused and changes nothing: with `NOPERM` without the right, and with `OTHER_STREAM` for another
   stream. No other command has a term in it, and neither has an answer to a client that this server would read.
 - The ID of the stream is random, and only those with the right `admin` or `replicate` can see it.
-- The list of terms has to agree with its own up to the point where the two split. A number that is more than 1,000
-  higher than its own is refused as damaged, so that there is always a higher one for the next promotion.
+- The list of terms has to agree with its own up to the point where the two split. A number above 2^63, or more than
+  2^32 above the one before, is refused as damaged, so that there is always a higher one for the next promotion: at ten
+  elections a second, the terms would last billions of years, and a rise of 2^32 would take more than 13 years. Up to version 2 of the protocol, a number more than 1,000 above the one before was refused too;
+  version 3 carries such lists, which elections that nobody won can make.
 - The log names the address and the user that the term came from. `REPLICA PROMOTE FORCE` on the server that was stopped
   makes it the primary again.
 
@@ -853,6 +861,9 @@ These don't block acceptance:
 - Can kept logs also serve for [restoring to a chosen
   moment](0020-backup-and-restore.md#part-3-restoring-to-a-chosen-moment)? The marks give the time in the log, at least
   once a second. What is missing is a way to stop at one of them, which RFC 0020 has to decide.
+- Should replicas that ask at about the same time share a copy? Today each gets its own, one after the other, and one
+  that asks while another copy is made tries again up to 10 seconds later. In Redis, replicas that ask while a copy is
+  written to disk get the same file, and without a disk it waits 5 seconds for others before it starts one.
 
 ## Questions for the owner
 

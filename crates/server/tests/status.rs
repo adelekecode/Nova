@@ -3,9 +3,10 @@
 mod support;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     net::SocketAddr,
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -432,24 +433,94 @@ async fn metrics_follow_the_format() {
     assert!(families.len() > 30);
 }
 
-/// People choose what to alert on from the list in RFC 0006, which says that it has every metric.
+/// People choose what to alert on from the list in METRICS.md, which says that it has every metric.
 #[tokio::test]
 async fn every_metric_is_documented() {
     let server = Server::start(ServerLimits::default()).await;
     let (_, metrics) = get(server.status, "/metrics").await;
-    let documentation = include_str!("../../../docs/rfcs/0006-health-and-metrics.md");
+    let documentation = include_str!("../../../docs/METRICS.md");
 
-    let names: Vec<_> = metrics
+    let mut names: BTreeSet<_> = metrics
         .lines()
         .filter_map(|line| line.strip_prefix("# TYPE "))
         .filter_map(|line| line.split(' ').next())
+        .map(str::to_owned)
         .collect();
     assert!(names.len() > 50, "{names:?}");
+    // This server lacks some, such as those of replication, so the code says which others there are.
+    names_in_code(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut names,
+    );
+    assert!(names.contains("nova_failover_term"), "{names:?}");
     for name in names {
         let is_listed = ["`", "_info`", "_total`", "{", "_total{"]
             .iter()
             .any(|end| documentation.contains(&format!("`{name}{end}")));
-        assert!(is_listed, "{name} isn't in RFC 0006");
+        assert!(is_listed, "{name} isn't in METRICS.md");
+    }
+}
+
+/// A rule about a metric that doesn't exist never fires, and nobody notices.
+#[test]
+fn every_alert_is_about_metrics_that_exist_and_is_documented() {
+    let mut names = BTreeSet::new();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    names_in_code(&source, &mut names);
+    let documentation = include_str!("../../../deploy/grafana/README.md");
+    let mut used = BTreeSet::new();
+    let mut alerts = 0;
+    for line in include_str!("../../../deploy/grafana/alerts.yml").lines() {
+        let line = line.trim_start();
+        if let Some(alert) = line.strip_prefix("- alert: ") {
+            assert!(documentation.contains(&format!("`{alert}`")), "{alert}");
+            alerts += 1;
+        }
+        if line.starts_with('#') || line.starts_with("summary:") {
+            continue;
+        }
+        let is_name = |character: char| character.is_ascii_alphanumeric() || character == '_';
+        let words = line.split(|character| !is_name(character));
+        used.extend(words.filter(|word| word.starts_with("nova_")));
+    }
+    assert!(alerts > 20 && used.len() > 20, "{alerts} {used:?}");
+    for name in used {
+        // Counters get their ending when they are written.
+        let written = name.strip_suffix("_total").unwrap_or(name);
+        assert!(names.contains(written) || names.contains(name), "{name}");
+    }
+}
+
+/// Adds the names of the metrics that the files in a directory write: the first argument of a call like
+/// `text.gauge("nova_ready", …)`.
+fn names_in_code(directory: &Path, names: &mut BTreeSet<String>) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            names_in_code(&path, names);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let code = fs::read_to_string(&path).unwrap();
+            for kind in [
+                "counter",
+                "counters",
+                "gauge",
+                "gauges",
+                "histogram",
+                "histograms",
+                "info",
+            ] {
+                for call in code.split(&format!(".{kind}(")).skip(1) {
+                    let name = call
+                        .trim_start()
+                        .strip_prefix('"')
+                        .and_then(|call| call.split('"').next());
+                    names.extend(
+                        name.filter(|name| name.starts_with("nova_"))
+                            .map(str::to_owned),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1042,7 +1113,9 @@ async fn clients_learn_which_file_failed_and_not_where_it_is() {
         "{rule}"
     );
 
-    process.signal("-TERM");
+    // Everything that is looked for was written before the answers. ThreadSanitizer, which also runs this test, holds
+    // back a signal that asks the server to stop, for as long as its first thread sleeps.
+    process.kill();
     let (_, output) = process.wait_for_exit();
     let lines = output.lines().filter(|line| {
         line.contains("a read or a write of a client failed")

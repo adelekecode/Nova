@@ -193,11 +193,15 @@ Nova has not had a release yet.
 
 - **Nova Console**, a website on which people sign in with GitHub, create a Nova database, send data to it, and look at
   it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
-  Grafana, and has an assistant that writes queries from plain words. An answer can have 64 MiB of text, and all
-  answers together have a limit for their memory, `ANSWERS_MEMORY_BYTES`. A question to the assistant that failed
-  without being too much doesn't count for the person who asked. The history of alerts goes back 30 days, and to
-  16 MiB for each database, or 128 with Pro.
-  [How to run and host it](nova-console/README.md)
+  Grafana, and has an assistant that writes queries from plain words. An answer can have 64 MiB of text, and all answers
+  together have a limit for their memory, `ANSWERS_MEMORY_BYTES`. A question to the assistant that failed without being
+  too much doesn't count for the person who asked. The history of alerts goes back 30 days, and to 16 MiB for each
+  database, or 128 with Pro. A message of an alert whose receiver can't be reached or is busy is sent again for some
+  minutes, and the page shows for each whether it arrived. The documentation has a page about alerts, with what a
+  webhook gets and how to check its signature, and the form for a webhook links to it. Whoever runs it can have every
+  database backed up each night, encrypted. A database that loses its files gets its newest backup back by itself, and
+  one that ever had a backup never starts empty unless its owner chooses that. [How to run and host
+  it](nova-console/README.md)
 - The programs and the container image come with the licenses of everything in them, in `THIRD-PARTY-LICENSES.txt`.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
   Their codes are the same as before. At a terminal, `nova-cli` also notes what probably isn't meant that way, such as
@@ -356,6 +360,9 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Series that are created with the text protocol take less memory.** The value of a label could keep up to twice the
+  memory of its text for as long as the series was in use, until the next start. Now it takes what the text needs, as with
+  the other ways to write.
 - **A start reads each log only once.** It looked for the last command in a second pass over the last log, and with
   replication, it counted changes in a third one. Now it notes both while it reads the points. Only a log that was damaged,
   or that ends with an interrupted write, is read again.
@@ -384,6 +391,12 @@ Nova has not had a release yet.
   It still counts that block in the backup's `damaged_blocks`, and the replica sees it as damaged. After one part that
   never read, others in the same segment are read again only once, so a disk with many bad sectors doesn't hold a copy
   up for minutes.
+- **A start makes a key only for series that it doesn't know yet.** A start reads the index of every segment, and most
+  of their series are in other segments too. It made a key of each, with a copy of every name and value, and threw
+  away all but the first. Now it looks a series up by the names in the file, and makes a key only for a new one. Names
+  that a file doesn't have in order are sorted or refused as before. The first segment that a start reads has only new
+  series, so the index gets room for all of them at once, as many as it has, instead of growing to it.
+  [Capacity](docs/guides/capacity.md)
 - **Errors of reads and writes name a file without saying where it is.** When a file can't be read or written, the answer
   has its name and the reason, such as `I/O error on 00000000000000000017.seg: Too many open files`, in every protocol.
   The log has the whole path, at most once a minute for each file, and `left_out` counts the errors in between. Answers to
@@ -545,17 +558,50 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **A configuration file can name `primary_password_file` and `voters_password_file`.** Nova took both for passwords
+  and refused the file, so they only worked as options and variables.
+- **A primary's address has a host and a port, and nothing else.** `replica_of`, `REPLICA OF`, and the voters refuse an
+  address with white space, control characters, or `=`, an empty host, or a port that isn't a number up to 65535. A
+  refused `replica_of` stores nothing, so the next start with a right one works. A replica whose `REPLICATION` names
+  such an address from before starts as a replica that follows no primary, says so in `REPLICA` and `/status`, and
+  follows again after `REPLICA OF`.
+- **Writes and queries go on while a segment that couldn't be read is tried again.** The server opens such a segment
+  again after 10 seconds, after a minute, and then every hour. It now reads the disk for this first, and only then puts
+  the segment in place, so a disk that takes long to answer no longer holds up every write and query meanwhile. A
+  segment that was removed or given up in between stays removed. Segments that come back together are opened one at a
+  time, and what each takes counts toward `max_memory_bytes` while it is opened. Without room, a segment waits for the
+  next try, `/status` says so, and that wait doesn't count toward giving it up.
+- **`nova-server repair --without RULES --apply` also gives up the rollups.** The database can be opened afterwards, as
+  one without rollups could already. The values of the rollups stay as ordinary series, and `repair` says how to go on.
 - **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
   full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
   the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
   the error says that failover may be off after a restart that follows a loss of power.
+
+- **A promotion that fails leaves the server a replica, also after a restart.**
+- **A server begins any term that the voters elect it in, however many elections nobody won before.** Each election
+  that nobody can finish raises the voters' term, and a server could begin a term only up to 1,000 above its last one,
+  so once the voters' term was further ahead, every server they elected failed to take over. Now a server begins a
+  term up to 2^32 above its last one, and up to 2^63 in all; elections reach neither. When its terms rise by more than
+  1,000 at once, it writes version 3 of `REPLICATION`, which earlier builds refuse as newer, and it refuses replicas
+  of earlier builds with `REPLICATION_VERSION`, which says to upgrade them: they follow by themselves once upgraded. A
+  voter ignores a message whose term is more than 2^31 above its own data, whatever data the sender claims, which no
+  election reaches, and a list of terms that rises by more than 2^32 at once is damaged. One forged message can still
+  raise the term by one and make the primary step down, as in Raft, so give the voters a password with
+  `voters_password_file`. At the last term, `REPLICA` and the log say that the terms have run out. Downgrading a
+  server whose terms rose that far isn't possible: an earlier build refuses its `REPLICATION` as newer and doesn't
+  start.
 
 - **A replica that can't store its new role doesn't stand for primary.** It first writes a small file next to
   `REPLICATION` and makes it durable: when its voter starts, while it hears no primary, and before `REPLICA PROMOTE`
   asks the primary to hand over. While that fails, as on a full disk, it doesn't stand, `REPLICA PROMOTE` fails and
   the primary stays the primary, and `REPLICA` shows `failover_failing=true` with the reason. Once there is room, it
   stands again within a second. If the voters elect it and it still can't take over, it waits half a second before it
-  stands again, and twice as long after each such failure, up to 4 seconds.
+  stands again, and twice as long after each such failure, up to 4 seconds. A trial that hasn't ended after a second,
+  as on a disk that hangs, counts as a failure too: the replica doesn't stand until it ends, whatever an earlier trial
+  found, `REPLICA PROMOTE` fails, and `REPLICA` says for how long the trial has run. A trial that ends passes, however
+  long it took, and after a slow one the next waits twice as long as it took: on a slow disk that works, the replica
+  still takes over by itself, later by at most the rest of one trial.
 
 - **A new `audit_file` is on the disk before its first line is confirmed.** The name of a new file was synchronized
   after its first line, so a loss of power could take the line with it although the client had its answer. And if
@@ -640,6 +686,19 @@ Nova has not had a release yet.
   copies of damaged logs that it could delete, and if there were none or deleting them failed, it looked again at once.
   The same happened when neither merging segments nor moving points from memory to disk worked. Now it waits between
   attempts.
+- **A backup isn't refused anymore because a replica joins.** While a primary made a copy for a replica, `BACKUP START`
+  failed with `BACKUP_RUNNING`, so the backup of a night could be missing. Now it waits until the copy is made, and
+  `BACKUP STATUS` says so with `waiting`, `waiting_since` and `waiting_for`. A name that is taken, or a lack of room, is
+  still refused at once.
+- **Two replicas can get their first copy in the same second.** The second one was refused before if the first copy was
+  still being sent, and asked again a second later.
+- **Writes go on while a rollup makes its values durable.** With `durability = "fast"`, every write waited for the disk
+  once for each rollup and period before.
+- **After a failure of the disk, a rollup counts its values as stored only once they are in segments.** Until then, it
+  doesn't record that it is done with their points.
+- **Writes and queries no longer wait for every series when points begin to move to disk.** Before, Nova gave back unused
+  memory of all series at once then, and nothing else went on meanwhile, so the wait grew with the number of series.
+  Now a background thread does that for a few series at a time.
 - **A merge that waits for room starts as soon as there is room.** Before, it waited up to a minute for its next
   attempt, even once room had been made. The next look at the disk now brings it forward, but only once each time room
   returns, so a disk that goes back and forth around the limit doesn't make it try again and again.

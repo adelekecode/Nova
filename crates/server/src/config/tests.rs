@@ -701,6 +701,13 @@ fn the_documentation_has_every_setting() {
     );
 }
 
+fn settings_with(part: &str) -> Vec<&'static str> {
+    let names = settings().into_iter().map(|setting| setting.name);
+    let names: Vec<_> = names.filter(|name| name.contains(part)).collect();
+    assert!(names.len() >= 3, "{names:?}");
+    names
+}
+
 #[test]
 fn a_config_file_names_the_password_file_but_holds_no_password() {
     let settings = "password_file = \"/run/secrets/nova\"\nallow_without_password = true";
@@ -711,10 +718,21 @@ fn a_config_file_names_the_password_file_but_holds_no_password() {
     );
     assert!(config.allow_without_password);
 
+    // The same goes for every other setting that names such a file, such as those of a replica and a voter.
+    for setting in settings_with("password_file") {
+        let path = "/run/secrets/nova";
+        let by_file = load(Some(&format!("{setting} = \"{path}\"")), &[], &[]).unwrap();
+        let variable = format!("NOVA_{}", setting.to_uppercase());
+        assert_eq!(by_file, load(None, &[(&variable, path)], &[]).unwrap());
+        assert_ne!(by_file, load(None, &[], &[]).unwrap(), "{setting}");
+    }
+
     for line in [
         "password = \"hunter2\"",
         "  \"Password\"=hunter2",
         "nova_password = 'hunter2",
+        "primary_password = 'hunter2'",
+        "voters_password = 'hunter2'",
     ] {
         let file = format!("listen = \"127.0.0.1:1\"\n{line}");
         let error = format!("{:#}", load(Some(&file), &[], &[]).unwrap_err());

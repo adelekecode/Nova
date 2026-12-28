@@ -155,14 +155,22 @@ impl Checkpointer {
         let mut before = self.waiting.clone();
         let is_waiting = |number: &u64| unusable.iter().any(|segment| segment.number == *number);
         self.waiting.segments.retain(|number, _| is_waiting(number));
-        let disk = (!unusable.is_empty())
-            .then(|| disk_problem(&directory, files.store.segments(), &unusable))
+        // Those that wait for memory weren't tried, so they say nothing about the disk.
+        let waits_for_memory =
+            |segment: &UnusableSegment| matches!(segment.error, StorageError::NoMemory { .. });
+        let tried_on_disk: Vec<_> = unusable
+            .iter()
+            .copied()
+            .filter(|segment| !waits_for_memory(segment))
+            .collect();
+        let disk = (!tried_on_disk.is_empty())
+            .then(|| disk_problem(&directory, files.store.segments(), &tried_on_disk))
             .flatten();
         let mut found: Vec<_> = unusable
             .iter()
             .map(|segment| match &disk {
-                Some(problem) => Counts::No(problem.clone()),
-                None => counts(segment),
+                Some(problem) if !waits_for_memory(segment) => Counts::No(problem.clone()),
+                _ => counts(segment),
             })
             .collect();
         let (on_trial, first) = if is_hour {
@@ -448,6 +456,8 @@ fn counts(segment: &UnusableSegment) -> Counts {
     }
     match &segment.error {
         StorageError::Io { source, .. } if source.raw_os_error() == Some(EIO) => Counts::IfStored,
+        // The disk wasn't tried: memory is what it waits for.
+        StorageError::NoMemory { .. } => Counts::No(format!("{}", segment.error)),
         StorageError::Damaged { .. } => Counts::No(
             "the copy of its index can be read, so `nova-server repair` can still keep the blocks that are intact"
                 .to_owned(),

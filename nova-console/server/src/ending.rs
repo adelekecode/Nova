@@ -53,19 +53,19 @@ pub async fn show(State(app): State<Arc<App>>, user: User) -> ApiResult<Json<Val
             &[&user.id],
         )
         .await?;
-    let end = client
-        .query_opt(
-            "SELECT (extract(epoch FROM current_period_end) * 1000)::bigint
-             FROM subscriptions WHERE user_id = $1",
+    // Pro lasts as long as any subscription gives it.
+    let end: Option<i64> = client
+        .query_one(
+            "SELECT (extract(epoch FROM max(current_period_end)) * 1000)::bigint FROM billing_subscriptions
+             WHERE user_id = $1 AND status IN ('trialing', 'active', 'past_due')",
             &[&user.id],
         )
-        .await?;
+        .await?
+        .get(0);
     drop(client);
     let now = time::now();
     // What was paid for stays until then. A payment that failed can end it at any time.
-    let at = end
-        .and_then(|row| row.get::<_, Option<i64>>(0))
-        .filter(|end| *end > now);
+    let at = end.filter(|end| *end > now);
     let before = at.unwrap_or(now) - Plan::Free.limits().retention_ms;
     let counts = databases.iter().map(|row| {
         let (id, name): (Uuid, String) = (row.get(0), row.get(1));

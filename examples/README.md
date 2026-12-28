@@ -22,7 +22,8 @@ If the server has a password, as with Docker, put it in `NOVA_PASSWORD` first:
 export "$(grep NOVA_PASSWORD .env)"
 ```
 
-The names of all metrics start with `example.`, so your own data stays as it is. You can run each example as often as
+If the server isn't running, or the password is wrong, they end with an error that says why. The names of all metrics start with
+`example.`, so your own data stays as it is. You can run each example as often as
 you like.
 
 ## Sensors
@@ -55,7 +56,13 @@ To see the three days as a chart, use `nova-cli`:
 nova> CHART example.temperature.hourly{room="kitchen"} -3d now
 ```
 
-Nova can't store such averages by itself yet. That is [planned](../ROADMAP.md).
+Here the program calculates the averages. Nova can also do that by itself, with a [rollup](../docs/COMMANDS.md#rollups). It keeps
+the sum and the number of the readings of each hour, from which a query calculates the average:
+
+```text
+ROLLUP SET example.temperature EVERY 1h OF SUM,COUNT KEEP 5y
+QUERY example.temperature:1h -3d now AVG EVERY 1d
+```
 
 ## Requests
 
@@ -83,12 +90,10 @@ millisecond would have the same time, and the second point would replace the fir
 
 ## Planned
 
-These need features that Nova doesn't have yet, or an interface that won't change:
-
-- Averages that Nova keeps up to date by itself
-- Data from Prometheus
-- Backup and restore
-- Nova as a library inside a program, without a server
+- Averages that Nova keeps up to date by itself. Until then, see [Rollups](../docs/COMMANDS.md#rollups)
+- Data from Prometheus. Until then, see [PROMETHEUS.md](../docs/PROMETHEUS.md)
+- Backup and restore. Until then, see the [guide](../docs/guides/backups.md)
+- Nova as a library inside a program, without a server. Nova can't do that yet
 
 ## How this is tested
 

@@ -434,6 +434,37 @@ fn a_full_disk_stays_in_the_chain_of_errors() {
     assert!(found);
 }
 
+/// A copy stays while it is sent, and another replica can ask for one in the same second.
+#[test]
+fn copies_of_the_same_second_have_names_of_their_own() {
+    let directory = tempdir().unwrap();
+    // The clock of the test stands still.
+    let setup = crate::retention::tests::Setup::default();
+    let engine = setup.open_replicated(directory.path());
+    engine
+        .write(key("cpu"), &Point::new(crate::retention::tests::START, 1.0))
+        .unwrap();
+    let copies: Vec<_> = (0..3).map(|_| engine.make_copy().unwrap()).collect();
+    let name = |copy: &super::ReplicaCopy| {
+        let name = copy.path.file_name().unwrap();
+        name.to_str().unwrap().to_owned()
+    };
+    let first = name(&copies[0]);
+    let names: Vec<_> = copies.iter().map(name).collect();
+    assert_eq!(
+        names,
+        [first.clone(), format!("{first}-2"), format!("{first}-3")]
+    );
+    // One that was sent goes, and the others stay whole.
+    engine.remove_copy(&copies[0]).unwrap();
+    for copy in &copies[1..] {
+        let into = tempdir().unwrap();
+        receive(copy, into.path());
+    }
+    let next = engine.make_copy().unwrap();
+    assert_eq!(name(&next), first);
+}
+
 #[test]
 fn a_copy_needs_replication_and_a_place_in_the_data_directory() {
     let directory = tempdir().unwrap();

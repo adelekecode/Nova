@@ -1,6 +1,6 @@
 # Plan for the second half
 
-Written on 2026-12-13 against commit `c972c6a`, and last brought up to date on 2026-12-24. This plan
+Written on 2026-12-13 against commit `c972c6a`, and last brought up to date on 2026-12-28. This plan
 covers every item that was open in [`ROADMAP.md`](../ROADMAP.md) then, and divides the work so that several agents can
 build it.
 
@@ -10,11 +10,11 @@ keeps its number when the order changes.
 
 **In short**
 
-- **135 of 163 items are finished, and 28 are open.** 14 of these are in issues, and the other 14 have to wait for real
+- **139 of 163 items are finished, and 24 are open.** 10 of these are in issues, and the other 14 have to wait for real
   users, long tests, special hardware, or money.
 - **What is left in most issues is a measurement, or a run on GitHub,** and not code. [The table
   below](#what-exists-of-the-open-items) says what is missing in each.
-- **The largest pieces of code that are left** are restoring to a chosen moment (N-26) and object storage (N-46).
+- **The largest piece of code that is left** is object storage (N-46).
 - **Replicas and failover are built, but not finished.** Their designs still wait for the owner's answers, and failover
   isn't [ready to be relied on](rfcs/0026-automatic-failover.md).
 - **What holds up the first release** is its version and date (decision 3), and what [section
@@ -27,7 +27,7 @@ Contents: [1. What is open](#1-what-is-open) · [2. Issues](#2-issues) · [3. Wh
 
 ## 1. What is open
 
-The three lines of the status legend are not counted. No item is marked `[~]` anymore.
+The three lines of the status legend are not counted. One item is marked `[~]`, partitioning in Milestone 12, and counted as open.
 
 | Milestone | Items | Done | Open | In issues | Not yet |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -37,31 +37,27 @@ The three lines of the status legend are not counted. No item is marked `[~]` an
 | 3 Memory segments | 11 | 10 | 1 | 1 | |
 | 4 Segment storage | 11 | 11 | 0 | | |
 | 5 Compression | 11 | 11 | 0 | | |
-| 6 Labels and index | 11 | 10 | 1 | 1 | |
+| 6 Labels and index | 11 | 11 | 0 | | |
 | 7 Queries | 13 | 13 | 0 | | |
 | 8 Retention and compaction | 10 | 9 | 1 | 1 | |
 | 9 Protocols and integrations | 11 | 11 | 0 | | |
-| 10 Production operations | 12 | 6 | 6 | 3 | 3 |
-| 11 Replication | 10 | 9 | 1 | 1 | |
+| 10 Production operations | 12 | 8 | 4 | 1 | 3 |
+| 11 Replication | 10 | 10 | 0 | | |
 | 12 Clustering and tiering | 10 | 1 | 9 | 2 | 7 |
 | 13 Nova 1.0 | 9 | 2 | 7 | 4 | 3 |
-| **Total** | **163** | **135** | **28** | **14** | **14** |
+| **Total** | **163** | **139** | **24** | **10** | **14** |
 
 ### What exists of the open items
 
-The code of 2026-12-24 was read to find out what really exists. These are the 14 open items that are in issues. [Section
+The code of 2026-12-28 was read to find out what really exists. These are the 10 open items that are in issues. [Section
 5](#5-not-yet) has the other 14.
 
 | Milestone | Item | Issue | What exists | What is missing |
 | ---: | --- | --- | --- | --- |
-| 0 | Sanitizer and Miri | N-32 | A weekly job for each | A run that passes. Both failed on 2026-12-21, because of tests with short limits. These tests were changed, and neither job has run since |
-| 3 | Background work | N-25 | A thread of its own. It waits for room on a full disk, and syncs large files in parts | A new log makes writes wait while it is synced. [Creating it before it is needed](rfcs/0012-full-and-slow-disks.md) is the next step |
-| 6 | Label explosions | N-20 | Limits on series, labels, and memory, and a benchmark (`nova-bench --flood`) | Published results of the benchmark |
+| 0 | Sanitizer and Miri | N-32 | A weekly job for each | A complete run of the sanitizer. All Miri jobs passed by schedule on 2026-12-28 |
+| 3 | Background work | N-25 | A thread of its own. It waits for room on a full disk, and syncs large files in parts | Writes no longer wait for the sync of the old log when a new one begins. They still wait for that of the new file. [Creating it before it is needed](rfcs/0012-full-and-slow-disks.md#a-new-log-without-waiting) is the next step |
 | 8 | Throttling of merges | N-25 | Metrics for the work that waits, and `EXPLAIN MERGE` | A decision about `always` on slow disks. At 20 MB/s, 99% of writes took up to 54 ms during merges, and 0.8 ms without |
-| 10 | Point-in-time recovery | N-26 | The time in the log, at least once a second | The archive of logs, and a restore that stops at a moment |
 | 10 | Capacity and runbooks | N-40 | [The guide](guides/capacity.md), and a page for each problem | The guide's numbers that are marked as to be measured. Most pages weren't followed with a real problem |
-| 10 | Failure injection | N-39 | Tests for crashes, power loss, full and slow disks, memory, clocks, and network faults | The first run of the weekly job for clocks and networks |
-| 11 | Replication between versions | N-41 | Servers agree on a version, and refuse with a clear message. Tests pretend to be the next version | A second version, and a test with both |
 | 12 | Object storage, two items | N-46 | Nothing | All of it |
 | 13 | Stable storage format | N-38 | [The promise](COMPATIBILITY.md), `migrate`, and test databases | It takes effect with 1.0 |
 | 13 | Published results | N-47 | Comparisons on shared machines | A dedicated server |
@@ -70,8 +66,8 @@ The code of 2026-12-24 was read to find out what really exists. These are the 14
 
 **Built, but outside of what the items ask for:**
 
-- **Failover** has a weekly test with real processes and a failing network. It passed on 2026-12-22 and 2026-12-24,
-  when it also checked that a replaced primary follows the new one by itself.
+- **Failover** has a weekly test with real processes and a failing network. It passed on 2026-12-22, 2026-12-24, and
+  2026-12-28. Since the second of these, it also checks that a replaced primary follows the new one by itself.
 - **Replication** lacks what [RFC 0021](rfcs/0021-replication.md#changes-while-building-it) lists as not built yet.
 - **Notes about lost points** can last for good in some cases. [RFC
   0020](rfcs/0020-backup-and-restore.md#open-questions) has the question.
@@ -82,8 +78,8 @@ The code of 2026-12-24 was read to find out what really exists. These are the 14
    alone in a way of their own, and PromQL needs the same.
 2. **A batch can't be larger than 16 KiB in the log**, which is about 600 points. Larger requests, from
    Prometheus for example, have to be split and are then not stored as one unit.
-3. **The log notes the time at least once a second,** in its marks. Restoring a database to a point in time still needs
-   a way to stop at one of them.
+3. **The log notes the time at least once a second,** in its marks. [Restoring to a chosen
+   moment](OPERATIONS.md#restoring-to-a-chosen-moment) stops at one of them.
 4. **Series IDs change at each restart.** Nothing stored, and nothing sent to a replica, can use an ID.
    [RFC 0025](rfcs/0025-store-the-index.md) explains why it stays this way.
 5. **A setting is declared once,** in `crates/server/src/config.rs`. Everything else about it follows from that.
@@ -112,7 +108,7 @@ an RFC and several pull requests.
 | [N-22](#n-22-rollups) | Rollups (**done**) | 2 | Large | N-14 |
 | [N-24](#n-24-settings-that-are-checked) | Settings that are checked (**done**) | 1 | Medium | N-18 |
 | [N-25](#n-25-keep-working-when-the-disk-is-full-or-slow) | Keep working when the disk is full or slow (**built**; `always` on slow disks is open) | 3 | Medium | N-14 |
-| [N-26](#n-26-back-up-and-restore) | Back up and restore (**complete backups done**) | 2 | Large | N-25 |
+| [N-26](#n-26-back-up-and-restore) | Back up and restore (**done**, except for faster backups) | 2 | Large | N-25 |
 | [N-27](#n-27-write-and-query-over-http) | Write and query over HTTP (**done**) | 1 | Medium | N-18, N-24 |
 | [N-28](#n-28-receive-data-from-prometheus) | Receive data from Prometheus (**done**) | 1 | Medium | N-27 |
 | [N-29](#n-29-answer-promql-queries) | Answer PromQL queries (**done**) | 1 | Large | N-20, N-27 |
@@ -125,7 +121,7 @@ an RFC and several pull requests.
 | [N-36](#n-36-preview-and-record-administrative-commands) | Preview and record administrative commands (**done**) | 2 | Medium | N-18, N-19, N-25, N-26 |
 | [N-37](#n-37-protocol-versions) | Protocol versions (**done**; its jobs in CI wait for the first release) | 2 | Medium | N-17, N-27 |
 | [N-38](#n-38-upgrades-and-format-promises) | Upgrades and format promises (**built**; the format promise waits for 1.0) | 4 | Medium | N-33, N-37 |
-| [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose (**tests built**, the weekly run is missing) | 2 | Large | N-12, N-26, N-38 |
+| [N-39](#n-39-cause-failures-on-purpose) | Cause failures on purpose (**tests built**; several weekly runs in a row are missing) | 2 | Large | N-12, N-26, N-38 |
 | [N-40](#n-40-guides-for-operators-and-users) | Guides for operators and users (**most guides done**) | 2 | Medium | N-26, N-38 |
 | [N-41](#n-41-the-replication-stream) | The replication stream (**done**, no second version to test) | 2 | Large | N-19, N-26 |
 | [N-42](#n-42-copy-a-database-to-a-replica) | Copy a database to a replica (**done**) | 3 | Large | N-18, N-41 |
@@ -502,8 +498,8 @@ rollups have to match it.
 parts, it is some tenths of a second. Metrics show the merges that wait. A limit on merging isn't built, because the
 measurements with the default durability show no need. Two ways to make waits shorter were tried and left out.
 
-**Missing:** with `always`, merges make 99% of writes take up to 54 ms on a disk with 20 MB/s. And a new log is synced
-while writes wait.
+**Missing:** with `always`, merges make 99% of writes take up to 54 ms on a disk with 20 MB/s. And when a new log begins,
+writes wait for the sync of the new file, though no longer for that of the old one.
 
 **Goal:** A disk that fills up leads to early warnings and refused writes, and background work doesn't slow down
 clients.
@@ -535,8 +531,9 @@ space needs a dependency, because Nova's own code doesn't use `unsafe`.
 
 **Complete backups are done,** with a check, a restore, and `--allow-damage` for backups that lack something. [RFC
 0020](rfcs/0020-backup-and-restore.md) describes them, and [a guide](guides/backups.md) how to use them. CI backs up
-and restores for every change. **Missing** are faster backups that only copy what is new, and restoring to a chosen
-moment.
+and restores for every change. **Restoring to a chosen moment is built too,** with an archive of logs, and
+[OPERATIONS.md](OPERATIONS.md#restoring-to-a-chosen-moment) says how to use it and how exact it is. **Missing** are faster
+backups that only copy what is new.
 
 **Goal:** A running database can be copied, and the copy is known to work.
 
@@ -615,7 +612,9 @@ A request larger than 16 KiB in the log is stored in parts, which is only safe b
 ### N-29: Answer PromQL queries
 
 **Done.** [RFC 0018](rfcs/0018-promql.md) has the design, and [PROMQL.md](PROMQL.md) lists what is supported. CI asks
-Nova and a real Prometheus the same random queries for every change, and more of them each week.
+Nova and a real Prometheus the same random queries for every change, and more of them each week, also about series that
+end with a stale marker. **Missing** are two tests of the RFC with material of the Prometheus project: its test files with
+data and answers, of which only the examples of its parser are used, and its official test for compatibility.
 
 **Goal:** Dashboards made for Prometheus work with Nova, as far as a documented list says.
 
@@ -692,9 +691,9 @@ must not change.
 
 **Partly done.** The coverage limits, the random tests, and the jobs exist. **Missing:**
 
-- A complete weekly run on GitHub. On 2026-12-21, the fuzz target `manifest`, one test under the sanitizer, one Miri
-  job, and the comparison of PromQL with Prometheus failed. All four were repaired, and the weekly run hasn't been
-  repeated since
+- A complete weekly run on GitHub that passes. On 2026-12-28, the Miri jobs, the comparison of PromQL with Prometheus,
+  failover, clocks and networks, and 24 of 26 fuzz targets passed. The targets `manifest` and `backup_check` and the long
+  tests failed, and the sanitizer didn't finish
 - A flame graph. The script needs the program `samply`, which wasn't installed on the test machine
 
 **Goal:** Every parser and file format is tested with random and damaged input, automatically.
@@ -914,8 +913,9 @@ with libfaketime for that process alone. In [`network.rs`](../crates/server/test
 slow, stall, or break in the middle of a message, between a client and a server or between a primary and its replica. A
 failed weekly run opens an issue by itself.
 
-**Missing** is the first weekly run of these two. The Milestone 10 item is done once it has passed. There are no
-containers in `tests/faults`, since the tests need none.
+Both first passed by schedule on 2026-12-28, so the item of Milestone 10 is done. **Missing** for the one of Milestone 13
+are several weekly runs in a row in which everything passes. There are no containers in `tests/faults`, since the tests
+need none.
 
 **Goal:** Nova's behavior under failure is tested all the time, and not only described.
 
@@ -940,9 +940,9 @@ workflow.
 
 ### N-40: Guides for operators and users
 
-**Most is done:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Ten
+**Most is done:** [Two examples](../examples/README.md), in Python and Rust, run in CI for every change. Eleven
 [guides](guides/README.md) cover installing, settings, expiry, deleting, a full disk, backups, capacity, upgrades, two
-servers that take over from each other, and Redis clients, and CI follows all but the first. Of installing, CI runs the
+servers that take over from each other, sharing a server between teams, and Redis clients. CI follows all but the first. Of installing, CI runs the
 steps for Docker that copy the data and go back to it. The jobs `service` and `service-replication` install Nova as a
 service of systemd on Linux, alone and as a primary, a replica, and a witness. Each problem that `/status` can show names
 [its page](guides/problems/README.md), and a test fails if one has none. **Missing:**
@@ -1086,7 +1086,7 @@ documentation has to say so, and how an operator makes sure.
 
 **Built,** beyond the goal below, as [RFC 0026](rfcs/0026-automatic-failover.md) describes: votes and leases among the
 servers, with a witness as the third voter. It is off by default. The weekly test with a cut network passed on
-2026-12-22 and 2026-12-24. **It isn't ready to be relied on yet:** it needs more such runs, and the owner's answers.
+2026-12-22, 2026-12-24, and 2026-12-28. **It isn't ready to be relied on yet:** it needs more such runs, and the owner's answers.
 
 **Goal:** There is a reviewed design for automatic failover before anyone builds it.
 
@@ -1194,7 +1194,6 @@ session builds, and the others write, review, or prepare an RFC. The lanes exist
 | Publishing what new series cost others, with `nova-bench --flood` | N-20 | Separate |
 | The numbers in the guide to capacity that are still to be measured | N-40 | Separate |
 | Creating a new log before it is needed | N-25 | Engine |
-| Restoring to a chosen moment | N-26 | Engine |
 
 **Wait for the owner:**
 
@@ -1214,7 +1213,7 @@ back by one version (N-37, N-38).
 | 1 | N-14, N-15 (done) | Stored retention rules, and what `TS.CREATE` stores |
 | 2 | N-19 (done) | Stored deletions, and which files must exist, in the manifest |
 | 3 | N-33, and longer names (**done**) | Segments, version 2, and how long names can be |
-| 4 | N-26 (complete backups **done**) | Restoring to a moment needs an archive of logs |
+| 4 | N-26 (**done**) | Restoring to a moment needs an archive of logs |
 | 5 | N-22 (**done**) | Stored rollup rules |
 | 6 | N-46 | The location of segments in the manifest |
 
@@ -1383,6 +1382,14 @@ checklist](policies/releases.md#checklist), a complete weekly run on GitHub, and
 preview.
 
 ## 7. How this was checked
+
+**On 2026-12-28,** the items were counted again: 163, of which 137 were done. New were restoring to a chosen moment, and
+causing failures on purpose. Their states, and those of the weekly run, were compared with the code, the documentation,
+and the runs on GitHub. What comes next, its order, and the decisions weren't changed, except that what is done left the
+list. Nothing was measured for this update.
+
+**On 2026-12-29,** the protections against floods of labels were done, with the published results of the benchmark, and so was
+replication between versions, tested with two real builds: 139.
 
 **On 2026-12-24,** each open item, and each issue that wasn't marked as done, was compared with the code, the tests,
 the RFCs, and the runs on GitHub. A script counted the items again: 163, of which 135 are done. Decoding into memory

@@ -11,10 +11,11 @@ Put it in the [settings](settings.md), and restart the server:
 retention = "30d"
 ```
 
-The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. To try this guide, you can also set it for one start:
+The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. To try this guide, set it for one start. **Use a new directory**,
+since Nova deletes older points from the one it has:
 
 ```bash
-nova-server --retention 30d
+nova-server --data-dir ./practice --retention 30d
 ```
 
 The age of a point counts from its own timestamp, and not from when it was written.
@@ -107,6 +108,6 @@ the last files stay. `segment_file_bytes` in [`/status`](../OPERATIONS.md#monito
 | New points disappear at once | Their timestamps are probably in seconds. Nova counts in milliseconds, so they look like points from 1970. Write them again with the right times |
 | A limit doesn't apply to a series | Another limit with more conditions does. `RETENTION` lists them. A limit that a Redis client gave a series with `TS.CREATE` comes before all others, and isn't in that list |
 | `UNKNOWN_RULE` when removing | `REMOVE` needs exactly the conditions that `RETENTION` shows |
-| The server doesn't start, with `MISSING_RULES` | The file with the limits is gone. [What to do](../OPERATIONS.md#data-expiry) |
+| The server doesn't start, with `MISSING_RULES` | Both copies of the file with the limits are gone. [What to do](not-starting.md#bring-the-limits-back) |
 
 To remove certain points now, and not by their age, [delete them](deleting.md).

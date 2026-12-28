@@ -17,9 +17,9 @@ later aren't lost, but others are.
 
 ## What to do
 
-1. Get a new certificate. With Certbot, `certbot renew` does that, and the new file is again `fullchain.pem`. For one
-   that you made yourself, make it again as in [Encryption](../../OPERATIONS.md#encryption), and give the new `cert.pem`
-   to the clients.
+1. Get a new certificate. With Certbot, `certbot renew` does that, and the new file is again `fullchain.pem`. [Nova
+   needs a copy](../../OPERATIONS.md#with-certbot) that it can read. For one that you made yourself, make it again as in
+   [Encryption](../../OPERATIONS.md#encryption), and give the new `cert.pem` to the clients.
 2. Nova uses the new files [within 20 seconds](../../OPERATIONS.md#changes-without-a-restart), for new connections.
    If it can't, `/status` says so [too](reload-failed.md).
 3. If the certificate isn't valid yet, check the clock of the machine instead, for example with `date -u`.

@@ -60,6 +60,12 @@ fn show(status: &BackupStatus) -> String {
     } else {
         add("running", &none);
     }
+    if let Some(waiting) = &status.waiting {
+        add("waiting", &waiting.name);
+        add("waiting_since", &waiting.since);
+        // The only thing that a backup waits for.
+        add("waiting_for", &"replica_copy");
+    }
     if let Some(last) = &status.last {
         add("last", &last.name);
         add("last_ended", &last.ended);
@@ -97,6 +103,10 @@ pub fn describe(status: &BackupStatus) -> Vec<(&'static str, String)> {
             running.name, running.copied_bytes, running.total_bytes
         );
         lines.push(("backup_running", progress));
+    }
+    if let Some(waiting) = &status.waiting {
+        let text = format!("{}, until the copy for a replica is made", waiting.name);
+        lines.push(("backup_waiting", text));
     }
     let newest = status.newest.as_ref().map_or_else(
         || "none".to_owned(),
@@ -237,7 +247,9 @@ pub fn resolve(path: &Path) -> PathBuf {
 mod tests {
     use std::{fs, path::Path, time::Duration};
 
-    use nova_engine::{BackupFailure, BackupStatus, BackupSummary, EndedBackup, RunningBackup};
+    use nova_engine::{
+        BackupFailure, BackupStatus, BackupSummary, EndedBackup, RunningBackup, WaitingBackup,
+    };
     use nova_protocol::parse_backup_status;
     use tempfile::tempdir;
 
@@ -277,10 +289,12 @@ mod tests {
         let status = BackupStatus {
             running: Some(RunningBackup {
                 name: "c".to_owned(),
+                is_copy: false,
                 started: 5,
                 copied_bytes: 1,
                 total_bytes: 2,
             }),
+            waiting: None,
             last: Some(ended(0, Some("no disk\n at /b"))),
             newest: Some(newest(0)),
         };
@@ -305,9 +319,9 @@ mod tests {
         );
 
         let status = BackupStatus {
-            running: None,
             last: Some(ended(1, None)),
             newest: Some(newest(2)),
+            ..BackupStatus::default()
         };
         assert!(show(&status).contains("last_result=complete last_unusable_segments=1 newest=a"));
         let [
@@ -322,12 +336,11 @@ mod tests {
 
         // A backup that lacks segments says so, as one with damaged blocks does.
         let status = BackupStatus {
-            running: None,
-            last: None,
             newest: Some(BackupSummary {
                 left_out_segments: 2,
                 ..newest(0)
             }),
+            ..BackupStatus::default()
         };
         assert!(show(&status).contains("newest_left_out_segments=2"));
         let [(Problem::BackupDamaged, lacks)] = &problems(&status)[..] else {
@@ -335,6 +348,37 @@ mod tests {
         };
         assert!(lacks.contains("lacks the points of 2 segments"), "{lacks}");
         assert!(lacks.contains("Keep older backups"), "{lacks}");
+    }
+
+    #[test]
+    fn a_backup_that_waits_says_for_what() {
+        let status = BackupStatus {
+            running: Some(RunningBackup {
+                name: "copy-a".to_owned(),
+                is_copy: true,
+                started: 5,
+                copied_bytes: 1,
+                total_bytes: 2,
+            }),
+            waiting: Some(WaitingBackup {
+                name: "b".to_owned(),
+                since: 6,
+            }),
+            ..BackupStatus::default()
+        };
+        assert_eq!(
+            show(&status),
+            "BACKUPS running=copy-a running_since=5 copied_bytes=1 total_bytes=2 waiting=b waiting_since=6 \
+             waiting_for=replica_copy last=none newest=none"
+        );
+        let lines = describe(&status);
+        assert!(
+            lines.contains(&(
+                "backup_waiting",
+                "b, until the copy for a replica is made".to_owned()
+            )),
+            "{lines:?}"
+        );
     }
 
     #[test]

@@ -58,12 +58,12 @@ timestamp  value
 (1 series, 1 points)
 ```
 
-That is the average of both hosts over the whole time. `QUERY` can also filter by regular expression, give one value for each minute, and
-compute `MIN`, `MAX`, `SUM`, `COUNT`, and `RATE`. [COMMANDS.md](docs/COMMANDS.md) describes every command, and
-[OPERATIONS.md](docs/OPERATIONS.md) how to configure, monitor, and repair a server.
-[What stays the same](docs/COMPATIBILITY.md) says what you can rely on when Nova is updated. The
-[guides](docs/guides/README.md) go through one task each, step by step, such as installing Nova or making room on a full
-disk. The [examples](examples/README.md) are complete programs in Python and Rust.
+Times are in milliseconds since 1970, and `now` works too. That is the average of both hosts over the whole time.
+`QUERY` can also filter by regular expression, give one value for each minute, and compute `MIN`, `MAX`, `SUM`, `COUNT`,
+and `RATE`. [COMMANDS.md](docs/COMMANDS.md) describes every command, and [OPERATIONS.md](docs/OPERATIONS.md) how to
+configure, monitor, and repair a server. [What stays the same](docs/COMPATIBILITY.md) says what you can rely on when
+Nova is updated. The [guides](docs/guides/README.md) go through one task each, step by step, such as installing Nova or
+making room on a full disk. The [examples](examples/README.md) are complete programs in Python and Rust.
 
 ### With Docker
 
@@ -105,16 +105,26 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Rollups** | [Values per minute or hour](docs/COMMANDS.md#rollups) that Nova keeps up to date by itself, and keeps longer than the points |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
-| **Replication** | [Replicas](docs/COMMANDS.md#replication) that follow a primary and answer queries, and [automatic failover](docs/COMMANDS.md#automatic-failover) with three voters. New, and off by default |
+| **Replication** | [Replicas](docs/COMMANDS.md#replication) that follow a primary and answer queries, and [automatic failover](docs/COMMANDS.md#automatic-failover) with three voters. New, and off by default. Failover isn't ready to be relied on yet |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, [users with rights of their own](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
+
+**Which way to connect?**
+
+| You have | Use |
+| --- | --- |
+| A program in Python, TypeScript, Go, or Java | The [Redis client](clients/README.md) of that language |
+| A program in Rust | [`nova-client`](crates/client/README.md) |
+| Another language, a shell script, or a small device | [HTTP](docs/HTTP.md), or the [protocol of lines](docs/COMMANDS.md#how-a-connection-works) over TCP |
+| Machines and services that Prometheus watches | [Prometheus](docs/PROMETHEUS.md), which sends everything on |
+| A question to answer now, or a file to import | [`nova-cli`](docs/COMMANDS.md#command-line-client) |
 
 **Not yet:** data divided among several servers, and a release that can be installed without building it.
 
 ## What comes next
 
-**Protocol versions and upgrades,** so that clients and stored data keep working from one version to the next, are being
-finished now. The [roadmap](ROADMAP.md) lists everything, from what is done to what is planned for a cluster.
+**A first release** needs what is still open in the [roadmap](ROADMAP.md), which lists everything, from what is done to
+what is planned for a cluster.
 
 ## How fast is it?
 
@@ -299,7 +309,8 @@ protocols can evolve without turning Nova into a monolith.
 Nova is young, and contributors can still shape its foundations. Crash and corruption tests, realistic
 datasets, benchmarks on other hardware, documentation, and careful reviews all help.
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test, and propose a change.
+- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test, and propose a change, and
+  [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) what a change has to touch, the kinds of tests, and what CI checks.
 - Decisions are made in the open. Large ones start as an [RFC](docs/rfcs/README.md), and others are kept as
   [decision records](docs/adr/README.md).
 - [The changelog](CHANGELOG.md) lists what changed.

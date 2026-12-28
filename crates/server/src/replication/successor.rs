@@ -229,12 +229,18 @@ pub(super) async fn call(hub: &Arc<Hub>, predecessor: &Predecessor) -> Called {
         Err(error) => return Called::Unknown(format!("its address can't be used: {error:#}")),
     };
     let (_, highest) = hub.versions();
-    if highest < SUCCESSOR_VERSION {
-        return Called::Unknown(
-            "this server speaks no version of replication that has SUCCESSOR".to_owned(),
-        );
+    // Terms that rise far reach only a build that can read them. An older one refuses, as one without SUCCESSOR does.
+    let lowest = if predecessor.terms.rise_far() {
+        super::FAR_TERMS_VERSION
+    } else {
+        SUCCESSOR_VERSION
+    };
+    if highest < lowest {
+        return Called::Unknown(format!(
+            "this server speaks no version of replication from {lowest} on, which SUCCESSOR needs here"
+        ));
     }
-    let request = format!("REPLICATE {SUCCESSOR_VERSION} {highest}\n");
+    let request = format!("REPLICATE {lowest} {highest}\n");
     let switched = match options.switch_protocol(&request).await {
         Ok(switched) => switched,
         Err(error) => return Called::Again(format!("{error}")),

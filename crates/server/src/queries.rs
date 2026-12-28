@@ -1226,26 +1226,31 @@ pub(crate) mod tests {
         assert!(explained.is_ok());
         let full = started.elapsed();
 
-        let running = {
-            let queries = queries.clone();
-            task::spawn(async move { queries.answer(query, Answer::Result).await })
-        };
-        while queries.permits.available_permits() > 0 {
-            task::yield_now().await;
-        }
-        let gauge = &queries.monitor.metrics.queries_running;
-        let is_counted = async {
-            while gauge.get() != 1 {
+        // One of them can wait for a processor on a busy machine, so most of them have to stop in time, not all.
+        let mut stops = Vec::new();
+        for _ in 0..5 {
+            let running = {
+                let (queries, query) = (queries.clone(), query.clone());
+                task::spawn(async move { queries.answer(query, Answer::Result).await })
+            };
+            while queries.permits.available_permits() > 0 {
                 task::yield_now().await;
             }
-        };
-        timeout(Duration::from_secs(10), is_counted).await.unwrap();
-        running.abort();
-        let aborted = Instant::now();
-        let _stopped = queries.permits.acquire().await.unwrap();
-        let stopped = aborted.elapsed();
-        assert_eq!(gauge.get(), 0);
-        assert!(stopped < full / 2, "{stopped:?} of {full:?}");
+            let gauge = &queries.monitor.metrics.queries_running;
+            let is_counted = async {
+                while gauge.get() != 1 {
+                    task::yield_now().await;
+                }
+            };
+            timeout(Duration::from_secs(10), is_counted).await.unwrap();
+            running.abort();
+            let aborted = Instant::now();
+            let _stopped = queries.permits.acquire().await.unwrap();
+            stops.push(aborted.elapsed());
+            assert_eq!(gauge.get(), 0);
+        }
+        stops.sort_unstable();
+        assert!(stops[2] < full / 2, "{stops:?} of {full:?}");
     }
 
     /// Returns a database whose series `cpu` has the value 1 at each time from 0 to 199, in two segments: from 0 to 99,

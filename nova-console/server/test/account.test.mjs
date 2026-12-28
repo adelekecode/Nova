@@ -193,7 +193,7 @@ test("two accounts with the same customer both keep Pro, and neither sees the ot
   assert.match(log, /two accounts have the same customer.*sub_bola/);
   // It stays that way with later events, also of new subscriptions.
   await tell(idOf("ada"), "cus_ada", "sub_ada");
-  await tell(idOf("bola"), "cus_ada", "sub_bola_again");
+  await pays("bola", "cus_ada", "sub_bola_again");
   await areClosed();
   await tell(idOf("bola"), "cus_ada", "sub_bola");
   // Whoever buys again is known by the own email, and not by the shared customer.
@@ -211,6 +211,8 @@ test("a deleted account takes its subscriptions and databases with it, and nothi
   // More than one page of old ones, another one of Ada herself, and one that somebody made by hand at Bachs.
   for (let n = 0; n < 120; n++) bachs.subscriptions.push({ id: `sub_old_${n}`, customer: { customer_id: "cus_ada" }, status: "canceled", metadata: { user_id: idOf("ada") } });
   bachs.subscriptions.push({ id: "sub_second", customer: { customer_id: "cus_ada" }, status: "active", metadata: { user_id: idOf("ada") } });
+  // The same person as another customer, as after a new email address.
+  await pays("ada", "cus_ada_new", "sub_third");
   bachs.subscriptions.push({ id: "sub_by_hand", customer: { customer_id: "cus_ada" }, status: "active", metadata: null });
   // Nobody should pay for an account that is gone, so a refusal only counts as the end if it is one.
   for (const problem of ["isBroken", "isStubborn", "isRepeating"]) {
@@ -219,13 +221,13 @@ test("a deleted account takes its subscriptions and databases with it, and nothi
     bachs[problem] = false;
     assert.equal(await query(ada), 200);
   }
-  assert.deepEqual(openOnes(), ["sub_ada", "sub_bola", "sub_second", "sub_by_hand"]);
+  assert.deepEqual(openOnes(), ["sub_ada", "sub_bola", "sub_bola_again", "sub_second", "sub_third", "sub_by_hand"]);
   // This one ended at Bachs, and the console doesn't know it yet.
   bachs.subscriptions[0].status = "canceled";
 
   const user = idOf("ada");
   assert.equal(await confirm(ada, await askToDelete(ada, "Ada"), 1), `${website}/signin?deleted=1`);
-  assert.deepEqual(openOnes(), ["sub_bola", "sub_by_hand"]);
+  assert.deepEqual(openOnes(), ["sub_bola", "sub_bola_again", "sub_by_hand"]);
   assert.match(log, /isn't of this account.*sub_by_hand/);
   assert.deepEqual([(await ada("GET", "/databases")).status, await query(ada)], [401, 401]);
   assert.deepEqual(github.revoked, [1]);
@@ -238,7 +240,7 @@ test("a deleted account takes its subscriptions and databases with it, and nothi
   assert.doesNotMatch(log, /sub_late/);
   await tell(user, "cus_ada", "sub_late");
   assert.match(log, /account that was deleted.*sub_late/);
-  assert.equal(sql("SELECT count(*) FROM subscriptions"), "1");
+  assert.equal(sql("SELECT string_agg(subscription_id, ' ' ORDER BY subscription_id) FROM billing_subscriptions"), "sub_bola sub_bola_again");
 });
 
 test("a person whose customer stays closed can delete the account as well", async () => {

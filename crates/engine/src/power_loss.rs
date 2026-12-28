@@ -20,8 +20,9 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Once,
         atomic::{AtomicUsize, Ordering::Relaxed, Ordering::SeqCst},
+        mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
@@ -35,7 +36,7 @@ use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 use nova_index::Matcher;
 use nova_storage::{
     LogEnd, UnclearStart, inspect,
-    sync::watch::{Synced, Watch, watch},
+    sync::watch::{Given, LogWatch, Synced, Watch, watch, watch_logs},
 };
 use nova_types::{Point, Retention, SeriesKey};
 use tempfile::{TempDir, tempdir};
@@ -53,6 +54,9 @@ use crate::{
 const DATABASE: &str = "new/database";
 /// The file that keeps space for the time when the disk is full.
 const RESERVE: &str = "RESERVE";
+
+/// The time in all tests here, in Unix milliseconds.
+const WALL_MS: i64 = 1_700_000_000_000;
 
 /// Files and directories by their paths. Directories have no contents.
 type Tree = BTreeMap<PathBuf, Option<Bytes>>;
@@ -72,6 +76,101 @@ impl Known {
         (tree, progress).hash(&mut hasher);
         self.0.insert(hasher.finish())
     }
+}
+
+/// A share of the steps of [`steps`]. A long run has so many images that several machines divide them.
+///
+/// Each machine makes all images, and recovers those from its steps, with everything that another loss of power leaves
+/// then. The threads of the engine don't always take turns in the same way, so an image that one machine has can differ
+/// a little from that of another, for example in the marks of a log. If the contents decided, neither would recover it
+/// then. So one machine recovers all that it has from a step.
+///
+/// The steps of a part follow each other, since recovering the images of two neighbors can leave the same images.
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    /// From 0.
+    index: usize,
+    count: usize,
+}
+
+/// About how many images there are from each step, after those from before the first one. The parts take about equally
+/// long as long as this is about right, and nothing else depends on it.
+const IMAGES_OF_STEPS: [usize; 21] = [
+    32, 7, 52, 142, 67, 7, 205, 661, 72, 129, 571, 73, 61, 61, 7, 619, 341, 72, 798, 101, 539,
+];
+
+impl Part {
+    /// Returns the share that `NOVA_TEST_PART`, from 0, and `NOVA_TEST_PARTS` say, or everything without them.
+    fn from_environment() -> Self {
+        let part = Self::read(|name| env::var(name).ok());
+        assert!(
+            part.count == 1 || is_long(),
+            "only a long run has parts, since a short one leaves images out itself"
+        );
+        part
+    }
+
+    fn read(variable: impl Fn(&str) -> Option<String>) -> Self {
+        let read = |name| variable(name).map(|value| value.parse::<usize>().expect(name));
+        match (read("NOVA_TEST_PART"), read("NOVA_TEST_PARTS")) {
+            (None, None) => Self { index: 0, count: 1 },
+            (Some(index), Some(count)) if index < count => Self { index, count },
+            other => panic!("not a part, counted from 0, and the number of parts: {other:?}"),
+        }
+    }
+
+    /// Returns whether it has the images from the time when this many steps had begun.
+    fn has(self, started: usize) -> bool {
+        let all: usize = IMAGES_OF_STEPS.iter().sum();
+        let before: usize = IMAGES_OF_STEPS[..started].iter().sum();
+        // The part in which the middle of the step is.
+        (2 * before + IMAGES_OF_STEPS[started]) * self.count / (2 * all) == self.index
+    }
+
+    /// Returns its share of some images, and says how many of them that is.
+    fn of(self, what: &str, images: Vec<Image>) -> Vec<Image> {
+        let all = images.len();
+        let mut images = images;
+        images.retain(|image| self.has(image.progress.started));
+        let steps = (0..IMAGES_OF_STEPS.len()).filter(|&step| self.has(step));
+        say(
+            what,
+            &format!(
+                "part {} of {} has {} of {all} images, from the steps {:?}",
+                self.index + 1,
+                self.count,
+                images.len(),
+                steps.collect::<Vec<_>>(),
+            ),
+        );
+        assert!(!images.is_empty(), "{self:?} would check nothing {what}");
+        images
+    }
+}
+
+/// Every step is in exactly one part, so that nothing is left out as long as every part runs.
+#[test]
+fn the_parts_of_a_long_run_are_everything() {
+    assert_eq!(IMAGES_OF_STEPS.len(), steps().len() + 1);
+    for count in 1..=12 {
+        let part = |index: usize| {
+            Part::read(|name| {
+                let value = if name == "NOVA_TEST_PART" {
+                    index
+                } else {
+                    count
+                };
+                Some(value.to_string())
+            })
+        };
+        let parts: Vec<_> = (0..count).map(part).collect();
+        for step in 0..IMAGES_OF_STEPS.len() {
+            let having = parts.iter().filter(|part| part.has(step)).count();
+            assert_eq!(having, 1, "step {step} of {count} parts");
+        }
+    }
+    let part = Part::read(|_| None);
+    assert!((0..IMAGES_OF_STEPS.len()).all(|step| part.has(step)));
 }
 
 /// What is at a path.
@@ -100,6 +199,8 @@ struct State {
     /// If not zero, unsynchronized contents are lost or kept as whole pages, in this many random mixes. See
     /// [`Unsynced::Pages`].
     mixes: u64,
+    /// How many times power was lost, or the process killed, before this.
+    losses: u32,
 }
 
 /// What became of contents that were not synchronized.
@@ -638,6 +739,7 @@ fn a_log_that_lacks_only_its_end_has_one_fate_until_the_next_has_writes() {
         .zip([Node::File(0), Node::File(1)])
         .collect();
     let state = |next: &[u8]| State {
+        losses: 0,
         files: vec![
             Contents {
                 now: Arc::new(ended.clone()),
@@ -672,6 +774,7 @@ fn a_step_is_durable_once_its_log_and_the_one_before_are_whatever_the_order() {
     ]
     .map(PathBuf::from);
     let state = State {
+        losses: 0,
         files: vec![
             Contents {
                 now: Arc::new(vec![1; 100]),
@@ -857,8 +960,41 @@ struct Images {
     seen: Known,
 }
 
+/// What tells a disk what happens to its files, until it is dropped.
+#[expect(dead_code, reason = "they only have to be dropped")]
+struct Watches(Watch, LogWatch);
+
+/// Decides the salts of logs and the time in their marks. The same number gives the same images again, also on another
+/// machine, and another one gives others. `NOVA_TEST_SEED` sets it.
+fn seed() -> u64 {
+    env::var("NOVA_TEST_SEED").map_or(0, |seed| seed.parse().expect("NOVA_TEST_SEED"))
+}
+
+/// Returns what a log gets in place of chance and the time. Otherwise, two databases that did the same would never be
+/// the same, and each image would be recovered as often as it occurs. A log that is created again, also after another
+/// loss of power, gets another salt, as it does outside of tests.
+fn given(path: &Path, is_new: bool, losses: u32, created: &Mutex<HashMap<PathBuf, u32>>) -> Given {
+    let mut salt = 0;
+    if is_new {
+        let mut created = created.lock().unwrap();
+        let times = created.entry(path.to_owned()).or_default();
+        *times += 1;
+        let mut hasher = DefaultHasher::new();
+        (seed(), path, losses, *times).hash(&mut hasher);
+        let hash = hasher.finish().to_le_bytes();
+        salt = u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]);
+    }
+    let mut hasher = DefaultHasher::new();
+    seed().hash(&mut hasher);
+    let later = i64::try_from(hasher.finish() % YEAR).unwrap();
+    Given {
+        salt,
+        time_ms: WALL_MS + later,
+    }
+}
+
 impl Disk {
-    fn new(state: State, progress: Progress, collect: bool, space: Space) -> (Arc<Self>, Watch) {
+    fn new(state: State, progress: Progress, collect: bool, space: Space) -> (Arc<Self>, Watches) {
         Self::new_in(None, state, progress, collect, space)
     }
 
@@ -869,7 +1005,8 @@ impl Disk {
         progress: Progress,
         collect: bool,
         space: Space,
-    ) -> (Arc<Self>, Watch) {
+    ) -> (Arc<Self>, Watches) {
+        let losses = state.losses;
         let directory = directory.unwrap_or_else(|| tempdir().unwrap());
         let (numbers, open) = state.write(directory.path());
         let disk = Arc::new(Self {
@@ -889,7 +1026,13 @@ impl Disk {
         });
         let watched = Arc::clone(&disk);
         let watch = watch(move |synced| watched.sync(synced));
-        (disk, watch)
+        let root = disk.path().to_owned();
+        let created = Mutex::new(HashMap::new());
+        let logs = watch_logs(move |path, is_new| {
+            let path = path.strip_prefix(&root).ok()?;
+            Some(given(path, is_new, losses, &created))
+        });
+        (disk, Watches(watch, logs))
     }
 
     fn path(&self) -> &Path {
@@ -1151,18 +1294,25 @@ impl Inner {
             return;
         };
         let progress = self.progress;
+        let losses = self.state.losses + 1;
         for tree in self.state.after_losing_power() {
             if images.seen.insert(&tree, progress) {
                 let context = format!("losing power before {event}");
                 images.after_losing_power.push(Image {
-                    state: State::of(&tree),
+                    state: State {
+                        losses,
+                        ..State::of(&tree)
+                    },
                     progress,
                     context,
                 });
             }
         }
         images.after_a_crash.push(Image {
-            state: self.state.clone(),
+            state: State {
+                losses,
+                ..self.state.clone()
+            },
             progress,
             context: format!("a crash before {event}"),
         });
@@ -1483,6 +1633,11 @@ struct Test {
 
 impl Test {
     fn new(steps: Vec<Step>) -> Self {
+        static SAID: Once = Once::new();
+        // Shown if the test fails. A long run also says it at once.
+        let setting = format!("NOVA_TEST_SEED={}", seed());
+        println!("{setting}");
+        SAID.call_once(|| say("power_loss", &setting));
         let mut seen = Seen::default();
         let mut expected = vec![seen.clone()];
         for step in &steps {
@@ -1509,7 +1664,7 @@ impl Test {
     fn open(&self, disk: &Disk) -> Result<Engine, String> {
         // The time of a deletion is stored. If it passed, every state would be a new one.
         let now = Moment {
-            wall: 1_700_000_000_000,
+            wall: WALL_MS,
             steady: Duration::ZERO,
         };
         let given_up = Arc::clone(&self.given_up);
@@ -1658,17 +1813,44 @@ impl Test {
         images: &[Image],
         further: Option<&Mutex<Further>>,
     ) -> BTreeMap<String, usize> {
+        let name = thread::current().name().unwrap_or_default().to_owned();
         let next = AtomicUsize::new(0);
+        let recovered = AtomicUsize::new(0);
         let problems = Mutex::new(BTreeMap::new());
         let note = |problem: Option<String>| {
+            recovered.fetch_add(1, SeqCst);
             if let Some(problem) = problem {
-                *problems.lock().unwrap().entry(problem).or_default() += 1;
+                let mut problems = problems.lock().unwrap();
+                let times = problems.entry(problem.clone()).or_insert(0);
+                *times += 1;
+                if *times == 1 {
+                    say(&name, &format!("PROBLEM: {problem}"));
+                }
             }
         };
+        let progress = || {
+            let further = further.map_or(0, |further| further.lock().unwrap().count);
+            format!(
+                "{} of {} images begun, {further} more left by another loss, {} recovered, {} problems",
+                next.load(SeqCst).min(images.len()),
+                images.len(),
+                recovered.load(SeqCst),
+                problems.lock().unwrap().values().sum::<usize>(),
+            )
+        };
+        let (working, is_over) = mpsc::channel::<()>();
         thread::scope(|scope| {
+            scope.spawn(|| {
+                let is_over = is_over;
+                while is_over.recv_timeout(REPORT_PERIOD) == Err(RecvTimeoutError::Timeout) {
+                    say(&name, &progress());
+                }
+            });
             // Most of the time, each waits for the background thread of its database.
             for _ in 0..8 {
+                let working = working.clone();
                 scope.spawn(|| {
+                    let _working = working;
                     let mut directory = None;
                     while let Some(image) = images.get(next.fetch_add(1, SeqCst)) {
                         let (problem, found, left) =
@@ -1686,8 +1868,20 @@ impl Test {
                     }
                 });
             }
+            drop(working);
         });
+        say(&name, &progress());
         problems.into_inner().unwrap()
+    }
+}
+
+/// How often a long run says how far it is.
+const REPORT_PERIOD: Duration = Duration::from_secs(60);
+
+/// Tells whoever watches a long run something at once. What a test prints is only shown once it has failed.
+fn say(name: &str, text: &str) {
+    if is_long() {
+        let _ = writeln!(io::stderr(), "{name}: {text}");
     }
 }
 
@@ -1744,7 +1938,8 @@ fn check_marks(database: &Path) -> Result<(), String> {
 }
 
 #[test]
-fn nothing_confirmed_is_lost_with_the_power() {
+fn nothing_confirmed_is_lost_with_the_power_at_any_moment() {
+    let part = Part::from_environment();
     let test = Test::new(steps());
     let (disk, watch) = Disk::new(State::default(), Progress::default(), true, Space::Plenty);
     let mut engine = test.open(&disk).unwrap();
@@ -1770,13 +1965,18 @@ fn nothing_confirmed_is_lost_with_the_power() {
     assert!(images.after_losing_power.len() > 100);
     let further = Mutex::default();
     let again = Some(&further);
-    let mut problems = test.recover_with(&of_each_kind(images.after_losing_power), again);
+    let after_losing_power = part.of("after losing power", images.after_losing_power);
+    let after_a_crash = part.of("after a crash", images.after_a_crash);
+    let mut problems = test.recover_with(&of_each_kind(after_losing_power), again);
     // A process that is killed leaves things that can be seen but are not durable. Then the power is lost
     // while the next one recovers the database, or after that.
-    problems.extend(test.recover_with(&of_each_kind(images.after_a_crash), again));
+    for (problem, times) in test.recover_with(&of_each_kind(after_a_crash), again) {
+        *problems.entry(problem).or_default() += times;
+    }
     let count = further.into_inner().unwrap().count;
     println!("{count} images after losing power while recovering");
-    assert!(count > if is_long() { 300 } else { 20 }, "{count}");
+    let least = if is_long() { 300 / part.count } else { 20 };
+    assert!(count > least, "{count}");
     assert!(problems.is_empty(), "{problems:#?}");
 }
 

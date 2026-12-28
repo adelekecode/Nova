@@ -116,15 +116,34 @@ impl MissingFile {
         })
     }
 
-    /// Creates the file without anything in it, so that the database can be opened again. All limits that were in the
-    /// lost one are given up, so that points can be deleted that it would have kept.
+    /// Returns how many rollups are given up with the file, as far as the manifest knows. Only `RULES` has their names.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file can't be written. The database then still needs it, or has it already.
+    /// Returns an error if the manifest can't be read.
+    pub fn rollups(&self) -> Result<usize, EngineError> {
+        Ok(match self.file {
+            LimitFile::Rules => {
+                SegmentStore::count_rollups(&self.directory.join(SEGMENTS_DIRECTORY_NAME))?
+            }
+            LimitFile::Descriptions => 0,
+        })
+    }
+
+    /// Creates the file without anything in it, so that the database can be opened again. All limits that were in the
+    /// lost one are given up, so that points can be deleted that it would have kept. Without `RULES`, so are the rollups.
+    /// Their values stay as series.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file can't be written. The database then still needs it, or has it already.
     pub fn give_up(self) -> Result<(), EngineError> {
         match self.file {
-            LimitFile::Rules => store_rules(&self.directory, &StoredRules::default())?,
+            LimitFile::Rules => {
+                // First, so that the file is still missing if this ends in between, and can be given up again.
+                SegmentStore::forget_rollups(&self.directory.join(SEGMENTS_DIRECTORY_NAME))?;
+                store_rules(&self.directory, &StoredRules::default())?;
+            }
             LimitFile::Descriptions => store_no_descriptions(&self.directory)?,
         }
         Ok(())

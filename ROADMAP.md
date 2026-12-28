@@ -208,8 +208,10 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [x] APIs for cardinality discovery and top label values
 - [x] Long names and labels: 12,288 bytes and 256 labels for a series, with any text in names and values
   ([RFC 0016](docs/rfcs/0016-longer-names-and-labels.md))
-- [ ] Protections against adversarial label explosions. Limits on series, labels, and memory exist, and [a
-  benchmark](benchmarks/README.md) shows their effect. Its results aren't published yet
+- [x] Protections against adversarial label explosions. Limits on series, labels, and memory refuse a flood of new
+  series: [on Linux](benchmarks/results/2026-12-29-label-flood/README.md), each kind of flood was refused at the same
+  number of series, with memory at most 0.71 times the limit, while other clients went on writing and reading. They
+  notice it, with up to 37% fewer writes, and 65% if the flood also deletes, which needs the right `admin`
 
 **Exit criteria**
 
@@ -307,11 +309,10 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 - [ ] Capacity-planning guide and production runbooks. Every problem that Nova reports has [a
   page](docs/guides/problems/README.md) that says what to do. [The guide to capacity](docs/guides/capacity.md) marks
   the numbers that still have to be measured
-- [ ] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
-  power, full and slow disks, and memory pressure are tested. Tests of
+- [x] Failure injection for disk-full, slow I/O, clock changes, memory pressure, and network faults. Crashes, losses of
+  power, full and slow disks, and memory pressure are tested with every change. The weekly job adds
   [clocks that jump forward and back](crates/server/tests/clock.rs) and
-  [slow, stalled, and cut links](crates/server/tests/network.rs) are written. The weekly job runs them on Mondays, and
-  they passed when it was started by hand on 25 December
+  [slow, stalled, and cut links](crates/server/tests/network.rs), and first passed them by schedule on 28 December
 - [ ] Release candidates and long-running upgrade tests
 
 **Exit criteria**
@@ -335,9 +336,10 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
   [off by default](docs/COMMANDS.md#automatic-failover)
 - [x] Split-brain prevention, with automatic failover turned on. With only two servers, a person has to make sure that
   the old primary is off
-- [ ] Cross-version replication compatibility. Servers agree on the highest version that both speak when they connect,
+- [x] Cross-version replication compatibility. Servers agree on the highest version that both speak when they connect,
   and a primary refuses at once a replica that knows fewer kinds of records, which says to upgrade the replicas first.
-  Tests pretend to be the next version; there is no second version to test with two real builds yet
+  Each week, [two real builds](scripts/cross_version.py), an earlier one of `main` and today's, run as primary, replica,
+  and witness: each follows the other, takes over from it on purpose and after a crash, and refuses what it can't read
 
 **Exit criteria**
 
@@ -348,7 +350,8 @@ Replace the per-point ordered-map baseline with a time-series-native memory layo
 
 ## Milestone 12 — partitioning, clustering, and tiered storage
 
-- [ ] Deterministic series-based partitioning
+- [~] Deterministic series-based partitioning: the slot of a series, of 16,384 as in Redis Cluster, in
+  `nova_types::slot`. How the cluster uses it is a draft ([RFC 0028](docs/rfcs/0028-partitioning.md))
 - [ ] Cluster metadata and membership model
 - [ ] Rebalancing without unbounded ingestion pauses
 - [ ] Query fan-out, partial failure, and result merging
@@ -378,7 +381,10 @@ Nova 1.0 is a compatibility and trust milestone, not merely a feature milestone.
 - [ ] At least one production-proven deployment profile
 - [ ] Published performance results and honest comparison methodology
 - [ ] Security review of exposed and persistent-format surfaces
-- [ ] Complete operator, architecture, client, and contributor documentation
+- [ ] Complete operator, architecture, client, and contributor documentation. The [guides](docs/guides/README.md),
+  [architecture](ARCHITECTURE.md), [client pages](clients/README.md), and [Changing Nova](docs/DEVELOPMENT.md) are
+  written, and CI follows the commands of the guides and runs the programs of the client pages. The steps for a service,
+  Docker, backups on Kubernetes, and moving to another machine still have to be tried on Linux
 - [ ] Recovery, backup, upgrade, and fault-injection suites passing continuously
 - [ ] Governance and maintainer succession documented. [Governance](GOVERNANCE.md) says how it is today, and nobody has
   been named as a successor yet

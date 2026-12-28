@@ -17,7 +17,7 @@ use nova_compression::{
     CodecError, decode_timestamp_runs, decode_timestamps, decode_timestamps_into,
     decode_value_runs, decode_values, decode_values_into,
 };
-use nova_types::{Point, SeriesKey, TimeRun, ValueRun};
+use nova_types::{Keep, Point, SeriesKey, ShareKeys, TimeRun, ValueRun};
 
 use crate::{
     BlockFault, BlockStats, DamagedBlock, StorageError, damaged, files,
@@ -123,7 +123,7 @@ impl SegmentFile {
     /// Returns the same errors as [`Segment::open`].
     pub fn open(self: &Arc<Self>) -> Result<Segment, StorageError> {
         let file = open_file(&self.path)?;
-        let (index, uses_copy) = read_index_or_copy(&self.path, &file, Arc::new)?;
+        let (index, uses_copy) = read_index_or_copy(&self.path, &file, Keep(Arc::new))?;
         Ok(Segment::new(Arc::clone(self), index, uses_copy))
     }
 }
@@ -149,7 +149,7 @@ impl Segment {
     /// Returns an error if the file cannot be read, has an unsupported version, or its header,
     /// footer, or index is damaged.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
-        Self::open_sharing(path.into(), Arc::new)
+        Self::open_sharing(path.into(), Keep(Arc::new))
     }
 
     /// Like [`Segment::open`], but keeps what `share` returns for each key, in ascending order.
@@ -157,13 +157,22 @@ impl Segment {
     /// If the start or the index of the file is damaged, or can't be read, this uses the copy of the index if that
     /// is intact. The blocks are still read from the file, and those that are damaged or missing too are reported
     /// as damaged.
-    pub(crate) fn open_sharing(
-        path: PathBuf,
-        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
-    ) -> Result<Self, StorageError> {
+    pub(crate) fn open_sharing(path: PathBuf, share: impl ShareKeys) -> Result<Self, StorageError> {
         let file = open_file(&path)?;
         let (index, uses_copy) = read_index_or_copy(&path, &file, share)?;
         Ok(Self::with_index(path, index, uses_copy))
+    }
+
+    /// Keeps what `share` returns for each key, as [`Segment::open_sharing`] does, for a segment that was opened
+    /// without it. The key of a series that `share` knows already goes at once.
+    pub(crate) fn share_keys(&mut self, mut share: impl ShareKeys) {
+        let series = std::mem::take(&mut self.series).into_iter();
+        // Each key has no other owner yet, so it moves without a copy.
+        let shared = series.map(|SeriesEntry { key, blocks }| SeriesEntry {
+            key: share.share(Arc::unwrap_or_clone(key)),
+            blocks,
+        });
+        self.series = shared.collect();
     }
 
     fn with_index(path: PathBuf, index: Index, uses_copy: bool) -> Self {
@@ -200,7 +209,7 @@ impl Segment {
     /// series and their times can be used, but reading points fails.
     pub(crate) fn open_index_copy(
         path: PathBuf,
-        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+        share: impl ShareKeys,
     ) -> Result<Self, StorageError> {
         let copy = index_copy::read(&path, index_copy::MAX_BYTES)?;
         let index = read_index(&path, &copy, share)?;
@@ -279,7 +288,7 @@ impl Segment {
         let image = Image::new(file_bytes, head, tail)
             .ok_or_else(|| StorageError::damaged(path, "the index overlaps its start"))?;
         // The file can have been damaged since it was opened.
-        let found = read_index(path, &image, Arc::new)?;
+        let found = read_index(path, &image, Keep(Arc::new))?;
         if found.series.len() != self.series.len() {
             return Err(StorageError::damaged(path, "the index has changed"));
         }
@@ -906,14 +915,32 @@ impl Positioned for Image {
     }
 }
 
-/// Returns whether an error opening a segment means that its start or index is damaged, so that the copy of its
-/// index may help. A newer version is no damage, and errors such as too many open files say nothing about the data.
+/// Returns how many series the segment at `path` has, as the start of its file says, without reading its index. `None`
+/// for a file of the first version, which says it only at its end, and for one whose start can't be read or is damaged:
+/// opening it finds out why.
+pub(crate) fn series_count(path: &Path) -> Option<usize> {
+    let file = open_file(path).ok()?;
+    let len = file.len().ok()?;
+    if len < index_v2::HEADER_BYTES as u64 {
+        return None;
+    }
+    let mut header = [0; index_v2::HEADER_BYTES];
+    file.read_at(&mut header, 0).ok()?;
+    let start: [u8; HEADER_BYTES] = header[..HEADER_BYTES].try_into().ok()?;
+    let version = format::check_header(path, start, MAGIC, &[VERSION_1, index_v2::VERSION]).ok()?;
+    if version != index_v2::VERSION {
+        return None;
+    }
+    let header = Header::decode(&header, len).ok()?;
+    usize::try_from(header.series_count()).ok()
+}
+
 /// Reads the index of a segment from its file, or from the copy of the index if the one in the file is damaged or
 /// can't be read. Also returns whether it is from the copy.
 fn read_index_or_copy(
     path: &Path,
     file: &File,
-    mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    mut share: impl ShareKeys,
 ) -> Result<(Index, bool), StorageError> {
     match read_index(path, file, &mut share) {
         Ok(index) => Ok((index, false)),
@@ -937,6 +964,8 @@ fn read_index_or_copy(
     }
 }
 
+/// Returns whether an error opening a segment means that its start or index is damaged, so that the copy of its
+/// index may help. A newer version is no damage, and errors such as too many open files say nothing about the data.
 pub(crate) fn is_damage(error: &StorageError) -> bool {
     match error {
         StorageError::Damaged { .. } => true,
@@ -949,7 +978,7 @@ pub(crate) fn is_damage(error: &StorageError) -> bool {
 fn read_index(
     path: &Path,
     file: &impl Positioned,
-    share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    share: impl ShareKeys,
 ) -> Result<Index, StorageError> {
     let damaged = |reason| StorageError::damaged(path, reason);
     let read_error = |error| StorageError::io(path, error);
@@ -994,7 +1023,7 @@ fn read_index_v1(
     path: &Path,
     file: &impl Positioned,
     len: u64,
-    share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    share: impl ShareKeys,
 ) -> Result<(Vec<SeriesEntry>, (u64, u64)), StorageError> {
     let damaged = |reason| StorageError::damaged(path, reason);
     let read_error = |error| StorageError::io(path, error);

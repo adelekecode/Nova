@@ -231,8 +231,8 @@ replace them when it collects the data. That also replaces dots in all names.
 When a series disappears, Prometheus sends a last sample, the *stale marker*. It is a NaN with the exact bits
 `0x7ff0000000000002`. Nova stores these bits, so PromQL can tell that the series ended.
 
-Nova's own functions need a rule as well. Today, one marker makes `SUM`, `AVG`, and `RATE` of its bucket NaN. **All of
-them leave markers out:**
+Nova's own functions need a rule as well. Without one, a single marker would make `SUM`, `AVG`, and `RATE` of its bucket
+NaN. **All of them leave markers out:**
 
 | | Samples with exactly these bits |
 | --- | --- |
@@ -499,7 +499,8 @@ later. It isn't a way to receive new data.
   OpenTelemetry Collector, Telegraf, and Vector weren't read. They should follow the same specification.
 - **What Prometheus sends again after its own restart.** Only the part that sends requests was read.
 - **All numbers about memory** are calculated, and not measured.
-- **Nothing was tried with a running Prometheus,** since HTTP isn't built yet.
+- **Nothing was tried with a running Prometheus** when this was written. Since then, CI does
+  [that](#a-real-prometheus-in-ci) every night.
 
 Sources, read on 14 December 2026: the [specification of 1.0](https://prometheus.io/docs/specs/prw/remote_write_spec/)
 and of [2.0](https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/), the

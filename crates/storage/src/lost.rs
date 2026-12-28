@@ -10,6 +10,8 @@ use std::{
     sync::Arc,
 };
 
+use nova_types::Keep;
+
 use crate::{
     Segment, SegmentStore, SegmentTimes, StorageError, UnusableSegment, files, index_copy,
     manifest::Manifest, store, times::Times,
@@ -40,14 +42,14 @@ pub fn find_unusable_segments(directory: &Path) -> Result<Vec<FoundUnusable>, St
     let times = Times::read(directory).filter(|times| Some(times.generation) == generation);
     let mut found = Vec::new();
     for path in paths {
-        let Err(error) = store::open_live(path.clone(), Arc::new) else {
+        let Err(error) = store::open_live(path.clone(), Keep(Arc::new)) else {
             continue;
         };
         let name = path.file_name().and_then(|name| name.to_str());
         let Some(number) = name.and_then(store::parse_segment_name) else {
             continue;
         };
-        let index = Segment::open_index_copy(path.clone(), Arc::new);
+        let index = Segment::open_index_copy(path.clone(), Keep(Arc::new));
         let is_lost = is_lost_with(&error, index.as_ref().err());
         let index = index.ok().map(Arc::new);
         let times = match &index {
@@ -77,7 +79,7 @@ pub fn is_lost(segment: &UnusableSegment) -> bool {
     if segment.index.is_some() {
         return is_lost_with(&segment.error, None);
     }
-    let index = Segment::open_index_copy(segment.path.clone(), Arc::new);
+    let index = Segment::open_index_copy(segment.path.clone(), Keep(Arc::new));
     is_lost_with(&segment.error, index.err().as_ref())
 }
 

@@ -13,8 +13,22 @@ pub struct Term {
     pub start: Position,
 }
 
-/// Numbers that rise by more than this at once are taken for damage, so that there is always a higher one left.
+/// The highest number of a term, far above what elections reach: at ten a second, it would take billions of years.
+pub const MAX_TERM: u64 = 1 << 63;
+
+/// The most that the number of a term rises by at once. Numbers that the voters choose may rise by much, after many
+/// elections that nobody won, but not by this much: at ten elections a second, it would take more than 13 years. So a
+/// voter takes a term from a message only up to this far above what it knows, and a list of terms that rises further at
+/// once is damaged. A list with a few thousand terms that each rise by this much still ends far below [`MAX_TERM`].
+pub const MAX_TERM_STEP: u64 = 1 << 32;
+
+/// The most that the number of a term rose by at once in builds before version 3 of the protocol and of
+/// `REPLICATION`, which took a list that rises further for damage. Such a list is written and sent only in version 3.
 pub const MAX_TERM_JUMP: u64 = 1_000;
+
+/// Says that no term follows [`MAX_TERM`].
+pub const NO_TERM_LEFT: &str =
+    "the terms have run out: no term follows the last one that Nova uses";
 
 /// Every term of a stream, in order. Every server keeps the whole list.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,16 +49,25 @@ impl Terms {
     ///
     /// # Errors
     ///
-    /// Returns an error unless it begins at position 0, its numbers rise, and its positions don't fall.
+    /// Returns an error unless it begins at position 0, its numbers rise by [`MAX_TERM_STEP`] at most each time, up to
+    /// [`MAX_TERM`] at most, and its positions don't fall.
     pub fn new(terms: Vec<Term>) -> Result<Self, &'static str> {
         let first = terms.first().ok_or("a stream has at least one term")?;
         if first.start != Position::ZERO || first.number == 0 {
             return Err("the first term doesn't begin the stream");
         }
+        if terms.last().is_some_and(|last| last.number > MAX_TERM) {
+            return Err("the number of a term is higher than any that Nova uses");
+        }
         for pair in terms.windows(2) {
             let [earlier, later] = [pair[0], pair[1]];
-            if later.number <= earlier.number || later.number - earlier.number > MAX_TERM_JUMP {
-                return Err("the numbers of terms don't rise as they can");
+            if later.number <= earlier.number {
+                return Err("the numbers of terms don't rise");
+            }
+            if later.number - earlier.number > MAX_TERM_STEP {
+                return Err(
+                    "the number of a term rises further at once than elections can raise it",
+                );
             }
             if later.start < earlier.start {
                 return Err("a term begins before the one before it");
@@ -76,20 +99,37 @@ impl Terms {
         self.0.iter().rev().find(made).copied().unwrap_or(self.0[0])
     }
 
+    /// Whether the numbers rise by more than [`MAX_TERM_JUMP`] at once somewhere, which builds before version 3 of
+    /// the protocol and of `REPLICATION` take for damage.
+    #[must_use]
+    pub fn rise_far(&self) -> bool {
+        self.0
+            .windows(2)
+            .any(|pair| pair[1].number - pair[0].number > MAX_TERM_JUMP)
+    }
+
     /// Adds the term of a promotion at `start`, and returns it.
-    pub fn begin(&mut self, id: TermId, start: Position) -> Term {
+    ///
+    /// # Errors
+    ///
+    /// Fails at [`MAX_TERM`], after which there is no term.
+    pub fn begin(&mut self, id: TermId, start: Position) -> Result<Term, &'static str> {
         let last = self.last();
+        if last.number >= MAX_TERM {
+            return Err(NO_TERM_LEFT);
+        }
         let term = Term {
             number: last.number + 1,
             id,
             start: start.max(last.start),
         };
         self.0.push(term);
-        term
+        Ok(term)
     }
 
     /// Adds the term that the voters of automatic failover chose, with their number, at `start`, and returns it. Fails
-    /// unless the number is higher than the last one, by at most [`MAX_TERM_JUMP`].
+    /// unless the number is higher than the last one, by [`MAX_TERM_STEP`] at most, and [`MAX_TERM`] at most. It may be
+    /// far higher: elections that nobody won count too.
     ///
     /// # Errors
     ///
@@ -101,10 +141,13 @@ impl Terms {
         start: Position,
     ) -> Result<Term, &'static str> {
         let last = self.last();
-        if number <= last.number || number - last.number > MAX_TERM_JUMP {
+        if number <= last.number || number - last.number > MAX_TERM_STEP {
             return Err(
                 "the voters chose a term whose number doesn't follow the last term of this server",
             );
+        }
+        if number > MAX_TERM {
+            return Err(NO_TERM_LEFT);
         }
         let term = Term {
             number,
@@ -233,7 +276,7 @@ mod tests {
 
     fn history() -> Terms {
         let mut terms = Terms::first(id(1));
-        terms.begin(id(2), Position::new(48_210));
+        terms.begin(id(2), Position::new(48_210)).unwrap();
         terms
     }
 
@@ -261,17 +304,61 @@ mod tests {
                 .begin_numbered(2, id(3), Position::new(50_000))
                 .is_err()
         );
-        assert!(
-            terms
-                .begin_numbered(3 + MAX_TERM_JUMP, id(3), Position::new(50_000))
-                .is_err()
-        );
         let term = terms
             .begin_numbered(5, id(3), Position::new(50_000))
             .unwrap();
         assert_eq!((term.number, term.start), (5, Position::new(50_000)));
         assert_eq!(Terms::new(terms.as_slice().to_vec()).unwrap(), terms);
         assert_eq!(terms.term_of(Position::new(50_001)).number, 5);
+        assert!(!terms.rise_far());
+    }
+
+    /// Elections that nobody won may raise the voters' term far, though not by more than an election can, and the
+    /// server that they elect begins it, up to the last term there is.
+    #[test]
+    fn the_voters_number_may_rise_far_up_to_the_last_term() {
+        let mut terms = history();
+        let far = 3 + 5 * MAX_TERM_JUMP;
+        terms
+            .begin_numbered(far, id(3), Position::new(50_000))
+            .unwrap();
+        assert!(terms.rise_far());
+        assert_eq!(Terms::new(terms.as_slice().to_vec()).unwrap(), terms);
+        let step = far + MAX_TERM_STEP;
+        assert!(
+            terms
+                .begin_numbered(step + 1, id(4), Position::new(50_001))
+                .is_err()
+        );
+        terms
+            .begin_numbered(step, id(4), Position::new(50_001))
+            .unwrap();
+        assert_eq!(Terms::new(terms.as_slice().to_vec()).unwrap(), terms);
+        // Terms near the last one, as in a list that rose this far step by step.
+        let last = Term {
+            number: MAX_TERM - 1,
+            id: id(5),
+            start: Position::new(50_002),
+        };
+        let mut near = Terms::new(vec![Term {
+            start: Position::ZERO,
+            ..last
+        }])
+        .unwrap();
+        assert_eq!(
+            near.begin_numbered(MAX_TERM + 1, id(6), Position::new(1)),
+            Err(NO_TERM_LEFT)
+        );
+        near.begin_numbered(MAX_TERM, id(6), Position::new(1))
+            .unwrap();
+        assert_eq!(near.begin(id(7), Position::new(2)), Err(NO_TERM_LEFT));
+        let mut beyond = near.as_slice().to_vec();
+        beyond.push(Term {
+            number: MAX_TERM + 1,
+            id: id(7),
+            start: Position::new(2),
+        });
+        assert!(Terms::new(beyond).is_err());
     }
 
     #[test]
@@ -294,7 +381,13 @@ mod tests {
         assert!(Terms::new(vec![term(1, 3)]).is_err());
         assert!(Terms::new(vec![term(1, 0), term(1, 5)]).is_err());
         assert!(Terms::new(vec![term(1, 0), term(2, 5), term(3, 4)]).is_err());
-        assert!(Terms::new(vec![term(1, 0), term(1_002, 5)]).is_err());
+        // Elections that nobody won may raise the number far, though not by more than elections can, up to the last
+        // one.
+        assert!(Terms::new(vec![term(1, 0), term(1_002, 5)]).is_ok());
+        assert!(Terms::new(vec![term(1, 0), term(1 + MAX_TERM_STEP, 5)]).is_ok());
+        assert!(Terms::new(vec![term(1, 0), term(2 + MAX_TERM_STEP, 5)]).is_err());
+        assert!(Terms::new(vec![term(MAX_TERM - 1, 0), term(MAX_TERM, 5)]).is_ok());
+        assert!(Terms::new(vec![term(MAX_TERM, 0), term(MAX_TERM + 1, 5)]).is_err());
     }
 
     #[test]
@@ -367,7 +460,7 @@ mod tests {
     #[test]
     fn two_histories_share_the_changes_up_to_the_first_term_that_differs() {
         let mut own = Terms::first(id(1));
-        own.begin(id(2), Position::new(100));
+        own.begin(id(2), Position::new(100)).unwrap();
         let mut theirs = own.clone();
         assert_eq!(own.shared_with(&theirs), Position::new(100));
         // The voters chose another server at 80, and this one went on writing in term 2 from 100.
@@ -377,7 +470,7 @@ mod tests {
         assert_eq!(theirs.shared_with(&own), Position::new(80));
         // The other one went on in term 1 for longer.
         let mut later = Terms::first(id(1));
-        later.begin(id(4), Position::new(150));
+        later.begin(id(4), Position::new(150)).unwrap();
         assert_eq!(own.shared_with(&later), Position::new(100));
         // The other one is behind, in the same first term.
         assert_eq!(own.shared_with(&Terms::first(id(1))), Position::new(100));

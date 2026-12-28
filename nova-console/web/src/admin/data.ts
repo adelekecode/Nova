@@ -22,6 +22,8 @@ export type Server = {
 export type Faults = {
   damaged: number; damaged_since: number | null; damaged_kept: number; damaged_without_backup: number;
   unkept: number; unkept_since: number | null; restored: number; emptied: number;
+  /** Those that the last nights left out, whatever the reason, and since when the first of them has none. */
+  old_backups: number; oldest_backup: number | null;
 };
 export type Overview = {
   now: number; from: number; to: number; width: number;
@@ -39,8 +41,10 @@ export type Overview = {
 export type AdminDatabase = {
   id: string; name: string; owner: string; plan: Plan; created_at: number; state: State;
   failed_since: number | null; reason: string | null;
+  /** Of any kind, and of one that was whole. */
+  last_backup: number | null; last_good_backup: number | null; is_backup_old: boolean;
   damaged_since: number | null; kept_backup: number | null; kept_problem: string | null; kept_problem_since: number | null;
-  lost_at: number | null; restored_from: number | null; points: number; queries: number;
+  lost_at: number | null; restored_from: number | null; newer_backup: number | null; points: number; queries: number;
   disk_bytes: number | null; memory_bytes: number | null;
 };
 export type Person = {
@@ -64,8 +68,8 @@ const NIGHTS_STOPPED = 36 * 3_600_000;
 const LOSS_IS_NEWS = 7 * 24 * 3_600_000;
 
 /** Whether somebody has to look at a database, whatever state it is in. */
-export const isFaulty = ({ state, damaged_since, kept_problem, lost_at }: Pick<AdminDatabase, "state" | "damaged_since" | "kept_problem" | "lost_at">, now = Date.now()) =>
-  state === "failed" || damaged_since !== null || kept_problem !== null || (lost_at !== null && now - lost_at < LOSS_IS_NEWS);
+export const isFaulty = ({ state, damaged_since, kept_problem, lost_at, is_backup_old }: Pick<AdminDatabase, "state" | "damaged_since" | "kept_problem" | "lost_at" | "is_backup_old">, now = Date.now()) =>
+  state === "failed" || is_backup_old || damaged_since !== null || kept_problem !== null || (lost_at !== null && now - lost_at < LOSS_IS_NEWS);
 
 /** Which damaged databases can be restored. Without backups, or where the server can't look after them, it says nothing. */
 function backupsOf({ damaged, damaged_kept: kept, damaged_without_backup: without }: Faults, areLookedAfter: boolean) {
@@ -113,7 +117,13 @@ export function concernsOf({ databases, server, plans, faults, now }: Pick<Overv
   if (plans.past_due)
     concerns.push({ level: "warning", title: plans.past_due === 1 ? "A payment is late" : `${plans.past_due} payments are late`, text: "Pro goes on while Bachs tries again.", to: "/people?plan=pro" });
   const waitingSince = backups && (backups.last?.at ?? backups.since);
-  if (waitingSince && now - waitingSince > NIGHTS_STOPPED)
+  const haveNightsStopped = Boolean(waitingSince && now - waitingSince > NIGHTS_STOPPED);
+  if (backups && faults.old_backups && !haveNightsStopped)
+    concerns.push({
+      level: "danger", title: faults.old_backups === 1 ? "A database has no new backup" : `${faults.old_backups} databases have no new backups`, to: FAULTY,
+      text: `The nights leave ${faults.old_backups === 1 ? "it" : "them"} out, ${faults.old_backups === 1 ? "" : "the first "}since ${moment(faults.oldest_backup!)}. A database needs twice its own size as free space on the disk. The reports on the server's page say why.`,
+    });
+  if (waitingSince && haveNightsStopped)
     concerns.push({
       level: "danger", title: backups.last ? "The nightly backups have stopped" : "There was no backup yet", to: "/server",
       text: backups.last ? `The last night with backups ended on ${moment(waitingSince)}.` : `The server has the settings for them since ${moment(waitingSince)}.`,

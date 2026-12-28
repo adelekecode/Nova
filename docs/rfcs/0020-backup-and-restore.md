@@ -1,7 +1,8 @@
 # RFC 0020: Backup and restore
 
-- Status: accepted on 14 December 2026. Part 1 is implemented, with `--allow-damage` since 24 December 2026. The
-  [decisions](#decisions) were made by the owner
+- Status: accepted on 14 December 2026. Part 1 is implemented, with `--allow-damage` since 24 December 2026,
+  and so is [part 3](#part-3-restoring-to-a-chosen-moment), restoring to a chosen moment. The [decisions](#decisions)
+  were made by the owner
 - Roadmap: Milestone 10 (issue N-26)
 
 ## Problem
@@ -17,7 +18,7 @@ whether a copy works until it is needed.
 - Writes and queries go on meanwhile. A backup never takes the last space or memory from the database.
 - A backup that is damaged or incomplete is never restored by accident. It can be checked at any time.
 - A restore doesn't bring back points that have expired, or that were deleted before the backup.
-- Later: a database can be restored to a chosen moment.
+- A database can be restored to a chosen moment, which is [part 3](#part-3-restoring-to-a-chosen-moment).
 
 ## Non-goals
 
@@ -62,6 +63,13 @@ nova-cli BACKUP START
 - **Only one backup runs at a time.** Another one is refused with `BACKUP_RUNNING`. A lock on a file in
   `backup_dir` makes sure of this, also if two servers were given the same directory by mistake. Each database
   should have its own.
+- **A backup waits for a copy for a replica.** A primary makes such a [copy](0021-replication.md) with the same steps,
+  one at a time. If a replica joins at the wrong moment, the backup of the night must not be missing, and `cron` doesn't
+  try again. So `BACKUP START` is accepted then, and starts once the copy is made, before it is sent. `BACKUP STATUS`
+  shows that it waits. What is certain to fail is refused before the wait: a name that is taken, or a lack of room that
+  Nova can't end by removing copies and interrupted backups. Both are checked again afterwards. One can wait. Replicas
+  that ask meanwhile come after it, or a primary with many of them would never get to it. They ask again by themselves.
+  Redis does the same with `BGSAVE SCHEDULE` while its log is rewritten.
 - **The answer can take hours.** `nova-cli` waits for it. Client libraries give up earlier, the one for Rust after
   60 seconds, so their documentation says to set a longer limit for this command or to ask for `BACKUP STATUS`. If
   the connection is lost, the backup goes on, and `nova-cli` says so.
@@ -710,9 +718,8 @@ There is no option to go past a gap.
   as those of the original did. New segments there get numbers above those of the notes, so that a note never applies
   to another segment. A replica gets its copy the same way, so it says the same.
 - The restored `RULES` holds the default limit as entry of kind 3, after the kinds 1 and 2 of [RFC
-  0019](0019-rollups.md#rules-next-version). This needs the same next version of that file. If backups are built
-  first, they add that version. An earlier build refuses it. If the default limit was `forever`, nothing is stored,
-  and the file stays as it was.
+  0019](0019-rollups.md#rules-next-version). This needs version 2 of that file. An earlier build refuses it. If the
+  default limit was `forever`, nothing is stored, and the file stays as it was.
 
 ## Observability
 
@@ -728,10 +735,9 @@ with a warning if `backup_dir` doesn't exist. It isn't created, because the back
 
 ## Security
 
-`BACKUP` needs the right `admin` of [RFC 0010](0010-passwords-and-encryption.md), once there are rights. A backup
-holds all data, so it needs the same protection as the database. It has no passwords, and the documentation says that
-the file with the users has to be saved separately. Deleted and expired points stay in old backups until those are
-deleted.
+`BACKUP` needs the right `admin` of [RFC 0010](0010-passwords-and-encryption.md). A backup holds all data, so it needs
+the same protection as the database. It has no passwords, and the documentation says that the file with the users has
+to be saved separately. Deleted and expired points stay in old backups until those are deleted.
 
 A restore doesn't trust what it reads: lengths are checked before memory is reserved, names of files before
 anything is written, and the contents by the same code that opens a database.

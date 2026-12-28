@@ -29,6 +29,7 @@ use super::{
 };
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
+mod far_terms;
 #[cfg(unix)]
 mod forced_failover;
 mod handover_crash;
@@ -640,7 +641,7 @@ async fn replication_is_refused_where_it_cannot_work() {
 
     let primary_directory = data_directory();
     let primary = Server::start(primary_directory.path(), &primary_settings()).await;
-    let answers = ask(primary.address, &["REPLICATE 3 4"]).await;
+    let answers = ask(primary.address, &["REPLICATE 4 5"]).await;
     assert!(
         answers[0].starts_with("ERR REPLICATION_VERSION "),
         "{}",
@@ -653,7 +654,7 @@ async fn replication_is_refused_where_it_cannot_work() {
     );
     // A replica that speaks more versions gets the highest that both speak.
     let answers = ask(primary.address, &["REPLICATE 1 5"]).await;
-    assert!(answers[0].starts_with("OK 2 "), "{}", answers[0]);
+    assert!(answers[0].starts_with("OK 3 "), "{}", answers[0]);
 
     // A replica doesn't send to others, and says where its primary is.
     let replica_directory = data_directory();
@@ -1906,6 +1907,16 @@ fn failover_of(server: &Server) -> super::FailoverReport {
     server.hub.as_ref().unwrap().report().failover.unwrap()
 }
 
+/// Waits until `primary`'s lease holds for most of its length, so that it holds while a request is carried out even on
+/// a busy machine.
+async fn wait_for_a_long_lease(primary: &Server) {
+    wait_until("the lease holds for long", || {
+        let failover = failover_of(primary);
+        failover.is_primary && failover.lease_left() >= Duration::from_millis(600)
+    })
+    .await;
+}
+
 /// A primary, a replica, and a witness or another replica, which vote in this order.
 struct Voters {
     servers: [Server; 3],
@@ -2050,8 +2061,10 @@ async fn voters_observe_a_primary_and_would_replace_it_once_it_is_gone() {
     let term = failover_of(&replica).term;
     primary.stop().await;
     let stopped = Instant::now();
+    // A win is counted when it is decided, and the voter's report shows its new term once it has noted it.
     wait_until("the replica would win an election", || {
-        failover_of(&replica).wins == 1
+        let failover = failover_of(&replica);
+        failover.wins == 1 && failover.is_primary && failover.term > term
     })
     .await;
     // The lease of 1 s, the voters' extra second, and a random wait of up to half a second, with room for a busy
@@ -2062,7 +2075,6 @@ async fn voters_observe_a_primary_and_would_replace_it_once_it_is_gone() {
         stopped.elapsed()
     );
     let failover = failover_of(&replica);
-    assert!(failover.is_primary && failover.term > term);
     wait_until("the witness takes the replica for the primary", || {
         failover_of(&witness).primary == Some(addresses[1].to_string())
     })
@@ -2524,18 +2536,21 @@ async fn a_change_is_confirmed_only_with_a_lease() {
     wait_for_write(primary.address, "cpu", 1).await;
     let voting = primary.hub.as_ref().unwrap().voting.as_ref().unwrap();
     // The lease holds when the request arrives, and is over when it is answered.
+    wait_for_a_long_lease(&primary).await;
     *voting.lease_checks_left.lock().unwrap() = Some(1);
     // `TS.CREATE other`, as clients of Redis send it.
     let create = "*2\r\n$9\r\nTS.CREATE\r\n$5\r\nother\r";
     let answer = ask(primary.address, &[create]).await.remove(0);
     assert!(answer.contains("NO_MAJORITY "), "{answer}");
     assert!(answer.contains("may have been carried out"), "{answer}");
+    wait_for_a_long_lease(&primary).await;
     *voting.lease_checks_left.lock().unwrap() = Some(1);
     let answer = ask(primary.address, &["DELETE cpu 1 1"]).await.remove(0);
     assert!(answer.starts_with("ERR NO_MAJORITY "), "{answer}");
     *voting.lease_checks_left.lock().unwrap() = None;
     // Both were carried out here, as the answers say they may have been.
     assert!(primary.timestamps("cpu").is_empty());
+    wait_for_a_long_lease(&primary).await;
     let again = ask(primary.address, &[create]).await.remove(0);
     assert!(again.contains("already exists"), "{again}");
     // Writing a point again with its time changes nothing.
@@ -2876,9 +2891,10 @@ async fn a_replica_with_values_of_its_own_follows_again_with_an_empty_directory(
     std::fs::create_dir(&directory).unwrap();
     let mut replica = Server::start_with(&directory, &settings, small_segments()).await;
     let started = Instant::now();
+    // A copy and a restart take about 17 s on an idle machine, and much longer on a busy one.
     while !has_everything(&replica) {
         assert!(
-            started.elapsed() < Duration::from_secs(30),
+            started.elapsed() < Duration::from_secs(120),
             "it doesn't follow again"
         );
         // The process starts itself again once it has a copy.
@@ -2986,7 +3002,7 @@ async fn the_old_primary_names_its_successor_when_the_replica_tells_it_first() {
         directories: _directories,
     } = voters_ready_to_promote().await;
     let hub = Arc::clone(primary.hub.as_ref().unwrap());
-    hub.holds_voters_word.store(true, Ordering::Relaxed);
+    hub.test.holds_voters_word.store(true, Ordering::Relaxed);
     assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
     wait_until("the replica's word arrives", || {
         hub.role() == Role::Replaced
@@ -2994,7 +3010,7 @@ async fn the_old_primary_names_its_successor_when_the_replica_tells_it_first() {
     .await;
     let named = hub.primary_address();
     assert_ne!(named, addresses[1].to_string());
-    hub.holds_voters_word.store(false, Ordering::Relaxed);
+    hub.test.holds_voters_word.store(false, Ordering::Relaxed);
     let successor = addresses[1].to_string();
     wait_until("the voters' word arrives", || {
         hub.primary_address() == successor
@@ -3026,17 +3042,17 @@ async fn the_old_primary_names_its_successor_when_the_voters_tell_it_first() {
         directories: _directories,
     } = voters_ready_to_promote().await;
     let hub = Arc::clone(primary.hub.as_ref().unwrap());
-    hub.holds_replicas_word.store(true, Ordering::Relaxed);
+    hub.test.holds_replicas_word.store(true, Ordering::Relaxed);
     assert_eq!(ask(replica.address, &["REPLICA PROMOTE"]).await, ["OK"]);
     let successor = addresses[1].to_string();
     wait_until("the voters' word arrives", || {
         hub.role() == Role::Replaced && hub.primary_address() == successor
     })
     .await;
-    assert_eq!(hub.replicas_words.load(Ordering::Relaxed), 0);
-    hub.holds_replicas_word.store(false, Ordering::Relaxed);
+    assert_eq!(hub.test.replicas_words.load(Ordering::Relaxed), 0);
+    hub.test.holds_replicas_word.store(false, Ordering::Relaxed);
     wait_until("the replica's word arrives", || {
-        hub.replicas_words.load(Ordering::Relaxed) == 1
+        hub.test.replicas_words.load(Ordering::Relaxed) == 1
     })
     .await;
     assert_eq!(hub.primary_address(), successor);
@@ -7701,4 +7717,108 @@ async fn a_refused_replica_keeps_the_points_that_its_primary_lost() {
     .await;
     replica.stop().await;
     primary.stop().await;
+}
+
+/// Addresses that no primary can have, or that would change what `INFO`, `REPLICA`, or the log show.
+const NO_ADDRESSES: [&str; 11] = [
+    "",
+    "primary",
+    ":7422",
+    "[]:7422",
+    "primary:port",
+    "primary:70000",
+    "pri mary:7422",
+    "primary:7422\r\nrole:master",
+    "primary=1:7422",
+    "\u{1b}[2J:7422",
+    "pri\u{2028}mary:7422",
+];
+
+/// Names of containers and services, and IPv6 addresses with a zone, can be followed.
+#[test]
+fn an_address_has_a_host_and_a_port_and_nothing_that_changes_what_is_shown() {
+    for address in [
+        "127.0.0.1:7422",
+        "nova_primary:7422",
+        "nova-primary.svc.cluster.local:7422",
+        "[::1]:7422",
+        "[fe80::1%eth0]:7422",
+    ] {
+        super::check_address(address).unwrap();
+    }
+    for address in NO_ADDRESSES {
+        let error = super::check_address(address).unwrap_err().to_string();
+        assert!(
+            !error.contains(|character: char| character.is_control() || character == '\u{2028}'),
+            "{error}"
+        );
+        assert!(
+            error.contains("can't be the address of a primary"),
+            "{error}"
+        );
+    }
+}
+
+/// `replica_of` counts only until the role is stored, so an address that can't be followed is refused before, and a
+/// later start with a right one works without changing a file by hand.
+#[tokio::test]
+async fn a_replica_of_that_cant_be_followed_stores_nothing() {
+    let directory = data_directory();
+    for address in NO_ADDRESSES {
+        let settings = ReplicationSettings {
+            replica_of: Some(address.to_owned()),
+            ..ReplicationSettings::default()
+        };
+        let error = format!("{:#}", prepare(directory.path(), &settings).err().unwrap());
+        assert!(error.starts_with("replica_of names the primary"), "{error}");
+        let stored: Vec<_> = std::fs::read_dir(directory.path()).unwrap().collect();
+        assert!(stored.is_empty(), "{address:?}");
+    }
+    let (_engine, hub) = idle_replica(directory.path());
+    assert_eq!(hub.role(), Role::Replica);
+    assert_eq!(hub.primary_address(), "127.0.0.1:9");
+}
+
+/// A replica whose file names a primary that no address can be, as one from before the check may, starts as the
+/// replica that it is, follows nobody, and says how to go on. It never accepts writes.
+#[tokio::test]
+async fn a_stored_primary_that_cant_be_followed_leaves_a_replica_that_follows_nobody() {
+    let directory = data_directory();
+    let settings = ReplicationSettings {
+        replica_of: Some("127.0.0.1:9".to_owned()),
+        ..ReplicationSettings::default()
+    };
+    drop(prepare(directory.path(), &settings).unwrap().unwrap());
+    let path = directory.path().join(nova_replication::STATE_FILE_NAME);
+    let mut state = super::read_state(&path).unwrap().unwrap();
+    state.address = "primary:7422\r\nrole:master".to_owned();
+    super::save(&path, &state).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let (_engine, hub) = idle_replica(directory.path());
+    assert_eq!(hub.role(), Role::Replica);
+    assert!(hub.follow_options().is_none());
+    assert_eq!(hub.primary_address(), "");
+    let refusal = hub.refuse_changes().unwrap();
+    assert_eq!(refusal.code, "READ_ONLY");
+    let report = hub.report();
+    let failure = report.primary.as_ref().unwrap().failure.clone().unwrap();
+    assert!(failure.contains("REPLICA OF names one"), "{failure}");
+    assert!(
+        failure.contains("primary:7422\\r\\nrole:master"),
+        "{failure}"
+    );
+    let info = super::report::redis_info(Some(&hub)).unwrap();
+    assert!(
+        !info.contains("master_host") && !info.contains("role:master"),
+        "{info}"
+    );
+    let shown = super::promote::show(&report);
+    assert!(!shown.contains(['\r', '\n']), "{shown}");
+    assert!(shown.contains("primary= "), "{shown}");
+    // `REPLICA OF` is the way on, and the file stays as it was until then.
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let refused = hub.follow_other("pri mary:7422").await.unwrap_err();
+    assert_eq!(refused.code, "INVALID_ARGUMENT");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }

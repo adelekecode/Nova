@@ -414,8 +414,9 @@ fn settings() -> Vec<Setting> {
         .in_bytes(),
         setting(
             "replica_of",
-            "Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty \
-             data directory: after the first start, the stored role counts",
+            "Address of the primary that this server follows, such as 10.0.0.5:7422. Its host is a name, an IPv4 \
+             address, or an IPv6 address in brackets, without white space, control characters, or =. It only counts \
+             for an empty data directory: after the first start, the stored role counts",
             |config| &mut config.replication.replica_of,
         ),
         setting(
@@ -1062,16 +1063,17 @@ impl Loader {
     /// Reads a file, which must not have anything else than settings.
     fn read_file(&mut self, path: &Path) -> anyhow::Result<()> {
         let contents = std::fs::read_to_string(path)?;
+        let settings = settings();
         // An error about this line would repeat it.
         ensure!(
-            !contents.lines().any(is_password),
+            !contents.lines().any(|line| is_password(line, &settings)),
             "it contains a password. Such files are often shared, so put it in a file of its own, and name that \
              with password_file"
         );
         let table = DeTable::parse(&contents)?;
         let mut entries: Vec<_> = table.get_ref().iter().collect();
         entries.sort_by_key(|(name, _)| name.span().start);
-        let (path, settings) = (path.display(), settings());
+        let path = path.display();
         for (name, value) in entries {
             let before = &contents[..name.span().start];
             let line = before.matches('\n').count() + 1;
@@ -1305,15 +1307,13 @@ fn distance(left: &str, right: &str) -> usize {
     row[right.len()]
 }
 
-/// Returns whether a line of a configuration file sets a password.
-fn is_password(line: &str) -> bool {
+/// Returns whether a line of a configuration file sets a password. No setting does: those whose names have the word are
+/// about a file with one, or about going without.
+fn is_password(line: &str, settings: &[Setting]) -> bool {
     line.split_once('=').is_some_and(|(key, _)| {
         let key = key.trim().trim_matches(['"', '\'']);
         key.to_ascii_lowercase().contains("password")
-            && !matches!(
-                key,
-                "password_file" | "allow_without_password" | "status_allow_without_password"
-            )
+            && !settings.iter().any(|setting| setting.name == key)
     })
 }
 

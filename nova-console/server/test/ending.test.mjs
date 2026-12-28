@@ -65,7 +65,7 @@ test("the points that go with Pro are counted before it ends", async () => {
 
   // Pro starts, as after a webhook of Bachs, and ends in ten days.
   await stop();
-  sql("INSERT INTO subscriptions (user_id, customer_id, subscription_id, product_id, status, current_period_end, changed_at) SELECT id, 'c', 's', 'p', 'active', now() + interval '10 days', now() FROM users");
+  sql("INSERT INTO billing_subscriptions (user_id, customer_id, subscription_id, product_id, status, current_period_end, changed_at) SELECT id, 'c', 's', 'p', 'active', now() + interval '10 days', now() FROM users");
   await start();
   for (const { id } of [shop, empty, asleep]) await running(id);
   await ask("POST", `/databases/${asleep.id}/stop`);
@@ -95,14 +95,14 @@ test("the points that go with Pro are counted before it ends", async () => {
 
 test("what was announced is what goes", async () => {
   const old = (await ask("GET", "/databases")).body.find(({ name }) => name === "Shop");
-  sql("UPDATE subscriptions SET current_period_end = now() - interval '1 minute'");
+  sql("UPDATE billing_subscriptions SET current_period_end = now() - interval '1 minute'");
   const { ending } = (await ask("GET", "/billing/ending")).body;
   assert.equal(ending.at, null);
   const { points } = ending.databases[0].lost;
   assert.equal(points, 2, "those of 300 and 40 days ago");
 
   await stop();
-  sql("UPDATE subscriptions SET status = 'canceled'");
+  sql("UPDATE billing_subscriptions SET status = 'canceled'");
   await start();
   await running(old.id);
   const command = `QUERY temperature 0 now COUNT COMBINED`;

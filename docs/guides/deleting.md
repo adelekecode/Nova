@@ -57,7 +57,8 @@ without labels is a series of its own.
 
 ## Delete every series that matches
 
-`MATCHING` finds series like `QUERY` does. So let `QUERY` count first:
+`MATCHING` finds series like `QUERY` does. So let `QUERY` count first. [`EXPLAIN
+DELETE`](../COMMANDS.md#seeing-what-a-command-would-remove) also says what would be removed, and changes nothing:
 
 ```text
 $ nova-cli QUERY 'cpu{env="test"}' 0 now COUNT
@@ -88,8 +89,25 @@ and `DELETE` doesn't. So the two can find different series.
 - **Old logs can have them for longer.** With replicas, or with an archive for restores to a chosen moment, the server
   keeps logs in `kept-logs/` in the data directory, and deletes them by size and not by age. `deletions_waiting` doesn't
   count those. [Deleted points](../OPERATIONS.md#deleted-points) says which settings limit them.
+- **Values of [rollups](../COMMANDS.md#rollups) are calculated again** for the periods that lost points. If the points
+  of a period have expired already, that isn't possible, and a deletion that would split it is refused with
+  `ROLLUP_FROZEN`.
 - **Copies still have the points:** your own backups, and files that `nova-server repair` has kept. Delete them there
   too if you have to, for example because the law requires it.
+
+## If somebody asks you to delete their data
+
+`OK` hides the points at once, but a law often wants them gone everywhere. Go through this list:
+
+1. Delete the series, and wait until `deletions_waiting` in `/status` is 0.
+2. If a rollup without the person's label has combined their points with others, look whether what is left says anything
+   about them.
+3. Delete old logs, if [`kept-logs/`](../OPERATIONS.md#deleted-points) has any from before the deletion.
+4. Delete files in the data directory that Nova keeps for you and never reads: those with `.damaged-` or `.lost-1` in
+   their names, the files `replaced/*.changes`, and what is in `damaged/`. Do the same on every replica.
+5. Delete the backups from before, or keep them for a short and fixed time.
+6. **Write the deletion down outside of Nova.** After a restore of an older backup, the points are back, and you have to
+   delete them again before clients connect.
 
 ## If something goes wrong
 
@@ -99,6 +117,8 @@ and `DELETE` doesn't. So the two can find different series.
 | `WRONG_ARITY` | The times or `ALL` are missing. Nova never deletes everything just because the range was left out |
 | `DELETION_LIMIT` | Too many deletions wait until their points are gone from the files. Nova is making room, so try again after the time that the message names. Delete one long range instead of many single points, and one selector instead of many. If it stays like this, look for a [damaged file](../OPERATIONS.md#repairing-damaged-segments) or a [full disk](problems/waiting-for-room.md) in `/status` |
 | `CHECKPOINT_FAILED` | [Points can't be moved from memory to disk](problems/checkpoint-failed.md), which a deletion has to wait for. Nothing was deleted. Try again once the disk works |
+| `ROLLUP_FROZEN` | The deletion would split a period of a [rollup](../COMMANDS.md#rollups) whose points are partly gone. The message names whole periods that you can delete instead |
+| `ROLLUP_OUTPUT` | Only Nova writes and deletes the values of a rollup. [Remove the rollup](../COMMANDS.md#rollups) first, and its values are an ordinary series |
 | `IO` | Nothing was deleted, but it can still take effect after a restart. Send it again |
 | `TS.CREATE` says that a deleted series exists | It counts as existing until its values have left the files |
 

@@ -281,7 +281,7 @@ lost, the backup goes on, and `backupStatus()` tells how it ended.
 
 ```ts
 await nova.queryLine('QUERY temperature{room="kitchen"} 0 1800000000000 AVG EVERY 3600000'); // Answers like nova.query()
-await nova.command("RETENTION SET temperature 30d");                                         // Answers with text
+await nova.command("RETENTION SET nova_example_temperature 30d");                            // Answers with text
 ```
 
 So you can use everything that your server can do, even if this package is older. [COMMANDS.md](../../../docs/COMMANDS.md) describes
@@ -289,8 +289,9 @@ the commands. Times are in milliseconds here: only `nova-cli` understands `-1h` 
 
 ## Good to know
 
-- `connect("localhost:7422", { password, timeout: "30s", queryTimeout: "70s" })` has all settings that most programs need. The
-  password isn't encrypted on its way, so keep Nova on a network that you trust.
+- `connect("localhost:7422", { password, timeout: "30s", queryTimeout: "70s" })` has all settings that most programs need. A server
+  that you started with Docker has a password, in the file `.env`. If the server has several users, add `user`. The password isn't
+  encrypted on its way, so keep Nova on a network that you trust.
 - `connect` needs the server and throws an error after some seconds without it. `new Nova("localhost:7422")` doesn't, and connects when it
   has something to do.
 - Your program needs one `Nova`, which all of it can share. It connects again by itself.

@@ -7,7 +7,7 @@ send a lot.
 HTTP is off until the server gets an address for it:
 
 ```bash
-cargo run --release -p nova-server -- --http-listen 127.0.0.1:7424
+nova-server --http-listen 127.0.0.1:7424
 ```
 
 Write two points, and read them again:
@@ -48,8 +48,10 @@ The body has one point on each line: a series, a time in milliseconds since 1970
 - If a series has several values for the same time, the last one counts.
 - Times such as `now` aren't allowed, because sending the same request again would then store other points.
 
-**Sending the same request again is always safe.** Do that after `503`, and if the connection ended before the answer.
-Nova stores a body in parts of up to 32 KiB, so some of the points can be there already.
+**Send the same request again** after `503`, and if the connection ended before the answer. Points that are stored
+already don't change by that. But a value that somebody else wrote for the same time meanwhile is replaced, and a point
+that was deleted meanwhile is back, so let one program write each series. Nova stores a body in parts of up to 32 KiB,
+so some of the points can be there already.
 
 If a point would create more series than a [limit](OPERATIONS.md#configuration-file) allows, the points of all other
 series are still stored, and the error says how many:
@@ -134,8 +136,18 @@ Below `/prometheus/`, errors [look like those of Prometheus](PROMQL.md#errors).
 | 415 | The body is compressed, which isn't supported |
 | 422 | A limit doesn't allow it. Sending it again doesn't help |
 | 429 | Too many wrong passwords came from this address |
-| 500 | The server has a problem, such as a damaged file. Its log says more |
-| 503 | **Try again later.** The server is busy, its disk is full, or it doesn't have room for more points at the moment. `Retry-After` says how many seconds to wait |
+| 500 | The server has a problem, such as a damaged file. Its log says more. `INCOMPLETE` is one too: the answer would lack points, and `incomplete_answers` is `"refuse"` |
+| 503 | **Try again later.** The server is busy, its disk is full, or it doesn't have room for more points at the moment. `Retry-After` says how many seconds to wait. **The codes `READ_ONLY` and `REPLACED` are different:** see below |
+
+**With [replicas](COMMANDS.md#replication), a write can reach the wrong server.** These answers have the status 503 too:
+
+| Code | Meaning, and what to do |
+| --- | --- |
+| `READ_ONLY` | This server is a replica, and the message names its primary. Trying again here doesn't help until this server becomes the primary. Write to the primary |
+| `REPLACED` | This server was the primary, and another one took over. Write to that one |
+| `NO_MAJORITY` | The primary can't reach a majority of the [voters](COMMANDS.md#automatic-failover). It passes once it can, or another server takes over. The write may have been stored all the same, so send it again |
+
+A load balancer that sends writes only to the server whose `/ready?role=primary` answers with 200 avoids the first two.
 
 If a request isn't HTTP at all or has headers that are too long, the answer has a status but no body.
 

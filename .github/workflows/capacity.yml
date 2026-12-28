@@ -1,11 +1,33 @@
-# Fills a server with 250,000, 500,000 and 1,000,000 series and reads the numbers that docs/guides/capacity.md gives.
-# Started by hand only. Each size is a job of its own, so that one that fails leaves the others. The runners are shared
-# machines, so processor time and speeds vary from run to run; scripts/capacity.py names the machine in its table.
+# Measurements on Linux for the guides, the benchmarks and the roadmap, not only for capacity, started by hand only.
+#
+# By default it fills a server with 250,000, 500,000 and 1,000,000 series and reads the numbers that
+# docs/guides/capacity.md gives. Each size is a job of its own, so that one that fails leaves the others. The runners
+# are shared machines, so processor time and speeds vary from run to run; scripts/capacity.py names the machine in its
+# table.
 #
 # With `measure: segment-age` it compares instead how long points may wait before they move to disk: 100,000 and
 # 250,000 series at 10,000 points per second, with max_segment_age_ms at 10, 30 and 60 seconds, six jobs. Each also
 # ends Nova with SIGKILL after one and a half times the age, halfway between two moves, which is what a crash finds on
 # average, and times the start that replays the logs.
+#
+# With `measure: slow-readers` it runs scripts/slow_readers.py instead: 1,000 queries at once from clients that read
+# their answers slowly, with Nova alone in a control group of 1 GiB, and the memory that Nova counts, that jemalloc
+# holds, and that the kernel holds for Nova's sockets.
+#
+# With `measure: flood`, scripts/flood.py runs the label flood of nova-bench (none, keep, stop, churn) against the
+# release server, three rounds with a fresh server for each, and tables the other clients' writes and reads before,
+# during and after it, and the memory, for benchmarks/README.md.
+#
+# With `measure: long-series`, scripts/long_series.py fills a server with the longest series and with ordinary ones,
+# with values in order and in none, and tables what Nova counts, what its process takes, and what jemalloc has in use.
+#
+# With `measure: background`, scripts/background_latency.py measures how much writes and reads wait while the
+# background threads move points to disk, merge, remove expired points and calculate a rollup, next to when none of
+# these runs.
+#
+# With `measure: compare-builds`, scripts/compare_builds.py runs the writing part of this measurement with `series`
+# series for this commit and for `against`, taking turns on one machine, since processor time varies too much between
+# runners to compare two runs. It says which of its three outcomes it found.
 name: Capacity
 
 on:
@@ -20,7 +42,25 @@ on:
         options:
           - guide
           - segment-age
+          - slow-readers
+          - flood
+          - long-series
+          - background
+          - compare-builds
         default: guide
+      against:
+        description: For compare-builds, the commit to compare with
+        default: f850d986
+      flood_memory_mib:
+        description: For flood, max_memory_bytes in MiB
+        default: "512"
+      flood_probe:
+        description: For flood, note when the longest waits came, with a client that writes every 5 ms
+        type: boolean
+        default: false
+      series:
+        description: For compare-builds, the series, with 1 GiB of max_memory_bytes for each 250,000
+        default: "1000000"
 
 permissions:
   contents: read
@@ -28,6 +68,7 @@ permissions:
 jobs:
   measure:
     name: ${{ matrix.series }} series under ${{ matrix.memory }} GiB${{ matrix.age && format(', segments after {0} ms', matrix.age) || '' }}
+    if: inputs.measure == 'guide' || inputs.measure == 'segment-age'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -73,3 +114,119 @@ jobs:
             ${{ runner.temp }}/capacity/samples.csv
             ${{ runner.temp }}/capacity/phases.json
             ${{ runner.temp }}/capacity/nova.log
+
+  slow-readers:
+    name: 1,000 queries at once from clients that read slowly, under 1 GiB
+    if: inputs.measure == 'slow-readers'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      # On Linux, the release build has jemalloc, as the published one.
+      - run: cargo build --release --locked -p nova-server
+      # About 7 minutes: the clients read slowly for 3, and then read the rest.
+      - run: sudo python3 scripts/slow_readers.py target/release/nova-server --work "$RUNNER_TEMP/slow"
+      - name: Keep the table, the samples and the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slow-readers
+          path: |
+            ${{ runner.temp }}/slow/table.md
+            ${{ runner.temp }}/slow/samples.csv
+            ${{ runner.temp }}/slow/clients.json
+            ${{ runner.temp }}/slow/nova.log
+
+  long-series:
+    name: What Nova counts for series, and what they take
+    if: inputs.measure == 'long-series'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      # On Linux, the release build has jemalloc, as the published one.
+      - run: cargo build --release --locked -p nova-server
+      # About 5 minutes. The table is worth having if a limit was passed too.
+      - name: Measure
+        run: |
+          status=0
+          python3 scripts/long_series.py target/release/nova-server --order both > "$RUNNER_TEMP/table.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/table.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/table.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  benchmarks:
+    name: ${{ inputs.measure }}
+    if: inputs.measure == 'flood' || inputs.measure == 'background' || inputs.measure == 'compare-builds'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # As text, since the number 0 counts as false here. 0 fetches the whole history, which has the other commit.
+          fetch-depth: ${{ inputs.measure == 'compare-builds' && '0' || '1' }}
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      # On Linux, the release build of the server has jemalloc, as the published one.
+      - run: cargo build --release --locked -p nova-server -p nova-bench
+      - name: Build the commit to compare with
+        if: inputs.measure == 'compare-builds'
+        env:
+          AGAINST: ${{ inputs.against }}
+        run: |
+          git worktree add "$RUNNER_TEMP/against" "$AGAINST"
+          cd "$RUNNER_TEMP/against"
+          git log -1 --format='%H %s'
+          CARGO_TARGET_DIR="$RUNNER_TEMP/against-target" cargo build --release --locked -p nova-server
+      - name: Measure
+        env:
+          FLOOD_MACHINE: GitHub ubuntu-24.04 runner, shared
+          BACKGROUND_MACHINE: GitHub ubuntu-24.04 runner, shared
+          MEASURE: ${{ inputs.measure }}
+          SERIES: ${{ inputs.series }}
+          FLOOD_MEMORY_MIB: ${{ inputs.flood_memory_mib }}
+          FLOOD_PROBE: ${{ inputs.flood_probe }}
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)' || true
+          free -m
+          if [[ "$MEASURE" == flood ]]; then
+            # About 10 minutes: 12 runs of 45 seconds.
+            [[ "$FLOOD_MEMORY_MIB" =~ ^[0-9]+$ ]] || { echo "flood_memory_mib must be a number"; exit 2; }
+            probe=()
+            if [[ "$FLOOD_PROBE" == true ]]; then probe=(--probe); fi
+            python3 scripts/flood.py target/release --memory-mib "$FLOOD_MEMORY_MIB" "${probe[@]}" \
+              --work "$RUNNER_TEMP/measure"
+          elif [[ "$MEASURE" == background ]]; then
+            # About 27 minutes.
+            python3 scripts/background_latency.py target/release/nova-server --work "$RUNNER_TEMP/measure"
+          else
+            # About 45 minutes with 1,000,000 series: three rounds of two runs.
+            [[ "$SERIES" =~ ^[0-9]+$ ]] || { echo "series must be a number"; exit 2; }
+            new="$(git rev-parse --short HEAD)"
+            old="$(git -C "$RUNNER_TEMP/against" rev-parse --short HEAD)"
+            python3 scripts/compare_builds.py "$new=target/release/nova-server" \
+              "$old=$RUNNER_TEMP/against-target/release/nova-server" --series "$SERIES" \
+              --memory-gib "$(( (SERIES + 249999) / 250000 ))" --work "$RUNNER_TEMP/measure"
+          fi
+          cat "$RUNNER_TEMP/measure/table.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.measure }}
+          path: |
+            ${{ runner.temp }}/measure/*.md
+            ${{ runner.temp }}/measure/*.json
+            ${{ runner.temp }}/measure/*.csv
+            ${{ runner.temp }}/measure/*.log
+            ${{ runner.temp }}/measure/*.txt

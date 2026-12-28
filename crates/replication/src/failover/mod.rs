@@ -15,7 +15,13 @@ pub use messages::{
 };
 pub use votes::{VOTES_FILE_NAME, VotersChecksum, Votes};
 
-use crate::{Refusal, ServerId, StreamId, TermId};
+use crate::{MAX_TERM, MAX_TERM_STEP, Refusal, ServerId, StreamId, TermId};
+
+/// The most that a term which a voter takes from a message is above the term of its own data: half of
+/// [`MAX_TERM_STEP`], which a server begins at most, so that after a term at that edge, as many elections that nobody
+/// won can follow, and the winner can still begin its term. No election raises a term this far: at ten a second, it
+/// would take more than 6 years.
+pub const REACH: u64 = MAX_TERM_STEP / 2;
 
 /// Milliseconds of a clock that can't be set, from any moment on. Every voter has its own, and never compares it with
 /// another's.
@@ -440,7 +446,10 @@ impl Node {
 
     /// Whether it may stand by itself now.
     fn may_stand_now(&self) -> bool {
-        if !self.may_stand {
+        if !self.may_stand
+            || self.votes.term >= MAX_TERM
+            || self.beyond_its_data(self.votes.term.saturating_add(1))
+        {
             return false;
         }
         if self.handed_over.is_none() {
@@ -713,9 +722,19 @@ impl Node {
     /// Asks the others for votes in the next term: first only whether they would, then for real.
     fn stand(&mut self, out: &mut Vec<Output>, now: Millis, pre: bool) {
         self.stand_waiting = false;
-        let (term, term_id) = match &self.role {
-            Role::Candidate(candidacy) => (candidacy.term, candidacy.term_id),
-            _ => (self.votes.term + 1, self.random_term_id()),
+        let (term, term_id) = if let Role::Candidate(candidacy) = &self.role {
+            (candidacy.term, candidacy.term_id)
+        } else {
+            // There is no term after the last one: it doesn't stand.
+            let Some(next) = self
+                .votes
+                .term
+                .checked_add(1)
+                .filter(|&next| next <= MAX_TERM && !self.beyond_its_data(next))
+            else {
+                return;
+            };
+            (next, self.random_term_id())
         };
         if !pre {
             self.votes.term = term;
@@ -836,6 +855,12 @@ impl Node {
             return out;
         }
         if envelope.term > self.votes.term {
+            if envelope.term > self.reach() {
+                // No election raises a term this far, so the message is damaged or forged, or its voter took such a
+                // term from one. It is ignored like a lost one, so that it neither uses up the terms nor makes the
+                // primary step down.
+                return out;
+            }
             self.learn_term(&mut out, envelope.term);
         }
         match message {
@@ -893,6 +918,32 @@ impl Node {
             VoterMessage::Ask(_) | VoterMessage::Refused { .. } => {}
         }
         out
+    }
+
+    /// The highest term that this voter takes from a message: at most [`REACH`] above the term of its own data, never
+    /// from what a sender says about its data. A server begins a term up to [`MAX_TERM_STEP`] above its data, and
+    /// stands only for such a term, so every server with current data can begin each term that it takes, also after
+    /// [`REACH`] elections that nobody won, and only its own data moves the bound. A witness, which has no data,
+    /// measures from its own term instead: what it takes, it can't pass on beyond the bound of a server with data, which
+    /// ignores the rest. The term after its own always counts, and none above [`MAX_TERM`]. A voter that was away takes
+    /// the others' term from their first message, as in Raft, so that the primary steps down once at most.
+    const fn reach(&self) -> u64 {
+        let base = if self.setup.witness {
+            self.votes.term
+        } else {
+            self.history.term
+        };
+        let mut reach = base.saturating_add(REACH);
+        let next = self.votes.term.saturating_add(1);
+        if next > reach {
+            reach = next;
+        }
+        if reach > MAX_TERM { MAX_TERM } else { reach }
+    }
+
+    /// Whether a term is too far above this server's data for it to begin, so that it doesn't stand in it.
+    const fn beyond_its_data(&self, term: u64) -> bool {
+        term > self.history.term.saturating_add(MAX_TERM_STEP)
     }
 
     /// Stores a newer term, and stops being the primary or a candidate of an older one.
@@ -1010,6 +1061,10 @@ impl Node {
         ask: Ask,
         now: Millis,
     ) {
+        if ask.term > self.reach() {
+            // No election raises a term this far: it neither votes in it nor learns it, as for any other message.
+            return;
+        }
         if !ask.pre {
             self.note_next_term_by(ask.term, from);
         }

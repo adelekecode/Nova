@@ -66,6 +66,8 @@ data_dir = "/var/lib/nova"
 backup_dir = "/backups/nova"
 ```
 
+As a service, Nova also has to [be allowed to write](../OPERATIONS.md#backups) there.
+
 `BACKUP START` answers once the backup is complete, which can take hours for a large database. Writes and queries go on
 meanwhile. **Go on only if the last three lines of the answer say 0:** they count damaged blocks, segments that can't be
 opened again, and segments that the backup lacks. `check-backup` reads every byte, and shows when the backup was made
@@ -153,14 +155,23 @@ other replicas don't follow the new primary by themselves: send `REPLICA OF` to 
 
 The order is the same: first the replicas and the witness, one at a time, then the primary.
 
-When the primary stops, a replica that is already upgraded takes over within about 5 seconds, as after any failure. That
-can lose the last writes that only the old primary had. So **hand over first:** send `REPLICA PROMOTE` to an upgraded
-replica, which loses no confirmed write. The other replicas follow the new primary by themselves. Then upgrade the old
-primary. When it comes back, it follows the new primary by itself too. If it can't, it goes on refusing writes with
-`REPLACED`, and `REPLICA` on it says why in [`rejoin_failing`](../OPERATIONS.md#an-old-primary-after-a-takeover).
+When the primary stops, a replica that is already upgraded takes over, usually within 7 seconds, as after any failure.
+That can lose the last writes that only the old primary had. So **hand over first:** send `REPLICA PROMOTE` to an
+upgraded replica, which loses no confirmed write. The other replicas follow the new primary by themselves. Then upgrade
+the old primary. When it comes back, it follows the new primary by itself too. If it can't, it goes on refusing writes
+with `REPLACED`, and `REPLICA` on it says why in [`rejoin_failing`](../OPERATIONS.md#an-old-primary-after-a-takeover).
 
 Read the changelog for anything about voting: if the new version can't vote together with the old one, the changelog
 says what to do during the upgrade, such as setting `failover = "observe"` on all servers until they are all new.
+
+Builds before version 3 of the replication protocol could begin a term only up to 1,000 above their last one, so after
+many elections that nobody won, as on a full disk, the server that the voters elected couldn't take over. This version
+begins any term that the voters elect it in. If its terms then rise by more than 1,000 at once, it refuses replicas of
+the older version with `REPLICATION_VERSION`, which says to upgrade them, and they follow by themselves once they are
+upgraded. Such a server can't go back to an older version: that refuses its `REPLICATION` as newer and doesn't start.
+
+Voters whose term an older build raised almost to the last one, 2^63, can't elect anyone, which `REPLICA` and the log
+say as `NO_TERM_LEFT`. That takes billions of years of elections, or forged messages: set up such a group again.
 
 ### A replica refused with `REPLICA_TOO_OLD`
 
@@ -177,12 +188,14 @@ the primary. [Upgrading](../COMMANDS.md#upgrading) in the reference has the deta
 ## 4. If the new version doesn't start
 
 Read the last lines of the log first. With a service, `journalctl -u nova-server -n 50` shows them, and with Docker
-`docker compose logs nova`. The message says what is wrong.
+`docker compose logs nova`. The message says what is wrong. After an upgrade, it is mostly one of these, and [When Nova
+doesn't start](not-starting.md) has all others.
 
 | You see | Reason, and what to do |
 | --- | --- |
 | `this database needs Nova … or later` | This version is older than the one that last wrote the database. Perhaps the old program is still in the path. Install the version that the message names, or a later one |
 | A file that is named as damaged | Stop the server, and run `nova-server repair --data-dir <dir>` with the new version. It shows what is damaged and changes nothing. [Repairing damaged segments](../OPERATIONS.md#repairing-damaged-segments) says what to do next |
+| `REPLICATION is damaged` with `from a newer version of Nova` below it | It isn't damaged, although earlier versions call it so. This version is older than the one that wrote the file. Install that one again, or a later one |
 | `the log has records from a newer version of Nova` | This version is older than the one that wrote the log. Each release reads the logs of every release before it, but not those of a later one. Install the version that wrote the log again, or a later one, or [restore the backup](#before-10-restore-the-backup) |
 | `already in use by another Nova instance` | The old server still runs, with the same data directory. Stop it |
 | `DISK_FULL` when clients write | The server runs, but the disk is below `min_free_disk_bytes`. [Make room](full-disk.md) |
@@ -273,6 +286,8 @@ Needs 4.1 KiB of free space at most, and 115.2 GiB can be used.
 Afterwards, Nova 0.1.0 or later is needed.
 Nothing was changed. Add --apply to start.
 ```
+
+As a service, write [`sudo -u nova`](../OPERATIONS.md#as-a-service) in front, or files of root can stop the next start.
 
 This shows each kind of file, its format, and what it would do, how much free space that needs, and which version is
 needed afterwards. It changes nothing. To do it, stop the server, and add `--apply`. It works only on a database that no

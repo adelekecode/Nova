@@ -10,7 +10,7 @@ to write and query over HTTP.
 | `PING` | Check server health |
 | `WRITE <series> <timestamp-ms> <value>` | Write one point |
 | `BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]` | Write multiple points as one atomic WAL frame |
-| `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
+| `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of [one series](#queries) |
 | `QUERY <selector> <start-ms> <end-ms> [<operation>]` | Read or [aggregate](#queries) every series that matches conditions on labels |
 | `EXPLAIN QUERY ...` | Run a query and show what it cost instead of its result |
 | `EXPLAIN DELETE ...`, `EXPLAIN RETENTION SET ...`, `EXPLAIN RETENTION REMOVE ...` | Show [what the command would remove](#seeing-what-a-command-would-remove), and change nothing |
@@ -59,14 +59,19 @@ QUERY cpu.usage{region="lagos",host!="web-01"} 0 1800000000000 MAX
 QUERY cpu.usage{host=~"web-.*"} 0 1800000000000 AVG EVERY 60000 BY region
 ```
 
-Conditions compare a label with a value (`=`, `!=`), compare its whole value with a regular expression
-(`=~`, `!~`), or ask whether the label exists (`host`, `!host`). The operation is one of:
+Conditions compare a label with a value (`=`, `!=`), compare its whole value with a [regular
+expression](https://docs.rs/regex/latest/regex/#syntax) (`=~`, `!~`), which can't look ahead or behind, or ask whether
+the label exists (`host`, `!host`). The operation is one of:
 
 - nothing, for all points
 - `FIRST <count>` or `LAST <count>`, for the oldest or the most recent points of each series
-- `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series. `RATE` is the increase per
-  second of a counter. `EVERY <ms>` gives one value for each period, at the time it starts.
-  `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.
+- `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series, with `<start-ms>` as its time. `RATE` is the
+  increase per second of a counter, from its first to its last point. A value below the one before counts as a counter
+  that started again from 0. A series with fewer than two points in the time, or in a period of `EVERY`, has no rate and
+  is left out. `EVERY <ms>` gives one value for each period that has points, at the time it starts. Periods without
+  points are left out. They begin at whole multiples of their length since 1970, so the first can begin before
+  `<start-ms>`. It still only counts points from then on. `BY <label>,...` combines the series with the same values for
+  these labels, and `COMBINED` combines all.
 
 **The last digits of `SUM` and `AVG` can change**, because Nova adds up large amounts of data in parts, and these parts
 change when it moves points to disk or merges files. Stored points never change, and `MIN`, `MAX`, and `COUNT` are always
@@ -80,6 +85,13 @@ timestamps and values, all separated by spaces:
 
 ```text
 SERIES 2 cpu.usage{region="accra"} 1 0 5 cpu.usage{region="lagos"} 2 0 20 60000 21.5
+```
+
+`RANGE` reads one series, so its answer is only `POINTS <count>` and the points, with `;` between them. Without any, it
+is `POINTS 0`, followed by a space:
+
+```text
+POINTS 2 0 20;60000 21.5
 ```
 
 If points that the answer needs can't be [read](OPERATIONS.md#repairing-damaged-segments), it comes without them, and
@@ -112,10 +124,11 @@ the error `INCOMPLETE`, also those of the following commands. `RANGE`, and comma
 no other way to say this, and come without the points that can't be read. With `AGGREGATION`, `TS.RANGE` and
 `TS.MRANGE` also leave out each bucket that lacks some of them, rather than answer a sum that is too small.
 
-A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
-than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
-at once, and others wait. [RFC 0005](rfcs/0005-serving-queries.md) describes the commands, and
-[RFC 0002](rfcs/0002-query-semantics.md) defines every result.
+A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather than answered in
+part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default, [one fewer than the
+machine has cores](OPERATIONS.md#queries-at-once) run at once, but at least four, and others wait. [RFC
+0005](rfcs/0005-serving-queries.md) describes the commands, and [RFC 0002](rfcs/0002-query-semantics.md) defines every
+result.
 
 ## Lists
 
@@ -190,6 +203,36 @@ MEMORY series=700 total_bytes=1023400 index_bytes=672000 point_bytes=288400 segm
 
 `series` is the number of these series that have points. What follows the command is always a selector. So `MEMORY STATS`,
 which Redis has, shows the metric `STATS`.
+
+## What INFO and EXPLAIN QUERY show
+
+`INFO` answers with one line of names and values. `nova-cli` shows one below the other. Redis clients get the form that
+they know from Redis, with a line such as `points:14` for each. Names can be added later, so look for the one that you
+need:
+
+```text
+INFO version=0.1.0 git=ab6433e1 rustc=1.90.0 profile=release durability=fast retention=forever retention_rules=0 metrics=3 series=3 memory_bytes=1719 segments=0 points=14 segments_unusable=0 gaps=0 points_missing=0 damaged_logs=0
+```
+
+`points` counts a point twice that was written twice, until its files are merged. To count exactly, use `QUERY … COUNT`.
+
+`EXPLAIN QUERY` runs the query, and says what it cost in place of the result. A chunk is a part of a series in memory or
+in a file, there also called a block:
+
+```text
+EXPLAIN series_considered=1 chunks_read=1 chunks_pruned=0 chunks_from_statistics=0 chunks_lost=0 points_scanned=1 points_returned=1 peak_memory_bytes=470 duration_us=248
+```
+
+| Name | Meaning |
+| --- | --- |
+| `series_considered` | Series that the selector matched |
+| `chunks_read` | Those whose points were read, which takes the most time |
+| `chunks_pruned` | Those that were skipped, because they are outside the range or not needed for `LAST` |
+| `chunks_from_statistics` | Those that were answered from the totals that Nova keeps of each, without reading them |
+| `chunks_lost` | Those that [can't be read](OPERATIONS.md#repairing-damaged-segments), so the result lacks them |
+| `points_scanned`, `points_returned` | Points that were read, and points in the result. If the first is much larger, a [rollup](#rollups) can help |
+| `peak_memory_bytes` | The most memory that it took at once, which `max_query_memory_bytes` limits |
+| `duration_us` | How long it took, in millionths of a second |
 
 ## What is missing in INFO
 
@@ -475,10 +518,14 @@ command. The words are its name, the number of points, its size in bytes, how ma
 again, and how many segments the backup lacks because the server couldn't read them. Servers before the last word
 leave it out. Programs should accept more words after these.
 
-- **The name** is the time in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`, but can't start
-  with a dot or end with `.partial`. A client can't choose another directory.
-- Only one backup can run at a time.
-- If the connection is lost, the backup goes on. `BACKUP STATUS` tells how it ended.
+- **The name** is the time of the command in UTC unless you give one. It can have letters, digits, `-`, `_`, and `.`,
+  but can't start with a dot or end with `.partial`. A client can't choose another directory.
+- **Only one backup can run at a time.** A second one is refused with `BACKUP_RUNNING`. While a primary makes a copy of
+  the database for a replica, a backup is accepted and starts as soon as the copy is made. A name that can't be or is
+  taken, and a lack of room that the wait can't change, are refused at once. One backup can wait like that, and
+  replicas that ask for a copy meanwhile come after it. A server that stops forgets a backup that waits, as it gives up
+  one that runs.
+- If the connection is lost, the backup goes on, or waits on. `BACKUP STATUS` tells how it ended.
 - **Most client libraries give up long before that**, and some send the command again. Use `nova-cli`, which waits, or
   set a longer time limit for this command. With a name of your own, a command that is sent twice can't make a second
   backup.
@@ -491,9 +538,11 @@ BACKUPS running=none last=2026-12-14T021500Z last_ended=1765678743000 last_took_
 
 | Field | Meaning |
 | --- | --- |
-| `running` | The name of the backup that is being made, or `none` |
+| `running` | The name of the backup that is being made, or `none`. A copy for a replica has a name such as `copy-2026-12-14T021500Z` |
 | `running_since` | When it started |
 | `copied_bytes`, `total_bytes` | How far it is. The second is 0 until all points are in files |
+| `waiting` | The name of a backup that was accepted, but hasn't started yet |
+| `waiting_since`, `waiting_for` | Since when, and for what: `replica_copy`, a copy that is being made for a replica |
 | `last` | The name of the last one since the server started, or `none` |
 | `last_ended`, `last_took_ms` | When it ended, and how long it took |
 | `last_result` | `complete`, or the code of the error |
@@ -514,6 +563,9 @@ the setting `replication`, it answers `OK <version> <version of Nova>` with the 
 from then on both send binary messages in it on that connection, as [RFC 0021](rfcs/0021-replication.md#the-protocol)
 describes. No other client needs this command.
 
+[Two servers that take over from each other](guides/pairs.md) shows how to set it up. **Automatic failover isn't ready
+to be relied on yet**: [RFC 0026](rfcs/0026-automatic-failover.md) says what is missing.
+
 A replica answers reads as usual, but refuses everything that changes data with `READ_ONLY`, and names the address of
 its primary in the message. Over Redis, the code is `READONLY`, as Redis clients expect.
 
@@ -531,7 +583,9 @@ takes over, or `handover=waiting` once it can't know whether one did, with `hand
 `handover_term`, the term in which that replica follows it again if it didn't take over. A new primary adds
 `old_primary_writes`, the address of the primary that it followed, if that one answered its call that it never began
 to hand over and still accepts writes, or `old_primary_unknown`, if it can't tell that one, as when it is an older
-build or its address can't be used, so that it isn't known whether it accepts writes. `replaced_changes` and `replaced_restored` count the files in
+build or its address can't be used, so that it isn't known whether it accepts writes. `state_unstored=true` shows while
+the file `REPLICATION` holds another role than the server keeps, which it writes again every second; see
+[the problem page](guides/problems/state-unstored.md). `replaced_changes` and `replaced_restored` count the files in
 `replaced/`. With [automatic failover](#automatic-failover), names that start with `failover` show its mode, the term, and
 the primary that the voters chose, `voters_reachable` how many of them answer, and `lease_ms` how much longer the lease
 of a primary lasts. The last failure, if any, comes at the end. It needs the right `admin`, and without the setting
@@ -551,6 +605,11 @@ knows, and a primary refuses one that knows fewer, with `REPLICA_TOO_OLD`. The m
 says to upgrade the replica. Such a replica keeps its data, answers reads with it, and tries again as after a lost
 connection. Once it runs the primary's version or a later one, it follows by itself. Nothing has to be done on the
 primary. `REPLICA` and `/status` on the replica show the refusal as its last failure until then.
+
+With automatic failover, a primary may have taken over in a term far above the one before, after many elections that
+nobody won. Its terms then rise by more than 1,000 at once, which builds before version 3 of the replication protocol
+took for damage, so such a primary refuses an older replica with `REPLICATION_VERSION`, which says to upgrade it. As
+above, the replica keeps its data and follows by itself once it is upgraded.
 
 ### What a client sees on a replica
 
@@ -584,7 +643,7 @@ The primary confirms a write before any replica has it, as Redis does. So what a
   0021](rfcs/0021-replication.md#what-can-be-lost) explains. [`REPLICA OF`](#following-another-primary) sets them aside
   on the old primary.
 - **A change that was answered with `NO_MAJORITY` may have been carried out.** Once a primary accepts writes, writing a
-  point again with its time is [safe](REDIS.md#writing-again-is-safe). Before you send any other change again, such as
+  point again with its time is [safe](REDIS.md#writing-again). Before you send any other change again, such as
   a deletion, look whether it was carried out.
 
 ### Promoting a replica
@@ -594,7 +653,8 @@ The primary confirms a write before any replica has it, as Redis does. So what a
 1. The replica asks its primary to hand over. If a deletion has just cut periods of rollups, the primary first calculates
    their values, for at most 2 seconds. From then on, it refuses writes with `READ_ONLY`.
 2. The primary sends its last changes, and the replica stores them.
-3. The replica begins a new term, accepts writes, and answers `OK`.
+3. The replica begins a new term, accepts writes, and answers `OK`. A *term* is the time from one promotion to the next,
+   and has a number that only grows, so that servers can tell who is the primary now.
 4. The old primary hears of it, and refuses writes with `REPLACED` from then on, also after a restart.
 
 If the primary doesn't send its last changes within 30 seconds, the replica gives up with `PROMOTE_FAILED`, and the
@@ -634,7 +694,7 @@ an error.
   copied before a forced promotion, it writes them to a file of their own in the directory `replaced` of its data
   directory, such as `replaced/3-20261216T104500Z.changes`, and gets a new copy of the other server's data. The answer
   is `OK`, then how many changes and points there are, over which time, and the name of the file. The log says the
-  same. Until the copy is in place, which needs a restart as for any replica, this server doesn't stand by itself, and
+  same. Until the copy is in place, for which this server starts again by itself, it doesn't stand by itself, and
   `REPLICA PROMOTE` is refused. `REPLICA PROMOTE FORCE` or `ALONE` makes it the primary with the data that it has, also
   while it receives the copy: the copy is dropped, and the file of changes is renamed to end in `.restored`, since the
   data has them again. The answer says what is lost, such as `OK this server goes on with its own data, up to position
@@ -667,8 +727,8 @@ replaced can. It needs the right `admin`.
 
 ### Automatic failover
 
-With the setting [`failover`](OPERATIONS.md#configuration-file) `"on"` and three voters, such as a primary, a replica, and a
-witness, the voters take a replica for the primary when the old one is gone for about 5 seconds, as [RFC
+With the setting [`failover`](OPERATIONS.md#configuration-file) `"on"` and three voters, such as a primary, a replica,
+and a witness, the voters take a replica for the primary once the old one is gone, usually within 7 seconds, as [RFC
 0026](rfcs/0026-automatic-failover.md) describes:
 
 - The primary accepts writes only while a majority of the voters confirm it, and refuses them with `NO_MAJORITY`
@@ -768,12 +828,40 @@ HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=audit,backup,b
 A feature that was left out when the server was built is missing. The list says what the server can do, not what your
 user may do: without the [right](OPERATIONS.md#users), a command still gets `NOPERM`. A witness only has `replication`.
 
-[What stays the same](COMPATIBILITY.md) says what you can rely on when Nova is updated.
+[What stays the same](COMPATIBILITY.md) says what you can rely on when Nova is updated. If you write a client, the
+[requests with their exact answers](../crates/server/tests/protocol/version-1.txt) that Nova is tested with help to test
+yours too.
 
 ## Formats and limits
 
-Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
-Redis](REDIS.md), in which commands are sent as lists of arguments.
+### How a connection works
+
+Commands and answers are lines of UTF-8 that end with a line break. **Each command gets exactly one line as its
+answer**, in the order of the commands:
+
+- Names of commands can have small letters, spaces around a command don't matter, and a line may end with `\r\n`. An
+  empty line is an unknown command, and gets an answer too.
+- **The first byte decides the protocol for the whole connection.** With `*`, it is the [protocol of
+  Redis](REDIS.md), in which commands are sent as lists of arguments. Otherwise, it is this one.
+- **A client can send many commands before it reads the answers.** That is much faster than waiting for each one, and
+  Nova stores writes that arrive together in one go. Read the answers meanwhile: once 16 MiB of them wait for a client,
+  Nova reads no more of its commands, and closes the connection if it takes none of them for 60 seconds.
+- An error is an answer like any other, and the commands after it are carried out. A few close the connection, since
+  Nova can't tell where the next command begins: `REQUEST_TOO_LARGE` and `INVALID_TEXT`, and those below that say so.
+- One line can come without a command: `IDLE_TIMEOUT`, right before Nova closes a connection that was idle. So if a
+  client finds it in place of an answer, its command wasn't carried out.
+
+### Numbers
+
+- **Times** are whole numbers of milliseconds since 1970, from -9223372036854775808 to 9223372036854775807. Nova can't
+  know that a program sent seconds: such points are in January 1970, and with a [limit](#retention) they are gone at
+  once.
+- **Values** are 64-bit floating-point numbers, such as `42`, `-0.5`, `.5`, and `1e300`. `NaN`, `inf`, and `-inf` are
+  values too, and so is `infinity`, in any case. A number that is too large for 64 bits becomes `inf`.
+- **Answers** have the shortest digits that give the same value again, and `NaN`, `inf`, and `-inf`. `QUERY` writes very
+  large and small numbers as `1e300`, and `RANGE` writes all of their digits.
+
+### Limits
 
 **The name of the metric and all labels have at most 12,288 bytes together, where each label counts two more. There are
 at most 256 labels.** A single name or value has no limit of its own. That is about the length of the series as it is
@@ -840,8 +928,24 @@ inside a batch use the last value in command order. A batch must fit in one 32 K
 each point takes 18 bytes plus its metric name and labels: about 1,200 points with 9-character names.
 That is usually reached long before the limit on requests.
 
+### Errors
+
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable
-identifier that a client can match on without parsing the human-readable message:
+identifier that a client can match on without parsing the human-readable message. For a program that writes, there are
+four kinds:
+
+| Codes | What to do with the points |
+| --- | --- |
+| `DISK_FULL`, `MEMORY_LIMIT`, `MEMORY_SHORT`, `TOO_MANY_CONNECTIONS`, `USER_CONNECTION_LIMIT`, `TOO_MANY_ATTEMPTS`, `IDLE_TIMEOUT` | Nothing of this command was stored. Keep them, and send them again after a pause that grows |
+| `READ_ONLY`, `REPLACED` | Nothing was stored. Send them to the primary, which the message names |
+| `NO_MAJORITY`, `IO`, and a connection that ends before the answer | They may be stored. Keep them, and send them again after a pause |
+| All others | Sending the same again doesn't help. Correct what the message says |
+
+Sending points again changes nothing if they were stored. But if somebody else wrote another value for the same time
+meanwhile, or deleted the point, the repeated write replaces that. So let one program write each series, and send points
+in their order.
+
+All codes:
 
 | Code | Meaning |
 | --- | --- |
@@ -868,10 +972,10 @@ identifier that a client can match on without parsing the human-readable message
 | `SERIES_LIMIT`, `METRIC_SERIES_LIMIT`, `LABEL_VALUES_LIMIT` | The write would create a series beyond a [limit](OPERATIONS.md#configuration-file); nothing was written |
 | `SERIES_MEMORY_LIMIT` | The write would create a series, and the existing ones leave [only enough memory](#formats-and-limits) for their points; nothing was written |
 | `MEMORY_SHORT` | The write would create a series, and memory is [short on the machine](OPERATIONS.md#when-memory-gets-short); nothing was written. This passes by itself, so the same write works later. Writes to existing series work all the time |
-| `MEMORY_LIMIT` | Memory is full and points can't be moved to disk; nothing was written |
+| `MEMORY_LIMIT`, for a write | Memory is full and points can't be moved to disk; nothing was written. It has other reasons for [reads](#formats-and-limits) and for a request that arrives too slowly, below |
 | `NO_BACKUP_DIRECTORY` | The server has no [`backup_dir`](OPERATIONS.md#backups), so there are no backups |
 | `INVALID_INPUT` | A [backup](#backups) can't have this name |
-| `BACKUP_RUNNING`, `BACKUP_EXISTS` | Another backup is being made, or there is one with this name |
+| `BACKUP_RUNNING`, `BACKUP_EXISTS` | Another backup is being made or waits already, or there is one with this name. A backup during a copy for a replica [waits](#backups) instead |
 | `BACKUP_DISK_FULL` | There is too little space for the backup, or the database needs it. Nothing is left of the backup |
 | `BACKUP_FAILED` | Points can't be moved to disk, so the backup would miss some. [What to do](OPERATIONS.md#other-ways-to-copy-a-database) |
 | `BACKUP_STOPPED` | The server is stopping, so the backup was given up |
@@ -893,15 +997,15 @@ identifier that a client can match on without parsing the human-readable message
 | `NOT_PRIMARY` | `REPLICATE` was sent to a replica. The message names its primary |
 | `TOO_MANY_REPLICAS` | The primary has 8 replicas already |
 | `DISK_FULL` | The disk has [too little space](OPERATIONS.md#disk-space) left; nothing was written, so try again later |
-| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT` | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read, or queries and administrative commands that wait for others, leave no room; try again later then |
+| `SERIES_LIMIT`, `SCAN_LIMIT`, `RESULT_LIMIT`, `MEMORY_LIMIT`, for a read | The query or `RANGE` needs more than a [limit](OPERATIONS.md#configuration-file) allows. With `MEMORY_LIMIT`, the message can also say that answers which other clients don't read, or queries and administrative commands that wait for others, leave no room; try again later then |
 | `COUNT_OVERFLOW` | The query counts more points than fit into 64 bits |
 | `DEADLINE_EXCEEDED` | The query ran, or waited for others, for too long |
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
 | `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
 | `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
-| `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
-| `MEMORY_LIMIT` | The rest of a long request didn't arrive for as long as [`client_idle_timeout_ms`](OPERATIONS.md#configuration-file), while others needed its memory. It was not carried out, and the connection is closed |
-| `INVALID_TEXT` | The request isn't valid UTF-8 |
+| `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit. It wasn't carried out, and the connection is closed |
+| `MEMORY_LIMIT`, with the connection closed | The rest of a long request didn't arrive for as long as [`client_idle_timeout_ms`](OPERATIONS.md#configuration-file), while others needed its memory. It was not carried out, and the connection is closed |
+| `INVALID_TEXT` | The request isn't valid UTF-8. It wasn't carried out, and the connection is closed |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |
 | `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
@@ -913,7 +1017,7 @@ identifier that a client can match on without parsing the human-readable message
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
-| `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
+| `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection. It comes without a command, and the connection is closed |
 | `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair. The answer to a read or a write names the file, and the server's log says where it is |
 | `INCOMPLETE` | Points that the query needs can't be [read](OPERATIONS.md#repairing-damaged-segments), and the server is set to refuse such answers with `incomplete_answers` |
 | `IO` | Reading or writing a file failed. The answer to a read or a write names the file, and the server's log says where it is |
@@ -923,7 +1027,7 @@ identifier that a client can match on without parsing the human-readable message
 `nova-cli` sends one command given as arguments, or starts an interactive session, similar to `redis-cli`:
 
 ```text
-$ cargo run --release -p nova-cli
+$ nova-cli
 nova> PING
 PONG
 nova> WRITE cpu.usage 1700000000000 42.5
@@ -963,20 +1067,20 @@ reads each line as a command of its own.
 `nova-cli` connects to `127.0.0.1:7422` by default. Use a full address:
 
 ```bash
-cargo run --release -p nova-cli -- --address 127.0.0.1:7422 INFO
+nova-cli --address 127.0.0.1:7422 INFO
 ```
 
 or split host and port, matching common database-client conventions:
 
 ```bash
-cargo run --release -p nova-cli -- -h 127.0.0.1 -p 7422 INFO
+nova-cli -h 127.0.0.1 -p 7422 INFO
 ```
 
 The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTORY`, and `--no-color`. Piped
 input is accepted and reuses one connection:
 
 ```bash
-printf 'PING\nINFO\n' | cargo run --release -p nova-cli -- --raw
+printf 'PING\nINFO\n' | nova-cli --raw
 ```
 
 ### Encryption
@@ -985,8 +1089,8 @@ If the server has [an address for encrypted connections](OPERATIONS.md#encryptio
 which certificates to trust:
 
 ```bash
-cargo run --release -p nova-cli -- --address nova.example:7425 --tls
-cargo run --release -p nova-cli -- --address nova.example:7425 --tls-ca cert.pem
+nova-cli --address nova.example:7425 --tls
+nova-cli --address nova.example:7425 --tls-ca cert.pem
 ```
 
 - `--tls` trusts what your system trusts, so a certificate from a well-known issuer.
@@ -1007,7 +1111,7 @@ If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it fro
 3. A question, if a person is at the terminal. What you type isn't shown.
 
 ```bash
-NOVA_PASSWORD_FILE=nova-password cargo run --release -p nova-cli -- INFO
+NOVA_PASSWORD_FILE=nova-password nova-cli INFO
 ```
 
 If the server [has several users](OPERATIONS.md#users), name yours with `--user` or `NOVA_USER`. Otherwise, the password is
@@ -1221,7 +1325,7 @@ then have been carried out or not.
 To check the connection, run:
 
 ```bash
-cargo run --release -p nova-cli -- DOCTOR
+nova-cli DOCTOR
 ```
 
 It says whether the server answers, whether the password is right, and which versions `nova-cli` and the server have. The

@@ -3,6 +3,15 @@
 Small helpers for development. They fail clearly, document what they need, and change nothing outside
 `target/` unless this page says so. Building and testing only need standard Cargo commands.
 
+| To | Use |
+| --- | --- |
+| Install Nova on a server | [`install.sh`](#installing-as-a-service) |
+| Check a change before a pull request | [`check_versions.py`](#versions), [`check_protocol.py`](#answers-that-stay-the-same), [`licenses.py`](#licenses), [`follow_guides.py`](#guides), [`cli_terminal.py`](#nova-cli-in-a-terminal) |
+| See whether a change made Nova faster | [`compare_benches.py`](#comparing-two-revisions), [`compare_local.py`](#comparing-writes-on-this-machine), [`restart.py`](#starting-again) |
+| Find out where time and memory go | [`flamegraph.sh`, `allocations.sh`](#profiling), [`capacity.py`, `long_series.py`](#capacity) |
+| Test for hours, with faults | [`soak.py`, `failover_soak.py`](#hours-and-days), [`partition.py`](#networks-that-fail), [`upgrade_soak.py`](#upgrades), [`memory_pressure.py`](#little-memory), [`slow_disk.sh`](#slow-disks) |
+| Compare with Prometheus, or test with other programs | [`compare_prometheus.py`](#comparing-promql-with-prometheus), [`prometheus.py`](#prometheus), [`grafana_check.py`](#grafana), [`kubernetes_check.py`](#kubernetes) |
+
 ## Installing as a service
 
 `sudo scripts/install.sh NOVA_SERVER [NOVA_CLI]` is the one script here that changes the system: it adds the user
@@ -96,6 +105,12 @@ digit the first one of its answer. So if the smallest query that differs is a `%
 two sides. Only if these agree, and each server's answer is exactly the remainder of its own sides, it counts the query
 as `rounded` and goes on.
 
+With `--markers`, series also end and come back. Prometheus notes this with a *stale marker*, a NaN with bits of its
+own, which its text format can't have. So both servers get the same requests of remote write instead. Besides the random
+series, each such database has four counters named `ended`, and is asked the same questions about them: one ends, one
+ends and comes back, one misses a single point, and one stops without a marker. The questions include the exact
+millisecond at which a point or a marker begins or stops to count.
+
 ```bash
 scripts/get_prometheus.sh target/prometheus
 cargo build -p nova-server
@@ -129,8 +144,9 @@ with SIGSTOP for longer than its lease. Besides the checks of `partition.py`, a 
 a server that was replaced has to follow the new primary by itself, and the term may rise only as far as the fault
 explains. A metric with a retention, a rollup and deletions, as in the long pair of `upgrade_soak.py`, has to have the
 right values on every server with data at the end. The table shows how long each takeover took, and the warnings in the
-logs. `--expiry-delays 1000,8000` gives the servers different expiry delays, so that a replica removes expired points
-before its primary does; the run says how often a deletion then cut periods whose points were gone in part. `--break`
+logs. `--segment-ages 2000,10000` gives the servers different `max_segment_age_ms`, so that a replica can remove
+expired points before its primary does, and `--expiry-delays` does the same for `expiry_delay_ms`; the run says how
+often a deletion cut periods whose points were gone in part. `--break`
 breaks one check on purpose, and the run must then fail.
 
 `scripts/peak_use.sh DIRECTORY COMMAND` runs a command and then prints the most that was used on the file system of a
@@ -168,6 +184,13 @@ answered. Reads of all points may be refused with `MEMORY_LIMIT` while memory is
 groups version 2 and root, and runs in CI. `--trial` tries the script on any system, without the limit and the other
 program.
 
+`sudo python3 scripts/slow_readers.py target/release/nova-server` runs Nova alone in 1 GiB and sends it 1,000 queries
+at once from clients that take their answers at 1 KiB a second. It notes what Nova counts (`nova_memory_bytes`,
+`nova_waiting_bytes`), what jemalloc holds, Nova's resident memory, and the group's `anon`, `kernel` and `sock`, the
+memory of Nova's sockets in the kernel, which Nova can't count itself. It fails if the kernel stops Nova, if Nova
+doesn't answer afterwards, or if `anon + kernel + sock` goes over the group's limit. The workflow `capacity.yml` runs
+it with `measure: slow-readers`. `--trial` tries the script on any system, without the group.
+
 ## Capacity
 
 `python3 scripts/capacity.py target/release/nova-server --series 1000000 --memory-gib 4 --work /var/tmp/capacity` fills
@@ -176,6 +199,33 @@ points go to disk and the merges finish, and restarts it. It notes resident memo
 `nova_memory_bytes`, and the parts that `MEMORY` lists, and prints a table with the sentence of the
 [capacity guide](../docs/guides/capacity.md) next to each number, and whether it holds. It changes no document. The
 workflow `capacity.yml`, started by hand, runs it with 250,000, 500,000 and 1,000,000 series under 1, 2 and 4 GiB.
+
+`python3 scripts/long_series.py target/release/nova-server` creates series of 12,288 bytes, the longest that clients can
+write, until Nova refuses one, for three kinds of labels, and then ordinary series to compare. It prints what Nova counts
+next to what the process takes, and on Linux next to what jemalloc has in use. `--order both` does each kind twice, with
+values that come in order and in none, since the trees of the index are fuller with the second. It fails if the process
+takes more than 1.3 times `max_memory_bytes`, or if series that exist take no more points then. It needs about three
+minutes for each order and 200 MiB of memory, on macOS or Linux. `capacity.yml` runs it for both with `measure:
+long-series`.
+
+## Floods of labels and background work
+
+`python3 scripts/flood.py target/release --work /var/tmp/flood` runs the label flood of `nova-bench` (none, keep,
+stop, churn) three times against the release server, a fresh one with 512 MiB for each, and tables what the other
+clients' writes and reads did before, during and after it, the series it created, when it was refused, and the
+server's memory.
+
+`python3 scripts/background_latency.py target/release/nova-server --work /var/tmp/background` writes and reads on a
+fixed schedule while Nova moves points to disk, merges, removes expired points and calculates a rollup, and compares
+the waits while each of these ran with those while none did. Nova's debug log gives when each ran. It fails if the
+99th percentile while one runs is more than one and a half times that with none, or 1 ms more if that is more.
+
+`python3 scripts/compare_builds.py new=target/release/nova-server old=/var/tmp/old/nova-server --work /var/tmp/ab` runs
+the writing part of the capacity run with two builds on one machine, taking turns, and tables their processor time and
+starts. On shared machines one build varies too much between runs to compare two runs on different machines.
+
+The workflow `capacity.yml`, started by hand with `measure` set to `flood`, `background` or `compare-builds`, runs
+these on Linux.
 
 ## Hours and days
 
@@ -237,6 +287,17 @@ uses one build for both, to try the script.
 
 `scripts/previous_main.sh DIRECTORY` writes the source of the merge into main before the latest one into a new directory.
 The [weekly job](../.github/workflows/soak.yml) builds it and this revision, and runs the upgrades for three hours.
+
+`python3 scripts/cross_version.py --old OLD --new NEW` runs both builds side by side as the three voters of automatic
+failover, with a witness, in a few minutes. An earlier primary with a replica of today's build and the other way round,
+a handover by `REPLICA PROMOTE` each way, and a takeover after SIGKILL from each build have to keep every confirmed
+point on both servers with data, and a server that was replaced has to follow by itself. Then the voters' term is raised
+far above the data, as after many elections that nobody won: today's build has to get a primary by itself and store
+version 3 of `REPLICATION`. An earlier build that doesn't know that version has to refuse to start on that data with a
+text that says it is newer, and a replica of it has to be told to upgrade with `REPLICATION_VERSION`; one that knows it
+has to start and follow with every point, and so does a replica of it. The output says which was checked. A failed
+scenario keeps its directories and logs. `--trial` uses today's build for both and skips the checks that need two
+versions. The weekly job runs it before the upgrades, with the same two builds.
 
 ## Starting again
 

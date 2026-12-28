@@ -19,8 +19,10 @@ Times and other long numbers can differ. A line `...` stands for any lines. It s
 such as 7422 or 7423, because the commands would change the data of that server. redis-cli is needed for the guide about Redis.
 Installing is left out, because it needs the network.
 
-scripts/follow_guides.py --show <guide> <heading> prints the commands of the first block of `bash` below a heading. The
-workflow for the container image runs those for Docker.
+scripts/follow_guides.py --show <guide> <heading> [<kind> [<number>]] prints the first block of `bash` below a heading,
+or the block of another kind with that number, counted from 1. The guide can also be a path from the top of the
+repository, such as docs/OPERATIONS.md. The workflow for the container image runs those for Docker, and the one for
+pull requests those for a service.
 """
 
 import os
@@ -28,6 +30,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -48,7 +51,7 @@ SETUPS = {
     ],
 }
 TIMEOUT = 30
-PORTS = (7422, 7423, 7432, 7433, 7442, 7443)
+PORTS = (7422, 7423, 7425, 7432, 7433, 7442, 7443)
 
 
 def blocks(text):
@@ -89,14 +92,25 @@ def refuse_other_servers(ports=PORTS):
                 sys.exit(f"something else uses port {port}. Stop it first, because the guides write and delete points")
 
 
-def commands_below(name, heading):
-    """The first block of `bash` below a heading, and before the next one."""
-    text = (GUIDES / f"{name}.md").read_text()
-    section = re.search(rf"^#+ {re.escape(heading)}\n(.*?)(?=^#+ |\Z)", text, re.M | re.S)
-    found = [lines for kind, lines in blocks(section[1]) if kind == "bash"] if section else []
-    if not found:
-        sys.exit(f"{name}.md has no commands below '{heading}'")
-    return "\n".join(found[0])
+def commands_below(name, heading, wanted="bash", number=1):
+    """The block of a kind with a number, counted from 1, below a heading and before the next one."""
+    path = GUIDES.parent.parent / name if name.endswith(".md") else GUIDES / f"{name}.md"
+    # A line in a block of code that starts with `#`, such as a comment in a script, isn't a heading.
+    section, inside, in_code = [], False, False
+    for line in path.read_text().splitlines(keepends=True):
+        if line.startswith("```"):
+            in_code = not in_code
+        elif not in_code and re.match(r"#+ ", line):
+            if inside:
+                break
+            inside = line.rstrip("\n") == f"{line.split()[0]} {heading}"
+            continue
+        if inside:
+            section.append(line)
+    found = [lines for kind, lines in blocks("".join(section)) if kind == wanted]
+    if len(found) < number:
+        sys.exit(f"{path.name} has no block {number} of {wanted} below '{heading}'")
+    return "\n".join(found[number - 1])
 
 
 def ports(command, directory):
@@ -288,8 +302,252 @@ def upgrades(guide):
     yield from migrate_as_shown(guide)
 
 
+def files_in(directory):
+    """The contents of every file, without the lock, which each start opens."""
+    found = [path for path in directory.rglob("*") if path.is_file() and path.name != "nova.lock"]
+    return {str(path.relative_to(directory)): path.read_bytes() for path in found}
+
+
+def not_starting(guide):
+    """Each start fails for real, with a message that the guide lists, and removes no file. What the guide says to do
+    helps then."""
+    page = guide.path.name
+    listed = re.findall(r"`([^`]+)`", "\n".join(re.findall(r"^\| (`.*?) \| ", guide.path.read_text(), re.M)))
+    root = guide.directory
+    # Without a shell around it, a server that starts after all is ended too.
+    start = "exec nova-server --no-banner"
+    # These need a disk that Linux made read-only, or files from a later version.
+    unseen = {"Read-only file system", "the log has records from a newer version of Nova", "uses unsupported format version"}
+    whole, backup = root / "whole", root / "backups" / "one"
+    backup.parent.mkdir()
+    guide.start("nova-server --data-dir whole --backup-dir backups --max-segment-points 2")
+    send([f"WRITE cpu {second}000 {second}" for second in range(1, 8)])
+    send(["RETENTION SET cpu 900y", "DELETE cpu 1000 1000"])
+    for series in ("mem", "disk"):
+        # As a Redis client sends it.
+        words = ["TS.CREATE", series, "RETENTION", "1000"]
+        with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as connection:
+            connection.sendall(f"*{len(words)}\r\n{''.join(f'${len(word)}\r\n{word}\r\n' for word in words)}".encode())
+            answer = connection.recv(100)
+        assert answer == b"+OK\r\n", answer
+    guide.run("nova-cli BACKUP START one")
+
+    def fails(message, directory, options="", listen=7432):
+        """What is wrong if this start doesn't fail with this message."""
+        if message not in listed:
+            yield f"{page}: doesn't list `{message}`"
+        unseen.add(message)
+        path = root / directory
+        before = files_in(path) if path.is_dir() else {}
+        try:
+            output, status = guide.run(f"{start} --listen 127.0.0.1:{listen} --data-dir {directory} {options}")
+        except subprocess.TimeoutExpired:
+            yield f"{page}: a start in {directory} goes on, but should say `{message}`"
+            return
+        shown = re.escape(message).replace("…", r"\S+")
+        if status == 0 or not re.search(shown, output):
+            yield f"{page}: a start in {directory} should say `{message}`\n--- Nova\n{output}"
+        if path.is_dir() and not before.keys() <= files_in(path).keys():
+            yield f"{page}: a start that said `{message}` removed files"
+
+    def database(name, change=None):
+        shutil.copytree(whole, root / name)
+        if change:
+            change(root / name)
+        return name
+
+    def remove(*names):
+        return lambda directory: [(directory / name).unlink() for name in names]
+
+    def damage(*names):
+        # Near the start, because an incomplete end can be a write that never finished.
+        return lambda directory: [flip(directory / name, 25, 1) for name in names]
+
+    yield from fails("is already in use by another Nova instance", "whole")
+    yield from fails("another program uses 127.0.0.1:7422 already", "other", listen=7422)
+    guide.stop()
+
+    (root / "wrong.toml").write_text("max_serie = 5\n")
+    yield from fails("is not a setting", "other", "--config wrong.toml")
+    yield from fails("unexpected argument", "other", "--max-serie 5")
+    yield from fails("must be", "other", "--retention 30x")
+    yield from fails("can't use the config file", "other", "--config none.toml")
+    yield from fails("tls_cert_file can't be used", "other",
+                     "--tls-listen 127.0.0.1:7433 --tls-cert-file none.pem --tls-key-file none.key")  # fmt: skip
+    output, status = guide.run("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=localhost"
+                               " -days 5 -keyout key.pem -out cert.pem")  # fmt: skip
+    assert status == 0, output
+    yield from fails("tls_key_file can't be used", "other",
+                     "--tls-listen 127.0.0.1:7433 --tls-cert-file cert.pem --tls-key-file none.key")  # fmt: skip
+    (root / "users.toml").write_text("[team]\nrights = 5\n")
+    yield from fails("users_file can't be used", "other", "--users-file users.toml")
+    yield from fails("failed to look up", "other", "--status-listen no-such-host.invalid:7433")
+    if os.geteuid() != 0:
+        (root / "foreign").mkdir(mode=0o500)
+        yield from fails("Permission denied", "foreign")
+
+    needs = lambda directory: (directory / "NEEDS").write_text("nova 99.0.0\n")  # noqa: E731
+    yield from fails("this database needs Nova … or later", database("needs", needs))
+    yield from fails("is a backup and not a data directory", "backups/one")
+    unfinished = lambda directory: (directory / "RESTORING").touch()  # noqa: E731
+    yield from fails("because the restore didn't finish", database("unfinished", unfinished))
+
+    lists = ("segments/MANIFEST", "segments/MANIFEST.2")
+    yield from fails("holds segments but no manifest", database("no-list", remove(*lists)))
+    yield from fails("MANIFEST is damaged", database("bad-list", damage(*lists)))
+    without_segments = lambda directory: shutil.rmtree(directory / "segments")  # noqa: E731
+    yield from fails("segments, which are missing", database("no-segments", without_segments))
+    for name in ("DELETIONS", "RULES", "DESCRIPTIONS"):
+        both = (name, f"{name}.2")
+        yield from fails(f"{name} is damaged", database(f"bad-{name}", damage(*both)))
+        yield from fails(f"{name} is missing", database(f"no-{name}", remove(*both)))
+        guide.start(f"nova-server --data-dir {database(f'half-{name}', remove(name))}")
+        guide.stop()
+
+    # Points that were lost are noted, here by a restore without a damaged segment.
+    shutil.copytree(backup, root / "backups" / "damaged")
+    segment = min((root / "backups" / "damaged" / "segments").glob("*.seg"))
+    flip(segment, segment.stat().st_size * 85 // 100, 24)
+    output, _ = guide.run("nova-server restore backups/damaged --allow-damage --data-dir noted")
+    assert (root / "noted" / "GAPS").exists(), output
+    for word, change in [("missing", remove("GAPS")), ("damaged", damage("GAPS"))]:
+        shutil.copytree(root / "noted", root / f"GAPS-{word}")
+        change(root / f"GAPS-{word}")
+        yield from fails(f"GAPS is {word}", f"GAPS-{word}")
+
+    def works(directory, expected):
+        guide.start(f"nova-server --data-dir {directory}")
+        output, _ = guide.run("nova-cli RANGE cpu 0 100000")
+        if "(6 points)" not in output:
+            yield f"{page}: {directory} lacks points\n{output}"
+        output, _ = guide.run("nova-cli RETENTION")
+        if ("cpu" in output) != expected:
+            yield f"{page}: {directory} has the wrong limits\n{output}"
+        guide.stop()
+
+    shutil.copy(backup / "RULES", root / "no-RULES" / "RULES")
+    yield from works("no-RULES", True)
+    for name in ("RULES", "DESCRIPTIONS"):
+        directory = root / f"bad-{name}"
+        remove(name, f"{name}.2")(directory)
+        before = files_in(directory)
+        output, _ = guide.run(f"nova-server repair --without {name} --data-dir {directory.name}")
+        if "Nothing was changed" not in output or files_in(directory) != before:
+            yield f"{page}: repair --without {name} without --apply\n{output}"
+        output, status = guide.run(f"nova-server repair --without {name} --data-dir {directory.name} --apply")
+        if status != 0:
+            yield f"{page}: repair --without {name} --apply\n{output}"
+        yield from works(directory.name, name != "RULES")
+    output, status = guide.run("nova-server restore backups/one --data-dir restored")
+    if status != 0:
+        yield f"{page}: restore\n{output}"
+    yield from works("restored", True)
+    for message in set(listed) - unseen:
+        yield f"{page}: nothing checks `{message}`"
+
+
+def not_connecting(guide):
+    """Each connection fails for real, with a message that the guide lists."""
+    page = guide.path.name
+    listed = re.findall(r"`([^`]+)`", "\n".join(re.findall(r"^\| (`.*?) \| ", guide.path.read_text(), re.M)))
+    root = guide.directory
+    # These need a firewall, other clients, an expired certificate, or more than one server.
+    unseen = {"timed out", "unknown ca", "certificate has expired", "TOO_MANY_ATTEMPTS", "IDLE_TIMEOUT", "NO_MAJORITY",
+              "REPLACED", "Received HTTP/0.9 when not allowed"}  # fmt: skip
+    guide.stop()
+    for name, password in [("right", "a" * 32), ("wrong", "b" * 32)]:
+        (root / name).write_text(password)
+    for name, valid in [("here", "IP:127.0.0.1"), ("elsewhere", "DNS:nova.example")]:
+        output, status = guide.run(f"openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=nova"
+                                   f" -days 30 -keyout {name}.key -out {name}.pem -addext subjectAltName={valid}"
+                                   " -addext basicConstraints=critical,CA:FALSE")  # fmt: skip
+        assert status == 0, output
+
+    def server(name, options=""):
+        guide.start("nova-server --data-dir data --password-file right --tls-listen 127.0.0.1:7435 --http-listen"
+                    f" 127.0.0.1:7436 --status-listen 127.0.0.1:7437 --tls-cert-file {name}.pem --tls-key-file {name}.key"
+                    f" {options}")  # fmt: skip
+
+    def says(output, *messages):
+        for message in messages:
+            if message not in listed:
+                yield f"{page}: doesn't list `{message}`"
+            unseen.add(message)
+            if not re.search(re.escape(message).replace("…", r"\S+"), output):
+                yield f"{page}: a connection should say `{message}`\n--- Nova\n{output}"
+
+    def fails(options, *messages):
+        output, status = guide.run(f"nova-cli {options} PING")
+        if status == 0:
+            yield f"{page}: nova-cli {options} connects\n{output}"
+        yield from says(output, *messages)
+
+    def encrypts(port, certificate):
+        """What programs that use OpenSSL say, such as redis-py."""
+        try:
+            context = ssl.create_default_context(cafile=certificate and root / certificate)
+            with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as connection:
+                context.wrap_socket(connection, server_hostname="127.0.0.1").close()
+        except ssl.SSLError as error:
+            return str(error)
+        return "It connects"
+
+    known = "--password-file right"
+    yield from fails(f"-p 7499 {known}", "Connection refused")
+    yield from fails(f"-h nova.invalid {known}", "failed to lookup address information")
+    server("here")
+    yield from fails("", "the server needs a password")
+    yield from fails("--password-file wrong", "WRONGPASS")
+    yield from fails(f"-p 7435 {known}", "TLS_NEEDED")
+    yield from fails(f"-p 7436 {known}", "HTTP/1.1 400 Bad Request")
+    yield from fails(f"-p 7437 {known}", "unexpected end of file")
+    yield from fails(f"--tls-ca here.pem {known}", "the server doesn't encrypt connections to this address")
+    yield from fails(f"-p 7435 --tls {known}", "the certificate of the server isn't one that this client trusts")
+    yield from says(encrypts(7422, "here.pem"), "WRONG_VERSION_NUMBER")
+    yield from says(encrypts(7435, None), "self-signed certificate")
+    output, status = guide.run(f"nova-cli -p 7435 --tls-ca here.pem {known} PING")
+    if status != 0:
+        yield f"{page}: can't connect with the right certificate\n{output}"
+    with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as connection:
+        connection.sendall(b"PING\n")
+        yield from says(connection.recv(200).decode(), "NOAUTH")
+    server("elsewhere")
+    yield from fails(f"-p 7435 --tls-ca elsewhere.pem {known}", "the certificate of the server is for another name than …")
+    yield from says(encrypts(7435, "elsewhere.pem"), "IP address mismatch")
+
+    output, status = guide.run("nova-server password --user sensors --rights write")
+    assert status == 0, output
+    (root / "users.toml").write_text(output.replace("[users.sensors]", "[users.sensors]\nmax_connections = 1"))
+    password = re.search(r"^# ([0-9a-f]{32,})$", output, re.M)[1]
+    login = f"AUTH sensors {password}\n".encode()
+    server("here", "--users-file users.toml --max-connections 2")
+    with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as first:
+        first.sendall(login + b"RANGE cpu 0 1\n")
+        with first.makefile("rb") as answers:
+            assert answers.readline() == b"OK\n"
+            yield from says(answers.readline().decode(), "NOPERM")
+        with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as second:
+            second.sendall(login)
+            yield from says(second.recv(200).decode(), "USER_CONNECTION_LIMIT")
+            second.sendall(b"AUTH " + b"a" * 32 + b"\n")
+            assert second.recv(200) == b"OK\n"
+            yield from fails(known, "TOO_MANY_CONNECTIONS")
+            with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as third:
+                yield from says(third.recv(200).decode(), "max number of clients reached")
+    guide.stop()
+
+    guide.start("nova-server --data-dir replica --replica-of 127.0.0.1:7499")
+    output, _ = guide.run("nova-cli WRITE cpu 1000 1")
+    yield from says(output, "READ_ONLY")
+    with socket.create_connection(("127.0.0.1", 7422), timeout=TIMEOUT) as connection:
+        connection.sendall(b"*4\r\n$6\r\nTS.ADD\r\n$3\r\ncpu\r\n$4\r\n1000\r\n$1\r\n1\r\n")
+        yield from says(connection.recv(200).decode(), "READONLY")
+    for message in {message for message in listed if message.isupper() or " " in message} - unseen:
+        yield f"{page}: nothing checks `{message}`"
+
+
 # Claims of a guide that one version of Nova can't show in its blocks.
-CHECKS = {"upgrades.md": upgrades}
+CHECKS = {"upgrades.md": upgrades, "not-starting.md": not_starting, "not-connecting.md": not_connecting}
 
 
 # The pages about problems: each check makes the problem for real, does what the page says, and expects the line that
@@ -455,14 +713,18 @@ PROBLEMS = {
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    if sys.argv[1] == "--show" and len(sys.argv) == 4:
-        print(commands_below(*sys.argv[2:]))
+    if sys.argv[1] == "--show" and 4 <= len(sys.argv) <= 6:
+        name, heading, *rest = sys.argv[2:]
+        print(commands_below(name, heading, *rest[:1], *[int(number) for number in rest[1:]]))
         return
     programs, names = Path(sys.argv[1]).resolve(), sys.argv[2:]
     failures = []
     refuse_other_servers()
-    pages = [GUIDES / "problems" / name for name in PROBLEMS]
-    for path in sorted(GUIDES.glob("*.md")) + pages:
+    pages = sorted(GUIDES.glob("*.md")) + [GUIDES / "problems" / name for name in PROBLEMS]
+    unknown = set(names) - {path.stem for path in pages if path.name not in LEFT_OUT}
+    if unknown:
+        sys.exit(f"no guide to follow is named {', '.join(sorted(unknown))}. Leave out the .md at the end")
+    for path in pages:
         if path.name in LEFT_OUT or (names and path.stem not in names):
             continue
         with tempfile.TemporaryDirectory() as directory:

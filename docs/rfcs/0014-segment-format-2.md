@@ -72,12 +72,12 @@ of each label in ascending order of names, and the number of blocks, which is at
 
 #### Which names are valid
 
-**Readers accept more than any version of Nova writes so far.** Nova still refuses a series with 33 labels, a value of
-256 bytes, or one with a line break. These limits will be raised before the first release. As readers of version 2 know
-the new rule already, that won't need another version:
+**Readers accepted more than Nova wrote when this format was built.** At that time, Nova refused a series with 33 labels,
+a value of 256 bytes, or one with a line break. [RFC 0016](0016-longer-names-and-labels.md) has raised these limits since
+then. As readers of version 2 knew the new rule already, that needed no other version:
 
-- The metric name, all label names, and all values of a series have at most **12,800 bytes** together. Each label counts
-  2 bytes more, for `=` and `,`. Clients will be able to write at most 12,288 of them. The 512 in between are for names
+- The metric name, all label names, and all values of a series have at most **12,800 bytes** together. Each label
+  counts 2 bytes more, for `=` and `,`. Clients can write at most 12,288 of them. The 512 in between are for names
   that Nova makes longer itself, such as `cpu:1m:count` for a summary of `cpu`.
 - A series has at most **256 labels**, each name only once.
 - The name and the value of a label can be any UTF-8 that isn't empty, also with control characters. They have no limit
@@ -265,7 +265,8 @@ doesn't show that a block is intact.** `repair` without `--apply` reads every bl
 ## Compatibility
 
 - A segment of at least `max_segment_bytes` that isn't merged anymore stays in version 1 until some of its points
-  expire or it is repaired. **Version 1 therefore has to stay readable** until there is a way to convert a whole database.
+  expire or it is repaired. **Version 1 therefore has to stay readable.** `nova-server migrate --apply` converts a
+  whole database, see [RFC 0023](0023-upgrades.md#what-was-built).
 - Earlier builds refuse to open the database once the first segment of version 2 is live, which is soon after the
   upgrade. Going back needs a copy of the data directory from before. The manifest doesn't change.
 - `repair --apply` writes version 2 as well. **Repairing a database with the new build is enough to make going back

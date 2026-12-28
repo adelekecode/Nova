@@ -41,12 +41,12 @@ use std::{
 use anyhow::{Context, bail};
 use nova_engine::{EngineOptions, ReplicationOptions};
 use nova_replication::{
-    Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StreamId,
-    StreamState, Terms, decide_join,
+    Decision, JoinRequest, Position, ReplicationState, Role, STATE_FILE_NAME, ServerId, StateError,
+    StreamId, StreamState, Terms, decide_join,
     failover::{Age, DataAge},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, futures::Notified, mpsc, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{SharedEngine, admin::Audit, commands::Refusal};
 
@@ -63,9 +63,13 @@ pub use successor::announce;
 
 /// The lowest and the highest version of the protocol that this server speaks. The two sides send messages in the
 /// highest version that both speak.
-/// Version 2 adds `SUCCESSOR`, with which a new primary tells the old one.
+/// Version 2 adds `SUCCESSOR`, with which a new primary tells the old one. Version 3 adds lists of terms whose numbers
+/// rise by more than [`nova_replication::MAX_TERM_JUMP`] at once, after elections that nobody won, which earlier
+/// versions took for damage.
 const LOWEST_VERSION: u32 = 1;
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+/// The first version with lists of terms that rise far.
+pub(super) const FAR_TERMS_VERSION: u32 = 3;
 /// A primary sends to at most this many replicas at once.
 const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
@@ -133,6 +137,8 @@ pub struct Prepared {
     wants_copy: bool,
     /// The primary that the settings name, which counts only for an empty data directory.
     replica_of: Option<String>,
+    /// Why a replica doesn't follow the primary that its file names: the address can't be one.
+    unusable_address: Option<String>,
     lost_copy: lost::LostCopy,
     bad_copies: bad_copy::BadCopies,
 }
@@ -143,12 +149,25 @@ type Connect = Arc<dyn Fn(&str) -> anyhow::Result<nova_client::Options> + Send +
 /// Length of the longest file with the state of replication, far more than any history of terms takes.
 const MAX_STATE_BYTES: u64 = 16 << 20;
 
+/// Says why a file of replication can't be used. One from a newer version isn't damaged, so nobody should repair it.
+pub(super) fn unreadable(path: &Path, error: StateError) -> anyhow::Error {
+    let file = path.display();
+    let what = match error {
+        StateError::Damaged(_) => format!("{file} is damaged"),
+        StateError::Newer(_) => {
+            format!(
+                "this version of Nova can't read {file}, so install the one that wrote it, or a later one"
+            )
+        }
+    };
+    anyhow::Error::from(error).context(what)
+}
+
 /// Reads the file `REPLICATION`, if there is one.
 fn read_state(path: &Path) -> anyhow::Result<Option<ReplicationState>> {
     match nova_engine::read_whole(path, MAX_STATE_BYTES) {
         Ok(bytes) => Ok(Some(
-            ReplicationState::decode(&bytes)
-                .with_context(|| format!("{} is damaged", path.display()))?,
+            ReplicationState::decode(&bytes).map_err(|error| unreadable(path, error))?,
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context(format!("failed to read {}", path.display())),
@@ -208,6 +227,7 @@ pub fn prepare(
         .filter(|state| state.role == Role::Off)
         .map(|state| (state.stream, state.terms.clone()));
     let stored = stored.filter(|state| state.role != Role::Off);
+    let is_stored = stored.is_some();
     let mut state = match stored {
         Some(state) if (state.role == Role::Witness) != witness => {
             if witness {
@@ -245,6 +265,9 @@ pub fn prepare(
     if state.role == Role::Off {
         return off(settings);
     }
+    // Before anything is stored: once the file has the role, `replica_of` no longer counts, so an address that can't be
+    // followed would stay.
+    let (follow, unusable_address) = follow_at_start(&state, settings, is_stored)?;
     let mut failover = failover::plan(directory, &settings.failover)?;
     if let Some(plan) = &mut failover
         && state.role != Role::Witness
@@ -273,9 +296,10 @@ pub fn prepare(
     let lost_copy = lost::at_start(directory, state.role, installed)?;
     let bad_copies = bad_copy::at_start(directory, state.role);
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
-    let follow = (state.role == Role::Replica)
-        .then(|| client_options(&state.address, settings))
-        .transpose()?;
+    if unusable_address.is_some() {
+        // Only in memory, so that `INFO`, `REPLICA`, and refusals don't show it. The file keeps it until `REPLICA OF`.
+        state.address.clear();
+    }
     let connect: Connect = {
         let settings = settings.clone();
         Arc::new(move |address: &str| client_options(address, &settings))
@@ -289,15 +313,17 @@ pub fn prepare(
             .log_bytes
             .unwrap_or_else(|| default_log_bytes(directory))
             .max(settings.archive_bytes),
+        // A copy can have changed the role.
+        follow: follow.filter(|_| state.role == Role::Replica),
         path,
         state,
-        follow,
         name: settings.replica_name.clone().unwrap_or_else(machine_name),
         copied,
         had_data,
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
         replica_of: settings.replica_of.clone(),
+        unusable_address,
     }))
 }
 
@@ -511,24 +537,182 @@ thread_local! {
 }
 
 /// Replaces the file, so that it is either the old one or the new one after a crash.
+///
+/// # Errors
+///
+/// Fails when the new state can't be stored for good. A failure stays one after a restart: if the new file is in place
+/// already, and only making that durable failed, the earlier file is put back in the same way. The error and the log
+/// say whether that worked.
 fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
+    save_keeping(path, state, None)
+}
+
+/// [`save`], which puts back `kept`, the state that the server keeps, if it is given, and otherwise the file that was
+/// there. Unless that is back in place durably, the error holds a [`NotStored`], so that the state is written again.
+fn save_keeping(
+    path: &Path,
+    state: &ReplicationState,
+    kept: Option<&ReplicationState>,
+) -> anyhow::Result<()> {
+    let failed = || format!("failed to write {}", path.display());
+    let before = match kept {
+        Some(kept) => Some(kept.encode()),
+        None => match nova_engine::read_whole(path, MAX_STATE_BYTES) {
+            Ok(before) => Some(before),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).with_context(failed),
+        },
+    };
     let temporary = path.with_extension("new");
-    let write = || -> io::Result<()> {
+    let mut in_place = false;
+    let mut write = || -> io::Result<()> {
         let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&state.encode())?;
         nova_engine::durable::file(&file)?;
         fs::rename(&temporary, path)?;
+        in_place = true;
         nova_engine::durable::step(path);
         nova_engine::durable::parent(path)
     };
-    write().with_context(|| format!("failed to write {}", path.display()))
+    let Err(error) = write() else {
+        return Ok(());
+    };
+    let error = anyhow::Error::from(error).context(failed());
+    if !in_place {
+        return Err(error);
+    }
+    let file = path.display();
+    match put_back(path, before.as_deref()) {
+        PutBack::Durably => {
+            warn!(%file, error = format!("{error:#}"), "the earlier state of replication is back in place");
+            Err(error
+                .context("the earlier state is back in place, so it holds after a restart too"))
+        }
+        PutBack::NotDurably(again) => {
+            warn!(
+                %file,
+                error = format!("{error:#}"),
+                again = %again,
+                "the earlier state of replication is back in place, but not durably"
+            );
+            Err(error.context(NotStored(format!(
+                "the earlier state is back in place, so a restart reads it, but it isn't durable ({again}). It is \
+                 written again every second until it is"
+            ))))
+        }
+        PutBack::Not(again) => {
+            warn!(
+                %file,
+                error = format!("{error:#}"),
+                again = %again,
+                "the earlier state of replication can't be put back, so it is written again every second until it is"
+            );
+            let why = format!(
+                "{file} names another state than this server keeps, since the earlier state couldn't be put back \
+                 after a change that failed ({again}). It is written again every second until that works"
+            );
+            Err(error.context(NotStored(why)))
+        }
+    }
 }
 
-/// How a replica connects to its primary.
+/// Says that the file of the state of replication holds another state than the server keeps, or not durably.
+#[derive(Debug)]
+struct NotStored(String);
+
+impl std::fmt::Display for NotStored {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Writes `bytes` to a new file and puts it in place of the one at `path`. Returns whether the new file was made
+/// durable before, or an error if it isn't in place.
+fn put_in_place(path: &Path, bytes: &[u8]) -> io::Result<io::Result<()>> {
+    let temporary = path.with_extension("new");
+    let mut file = nova_engine::create_replacing(&temporary)?;
+    file.write_all(bytes)?;
+    let durable = nova_engine::durable::file(&file);
+    fs::rename(&temporary, path)?;
+    Ok(durable)
+}
+
+/// The file of the state of replication that tests can't put back, as on a disk that fails writes.
+#[cfg(test)]
+pub(super) static PUT_BACK_FAILS: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// What became of the earlier state of replication after the new one was in place but couldn't be made durable.
+enum PutBack {
+    /// It is back in place, durably.
+    Durably,
+    /// It is back in place, but making it durable failed with this error.
+    NotDurably(io::Error),
+    /// It couldn't be put back, with this error.
+    Not(io::Error),
+}
+
+/// Puts `before` back in place of the file at `path`, or removes the file if there was none. Puts it in place even if
+/// making it durable fails first, so that at least a restart reads it.
+fn put_back(path: &Path, before: Option<&[u8]>) -> PutBack {
+    #[cfg(test)]
+    if PUT_BACK_FAILS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_deref()
+        == Some(path)
+    {
+        return PutBack::Not(io::Error::other("tests make putting back fail"));
+    }
+    let durable = match before {
+        Some(before) => match put_in_place(path, before) {
+            Ok(durable) => durable,
+            Err(error) => return PutBack::Not(error),
+        },
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) => return PutBack::Not(error),
+        },
+    };
+    nova_engine::durable::step(path);
+    match durable.and_then(|()| nova_engine::durable::parent(path)) {
+        Ok(()) => PutBack::Durably,
+        Err(error) => PutBack::NotDurably(error),
+    }
+}
+
+/// How a replica connects to the primary in its state at a start, or why it can't. An address from `replica_of` is
+/// refused with an error, since nothing is stored yet. One that the file has already is left there, and the replica
+/// follows no primary until `REPLICA OF` names one.
+fn follow_at_start(
+    state: &ReplicationState,
+    settings: &ReplicationSettings,
+    is_stored: bool,
+) -> anyhow::Result<(Option<nova_client::Options>, Option<String>)> {
+    if state.role != Role::Replica {
+        return Ok((None, None));
+    }
+    if !is_stored {
+        let checked = client_options(&state.address, settings)
+            .context("replica_of names the primary that this server follows")?;
+        return Ok((Some(checked), None));
+    }
+    if let Err(error) = check_address(&state.address) {
+        let failure = format!(
+            "the address of the primary in {STATE_FILE_NAME} can't be followed: {error:#}. This replica follows no \
+             primary until REPLICA OF names one"
+        );
+        warn!(%failure, "a replica can't follow its primary");
+        return Ok((None, Some(failure)));
+    }
+    Ok((Some(client_options(&state.address, settings)?), None))
+}
+
+/// How a replica connects to its primary. Every address that it may follow comes here before it is stored.
 fn client_options(
     address: &str,
     settings: &ReplicationSettings,
 ) -> anyhow::Result<nova_client::Options> {
+    check_address(address)?;
     let mut options = nova_client::Options::new(address);
     if let Some(file) = &settings.primary_password_file {
         let password = crate::read_password(Some(file), Err(std::env::VarError::NotPresent))?;
@@ -570,6 +754,37 @@ fn encrypt(
     _ca: Option<&Path>,
 ) -> anyhow::Result<nova_client::Options> {
     bail!("primary_tls needs a build with the feature `tls`")
+}
+
+/// Refuses an address that no primary can have, and that would change what `INFO`, `REPLICA`, and the log show: one
+/// with an empty host, control characters, white space, or `=`, or without a port. Any other host counts, also the name
+/// of a container with underscores, or an IPv6 address in brackets with a zone.
+fn check_address(address: &str) -> anyhow::Result<()> {
+    let is_bad =
+        |character: char| character.is_control() || character.is_whitespace() || character == '=';
+    let why = if let Some(bad) = address.chars().find(|&character| is_bad(character)) {
+        if bad == '=' {
+            "it has =".to_owned()
+        } else if bad.is_control() {
+            "it has a control character".to_owned()
+        } else {
+            "it has white space".to_owned()
+        }
+    } else {
+        match address.rsplit_once(':') {
+            None => "it has no port".to_owned(),
+            Some((host, _)) if host.is_empty() || host == "[]" => "its host is empty".to_owned(),
+            Some((_, port)) if port.parse::<u16>().is_err() => {
+                format!("its port {port} isn't a number up to 65535")
+            }
+            Some(_) => return Ok(()),
+        }
+    };
+    let shown = crate::commands::one_line(address.to_owned());
+    bail!(
+        "\"{shown}\" can't be the address of a primary, since {why}. An address is a host and a port, such as \
+         10.0.0.5:7422"
+    )
 }
 
 /// Whether an address is on this machine.
@@ -815,8 +1030,15 @@ pub struct Hub {
     /// How many bytes tests say the disk has free, instead of the system.
     #[cfg(test)]
     pub(super) free_bytes: std::sync::Mutex<Option<u64>>,
+    /// Whether a trial of what taking over needs runs, so that no other begins meanwhile on the same file.
+    pub(super) trial_running: AtomicBool,
+    /// Why `REPLICATION` doesn't hold the state that this server keeps durably, if it doesn't: it couldn't be put back,
+    /// or not durably, after a change that failed. It is written again every second until that works.
+    unstored: Mutex<Option<String>>,
     /// Whether tests keep a replaced server from following the new primary by itself, which most tests of a replaced
-    /// server need. Tests of that let it.
+    /// server need. It is true by default in tests: a replaced server then stays replaced, whatever the voters chose. A
+    /// test of what a replaced server does by itself releases it with `let_rejoin` in the tests, as servers outside of
+    /// tests always are.
     #[cfg(test)]
     pub(super) rejoin_held: AtomicBool,
     /// Whether tests make setting changes aside for a rejoin fail, as a disk that is full.
@@ -829,15 +1051,6 @@ pub struct Hub {
     /// How often a handover ended without the replica taking over, for tests.
     #[cfg(test)]
     pub(super) handovers_failed: AtomicU64,
-    /// Whether tests keep this server from acting on the primary that the voters chose.
-    #[cfg(test)]
-    pub(super) holds_voters_word: AtomicBool,
-    /// Whether tests keep this primary from acting on a replica's word that it took over.
-    #[cfg(test)]
-    pub(super) holds_replicas_word: AtomicBool,
-    /// How often this primary acted on a replica's word that it took over, for tests.
-    #[cfg(test)]
-    pub(super) replicas_words: AtomicU64,
 }
 
 impl Hub {
@@ -856,6 +1069,7 @@ impl Hub {
             connect,
             wants_copy,
             replica_of,
+            unusable_address,
             lost_copy,
             bad_copies,
         } = prepared;
@@ -869,7 +1083,10 @@ impl Hub {
             durable: watch::channel(()).0,
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
             replicas: Mutex::default(),
-            following: Mutex::default(),
+            following: Mutex::new(Following {
+                failure: unusable_address,
+                ..Following::default()
+            }),
             follow: Mutex::new(follow),
             retarget: watch::Sender::new(0),
             name,
@@ -921,6 +1138,8 @@ impl Hub {
             copy_disk_full: AtomicBool::new(false),
             #[cfg(test)]
             free_bytes: std::sync::Mutex::new(None),
+            trial_running: AtomicBool::new(false),
+            unstored: Mutex::new(None),
             #[cfg(test)]
             rejoin_held: AtomicBool::new(true),
             #[cfg(test)]
@@ -929,12 +1148,6 @@ impl Hub {
             rejoin_crashes_after: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             handovers_failed: AtomicU64::new(0),
-            #[cfg(test)]
-            holds_voters_word: AtomicBool::new(false),
-            #[cfg(test)]
-            holds_replicas_word: AtomicBool::new(false),
-            #[cfg(test)]
-            replicas_words: AtomicU64::new(0),
         });
         hub.hear_of_durable_changes();
         info!(
@@ -1056,7 +1269,7 @@ impl Hub {
         }
         let mut following = state.clone();
         address.clone_into(&mut following.address);
-        save(&self.path, &following)?;
+        self.store_state(&following, &state)?;
         *state = following;
         drop(state);
         *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = Some(options);
@@ -1333,7 +1546,7 @@ impl Hub {
         }
         let mut forgot = state.clone();
         forgot.address.clear();
-        save(&self.path, &forgot)?;
+        self.store_state(&forgot, &state)?;
         *state = forgot;
         Ok(())
     }
@@ -1354,6 +1567,56 @@ impl Hub {
         }
         self.successor
             .old_primary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Stores `state` as the state of replication. If that fails once its file is in place, puts `kept`, the state that
+    /// this server keeps, back in place, and notes unless that is durable, which [`Self::store_again`] then mends.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `state` can't be stored for good.
+    fn store_state(&self, state: &ReplicationState, kept: &ReplicationState) -> anyhow::Result<()> {
+        let stored = save_keeping(&self.path, state, Some(kept));
+        let mut unstored = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);
+        match &stored {
+            Ok(()) => *unstored = None,
+            Err(error) => {
+                if let Some(NotStored(why)) = error.downcast_ref::<NotStored>() {
+                    *unstored = Some(why.clone());
+                }
+            }
+        }
+        stored
+    }
+
+    /// Writes the state that this server keeps again if `REPLICATION` holds another one, as after a change that failed
+    /// and couldn't be put back. Writes a file, so it runs on a thread for blocking work.
+    pub(super) fn store_again(&self) {
+        if self
+            .unstored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        let state = self.lock_state();
+        if let Err(error) = self.store_state(&state, &state) {
+            debug!(
+                error = format!("{error:#}"),
+                "can't write the state of replication again yet"
+            );
+        } else {
+            info!("the state of replication is stored again as this server keeps it");
+        }
+    }
+
+    /// Returns why `REPLICATION` holds another state than this server keeps, if it does.
+    pub fn unstored(&self) -> Option<String> {
+        self.unstored
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -1405,6 +1668,10 @@ impl Hub {
         }
         let state = self.lock_state();
         Some(match state.role {
+            Role::Replica if state.address.is_empty() => Refusal::new(
+                "READ_ONLY",
+                "this server is a replica, and follows no primary for now",
+            ),
             Role::Replica => Refusal::new(
                 "READ_ONLY",
                 format!("this server is a replica; write to {}", state.address),
@@ -1448,6 +1715,18 @@ impl Hub {
             ));
         }
         let state = self.lock_state();
+        if version < FAR_TERMS_VERSION && state.terms.rise_far() {
+            return Err(Refusal::new(
+                "REPLICATION_VERSION",
+                format!(
+                    "the replica speaks {} of replication, and the terms of this primary rose by more than {} at once, \
+                     after elections that nobody won, which only version {FAR_TERMS_VERSION} and later can send. \
+                     Upgrade the replica",
+                    versions_text(lowest, highest),
+                    nova_replication::MAX_TERM_JUMP,
+                ),
+            ));
+        }
         // A server that handed over and waits lets replicas in, so that the one it waited for can say that it didn't
         // take over, and a new primary that it took over. Their first message decides.
         let waits = state.role == Role::HandingOver
@@ -1664,9 +1943,11 @@ impl Hub {
             bail!("the primary goes on after position {after}, but this replica is at {own}");
         }
         if is_new || state.terms != terms {
-            state.stream = stream;
-            state.terms = terms;
-            save(&self.path, &state)?;
+            let mut joined = state.clone();
+            joined.stream = stream;
+            joined.terms = terms;
+            self.store_state(&joined, &state)?;
+            *state = joined;
         }
         // It follows from where it is, so it gets no copy.
         *self.lock_copying_from() = None;
@@ -1812,6 +2093,17 @@ pub(super) struct TestHooks {
     pub successor_cant_connect: AtomicBool,
     /// The positions of replicas that went on without a comparison, and who lacked the checksum.
     pub uncompared: Mutex<Vec<(u64, String)>>,
+    /// Whether a trial of what taking over needs waits before it begins, as on a disk that hangs, and whether it panics.
+    pub trial_held: AtomicBool,
+    pub trial_panics: AtomicBool,
+    /// How long each trial takes at least, as on a slow disk that works.
+    pub trial_ms: AtomicU64,
+    /// Whether tests keep this server from acting on the primary that the voters chose.
+    pub holds_voters_word: AtomicBool,
+    /// Whether tests keep this primary from acting on a replica's word that it took over.
+    pub holds_replicas_word: AtomicBool,
+    /// How often this primary acted on a replica's word that it took over.
+    pub replicas_words: AtomicU64,
 }
 
 /// What tests make a server speak, as a build of another version.

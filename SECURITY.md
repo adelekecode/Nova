@@ -12,8 +12,8 @@ production or sensitive data.
   can do so with all of them. A user that you removed can still log in for up to 20 seconds.
 - Deleted values can stay in the logs that are kept for replicas and for restores, longer than the 24 hours in which
   they leave the other files. See [Deleted points](docs/OPERATIONS.md#deleted-points).
-- The status address needs no password on this machine, and elsewhere only for `/metrics` and `/status`. None of it shows
-  points or names of series.
+- The status address needs no password on this machine, and elsewhere only for `/metrics` and `/status`. None of it
+  shows points, but both show names of rollups, which metrics they are calculated from, and names of users with limits.
 - Files are not encrypted. Protect the data directory with file permissions.
 
 [Running Nova on a network that you don't control](docs/OPERATIONS.md#on-a-network-that-you-dont-control) says how to

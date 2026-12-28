@@ -64,7 +64,7 @@ pub const WRITTEN_FORMATS: [(&str, u32); 11] = [
 
 pub use backup::{Backup, BackupEntry, BackupFile};
 pub use backup_check::{BackupFault, CheckedBackup, FaultReason, check_backup};
-pub use backup_writer::{BackupState, BackupWriter, is_backup_name};
+pub use backup_writer::{BackupState, BackupWriter, bytes_in, is_backup_name};
 pub use copies::{Fault, Healed, SECOND_SUFFIX, heal_copies};
 pub use deletions::{
     StoredDeletion, StoredTarget, deletions_path, load_deletions, store_deletions,
@@ -109,8 +109,8 @@ pub use segment::{
 pub use segment_copy::{CopiedSegment, LackingBlock, copy_segment};
 pub use segment_writer::SegmentWriter;
 pub use store::{
-    ListedSegment, MAX_SEGMENT_NUMBER, MAX_START_NUMBER, SegmentStore, UnusableSegment,
-    live_segment_numbers, segment_number,
+    ListedSegment, MAX_SEGMENT_NUMBER, MAX_START_NUMBER, Reopened, SegmentStore, UnusableSegment,
+    UnusableTry, live_segment_numbers, segment_number,
 };
 pub use times::{SegmentTimes, backup_times};
 pub use waiting::{Tried, Waiting};

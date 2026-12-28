@@ -156,5 +156,5 @@ anything else stops startup. If a group of writes fails, the series created for 
 
 ## Unresolved questions
 
-The limits count series, not bytes. A million series with the longest labels would use more than 10 GB.
-Bounding memory is part of Milestone 3.
+None. When this was written, the limits only counted series, and a million of them with the longest labels would have
+used more than 10 GB. Since then, `max_memory_bytes` limits the memory for points and series.

@@ -6,6 +6,7 @@ mod marker;
 mod retention;
 mod runs;
 mod series;
+pub mod slot;
 mod sum;
 
 use std::{borrow::Borrow, fmt, sync::Arc};
@@ -17,11 +18,11 @@ pub use retention::{InvalidRetention, Retention};
 pub use runs::{TimeRun, ValueRun};
 pub use series::{
     ADDED_SERIES_BYTES, Counted, IdHasher, IdMap, InvalidLabels, InvalidSelector, InvalidSeries,
-    LabelFilter, LabelMatcher, LabelSet, Listed, MAX_LABELS, MAX_STORED_LABELS,
+    Keep, LabelFilter, LabelMatcher, LabelSet, Listed, MAX_LABELS, MAX_STORED_LABELS,
     MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, NameKind, RESERVED_LABEL,
-    STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey, cut, escape, is_plain_label_name,
-    is_valid_label_name, label_name, parse_label_names, quote, shortened, unquote,
-    write_label_names,
+    STORED_LABEL_BYTES, Selector, SeriesId, SeriesKey, SeriesText, ShareKeys, StoredText, cut,
+    escape, is_plain_label_name, is_valid_label_name, label_name, parse_label_names, quote,
+    shortened, unquote, write_label_names,
 };
 pub use sum::Sum;
 

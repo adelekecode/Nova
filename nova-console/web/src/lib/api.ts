@@ -167,8 +167,9 @@ export type Database = {
   problem: string | null;
   /** Since when it hasn't worked, if it failed. */
   failed_since: number | null;
-  /** Its data was lost. `restored_from` is the time of the backup in its place, or null if it started empty. */
-  loss: { at: number; restored_from: number | null } | null;
+  /** Its data was lost. `restored_from` is the time of the backup in its place, or null if it started empty.
+   * `newer_backup` is the time of a newer one that couldn't be read. */
+  loss: { at: number; restored_from: number | null; newer_backup: number | null } | null;
   /** It runs, but points can be missing. `since` is when that was noticed. */
   damage: { since: number } | null;
   /** The time of a backup from before it failed or was damaged, if one is kept. */
@@ -194,7 +195,22 @@ export type AlertRule = {
 /** A series whose condition holds. For a missing series, the value is how long it has been silent, in ms. */
 export type AlertState = { series: string; is_firing: boolean; since: number; value: number | null };
 export type Alert = { id: string; rule: AlertRule; sentence: string; states: AlertState[] };
-export type AlertEvent = { alert: string; name: string; series: string; is_firing: boolean; value: number | null; at: number };
+/** What became of telling one channel. If something newer of the same series was told instead, it is `replaced`. */
+export type AlertTold = {
+  channel: string;
+  state: "waiting" | "delivered" | "failed" | "replaced";
+  attempts: number;
+  reason: string | null;
+};
+export type AlertEvent = {
+  alert: string;
+  name: string;
+  series: string;
+  is_firing: boolean;
+  value: number | null;
+  at: number;
+  told: AlertTold[];
+};
 /** `events_from` is when the history begins, if older entries had to make room. */
 export type Alerts = { alerts: Alert[]; events: AlertEvent[]; events_from: number | null };
 /** `by` is nobody for what the console did by itself. */

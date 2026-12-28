@@ -7,6 +7,12 @@ the page that helps:
 curl -s http://127.0.0.1:7423/status
 ```
 
+If Nova has a password and the address isn't only for this computer, add `-u default`, and `curl` asks for it. [With
+Docker](../../OPERATIONS.md#monitoring), the address has to be opened first.
+
+If Nova doesn't run at all, [When Nova doesn't start](../not-starting.md) has the messages and what to do. If it runs
+and clients don't reach it, [that has a page too](../not-connecting.md).
+
 | Problem | Is data at risk? | First step |
 | --- | --- | --- |
 | **The server has to be restarted** | | |
@@ -34,6 +40,7 @@ curl -s http://127.0.0.1:7423/status
 | **Replication** | | |
 | [A replica doesn't follow its primary](replica-not-following.md) | Not on the primary | Read the reason, which mostly is the network or space |
 | [Two servers accept writes](two-primaries.md) | **Yes** | Send `REPLICA OF` to the old primary |
+| [The state of replication isn't stored](state-unstored.md) | Only after a restart | **Don't restart.** Check the disk |
 | **Memory** | | |
 | [Points have too little memory](memory-short.md) | No | Allow more memory, or have fewer series |
 | [There are nearly too many series](many-series.md) | No | Find out where the series come from |

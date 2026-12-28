@@ -116,10 +116,10 @@ The file `RULES` in the data directory, with numbers in little-endian order:
 | Each rule | The limit in milliseconds as a `u64`, where 0 means forever. The length of the selector as a `u32`, and its text |
 | End | CRC-32 of all rules as a `u32` |
 
-Every change writes a new file and swaps it in, and then does the same for its
-[second copy](0001-segment-storage.md#second-copies) `RULES.2`. Without the file, there are no rules. If both copies are damaged, the server
-doesn't start, because guessing a rule could delete data. A file that is missing can't be noticed, so a backup has to
-include it.
+Every change writes a new file and swaps it in, and then does the same for its [second
+copy](0001-segment-storage.md#second-copies) `RULES.2`. Without the file, there are no rules. If both copies are
+damaged, the server doesn't start, because guessing a rule could delete data. The same is true if a file that existed
+is [missing](#a-lost-file), so a backup has to include it.
 
 **Version 2** has several kinds of entries. It is only written if it is needed, so that earlier builds can open every
 other database. After the header come 8 bytes that are 0. Each entry then starts with a byte for its kind:
@@ -160,7 +160,9 @@ Everything that uses limits checks this before it changes anything, including `n
   nothing.
 - **The only way to start without the file** is `nova-server repair --without RULES --apply`, which puts an empty one in its
   place. A setting of the server would stay in the configuration and hide the next loss. A file that exists is never replaced,
-  even if it is damaged. There is no such option for `DELETIONS`, since deleted points would be visible again.
+  even if it is damaged. There is no such option for `DELETIONS`, since deleted points would be visible again. The
+  rollups in `RULES` are given up too. The manifest forgets them before the empty file is written, so that the file is
+  still missing after a crash in between, and can be given up again.
 
 ## Compatibility
 
@@ -178,8 +180,9 @@ They would show expired points that weren't deleted yet.
 
 ## Security
 
-Anyone who can connect can set a limit, and so delete data after the delay. The same clients can already replace
-every value. Passwords are issue N-18. The limits on rules and on regular expressions bound what matching costs.
+A limit deletes data after the delay, so setting one needs the right `admin` of [RFC
+0010](0010-passwords-and-encryption.md). Without a password, everyone who can connect has it. The limits on rules and
+on regular expressions bound what matching costs.
 
 ## Testing
 
@@ -224,5 +227,5 @@ three times as much with a million.
 
 ## Open questions
 
-- How a large index can be cleaned up in smaller steps. Issue N-20 already has to shorten what writes wait for in the
-  index, so it belongs there.
+- How a large index can be cleaned up in smaller steps. Series are removed from it in parts, so that writes go on in
+  between. But once more than half of its entries are of removed series, it is cleaned up in one step.

@@ -13,6 +13,7 @@ import {
   type Alert,
   type AlertCondition,
   type AlertEvent,
+  type AlertTold,
   type AlertHow,
   type AlertPreview,
   type AlertRule,
@@ -516,6 +517,17 @@ const KindMark = ({
   </span>
 );
 
+/** What became of a message, in a sentence. */
+function outcome({ channel, state, attempts, reason }: AlertTold) {
+  if (state === "delivered") return `Arrived at ${channel}.`;
+  if (state === "replaced") return `${channel} gets the newer state instead.`;
+  if (state === "failed")
+    return `Didn't arrive at ${channel}${reason ? `: ${reason}` : ""}.`;
+  return attempts > 0 && reason
+    ? `Not at ${channel} yet: ${reason}. Nova tries again.`
+    : `On its way to ${channel}.`;
+}
+
 function Activity({
   events,
   from,
@@ -562,6 +574,14 @@ function Activity({
                   <code>{event.series}</code> ·{" "}
                   {shown(conditions.get(event.alert) ?? "above", event.value)}
                 </p>
+                {event.told.map((told, index) => (
+                  <p
+                    key={index}
+                    className={`mt-0.5 text-[12px] break-words ${told.state === "failed" ? "text-danger" : "text-faint"}`}
+                  >
+                    {outcome(told)}
+                  </p>
+                ))}
               </div>
               <span className="shrink-0 text-[12px] text-faint">
                 {ago(event.at)}
@@ -1163,7 +1183,13 @@ const HELP: Record<Channel["kind"], ReactNode> = {
   webhook: (
     <>
       Nova sends JSON to this address, signed with the secret you'll see once
-      it's added. Only HTTPS addresses on the public internet.
+      it's added. Only HTTPS addresses on the public internet.{" "}
+      <Link
+        to="/docs/alerts#what-a-webhook-gets"
+        className="font-semibold text-accent hover:underline"
+      >
+        What it gets
+      </Link>
     </>
   ),
 };

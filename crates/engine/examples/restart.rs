@@ -116,7 +116,7 @@ fn fill(
 fn open(directory: &Path) -> Result<(), Box<dyn Error>> {
     let mut index = SeriesIndex::new(IndexLimits::NONE);
     let store = measure("read the segments and create their index", || {
-        SegmentStore::open_sharing(directory.join("segments"), |key| index.share(key))
+        SegmentStore::open_sharing(directory.join("segments"), &mut index)
     })?;
     let segments = store.segments();
     let entries: usize = segments.iter().map(|segment| segment.series().len()).sum();

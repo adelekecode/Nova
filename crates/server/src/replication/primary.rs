@@ -185,6 +185,7 @@ async fn note_replaced(
 ) -> anyhow::Result<()> {
     #[cfg(test)]
     while hub
+        .test
         .holds_replicas_word
         .load(std::sync::atomic::Ordering::Relaxed)
     {
@@ -196,7 +197,8 @@ async fn note_replaced(
     let name = name.to_owned();
     tokio::task::spawn_blocking(move || replaced.become_replaced(terms, last, &name)).await??;
     #[cfg(test)]
-    hub.replicas_words
+    hub.test
+        .replicas_words
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }

@@ -4,8 +4,8 @@
 use std::{ops::Range, sync::Arc};
 
 use nova_types::{
-    Bounds, LabelSet, MetricName, STALE_MARKER, SeriesKey, Sum, TimeRun, ValueRun, is_stale_marker,
-    is_strictly_ascending,
+    Bounds, LabelSet, MetricName, STALE_MARKER, SeriesKey, ShareKeys, Sum, TimeRun, ValueRun,
+    is_stale_marker, is_strictly_ascending,
 };
 
 use crate::format::{ByteReader, HEADER_BYTES};
@@ -330,7 +330,7 @@ pub fn check_order(previous: Option<&BlockEntry>, next: &BlockStats) -> Result<(
 pub fn decode(
     index: &[u8],
     blocks_end: u64,
-    mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    mut share: impl ShareKeys,
 ) -> Result<Vec<SeriesEntry>, &'static str> {
     let mut reader = ByteReader::new(index);
     let mut series: Vec<SeriesEntry> = Vec::new();
@@ -342,7 +342,7 @@ pub fn decode(
         }
         let blocks = decode_blocks(&mut reader, &mut offset)?;
         series.push(SeriesEntry {
-            key: share(key),
+            key: share.share(key),
             blocks,
         });
     }
