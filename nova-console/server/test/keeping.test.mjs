@@ -29,10 +29,10 @@ const withBackups = {
 let github, storage, postgres, server, log = "";
 
 /** With `hasNights`, a night comes every few seconds. Without, the next one is hours away. */
-async function startConsole(hasNights) {
+async function startConsole(hasNights, more = {}) {
   log = "";
   const far = (new Date().getUTCHours() + 12) % 24;
-  const settings = { ...withBackups, ADMIN_GITHUB_IDS: "1", ADMIN_URL: "http://localhost:4445", ...(hasNights ? { TEST_DAY_MS: `${DAY}` } : { BACKUP_HOUR: `${far}` }) };
+  const settings = { ...withBackups, ADMIN_GITHUB_IDS: "1", ADMIN_URL: "http://localhost:4445", ...(hasNights ? { TEST_DAY_MS: `${DAY}` } : { BACKUP_HOUR: `${far}` }), ...more };
   server = await startServer({
     port: 4447, webUrl: website, databaseUrl: postgres.url, data, githubPort: 4448, settings, log: (text) => (log += text.replace(/\x1b\[\d*m/g, "")),
   }).catch((error) => assert.fail(`${error.message}\n${log}`));
@@ -244,4 +244,23 @@ test("restoring the last good backup brings everything back", async () => {
   assert.deepEqual(await valuesIn(broken), [1, 2]);
   assert.equal((await about(broken)).loss.restored_from, timeOf(lastGood.get(broken)));
   await until("a whole database", async () => (await about(damaged)).damage === null);
+});
+
+test("without room for its backup, a database goes on, and its last good one is kept", async () => {
+  await stopConsole();
+  const startedAt = Date.now();
+  // As much as has to stay free anyway.
+  await startConsole(true, { TEST_FREE_BYTES: `${64 * 1024 * 1024}` });
+  await inState(healthy, "running");
+  const nights = (log) => log.split("\n").filter((line) => line.includes("the backups of tonight are finished")).length;
+  await until("a night", () => nights(log) > 0);
+  const { reports, server: { backups } } = await admin("overview?range=24h");
+  assert.ok(backups.last.failed > 0);
+  assert.ok(reports.some(({ database, what, reason }) => database === healthy.id && what === "It wasn't backed up" && /isn't enough free space/.test(reason)), JSON.stringify(reports));
+  await until("enough nights", () => Date.now() - startedAt > (KEPT_DAYS + 3) * DAY);
+  const left = backupsOf(healthy);
+  assert.ok(left.length > 0 && left.every((name) => timeOf(name) < startedAt), `${left}`);
+  // It never stopped for a backup that there is no room for.
+  const starts = log.split("\n").filter((line) => line.includes("a database is running") && line.includes(healthy.id));
+  assert.equal(starts.length, 1, starts.join("\n"));
 });

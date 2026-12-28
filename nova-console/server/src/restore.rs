@@ -27,6 +27,7 @@ use crate::{
     backup::{self, Backups, Stored, Trouble, blocking, remove, stamp},
     db,
     instances::{Obstacle, State},
+    space::{self, NoRoom, Taken},
     time::{self, MINUTE},
 };
 
@@ -38,8 +39,6 @@ const FIRST_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 /// Between attempts that read whole backups each time.
 const COSTLY_PAUSE: Duration = Duration::from_secs(3600);
-/// Stays free on the disk, for the databases that are running already.
-const ROOM: u64 = 64 * 1024 * 1024;
 
 /// What is in the way of a backup.
 #[derive(Debug)]
@@ -48,10 +47,7 @@ enum Problem {
     Refused(String),
     /// There are backups, but none can be read. That can be a wrong key as well, so nothing starts empty for it.
     Unreadable(usize),
-    NoRoom {
-        needed: u64,
-        free: u64,
-    },
+    NoRoom(NoRoom),
     Other(anyhow::Error),
 }
 
@@ -71,7 +67,7 @@ impl Problem {
                 "None of its backups can be read. That doesn't pass by itself: the people who run this console have \
                  to look at it."
             }
-            Self::NoRoom { .. } => {
+            Self::NoRoom(_) => {
                 "The server doesn't have enough free space for its backup. The people who run this console have to \
                  make room."
             }
@@ -81,7 +77,7 @@ impl Problem {
 
     fn pause(&self, usual: Duration) -> Duration {
         match self {
-            Self::Unreadable(_) | Self::NoRoom { .. } => COSTLY_PAUSE,
+            Self::Unreadable(_) | Self::NoRoom(_) => COSTLY_PAUSE,
             _ => usual,
         }
     }
@@ -99,9 +95,7 @@ impl std::fmt::Display for Problem {
                 f,
                 "none of its {count} backups can be read: BACKUP_KEY is another one, or they are damaged"
             ),
-            Self::NoRoom { needed, free } => {
-                write!(f, "it needs {needed} bytes, and the disk has {free} left")
-            }
+            Self::NoRoom(problem) => write!(f, "{problem}"),
             Self::Other(error) => write!(f, "{error:#}"),
         }
     }
@@ -349,13 +343,15 @@ async fn fetch(
 ) -> Result<Fetched, Problem> {
     let folder = staging.folder.clone();
     blocking(move || Ok(fs::create_dir_all(&folder)?)).await?;
-    has_room(&staging.folder, stored.bytes)?;
+    let packed_room = has_room(&staging.folder, stored.bytes)?;
     let name = Backups::name(id, &stored.name);
     match backup::download(http, backups, &name, &staging.packed).await? {
         Ok(()) => {}
         Err(Trouble::Missing) => return Ok(Fetched::Missing),
         Err(trouble) => return Err(of_storage(trouble)),
     }
+    // It is on the disk now, so the free space is without it.
+    drop(packed_room);
     // First only read, so that a damaged one is told from a disk that can't take it, and the needed space is known.
     let (packed, key) = (staging.packed.clone(), backups.key);
     let bytes = match blocking(move || backup::check(&packed, &key)).await {
@@ -363,7 +359,7 @@ async fn fetch(
         Err(error) if is_of_this_machine(&error) => return Err(error.into()),
         Err(error) => return Ok(Fetched::Damaged(error)),
     };
-    has_room(&staging.folder, bytes)?;
+    let _unpacked = has_room(&staging.folder, bytes)?;
     let (packed, unpacked, key) = (
         staging.packed.clone(),
         staging.unpacked.clone(),
@@ -387,26 +383,10 @@ fn is_of_this_machine(error: &anyhow::Error) -> bool {
         .any(|error| error.raw_os_error().is_some())
 }
 
-/// The bytes that this program can still write.
-fn free_bytes(folder: &Path) -> io::Result<u64> {
-    // For tests, which can't fill a disk. A program that is built for use doesn't have it.
-    #[cfg(debug_assertions)]
-    if let Some(free) = std::env::var("TEST_FREE_BYTES")
-        .ok()
-        .and_then(|free| free.parse().ok())
-    {
-        return Ok(free);
-    }
-    let about = rustix::fs::statvfs(folder)?;
-    Ok(about.f_bavail.saturating_mul(about.f_frsize))
-}
-
-fn has_room(folder: &Path, needed: u64) -> Result<(), Problem> {
-    let free = free_bytes(folder).map_err(|error| Problem::Other(error.into()))?;
-    if free < needed.saturating_add(ROOM) {
-        return Err(Problem::NoRoom { needed, free });
-    }
-    Ok(())
+/// Takes room for a backup, or says that there is none.
+fn has_room(folder: &Path, needed: u64) -> Result<Taken, Problem> {
+    let taken = space::take(folder, needed).map_err(|error| Problem::Other(error.into()))?;
+    taken.map_err(Problem::NoRoom)
 }
 
 /// Writes a folder to the disk with everything in it, so that it is whole before it gets its name.

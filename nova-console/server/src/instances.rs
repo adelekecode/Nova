@@ -991,7 +991,7 @@ async fn next_answer(
 }
 
 /// Files can disappear while they are counted, because Nova merges them. Those count as nothing.
-fn size_of(directory: &Path) -> u64 {
+pub fn size_of(directory: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return 0;
     };

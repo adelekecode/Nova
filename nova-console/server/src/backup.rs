@@ -32,7 +32,8 @@ use uuid::Uuid;
 
 use crate::{
     App, damage,
-    instances::{SYSTEM, State},
+    instances::{SYSTEM, State, size_of},
+    space,
     time::{self, DAY, HOUR},
 };
 
@@ -298,9 +299,16 @@ async fn judge(app: &App, database: Uuid, was_running: bool) -> Kind {
 
 /// Returns the backup, or `None` for a database without files yet.
 async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result<Option<Stored>> {
-    let staging = app.instances.root().join(".backups");
+    let root = app.instances.root().to_owned();
+    let staging = root.join(".backups");
     let copy = staging.join(database.to_string());
     let packed = staging.join(format!("{database}.nbk"));
+    // Before the database stops for it. What can't be compressed needs its whole size twice, next to the database.
+    let _room = blocking(move || {
+        let needed = size_of(&root.join(database.to_string())).saturating_mul(2);
+        room_for(&root, needed)
+    })
+    .await?;
     let result = async {
         let was_running = app.instances.get(database).is_some();
         let target = copy.clone();
@@ -323,7 +331,14 @@ async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result
             return Ok(None);
         }
         let kind = judge(app, database, was_running).await;
-        let sent = send(&app.http, backups, database, &copy, &packed, kind).await;
+        let (from, to, key) = (copy.clone(), packed.clone(), backups.key);
+        // The copy goes as soon as it is packed, as sending can take long.
+        blocking(move || {
+            pack(&from, &to, &key)?;
+            remove(&from)
+        })
+        .await?;
+        let sent = send(&app.http, backups, database, &packed, kind).await;
         Ok(Some(sent?))
     }
     .await;
@@ -337,17 +352,20 @@ async fn back_up(app: &App, backups: &Backups, database: Uuid) -> anyhow::Result
     result
 }
 
-/// Packs a folder that nothing changes, and sends it.
+/// Takes room on the disk for a backup. A disk that it fills would stop every database there.
+fn room_for(folder: &Path, needed: u64) -> anyhow::Result<space::Taken> {
+    let taken = space::take(folder, needed)?;
+    taken.context("there isn't enough free space to make its backup")
+}
+
+/// Sends what was packed.
 async fn send(
     http: &reqwest::Client,
     backups: &Backups,
     database: Uuid,
-    folder: &Path,
     packed: &Path,
     kind: Kind,
 ) -> anyhow::Result<Stored> {
-    let (from, to, key) = (folder.to_owned(), packed.to_owned(), backups.key);
-    blocking(move || pack(&from, &to, &key)).await?;
     let at = time::now();
     let name = format!("{}{}", stamp(at), kind.mark());
     let bytes = upload(http, backups, &Backups::name(database, &name), packed).await?;
@@ -383,8 +401,13 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
     let http = reqwest::Client::builder()
         .user_agent("nova-console")
         .build()?;
-    // Nothing opens the database here, so nobody knows whether it is whole.
-    let sent = send(&http, backups, database, &folder, &packed, Kind::Unchecked).await;
+    let sent = async {
+        let _room = room_for(&staging, size_of(&folder))?;
+        pack(&folder, &packed, &backups.key)?;
+        // Nothing opens the database here, so nobody knows whether it is whole.
+        send(&http, backups, database, &packed, Kind::Unchecked).await
+    }
+    .await;
     remove(&packed)?;
     let Stored { name, bytes, .. } = sent?;
     println!("Backed up {bytes} bytes as {name}");

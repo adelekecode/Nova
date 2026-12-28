@@ -106,6 +106,11 @@ only sees those without a mark.
 The bucket needs its rules to keep backups for more than 3 days, or the last good one is gone before it is stored again.
 A copy takes as much room as the backup, and up to three of them exist at a time.
 
+A backup needs free space for a moment: up to twice the size of the database, and 64 MiB that always stay free for the
+databases that run. Without that, the database isn't stopped, its backup of that night is left out, the admin site says
+so, and the last good one is kept as above. The packed file has to be on the disk because the storage wants to know its
+size before it takes it.
+
 A full disk ends this too early. Nova then deletes the files that it kept for damaged logs, the oldest first. Without
 them the database counts as whole again, although points are missing, and its last good backup is gone after at most 8
 days. If you want that backup, restore it before then, or download it.
