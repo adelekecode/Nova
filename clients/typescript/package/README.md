@@ -281,7 +281,7 @@ lost, the backup goes on, and `backupStatus()` tells how it ended.
 
 ```ts
 await nova.queryLine('QUERY temperature{room="kitchen"} 0 1800000000000 AVG EVERY 3600000'); // Answers like nova.query()
-await nova.command("RETENTION SET temperature 30d");                                         // Answers with text
+await nova.command("RETENTION SET nova_example_temperature 30d");                            // Answers with text
 ```
 
 So you can use everything that your server can do, even if this package is older. [COMMANDS.md](../../../docs/COMMANDS.md) describes
