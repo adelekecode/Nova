@@ -998,3 +998,42 @@ fn stored_sums_agree_with_reading_every_point() {
         }
     }
 }
+
+/// A query whose block the disk can't read once, as over a loose cable, reads it again and misses nothing. One whose
+/// sector is gone leaves out only that block, and says which points are missing: none are left out silently.
+#[cfg(unix)]
+#[test]
+fn a_block_the_disk_cant_read_is_read_again_or_said_to_be_missing() {
+    use nova_storage::read_faults::{Failing, fail_reads};
+
+    let directory = tempdir().unwrap();
+    let engine = one_file_and_recent_points(directory.path());
+    let path = engine.shared.read_memory().disk()[0].path().to_owned();
+    let block = {
+        let segment = Segment::open(&path).unwrap();
+        let series = segment.series().next().unwrap();
+        series
+            .blocks(i64::MIN, i64::MAX)
+            .next()
+            .unwrap()
+            .file_range()
+    };
+    let points = query("cpu", (0, i64::MAX), Operation::Points);
+    let answer = || {
+        let result = engine.query(&points, &Limits::default(), &Cancellation::new());
+        let result = result.unwrap();
+        (result.series[0].points.len() as u64, result.incomplete)
+    };
+
+    let once = fail_reads(&path, block.clone(), Failing::Once);
+    let (found, incomplete) = answer();
+    assert_eq!((found, incomplete.len(), once.failed()), (20_100, 0, 1));
+    drop(once);
+
+    let _always = fail_reads(&path, block, Failing::Always);
+    let (found, incomplete) = answer();
+    assert_eq!(incomplete.len(), 1);
+    let missing = incomplete[0].points.unwrap();
+    assert!(missing > 0);
+    assert_eq!(found, 20_100 - missing);
+}
