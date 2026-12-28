@@ -274,7 +274,12 @@ there is room. If the trial passed and taking over still fails, the replica does
 run away. A trial takes under a millisecond on an SSD, and adds nothing to the time below, since it runs while the
 replica waits for the lease. A trial that runs for a second counts as failed, as on a disk that hangs, whatever an
 earlier trial found: the replica doesn't stand until it ends, `REPLICA` shows for how long it has run, and
-`REPLICA PROMOTE` fails. A trial that panics fails like one that finds no room, so the next one starts in time.
+`REPLICA PROMOTE` fails. A trial that panics fails like one that finds no room, so the next one starts in time. A
+trial that ends passes, however long it took. The next one starts a second after its end, or twice as long as the
+trial took if that is longer, so on a slow disk that works, a replica may stand from the end of each trial until the
+next has run for a second: long enough for an election that splits the votes and the next one, and the trials keep
+the disk busy a third of the time at most. The group still gets a primary by itself, later by at most the rest of one
+trial. With trials of 1.5 s on every replica, it takes 5.5 s at most in the simulation, about as long as with a fast disk.
 
 ### How long it takes
 

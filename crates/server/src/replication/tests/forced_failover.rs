@@ -334,7 +334,7 @@ async fn a_replica_whose_trial_hangs_or_panics_doesnt_stand() {
     let Voters {
         servers: [primary, replica, witness],
         addresses: _,
-        directories: _,
+        directories: _directories,
     } = voters_ready_to_promote().await;
     wait_until("the replica has every write", || {
         replica.timestamps("cpu") == [1, 2, 3]
@@ -378,6 +378,36 @@ async fn a_replica_whose_trial_hangs_or_panics_doesnt_stand() {
         replica.hub.as_ref().unwrap().role() == Role::Primary
     })
     .await;
+    wait_for_write(replica.address, "cpu", 4).await;
+    assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
+    replica.stop().await;
+    witness.stop().await;
+}
+
+/// Each trial of the replica's disk takes 1.5 s, as on a slow disk that works. A trial that ends passes however long
+/// it took, so once the primary is gone, the replica still takes over by itself with every write, a little later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_whose_trials_are_slow_takes_over() {
+    let Voters {
+        servers: [primary, replica, witness],
+        addresses: _,
+        directories: _directories,
+    } = voters_ready_to_promote().await;
+    wait_until("the replica has every write", || {
+        replica.timestamps("cpu") == [1, 2, 3]
+    })
+    .await;
+    let hooks = &replica.hub.as_ref().unwrap().test;
+    hooks.trial_ms.store(1_500, Ordering::Relaxed);
+    primary.stop().await;
+    let gone = std::time::Instant::now();
+    wait_until("the replica takes over", || {
+        replica.hub.as_ref().unwrap().role() == Role::Primary
+    })
+    .await;
+    // The lease of 1 s and the extra second, then at most the rest of a trial that is slow, and the random wait.
+    let took = gone.elapsed();
+    assert!(took < Duration::from_secs(6), "{took:?}");
     wait_for_write(replica.address, "cpu", 4).await;
     assert_eq!(replica.timestamps("cpu"), [1, 2, 3, 4]);
     replica.stop().await;

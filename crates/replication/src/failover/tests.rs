@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use crate::Position;
 
+mod slow_trials;
 mod terms;
 
 /// A replica that just heard from its primary, without a limit on the age of its data: the simulation leaves that to
@@ -75,6 +76,11 @@ struct Slot {
     /// Whether its server can't store the term that it wins, as on a full disk: it gives up the lease at once, and its
     /// history stays as it was.
     takeover_fails: bool,
+    /// How long each trial of its disk takes before it may stand, as on a slow disk that works: 0 takes no time.
+    trial_ms: Millis,
+    /// Since when its trial runs, if one does, and when the last one ended.
+    trial_from: Option<Millis>,
+    trial_ended: Millis,
 }
 
 impl Slot {
@@ -187,6 +193,9 @@ impl Sim {
                     store_ms: 0,
                     storing: None,
                     takeover_fails: false,
+                    trial_ms: 0,
+                    trial_from: None,
+                    trial_ended: 0,
                 }
             })
             .collect();
@@ -314,6 +323,7 @@ impl Sim {
             self.deliver(delivery)?;
         }
         self.store_terms();
+        self.try_disks();
         for voter in 0..self.slots.len() {
             if self.slots[voter].running(self.now) {
                 let clock = self.slots[voter].clock(self.now);
@@ -328,6 +338,37 @@ impl Sim {
         }
         self.write();
         self.check()
+    }
+
+    /// Like the server, a replica with slow trials of its disk tries it again twice as long after each trial ends as
+    /// the trial took, and a second at least, and doesn't stand while a trial has run for a second or more. A trial that
+    /// ends passes, however long it took.
+    fn try_disks(&mut self) {
+        const TRY_EVERY_MS: Millis = 1_000;
+        const TRIAL_SLOW_MS: Millis = 1_000;
+        let now = self.now;
+        for slot in &mut self.slots {
+            if slot.trial_ms == 0 {
+                continue;
+            }
+            let Some(node) = &mut slot.node else {
+                continue;
+            };
+            match slot.trial_from {
+                Some(from) if now >= from + slot.trial_ms => {
+                    slot.trial_from = None;
+                    slot.trial_ended = now;
+                }
+                None if now >= slot.trial_ended + TRY_EVERY_MS.max(2 * slot.trial_ms) => {
+                    slot.trial_from = Some(now);
+                }
+                _ => {}
+            }
+            let slow = slot
+                .trial_from
+                .is_some_and(|from| now >= from + TRIAL_SLOW_MS);
+            node.set_history(slot.history, slot.may_stand && !slow);
+        }
     }
 
     /// Like the server, which hands its voter the term that it stored, a winner's voter goes on with the older term

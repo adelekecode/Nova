@@ -70,10 +70,13 @@ const READ_BYTES: usize = 16 * 1024;
 /// How long a replica hears no primary before it tries what a takeover needs of the disk. Well before it may stand,
 /// which is after the lease and [`Timing::extra_ms`].
 const TRY_AFTER_SILENCE_MS: Millis = 1_000;
-/// How often it tries meanwhile.
+/// How long after the end of a trial it tries again meanwhile, at least. After a trial that took longer than half of
+/// that, it waits twice as long as the trial took: on a slow disk that works, the replica may stand from the end of a
+/// trial until the next has run for [`TRIAL_SLOW_MS`], long enough for an election that splits the votes and the next
+/// one, and the trials keep the disk busy a third of the time at most.
 const TRY_EVERY_MS: Millis = 1_000;
-/// How often it tries while the last trial or takeover failed: more often than it may stand, so that it takes over soon
-/// once there is room.
+/// How long after the end of a trial it tries again while the last trial or takeover failed: sooner than it may
+/// stand, so that it takes over soon once there is room.
 const TRY_AGAIN_MS: Millis = 250;
 /// How long a replica doesn't stand after the voters elected it and it couldn't become the primary, the first time, and
 /// at most. The pause doubles with each takeover that fails in a row, so that another replica can win meanwhile.
@@ -493,6 +496,8 @@ impl FailoverReport {
 struct Readiness {
     /// When the last trial began, by the voter's clock, if one did.
     tried_at: Option<Millis>,
+    /// When the last trial ended, by the voter's clock, if one did.
+    ended_at: Option<Millis>,
     /// Whether a trial runs now.
     trying: bool,
     /// Whether a trial ended, and why the last one failed if it did.
@@ -692,12 +697,17 @@ impl Voting {
             return;
         }
         let since = readiness
-            .tried_at
+            .ended_at
             .map_or(Millis::MAX, |at| now.saturating_sub(at));
+        let took = match (readiness.tried_at, readiness.ended_at) {
+            (Some(began), Some(ended)) => ended.saturating_sub(began),
+            _ => 0,
+        };
+        let every = TRY_EVERY_MS.max(took.saturating_mul(2));
         let failing = readiness.trial_failed.is_some() || readiness.takeovers_failed > 0;
         let due = !readiness.tried
             || failing && since >= TRY_AGAIN_MS
-            || node.primary_silent_ms(now) >= TRY_AFTER_SILENCE_MS && since >= TRY_EVERY_MS;
+            || node.primary_silent_ms(now) >= TRY_AFTER_SILENCE_MS && since >= every;
         if !due {
             return;
         }
@@ -738,6 +748,7 @@ impl Voting {
         }
         readiness.tried = true;
         readiness.trial_failed = failed;
+        readiness.ended_at = Some(self.now());
     }
 
     /// Notes that the voters elected this server in `term` and it couldn't become the primary: it doesn't stand for a
@@ -1825,6 +1836,9 @@ impl Hub {
                 !self.test.trial_panics.load(Ordering::Relaxed),
                 "a test makes the trial panic"
             );
+            std::thread::sleep(Duration::from_millis(
+                self.test.trial_ms.load(Ordering::Relaxed),
+            ));
         }
         let path = self.directory().join(TRIAL_FILE_NAME);
         let tried = (|| -> io::Result<()> {

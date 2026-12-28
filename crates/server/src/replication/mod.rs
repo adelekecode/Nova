@@ -1817,6 +1817,8 @@ pub(super) struct TestHooks {
     /// Whether a trial of what taking over needs waits before it begins, as on a disk that hangs, and whether it panics.
     pub trial_held: AtomicBool,
     pub trial_panics: AtomicBool,
+    /// How long each trial takes at least, as on a slow disk that works.
+    pub trial_ms: AtomicU64,
 }
 
 /// What tests make a server speak, as a build of another version.

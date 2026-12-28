@@ -557,7 +557,9 @@ Nova has not had a release yet.
   stands again within a second. If the voters elect it and it still can't take over, it waits half a second before it
   stands again, and twice as long after each such failure, up to 4 seconds. A trial that hasn't ended after a second,
   as on a disk that hangs, counts as a failure too: the replica doesn't stand until it ends, whatever an earlier trial
-  found, `REPLICA PROMOTE` fails, and `REPLICA` says for how long the trial has run.
+  found, `REPLICA PROMOTE` fails, and `REPLICA` says for how long the trial has run. A trial that ends passes, however
+  long it took, and after a slow one the next waits twice as long as it took: on a slow disk that works, the replica
+  still takes over by itself, later by at most the rest of one trial.
 
 - **A new `audit_file` is on the disk before its first line is confirmed.** The name of a new file was synchronized
   after its first line, so a loss of power could take the line with it although the client had its answer. And if
