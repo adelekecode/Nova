@@ -15,7 +15,15 @@ power, and can be lost if Nova stops.
 ## What to do
 
 1. **Don't restart Nova or the machine.** Nova still has the points, and stores them again as soon as the disk works.
-2. Save what you can't lose, for example with `nova-cli EXPORT`, to another disk.
+2. Save what you can't lose to another disk, for example with [`EXPORT`](../../COMMANDS.md#import-and-export). It takes
+   one metric at a time, and `LIST METRICS` names the first 1,000, or more with `LIMIT`:
+
+   ```bash
+   for metric in $(nova-cli --csv LIST METRICS | tail -n +2); do
+     nova-cli EXPORT "/mnt/other/$metric.csv" "$metric"
+   done
+   ```
+
 3. Find the reason in the line and in the system's log, and repair it. If the disk is full, [make room](disk-full.md).
 
 ## When it is over

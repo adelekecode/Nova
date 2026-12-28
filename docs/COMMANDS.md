@@ -59,13 +59,16 @@ QUERY cpu.usage{region="lagos",host!="web-01"} 0 1800000000000 MAX
 QUERY cpu.usage{host=~"web-.*"} 0 1800000000000 AVG EVERY 60000 BY region
 ```
 
-Conditions compare a label with a value (`=`, `!=`), compare its whole value with a regular expression
-(`=~`, `!~`), or ask whether the label exists (`host`, `!host`). The operation is one of:
+Conditions compare a label with a value (`=`, `!=`), compare its whole value with a [regular
+expression](https://docs.rs/regex/latest/regex/#syntax) (`=~`, `!~`), which can't look ahead or behind, or ask whether
+the label exists (`host`, `!host`). The operation is one of:
 
 - nothing, for all points
 - `FIRST <count>` or `LAST <count>`, for the oldest or the most recent points of each series
 - `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series. `RATE` is the increase per
-  second of a counter. `EVERY <ms>` gives one value for each period that has points, at the time it starts. Periods
+  second of a counter, from its first to its last point. A value below the one before counts as a counter that started
+  again from 0. A series with fewer than two points in the time, or in a period of `EVERY`, has no rate and is left out.
+  `EVERY <ms>` gives one value for each period that has points, at the time it starts. Periods
   without points are left out. They begin at whole multiples of their length since 1970, so the first can begin before
   `<start-ms>`. It still only counts points from then on.
   `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.
@@ -717,8 +720,8 @@ replaced can. It needs the right `admin`.
 
 ### Automatic failover
 
-With the setting [`failover`](OPERATIONS.md#configuration-file) `"on"` and three voters, such as a primary, a replica, and a
-witness, the voters take a replica for the primary when the old one is gone for about 5 seconds, as [RFC
+With the setting [`failover`](OPERATIONS.md#configuration-file) `"on"` and three voters, such as a primary, a replica,
+and a witness, the voters take a replica for the primary once the old one is gone, usually within 7 seconds, as [RFC
 0026](rfcs/0026-automatic-failover.md) describes:
 
 - The primary accepts writes only while a majority of the voters confirm it, and refuses them with `NO_MAJORITY`
@@ -818,7 +821,9 @@ HELLO server=nova version=0.2.0 protocol=1 protocols=1-1 features=audit,backup,b
 A feature that was left out when the server was built is missing. The list says what the server can do, not what your
 user may do: without the [right](OPERATIONS.md#users), a command still gets `NOPERM`. A witness only has `replication`.
 
-[What stays the same](COMPATIBILITY.md) says what you can rely on when Nova is updated.
+[What stays the same](COMPATIBILITY.md) says what you can rely on when Nova is updated. If you write a client, the
+[requests with their exact answers](../crates/server/tests/protocol/version-1.txt) that Nova is tested with help to test
+yours too.
 
 ## Formats and limits
 

@@ -121,6 +121,12 @@ connection after 60 seconds. Answers to writes are so short that this takes more
 Some clients add `MULTI` and `EXEC` to every pipeline unless you tell them not to. Nova refuses both, so that you get an
 error for one of them. **The commands in between are carried out anyway**, one by one.
 
+### Errors
+
+Nova's own errors start with the same [codes](COMMANDS.md#errors) as everywhere. A few are those of Redis, because
+clients look for them: `ERR unknown command` for a command that Nova doesn't have, `NOPROTO` for a version of the
+protocol other than 2 and 3, and `EXECABORT` for `EXEC`.
+
 ### Writing again
 
 Writing a point again doesn't change the result, as long as you send its time. So if a connection is lost before the
