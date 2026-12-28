@@ -215,17 +215,24 @@ sender's highest term.
 
 A voter that gets a message with a higher term stores it in `VOTES` first. A primary that sees one stops accepting
 writes at once, before its lease ends. A voter that was away while the others' term rose takes their term from their
-first message, as in Raft, however far it rose. Only a term more than 2^32 above both its own term and that of its
-history is ignored, with the whole message, and so is an `ASK` in such a term: no election raises a term that far, at
-ten a second it would take more than 13 years, so the message is damaged or forged, or its voter took such a term from
-one. Ignored, it neither uses up the terms nor makes the primary step down. A voter that comes back with a term far
-ahead, but within that, makes the primary step down once: the others take its term, and one of them is elected in the
-next. A voter that took a term beyond that, which needs messages forged by a peer that has the password to replicate,
-stays out of elections until it is put right, and the others go on without it. Such a peer could also use up the
-terms by sending one far term after the other, 2^32 above the last each time: that takes 2^31 messages, each of which
-costs every voter a synchronization of `VOTES`, so weeks at a millisecond each. etcd's Raft takes any higher term in
-full in the same way; with its check of a quorum, it ignores only votes asked for while a leader is heard. Builds before version 3 of the replication protocol took a term in full, however far
-ahead.
+first message, as in Raft, however far it rose. Only a term more than 2^31 above the term of its own data is ignored,
+with the whole message, whatever data the sender claims: no election raises a term that far, at ten a second it would
+take more than 6 years, so the message is damaged or forged, or its voter took such a term from one. Ignored, a
+message neither uses up the terms nor makes the primary step down. A server begins a term up to 2^32 above its data,
+and stands only for such a term, so every server with current data can begin each term that it takes, also after
+2^31 elections that nobody won, and only real data moves the bound: a damaged `REPLICATION` that claims terms far
+ahead moves only its own server's. A witness, which has no data, measures from its own term; whatever it is told, the
+servers with data ignore what is beyond their own bound, so a witness pushed far ahead only stops voting, and the
+servers with data still elect a primary among themselves. The simulation sends every voter false terms, the highest
+that each still takes among them, gives a server a list of terms far ahead and the witness the last term, and gets a
+primary at each takeover after that. A voter that comes back with a term far ahead, but within that, makes the
+primary step down once: the others take its term, and one of them is elected in the next. A voter that took a term
+beyond that, which needs messages forged by a peer that has the password to replicate, stays out of elections until
+it is put right, and the others go on without it; a witness so pushed votes again once its `VOTES` is removed. Such a
+peer could push the terms up by 2^31 only once per takeover, since only beginning a term moves a server's data: using
+them up would take 2^32 takeovers. etcd's Raft takes any higher term in full; with its check of a quorum, it ignores
+only votes asked for while a leader is heard. Builds before version 3 of the replication protocol took a term in full,
+however far ahead.
 
 ### Who takes over
 
@@ -509,7 +516,7 @@ server votes with them in `failover = "observe"` or `"on"`. These came up, and t
 | The checker of the simulation finds planted mistakes | It finds a lease counted from the answer, and a vote without the extra second. A vote answered before `VOTES` is stored can't be found there: after a restart, a voter waits a whole lease before its first vote, which also protects that case. A test checks the order of storing and answering instead |
 | Step 2: the server votes, with `failover = "observe"` | Built |
 | Step 3: `on`, with automatic promotion and `REPLICA PROMOTE` through the voters | Built. `REPLICA PROMOTE` runs the handover of RFC 0021, and the primary sends `RELEASE` once the replica confirmed its last change: released earlier, the voters could elect the replica before that change arrives. If the replica leaves before that, the primary still holds its lease, so nobody can have taken over, and it accepts writes again. If the voters don't elect the replica after the release, because it leaves or can't win, the primary **goes on by itself**: twice the lease and the extra second after the release, when the replica's own wait for its election is over too, it asks the voters for leases in its term again, and accepts writes once it holds one, about 10 seconds with the default lease. A voter that voted for another meanwhile refuses it, so this can't give two leases. Its new rounds are newer than the one in its `RELEASE`, and a voter that answered one ignores that `RELEASE` if it comes late, so it can't vote for the replica while the primary's lease rests on it again. The replica that had the last change follows the primary again. The replica then **stands at once**, without the random wait, and stands again when `RELEASE` reaches it, in case its first `ASK` came earlier. Another replica may still win, and the command then says which. `FORCE` skips the handover and `max_failover_lag_ms`, but not a lease that the replica confirmed: it votes for itself only once that is over, as it would for another, so it waits for its election that much longer: three times the lease and the extra second, against twice without `FORCE`. Without `FORCE`, a replica whose clock or default limit doesn't fit is refused before the handover, since the voters wouldn't elect it. On a server that isn't a replica, both are refused with `FAILOVER_ON`, since a term that the voters didn't choose would leave it without a lease. The old primary accepts the new term from the replica even if it is more than one above its own |
-| The new primary's term in `REPLICATION` | It has the **number of the voters' term**, which may be more than one above the last, since elections that nobody won count too. It was accepted only up to 1,000 above, so a group whose takeovers failed many times in a row could raise the voters' term beyond what any server could begin, and stay without a primary. Now any number up to 2^63 is accepted that rises by 2^32 at most, which elections can't reach. A list that rises by more than 1,000 at once is stored as version 3 of `REPLICATION` and sent only in version 3 of the protocol, since older builds took it for damage: a primary with such a list tells an older replica to upgrade |
+| The new primary's term in `REPLICATION` | It has the **number of the voters' term**, which may be more than one above the last, since elections that nobody won count too. It was accepted only up to 1,000 above, so a group whose takeovers failed many times in a row could raise the voters' term beyond what any server could begin, and stay without a primary. Now any number up to 2^63 is accepted that rises by 2^32 at most, which elections can't reach, and a voter takes a term from a message only up to 2^31 above its own data, so that the winner can always begin its term. A list that rises by more than 1,000 at once is stored as version 3 of `REPLICATION` and sent only in version 3 of the protocol, since older builds took it for damage: a primary with such a list tells an older replica to upgrade |
 | A write that waited while the lease ended is refused with `NOT_PRIMARY`, and one that arrives without a lease with `NO_MAJORITY` | Both get **`NO_MAJORITY`**, whose message says that the write may have been stored. So do other changes, such as deletions, checked the same way. The voter task publishes the end of the lease in an atomic number, so a write reads it without a lock, once when it arrives and once before its answer. Without `failover = "on"`, nothing is read |
 | The other replicas follow the new primary as in RFC 0021 | RFC 0021 doesn't have that yet, so failover does it: a replica that learns of a new primary from the voters stores its address in `REPLICATION` and follows it, with the settings for a primary (`primary_user`, `primary_password_file`, `primary_tls`). With `on`, these have to fit every voter, which the server checks at its start |
 | The old primary learns of the new term from the first voter that it reaches | It stops confirming writes at once, and once the voters name the new primary, it becomes `replaced` with its address, as after a planned promotion. What it had confirmed after the new term began is set aside with `REPLICA OF` of RFC 0021, in `replaced/<term>-<time>.changes` |

@@ -558,9 +558,11 @@ Nova has not had a release yet.
   out once one server with data runs this version, in any order of the updates, with nothing done by hand. Its terms
   then rise far at once, so it writes version 3 of `REPLICATION`, which earlier builds refuse as newer, and it refuses
   replicas of earlier builds with `REPLICATION_VERSION`, which says to upgrade them: they follow by themselves once
-  upgraded. A voter ignores a message whose term is more than 2^32 above what it knows, which no election reaches, so
-  that a damaged or forged one can neither use up the terms nor make the primary step down, and a list of terms that
-  rises that far at once is damaged. At the last term, `REPLICA` and the log say that the terms have run out.
+  upgraded. A voter ignores a message whose term is more than 2^31 above its own data, whatever data the sender
+  claims, which no election reaches, so that a damaged or forged one can neither use up the terms nor make the primary
+  step down, and a list of terms that rises by more than 2^32 at once is damaged. At the last term, `REPLICA` and the log say that the
+  terms have run out. Downgrading a server whose terms rose that far isn't possible: an earlier build refuses its
+  `REPLICATION` as newer and doesn't start.
 
 - **A replica that can't store its new role doesn't stand for primary.** It first writes a small file next to
   `REPLICATION` and makes it durable: when its voter starts, while it hears no primary, and before `REPLICA PROMOTE`

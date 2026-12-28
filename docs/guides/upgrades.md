@@ -166,7 +166,11 @@ A group whose takeovers failed many times in a row, as on a full disk, may have 
 version 3 of the replication protocol could begin a term only up to 1,000 above their last one. Upgrade a server with
 data first then: it takes over by itself. Its terms then rise far at once, so it refuses replicas of the older version
 with `REPLICATION_VERSION`, which says to upgrade them, and they follow by themselves once they are upgraded. Nothing
-else has to be done.
+else has to be done. Such a server can't go back to an older version: that refuses its `REPLICATION` as newer and
+doesn't start.
+
+Voters whose term an older build raised almost to the last one, 2^63, can't elect anyone, which `REPLICA` and the log
+say as `NO_TERM_LEFT`. That takes billions of years of elections, or forged messages: set up such a group again.
 
 ### A replica refused with `REPLICA_TOO_OLD`
 
