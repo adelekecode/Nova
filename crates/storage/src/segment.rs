@@ -917,6 +917,26 @@ impl Positioned for Image {
 
 /// Returns whether an error opening a segment means that its start or index is damaged, so that the copy of its
 /// index may help. A newer version is no damage, and errors such as too many open files say nothing about the data.
+/// Returns how many series the segment at `path` has, as the start of its file says, without reading its index. `None`
+/// for a file of the first version, which says it only at its end, and for one whose start can't be read or is damaged:
+/// opening it finds out why.
+pub(crate) fn series_count(path: &Path) -> Option<usize> {
+    let file = open_file(path).ok()?;
+    let len = file.len().ok()?;
+    if len < index_v2::HEADER_BYTES as u64 {
+        return None;
+    }
+    let mut header = [0; index_v2::HEADER_BYTES];
+    file.read_at(&mut header, 0).ok()?;
+    let start: [u8; HEADER_BYTES] = header[..HEADER_BYTES].try_into().ok()?;
+    let version = format::check_header(path, start, MAGIC, &[VERSION_1, index_v2::VERSION]).ok()?;
+    if version != index_v2::VERSION {
+        return None;
+    }
+    let header = Header::decode(&header, len).ok()?;
+    usize::try_from(header.series_count()).ok()
+}
+
 /// Reads the index of a segment from its file, or from the copy of the index if the one in the file is damaged or
 /// can't be read. Also returns whether it is from the copy.
 fn read_index_or_copy(

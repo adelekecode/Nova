@@ -968,6 +968,40 @@ impl UnusableTry {
             result,
         }
     }
+
+    /// Returns how many series the segment has, as the start of its file says, so that the memory that opening it
+    /// takes can be known first. `None` if the file doesn't say so there, as one of the first version, or can't be
+    /// read: opening it finds out.
+    #[must_use]
+    pub fn series(&self) -> Option<usize> {
+        crate::segment::series_count(&self.path)
+    }
+
+    /// Says that the segment isn't opened now, because there isn't room in memory for its index. It stays a segment
+    /// that can't be read, with this as the reason, until a later try.
+    #[must_use]
+    pub fn wait_for_memory(self, needed: u64, free: u64) -> Reopened {
+        let error = StorageError::NoMemory {
+            path: self.path.clone(),
+            needed,
+            free,
+        };
+        Reopened {
+            tried: self,
+            result: Err(error),
+        }
+    }
+}
+
+impl Reopened {
+    /// How many series the segment that was opened has, if it was.
+    #[must_use]
+    pub fn series(&self) -> Option<usize> {
+        self.result
+            .as_ref()
+            .ok()
+            .map(|segment| segment.series().len())
+    }
 }
 
 /// What opening a segment that couldn't be read found, for [`SegmentStore::put_reopened`].

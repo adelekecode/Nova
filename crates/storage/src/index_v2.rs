@@ -245,6 +245,11 @@ impl Header {
         self.blocks_end
     }
 
+    /// How many series the file has.
+    pub const fn series_count(&self) -> u32 {
+        self.series_count
+    }
+
     /// The length of everything before the pages.
     fn sections_len(&self) -> u64 {
         let sections = [self.strings, self.series, self.pages];
