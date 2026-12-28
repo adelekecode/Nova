@@ -103,6 +103,10 @@ jobs:
           cargo build --release --locked --manifest-path "$RUNNER_TEMP/previous/Cargo.toml" \
             --target-dir "$RUNNER_TEMP/previous-target" -p nova-server
           cargo build --release --locked -p nova-server
+      - name: Both builds side by side
+        run: |
+          python3 scripts/cross_version.py --old "$RUNNER_TEMP/previous-target/release/nova-server" \
+            --new target/release/nova-server --work "$RUNNER_TEMP/cross-version"
       - name: Upgrades
         env:
           HOURS: ${{ inputs.upgrade_hours || '3' }}
@@ -115,5 +119,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: upgrade-soak
-          path: ${{ runner.temp }}/upgrade-soak
+          path: |
+            ${{ runner.temp }}/upgrade-soak
+            ${{ runner.temp }}/cross-version
           if-no-files-found: ignore
