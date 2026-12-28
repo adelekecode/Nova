@@ -202,8 +202,11 @@ workflow `capacity.yml`, started by hand, runs it with 250,000, 500,000 and 1,00
 
 `python3 scripts/long_series.py target/release/nova-server` creates series of 12,288 bytes, the longest that clients can
 write, until Nova refuses one, for three kinds of labels, and then ordinary series to compare. It prints what Nova counts
-next to what the process takes. It fails if the process takes more than 1.3 times `max_memory_bytes`, or if series that
-exist take no more points then. It needs about three minutes and 200 MiB of memory, on macOS or Linux.
+next to what the process takes, and on Linux next to what jemalloc has in use. `--order both` does each kind twice, with
+values that come in order and in none, since the trees of the index are fuller with the second. It fails if the process
+takes more than 1.3 times `max_memory_bytes`, or if series that exist take no more points then. It needs about three
+minutes for each order and 200 MiB of memory, on macOS or Linux. `capacity.yml` runs it for both with `measure:
+long-series`.
 
 ## Floods of labels and background work
 

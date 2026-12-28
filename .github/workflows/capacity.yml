@@ -18,6 +18,9 @@
 # release server, three rounds with a fresh server for each, and tables the other clients' writes and reads before,
 # during and after it, and the memory, for benchmarks/README.md.
 #
+# With `measure: long-series`, scripts/long_series.py fills a server with the longest series and with ordinary ones,
+# with values in order and in none, and tables what Nova counts, what its process takes, and what jemalloc has in use.
+#
 # With `measure: background`, scripts/background_latency.py measures how much writes and reads wait while the
 # background threads move points to disk, merge, remove expired points and calculate a rollup, next to when none of
 # these runs.
@@ -41,6 +44,7 @@ on:
           - segment-age
           - slow-readers
           - flood
+          - long-series
           - background
           - compare-builds
         default: guide
@@ -136,6 +140,28 @@ jobs:
             ${{ runner.temp }}/slow/samples.csv
             ${{ runner.temp }}/slow/clients.json
             ${{ runner.temp }}/slow/nova.log
+
+  long-series:
+    name: What Nova counts for series, and what they take
+    if: inputs.measure == 'long-series'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      # On Linux, the release build has jemalloc, as the published one.
+      - run: cargo build --release --locked -p nova-server
+      # About 5 minutes. The table is worth having if a limit was passed too.
+      - name: Measure
+        run: |
+          status=0
+          python3 scripts/long_series.py target/release/nova-server --order both > "$RUNNER_TEMP/table.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/table.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/table.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   benchmarks:
     name: ${{ inputs.measure }}
