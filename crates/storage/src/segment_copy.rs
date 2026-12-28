@@ -140,10 +140,7 @@ impl<'a> Copy<'a> {
             let mut header = [0; index_v2::HEADER_BYTES];
             let is_read = self.read(0, header.len())?;
             header.copy_from_slice(&self.buffer);
-            let len = usize::try_from(segment.file_bytes() - blocks_end);
-            let len = len.map_err(|_| {
-                StorageError::damaged(self.from, "a part is too large for this platform")
-            })?;
+            let len = self.part_len(segment.file_bytes() - blocks_end)?;
             if is_read
                 && self.read(blocks_end, len)?
                 && index_v2::is_intact(&header, &self.buffer, segment.file_bytes())
@@ -166,9 +163,7 @@ impl<'a> Copy<'a> {
     fn add_block(&mut self, block: &BlockEntry) -> Result<bool, StorageError> {
         let range = block.bytes();
         debug_assert_eq!(self.position, range.start);
-        let len = usize::try_from(range.end - range.start).map_err(|_| {
-            StorageError::damaged(self.from, "a part is too large for this platform")
-        })?;
+        let len = self.part_len(range.end - range.start)?;
         let is_read = self.read(self.position, len)?;
         let bytes = mem::take(&mut self.buffer);
         self.write(&bytes)?;
@@ -202,6 +197,12 @@ impl<'a> Copy<'a> {
         let is_read = self.read(self.position, bytes.len())?;
         self.is_same_file &= is_read && self.buffer == bytes;
         self.write(bytes)
+    }
+
+    /// The bytes of a part as a length in memory, which only a platform with addresses of 32 bits can't hold.
+    fn part_len(&self, bytes: u64) -> Result<usize, StorageError> {
+        let error = || StorageError::damaged(self.from, "a part is too large for this platform");
+        usize::try_from(bytes).map_err(|_| error())
     }
 
     /// Reads bytes of the original into the buffer. If the disk can't, these are zeros, and the result is `false`.
