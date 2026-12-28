@@ -55,7 +55,7 @@ differs in three places:
 
 | Command | What it shows |
 | --- | --- |
-| `EXPLAIN DELETE …`, with everything that `DELETE` accepts | What the deletion would hide at once, and remove from files within a day |
+| `EXPLAIN DELETE …`, with everything that `DELETE` accepts | What the deletion would hide at once, and [remove from files](../OPERATIONS.md#deleted-points) within a day |
 | `EXPLAIN RETENTION SET <selector> <limit>` | What would expire with this rule and hasn't yet, and what would be kept that has expired and is still there |
 | `EXPLAIN RETENTION REMOVE <selector>` | The same without the rule |
 | `EXPLAIN MERGE` | The merges that would run now, one after the other |

@@ -28,7 +28,8 @@ The work has two parts, each with a pull request of its own.
 
 ## Non-goals
 
-- Rights for some series only, such as one metric per team.
+- Rights for some series only, such as those with a certain label. A user can be limited to some metrics since
+  December 2026, which [OPERATIONS.md](../OPERATIONS.md#users) describes.
 - Logging in with client certificates, or through another system such as LDAP.
 - Encrypting files on disk.
 - Protection from someone who can read the server's memory or its configuration.

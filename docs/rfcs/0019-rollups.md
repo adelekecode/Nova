@@ -181,7 +181,9 @@ starts right away.
 ### How fast
 
 With a rule, points that it selects stay in memory for at most 10 minutes, instead of until memory is full. Then
-they move to disk, and the rollup follows. This makes more small segments, which are merged as usual.
+they move to disk, and the rollup follows. This makes more small segments, which are merged as usual. Since
+`max_segment_age_ms` came, all points move to disk 10 seconds after they arrive by default, so the 10 minutes and the
+15 minutes below only matter if that is set to 0. Otherwise a value usually appears within a minute.
 
 Each rule has a **complete time**: every point that arrived before it is in the rollup. It is
 
@@ -686,6 +688,6 @@ These were decided on 24 December 2026, for part 3:
 ## Open questions
 
 - A rule for every metric at once, such as one value per minute of everything. It needs selectors without a metric.
-- Whether 10 minutes in memory is right, or should be a setting.
+- Whether 10 minutes in memory is right, or should be a setting. It only matters with `max_segment_age_ms = 0`.
 - Whether each limit should have a frozen time of its own within a rule, so that one series with a short limit
   doesn't affect the others. It can be added without changing what the commands mean.

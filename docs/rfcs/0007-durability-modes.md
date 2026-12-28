@@ -64,15 +64,18 @@ The period limits which writes can be lost, not for how long. If the disk hangs 
 those that were acknowledged stay in danger until it answers. `nova_unsynced_seconds` shows this.
 
 The log is also synchronized before writes have to wait for memory, when Nova shuts down, and whenever it
-starts a new log. Recovery relies on every log but the last being complete, so the last one is the only one
-that can lose writes.
+starts a new log. The new log takes writes while the old one is synchronized, and says at its start that it
+follows a log that isn't durable yet. If the old log turns out to be torn, recovery removes the new one
+([RFC 0012](0012-full-and-slow-disks.md#a-new-log-without-waiting)). So a power failure still only takes writes
+from the end, and never some before others that stay.
 
 ### When a synchronization fails
 
 Some systems drop data that they failed to write and report success the next time, so trying again proves
 nothing. The points are still in memory, though. Therefore:
 
-1. Every write is refused with `IO` until a synchronization succeeds.
+1. Every write is refused until a synchronization succeeds, with `DISK_FULL` if there was no space, and with `IO`
+   otherwise.
 2. Then a new log is started. This seals the points in memory, and they are written to a segment, which is
    synchronized on its own.
 

@@ -152,6 +152,11 @@ others. The values can stay longer if
 
 - the server isn't running, or the disk is full or failing. `nova_failing` shows that.
 - a file is damaged. [Repairing it](#repairing-damaged-segments) removes its deleted points too.
+- logs are kept in `kept-logs/`, for replicas (`replication_log_bytes`) or [for restores to a chosen
+  moment](#restoring-to-a-chosen-moment) (`log_archive_max_bytes`). They have the points as they were written, and go by
+  size and not by age: the oldest go once newer ones take their room. If both are on, the larger limit counts. A smaller
+  one lets them go sooner, and leaves less for a replica that was away and for restores. Once neither is on, the logs
+  that are there stay until space runs short. `kept_log_file_bytes` in `/status` shows how much there is.
 
 `nova_deletions_waiting` and `deletions_waiting` in `/status` count the deletions that aren't finished. Until then,
 their points and series still count in `nova_points` and `nova_series`. Each deletion is logged with its series and range.
@@ -268,8 +273,9 @@ nobody can find the password with it.
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
   in `--rights read,write,admin`. Everything else is refused with `NOPERM` and names the missing right.
-- **Rights are for the whole database.** They can't be limited to some series. Someone with `write` can also replace
-  points that exist, and find out with `TS.CREATE` whether a series exists.
+- **Rights are for every metric**, unless `metrics` limits a user [to some of them](#users), as described below. They
+  can't be limited to series with certain labels. Someone with `write` can also replace points that exist, and find out
+  with `TS.CREATE` whether a series exists.
 - **`replicate` is for servers of the same operator.** It reads every point, and it moves the role of the primary: a
   replica that takes over stops the writes of the primary, which then hands over. Should the replica not finish, a
   primary without `failover = "on"` accepts no writes until `REPLICA PROMOTE FORCE`, since only voters could tell whether
@@ -1362,8 +1368,9 @@ if a read of the last 10 minutes isn't answered.
 **What Nova does by itself.** On Linux:
 
 - It lowers its limits to fit: 256 MiB for series and points (`max_memory_bytes`), 32 MiB for each query, 4 queries at
-  once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB at
-  most, half of the memory.
+  once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB, half
+  of the memory. Queries that wait for others and requests that have only partly arrived can use about 21 MiB each on
+  top of that.
 - It gives the pages that it freed back to the system, with a thread of jemalloc.
 - It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
   give it back.
