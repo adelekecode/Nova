@@ -225,6 +225,24 @@ test("only what the storage lists with its size counts as a backup", async () =>
   await running(database);
 });
 
+test("nothing is done by hand to a database that is running", async () => {
+  const database = await databaseOf("by-hand", 1);
+  await stopConsole();
+  const backup = await backUp(database);
+  await startConsole();
+  await running(database);
+  const stored = storage.files.size;
+  for (const words of [["backup", database.id], ["restore", database.id, backup]])
+    await assert.rejects(byHand(...words), /the database is running, so nothing was done\. Stop the console first/);
+  assert.equal(storage.files.size, stored);
+  assert.equal((await write(database, 2)).status, 200);
+  await stopConsole();
+  assert.match(await byHand("restore", database.id, backup), /Restored/);
+  await startConsole();
+  await running(database);
+  assert.deepEqual(await valuesIn(database), [1]);
+});
+
 test("a server that is killed in the middle of it starts over", async () => {
   const database = await databaseOf("killed", 1);
   await stopConsole();
@@ -331,6 +349,17 @@ test("a database that had a backup waits for it, whatever the storage says", asy
   assert.ok(databases.every((database) => !existsSync(folderOf(database))));
   await stopConsole();
   other.close();
+
+  // Whoever runs the console can put a backup there by hand meanwhile, without stopping it.
+  await startConsole({ ...withBackups, BACKUP_URL: "http://127.0.0.1:4483" });
+  await problemOf(databases[0]);
+  const [name] = [...storage.files.keys()].filter((name) => name.includes(databases[0].id));
+  assert.match(await byHand("restore", databases[0].id, name), /Restored/);
+  cookie = databases[0].cookie;
+  await running(databases[0]);
+  assert.deepEqual(await valuesIn(databases[0]), [1]);
+  await stopConsole();
+  lose(databases[0]);
 
   // No storage at all.
   await startConsole({});

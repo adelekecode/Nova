@@ -161,6 +161,9 @@ docker compose run --rm server nova-console restore <database id> <name, such as
 docker compose start server
 ```
 
+Both commands do nothing while the database is running. The one that is restored needs the console to be started again,
+unless it was waiting for its backup: then the server finds it within a few minutes.
+
 The database as it was stays next to it, in the volume, as `<database id>.before-<date>`. Delete it once the restored one
 is right.
 

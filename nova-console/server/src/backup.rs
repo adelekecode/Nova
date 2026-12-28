@@ -9,7 +9,7 @@
 //! again and again before it gets too old.
 
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
@@ -468,6 +468,7 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
     if !folder.is_dir() {
         bail!("there is no database in {}", folder.display());
     }
+    let _held = hold(&folder)?;
     let staging = config.data_dir.join(".backups");
     fs::create_dir_all(&staging)?;
     let packed = staging.join(format!("{database}.nbk"));
@@ -500,6 +501,28 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
         println!("Postgres couldn't be told about it, which changes nothing: {error:#}");
     }
     Ok(())
+}
+
+/// Keeps a database from being opened while this program works on its folder by hand. `None` if it has no files yet.
+/// Fails if a server has it open, whose writes would get lost, or be in the backup only by half.
+pub fn hold(folder: &Path) -> anyhow::Result<Option<File>> {
+    // Every Nova server holds a lock on this file for as long as it runs, also if it was started by another container.
+    let path = folder.join("data").join("nova.lock");
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("can't open {}", path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => bail!(
+            "the database is running, so nothing was done. Stop the console first, with `docker compose stop server` \
+             where it runs in Docker, and then run this again"
+        ),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("can't lock {}", path.display()))
+        }
+    }
 }
 
 pub async fn blocking<T: Send + 'static>(

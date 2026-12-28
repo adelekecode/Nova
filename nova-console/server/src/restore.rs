@@ -300,6 +300,12 @@ async fn start_if_wanted(app: &App, id: Uuid) -> anyhow::Result<()> {
 }
 
 async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Problem> {
+    // Somebody has put a backup there by hand meanwhile.
+    let folder = app.instances.root().join(id.to_string());
+    if tokio::fs::try_exists(&folder).await.unwrap_or(false) {
+        app.instances.settle(id, async |_| Ok(())).await?;
+        return Ok(());
+    }
     let next = if is_kept {
         ""
     } else {
@@ -608,6 +614,8 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
         format!("{name} is not the name of a backup, such as 2026-12-15T03-00-00Z")
     })?;
     let root = &config.data_dir;
+    let target = root.join(id.to_string());
+    let _held = backup::hold(&target)?;
     let staging = Staging::new(root, id);
     staging.clear().await;
     let http = reqwest::Client::builder()
@@ -632,7 +640,6 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
             bail!("{problem}");
         }
     }
-    let target = root.join(id.to_string());
     if target.exists() {
         let kept = root.join(format!("{id}.before-{}", stamp(time::now())));
         fs::rename(&target, &kept)?;
