@@ -162,6 +162,12 @@ primary. When it comes back, it follows the new primary by itself too. If it can
 Read the changelog for anything about voting: if the new version can't vote together with the old one, the changelog
 says what to do during the upgrade, such as setting `failover = "observe"` on all servers until they are all new.
 
+A group whose takeovers failed many times in a row, as on a full disk, may have no primary, since builds before
+version 3 of the replication protocol could begin a term only up to 1,000 above their last one. Upgrade a server with
+data first then: it takes over by itself. Its terms then rise far at once, so it refuses replicas of the older version
+with `REPLICATION_VERSION`, which says to upgrade them, and they follow by themselves once they are upgraded. Nothing
+else has to be done.
+
 ### A replica refused with `REPLICA_TOO_OLD`
 
 If the primary is upgraded before a replica, the primary refuses the replica with `REPLICA_TOO_OLD`. The message names

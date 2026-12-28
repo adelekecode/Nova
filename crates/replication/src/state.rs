@@ -13,9 +13,11 @@ use crate::{
 pub const STATE_FILE_NAME: &str = "REPLICATION";
 
 const MAGIC: [u8; 4] = *b"NVRP";
-/// The newest version, which only a server that hands over to a known replica writes. Every other state is written as
-/// [`FIRST_VERSION`], so that an older build reads it.
-pub(crate) const VERSION: u32 = 2;
+/// The newest version: only a server whose terms rise by more than [`crate::MAX_TERM_JUMP`] at once writes it, which builds
+/// before it took for damage, and it may hand over to a known replica. Every other server writes
+/// [`HANDOVER_VERSION`] while it hands over to one, and [`FIRST_VERSION`] otherwise, so that an older build reads it.
+pub(crate) const VERSION: u32 = 3;
+const HANDOVER_VERSION: u32 = 2;
 const FIRST_VERSION: u32 = 1;
 const HEADER_BYTES: usize = 12;
 
@@ -146,8 +148,10 @@ impl ReplicationState {
             .handing_over_to
             .as_ref()
             .filter(|_| self.role == Role::HandingOver);
-        let version = if taker.is_some() {
+        let version = if self.terms.rise_far() {
             VERSION
+        } else if taker.is_some() {
+            HANDOVER_VERSION
         } else {
             FIRST_VERSION
         };
@@ -167,6 +171,9 @@ impl ReplicationState {
             out.u64(term.number)
                 .bytes16(term.id.to_bytes())
                 .position(term.start);
+        }
+        if version == VERSION {
+            out.u8(u8::from(taker.is_some()));
         }
         if let Some(taker) = taker {
             out.bytes16(taker.server.to_bytes()).text(&taker.name);
@@ -218,8 +225,18 @@ impl ReplicationState {
                 start: input.position()?,
             });
         }
-        // Only a server that hands over writes the second version.
-        let handing_over_to = if version == VERSION {
+        let terms = Terms::new(terms).map_err(Damaged)?;
+        // Each version is written for one kind of state only, so that an older build reads all others.
+        if terms.rise_far() != (version == VERSION) {
+            return Err(Damaged("the version doesn't fit how the numbers of terms rise").into());
+        }
+        // Only a server that hands over writes the second version, and the newest says whether it does.
+        let hands_over = match version {
+            HANDOVER_VERSION => true,
+            VERSION => input.flag()?,
+            _ => false,
+        };
+        let handing_over_to = if hands_over {
             if role != Role::HandingOver {
                 return Err(
                     Damaged("a replica to hand over to, but the role isn't handing over").into(),
@@ -239,7 +256,7 @@ impl ReplicationState {
             server,
             stream,
             address,
-            terms: Terms::new(terms).map_err(Damaged)?,
+            terms,
             handing_over_to,
         })
     }
@@ -267,7 +284,9 @@ mod tests {
 
     fn state() -> ReplicationState {
         let mut terms = Terms::first(TermId::from_bytes([1; 16]));
-        terms.begin(TermId::from_bytes([2; 16]), Position::new(10));
+        terms
+            .begin(TermId::from_bytes([2; 16]), Position::new(10))
+            .unwrap();
         ReplicationState {
             role: Role::Replica,
             had_replica: true,
@@ -333,7 +352,12 @@ mod tests {
 
     #[test]
     fn any_damaged_byte_is_noticed() {
-        for bytes in [state().encode(), handing_over().encode()] {
+        for bytes in [
+            state().encode(),
+            handing_over().encode(),
+            rising_far(state()).encode(),
+            rising_far(handing_over()).encode(),
+        ] {
             any_damaged_byte_of(&bytes);
         }
     }
@@ -355,7 +379,12 @@ mod tests {
 
     #[test]
     fn a_changed_file_with_fitting_checksums_is_read_as_it_would_be_written_or_not_at_all() {
-        for bytes in [state().encode(), handing_over().encode()] {
+        for bytes in [
+            state().encode(),
+            handing_over().encode(),
+            rising_far(state()).encode(),
+            rising_far(handing_over()).encode(),
+        ] {
             changed_with_fitting_checksums(&bytes);
         }
     }
@@ -379,9 +408,75 @@ mod tests {
     #[test]
     fn a_newer_version_is_told_from_damage() {
         let mut bytes = state().encode();
-        bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());
         let checksum = crc32fast::hash(&bytes[..8]);
         bytes[8..12].copy_from_slice(&checksum.to_le_bytes());
-        assert_eq!(ReplicationState::decode(&bytes), Err(StateError::Newer(3)));
+        assert_eq!(ReplicationState::decode(&bytes), Err(StateError::Newer(4)));
+    }
+
+    /// Terms whose numbers rise by more than [`crate::MAX_TERM_JUMP`] at once, which older builds took for damage.
+    fn rising_far(state: ReplicationState) -> ReplicationState {
+        let mut terms = state.terms.clone();
+        let far = terms.last().number + 1 + crate::MAX_TERM_JUMP;
+        terms
+            .begin_numbered(far, TermId::from_bytes([6; 16]), Position::new(20))
+            .unwrap();
+        ReplicationState { terms, ..state }
+    }
+
+    /// Only a server whose terms rise far writes the third version, also while it hands over, so that an older build
+    /// refuses that file as newer, and reads every other as before.
+    #[test]
+    fn only_terms_that_rise_far_are_written_in_the_third_version() {
+        let version =
+            |state: &ReplicationState| u32::from_le_bytes(state.encode()[4..8].try_into().unwrap());
+        for state in [rising_far(state()), rising_far(handing_over())] {
+            assert_eq!(version(&state), 3);
+            assert_eq!(ReplicationState::decode(&state.encode()), Ok(state));
+        }
+        assert_eq!(version(&state()), 1);
+        assert_eq!(version(&handing_over()), 2);
+    }
+
+    /// A file of an older version whose terms rise far, or of the third whose terms don't, is damaged: no build writes
+    /// it.
+    #[test]
+    fn a_version_that_doesnt_fit_the_terms_is_damage() {
+        let with_version = |state: &ReplicationState, version: u32| {
+            let mut bytes = state.encode();
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            let checksum = crc32fast::hash(&bytes[..8]);
+            bytes[8..12].copy_from_slice(&checksum.to_le_bytes());
+            bytes
+        };
+        let far = rising_far(state());
+        // The third version has one more byte, which says whether it hands over: without it, the first is otherwise
+        // the same.
+        let mut first = with_version(&far, 1);
+        first.remove(first.len() - 5);
+        let end = first.len() - 4;
+        let checksum = crc32fast::hash(&first[HEADER_BYTES..end]);
+        first[end..].copy_from_slice(&checksum.to_le_bytes());
+        assert!(matches!(
+            ReplicationState::decode(&first),
+            Err(StateError::Damaged(_))
+        ));
+        let mut third = state().encode();
+        let end = third.len() - 4;
+        third.insert(end, 0);
+        let third = {
+            let mut bytes = third;
+            bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
+            let checksum = crc32fast::hash(&bytes[..8]);
+            bytes[8..12].copy_from_slice(&checksum.to_le_bytes());
+            let end = bytes.len() - 4;
+            let checksum = crc32fast::hash(&bytes[HEADER_BYTES..end]);
+            bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+            bytes
+        };
+        assert!(matches!(
+            ReplicationState::decode(&third),
+            Err(StateError::Damaged(_))
+        ));
     }
 }

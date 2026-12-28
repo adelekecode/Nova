@@ -1,9 +1,10 @@
 //! Terms that rise while nobody takes over: elections whose winner can't store its term, a long time without a
-//! majority, and a message with a term far ahead. One message can't push the term far, there is no term after the
-//! last, and a voter that was away catches up by itself.
+//! majority, and voters with a term far ahead. A term that the voters elected can always be begun, which the simulation
+//! checks as the server does, a message with a term that no election reaches is ignored, there is no term after the
+//! last, a voter that was away catches up by itself, and one far ahead makes the primary step down once at most.
 
 use super::*;
-use crate::MAX_TERM_JUMP;
+use crate::{MAX_TERM_JUMP, MAX_TERM_STEP};
 
 /// Runs the simulation for `ms`, and starts again voters that crashed once their time down is over.
 fn run_for(sim: &mut Sim, ms: Millis) {
@@ -29,6 +30,27 @@ fn term_of(sim: &Sim, voter: usize) -> u64 {
     sim.slots[voter].stored.term
 }
 
+/// The replica wins again and again, and can't store its term each time, so the term of the voters rises far beyond
+/// its history. Once it can, it begins the term that the voters elect it in, which the simulation checks as its server
+/// does.
+#[test]
+fn a_term_far_beyond_the_history_can_be_begun() {
+    let mut sim = Sim::new(3, THREE);
+    run_for(&mut sim, 3_000);
+    sim.slots[1].takeover_fails = true;
+    down(&mut sim, 0);
+    let mut waited = 0;
+    while term_of(&sim, 1) <= sim.slots[1].history.term + MAX_TERM_JUMP {
+        assert!(waited < 60 * 60_000, "the term is {}", term_of(&sim, 1));
+        run_for(&mut sim, 10_000);
+        waited += 10_000;
+    }
+    sim.slots[1].takeover_fails = false;
+    run_for(&mut sim, 30_000);
+    assert_eq!(sim.holder(), Some(1));
+    assert!(sim.slots[1].history.term > 1 + MAX_TERM_JUMP);
+}
+
 /// A replica that reaches no majority asks only whether the others would vote, which stores nothing, so the term
 /// stays as it is however long that lasts.
 #[test]
@@ -42,54 +64,128 @@ fn a_long_time_without_a_majority_raises_no_term() {
     assert_eq!(term_of(&sim, 1), term);
 }
 
-/// One message with a term far ahead, from a voter in the list, as a peer allowed to replicate could send it. The
-/// voter doesn't take that term, so it doesn't run out of terms, and its next term is still within reach of the
-/// others.
+/// Sends voter 2 a `BEAT` and an `ASK` with the term `far` from voter 0, as a voter in the list could send them, and
+/// returns what it stored.
+fn hear_term(far: u64) -> Votes {
+    let mut sim = Sim::new(1, THREE);
+    let slot = &mut sim.slots[2];
+    let setup = slot.setup.clone();
+    let node = slot.node.as_mut().unwrap();
+    let envelope = Envelope {
+        stream: setup.stream,
+        voters: setup.checksum,
+        term: far,
+        sender: ServerId::from_bytes([1; 16]),
+    };
+    let history = History {
+        term: far,
+        position: Position::new(1),
+    };
+    let beat = Beat {
+        primary: true,
+        history,
+        round: 1,
+        may_stand: false,
+    };
+    node.receive(0, &envelope, VoterMessage::Beat(beat), 0);
+    let ask = Ask {
+        pre: false,
+        term: far,
+        term_id: TermId::from_bytes([1; 16]),
+        history,
+        age: Age::Forced,
+    };
+    node.receive(0, &envelope, VoterMessage::Ask(ask), 60_000);
+    *node.votes()
+}
+
+/// One message with a term further ahead than elections raise it, as a damaged or forged message could have, is
+/// ignored: the voter neither takes the term nor votes in it, so it doesn't run out of terms.
 #[test]
 fn one_message_cant_push_the_term_far() {
     for far in [
         u64::MAX,
         u64::MAX / 2,
-        2 + MAX_TERM_JUMP,
-        10 * MAX_TERM_JUMP,
+        MAX_TERM_STEP + 2,
+        10 * MAX_TERM_STEP,
     ] {
-        let mut sim = Sim::new(1, THREE);
-        let slot = &mut sim.slots[2];
-        let setup = slot.setup.clone();
-        let node = slot.node.as_mut().unwrap();
-        let envelope = Envelope {
-            stream: setup.stream,
-            voters: setup.checksum,
-            term: far,
-            sender: ServerId::from_bytes([1; 16]),
-        };
-        let history = History {
-            term: far,
-            position: Position::new(1),
-        };
-        let beat = Beat {
-            primary: true,
-            history,
-            round: 1,
-            may_stand: false,
-        };
-        node.receive(0, &envelope, VoterMessage::Beat(beat), 0);
-        assert!(
-            node.votes().term <= 1 + MAX_TERM_JUMP,
-            "{far}: {}",
-            node.votes().term
-        );
-        let ask = Ask {
-            pre: false,
-            term: far,
-            term_id: TermId::from_bytes([1; 16]),
-            history,
-            age: Age::Forced,
-        };
-        node.receive(0, &envelope, VoterMessage::Ask(ask), 60_000);
-        let votes = *node.votes();
-        assert!(votes.term <= 1 + 2 * MAX_TERM_JUMP, "{far}: {}", votes.term);
-        assert_ne!(votes.voted_for, Some(envelope.sender), "{far}");
+        let votes = hear_term(far);
+        assert_eq!(votes.term, 1, "{far}");
+        assert_eq!(votes.voted_for, None, "{far}");
+    }
+}
+
+/// A term that elections could have raised, however far, is taken from the first message, as in Raft: a voter that was
+/// away catches up at once.
+#[test]
+fn a_term_within_reach_is_taken_at_once() {
+    for far in [2 + MAX_TERM_JUMP, 1 + MAX_TERM_STEP] {
+        assert_eq!(hear_term(far).term, far);
+    }
+}
+
+/// The primary that holds a lease at the end, and its term.
+fn holder_and_term(sim: &Sim) -> Option<(usize, u64)> {
+    sim.holder().map(|holder| (holder, term_of(sim, holder)))
+}
+
+/// Starts a voter other than the primary again with `by` added to the term that it stored, as a voter that took a term
+/// far ahead, from a forged message or as an older build that took any term: the one `after` the primary in the list.
+/// Returns how the primary and its term changed in the minute after.
+fn comes_back_ahead(seed: u64, after: usize, by: u64) -> Vec<Option<(usize, u64)>> {
+    let mut sim = Sim::new(seed, Chaos { drift: 0, ..THREE });
+    // Only the voter that comes back changes anything.
+    sim.crashes_after_storing = false;
+    run_for(&mut sim, 5_000);
+    let before = holder_and_term(&sim);
+    let (holder, _) = before.unwrap_or_else(|| panic!("seed {seed}: nobody is the primary"));
+    let voter = (holder + after) % sim.slots.len();
+    down(&mut sim, voter);
+    run_for(&mut sim, 100);
+    sim.slots[voter].stored.term += by;
+    sim.slots[voter].down_until = sim.now;
+    let mut changes = vec![before];
+    for _ in 0..6_000 {
+        run_for(&mut sim, 10);
+        let now = holder_and_term(&sim);
+        if changes.last() != Some(&now) {
+            changes.push(now);
+        }
+    }
+    changes
+}
+
+/// A voter that comes back with a term far ahead, but within what elections could raise it, makes the primary step
+/// down once: the others take its term at once, one of them is elected in the next, and keeps its role from then on.
+#[test]
+fn a_voter_far_ahead_makes_the_primary_step_down_once() {
+    for seed in 0..runs() {
+        for after in [1, 2] {
+            let changes = comes_back_ahead(seed, after, 1_000_000_000);
+            let primaries: Vec<_> = changes.iter().flatten().collect();
+            assert_eq!(
+                primaries.len(),
+                2,
+                "seed {seed}, after {after}: {changes:?}"
+            );
+            assert!(primaries[1].1 > 1_000_000_000, "seed {seed}: {changes:?}");
+            assert!(
+                changes.last().unwrap().is_some(),
+                "seed {seed}: {changes:?}"
+            );
+        }
+    }
+}
+
+/// A voter that comes back with a term further ahead than elections could raise it is ignored: the primary keeps its
+/// role and its term all the time.
+#[test]
+fn a_voter_beyond_reach_doesnt_disturb_the_primary() {
+    for seed in 0..runs() {
+        for after in [1, 2] {
+            let changes = comes_back_ahead(seed, after, 2 * MAX_TERM_STEP);
+            assert_eq!(changes.len(), 1, "seed {seed}, after {after}: {changes:?}");
+        }
     }
 }
 
@@ -162,5 +258,7 @@ fn a_voter_that_was_away_catches_up_with_terms_far_ahead() {
         run_for(&mut sim, 100);
         waited += 100;
     }
+    let holder = sim.holder().unwrap();
+    assert!(sim.slots[holder].history.term > away + 2 * MAX_TERM_JUMP);
     assert!(term_of(&sim, 4) > away + 2 * MAX_TERM_JUMP);
 }

@@ -29,6 +29,7 @@ use super::{
 };
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
+mod far_terms;
 #[cfg(unix)]
 mod forced_failover;
 mod handover_crash;
@@ -640,7 +641,7 @@ async fn replication_is_refused_where_it_cannot_work() {
 
     let primary_directory = data_directory();
     let primary = Server::start(primary_directory.path(), &primary_settings()).await;
-    let answers = ask(primary.address, &["REPLICATE 3 4"]).await;
+    let answers = ask(primary.address, &["REPLICATE 4 5"]).await;
     assert!(
         answers[0].starts_with("ERR REPLICATION_VERSION "),
         "{}",
@@ -653,7 +654,7 @@ async fn replication_is_refused_where_it_cannot_work() {
     );
     // A replica that speaks more versions gets the highest that both speak.
     let answers = ask(primary.address, &["REPLICATE 1 5"]).await;
-    assert!(answers[0].starts_with("OK 2 "), "{}", answers[0]);
+    assert!(answers[0].starts_with("OK 3 "), "{}", answers[0]);
 
     // A replica doesn't send to others, and says where its primary is.
     let replica_directory = data_directory();

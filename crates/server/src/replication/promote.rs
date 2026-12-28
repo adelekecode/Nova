@@ -600,13 +600,18 @@ impl Hub {
         let at = Position::new(self.engine.durable_position()?.unwrap_or(0));
         let mut promoted = state.clone();
         let term = if let Some((number, id)) = elected {
+            #[cfg(test)]
+            self.refuse_as_an_older_build(&promoted.terms, number)?;
             promoted
                 .terms
                 .begin_numbered(number, id, at)
                 .map_err(|error| anyhow::anyhow!(error))?
         } else {
             let id = TermId::random().context("the system has no random numbers")?;
-            promoted.terms.begin(id, at)
+            promoted
+                .terms
+                .begin(id, at)
+                .map_err(|error| anyhow::anyhow!(error))?
         };
         promoted.role = Role::Primary;
         promoted.handing_over_to = None;
@@ -1123,6 +1128,23 @@ impl Hub {
             .promotion_crashes_after
             .load(std::sync::atomic::Ordering::Relaxed);
         anyhow::ensure!(crashes != point, CRASH);
+        Ok(())
+    }
+
+    /// Refuses the voters' term as a build before version 3 of the protocol did, when tests make this server speak
+    /// only earlier versions: it took a list of terms that rises by more than `MAX_TERM_JUMP` at once for damage.
+    #[cfg(test)]
+    fn refuse_as_an_older_build(&self, terms: &Terms, number: u64) -> anyhow::Result<()> {
+        let speaks = *self
+            .test
+            .speaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let older = speaks.is_some_and(|speaks| speaks.highest < super::FAR_TERMS_VERSION);
+        anyhow::ensure!(
+            !older || number.saturating_sub(terms.last().number) <= nova_replication::MAX_TERM_JUMP,
+            "the voters chose a term whose number doesn't follow the last term of this server"
+        );
         Ok(())
     }
 }

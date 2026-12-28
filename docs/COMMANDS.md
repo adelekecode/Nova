@@ -552,6 +552,11 @@ says to upgrade the replica. Such a replica keeps its data, answers reads with i
 connection. Once it runs the primary's version or a later one, it follows by itself. Nothing has to be done on the
 primary. `REPLICA` and `/status` on the replica show the refusal as its last failure until then.
 
+With automatic failover, a primary may have taken over in a term far above the one before, after many elections that
+nobody won. Its terms then rise by more than 1,000 at once, which builds before version 3 of the replication protocol
+took for damage, so such a primary refuses an older replica with `REPLICATION_VERSION`, which says to upgrade it. As
+above, the replica keeps its data and follows by itself once it is upgraded.
+
 ### What a client sees on a replica
 
 The primary confirms a write before any replica has it, as Redis does. So what a client reads depends on where it reads:

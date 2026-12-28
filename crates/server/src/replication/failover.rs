@@ -28,7 +28,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use nova_replication::{
-    Position, Role, StreamId, TermId,
+    MAX_TERM, NO_TERM_LEFT, Position, Role, StreamId, TermId,
     failover::{
         Envelope, History, Millis, Node, Output, Reason, Setup, Timing, VOTES_FILE_NAME,
         VoterMessage, VotersChecksum, Votes, decode_voter, encode_voter,
@@ -1782,6 +1782,17 @@ fn note(
         .next()
         .cloned();
     if let Some(text) = other_version {
+        report.failing = Some(text);
+        return;
+    }
+    if report.term >= MAX_TERM {
+        let text = format!(
+            "{NO_TERM_LEFT}, and this voter's term is {}, so it takes part in no election",
+            report.term
+        );
+        if report.failing.as_deref() != Some(text.as_str()) {
+            warn!(term = report.term, "{text}");
+        }
         report.failing = Some(text);
         return;
     }

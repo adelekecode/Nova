@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
-use crate::Position;
+use crate::{Position, Term, Terms};
 
 mod slow_trials;
 mod terms;
@@ -138,6 +138,8 @@ struct Sim {
     elections_won: u64,
     /// Whether a voter that wins a term must have every write that a primary confirmed.
     winners_keep_writes: bool,
+    /// Whether a voter may crash right after it stores its votes.
+    crashes_after_storing: bool,
     /// A mistake of the server, not of its voter: a new primary confirms writes before its term is stored.
     confirm_before_stored: bool,
 }
@@ -215,6 +217,7 @@ impl Sim {
             confirmed: History::default(),
             elections_won: 0,
             winners_keep_writes: false,
+            crashes_after_storing: true,
             confirm_before_stored: false,
         };
         for voter in 0..chaos.voters {
@@ -450,7 +453,7 @@ impl Sim {
                 Output::Store(stored) => {
                     self.slots[voter].stored = stored;
                     // A crash right after storing loses what would have followed.
-                    if self.random.chance(2_000) {
+                    if self.crashes_after_storing && self.random.chance(2_000) {
                         let pause = 100 + self.random.below(3_000);
                         let slot = &mut self.slots[voter];
                         slot.node = None;
@@ -507,7 +510,10 @@ impl Sim {
                     }
                     self.winners.insert(term, voter);
                     self.elections_won += 1;
-                    if self.slots[voter].takeover_fails {
+                    // Like the server, which begins the term after its history's last, or fails to take over.
+                    if self.slots[voter].takeover_fails
+                        || !can_begin(self.slots[voter].history.term, term)
+                    {
                         let clock = self.slots[voter].clock(self.now);
                         let out = self.slots[voter].node.as_mut().unwrap().release(clock);
                         self.carry_out(voter, out)?;
@@ -621,6 +627,19 @@ impl Sim {
                     .holds_lease(slot.clock(self.now))
         })
     }
+}
+
+/// Whether a server whose last term is `last` can begin `term`, which the voters elected it in, by the rule that its
+/// server applies.
+fn can_begin(last: u64, term: u64) -> bool {
+    let id = TermId::from_bytes([3; 16]);
+    let history = Term {
+        number: last.max(1),
+        id,
+        start: Position::ZERO,
+    };
+    Terms::new(vec![history])
+        .is_ok_and(|mut terms| terms.begin_numbered(term, id, Position::ZERO).is_ok())
 }
 
 /// Runs one simulation, and returns what went wrong, if anything.

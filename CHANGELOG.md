@@ -550,6 +550,17 @@ Nova has not had a release yet.
   the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
   the error says that failover may be off after a restart that follows a loss of power.
 
+- **A group with automatic failover whose takeovers failed many times in a row gets a primary again by itself.** Each
+  election that nobody can finish raises the voters' term, and a server could begin a term only up to 1,000 above its
+  last one. Once the voters' term was further ahead, every server they elected failed to take over, and the group stayed
+  without a primary. Now a server begins any term that the voters elect it in, up to 2^63. A group in that state gets
+  out once one server with data runs this version, in any order of the updates, with nothing done by hand. Its terms
+  then rise far at once, so it writes version 3 of `REPLICATION`, which earlier builds refuse as newer, and it refuses
+  replicas of earlier builds with `REPLICATION_VERSION`, which says to upgrade them: they follow by themselves once
+  upgraded. A voter ignores a message whose term is more than 2^32 above what it knows, which no election reaches, so
+  that a damaged or forged one can neither use up the terms nor make the primary step down, and a list of terms that
+  rises that far at once is damaged. At the last term, `REPLICA` and the log say that the terms have run out.
+
 - **A replica that can't store its new role doesn't stand for primary.** It first writes a small file next to
   `REPLICATION` and makes it durable: when its voter starts, while it hears no primary, and before `REPLICA PROMOTE`
   asks the primary to hand over. While that fails, as on a full disk, it doesn't stand, `REPLICA PROMOTE` fails and

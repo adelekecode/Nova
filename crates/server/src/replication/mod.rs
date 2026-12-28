@@ -63,9 +63,13 @@ pub use successor::announce;
 
 /// The lowest and the highest version of the protocol that this server speaks. The two sides send messages in the
 /// highest version that both speak.
-/// Version 2 adds `SUCCESSOR`, with which a new primary tells the old one.
+/// Version 2 adds `SUCCESSOR`, with which a new primary tells the old one. Version 3 adds lists of terms whose numbers
+/// rise by more than [`nova_replication::MAX_TERM_JUMP`] at once, after elections that nobody won, which earlier
+/// versions took for damage.
 const LOWEST_VERSION: u32 = 1;
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+/// The first version with lists of terms that rise far.
+pub(super) const FAR_TERMS_VERSION: u32 = 3;
 /// A primary sends to at most this many replicas at once.
 const MAX_REPLICAS: usize = 8;
 /// The default of `replication_log_bytes`, unless a tenth of the disk is less.
@@ -1453,6 +1457,18 @@ impl Hub {
             ));
         }
         let state = self.lock_state();
+        if version < FAR_TERMS_VERSION && state.terms.rise_far() {
+            return Err(Refusal::new(
+                "REPLICATION_VERSION",
+                format!(
+                    "the replica speaks {} of replication, and the terms of this primary rose by more than {} at once, \
+                     after elections that nobody won, which only version {FAR_TERMS_VERSION} and later can send. \
+                     Upgrade the replica",
+                    versions_text(lowest, highest),
+                    nova_replication::MAX_TERM_JUMP,
+                ),
+            ));
+        }
         // A server that handed over and waits lets replicas in, so that the one it waited for can say that it didn't
         // take over, and a new primary that it took over. Their first message decides.
         let waits = state.role == Role::HandingOver

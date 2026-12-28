@@ -4,7 +4,9 @@ use super::*;
 
 fn terms() -> Terms {
     let mut terms = Terms::first(TermId::from_bytes([1; 16]));
-    terms.begin(TermId::from_bytes([2; 16]), Position::new(48_210));
+    terms
+        .begin(TermId::from_bytes([2; 16]), Position::new(48_210))
+        .unwrap();
     terms
 }
 
