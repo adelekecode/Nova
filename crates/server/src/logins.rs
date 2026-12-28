@@ -4,7 +4,7 @@
 //! notice nothing.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
@@ -43,7 +43,7 @@ const ADDRESS: Level = Level {
     period: PERIOD,
 };
 /// What all addresses of a network may try together: ten times as much. Whoever has many addresses of one network
-/// gets no more than that.
+/// gets no more than that. Private addresses have no such budget, since those of a network aren't one customer there.
 const NETWORK: Level = Level {
     budget: 10 * BUDGET,
     period: Duration::from_millis(100),
@@ -52,7 +52,7 @@ const NETWORK: Level = Level {
 /// the network that has the most. Networks without a place share a budget.
 const MAX_ORIGINS: usize = if cfg!(test) { 1_000 } else { 10_000 };
 /// How long an address from which a user logged in only needs its own budget, and not that of its network.
-const KNOWN_FOR: Duration = Duration::from_secs(60 * 60);
+const KNOWN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How many wrong passwords are remembered for each address.
 const MAX_REMEMBERED: usize = 8;
 /// How often there is a message about wrong passwords from one address.
@@ -98,10 +98,25 @@ impl Origin {
             IpAddr::V4(address) => IpAddr::V4(Ipv4Addr::from_bits(address.to_bits() >> 8 << 8)),
         })
     }
+
+    /// Whether it is an address of the same machine, or of a private network, which nobody elsewhere can have.
+    fn is_private(self) -> bool {
+        match self.0 {
+            // The first 64 bits of `::1` are zeros.
+            IpAddr::V6(address) => {
+                address.is_unspecified()
+                    || address.is_unique_local()
+                    || address.is_unicast_link_local()
+            }
+            IpAddr::V4(address) => {
+                address.is_private() || address.is_loopback() || address.is_link_local()
+            }
+        }
+    }
 }
 
-/// Addresses that likely belong to the same customer of a provider.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// Addresses that likely belong to the same customer of a provider, as the first of them.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Network(IpAddr);
 
 impl fmt::Display for Origin {
@@ -210,7 +225,7 @@ pub struct Fingerprint(Digest);
 
 #[derive(Default)]
 struct State {
-    origins: HashMap<Origin, Attempts>,
+    origins: Origins,
     networks: HashMap<Network, Attempts>,
     /// Of all networks for which there was no place.
     others: Option<Attempts>,
@@ -218,6 +233,76 @@ struct State {
     known: HashMap<Origin, Instant>,
     cleaned: Option<Instant>,
     networks_cleaned: Option<Instant>,
+}
+
+/// The attempts of each address, and which network has the most addresses here. Whoever has many addresses makes a new
+/// one take the place of another each time, while other logins wait. So that takes a few steps, and doesn't go through
+/// all of them.
+#[derive(Default)]
+struct Origins {
+    /// Sorted, so those of a network are next to each other.
+    attempts: BTreeMap<Origin, Attempts>,
+    counts: HashMap<Network, usize>,
+    /// The same counts, with the most addresses last.
+    by_count: BTreeSet<(usize, Network)>,
+}
+
+impl Origins {
+    fn len(&self) -> usize {
+        self.attempts.len()
+    }
+
+    fn contains(&self, origin: Origin) -> bool {
+        self.attempts.contains_key(&origin)
+    }
+
+    /// Returns the attempts of an address, which begin now if there are none.
+    fn get_or_add(&mut self, origin: Origin, now: Instant) -> &mut Attempts {
+        if !self.contains(origin) {
+            self.count(origin.network(), |count| count + 1);
+        }
+        self.attempts
+            .entry(origin)
+            .or_insert_with(|| Attempts::new(now))
+    }
+
+    /// Forgets an address of the network that has the most, so that a new one has a place. Whoever has many addresses
+    /// then loses some of theirs, and a newcomer from elsewhere is never held up by them. Its network still counts what
+    /// they try.
+    fn forget_from_fullest_network(&mut self) {
+        let Some(&(_, network)) = self.by_count.last() else {
+            return;
+        };
+        let forgotten = self.attempts.range(Origin(network.0)..).next();
+        if let Some(origin) = forgotten.map(|(origin, _)| *origin) {
+            self.attempts.remove(&origin);
+            self.count(origin.network(), |count| count - 1);
+        }
+    }
+
+    /// Forgets all addresses whose attempts don't matter anymore. This goes through all of them.
+    fn clean(&mut self, now: Instant) {
+        self.attempts
+            .retain(|_, attempts| !attempts.can_be_forgotten(now));
+        self.counts.clear();
+        for origin in self.attempts.keys() {
+            *self.counts.entry(origin.network()).or_default() += 1;
+        }
+        let counts = self.counts.iter();
+        self.by_count = counts.map(|(network, count)| (*count, *network)).collect();
+    }
+
+    fn count(&mut self, network: Network, change: impl FnOnce(usize) -> usize) {
+        let before = self.counts.get(&network).copied().unwrap_or(0);
+        let after = change(before);
+        self.by_count.remove(&(before, network));
+        if after == 0 {
+            self.counts.remove(&network);
+        } else {
+            self.counts.insert(network, after);
+            self.by_count.insert((after, network));
+        }
+    }
 }
 
 /// How much can be tried at once, and how fast it comes back.
@@ -363,7 +448,7 @@ impl Logins {
         let State {
             origins, others, ..
         } = &mut *state;
-        for attempts in origins.values_mut().chain(others) {
+        for attempts in origins.attempts.values_mut().chain(others) {
             attempts.remembered.clear();
         }
         drop(state);
@@ -527,8 +612,8 @@ impl Logins {
         self.with_both(origin, now, |attempts, _| change(attempts))
     }
 
-    /// Changes the attempts of an address, and those of its network, unless a user logged in from that address in the
-    /// last hour.
+    /// Changes the attempts of an address, and those of its network, unless the address is private, or a user logged in
+    /// from it in the last day.
     fn with_both<T>(
         &self,
         origin: Origin,
@@ -544,20 +629,20 @@ impl Logins {
             cleaned,
             networks_cleaned,
         } = &mut *state;
-        if origins.len() >= MAX_ORIGINS && !origins.contains_key(&origin) {
+        if origins.len() >= MAX_ORIGINS && !origins.contains(origin) {
             if cleaned.is_none_or(|cleaned| now.duration_since(cleaned) >= PERIOD) {
                 *cleaned = Some(now);
-                origins.retain(|_, attempts| !attempts.can_be_forgotten(now));
+                origins.clean(now);
             }
             if origins.len() >= MAX_ORIGINS {
-                forget_from_fullest_network(origins);
+                origins.forget_from_fullest_network();
             }
         }
-        let attempts = origins.entry(origin).or_insert_with(|| Attempts::new(now));
-        if known
+        let attempts = origins.get_or_add(origin, now);
+        let is_known = known
             .get(&origin)
-            .is_some_and(|at| now.duration_since(*at) < KNOWN_FOR)
-        {
+            .is_some_and(|at| now.duration_since(*at) < KNOWN_FOR);
+        if is_known || origin.is_private() {
             return change(attempts, None);
         }
         let network = origin.network();
@@ -582,25 +667,6 @@ impl Logins {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// Forgets an address of the network that has the most addresses, so that a new one has a place. Whoever has many
-/// addresses then loses some of theirs, and a newcomer from elsewhere is never held up by them. Its network still
-/// counts what they try.
-fn forget_from_fullest_network(origins: &mut HashMap<Origin, Attempts>) {
-    let mut counts: HashMap<Network, usize> = HashMap::new();
-    for origin in origins.keys() {
-        *counts.entry(origin.network()).or_default() += 1;
-    }
-    let fullest = counts
-        .into_iter()
-        .max_by_key(|(_, count)| *count)
-        .map(|(network, _)| network);
-    let forgotten = fullest.and_then(|fullest| {
-        let mut origins = origins.keys();
-        origins.find(|origin| origin.network() == fullest).copied()
-    });
-    forgotten.map(|forgotten| origins.remove(&forgotten));
 }
 
 /// What the connections of one user hold together, and its limits for that.
@@ -1126,6 +1192,126 @@ mod tests {
         assert!(matches!(decision, Decision::Wait(wait) if wait == NETWORK.period));
         let decision = logins.decide(origin("2001:db9::1"), digest, now);
         assert!(matches!(decision, Decision::Refuse));
+    }
+
+    /// In a private network, many machines have addresses next to each other. Some with a wrong password must not hold up
+    /// the others, so only each address has a budget there.
+    #[tokio::test(start_paused = true)]
+    async fn private_networks_have_no_budget_together() {
+        let private = [
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "::ffff:10.0.0.1",
+            "::1",
+            "fc00::1",
+            "fdff::1",
+            "fe80::1",
+        ];
+        for address in private {
+            assert!(origin(address).is_private(), "{address}");
+        }
+        for address in [
+            "1.1.1.1",
+            "172.32.0.1",
+            "192.169.0.1",
+            "::ffff:1.1.1.1",
+            "2001:db8::1",
+            "0:0:0:1::1",
+        ] {
+            assert!(!origin(address).is_private(), "{address}");
+        }
+
+        let logins = logins();
+        for machine in 1..=50 {
+            exhaust(&logins, &format!("10.0.0.{machine}"));
+        }
+        assert_eq!(
+            attempt(&logins, "10.0.0.200", RIGHT).await,
+            (Ok(Rights::ALL), 0)
+        );
+        // Each still has its own.
+        let waited = attempt(&logins, "10.0.0.1", RIGHT).await;
+        assert_eq!(waited, (Ok(Rights::ALL), 1_000));
+        assert!(logins.lock().networks.is_empty());
+    }
+
+    /// A server that logged in and connects again later the same day isn't held up by others of its network.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_is_known_for_a_day() {
+        let logins = logins();
+        let from = "2001:db8:0:1::1";
+        assert_eq!(attempt(&logins, from, RIGHT).await, (Ok(Rights::ALL), 0));
+        let use_up_network = || {
+            for number in 0..2 * NETWORK.budget {
+                let address = Ipv6Addr::from_bits(0x2001_0db8 << 96 | u128::from(number + 9) << 64);
+                let digest = digest(&logins.key, "", &hash(&number.to_string()));
+                logins.decide(Origin::new(IpAddr::V6(address)), digest, Instant::now());
+            }
+        };
+        sleep(KNOWN_FOR - PERIOD).await;
+        use_up_network();
+        assert_eq!(attempt(&logins, from, RIGHT).await, (Ok(Rights::ALL), 0));
+        // That made it known again.
+        sleep(KNOWN_FOR).await;
+        use_up_network();
+        let (result, waited) = attempt(&logins, from, RIGHT).await;
+        assert!(result.is_err() || waited > 0);
+    }
+
+    /// The counts of networks stay right, and a new address takes the place of one from the fullest.
+    #[test]
+    fn the_fullest_network_gives_up_a_place() {
+        let now = Instant::now();
+        let mut origins = Origins::default();
+        let check = |origins: &Origins| {
+            let mut counts: HashMap<Network, usize> = HashMap::new();
+            for origin in origins.attempts.keys() {
+                *counts.entry(origin.network()).or_default() += 1;
+            }
+            assert_eq!(origins.counts, counts);
+            let by_count = counts.iter().map(|(network, count)| (*count, *network));
+            assert_eq!(origins.by_count, by_count.collect());
+        };
+        origins.forget_from_fullest_network();
+        let addresses = [
+            "1.1.1.1",
+            "2.2.2.1",
+            "2.2.2.2",
+            "2.2.2.3",
+            "2.2.3.1",
+            "2001:db8::1",
+            "2001:db8:0:1::1",
+        ];
+        for address in addresses {
+            origins.get_or_add(origin(address), now).full_at = now + PERIOD;
+            // Twice is the same as once.
+            origins.get_or_add(origin(address), now);
+            check(&origins);
+        }
+        assert_eq!(origins.len(), addresses.len());
+        origins.forget_from_fullest_network();
+        check(&origins);
+        let left = origins
+            .attempts
+            .keys()
+            .filter(|left| left.network() == origin("2.2.2.1").network());
+        assert_eq!(left.count(), 2);
+        assert!(origins.contains(origin("1.1.1.1")) && origins.contains(origin("2.2.3.1")));
+
+        origins.get_or_add(origin("1.1.1.2"), now + PERIOD).full_at = now + PERIOD * 9;
+        origins.clean(now + PERIOD);
+        check(&origins);
+        assert_eq!(
+            origins.attempts.keys().collect::<Vec<_>>(),
+            [&origin("1.1.1.2")]
+        );
+        origins.forget_from_fullest_network();
+        check(&origins);
+        assert_eq!(origins.len(), 0);
     }
 
     #[test]
