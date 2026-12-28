@@ -48,8 +48,10 @@ The body has one point on each line: a series, a time in milliseconds since 1970
 - If a series has several values for the same time, the last one counts.
 - Times such as `now` aren't allowed, because sending the same request again would then store other points.
 
-**Sending the same request again is always safe.** Do that after `503`, and if the connection ended before the answer.
-Nova stores a body in parts of up to 32 KiB, so some of the points can be there already.
+**Send the same request again** after `503`, and if the connection ended before the answer. Points that are stored
+already don't change by that. But a value that somebody else wrote for the same time meanwhile is replaced, and a point
+that was deleted meanwhile is back, so let one program write each series. Nova stores a body in parts of up to 32 KiB,
+so some of the points can be there already.
 
 If a point would create more series than a [limit](OPERATIONS.md#configuration-file) allows, the points of all other
 series are still stored, and the error says how many:

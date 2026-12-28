@@ -65,7 +65,9 @@ Conditions compare a label with a value (`=`, `!=`), compare its whole value wit
 - nothing, for all points
 - `FIRST <count>` or `LAST <count>`, for the oldest or the most recent points of each series
 - `MIN`, `MAX`, `SUM`, `COUNT`, `AVG`, or `RATE`, for one value per series. `RATE` is the increase per
-  second of a counter. `EVERY <ms>` gives one value for each period, at the time it starts.
+  second of a counter. `EVERY <ms>` gives one value for each period that has points, at the time it starts. Periods
+  without points are left out. They begin at whole multiples of their length since 1970, so the first can begin before
+  `<start-ms>`. It still only counts points from then on.
   `BY <label>,...` combines the series with the same values for these labels, and `COMBINED` combines all.
 
 **The last digits of `SUM` and `AVG` can change**, because Nova adds up large amounts of data in parts, and these parts
@@ -119,10 +121,11 @@ the error `INCOMPLETE`, also those of the following commands. `RANGE`, and comma
 no other way to say this, and come without the points that can't be read. With `AGGREGATION`, `TS.RANGE` and
 `TS.MRANGE` also leave out each bucket that lacks some of them, rather than answer a sum that is too small.
 
-A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather
-than answered in part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default four run
-at once, and others wait. [RFC 0005](rfcs/0005-serving-queries.md) describes the commands, and
-[RFC 0002](rfcs/0002-query-semantics.md) defines every result.
+A query sees all data as it was at one moment, and writes continue while it runs. It is refused, rather than answered in
+part, if it needs more than the [limits](OPERATIONS.md#configuration-file) allow. By default, [one fewer than the
+machine has cores](OPERATIONS.md#queries-at-once) run at once, but at least four, and others wait. [RFC
+0005](rfcs/0005-serving-queries.md) describes the commands, and [RFC 0002](rfcs/0002-query-semantics.md) defines every
+result.
 
 ## Lists
 
@@ -650,7 +653,7 @@ an error.
   copied before a forced promotion, it writes them to a file of their own in the directory `replaced` of its data
   directory, such as `replaced/3-20261216T104500Z.changes`, and gets a new copy of the other server's data. The answer
   is `OK`, then how many changes and points there are, over which time, and the name of the file. The log says the
-  same. Until the copy is in place, which needs a restart as for any replica, this server doesn't stand by itself, and
+  same. Until the copy is in place, for which this server starts again by itself, it doesn't stand by itself, and
   `REPLICA PROMOTE` is refused. `REPLICA PROMOTE FORCE` or `ALONE` makes it the primary with the data that it has, also
   while it receives the copy: the copy is dropped, and the file of changes is renamed to end in `.restored`, since the
   data has them again. The answer says what is lost, such as `OK this server goes on with its own data, up to position
@@ -788,8 +791,34 @@ user may do: without the [right](OPERATIONS.md#users), a command still gets `NOP
 
 ## Formats and limits
 
-Commands and responses are newline-delimited. On the same port, Nova also speaks the [protocol of
-Redis](REDIS.md), in which commands are sent as lists of arguments.
+### How a connection works
+
+Commands and answers are lines of UTF-8 that end with a line break. **Each command gets exactly one line as its
+answer**, in the order of the commands:
+
+- Names of commands can have small letters, spaces around a command don't matter, and a line may end with `\r\n`. An
+  empty line is an unknown command, and gets an answer too.
+- **The first byte decides the protocol for the whole connection.** With `*`, it is the [protocol of
+  Redis](REDIS.md), in which commands are sent as lists of arguments. Otherwise, it is this one.
+- **A client can send many commands before it reads the answers.** That is much faster than waiting for each one, and
+  Nova stores writes that arrive together in one go. Read the answers meanwhile: once 16 MiB of them wait for a client,
+  Nova reads no more of its commands, and closes the connection if it takes none of them for 60 seconds.
+- An error is an answer like any other, and the commands after it are carried out. A few close the connection, since
+  Nova can't tell where the next command begins: `REQUEST_TOO_LARGE` and `INVALID_TEXT`, and those below that say so.
+- One line can come without a command: `IDLE_TIMEOUT`, right before Nova closes a connection that was idle. So if a
+  client finds it in place of an answer, its command wasn't carried out.
+
+### Numbers
+
+- **Times** are whole numbers of milliseconds since 1970, from -9223372036854775808 to 9223372036854775807. Nova can't
+  know that a program sent seconds: such points are in January 1970, and with a [limit](#retention) they are gone at
+  once.
+- **Values** are 64-bit floating-point numbers, such as `42`, `-0.5`, `.5`, and `1e300`. `NaN`, `inf`, and `-inf` are
+  values too, and so is `infinity`, in any case. A number that is too large for 64 bits becomes `inf`.
+- **Answers** have the shortest digits that give the same value again, and `NaN`, `inf`, and `-inf`. `QUERY` writes very
+  large and small numbers as `1e300`, and `RANGE` writes all of their digits.
+
+### Limits
 
 **The name of the metric and all labels have at most 12,288 bytes together, where each label counts two more. There are
 at most 256 labels.** A single name or value has no limit of its own. That is about the length of the series as it is
@@ -856,8 +885,24 @@ inside a batch use the last value in command order. A batch must fit in one 32 K
 each point takes 18 bytes plus its metric name and labels: about 1,200 points with 9-character names.
 That is usually reached long before the limit on requests.
 
+### Errors
+
 Failures respond with `ERR <CODE> <message>`, where `<CODE>` is a stable, machine-readable
-identifier that a client can match on without parsing the human-readable message:
+identifier that a client can match on without parsing the human-readable message. For a program that writes, there are
+four kinds:
+
+| Codes | What to do with the points |
+| --- | --- |
+| `DISK_FULL`, `MEMORY_LIMIT`, `MEMORY_SHORT`, `TOO_MANY_CONNECTIONS`, `TOO_MANY_ATTEMPTS`, `IDLE_TIMEOUT` | Nothing of this command was stored. Keep them, and send them again after a pause that grows |
+| `READ_ONLY`, `REPLACED` | Nothing was stored. Send them to the primary, which the message names |
+| `NO_MAJORITY`, `IO`, and a connection that ends before the answer | They may be stored. Keep them, and send them again after a pause |
+| All others | Sending the same again doesn't help. Correct what the message says |
+
+Sending points again changes nothing if they were stored. But if somebody else wrote another value for the same time
+meanwhile, or deleted the point, the repeated write replaces that. So let one program write each series, and send points
+in their order.
+
+All codes:
 
 | Code | Meaning |
 | --- | --- |
@@ -915,9 +960,9 @@ identifier that a client can match on without parsing the human-readable message
 | `HTTP_NOT_SUPPORTED` | An HTTP request arrived. The connection is closed. [`http_listen`](HTTP.md) adds an address for HTTP |
 | `TLS_NEEDED` | The connection isn't encrypted, but [has to be](OPERATIONS.md#encryption) on this address. It is closed |
 | `TLS_NOT_SUPPORTED` | An encrypted connection arrived at an address for others. It is closed. [`tls_listen`](OPERATIONS.md#encryption) adds an address for it |
-| `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit |
+| `REQUEST_TOO_LARGE` | A request exceeded the configured byte limit. It wasn't carried out, and the connection is closed |
 | `MEMORY_LIMIT` | The rest of a long request didn't arrive for as long as [`client_idle_timeout_ms`](OPERATIONS.md#configuration-file), while others needed its memory. It was not carried out, and the connection is closed |
-| `INVALID_TEXT` | The request isn't valid UTF-8 |
+| `INVALID_TEXT` | The request isn't valid UTF-8. It wasn't carried out, and the connection is closed |
 | `NOAUTH` | The command needs a login, or the client took too long to log in |
 | `WRONGPASS` | The user or the password is wrong |
 | `NOPERM` | The user doesn't have the [right](OPERATIONS.md#users) that the command needs |
@@ -929,7 +974,7 @@ identifier that a client can match on without parsing the human-readable message
 | `FORBIDDEN_ORIGIN` | A web page sent a request over [HTTP](HTTP.md#web-pages), which isn't allowed |
 | `SERIES_REFUSED` | Nova can't store some of the series that [Prometheus](PROMETHEUS.md#series-that-nova-refuses) sent. All others are stored |
 | `TIMEOUT` | The client took too long to send its request over HTTP |
-| `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection |
+| `IDLE_TIMEOUT` | The client was idle for longer than the idle timeout, and another one needed its connection. It comes without a command, and the connection is closed |
 | `CORRUPT` | A [segment](OPERATIONS.md#repairing-damaged-segments) or another file of the database is damaged and needs a repair. The answer to a read or a write names the file, and the server's log says where it is |
 | `INCOMPLETE` | Points that the query needs can't be [read](OPERATIONS.md#repairing-damaged-segments), and the server is set to refuse such answers with `incomplete_answers` |
 | `IO` | Reading or writing a file failed. The answer to a read or a write names the file, and the server's log says where it is |

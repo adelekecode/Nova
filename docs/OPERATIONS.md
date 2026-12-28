@@ -206,7 +206,8 @@ a second copy, `DELETIONS.2`, and writes a missing or damaged one again from the
 restore the data directory from a backup. Earlier builds refuse to open such a database.
 
 Deleting doesn't reach copies: older backups, and the originals that [`repair`](#repairing-damaged-segments) keeps,
-still have the points. Delete those yourself if you have to.
+still have the points. Delete those yourself if you have to. [This
+list](guides/deleting.md#if-somebody-asks-you-to-delete-their-data) has every place.
 [RFC 0013](rfcs/0013-deleting-points.md) has the details.
 
 ## On a network that you don't control
@@ -523,6 +524,25 @@ Nobody knows that certificate, so each client needs the file `cert.pem` as one t
 
 Building Nova with encryption needs a C compiler, which Rust needs on most systems anyway. Without one, build with
 `--no-default-features --features http`.
+
+### With Certbot
+
+Certbot's files can only be read by root, so the user `nova` needs a copy, also after each renewal. Certbot runs every
+program in this directory after a renewal. Save this as `/etc/letsencrypt/renewal-hooks/deploy/nova`, with your name in
+place of `nova.example`:
+
+```sh
+#!/bin/sh
+set -eu
+from=/etc/letsencrypt/live/nova.example
+install -o root -g nova -m 640 "$from/privkey.pem" /etc/nova/key.pem.new
+install -o root -g nova -m 640 "$from/fullchain.pem" /etc/nova/cert.pem.new
+mv /etc/nova/key.pem.new /etc/nova/key.pem
+mv /etc/nova/cert.pem.new /etc/nova/cert.pem
+```
+
+Make it executable with `sudo chmod 755`, and run it once by hand. Nova uses the new files [within 20
+seconds](#changes-without-a-restart).
 
 ## Changes without a restart
 
