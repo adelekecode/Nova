@@ -483,7 +483,7 @@ fn every_kind_of_limit_decides() {
 fn values_that_damaged_blocks_may_have_too_stay_until_they_can_go_together() {
     let places = Places::new();
     let setup = setup("1d");
-    let engine = setup.open(&places.data());
+    let engine = setup.open_with(&places.data(), keep_every_segment);
     let old = START - DAY;
     // Not everything in it has expired, so its damage counts.
     write_segment(&engine, "cpu", &[old - 2, old - 1, old, START]);
