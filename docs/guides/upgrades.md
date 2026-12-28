@@ -155,11 +155,11 @@ other replicas don't follow the new primary by themselves: send `REPLICA OF` to 
 
 The order is the same: first the replicas and the witness, one at a time, then the primary.
 
-When the primary stops, a replica that is already upgraded takes over within about 5 seconds, as after any failure. That
-can lose the last writes that only the old primary had. So **hand over first:** send `REPLICA PROMOTE` to an upgraded
-replica, which loses no confirmed write. The other replicas follow the new primary by themselves. Then upgrade the old
-primary. When it comes back, it follows the new primary by itself too. If it can't, it goes on refusing writes with
-`REPLACED`, and `REPLICA` on it says why in [`rejoin_failing`](../OPERATIONS.md#an-old-primary-after-a-takeover).
+When the primary stops, a replica that is already upgraded takes over, usually within 7 seconds, as after any failure.
+That can lose the last writes that only the old primary had. So **hand over first:** send `REPLICA PROMOTE` to an
+upgraded replica, which loses no confirmed write. The other replicas follow the new primary by themselves. Then upgrade
+the old primary. When it comes back, it follows the new primary by itself too. If it can't, it goes on refusing writes
+with `REPLACED`, and `REPLICA` on it says why in [`rejoin_failing`](../OPERATIONS.md#an-old-primary-after-a-takeover).
 
 Read the changelog for anything about voting: if the new version can't vote together with the old one, the changelog
 says what to do during the upgrade, such as setting `failover = "observe"` on all servers until they are all new.

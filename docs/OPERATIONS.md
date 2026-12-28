@@ -67,6 +67,9 @@ sudo systemctl restart nova-server  # after a change of /etc/nova/nova.toml
 sudo systemctl edit nova-server     # changes of the unit, which a newer version keeps
 ```
 
+The variable `RUST_LOG` sets how much Nova writes: `nova=info` is the default, `nova=warn` leaves out what is normal,
+and `nova=debug` adds details for a report about a fault.
+
 With `systemctl edit`, `MemoryMax=2G` gives Nova a limit, which it [follows by itself](#when-memory-gets-short). For a
 `data_dir` elsewhere, add that directory as `ReadWritePaths=`, and let it belong to `nova`. Files that the settings name,
 such as `password_file` or `tls_key_file`, have to be readable by the group `nova`: put them in `/etc/nova`, and let them
@@ -92,6 +95,10 @@ sudo systemctl disable --now nova-server
 sudo rm /etc/systemd/system/nova-server.service /usr/local/bin/nova-server /usr/local/bin/nova-cli
 sudo systemctl daemon-reload
 ```
+
+This also leaves the settings and passwords in `/etc/nova`, the user `nova`, changes that you made with `systemctl edit`
+in `/etc/systemd/system/nova-server.service.d`, and the unit `nova-server@.service` if you made one for a
+[witness](guides/pairs.md).
 
 ### With Docker
 
@@ -227,7 +234,7 @@ tls_cert_file = "/etc/nova/cert.pem"
 tls_key_file = "/etc/nova/key.pem"
 password_file = "/etc/nova/password"
 # Only if clients write or query over HTTP:
-# http_listen = "0.0.0.0:7480"
+# http_listen = "0.0.0.0:7424"
 # http_tls = true
 # Only for monitoring:
 # status_listen = "0.0.0.0:7423"
@@ -338,7 +345,7 @@ nobody can find the password with it.
 | --- | --- |
 | `read` | `RANGE`, `QUERY`, `EXPLAIN QUERY`, `LIST`, `TOP`, `MEMORY`, `INFO`, `RETENTION`, `ROLLUP`, and the commands of Redis that read |
 | `write` | `WRITE`, `BATCH`, `TS.ADD`, `TS.MADD`, and `TS.CREATE` |
-| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `EXPLAIN` before one of these three, `EXPLAIN MERGE`, `ROLLUP SET`, `ROLLUP REMOVE`, `AUDIT`, `BACKUP`, and `REPLICA` |
+| `admin` | `DELETE`, `RETENTION SET`, `RETENTION REMOVE`, `EXPLAIN` before one of these three, `EXPLAIN MERGE`, `ROLLUP SET`, `ROLLUP REMOVE`, `TS.CREATERULE`, `TS.DELETERULE`, `AUDIT`, `BACKUP`, and `REPLICA` |
 | `replicate` | `REPLICATE` and `VOTE`, which servers that replicate send to each other |
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
@@ -405,7 +412,7 @@ metrics = ["team_a_*", "shared_uptime"]
   selector, `TS.ADD`, `TS.MADD`, `TS.CREATE`, `TS.GET`, `TS.RANGE`, `TS.INFO`, `/v1/write`, and `/v1/query`. A batch
   with one such metric is refused whole.
 - What finds series by their labels finds only those of the user's metrics, as if there were no others, and counts
-  only those for its limits: `TS.MGET`, `TS.MRANGE`, every selector of PromQL, also in `count()` or `absent()`, and
+  only those for its limits: `TS.MGET`, `TS.MRANGE`, every selector of PromQL, also in `count()`, and
   `/prometheus/api/v1/series`, `labels`, and `label/<name>/values`. Lists and counts without a selector are of those
   metrics too: `LIST METRICS`, `LIST LABELS`, `LIST VALUES`, and `TOP`. Without a selector, `LIST LABELS`,
   `LIST VALUES`, `TOP LABELS`, and `TOP VALUES` go through every series of those metrics, which takes about as long as
@@ -591,6 +598,8 @@ scrape_configs:
       username: prometheus
       password_file: /etc/prometheus/nova-password
 ```
+
+With `status_tls = true`, add `scheme: https` to this job.
 
 By hand, `curl` asks for the password of the user `default`, or of any other with the right `read`:
 

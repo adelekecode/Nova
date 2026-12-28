@@ -1,8 +1,8 @@
 # Run two servers that take over from each other
 
 Two servers keep the same data, and a third one, the witness, only votes. When the server that takes writes, the
-primary, is gone, the other one takes over by itself within about 6 seconds. You can also hand over on purpose, such as
-for an update, and then no write is lost.
+primary, is gone, the other one takes over by itself, usually within 7 seconds. You can also hand over on purpose, such
+as for an update, and then no write is lost.
 
 **Automatic failover isn't ready to be relied on yet.** [RFC 0026](../rfcs/0026-automatic-failover.md) says what is
 missing. Replication and failover are off unless you turn them on. In any case, keep [backups](backups.md): a deletion

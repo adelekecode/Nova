@@ -49,7 +49,9 @@ curl --get http://127.0.0.1:7424/prometheus/api/v1/query --data-urlencode 'query
 | `status/buildinfo` | `GET` | |
 | `metadata`, `rules` | `GET` | They are always empty, because Nova has neither |
 
-[Prometheus describes them](https://prometheus.io/docs/prometheus/latest/querying/api/). In a few things, Nova differs:
+[Prometheus describes them](https://prometheus.io/docs/prometheus/latest/querying/api/). `lookback_delta` is how far
+back a point may be to still count as the value at a time, 5 minutes unless you say otherwise. In a few things, Nova
+differs:
 
 - **`start` and `end` have no effect on lists.** They show everything that is stored, also what has no points in this time.
 - **Labels that only [`TS.CREATE`](REDIS.md) stored** can't be used in PromQL, and aren't in lists.

@@ -136,7 +136,7 @@ Below `/prometheus/`, errors [look like those of Prometheus](PROMQL.md#errors).
 | 415 | The body is compressed, which isn't supported |
 | 422 | A limit doesn't allow it. Sending it again doesn't help |
 | 429 | Too many wrong passwords came from this address |
-| 500 | The server has a problem, such as a damaged file. Its log says more |
+| 500 | The server has a problem, such as a damaged file. Its log says more. `INCOMPLETE` is one too: the answer would lack points, and `incomplete_answers` is `"refuse"` |
 | 503 | **Try again later.** The server is busy, its disk is full, or it doesn't have room for more points at the moment. `Retry-After` says how many seconds to wait. **The codes `READ_ONLY` and `REPLACED` are different:** see below |
 
 **With [replicas](COMMANDS.md#replication), a write can reach the wrong server.** These answers have the status 503 too:
