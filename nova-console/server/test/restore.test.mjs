@@ -242,7 +242,7 @@ test("a backup that arrives damaged is asked for again before an older one is ta
   assert.match(log, new RegExp(`restored from its backup.*${newest}`));
 });
 
-test("only what the storage lists with its size counts as a backup", async () => {
+test("only what the storage lists with its size counts as a backup", async (t) => {
   const database = await databaseOf("unconfirmed", 1);
   await stopConsole();
   storage.mode = "forgetful";
@@ -250,6 +250,8 @@ test("only what the storage lists with its size counts as a backup", async () =>
   storage.mode = "normal";
   // Something that says yes to everything isn't a storage.
   const yes = createServer((request, answer) => (request.resume(), request.on("end", () => answer.end("<html>Welcome</html>")))).listen(4483, "127.0.0.1");
+  // Also after a failure, since an open port keeps the tests from ending.
+  t.after(() => yes.close());
   await once(yes, "listening");
   await assert.rejects(byHandWith({ BACKUP_URL: "http://127.0.0.1:4483" }, "backup", database.id), /isn't a storage that speaks S3/);
   yes.close();
@@ -384,7 +386,7 @@ test("a storage that refuses is told apart, and its owner can start empty", asyn
   assert.ok(!existsSync(folderOf(deleted)));
 });
 
-test("a database that had a backup waits for it, whatever the storage says", async () => {
+test("a database that had a backup waits for it, whatever the storage says", async (t) => {
   const databases = [await databaseOf("one", 1), await databaseOf("two", 2), await databaseOf("three", 3)];
   await stopConsole();
   for (const database of databases) await backUp(database);
@@ -406,6 +408,8 @@ test("a database that had a backup waits for it, whatever the storage says", asy
 
   // Another storage, which is there and has nothing. The log says it once, and not for each database.
   const other = await fakeStorage(4484, SECRET, withBackups.BACKUP_BUCKET);
+  // Also after a failure, since an open port keeps the tests from ending.
+  t.after(() => other.close());
   await startConsole({ ...withBackups, BACKUP_URL: "http://127.0.0.1:4484" });
   for (const database of databases) assert.match(await problemOf(database), /has no backup of this database, although there was one/);
   const told = () => log.split("\n").filter((line) => line.includes("databases wait for their backups"));
