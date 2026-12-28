@@ -65,6 +65,9 @@ An alert watches a metric, and sends a message when it fires and when it is over
 | Checked | About once a minute, while the database runs |
 | Series | 1,000 for each alert. Others aren't looked at, so use [a filter](filters) if there are more |
 | Channels | 10 for each account, and 5 for each alert |
+| History | 30 days, and at most 16 MB for each database on Free, or 128 MB on Pro |
 | Test messages | 10 a minute for each account, and one every 5 seconds for each channel |
 
 The address of a webhook starts with `https://` and is on the public internet. One in a private network is refused, also if a public name leads there, and a redirect isn't followed. It has 10 seconds to answer with a status from 200 to 299. A message that doesn't arrive isn't sent again, but the page **Alerts** shows that it fired.
+
+When the history is full, its oldest entries make room for new ones, and the page says since when it is complete. Alerts go on as before.
