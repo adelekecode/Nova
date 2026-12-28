@@ -327,8 +327,9 @@ async fn a_replica_that_cant_store_its_new_role_doesnt_stand() {
     witness.stop().await;
 }
 
-/// The trial of the replica's disk hangs, then panics. A planned promotion leaves the primary as it is, and once the
-/// primary is gone, the replica doesn't stand either time and says why. Once trials pass again, it takes over.
+/// The trial of the replica's disk hangs, then panics. A planned promotion leaves the primary as it is, and the next
+/// trial fails while that one still runs. Once the primary is gone, the replica doesn't stand while its own trial hangs,
+/// nor while trials panic, and says why each time. Once trials pass again, it takes over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_whose_trial_hangs_or_panics_doesnt_stand() {
     let Voters {
@@ -348,6 +349,18 @@ async fn a_replica_whose_trial_hangs_or_panics_doesnt_stand() {
         "{answer}"
     );
     assert_eq!(primary.hub.as_ref().unwrap().role(), Role::Primary);
+    wait_until("the next trial fails while that one runs", || {
+        failover_of(&replica)
+            .failing
+            .is_some_and(|failing| failing.contains("still runs"))
+    })
+    .await;
+    hooks.trial_held.store(false, Ordering::Relaxed);
+    wait_until("trials pass again", || {
+        failover_of(&replica).failing.is_none()
+    })
+    .await;
+    hooks.trial_held.store(true, Ordering::Relaxed);
     let term = failover_of(&primary).term;
     primary.stop().await;
     wait_until("the replica says that its trial runs long", || {

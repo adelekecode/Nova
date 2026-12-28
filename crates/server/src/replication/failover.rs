@@ -1825,8 +1825,20 @@ impl Hub {
     ///
     /// # Errors
     ///
-    /// Fails when the file can't be written or made durable, as on a full disk.
+    /// Fails when the file can't be written or made durable, as on a full disk, and while an earlier trial still runs,
+    /// which a promotion stops waiting for after [`TRIAL_SLOW_MS`].
     pub(super) fn try_storage(&self) -> anyhow::Result<()> {
+        /// Notes that the trial ended, also if it panics.
+        struct Running<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        if self.trial_running.swap(true, Ordering::AcqRel) {
+            anyhow::bail!("an earlier trial still runs, as on a disk that hangs");
+        }
+        let _running = Running(&self.trial_running);
         #[cfg(test)]
         {
             while self.test.trial_held.load(Ordering::Relaxed) {

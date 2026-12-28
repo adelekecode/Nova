@@ -815,6 +815,8 @@ pub struct Hub {
     /// How many bytes tests say the disk has free, instead of the system.
     #[cfg(test)]
     pub(super) free_bytes: std::sync::Mutex<Option<u64>>,
+    /// Whether a trial of what taking over needs runs, so that no other begins meanwhile on the same file.
+    pub(super) trial_running: AtomicBool,
     /// Whether tests keep a replaced server from following the new primary by itself, which most tests of a replaced
     /// server need. It is true by default in tests: a replaced server then stays replaced, whatever the voters chose. A
     /// test of what a replaced server does by itself releases it with `let_rejoin` in the tests, as servers outside of
@@ -923,6 +925,7 @@ impl Hub {
             copy_disk_full: AtomicBool::new(false),
             #[cfg(test)]
             free_bytes: std::sync::Mutex::new(None),
+            trial_running: AtomicBool::new(false),
             #[cfg(test)]
             rejoin_held: AtomicBool::new(true),
             #[cfg(test)]
