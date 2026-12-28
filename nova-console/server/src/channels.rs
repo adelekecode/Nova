@@ -438,12 +438,18 @@ async fn pinned(url: &Url) -> Result<reqwest::Client, String> {
     if found.is_empty() || !found.iter().all(|address| is_public(address.ip())) {
         return Err(format!("{host} isn't on the public internet"));
     }
+    only_to(&host, &found).map_err(|error| error.to_string())
+}
+
+/// A client that connects to these addresses for this host, whatever its name has become since they were looked up. It
+/// doesn't go on to where an answer points, and not through a proxy, which would look the name up again.
+fn only_to(host: &str, addresses: &[SocketAddr]) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("nova-console")
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &found)
+        .no_proxy()
+        .resolve_to_addrs(host, addresses)
         .build()
-        .map_err(|error| error.to_string())
 }
 
 fn is_public(ip: IpAddr) -> bool {
@@ -559,6 +565,55 @@ pub fn iso(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers one request with this, and returns its first line.
+    async fn serve(answer: String) -> (SocketAddr, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = vec![0; 4096];
+            let length = stream.read(&mut asked).await.unwrap();
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            let asked = String::from_utf8_lossy(&asked[..length]).into_owned();
+            asked.lines().next().unwrap_or_default().to_owned()
+        });
+        (address, served)
+    }
+
+    #[tokio::test]
+    async fn a_webhook_only_goes_to_the_addresses_that_were_checked() {
+        let (other, reached) = serve(String::new()).await;
+        for host in ["hook.invalid", "hook.invalid."] {
+            let answer = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{other}/\r\ncontent-length: 0\r\n\r\n"
+            );
+            let (checked, served) = serve(answer).await;
+            // Nobody else knows this name, so a second look at it would find nothing.
+            let client = only_to(host, &[checked]).unwrap();
+            let url = format!("http://{host}:{}/alert", checked.port());
+            let answer = client.post(url).body("{}").send().await.unwrap();
+            assert_eq!(answer.status(), 307);
+            assert_eq!(answer.remote_addr(), Some(checked));
+            assert_eq!(served.await.unwrap(), "POST /alert HTTP/1.1");
+        }
+        assert!(!reached.is_finished());
+        reached.abort();
+    }
+
+    #[tokio::test]
+    async fn a_name_of_this_machine_is_refused() {
+        for url in [
+            "https://localhost/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://2130706433/",
+        ] {
+            let refused = pinned(&Url::parse(url).unwrap()).await;
+            assert!(refused.is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn only_public_addresses_are_reached() {

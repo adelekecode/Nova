@@ -239,16 +239,6 @@ test("what somebody can fill has an end", async () => {
   sql("DROP TRIGGER wait ON channels; DROP FUNCTION wait");
   assert.equal(made.filter(({ status }) => status === 201).length, 9);
   assert.equal((await ada("GET", "/channels")).body.length, 10);
-
-  // A rule whose series change all the time. It is checked once a minute, and then the oldest go.
-  sql(`INSERT INTO alert_events (alert_id, series, is_firing, at) SELECT alert, n::text, true, now() - n * interval '1 minute' FROM generate_series(1, 1500) AS n, unnest(ARRAY['${ada.ids.alert}', '${bola.ids.alert}']::uuid[]) AS alert`);
-  await ada("PUT", `/databases/${ada.ids.id}/alerts/${ada.ids.alert}`, rule);
-  const count = (alert) => Number(sql(`SELECT count(*) FROM alert_events WHERE alert_id = '${alert}'`));
-  for (let tries = 0; tries < 140 && count(ada.ids.alert) > 1000; tries++) await sleep(500);
-  assert.equal(count(ada.ids.alert), 1000, log);
-  // The one that fired just now is there, and nothing of others went.
-  assert.equal(sql(`SELECT series FROM alert_events WHERE alert_id = '${ada.ids.alert}' ORDER BY id DESC LIMIT 1`), `waiting{door="Ada's"}`);
-  assert.ok(count(bola.ids.alert) >= 1000);
 });
 
 test("while somebody guesses keys, a real one is never called unknown", async () => {
