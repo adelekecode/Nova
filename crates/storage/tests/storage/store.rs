@@ -1,6 +1,10 @@
 //! The store: commits, recovery after interruptions, and damage to the manifest.
 
-use std::{fs, path::Path, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use nova_storage::{
     MAX_START_NUMBER, Segment, SegmentStore, StorageError, UnusableTry, segment_version,
@@ -666,7 +670,7 @@ fn with_lost(
     kept: &Path,
     lost: &[usize],
     without_index: &[usize],
-) -> (SegmentStore, Vec<std::path::PathBuf>) {
+) -> (SegmentStore, Vec<PathBuf>) {
     let mut store = SegmentStore::open(directory).unwrap();
     for value in [1.0, 2.0, 3.0] {
         let segment = Arc::new(write_segment(&mut store, &one_point(value)));
@@ -728,7 +732,7 @@ fn segments_opened_again_without_the_store_take_their_places() {
     assert_eq!(store.put_reopened(reopened, Keep(Arc::new)).len(), 1);
     assert_eq!(
         paths(store.segments()),
-        [&all[0], &all[1], &all[2]].map(|path| path.as_path())
+        [&all[0], &all[1], &all[2]].map(PathBuf::as_path)
     );
     assert_holds(&store.segments()[0], &one_point(1.0));
 }
@@ -776,7 +780,7 @@ fn a_segment_opened_again_goes_in_place_only_if_it_is_still_the_one_that_was_tri
     assert!(store.put_reopened(reopened, Keep(Arc::new)).is_empty());
     assert_eq!(
         paths(store.segments()),
-        [&all[0], &all[1], &all[2]].map(|path| path.as_path())
+        [&all[0], &all[1], &all[2]].map(PathBuf::as_path)
     );
 
     // And then released, as a disk that is too full does with a segment whose points expired: its file goes on

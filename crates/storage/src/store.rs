@@ -954,10 +954,15 @@ pub struct UnusableTry {
 
 impl UnusableTry {
     /// Opens the segment again, without the store, so that nothing waits for the disk meanwhile.
+    ///
+    /// Without the store, it can't know which series are known already, so it makes a key for each, and
+    /// [`SegmentStore::put_reopened`] drops those that are known. That is one segment's keys, for as long as the disk
+    /// takes on a retry; reading the index here and taking it apart only with the store would save them, at the cost of
+    /// splitting how a segment is opened.
     #[must_use]
     pub fn open(self) -> Reopened {
         let result = Segment::open_sharing(self.path.clone(), Keep(Arc::new));
-        let result = missing_if_not_found(&self.path, result);
+        let result = missing_if_not_found(self.path.clone(), result);
         Reopened {
             tried: self,
             result,
@@ -1147,17 +1152,17 @@ pub fn live_segment_numbers(directory: &Path) -> Result<Vec<u64>, StorageError> 
 
 pub fn open_live(path: PathBuf, share: impl ShareKeys) -> Result<Arc<Segment>, StorageError> {
     let opened = Segment::open_sharing(path.clone(), share);
-    missing_if_not_found(&path, opened).map(Arc::new)
+    missing_if_not_found(path, opened).map(Arc::new)
 }
 
 /// Says that a segment is missing if its file wasn't found.
 fn missing_if_not_found(
-    path: &Path,
+    path: PathBuf,
     opened: Result<Segment, StorageError>,
 ) -> Result<Segment, StorageError> {
     match opened {
         Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            Err(StorageError::MissingSegment(path.to_owned()))
+            Err(StorageError::MissingSegment(path))
         }
         opened => opened,
     }

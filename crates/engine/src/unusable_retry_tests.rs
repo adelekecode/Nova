@@ -30,12 +30,12 @@ fn setup() -> Setup {
 }
 
 /// An engine whose first segment couldn't be read, and is back on the disk while the engine is about to open it again,
-/// which waits until `is_held` is false.
+/// which waits until `is_waiting` is false.
 struct Held {
     directory: TempDir,
     paths: Vec<PathBuf>,
     engine: Engine,
-    is_held: Arc<AtomicBool>,
+    is_waiting: Arc<AtomicBool>,
 }
 
 impl Held {
@@ -77,13 +77,13 @@ impl Held {
             directory,
             paths,
             engine,
-            is_held,
+            is_waiting: is_held,
         }
     }
 
     /// Lets the opening go on.
     fn release(&self) {
-        self.is_held.store(false, SeqCst);
+        self.is_waiting.store(false, SeqCst);
     }
 }
 
@@ -96,7 +96,7 @@ fn writes_and_queries_go_on_while_a_segment_is_opened_again() {
     write(engine, "new", 100..102);
     assert_eq!(read(engine, "new"), [100, 101]);
     assert!(
-        held.is_held.load(SeqCst),
+        held.is_waiting.load(SeqCst),
         "the opening was over before the write"
     );
     held.release();
