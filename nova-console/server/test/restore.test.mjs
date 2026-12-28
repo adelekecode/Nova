@@ -8,6 +8,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -41,9 +42,10 @@ async function stopConsole(signal = "SIGTERM") {
 }
 const program = process.env.CONSOLE_SERVER ?? fileURLToPath(new URL("../target/debug/nova-console", import.meta.url));
 // Not `execFileSync`, during which the storage couldn't answer.
-const byHand = async (...words) => (await promisify(execFile)(program, words, {
-  cwd: data, env: { PATH: process.env.PATH, DATABASE_URL: postgres.url, DATA_DIR: folders, ...withBackups },
+const byHandWith = async (settings, ...words) => (await promisify(execFile)(program, words, {
+  cwd: data, env: { PATH: process.env.PATH, DATABASE_URL: postgres.url, DATA_DIR: folders, ...withBackups, ...settings },
 })).stdout;
+const byHand = (...words) => byHandWith({}, ...words);
 const sql = (text) => execFileSync(join(postgresPrograms(), "psql"), [postgres.url, "-qAtc", text], { encoding: "utf8" }).trim();
 
 async function ask(method, path, body) {
@@ -188,6 +190,41 @@ test("a damaged backup is left out for the one before it", async () => {
   assert.match(log, new RegExp(`restored from its backup.*${older}`));
 });
 
+test("a backup that arrives damaged is asked for again before an older one is taken", async () => {
+  const database = await databaseOf("spoiled", 1);
+  await stopConsole();
+  await backUp(database);
+  await startConsole();
+  await running(database);
+  assert.equal((await write(database, 2)).status, 200);
+  await stopConsole();
+  const newest = await backUp(database);
+  lose(database);
+  storage.spoiled = 1;
+  await startConsole();
+  await running(database);
+  assert.equal(storage.spoiled, 0);
+  assert.deepEqual(await valuesIn(database), [1, 2]);
+  assert.match(log, new RegExp(`restored from its backup.*${newest}`));
+});
+
+test("only what the storage lists with its size counts as a backup", async () => {
+  const database = await databaseOf("unconfirmed", 1);
+  await stopConsole();
+  storage.mode = "forgetful";
+  await assert.rejects(backUp(database), /accepted it, but doesn't list it/);
+  storage.mode = "normal";
+  // Something that says yes to everything isn't a storage.
+  const yes = createServer((request, answer) => (request.resume(), request.on("end", () => answer.end("<html>Welcome</html>")))).listen(4483, "127.0.0.1");
+  await once(yes, "listening");
+  await assert.rejects(byHandWith({ BACKUP_URL: "http://127.0.0.1:4483" }, "backup", database.id), /isn't a storage that speaks S3/);
+  yes.close();
+  yes.closeAllConnections();
+  assert.equal(sql(`SELECT backup_at IS NULL FROM databases WHERE id = '${database.id}'`), "t");
+  await startConsole();
+  await running(database);
+});
+
 test("a server that is killed in the middle of it starts over", async () => {
   const database = await databaseOf("killed", 1);
   await stopConsole();
@@ -302,7 +339,7 @@ test("a database that had a backup waits for it, whatever the storage says", asy
   await stopConsole();
 
   // Lists that can't be right. Once they are, the databases come back by themselves.
-  for (const mode of ["lacking", "cut"]) {
+  for (const mode of ["lacking", "cut", "page"]) {
     storage.mode = mode;
     await startConsole();
     for (const database of databases) assert.match(await problemOf(database), /gives wrong answers at the moment/);

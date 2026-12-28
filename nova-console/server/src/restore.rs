@@ -413,7 +413,13 @@ async fn newest_readable(
     let mut unreadable = 0;
     for stored in all {
         staging.clear().await;
-        match fetch(http, backups, id, &stored, staging).await? {
+        let mut fetched = fetch(http, backups, id, &stored, staging).await?;
+        // The way from the storage can have damaged it, and an older one lacks points.
+        if let Fetched::Damaged(_) = fetched {
+            staging.clear().await;
+            fetched = fetch(http, backups, id, &stored, staging).await?;
+        }
+        match fetched {
             Fetched::Whole => return Ok(Some(stored)),
             // If the rules of the bucket deleted it since it was listed, the next list doesn't have it.
             Fetched::Missing => {
@@ -461,7 +467,15 @@ async fn fetch(
     let packed_room = has_room(&staging.folder, stored.bytes)?;
     let name = Backups::name(id, &stored.name);
     match backup::download(http, backups, &name, &staging.packed).await? {
-        Ok(()) => {}
+        Ok(bytes) if bytes == stored.bytes => {}
+        // Whatever came isn't the backup, so that says nothing about the backup.
+        Ok(bytes) => {
+            let (name, expected) = (&stored.name, stored.bytes);
+            let text = format!(
+                "the storage sent {bytes} bytes for the backup {name}, which has {expected}"
+            );
+            return Err(Problem::Wrong(text));
+        }
         Err(Trouble::Missing) => return Ok(Fetched::Missing),
         Err(trouble) => return Err(of_storage(trouble)),
     }
@@ -590,16 +604,20 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
         .context("BACKUP_URL is not set, so there are no backups")?;
     let name = backup.trim_end_matches(".nbk").rsplit('/').next();
     let name = name.unwrap_or(backup);
-    let stored = Stored::read(name, 0).with_context(|| {
+    Stored::read(name, 0).with_context(|| {
         format!("{name} is not the name of a backup, such as 2026-12-15T03-00-00Z")
     })?;
-    let at = stored.at;
     let root = &config.data_dir;
     let staging = Staging::new(root, id);
     staging.clear().await;
     let http = reqwest::Client::builder()
         .user_agent("nova-console")
         .build()?;
+    let all = backup::list(&http, backups, id).await;
+    let all = all.map_err(|trouble| anyhow::anyhow!("{trouble}"))?;
+    let stored = all.into_iter().find(|stored| stored.name == name);
+    let stored = stored.context("the storage doesn't have this backup")?;
+    let at = stored.at;
     println!("Downloading {}", Backups::name(id, name));
     let fetched = fetch(&http, backups, id, &stored, &staging).await;
     match fetched {

@@ -26,12 +26,13 @@ function isSigned(request, url, secret) {
 }
 
 /**
- * `files` can be changed. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do.
+ * `files` can be changed. As many as `spoiled` says arrive with one wrong bit. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do.
  * `mode` is "normal", "down", "refusing", or "slow", which sends little at a time. It is "lacking" if it lists files and
- * then doesn't have them, and "cut" if its lists end in the middle.
+ * then doesn't have them, "cut" if its lists end in the middle, "forgetful" if it accepts files and doesn't keep them,
+ * and "page" if it sends a page of something else instead of a file, and says that all is well.
  */
 export async function fakeStorage(port, secret, bucket) {
-  const storage = { files: new Map(), mode: "normal", asked: [], changed: [], pageSize: 1000, keepMs: Infinity };
+  const storage = { files: new Map(), mode: "normal", spoiled: 0, asked: [], changed: [], pageSize: 1000, keepMs: Infinity };
   const stored = new Map();
   const deleteOld = () => {
     for (const [name, at] of stored) if (Date.now() - at > storage.keepMs) stored.delete(name), storage.files.delete(name);
@@ -62,6 +63,7 @@ export async function fakeStorage(port, secret, bucket) {
       }
       const parts = [];
       for await (const part of request) parts.push(part);
+      if (storage.mode === "forgetful") return answer.end();
       storage.changed.push(name);
       storage.files.set(name, Buffer.concat(parts));
       stored.set(name, Date.now());
@@ -81,6 +83,11 @@ export async function fakeStorage(port, secret, bucket) {
     }
     const file = storage.mode === "lacking" ? undefined : storage.files.get(name);
     if (!file) return fail(answer, 404, "NoSuchKey");
+    if (storage.mode === "page") return answer.end("<html>Try again later</html>");
+    if (storage.spoiled > 0) {
+      storage.spoiled--;
+      return answer.end(Buffer.from(file).map((byte, at) => (at === file.length >> 1 ? byte ^ 1 : byte)));
+    }
     answer.writeHead(200, { "content-length": file.length });
     if (storage.mode !== "slow") return answer.end(file);
     for (let at = 0; at < file.length && !answer.destroyed; at += 1024) {

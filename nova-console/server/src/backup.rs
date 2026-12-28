@@ -48,6 +48,9 @@ const NONCE: usize = 19;
 /// Large databases take a while to send.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the storage is asked whether it has a new backup, if it doesn't answer.
+const CONFIRM_TRIES: u32 = 3;
+const CONFIRM_PAUSE: Duration = Duration::from_secs(2);
 /// How old the last good backup gets before it is stored again, in days. The bucket keeps each for 8, so the storage can
 /// be away for a few nights.
 const STORED_AGAIN_AFTER: i64 = 3;
@@ -396,7 +399,7 @@ fn room_for(folder: &Path, needed: u64) -> anyhow::Result<space::Taken> {
     taken.context("there isn't enough free space to make its backup")
 }
 
-/// Sends what was packed.
+/// Sends what was packed, and only counts it as a backup once the storage lists it with its size.
 async fn send(
     http: &reqwest::Client,
     backups: &Backups,
@@ -407,6 +410,7 @@ async fn send(
     let at = time::now();
     let name = format!("{}{}", stamp(at), kind.mark());
     let bytes = upload(http, backups, &Backups::name(database, &name), packed).await?;
+    confirm(http, backups, database, &name, bytes).await?;
     Ok(Stored {
         name,
         at,
@@ -414,6 +418,37 @@ async fn send(
         kind,
         bytes,
     })
+}
+
+/// Asks the storage for the size of a backup that it took. Anything can answer that all went well, such as a proxy.
+async fn confirm(
+    http: &reqwest::Client,
+    backups: &Backups,
+    database: Uuid,
+    name: &str,
+    bytes: u64,
+) -> anyhow::Result<()> {
+    let mut tries = 1;
+    let all = loop {
+        match list(http, backups, database).await {
+            Err(Trouble::Unreachable(_) | Trouble::Wrong(_)) if tries < CONFIRM_TRIES => {
+                tries += 1;
+                tokio::time::sleep(CONFIRM_PAUSE).await;
+            }
+            all => {
+                break all.map_err(|trouble| {
+                    anyhow::anyhow!("nobody knows whether the storage has it: {trouble}")
+                })?;
+            }
+        }
+    };
+    match all.iter().find(|stored| stored.name == name) {
+        Some(stored) if stored.bytes == bytes => Ok(()),
+        Some(Stored { bytes: found, .. }) => {
+            bail!("the storage has {found} bytes of it, and {bytes} were sent")
+        }
+        None => bail!("the storage accepted it, but doesn't list it"),
+    }
 }
 
 /// `nova-console backup <database>`: backs up one database now. The console has to be stopped.
@@ -947,13 +982,14 @@ fn between<'a>(text: &'a str, start: &'a str, end: &'a str) -> impl Iterator<Ite
         .filter_map(move |rest| Some(rest.split_once(end)?.0))
 }
 
-/// Writes a backup to a file while it arrives, so that its size doesn't matter for the memory.
+/// Writes a backup to a file while it arrives, so that its size doesn't matter for the memory. Returns how many bytes
+/// came.
 pub async fn download(
     http: &reqwest::Client,
     backups: &Backups,
     name: &str,
     file: &Path,
-) -> anyhow::Result<Result<(), Trouble>> {
+) -> anyhow::Result<Result<u64, Trouble>> {
     use tokio::io::AsyncWriteExt;
     let (url, headers) = sign(backups, &Method::GET, Some(name), &[], time::now())?;
     let request = http.get(url).headers(headers).timeout(TRANSFER_TIMEOUT);
@@ -963,15 +999,19 @@ pub async fn download(
         Err(error) => return Ok(Err(error.into())),
     };
     let mut out = tokio::fs::File::create(file).await?;
+    let mut bytes = 0;
     loop {
         match response.chunk().await {
-            Ok(Some(chunk)) => out.write_all(&chunk).await?,
+            Ok(Some(chunk)) => {
+                out.write_all(&chunk).await?;
+                bytes += chunk.len() as u64;
+            }
             Ok(None) => break,
             Err(error) => return Ok(Err(error.into())),
         }
     }
     out.sync_all().await?;
-    Ok(Ok(()))
+    Ok(Ok(bytes))
 }
 
 /// Signs a request as S3 expects it, with AWS's signature version 4. R2's region is always `auto`. The content is

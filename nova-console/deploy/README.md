@@ -81,6 +81,7 @@ encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
   key, no backup can be read, so keep it in your password manager too.
 - **Locked for 7 days.** A rule of the bucket keeps anybody from deleting or replacing a backup in its first week, even
   the VPS. A server that was broken into can't take the backups with it.
+- **Confirmed.** After each one, the server asks the storage for its size. Only then it counts as a backup.
 - **Deleted after 8 days.** Another rule of the bucket does that, so there are always the last 7 or 8 nights.
 - **The last good one stays.** The rules of the bucket don't know whether a backup is any good. So on each night on which
   a database is damaged, doesn't start, is stopped, or can't be backed up, the server looks at its last backup from
@@ -136,7 +137,7 @@ docker compose run --rm server nova-console backup <database id>
 ### What comes back by itself
 
 When the server starts and the folder of a database is missing, as after a deploy without a volume, it doesn't start that
-database empty. It puts the newest backup in its place, or the one before if that can't be read, and the owner sees from
+database empty. It puts the newest backup in its place, or the one before if that can't be read twice, and the owner sees from
 when it is. Those of a database that didn't start come last, after all others. Programs get status 503 until then.
 
 - If the storage can't be reached, the server keeps trying, without an end. The owner can choose **Start empty** instead.

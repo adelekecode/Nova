@@ -203,6 +203,17 @@ test("the admin site tells of the same databases, and of backups that can't be l
   const { damaged_since: none, kept_backup: neither } = await inAdmin(healthy);
   assert.deepEqual([none, neither], [null, null]);
 
+  // A night in which the storage accepts everything and keeps nothing changes nothing about the good backup.
+  const goodAt = () => sql(`SELECT extract(epoch FROM good_backup_at) FROM databases WHERE id = '${healthy.id}'`);
+  storage.mode = "forgetful";
+  const nightEnded = async () => (await admin("overview?range=24h")).server.backups.last;
+  const night = (await nightEnded()).at;
+  await until("the next night", async () => (await nightEnded()).at > night);
+  const before = goodAt(), second = (await nightEnded()).at;
+  await until("one more night", async () => (await nightEnded()).at > second);
+  assert.ok((await nightEnded()).failed > 0);
+  assert.equal(goodAt(), before);
+
   storage.mode = "refusing";
   await until("a night without the storage", async () => (await inAdmin(damaged)).kept_problem);
   await until("the end of that night", async () => (await admin("overview?range=24h")).server.backups.last.failed > 0);
