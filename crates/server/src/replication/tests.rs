@@ -1907,6 +1907,16 @@ fn failover_of(server: &Server) -> super::FailoverReport {
     server.hub.as_ref().unwrap().report().failover.unwrap()
 }
 
+/// Waits until `primary`'s lease holds for most of its length, so that it holds while a request is carried out even on
+/// a busy machine.
+async fn wait_for_a_long_lease(primary: &Server) {
+    wait_until("the lease holds for long", || {
+        let failover = failover_of(primary);
+        failover.is_primary && failover.lease_left() >= Duration::from_millis(600)
+    })
+    .await;
+}
+
 /// A primary, a replica, and a witness or another replica, which vote in this order.
 struct Voters {
     servers: [Server; 3],
@@ -2051,8 +2061,10 @@ async fn voters_observe_a_primary_and_would_replace_it_once_it_is_gone() {
     let term = failover_of(&replica).term;
     primary.stop().await;
     let stopped = Instant::now();
+    // A win is counted when it is decided, and the voter's report shows its new term once it has noted it.
     wait_until("the replica would win an election", || {
-        failover_of(&replica).wins == 1
+        let failover = failover_of(&replica);
+        failover.wins == 1 && failover.is_primary && failover.term > term
     })
     .await;
     // The lease of 1 s, the voters' extra second, and a random wait of up to half a second, with room for a busy
@@ -2063,7 +2075,6 @@ async fn voters_observe_a_primary_and_would_replace_it_once_it_is_gone() {
         stopped.elapsed()
     );
     let failover = failover_of(&replica);
-    assert!(failover.is_primary && failover.term > term);
     wait_until("the witness takes the replica for the primary", || {
         failover_of(&witness).primary == Some(addresses[1].to_string())
     })
@@ -2525,18 +2536,21 @@ async fn a_change_is_confirmed_only_with_a_lease() {
     wait_for_write(primary.address, "cpu", 1).await;
     let voting = primary.hub.as_ref().unwrap().voting.as_ref().unwrap();
     // The lease holds when the request arrives, and is over when it is answered.
+    wait_for_a_long_lease(&primary).await;
     *voting.lease_checks_left.lock().unwrap() = Some(1);
     // `TS.CREATE other`, as clients of Redis send it.
     let create = "*2\r\n$9\r\nTS.CREATE\r\n$5\r\nother\r";
     let answer = ask(primary.address, &[create]).await.remove(0);
     assert!(answer.contains("NO_MAJORITY "), "{answer}");
     assert!(answer.contains("may have been carried out"), "{answer}");
+    wait_for_a_long_lease(&primary).await;
     *voting.lease_checks_left.lock().unwrap() = Some(1);
     let answer = ask(primary.address, &["DELETE cpu 1 1"]).await.remove(0);
     assert!(answer.starts_with("ERR NO_MAJORITY "), "{answer}");
     *voting.lease_checks_left.lock().unwrap() = None;
     // Both were carried out here, as the answers say they may have been.
     assert!(primary.timestamps("cpu").is_empty());
+    wait_for_a_long_lease(&primary).await;
     let again = ask(primary.address, &[create]).await.remove(0);
     assert!(again.contains("already exists"), "{again}");
     // Writing a point again with its time changes nothing.
@@ -2877,9 +2891,10 @@ async fn a_replica_with_values_of_its_own_follows_again_with_an_empty_directory(
     std::fs::create_dir(&directory).unwrap();
     let mut replica = Server::start_with(&directory, &settings, small_segments()).await;
     let started = Instant::now();
+    // A copy and a restart take about 17 s on an idle machine, and much longer on a busy one.
     while !has_everything(&replica) {
         assert!(
-            started.elapsed() < Duration::from_secs(30),
+            started.elapsed() < Duration::from_secs(120),
             "it doesn't follow again"
         );
         // The process starts itself again once it has a copy.

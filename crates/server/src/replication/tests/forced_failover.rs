@@ -4,7 +4,14 @@
 //! what taking over needs doesn't stand, and one that the voters elected but couldn't take over waits longer each time
 //! before it stands again, so that the terms don't run away.
 
-use std::{path::Path, sync::atomic::Ordering, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use nova_replication::{
     Role,
@@ -98,9 +105,18 @@ async fn a_promotion_that_cant_be_stored(what: &'static str) {
         let_rejoin(server);
     }
     let (no_space, watch) = NoSpace::watch(directories[1].path(), Fault::Never);
-    // Only the promotion fails: a trial of the disk before it passes.
+    // The disk fails from the promotion on: a trial of the disk before it passes. From then on, `what` fails whoever
+    // asks for it, so that no other synchronization of the directory, such as of VOTES, makes the new role durable.
+    let failing = Arc::new(AtomicBool::new(false));
+    let fails = Arc::clone(&failing);
     no_space.fail_every_where(move |found, callers| {
-        found == what && asked_by(callers, "become_primary")
+        if found != what {
+            return false;
+        }
+        if asked_by(callers, "become_primary") {
+            fails.store(true, Ordering::Relaxed);
+        }
+        fails.load(Ordering::Relaxed)
     });
     // The term that every voter knows by now.
     let term = failover_of(&primary).term;
@@ -203,9 +219,10 @@ async fn fails_for_5_seconds(
         let roles = [primary, replica].map(|server| server.hub.as_ref().unwrap().role());
         assert_ne!(roles[1], Role::Primary, "{what}");
         assert!(!roles.iter().all(|role| *role == Role::Primary), "{what}");
-        said |= failover_of(replica)
-            .failing
-            .is_some_and(|failing| failing.contains("couldn't become the primary"));
+        // Once its takeover failed, a trial of the disk, or storing VOTES, may fail too, and says so first.
+        said |= failover_of(replica).failing.is_some_and(|failing| {
+            failing.contains("couldn't become the primary") || failing.contains("can't store")
+        });
         sleep(Duration::from_millis(100)).await;
     }
     assert!(said, "{what}: {:?}", failover_of(replica));
