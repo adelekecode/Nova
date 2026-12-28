@@ -581,7 +581,8 @@ Nova has not had a release yet.
   attempts.
 - **A backup isn't refused anymore because a replica joins.** While a primary made a copy for a replica, `BACKUP START`
   failed with `BACKUP_RUNNING`, so the backup of a night could be missing. Now it waits until the copy is made, and
-  `BACKUP STATUS` says so with `waiting`, `waiting_since` and `waiting_for`.
+  `BACKUP STATUS` says so with `waiting`, `waiting_since` and `waiting_for`. A name that is taken, or a lack of room, is
+  still refused at once.
 - **Two replicas can get their first copy in the same second.** The second one was refused before if the first copy was
   still being sent, and asked again a second later.
 - **Writes go on while a rollup makes its values durable.** With `durability = "fast"`, every write waited for the disk

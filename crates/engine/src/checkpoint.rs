@@ -163,6 +163,9 @@ pub enum Stage {
     LogSync,
     /// The log before the one that takes writes is about to be synchronized through its end.
     PreviousLogSync,
+    /// Nothing says yet that a backup would fail, so it is about to wait.
+    #[cfg(test)]
+    BackupWaits,
     /// Everything that a backup needs is before the active log.
     BackupCut,
     /// A backup knows which segments, rules, deletions, and descriptions it has.

@@ -601,6 +601,112 @@ fn a_stop_ends_a_backup_that_waits() {
     assert!(names(backups.path()).is_empty());
 }
 
+/// Whoever mistypes a name must not learn it only after the wait.
+#[test]
+fn a_backup_with_a_name_that_cant_be_never_waits() {
+    let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let (call, waiting) = counting_waits();
+    let engine = forever().open_with(directory.path(), call);
+    write(&engine, "cpu", 0..4);
+    let taken = backups.path().join("taken");
+    fs::create_dir(&taken).unwrap();
+    let copy = engine
+        .shared
+        .backups
+        .start_copy(directory.path(), "copy", START);
+    let copy = copy.unwrap();
+    for (name, code) in [("a/b", "INVALID_INPUT"), ("taken", "BACKUP_EXISTS")] {
+        let error = engine.back_up(backups.path(), Some(name)).unwrap_err();
+        assert_eq!(error.code(), code);
+    }
+    let error = engine.back_up(directory.path(), Some("a")).unwrap_err();
+    assert_eq!(error.code(), "INVALID_INPUT");
+    let status = engine.backup_status();
+    assert!(status.waiting.is_none() && status.last.is_none());
+
+    // The name can be taken during the wait. Then the status says why there is no backup.
+    thread::scope(|scope| {
+        let backup = scope.spawn(|| engine.back_up(backups.path(), Some("a")));
+        wait_until("the backup", || waiting.load(Ordering::SeqCst) == 1);
+        fs::rename(&taken, backups.path().join("a")).unwrap();
+        drop(copy);
+        assert_eq!(backup.join().unwrap().unwrap_err().code(), "BACKUP_EXISTS");
+    });
+    let last = engine.backup_status().last.unwrap();
+    assert_eq!(last.name, "a");
+    assert_eq!(last.failure.unwrap().code, "BACKUP_EXISTS");
+}
+
+/// Returns what to call at every stage, and how many backups nothing kept from waiting.
+fn counting_waits() -> (
+    impl Fn(Stage) -> io::Result<()> + Send + Sync + 'static,
+    Arc<AtomicUsize>,
+) {
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&waiting);
+    let call = move |stage| {
+        count.fetch_add(usize::from(stage == Stage::BackupWaits), Ordering::SeqCst);
+        Ok(())
+    };
+    (call, waiting)
+}
+
+/// A lack of room is certain if nothing that Nova removes by itself could make enough.
+#[test]
+fn a_backup_that_does_not_fit_never_waits() {
+    let (directory, backups) = (tempdir().unwrap(), tempdir().unwrap());
+    let min = LIMITS.min_free_bytes.unwrap();
+    let free = Arc::new(AtomicU64::new(min + 100));
+    let look = Arc::clone(&free);
+    let (call, waiting) = counting_waits();
+    let engine = open_with_backup_disk(
+        &forever(),
+        directory.path(),
+        move || look.load(Ordering::SeqCst),
+        call,
+    );
+    write(&engine, "cpu", 0..40);
+    let start_copy = || {
+        engine
+            .shared
+            .backups
+            .start_copy(directory.path(), "copy", START)
+    };
+    let copy = start_copy().unwrap();
+    let error = engine.back_up(backups.path(), Some("a")).unwrap_err();
+    assert_eq!(error.code(), "BACKUP_DISK_FULL");
+    let status = engine.backup_status();
+    assert!(status.waiting.is_none());
+    assert_eq!(waiting.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        status.last.unwrap().failure.unwrap().code,
+        "BACKUP_DISK_FULL"
+    );
+    drop(copy);
+
+    // What an interrupted backup left is removed before the next one, and so is a copy that was sent.
+    let copies = directory.path().join(crate::copies::COPIES_DIRECTORY_NAME);
+    let left = [backups.path().join("b.partial"), copies.join("copy-1")];
+    for (before, left) in left.into_iter().enumerate() {
+        let segments = left.join("segments");
+        fs::create_dir_all(&segments).unwrap();
+        fs::write(segments.join("1.seg"), vec![0; 1 << 20]).unwrap();
+        free.store(min + 100, Ordering::SeqCst);
+        let copy = start_copy().unwrap();
+        thread::scope(|scope| {
+            let backup = scope.spawn(|| engine.back_up(backups.path(), None));
+            wait_until("the backup", || {
+                waiting.load(Ordering::SeqCst) == before + 1
+            });
+            free.store(u64::MAX, Ordering::SeqCst);
+            fs::remove_dir_all(&left).unwrap();
+            drop(copy);
+            backup.join().unwrap().unwrap();
+        });
+        fs::remove_dir_all(backups.path().join(name_at(START))).unwrap();
+    }
+}
+
 /// A copy that fails holds nobody back either.
 #[test]
 fn a_backup_starts_after_a_copy_that_failed() {

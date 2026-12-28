@@ -63,11 +63,12 @@ nova-cli BACKUP START
   `backup_dir` makes sure of this, also if two servers were given the same directory by mistake. Each database
   should have its own.
 - **A backup waits for a copy for a replica.** A primary makes such a [copy](0021-replication.md) with the same steps,
-  one at a time. If a replica joins at the wrong moment, the backup of the night must not be missing, and `cron`
-  doesn't try again. So `BACKUP START` is accepted then, and starts once the copy is made, before it is sent. `BACKUP
-  STATUS` shows that it waits. One can wait. Replicas that ask meanwhile come after it, or a primary with many of them
-  would never get to it. They ask again by themselves. Redis does the same with `BGSAVE SCHEDULE` while its log is
-  rewritten.
+  one at a time. If a replica joins at the wrong moment, the backup of the night must not be missing, and `cron` doesn't
+  try again. So `BACKUP START` is accepted then, and starts once the copy is made, before it is sent. `BACKUP STATUS`
+  shows that it waits. What is certain to fail is refused before the wait: a name that is taken, or a lack of room that
+  Nova can't end by removing copies and interrupted backups. Both are checked again afterwards. One can wait. Replicas
+  that ask meanwhile come after it, or a primary with many of them would never get to it. They ask again by themselves.
+  Redis does the same with `BGSAVE SCHEDULE` while its log is rewritten.
 - **The answer can take hours.** `nova-cli` waits for it. Client libraries give up earlier, the one for Rust after
   60 seconds, so their documentation says to set a longer limit for this command or to ask for `BACKUP STATUS`. If
   the connection is lost, the backup goes on, and `nova-cli` says so.
