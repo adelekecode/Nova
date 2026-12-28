@@ -289,6 +289,13 @@ next has run for a second: long enough for an election that splits the votes and
 the disk busy a third of the time at most. The group still gets a primary by itself, later by at most the rest of one
 trial. With trials of 1.5 s on every replica, it takes 5.5 s at most in the simulation, about as long as with a fast disk.
 
+If the new `REPLICATION` is in place but its directory can't be made durable, taking over fails, and the earlier file
+is put back the same way, so that a restart finds the role that the server kept. If even that fails, the server keeps
+its role and writes it again every second until it is stored; `REPLICA` shows `state_unstored=true`, `/status` a
+problem, and `nova_replication_state_unstored` is 1. Redis Cluster writes `nodes.conf` the same way, as a temporary
+file that it syncs, renames and then syncs the directory of, and leaves the new file in place when only the last step
+fails; where the file must be stored, as after a failover, it then ends the process.
+
 ### How long it takes
 
 | Step | Time |
