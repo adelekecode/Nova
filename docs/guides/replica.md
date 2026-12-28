@@ -7,7 +7,7 @@ with a witness](pairs.md).
 **Replication isn't ready to be relied on yet.** Keep [backups](backups.md) in any case: a deletion or a wrong value
 reaches the replica too.
 
-Here both run on one machine, to try it.
+Here both run on one machine, to try it. You need three terminals, one for each server and one for commands.
 
 ## 1. Let the primary replicate
 
@@ -30,6 +30,9 @@ It needs an empty data directory of its own, and the address of the primary:
 
 ```bash
 nova-server --data-dir ./second --listen 127.0.0.1:7432 --replica-of 127.0.0.1:7422 --replica-name second
+```
+
+```bash
 sleep 3
 ```
 

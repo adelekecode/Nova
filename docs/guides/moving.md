@@ -43,8 +43,8 @@ until its files are merged, so it isn't as exact.
 
 ## 2. Stop it, and copy the directory
 
-**Only copy while Nova is stopped.** It replaces files while it runs, so a copy could miss points, or not open at all.
-Between directories of one machine:
+Stop it with Ctrl-C, or as below if it is a service. **Only copy while Nova is stopped.** It replaces files while it
+runs, so a copy could miss points, or not open at all. Between directories of one machine:
 
 ```bash
 cp -a ./old ./new
