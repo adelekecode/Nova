@@ -29,6 +29,8 @@ use super::{
 };
 use crate::{Access, Monitor, ServerLimits, Users, serve_replicated};
 
+#[cfg(unix)]
+mod forced_failover;
 mod handover_crash;
 #[cfg(unix)]
 mod no_space;

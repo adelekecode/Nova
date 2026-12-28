@@ -629,7 +629,17 @@ impl Voting {
             nova_engine::durable::file(&file)?;
             nova_engine::durable::parent(&path)
         };
-        write().with_context(|| format!("failed to write {}", path.display()))?;
+        if let Err(error) = write() {
+            // A start that finds the file keeps failover off, although the client was told that it is still on.
+            if fs::remove_file(&path).is_ok() {
+                nova_engine::durable::step(&path);
+                // The file may come back after a loss of power if this fails too, as on a full disk.
+                if let Err(error) = nova_engine::durable::parent(&path) {
+                    warn!(%error, file = %path.display(), "can't make the removal of the file durable");
+                }
+            }
+            return Err(error).with_context(|| format!("failed to write {}", path.display()));
+        }
         self.off.store(true, Ordering::Release);
         self.lease_until.store(0, Ordering::Release);
         self.lock_report().mode = FailoverMode::Off;
