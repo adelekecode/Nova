@@ -123,8 +123,10 @@ impl BadCopies {
         let mut lines = text.lines();
         let mut next = || lines.next()?.parse().ok();
         let copies = u32::try_from(next()?).ok()?;
-        let due_ms = next()?;
-        let wait_ms = next()?;
+        let due_ms: u64 = next()?;
+        // Never a wait longer than the one that Nova writes, which a file can't make longer either.
+        let most_ms = u64::try_from(MAX_WAIT.as_millis()).unwrap_or(u64::MAX);
+        let wait_ms = u64::min(next()?, most_ms);
         Some(Self {
             copies,
             due_ms,
@@ -258,6 +260,14 @@ mod tests {
         BAD_COPY_NAME, BadCopies, FIRST_WAIT, MAX_REASON_CHARS, MAX_WAIT, ROOM_FAILED_NAME,
         at_start, now_ms, wait_after,
     };
+
+    /// A file can't make a replica wait longer than the longest wait.
+    #[test]
+    fn a_file_never_makes_the_wait_longer() {
+        let text = format!("3\n{max}\n{max}\nreason\n", max = u64::MAX);
+        let read = BadCopies::decode(text.as_bytes()).unwrap();
+        assert_eq!(read.wait(0), Some(MAX_WAIT));
+    }
 
     #[test]
     fn the_wait_doubles_up_to_its_limit() {

@@ -182,7 +182,10 @@ fn file_name(path: &Path) -> String {
 /// Returns the note about a log, if there is one that can be read.
 pub fn note_of(log: &Path) -> Option<Note> {
     let text = read_note(&with_suffix(log, NOTE_SUFFIX))?;
-    Note::decode(&text)
+    let mut note = Note::decode(&text)?;
+    // The note is about the log that its name says, whatever it says itself, which can lead elsewhere.
+    note.log = file_name(log);
+    Some(note)
 }
 
 /// Reads a note about a log. Nova's notes are a few lines, so a longer file isn't one and isn't read whole.
@@ -233,9 +236,11 @@ pub fn notes(directory: &Path) -> io::Result<Vec<(Note, u64)>> {
         let Some(log) = name.strip_suffix(NOTE_SUFFIX) else {
             continue;
         };
-        let Some(note) = read_note(&path).as_deref().and_then(Note::decode) else {
+        let Some(mut note) = read_note(&path).as_deref().and_then(Note::decode) else {
             continue;
         };
+        // The note is about the log that its name says, whatever it says itself, which can lead elsewhere.
+        log.clone_into(&mut note.log);
         let mut kept = 0;
         for entry in fs::read_dir(directory)? {
             let entry = entry?;

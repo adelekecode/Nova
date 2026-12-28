@@ -1519,7 +1519,17 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
         }
         if command == Connection::Reset {
-            self.forget_login(time::Instant::now());
+            // A client that hasn't logged in keeps the time that it has, which a reset doesn't make longer.
+            let start = self
+                .guest
+                .as_ref()
+                .map_or_else(time::Instant::now, |guest| {
+                    guest
+                        .until
+                        .checked_sub(LOGIN_TIMEOUT)
+                        .unwrap_or(guest.until)
+                });
+            self.forget_login(start);
         }
         let Some(Protocol::Resp(version)) = &mut self.protocol else {
             return Ok(true);

@@ -21,6 +21,20 @@ const FUNCTIONS: [(Function, RollupFunctions); 4] = [
     (Function::Count, RollupFunctions::COUNT),
 ];
 
+/// Returns whether a user with a view sees a rollup: one from a metric that it may use, into one that it may use.
+fn is_seen(rollup: &Rollup, view: &View) -> bool {
+    let into = match rollup.output {
+        RollupOutput::Named => Some(rollup.name.clone()),
+        // The name is the key of a series, whose labels are no metric.
+        RollupOutput::Series => rollup
+            .name
+            .parse::<SeriesKey>()
+            .ok()
+            .map(|key| key.metric.to_string()),
+    };
+    into.is_some_and(|into| view.allows(&into)) && view.allows(rollup.selector.metric.as_str())
+}
+
 /// Carries out a `ROLLUP` command.
 pub async fn execute(
     command: RollupCommand,
@@ -30,12 +44,8 @@ pub async fn execute(
     if command == RollupCommand::List {
         let rollups = services.engine.rollups().into_iter();
         // A user that may only use some metrics sees the rollups of those, whose names it may use too.
-        let rollups = rollups.filter(|status| {
-            let rollup = &status.rollup;
-            view.is_none_or(|view| {
-                view.allows(&rollup.name) && view.allows(rollup.selector.metric.as_str())
-            })
-        });
+        let rollups =
+            rollups.filter(|status| view.is_none_or(|view| is_seen(&status.rollup, view)));
         let listed = rollups.map(listed).map(|mut listed| {
             // The files have the points of all series.
             if view.is_some() {
@@ -233,7 +243,32 @@ mod tests {
     use nova_query::Function;
     use nova_types::Retention;
 
-    use super::{listed, rollup};
+    use super::{is_seen, listed, rollup};
+    use crate::users::View;
+
+    /// A rule from one series into another is seen by its metrics, never by the labels of the series that it makes.
+    #[test]
+    fn a_rule_into_a_series_is_seen_by_its_metrics() {
+        let rule = |source: &str, destination: &str| {
+            Rollup::into_series(
+                &source.parse().unwrap(),
+                &destination.parse().unwrap(),
+                RollupFunctions::SUM,
+                1_000,
+                Retention::from_millis(0),
+            )
+        };
+        let view = View::of(&["*cpu*"]);
+        assert!(!is_seen(
+            &rule("cpu_total", "mem_total{host=\"cpu-1\"}"),
+            &view
+        ));
+        assert!(is_seen(&rule("cpu_total", "cpu_sum{host=\"a\"}"), &view));
+        assert!(!is_seen(
+            &rule("mem_total{host=\"cpu-1\"}", "cpu_sum"),
+            &view
+        ));
+    }
 
     #[test]
     fn a_definition_without_a_name_gets_the_usual_one() {

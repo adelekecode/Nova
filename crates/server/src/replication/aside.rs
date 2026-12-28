@@ -181,7 +181,7 @@ pub fn set_aside_lacked(
     let temporary = path.with_extension("new");
     let mut summary = Summary::default();
     let mut write = || -> anyhow::Result<u64> {
-        let mut file = BufWriter::new(File::create(&temporary)?);
+        let mut file = BufWriter::new(nova_engine::create_replacing(&temporary)?);
         file.write_all(MAGIC)?;
         file.write_all(&0_u64.to_le_bytes())?;
         let points = engine.points_in_notes(notes, |payload| -> anyhow::Result<()> {
@@ -621,6 +621,42 @@ mod tests {
                 .is_none()
         );
         assert_eq!(fs::read_dir(&replaced).unwrap().count(), 2);
+    }
+
+    /// What is at the name of the unfinished file is replaced, and never written through, also if it leads elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn an_unfinished_file_is_new() {
+        let directory = tempdir().unwrap();
+        let engine = engine(directory.path());
+        engine
+            .write("cpu".parse().unwrap(), &Point::new(2, 2.5))
+            .unwrap();
+        let elsewhere = tempdir().unwrap();
+        let target = elsewhere.path().join("other");
+        fs::write(&target, b"not Nova's").unwrap();
+        let replaced = directory.path().join(REPLACED_DIRECTORY);
+        fs::create_dir(&replaced).unwrap();
+        let now = super::super::primary::now_ms();
+        for second in 0..10 {
+            let UtcTime {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+            } = UtcTime::from_millis(now + second * 1_000);
+            let name =
+                format!("copy-{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z.new");
+            std::os::unix::fs::symlink(&target, replaced.join(name)).unwrap();
+        }
+
+        let (path, _) = set_aside_lacked(&engine, directory.path(), &[note(Some("cpu"), 2, 2)])
+            .unwrap()
+            .unwrap();
+        assert!(path.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"not Nova's");
     }
 
     #[test]
