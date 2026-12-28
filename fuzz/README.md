@@ -92,7 +92,9 @@ Then add a normal test that reproduces the problem, so it stays fixed without fu
 Formats with checksums reject almost all random input at once. Give the input correct checksums, so the
 decoder behind them is reached too. There are two ways to do it:
 
-- `write_log` in `src/lib.rs` puts a correct frame header before parts of the input.
+- `write_log` in `src/lib.rs` puts a correct frame header before parts of the input. Such a part has at most 255 bytes, so
+  one kind of part describes a frame instead, with a series of 12,800 bytes or 256 labels. The seeds of `wal_replay` and
+  `wal_repair` have such frames.
 - `segment` builds a file that is mostly valid, changes a few bytes, and only then computes the checksums. This
   reaches much deeper. If nothing was changed, the target also knows what the file has to contain.
 

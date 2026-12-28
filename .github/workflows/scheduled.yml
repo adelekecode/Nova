@@ -46,6 +46,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       # Without +nightly, this would use the version in rust-toolchain.toml, which is too old for it.
       - run: cargo +nightly install cargo-fuzz --locked
+      - name: Test that logs are written with long series
+        if: matrix.target == 'wal_replay'
+        run: cargo +nightly test --manifest-path fuzz/Cargo.toml --lib --locked
       - name: Run the target, with a list of words, limits and inputs to begin with if it has them
         run: |
           options=(-max_total_time=300)

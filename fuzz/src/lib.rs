@@ -8,7 +8,7 @@ use std::{
     sync::LazyLock,
 };
 
-use nova_types::SeriesKey;
+use nova_types::{MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, STORED_LABEL_BYTES, SeriesKey};
 use nova_wal::WalRecord;
 use tempfile::TempDir;
 
@@ -125,12 +125,22 @@ pub fn write_file(name: &str, contents: &[u8]) -> PathBuf {
     path
 }
 
+/// The first kind of a part of a log makes it the salt.
+const SALT: u8 = 255;
+/// A part of this kind describes a frame with a long series.
+const LONG_FRAME: u8 = 253;
+/// Frames with a long series that a log can have. More would only make every input slow.
+const MOST_LONG_FRAMES: usize = 4;
+
 /// Replaces the contents of the scratch directory with one log, and returns its path and contents.
 ///
 /// Random bytes almost never have a valid checksum, so nearly all of them would be rejected at the
 /// first frame. The input is therefore read as a list of parts, each a kind, a length, and that
 /// many bytes. Even kinds become the payload of a frame with a correct header, and odd kinds are
 /// copied as they are. If the first kind is 255, its part becomes the salt of a salted log.
+///
+/// Such a frame has at most 255 bytes. The first parts of the kind 253 become frames with a series as long as readers
+/// accept, as [`long_batch`] says.
 ///
 /// # Panics
 ///
@@ -139,9 +149,16 @@ pub fn write_file(name: &str, contents: &[u8]) -> PathBuf {
 pub fn write_log(mut input: &[u8]) -> (PathBuf, Vec<u8>) {
     let mut log = Vec::new();
     let mut salt = None;
+    let mut long_frames = 0;
     while let [kind, len, rest @ ..] = input {
         let (part, rest) = rest.split_at(rest.len().min(usize::from(*len)));
-        if *kind == 255 && log.is_empty() {
+        if *kind == LONG_FRAME && long_frames < MOST_LONG_FRAMES {
+            long_frames += 1;
+            let payload = long_batch(&mut Input(part));
+            let len = u32::try_from(payload.len()).expect("a short payload");
+            log.extend_from_slice(&header(salt, len, crc32fast::hash(&payload)));
+            log.extend_from_slice(&payload);
+        } else if *kind == SALT && log.is_empty() {
             let chosen = Input(part).array();
             salt = Some(u32::from_le_bytes(chosen));
             log = salted_start(chosen);
@@ -156,6 +173,49 @@ pub fn write_log(mut input: &[u8]) -> (PathBuf, Vec<u8>) {
 
     let path = write_file("nova.wal", &log);
     (path, log)
+}
+
+/// Returns the payload of a batch whose lengths take two bytes, as RFC 0003 describes it, with a series of 12,800 bytes.
+///
+/// Readers accept no longer one. The bits of the first byte choose whether it has 256 labels, the most that readers
+/// accept, or only one, whether it is longer than that by one label or one byte, and whether a short series follows.
+/// Then come the time and the value of its point, and changes to the payload, which happen before its checksum.
+fn long_batch(input: &mut Input) -> Vec<u8> {
+    let choices = input.byte();
+    let (has_many, is_too_long, has_another) = (choices & 1 > 0, choices & 6 == 6, choices & 8 > 0);
+    let count = if has_many {
+        MAX_STORED_LABELS + usize::from(is_too_long)
+    } else {
+        1
+    };
+    let names: Vec<_> = (0..count).map(|n| format!("{n:03}")).collect();
+    // All values have one byte, but the first has what is left.
+    let used = 1 + count * ("000".len() + STORED_LABEL_BYTES) + (count - 1);
+    let longest = MAX_STORED_SERIES_BYTES - used + usize::from(is_too_long && !has_many);
+    let first = "v".repeat(longest);
+    let values = std::iter::once(first.as_str()).chain(std::iter::repeat("v"));
+    let labels: Vec<_> = names.iter().map(String::as_str).zip(values).collect();
+
+    let mut payload = vec![0xFC, 0xFF, 1 + u8::from(has_another), 0];
+    let point = [input.array::<8>(), input.array()].concat();
+    add_record(&mut payload, "m", &labels, &point);
+    if has_another {
+        add_record(&mut payload, "cpu", &[("host", "a")], &point);
+    }
+    input.edits().apply(&mut payload);
+    payload
+}
+
+fn add_record(payload: &mut Vec<u8>, metric: &str, labels: &[(&str, &str)], point: &[u8]) {
+    let length = |length: usize| u16::try_from(length).expect("a short text").to_le_bytes();
+    payload.extend_from_slice(&length(metric.len()));
+    payload.extend_from_slice(metric.as_bytes());
+    payload.extend_from_slice(&length(labels.len()));
+    for text in labels.iter().flat_map(|(name, value)| [name, value]) {
+        payload.extend_from_slice(&length(text.len()));
+        payload.extend_from_slice(text.as_bytes());
+    }
+    payload.extend_from_slice(point);
 }
 
 fn salted_start(salt: [u8; 4]) -> Vec<u8> {
@@ -260,4 +320,74 @@ pub fn reseal_index_copy(version: u32, copy: &mut [u8]) {
     let end = copy.len() - 4;
     let checksum = crc32fast::hash(&copy[COPY_HEADER..end]);
     copy[end..].copy_from_slice(&checksum.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use nova_wal::{Wal, WalError};
+
+    use super::*;
+
+    const SALTED: [u8; 6] = [SALT, 4, 1, 2, 3, 4];
+
+    fn replay(parts: &[&[u8]]) -> (Vec<u8>, Result<Vec<WalRecord>, WalError>) {
+        let (path, log) = write_log(&parts.concat());
+        (log, Wal::replay(path))
+    }
+
+    /// A part with a long frame: what `long_batch` chooses, the time 7, and the value 1.5.
+    fn long(choices: u8, edits: &[u8]) -> Vec<u8> {
+        let point = [7_i64.to_le_bytes(), 1.5_f64.to_le_bytes()].concat();
+        let part = [&[choices][..], &point, edits].concat();
+        [&[LONG_FRAME, u8::try_from(part.len()).unwrap()][..], &part].concat()
+    }
+
+    // The tests share the scratch directory, so this is one test.
+    #[test]
+    fn logs_have_the_longest_series_that_readers_accept() {
+        for (choices, labels, series) in [(0, 1, 1), (1, 256, 1), (8, 1, 2), (9, 256, 2)] {
+            let (_, records) = replay(&[&SALTED, &long(choices, &[])]);
+            let records = records.unwrap();
+            assert_eq!(records.len(), series);
+            assert_eq!(records[0].series.stored_bytes(), 12_800);
+            assert_eq!(records[0].series.labels.len(), labels);
+            for record in records {
+                assert_eq!((record.point.timestamp, record.point.value), (7, 1.5));
+            }
+        }
+        // One byte or one label more is refused, and so is a change that has a right checksum.
+        for part in [long(6, &[]), long(7, &[]), long(0, &[1, 2, 0, 2])] {
+            let (_, records) = replay(&[&SALTED, &part]);
+            let error = records.unwrap_err();
+            assert!(
+                error.is_damage() || matches!(error, WalError::UnsupportedRecord),
+                "{error}"
+            );
+        }
+
+        // Short frames are as before, also after long ones, and there are only so many of those.
+        let mark = [&[0, 19, 0xFA, 0xFF, 1][..], &[0; 16]].concat();
+        let (log, records) = replay(&[&SALTED, &long(0, &[]), &mark, &long(1, &[])]);
+        assert_eq!(records.unwrap().len(), 2);
+        let (with_more, _) = replay(&[&SALTED, &long(0, &[]).repeat(5)]);
+        let (with_most, _) = replay(&[&SALTED, &long(0, &[]).repeat(4)]);
+        assert_eq!(with_more.len(), with_most.len() + 17);
+        assert!(log.len() < with_most.len());
+    }
+
+    /// The inputs in `seeds` bring the fuzzer to long frames at once.
+    #[test]
+    fn the_seeds_have_long_series() {
+        for target in ["wal_replay", "wal_repair"] {
+            let seeds = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("seeds")
+                .join(target);
+            for (name, choices) in [("one-long-label", 8), ("256-labels", 1)] {
+                let seed = [&SALTED[..], &long(choices, &[])].concat();
+                assert_eq!(fs::read(seeds.join(name)).unwrap(), seed, "{target}/{name}");
+            }
+        }
+    }
 }
