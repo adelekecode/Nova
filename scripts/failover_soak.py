@@ -70,6 +70,7 @@ LEASE_SECONDS = 4.0
 # The faults, with how often each comes, relatively.
 FAULTS = {
     "pause the primary past its lease": 4,
+    "delete, then pause the primary past its lease": 3,
     "pause the primary briefly": 1,
     "kill the primary": 2,
     "kill the other server with data": 1,
@@ -256,7 +257,25 @@ class Soak(partition.Cluster):
         if self.options.break_check == "quiet":
             # The primary is paused where the third voter should be, so another server takes over where nobody may.
             kind, expect, rises = "pause the primary past its lease", False, 0
-        if kind == "pause the primary past its lease":
+        note = ""
+        if kind == "delete, then pause the primary past its lease":
+            # A deletion about as old as the retention, so that it cuts periods whose points the replica may have
+            # removed in part, and the primary goes away before the replica has their values from it.
+            deleter = self.rollups.deleter
+            start = upgrade_soak.now_ms() - self.random.randint(deleter.retention_ms - 3_000, deleter.retention_ms + 3_000)
+            end = start + self.random.randint(300, 8_000)
+            reason = deleter.delete(start, end) if self.rollups.current == before else "not sent"
+            servers[before].pause()
+            outcome = "done" if reason is None else "unknown" if reason in upgrade_soak.MAYBE_DONE else "refused"
+            if reason != "not sent":
+                deleter.deletions.append((start, end, outcome, time.monotonic(), None))
+                if reason is not None:
+                    deleter.refusals[reason] += 1
+            time.sleep(self.random.uniform(8, 14))
+            servers[before].resume()
+            expect = True
+            note = f"deletion {outcome if reason != 'not sent' else 'not sent'}"
+        elif kind == "pause the primary past its lease":
             seconds = self.random.uniform(8, 14)
             servers[before].pause()
             time.sleep(seconds)
@@ -317,8 +336,14 @@ class Soak(partition.Cluster):
         if rose > rises:
             self.fail(f"fault {number}, {kind}: the term rose by {rose}, and at most {rises} is explained")
         shown = "-" if taken is None else f"{taken:.2f} s"
-        print(f"fault {number:>3}: {kind:<42} {shown:>8}  term {term} -> {term + rose}  "
-              f"{time.monotonic() - started:.1f} s", flush=True)
+        if note:
+            path = servers[other].directory / "nova.log"
+            lines = path.read_text(errors="replace").splitlines() if path.exists() else []
+            cut = sum(1 for line in lines if upgrade_soak.CUT_WITHOUT_VALUES in line
+                      and (upgrade_soak.log_time(line) or 0) >= started_wall)
+            note = f"  {note}; voter {other} logged {cut} cut periods without values"
+        print(f"fault {number:>3}: {kind:<46} {shown:>8}  term {term} -> {term + rose}  "
+              f"{time.monotonic() - started:.1f} s{note}", flush=True)
         self.rows.append((kind, taken, rose))
 
     def taken_over_by(self, before, started):
@@ -447,7 +472,7 @@ class Soak(partition.Cluster):
             self.check_nothing_lost(writes, primary, settled)
 
     def table(self):
-        print(f"{'fault':<42} {'times':>5} {'takeovers':>9} {'shortest':>8} {'median':>8} {'longest':>8} "
+        print(f"{'fault':<46} {'times':>5} {'takeovers':>9} {'shortest':>8} {'median':>8} {'longest':>8} "
               f"{'term rises':>10}")
         by_kind = collections.defaultdict(list)
         for kind, taken, rose in self.rows:
@@ -458,7 +483,7 @@ class Soak(partition.Cluster):
                 continue
             times = sorted(taken for taken, _ in rows if taken is not None)
             shown = [f"{value:.2f}" for value in (times[0], statistics.median(times), times[-1])] if times else ["-"] * 3
-            print(f"{kind:<42} {len(rows):>5} {len(times):>9} {shown[0]:>8} {shown[1]:>8} {shown[2]:>8} "
+            print(f"{kind:<46} {len(rows):>5} {len(times):>9} {shown[0]:>8} {shown[1]:>8} {shown[2]:>8} "
                   f"{sum(rose for _, rose in rows):>10}")
         warnings, copies = collections.Counter(), collections.Counter()
         for server in self.servers:
